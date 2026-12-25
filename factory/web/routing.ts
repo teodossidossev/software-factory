@@ -330,6 +330,8 @@ function route(): void {
     }
     return;
   }
+  // #workflow/<step> (workflow-view.js), once the jobs are known: a job of that key comes first.
+  if (state.jobsLoaded && routeWorkflowStep(hash)) return;
   // A job's or a ticket's key that the jobs or the tickets still to come may hold: routed again then.
   ui.pending = state.tickets === null || !state.jobsLoaded;
   if (ui.screen !== FIRST_VIEW) {

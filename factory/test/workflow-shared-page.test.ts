@@ -2,10 +2,12 @@
 // each value names the file that set it, in the answer and in the page's words (the planning values,
 // a step's own model and effort); the line above the YAML names the files that take part; a fault in
 // the shared file is named with its line on the page, and before its message in Preview and Save,
-// never quoted; the editor's first text extends the shared file wherever its entry exists. The page
-// is the fake one of test/support/fake-dom.ts, its reads and posts answered by a real dashboard over
-// a settings folder of the test's own.
+// never quoted; the editor's first text extends the shared file wherever its entry exists. Then the
+// form: a step's and the planning's model and effort chosen on the page, from the click on the rail
+// to the file on the disk. The page is the fake one of test/support/fake-dom.ts, its reads and posts
+// answered by a real dashboard over a settings folder of the test's own.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +20,7 @@ import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { act, fakeActions, fetchRaw } from './support/dashboard-client.js';
-import { type FakeElement, loadPage, type Page } from './support/fake-dom.js';
+import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 import { newEnv, newRepo } from './support/harness.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
@@ -46,15 +48,24 @@ interface Site {
   config: ReturnType<typeof loadConfig>;
 }
 
-// A dashboard with the editor on it, over a settings folder with the workspace app.
-async function withSite(work: (site: Site) => Promise<void>): Promise<void> {
+// The workspace app on the workflow engine, as its switch wrote it.
+const CANARIES = ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'];
+const SWITCHED = { schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: CANARIES }] };
+
+// A dashboard with the editor on it, over a settings folder with the workspace app (and the others
+// named), app on the workflow engine unless old; settings: more of the factory's environment.
+async function withSite(work: (site: Site) => Promise<void>, { old = false, settings = {}, others = [] }: { old?: boolean; settings?: Record<string, string>; others?: string[] } = {}): Promise<void> {
   const name = `shared-page-${counter++}`;
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, false);
-  await saveRegistry({ workspaces: { app: { read_checkout: repo } } }, env.config);
+  await saveRegistry({ workspaces: Object.fromEntries(['app', ...others].map((workspace) => [workspace, { read_checkout: repo }])) }, env.config);
   await mkdir(join(env.config, 'workflows'));
   await mkdir(env.state, { recursive: true });
-  const config = loadConfig({ HOME: env.home, SF_STATE_DIR: env.state, SF_GATE: 'off', SF_CLAUDE_REVIEW: 'always' });
+  if (!old) {
+    await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
+    await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
+  }
+  const config = loadConfig({ HOME: env.home, SF_STATE_DIR: env.state, SF_GATE: 'off', SF_CLAUDE_REVIEW: 'always', ...settings });
   const dashboard = await startDashboard(0, env.state, new JobStore(env.state), fakeActions(), undefined, { workflowEditor: { config, configRoot: env.config } });
   const path = (of: string): string => join(env.config, 'workflows', `${of}.yaml`);
   const put = async (shared: string | undefined, own?: string): Promise<void> => {
@@ -83,11 +94,13 @@ const post = async ({ dashboard }: Site, path: string, body: unknown): Promise<{
   return { status: reply.status, text: reply.body, answer: JSON.parse(reply.body) };
 };
 
-// The page's workflow requests answered by the dashboard until it makes no more.
+// The page's workflow requests answered by the dashboard until it makes no more; one that makes 50
+// requests meanwhile fails.
 async function deliver(page: Page, { dashboard }: Site, from = 0): Promise<number> {
   let next = from;
   await page.flush();
   while (next < page.requests.length) {
+    assert.ok(next - from < 50, `the page goes on asking: ${page.requests.slice(-3).map((request) => `${request.method} ${request.path}`).join(', ')}`);
     const request = page.requests[next]!;
     next += 1;
     if (request.path.startsWith('api/workflows') || request.path.startsWith('api/workspaces/')) {
@@ -99,10 +112,10 @@ async function deliver(page: Page, { dashboard }: Site, from = 0): Promise<numbe
   return next;
 }
 
-// The Workflow page opened, its first read still to be answered.
-async function openPage(): Promise<Page> {
-  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined));
-  page.location.hash = '#workflow';
+// The page opened at the hash, with the jobs given; its first read of the workflow still to be answered.
+async function openPage(hash = '#workflow', jobs: unknown[] = []): Promise<Page> {
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined));
+  page.location.hash = hash;
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
   return page;
@@ -118,12 +131,23 @@ const root = (page: Page): FakeElement => page.$('workflow');
 const control = (page: Page, name: string): FakeElement => root(page).querySelectorAll('button, textarea').find((node) => node.dataset.wf === name)!;
 const yamlLine = (page: Page): string => root(page).querySelector('.wf-def p')!.textContent;
 
+// The part of the details with the settings of what is selected, and its rows by name.
+const settingsPart = (page: Page): FakeElement => root(page).querySelectorAll('.wf-inspector .wf-part').find((node) => node.querySelector('h4')!.textContent === 'Settings')!;
+function rows(page: Page): Record<string, FakeElement> {
+  const cells = settingsPart(page).querySelectorAll('dt, dd');
+  return Object.fromEntries(cells.flatMap((name, index) => (index % 2 === 0 ? [[name.textContent, cells[index + 1]!]] : [])));
+}
+// A row's value with its origin, without the controls and the sentences under it.
+function valueOf(row: FakeElement): string {
+  const under = row.querySelectorAll('p').map((node) => node.textContent).join('');
+  return row.querySelector('.wf-value')?.textContent ?? row.textContent.slice(0, row.textContent.length - under.length);
+}
+const select = (page: Page, key: string): void => root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === key)!.click();
+
 // The settings a step's or a planning stage's details show, by name.
 function details(page: Page, key: string): Record<string, string> {
-  root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === key)!.click();
-  const part = root(page).querySelectorAll('.wf-inspector .wf-part').find((node) => node.querySelector('h4')!.textContent === 'Settings')!;
-  const cells = part.querySelectorAll('dt, dd').map((node) => node.textContent);
-  return Object.fromEntries(cells.flatMap((name, index) => (index % 2 === 0 ? [[name, cells[index + 1]!]] : [])));
+  select(page, key);
+  return Object.fromEntries(Object.entries(rows(page)).map(([name, row]) => [name, valueOf(row)]));
 }
 
 // Each planning value a settings file can set: its stage and field, the value of the shared file and
@@ -143,6 +167,8 @@ const VALUES: Array<{ stage: string; field: string[]; shared: unknown; own: unkn
   { stage: 'approval', field: ['mode'], shared: 'required', own: 'advisory', row: 'Approval mode', words: ['required', 'advisory'] },
   { stage: 'request', field: ['planning_source'], shared: 'jira', own: 'planner', row: 'Plan source', words: ['a Jira issue', 'a planner session'] },
 ];
+// The words of an origin, which the rail does not hold.
+const ORIGINS = /set for this workspace|shared settings|whole factory|the factory's own|this step|Workspace overlay/i;
 const nameOf = ({ stage, field }: (typeof VALUES)[number]): string => [stage, ...field].join('.');
 
 // The planning block of a settings file with these values.
@@ -174,7 +200,7 @@ function sources(selection: Ok): Record<string, string> {
   }));
 }
 
-test('the planning values: each one the shared file set is shared in the answer and "Shared settings" on the page; the one the workspace states is its overlay\'s, the others stay shared; a file that extends the template names no shared one', async () => {
+test('the planning values: each one the shared file set is shared in the answer and "from the shared settings" on the page; the one the workspace states is its overlay\'s, the others stay shared; a file that extends the template names no shared one', async () => {
   await withSite(async (site) => {
     const common = file('classic', planning(VALUES, 'shared'));
     const all = (source: string) => Object.fromEntries(VALUES.map((value) => [nameOf(value), source]));
@@ -184,17 +210,16 @@ test('the planning values: each one the shared file set is shared in the answer 
       const expected = { ...all('shared'), ...Object.fromEntries(changed.map((value) => [nameOf(value), 'overlay'])) };
       assert.deepEqual(sources(await readOk(site)), expected);
       const page = await shownPage(site);
-      const rows = Object.fromEntries([...new Set(VALUES.map(({ stage }) => stage))].map((stage) => [stage, details(page, `plan:${stage}`)]));
+      const shown = Object.fromEntries([...new Set(VALUES.map(({ stage }) => stage))].map((stage) => [stage, details(page, `plan:${stage}`)]));
       for (const value of VALUES) {
         const own = changed.includes(value);
-        const where = `${own ? 'Workspace overlay' : 'Shared settings'}${value.stage === 'plan_revision' ? `: planning.plan_revision.${value.field[0]}` : ''}`;
-        assert.equal(rows[value.stage]![value.row], `${value.words[own ? 1 : 0]} (${where})`, `${nameOf(value)}, changed: ${changed.map(nameOf).join(' ')}`);
+        assert.equal(shown[value.stage]![value.row], `${value.words[own ? 1 : 0]} · ${own ? 'set for this workspace' : 'from the shared settings'}`, `${nameOf(value)}, changed: ${changed.map(nameOf).join(' ')}`);
       }
       // The plan check's own row about the revision says the cap's file too; the canvas names none.
-      const cap = changed.some((value) => nameOf(value) === 'plan_revision.rounds') ? '2 (planning.plan_revision.rounds, Workspace overlay)' : '4 (planning.plan_revision.rounds, Shared settings)';
+      const cap = changed.some((value) => nameOf(value) === 'plan_revision.rounds') ? '2 (set for this workspace)' : '4 (from the shared settings)';
       const off = changed.some((value) => nameOf(value) === 'plan_revision.enabled');
-      assert.ok(rows.task_check!['Plan revision']!.includes(off ? 'off in this workspace' : cap), rows.task_check!['Plan revision']);
-      assert.doesNotMatch(root(page).querySelector('.wp-railcard')!.textContent, /Shared settings|Workspace overlay/);
+      assert.ok(shown.task_check!['Plan revision']!.includes(off ? 'off in this workspace' : cap), shown.task_check!['Plan revision']);
+      assert.doesNotMatch(root(page).querySelector('.wp-railcard')!.textContent, ORIGINS);
     };
     await check([]);
     for (const value of VALUES) {
@@ -221,7 +246,7 @@ test('a step\'s own model and effort: model_in and effort_in name the shared fil
       assert.deepEqual(own(stepIn(inherited, id)), ['common', 'step', 'shared', 'high', 'step', 'shared'], id);
     }
     const first = await shownPage(site);
-    assert.deepEqual([details(first, 'implement').Model, details(first, 'implement').Effort], ['common (this step, Shared settings)', 'high (this step, Shared settings)']);
+    assert.deepEqual([details(first, 'implement').Model, details(first, 'implement').Effort], ['common · from the shared settings', 'high · from the shared settings']);
 
     await site.put(shared, file('shared', { steps: { implement: { effort: 'low' }, claude_review: { model: 'own', effort: 'high' }, polish: { model: 'own' }, simplify: { model: null } } }));
     const changed = await readOk(site);
@@ -232,9 +257,9 @@ test('a step\'s own model and effort: model_in and effort_in name the shared fil
     // Set back to none, and never set: no value of the step's own, so no file.
     assert.deepEqual([stepIn(changed, 'simplify').model, stepIn(changed, 'simplify').model_in, stepIn(changed, 'fix').model_in, stepIn(changed, 'fix').effort_in], [null, null, null, null]);
     const page = await shownPage(site);
-    assert.deepEqual([details(page, 'implement').Model, details(page, 'implement').Effort], ['common (this step, Shared settings)', 'low (this step, Workspace overlay)']);
-    assert.deepEqual([details(page, 'polish').Model, details(page, 'polish').Effort], ['own (this step, Workspace overlay)', 'high (this step, Shared settings)']);
-    assert.doesNotMatch(root(page).querySelector('.wp-railcard')!.textContent, /this step|Shared settings|Workspace overlay/);
+    assert.deepEqual([details(page, 'implement').Model, details(page, 'implement').Effort], ['common · from the shared settings', 'low · set for this workspace']);
+    assert.deepEqual([details(page, 'polish').Model, details(page, 'polish').Effort], ['own · set for this workspace', 'high · from the shared settings']);
+    assert.doesNotMatch(root(page).querySelector('.wp-railcard')!.textContent, ORIGINS);
 
     // The classic template gives no step a value of its own: the same template with one.
     const template = (await readFile(CLASSIC, 'utf8')).replace(/( +- id: implement\n +executor: claude\n +action: implement\n +model:) null\n/, '$1 from-template\n');
@@ -244,7 +269,7 @@ test('a step\'s own model and effort: model_in and effort_in name the shared fil
     const templated = await openPage();
     templated.requests.find((request) => request.path === 'api/workflows')!.respond(200, { workspaces: ['app'], selection, can_edit_overlay: false });
     await templated.flush();
-    assert.deepEqual([details(templated, 'implement').Model, details(templated, 'implement').Effort], ['from-template (this step)', 'low (this step, Workspace overlay)']);
+    assert.deepEqual([details(templated, 'implement').Model, details(templated, 'implement').Effort], ['from-template · the factory\'s own', 'low · set for this workspace']);
   });
 });
 
@@ -262,7 +287,7 @@ test('a step\'s skills: its own list with the settings file that set it, an empt
     assert.deepEqual(['simplify', 'last_review', 'tests', 'commit'].map((id) => skills(selection, id)), Array(4).fill([[], null, null]));
     const page = await shownPage(site);
     assert.deepEqual(['implement', 'fix', 'claude_review', 'codex_gate', 'simplify'].map((id) => details(page, id).Skills), [
-      'implement, tdd, code-review, grilling (Settings → Skills)', 'tdd (this step, Shared settings)', 'none (this step, Workspace overlay)', 'prototype (Settings → Skills)', undefined,
+      'implement, tdd, code-review, grilling (Settings → Skills)', 'tdd · from the shared settings', 'none · set for this workspace', 'prototype (Settings → Skills)', undefined,
     ]);
 
     // The template's own list is the step's, with no settings file's name.
@@ -272,7 +297,7 @@ test('a step\'s skills: its own list with the settings file that set it, an empt
     const templated = await openPage();
     templated.requests.find((request) => request.path === 'api/workflows')!.respond(200, { workspaces: ['app'], selection: byTemplate, can_edit_overlay: false });
     await templated.flush();
-    assert.equal(details(templated, 'implement').Skills, 'tdd (this step)');
+    assert.equal(details(templated, 'implement').Skills, 'tdd · the factory\'s own');
 
     const saved = await readFile(site.path('app'), 'utf8');
     const { sha256 } = JSON.parse((await fetchRaw(new URL(OVERLAY_API, site.dashboard.url))).body) as { sha256: string };
@@ -309,13 +334,13 @@ test('Simplify and the last review: a list of the shared file, of the workspace\
     await site.put(undefined);
     await check([[], null, null], undefined, true);
     await site.put(list('classic', ['tdd']));
-    await check([['tdd'], 'step', 'shared'], 'tdd (this step, Shared settings)', false);
+    await check([['tdd'], 'step', 'shared'], 'tdd · from the shared settings', false);
     await site.put(list('classic', ['tdd']), list('shared', ['grilling', 'tdd']));
-    await check([['grilling', 'tdd'], 'step', 'overlay'], 'grilling, tdd (this step, Workspace overlay)', false);
+    await check([['grilling', 'tdd'], 'step', 'overlay'], 'grilling, tdd · set for this workspace', false);
     await site.put(list('classic', ['tdd']), list('shared', []));
-    await check([[], 'step', 'overlay'], 'none (this step, Workspace overlay)', false);
+    await check([[], 'step', 'overlay'], 'none · set for this workspace', false);
     await site.put(list('classic', []));
-    await check([[], 'step', 'shared'], 'none (this step, Shared settings)', false);
+    await check([[], 'step', 'shared'], 'none · from the shared settings', false);
     // The words of the last review's step.
     const page = await shownPage(site);
     root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === 'last_review')!.click();
@@ -338,6 +363,33 @@ test('the line above the YAML names the settings files that take part, and the a
       assert.deepEqual([selection.shared, selection.overlay], flags, words);
       assert.equal(yamlLine(await shownPage(site)), `Read-only: template classic, schema version 1, ${words}; without command bodies, credentials or settings' values.`);
     }
+  });
+});
+
+test('Fix and the Claude review: a list of the shared file, of the workspace\'s own and an empty one, each with its file in the answer and with who set it in the row Skills; without a list the row names the role\'s skills', async () => {
+  await withSite(async (site) => {
+    const STEPS = ['fix', 'claude_review'] as const;
+    const list = (base: string, skills: string[]): string => file(base, { steps: Object.fromEntries(STEPS.map((id) => [id, { skills: [...skills] }])) });
+    const answer = (selection: Ok, id: string): unknown[] => { const step = stepIn(selection, id); return [step.skills, step.skills_from, step.skills_in]; };
+    const check = async (expected: unknown[], row: string): Promise<void> => {
+      const selection = await readOk(site);
+      assert.deepEqual(STEPS.map((id) => answer(selection, id)), [expected, expected]);
+      const page = await shownPage(site);
+      assert.deepEqual(STEPS.map((id) => details(page, id).Skills), [row, row]);
+    };
+    await site.put(undefined);
+    const page = await shownPage(site);
+    for (const id of STEPS) {
+      assert.match(details(page, id).Skills!, / \(Settings → Skills\)$/, id);
+    }
+    await site.put(list('classic', ['tdd']));
+    await check([['tdd'], 'step', 'shared'], 'tdd · from the shared settings');
+    await site.put(list('classic', ['tdd']), list('shared', ['grilling', 'tdd']));
+    await check([['grilling', 'tdd'], 'step', 'overlay'], 'grilling, tdd · set for this workspace');
+    await site.put(list('classic', ['tdd']), list('shared', []));
+    await check([[], 'step', 'overlay'], 'none · set for this workspace');
+    await site.put(list('classic', []));
+    await check([[], 'step', 'shared'], 'none · from the shared settings');
   });
 });
 
@@ -414,7 +466,7 @@ test('the editor of a workspace without a file: on a text that extends the share
     assert.deepEqual(await overlayRead(), { content: null, sha256: null, starter: EXTENDS_SHARED });
     const [good, at] = await edit();
     opened(good, EXTENDS_SHARED, ['schema_version: 1', 'extends: shared'], 'The draft passes its checks.');
-    assert.equal(details(good, 'implement').Model, 'common (this step, Shared settings)');
+    assert.equal(details(good, 'implement').Model, 'common · from the shared settings');
     // An edit is a change, its undoing none; then Save writes the text as it stands.
     source(good).value = `${EXTENDS_SHARED}# mine\n`;
     source(good).dispatch('input');
@@ -440,13 +492,1400 @@ test('the editor of a workspace without a file: on a text that extends the share
     // No change: Cancel closes at once.
     control(broken, 'cancel').click();
     await broken.flush();
-    assert.equal(root(broken).querySelector('textarea'), null);
+    assert.ok(root(broken).querySelector('textarea') === null);
 
     await site.put(undefined);
     assert.deepEqual(await overlayRead(), { content: null, sha256: null });
     const [plain] = await edit();
     opened(plain, EXTENDS_CLASSIC, ['schema_version: 1', 'extends: classic'], 'The draft passes its checks.');
   });
+});
+
+// ---------- The form ----------
+
+// The page over a site: settle has the dashboard answer every request, next gives the test the
+// next unanswered one, pass has the dashboard answer that one.
+interface Form {
+  page: Page;
+  settle(): Promise<void>;
+  next(): Promise<FetchRequest>;
+  pass(request: FetchRequest): Promise<void>;
+}
+async function openForm(site: Site, hash = '#workflow', jobs: unknown[] = []): Promise<Form> {
+  const page = await openPage(hash, jobs);
+  let at = 0;
+  const form: Form = {
+    page,
+    settle: async () => {
+      at = await deliver(page, site, at);
+    },
+    next: async () => {
+      await page.flush();
+      const found = page.requests.findIndex((request, index) => index >= at && request.path.startsWith('api/work'));
+      assert.notEqual(found, -1, 'no request is waiting');
+      at = found + 1;
+      return page.requests[found]!;
+    },
+    pass: async (request) => {
+      const reply = await (request.method === 'GET' ? fetchRaw(new URL(request.path, site.dashboard.url)) : act(site.dashboard.url, request.path, undefined, { body: request.body! }));
+      request.respond(reply.status, reply.body);
+      await page.flush();
+    },
+  };
+  await form.settle();
+  return form;
+}
+
+const IMPLEMENT_EFFORT = 'steps.implement.effort';
+const IMPLEMENT_MODEL = 'steps.implement.model';
+// An element of the page by its data-wf.
+const named = (page: Page, name: string): FakeElement | undefined => root(page).all().find((node) => node.dataset.wf === name);
+// A value's control: a name or a level, or "name", "use" and "back".
+const pickOf = (page: Page, at: string, name: string): FakeElement | undefined => named(page, `fm:${at}=${name}`);
+const partOfRow = (page: Page, at: string, part: 'name' | 'use' | 'back'): FakeElement | undefined => named(page, `fm:${at}:${part}`);
+// The names of a row's group with the pressed one marked by a star.
+const offered = (page: Page, at: string): string[] => root(page).all().filter((node) => node.dataset.wf?.startsWith(`fm:${at}=`) === true)
+  .map((node) => `${node.textContent}${node.getAttribute('aria-pressed') === 'true' ? '*' : ''}`);
+const noteOf = (page: Page, at: string): string => named(page, `row:${at}`)!.querySelector('.fm-note')!.textContent;
+const onRail = (page: Page, at: string): string | undefined => named(page, `rail:${at}`)?.textContent;
+const focused = (page: Page): string | undefined => page.document.activeElement?.dataset.wf;
+const barOf = (page: Page): FakeElement | null => root(page).querySelector('.fm-bar');
+// Whether the page has a bar. No assertion compares an element itself: one holds the whole page, and
+// a comparison that fails would print it, which takes all the memory there is instead of failing.
+const barShown = (page: Page): boolean => barOf(page) !== null;
+const barLines = (page: Page): string[] => root(page).querySelectorAll('.fm-bar .fm-changes li').map((node) => node.textContent);
+const barSays = (page: Page): string => root(page).querySelector('.fm-bar .fm-status')!.textContent;
+const barButtons = (page: Page): string[] => root(page).querySelectorAll('.fm-bar button').map((node) => `${node.textContent}${node.disabled ? ' (off)' : ''}`);
+const ownText = (site: Site): Promise<string | null> => readFile(site.path('app'), 'utf8').catch(() => null);
+const type = (page: Page, at: string, name: string): void => {
+  const field = partOfRow(page, at, 'name')!;
+  field.value = name;
+  field.dispatch('input');
+};
+const RUNS = 'Jobs, plan checks and plan revisions that start after Save take these values; running ones keep theirs.';
+const HEAD = 'schema_version: 1\nextends: classic\n';
+// A workspace's file that sets Implement's effort alone.
+const effort = (level: string): string => `${HEAD}steps:\n  implement:\n    effort: ${level}\n`;
+const COMMON = file('classic', { steps: { implement: { model: 'claude-opus-5-6[1m]', effort: 'high' } } });
+
+test('the form in a workspace without a file: the rail\'s value opens its row with the focus on the pressed level; a click shows the old and the new value without a setting\'s name, the rail "only here, not saved"; Save writes a file that extends the shared one with that value alone; Undo all at the second click', async () => {
+  await withSite(async (site) => {
+    await site.put(COMMON);
+    const form = await openForm(site);
+    const { page } = form;
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), named(page, `rail:${IMPLEMENT_EFFORT}`)!.getAttribute('aria-label'), barShown(page)], ['Effort high', 'Implement: Effort high', false]);
+    named(page, `rail:${IMPLEMENT_EFFORT}`)!.click();
+    assert.equal(root(page).querySelector('.wf-inspector h3')!.textContent, 'Implement');
+    assert.deepEqual([focused(page), offered(page, IMPLEMENT_EFFORT)], [`fm:${IMPLEMENT_EFFORT}=high`, ['low', 'medium', 'high*', 'xhigh', 'max']]);
+    // The level in force does nothing.
+    const before = page.requests.length;
+    pickOf(page, IMPLEMENT_EFFORT, 'high')!.click();
+    await page.flush();
+    assert.equal(page.requests.length, before);
+
+    // The page and the details stay scrolled where they were.
+    root(page).querySelector('.form2')!.scrollTop = 120;
+    root(page).querySelector('.wf-inspector')!.scrollTop = 40;
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    assert.deepEqual([root(page).querySelector('.form2')!.scrollTop, root(page).querySelector('.wf-inspector')!.scrollTop], [120, 40]);
+    assert.deepEqual(page.requests.slice(before).map((request) => `${request.method} ${request.path}`), [`GET ${OVERLAY_API}`, `POST ${OVERLAY_API}/validate`, `POST ${OVERLAY_API}/validate`]);
+    assert.equal(barOf(page)!.querySelector('.fm-title')!.textContent, 'Unsaved changes in workflows/app.yaml, a new file');
+    assert.deepEqual(barLines(page), ['Implement, Effort: high · from the shared settings → low · set for this workspace']);
+    assert.ok(barOf(page)!.textContent.includes('Edit shows every changed line.') && barOf(page)!.textContent.includes(RUNS));
+    assert.deepEqual([barSays(page), barButtons(page)], ['The draft passes its checks; it is not saved yet.', ['Save', 'Undo all']]);
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), focused(page), offered(page, IMPLEMENT_EFFORT)], ['Effort low only here, not saved', `fm:${IMPLEMENT_EFFORT}=low`, ['low*', 'medium', 'high', 'xhigh', 'max']]);
+    assert.equal(await ownText(site), null);
+
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.equal(await ownText(site), 'schema_version: 1\nextends: shared\nsteps:\n  implement:\n    effort: low\n');
+    assert.deepEqual([barSays(page), barButtons(page), barOf(page)!.textContent.includes(RUNS), focused(page)], ['Saved workflows/app.yaml.', [], true, 'bar']);
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), valueOf(rows(page).Effort!)], ['Effort low only here', 'low · set for this workspace']);
+
+    pickOf(page, IMPLEMENT_EFFORT, 'max')!.click();
+    await form.settle();
+    assert.equal(barOf(page)!.querySelector('.fm-title')!.textContent, 'Unsaved changes in workflows/app.yaml');
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), barLines(page)], ['Effort max only here, not saved', ['Implement, Effort: low · set for this workspace → max · set for this workspace']]);
+    named(page, 'cancel')!.click();
+    assert.deepEqual([barButtons(page), onRail(page, IMPLEMENT_EFFORT)], [['Save', 'Click again to discard'], 'Effort max only here, not saved']);
+    named(page, 'cancel')!.click();
+    await form.settle();
+    assert.deepEqual([barShown(page), onRail(page, IMPLEMENT_EFFORT), page.document.activeElement?.dataset.wfstep], [false, 'Effort low only here', 'implement']);
+    assert.equal(await ownText(site), 'schema_version: 1\nextends: shared\nsteps:\n  implement:\n    effort: low\n');
+  });
+});
+
+test('a model: the names in use with their exact names, a typed one by its button or Enter without the spaces around it; one no model can have and one in force already say so and keep the text; the bar names no setting', async () => {
+  await withSite(async (site) => {
+    await site.put(file('classic', { steps: { claude_review: { model: 'claude-opus-5-6[1m]' }, codex_gate: { model: 'gpt-common' } } }));
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    assert.deepEqual(offered(page, IMPLEMENT_MODEL), ['Opus 5.5 claude-opus-5-5*', 'Opus 5.6 [1m] claude-opus-5-6[1m]']);
+    assert.ok(rows(page).Model!.textContent.includes('Nothing checks this name before a job starts with it.'));
+    pickOf(page, IMPLEMENT_MODEL, 'claude-opus-5-6[1m]')!.click();
+    await form.settle();
+    assert.deepEqual(barLines(page), ['Implement, Model: Opus 5.5 · set for the whole factory → Opus 5.6 [1m] · set for this workspace']);
+    assert.doesNotMatch(barOf(page)!.textContent, /SF_|config\.toml/);
+
+    // The button is off while the field is empty; Enter does what it does.
+    assert.equal(partOfRow(page, IMPLEMENT_MODEL, 'use')!.disabled, true);
+    type(page, IMPLEMENT_MODEL, '  ');
+    assert.equal(partOfRow(page, IMPLEMENT_MODEL, 'use')!.disabled, true);
+    type(page, IMPLEMENT_MODEL, ' my model ');
+    assert.equal(partOfRow(page, IMPLEMENT_MODEL, 'use')!.disabled, false);
+    partOfRow(page, IMPLEMENT_MODEL, 'use')!.focus();
+    partOfRow(page, IMPLEMENT_MODEL, 'use')!.click();
+    await form.settle();
+    assert.equal(noteOf(page, IMPLEMENT_MODEL), 'Not changed. A model\'s name starts with a letter or a digit, has only letters, digits and . _ : / -, and may end in one part in square brackets.');
+    assert.deepEqual([partOfRow(page, IMPLEMENT_MODEL, 'name')!.value, focused(page)], [' my model ', `fm:${IMPLEMENT_MODEL}:use`]);
+    assert.equal(barLines(page).length, 1);
+    type(page, IMPLEMENT_MODEL, 'claude-opus-5-6[1m]');
+    partOfRow(page, IMPLEMENT_MODEL, 'use')!.click();
+    await page.flush();
+    assert.equal(noteOf(page, IMPLEMENT_MODEL), 'Not changed. This value is in force already.');
+    type(page, IMPLEMENT_MODEL, ' my-model ');
+    // The text survives another selection and back.
+    select(page, 'fix');
+    select(page, 'implement');
+    assert.equal(partOfRow(page, IMPLEMENT_MODEL, 'name')!.value, ' my-model ');
+    partOfRow(page, IMPLEMENT_MODEL, 'name')!.focus();
+    page.key('Enter');
+    await form.settle();
+    assert.deepEqual([noteOf(page, IMPLEMENT_MODEL), partOfRow(page, IMPLEMENT_MODEL, 'name')!.value, focused(page)], ['', '', `fm:${IMPLEMENT_MODEL}:name`]);
+    assert.deepEqual(offered(page, IMPLEMENT_MODEL), ['Opus 5.5 claude-opus-5-5', 'Opus 5.6 [1m] claude-opus-5-6[1m]', 'my-model*']);
+    assert.deepEqual(barLines(page), ['Implement, Model: Opus 5.5 · set for the whole factory → my-model · set for this workspace']);
+    // A name that may be a path is taken, shown nowhere and offered nowhere; once more it is in force.
+    for (const [says, left] of [['', ''], ['Not changed. This value is in force already.', 'a/b/c']]) {
+      type(page, IMPLEMENT_MODEL, 'a/b/c');
+      partOfRow(page, IMPLEMENT_MODEL, 'use')!.click();
+      await form.settle();
+      assert.deepEqual([noteOf(page, IMPLEMENT_MODEL), partOfRow(page, IMPLEMENT_MODEL, 'name')!.value], [says, left]);
+      assert.deepEqual(offered(page, IMPLEMENT_MODEL), ['Opus 5.5 claude-opus-5-5', 'Opus 5.6 [1m] claude-opus-5-6[1m]']);
+      assert.deepEqual(barLines(page), ['Implement, Model: Opus 5.5 · set for the whole factory → <may be a path: not shown> · set for this workspace']);
+    }
+    // Codex's names only under Codex.
+    select(page, 'codex_gate');
+    assert.deepEqual(offered(page, 'steps.codex_gate.model'), ['gpt-common*']);
+    select(page, 'plan:task_check');
+    assert.ok(rows(page)['Claude model']!.textContent.includes('Nothing checks this name before a plan check starts with it.'));
+    select(page, 'plan:plan_revision');
+    assert.ok(rows(page)['Codex model']!.textContent.includes('Nothing checks this name before a plan revision starts with it.'));
+  }, { settings: { SF_MODEL: 'claude-opus-5-5' } });
+});
+
+test('a value given back: to the shared file\'s and to the factory\'s, by its button, which names what then holds, and by a click on that value; the focus goes to the value in force, else to the group\'s first; the draft that is the saved text again goes', async () => {
+  await withSite(async (site) => {
+    const text = 'schema_version: 1\nextends: shared\nsteps:\n  implement:\n    model: my-model # ours\n    effort: low\n  claude_review:\n    effort: low\n';
+    await site.put(COMMON, text);
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    assert.deepEqual([partOfRow(page, IMPLEMENT_MODEL, 'back')!.textContent, partOfRow(page, IMPLEMENT_EFFORT, 'back')!.textContent], ['Use the shared value: Opus 5.6 [1m]', 'Use the shared value: high']);
+    partOfRow(page, IMPLEMENT_EFFORT, 'back')!.focus();
+    partOfRow(page, IMPLEMENT_EFFORT, 'back')!.click();
+    await form.settle();
+    assert.deepEqual([partOfRow(page, IMPLEMENT_EFFORT, 'back') === undefined, focused(page), onRail(page, IMPLEMENT_EFFORT)], [true,`fm:${IMPLEMENT_EFFORT}=high`, 'Effort high not saved']);
+    assert.deepEqual(barLines(page), ['Implement, Effort: low · set for this workspace → high · from the shared settings']);
+    // The value underneath, clicked, gives the own one back: no second line for it.
+    pickOf(page, IMPLEMENT_MODEL, 'claude-opus-5-6[1m]')!.click();
+    await form.settle();
+    select(page, 'claude_review');
+    assert.equal(partOfRow(page, 'steps.claude_review.effort', 'back')!.textContent, 'Use the factory\'s value: high');
+    pickOf(page, 'steps.claude_review.effort', 'high')!.click();
+    await form.settle();
+    assert.equal(valueOf(rows(page).Effort!), 'high · the factory\'s own (SF_REVIEW_EFFORT is not set)');
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.equal(await ownText(site), 'schema_version: 1\nextends: shared\n    # ours\n');
+
+    // A value that nothing gives: no button is pressed, and the focus goes to the first.
+    await site.put(undefined, 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    effort: low\n');
+    const other = await openForm(site, '#workflow/implement');
+    assert.equal(partOfRow(other.page, IMPLEMENT_EFFORT, 'back')!.textContent, 'Use the factory\'s value: Claude Code default');
+    partOfRow(other.page, IMPLEMENT_EFFORT, 'back')!.focus();
+    partOfRow(other.page, IMPLEMENT_EFFORT, 'back')!.click();
+    await other.settle();
+    assert.deepEqual([offered(other.page, IMPLEMENT_EFFORT), focused(other.page)], [['low', 'medium', 'high', 'xhigh', 'max'], `fm:${IMPLEMENT_EFFORT}=low`]);
+    assert.deepEqual(barLines(other.page), ['Implement, Effort: low · set for this workspace → Claude Code default']);
+    // Chosen again: the saved text, so the draft and its bar go.
+    pickOf(other.page, IMPLEMENT_EFFORT, 'low')!.click();
+    await other.settle();
+    assert.deepEqual([barShown(other.page), onRail(other.page, IMPLEMENT_EFFORT)], [false, 'Effort low only here']);
+  });
+});
+
+test('a typed name that is the value underneath gives the own one back, by Enter as by its button: the focus goes to the value in force, else to the group\'s first, also when the draft goes with it; where the person moved it meanwhile it stays', async () => {
+  await withSite(async (site) => {
+    const below = 'claude-opus-5-6[1m]';
+    const taken = async (form: Form, name: string, by: 'name' | 'use'): Promise<unknown[]> => {
+      const { page } = form;
+      type(page, IMPLEMENT_MODEL, name);
+      partOfRow(page, IMPLEMENT_MODEL, by)!.focus();
+      if (by === 'name') {
+        page.key('Enter');
+      } else {
+        partOfRow(page, IMPLEMENT_MODEL, by)!.click();
+      }
+      await form.settle();
+      return [focused(page), partOfRow(page, IMPLEMENT_MODEL, 'name')!.value, partOfRow(page, IMPLEMENT_MODEL, 'back') === undefined, barShown(page)];
+    };
+    for (const by of ['name', 'use'] as const) {
+      // The saved file has a value of its own: the draft is what takes it out.
+      await site.put(COMMON, `schema_version: 1\nextends: shared\nsteps:\n  implement:\n    model: my-model\n`);
+      assert.deepEqual(await taken(await openForm(site, '#workflow/implement'), below, by), [`fm:${IMPLEMENT_MODEL}=${below}`, '', true, true]);
+      // The draft alone has one: with it the draft goes, and the page is read again.
+      await site.put(COMMON);
+      const form = await openForm(site, '#workflow/implement');
+      assert.deepEqual(await taken(form, 'my-model', by), [by === 'name' ? `fm:${IMPLEMENT_MODEL}:name` : `fm:${IMPLEMENT_MODEL}=my-model`, '', false, true]);
+      assert.deepEqual(await taken(form, below, by), [`fm:${IMPLEMENT_MODEL}=${below}`, '', true, false]);
+    }
+    // A name underneath that is not shown has no button: the first one.
+    await site.put(file('classic', { steps: { implement: { model: 'a/b/c' } } }), 'schema_version: 1\nextends: shared\nsteps:\n  implement:\n    model: my-model\n');
+    const hidden = await openForm(site, '#workflow/implement');
+    assert.deepEqual([await taken(hidden, 'a/b/c', 'name'), offered(hidden.page, IMPLEMENT_MODEL)], [[`fm:${IMPLEMENT_MODEL}=my-model`, '', true, true], ['my-model']]);
+
+    await site.put(COMMON, 'schema_version: 1\nextends: shared\nsteps:\n  implement:\n    model: my-model\n');
+    const moved = await openForm(site, '#workflow/implement');
+    type(moved.page, IMPLEMENT_MODEL, below);
+    partOfRow(moved.page, IMPLEMENT_MODEL, 'name')!.focus();
+    moved.page.key('Enter');
+    await moved.page.flush();
+    named(moved.page, `rail:${IMPLEMENT_EFFORT}`)!.focus();
+    await moved.settle();
+    assert.deepEqual([focused(moved.page), onRail(moved.page, IMPLEMENT_MODEL)], [`rail:${IMPLEMENT_EFFORT}`, 'Model Opus 5.6 [1m] not saved']);
+  });
+});
+
+test('actions whose bindings the workspace\'s file changes or leaves out: on each engine the rail, the details, the pressed choices and the buttons that give back say what the step\'s launch takes there; a model named as an effort is a model', async () => {
+  const bindings = [
+    'bindings:', '  actions:', '    implement: {executor: claude, handler: implement}', '    fix: {executor: claude, handler: fix, settings: {model: SF_REVIEW_MODEL, effort: SF_REVIEW_EFFORT}}', '    mr_text: {executor: claude, handler: mr_text}',
+    '    claude_review: {executor: claude, handler: claude_review, settings: {model: SF_REVIEW_EFFORT}}', '    codex_gate: {executor: codex, handler: codex_gate}', '    design_review: {executor: claude, handler: design_review}', '',
+  ].join('\n');
+  const settings = { SF_MODEL: 'claude-opus-5-5', SF_REVIEW_MODEL: 'claude-sonnet-5-1', SF_REVIEW_EFFORT: 'high', SF_CODEX_MODEL: 'gpt-set', SF_CODEX_EFFORT: 'low' };
+  const by = (words: string, setting: string): string => `${words} · set for the whole factory (${setting})`;
+  const [OPUS, SONNET, HIGH] = [by('Opus 5.5', 'SF_MODEL'), by('Sonnet 5.1', 'SF_REVIEW_MODEL'), by('high', 'SF_REVIEW_EFFORT')];
+  const [CLAUDE, CODEX] = ['Claude Code default', 'Codex default'];
+  const expected = {
+    old: { implement: [OPUS, CLAUDE], fix: [OPUS, CLAUDE], mr_text: [OPUS, CLAUDE], claude_review: [SONNET, HIGH], codex_gate: [by('gpt-set', 'SF_CODEX_MODEL'), by('low', 'SF_CODEX_EFFORT')], design_review: [SONNET, HIGH] },
+    new: { implement: [CLAUDE, CLAUDE], fix: [SONNET, CLAUDE], mr_text: [CLAUDE, CLAUDE], claude_review: [CLAUDE, HIGH], codex_gate: [CODEX, by('low', 'SF_CODEX_EFFORT')], design_review: [SONNET, HIGH] },
+  };
+  for (const old of [true, false]) {
+    await withSite(async (site) => {
+      await site.put(undefined, `${HEAD}steps:\n  design_review:\n    enabled: true\n${bindings}`);
+      const form = await openForm(site);
+      const { page } = form;
+      const pressed = (at: string): string[] => offered(page, at).filter((name) => name.endsWith('*'));
+      for (const [id, [model, effort]] of Object.entries(expected[old ? 'old' : 'new']) as Array<[string, [string, string]]>) {
+        const shown = details(page, id);
+        const words = [model, effort].map((text) => text.split(' · ')[0]!);
+        assert.deepEqual([shown.Model, shown.Effort], [model, effort], id);
+        // On its row, its card or under Implement: the values beside the step's own name.
+        const facts = root(page).querySelectorAll('.wp-railcard .wp-facts').find((node) => node.parentNode!.querySelectorAll('button').find((button) => button.dataset.wfstep !== undefined)?.dataset.wfstep === id);
+        assert.equal(facts?.textContent,`Model ${words[0]}Effort ${words[1]}`, id);
+        assert.deepEqual(pressed(`steps.${id}.effort`), old || words[1] === CLAUDE ? [] : [`${words[1]}*`], id);
+      }
+      if (old) {
+        return;
+      }
+      const at = 'steps.claude_review.model';
+      const effort = 'steps.claude_review.effort';
+      select(page, 'claude_review');
+      assert.deepEqual([pressed(at), offered(page, at).includes('high')], [[], false]);
+      // The setting the action binds as its model gives an effort, which is no model of the launch's.
+      const back = 'Use the factory\'s value: Claude Code default';
+      type(page, at, 'high');
+      partOfRow(page, at, 'name')!.focus();
+      page.key('Enter');
+      await form.settle();
+      assert.deepEqual([noteOf(page, at), pressed(at), partOfRow(page, at, 'back')!.textContent, barLines(page)], ['', ['high*'], back, ['Claude review, Model: Claude Code default → high · set for this workspace']]);
+      named(page, 'save')!.click();
+      await form.settle();
+      const step = (name: string): Promise<WorkflowViewStep> => readOk(site).then((selection) => stepIn(selection, name));
+      assert.equal((await step('claude_review')).model, 'high');
+      // Another one, and high again: it is a choice of its own, not the value underneath.
+      for (const name of ['my-model', 'high']) {
+        type(page, at, name);
+        partOfRow(page, at, 'use')!.click();
+        await form.settle();
+        assert.deepEqual([pressed(at), partOfRow(page, at, 'back')!.textContent], [[`${name}*`], back]);
+      }
+      partOfRow(page, at, 'back')!.click();
+      await form.settle();
+      assert.deepEqual([onRail(page, at), valueOf(rows(page).Model!), pressed(at)], ['Model Claude Code default not saved', CLAUDE, []]);
+      // The effort that nothing binds: the launch's own setting holds underneath.
+      pickOf(page, effort, 'low')!.click();
+      await form.settle();
+      assert.equal(partOfRow(page, effort, 'back')!.textContent, 'Use the factory\'s value: high');
+      pickOf(page, effort, 'high')!.click();
+      await form.settle();
+      assert.deepEqual([partOfRow(page, effort, 'back') === undefined, valueOf(rows(page).Effort!), pressed(effort)], [true, HIGH, ['high*']]);
+      // An Implementer turn has none, whatever its action binds: high is a choice there.
+      select(page, 'fix');
+      pickOf(page, 'steps.fix.effort', 'high')!.click();
+      await form.settle();
+      assert.deepEqual([valueOf(rows(page).Effort!), partOfRow(page, 'steps.fix.effort', 'back')!.textContent], ['high · set for this workspace', back]);
+      named(page, 'save')!.click();
+      await form.settle();
+      assert.deepEqual([(await step('claude_review')).model, (await step('claude_review')).effort, (await step('fix')).effort], [null, null, 'high']);
+    }, { old, settings });
+  }
+});
+
+test('a null in the workspace\'s own file is its value:over a setting, over nothing and over the shared file the row says what holds, the rail "only here", and the button gives the null back; the bar says what the file asked for', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined, `${HEAD}steps:\n  implement:\n    model: null\n    effort: null # none\n`);
+    const { choices } = await readOk(site);
+    assert.deepEqual([IMPLEMENT_MODEL, IMPLEMENT_EFFORT, 'steps.fix.model', 'planning.task_check.claude.model'].map((at) => choices![at]!.own), [true, true, false, false]);
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    assert.deepEqual([onRail(page, IMPLEMENT_MODEL), onRail(page, IMPLEMENT_EFFORT)], ['Model Opus 5.5 only here', 'Effort Claude Code default only here']);
+    assert.deepEqual([valueOf(rows(page).Model!), valueOf(rows(page).Effort!)], ['Opus 5.5 · set for the whole factory (SF_MODEL)', 'Claude Code default']);
+    assert.deepEqual([partOfRow(page, IMPLEMENT_MODEL, 'back')!.textContent, partOfRow(page, IMPLEMENT_EFFORT, 'back')!.textContent], ['Use the factory\'s value: Opus 5.5', 'Use the factory\'s value: Claude Code default']);
+    partOfRow(page, IMPLEMENT_MODEL, 'back')!.click();
+    await form.settle();
+    assert.deepEqual([partOfRow(page, IMPLEMENT_MODEL, 'back') === undefined, onRail(page, IMPLEMENT_MODEL)], [true, 'Model Opus 5.5 not saved']);
+    const modelLine = 'Implement, Model: Opus 5.5 · set for the whole factory, as this workspace\'s file says → Opus 5.5 · set for the whole factory';
+    assert.deepEqual(barLines(page), [modelLine]);
+    partOfRow(page, IMPLEMENT_EFFORT, 'back')!.click();
+    await form.settle();
+    assert.deepEqual(barLines(page), [modelLine, 'Implement, Effort: Claude Code default, as this workspace\'s file says → Claude Code default']);
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.equal(await ownText(site), `${HEAD}    # none\n`);
+    assert.deepEqual([onRail(page, IMPLEMENT_MODEL), onRail(page, IMPLEMENT_EFFORT)], ['Model Opus 5.5', 'Effort Claude Code default']);
+
+    // Over the shared file's value the null has the setting's hold, and what it hides is what comes back.
+    await site.put(COMMON, 'schema_version: 1\nextends: shared\nsteps:\n  implement:\n    model: null\n');
+    const over = await openForm(site, '#workflow/implement');
+    assert.deepEqual([onRail(over.page, IMPLEMENT_MODEL), partOfRow(over.page, IMPLEMENT_MODEL, 'back')!.textContent], ['Model Opus 5.5 only here', 'Use the shared value: Opus 5.6 [1m]']);
+    partOfRow(over.page, IMPLEMENT_MODEL, 'back')!.click();
+    await over.settle();
+    assert.deepEqual(barLines(over.page), ['Implement, Model: Opus 5.5 · set for the whole factory, as this workspace\'s file says → Opus 5.6 [1m] · from the shared settings']);
+  }, { settings: { SF_MODEL: 'claude-opus-5-5' } });
+});
+
+test('names that are not shown are told apart without being said: one changed to another is a line of the bar and "not saved"; the one in force, also in quotes, is no choice; the original one and the one underneath leave nothing unsaved', async () => {
+  await withSite(async (site) => {
+    const HIDDEN = '<may be a path: not shown>';
+    const own = (model: string): string => `schema_version: 1\nextends: shared\nsteps:\n  implement:\n    model: ${model}\n`;
+    await site.put(file('classic', { steps: { implement: { model: 'x/y/z' } } }), own('a/b/c'));
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    const use = async (name: string): Promise<void> => {
+      type(page, IMPLEMENT_MODEL, name);
+      partOfRow(page, IMPLEMENT_MODEL, 'use')!.click();
+      await form.settle();
+    };
+    const changedLine = `Implement, Model: ${HIDDEN} · set for this workspace → another ${HIDDEN} · set for this workspace`;
+    await use('a/b/d');
+    assert.deepEqual([barLines(page), onRail(page, IMPLEMENT_MODEL), noteOf(page, IMPLEMENT_MODEL)], [[changedLine], `Model ${HIDDEN} only here, not saved`, '']);
+    await use('a/b/c');
+    assert.deepEqual([barShown(page), onRail(page, IMPLEMENT_MODEL)], [false,`Model ${HIDDEN} only here`]);
+    // The name underneath gives the own one back.
+    await use('x/y/z');
+    assert.deepEqual([barLines(page), onRail(page, IMPLEMENT_MODEL)], [[`Implement, Model: ${HIDDEN} · set for this workspace → ${HIDDEN} · from the shared settings`], `Model ${HIDDEN} not saved`]);
+    named(page, 'edit')!.click();
+    await form.settle();
+    assert.equal(source(page).value, 'schema_version: 1\nextends: shared\n');
+    // A change made in the editor counts as one made here.
+    source(page).value = own('a/b/e');
+    source(page).dispatch('input');
+    page.tick(300);
+    await form.settle();
+    named(page, 'steps')!.click();
+    assert.deepEqual(barLines(page), [changedLine]);
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.equal(await ownText(site), own('a/b/e'));
+
+    // In quotes in the file: typed again it is in force, and the quotes stay.
+    await site.put(undefined, `${HEAD}steps:\n  implement:\n    model: "a/b/c"\n`);
+    const quoted = await openForm(site, '#workflow/implement');
+    type(quoted.page, IMPLEMENT_MODEL, 'a/b/c');
+    partOfRow(quoted.page, IMPLEMENT_MODEL, 'use')!.click();
+    await quoted.settle();
+    assert.deepEqual([noteOf(quoted.page, IMPLEMENT_MODEL), barShown(quoted.page), onRail(quoted.page, IMPLEMENT_MODEL)], ['Not changed. This value is in force already.', false,`Model ${HIDDEN} only here`]);
+    // No answer of the workflow says the name, and its mark is no plain digest of it.
+    const answer = (await fetchRaw(new URL('api/workflows?workspace=app', site.dashboard.url))).body;
+    const { mark } = JSON.parse(answer).selection.choices[IMPLEMENT_MODEL];
+    assert.ok(typeof mark === 'string' && !answer.includes('a/b/c'));
+    assert.notEqual(mark, createHash('sha256').update('a/b/c').digest('base64url'));
+  });
+});
+
+test('a step, an added step, the plan check and the plan revision changed one after another and saved with one Save over the digest that was read; the file\'s comments and other lines are the same', async () => {
+  await withSite(async (site) => {
+    const text = [
+      '# app\'s own settings', 'schema_version: 1', 'extends: classic', 'planning:', '  task_check:', '    executor: both # both vendors', '    codex: {}', 'steps:', '  fix:', '    # cheaper', '    effort: "low" # was medium',
+      'insert_after:', '  - after: clean', '    step:', '      id: polish', '      executor: claude', '      action: simplify', '      effort: low', 'limits:', '  review_max_turns: 8', '',
+    ].join('\n').replace('    codex: {}\n', '');
+    await site.put(undefined, text);
+    const form = await openForm(site);
+    const { page } = form;
+    const digest = JSON.parse((await fetchRaw(new URL(OVERLAY_API, site.dashboard.url))).body).sha256 as string;
+    for (const [step, at, name] of [
+      ['fix', 'steps.fix.effort', 'high'], ['polish', 'steps.polish.effort', 'max'], ['plan:task_check', 'planning.task_check.codex.effort', 'xhigh'], ['plan:plan_revision', 'planning.plan_revision.effort', 'medium'],
+    ] as const) {
+      select(page, step);
+      pickOf(page, at, name)!.click();
+      await form.settle();
+      assert.ok(offered(page, at).includes(`${name}*`), at);
+    }
+    assert.deepEqual(barLines(page), [
+      'Plan check, Codex effort: Codex default → xhigh · set for this workspace', 'Plan revision, Codex effort: Codex default → medium · set for this workspace',
+      'Fix, Effort: low · set for this workspace → high · set for this workspace', 'Polish, Effort: low · set for this workspace → max · set for this workspace',
+    ]);
+    named(page, 'save')!.click();
+    const save = await form.next();
+    assert.equal(JSON.parse(save.body!).sha256, digest);
+    assert.deepEqual([barSays(page), barButtons(page), partOfRow(page, 'planning.plan_revision.effort', 'back')!.disabled], ['Saving…', ['Saving… (off)', 'Undo all (off)'], true]);
+    await form.pass(save);
+    await form.settle();
+    assert.equal(barSays(page), 'Saved workflows/app.yaml.');
+    assert.equal(page.requests.filter((request) => request.method === 'POST' && request.path === OVERLAY_API).length, 1);
+    assert.equal(await ownText(site), text.replace('"low" # was', 'high # was').replace('effort: low\nlimits', 'effort: max\nlimits')
+      .replace('    executor: both # both vendors\n', '    executor: both # both vendors\n    codex:\n      effort: xhigh\n  plan_revision:\n    effort: medium\n'));
+  });
+});
+
+test('a choice that is not taken says why beside its control, or named above another step\'s settings, and leaves the draft from before: a {…}, a file that cannot be read, one that no longer passes its checks, an answer that fails or never comes; meanwhile the controls are off', async () => {
+  await withSite(async (site) => {
+    const braces = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {effort: low}\n';
+    await site.put(undefined, braces);
+    const form = await openForm(site, '#workflow/fix');
+    const { page } = form;
+    const fix = 'steps.fix.effort';
+    pickOf(page, fix, 'high')!.click();
+    await form.settle();
+    const before = barLines(page);
+    assert.deepEqual(before, ['Fix, Effort: Claude Code default → high · set for this workspace']);
+
+    select(page, 'implement');
+    pickOf(page, IMPLEMENT_EFFORT, 'max')!.focus();
+    pickOf(page, IMPLEMENT_EFFORT, 'max')!.click();
+    assert.equal(noteOf(page, IMPLEMENT_EFFORT), 'Checking your choice…');
+    // Everything is off; the control that was used keeps the focus.
+    assert.deepEqual([pickOf(page, IMPLEMENT_EFFORT, 'high')!.disabled, pickOf(page, IMPLEMENT_EFFORT, 'max')!.getAttribute('aria-disabled'), focused(page), barButtons(page)],
+      [true, 'true', `fm:${IMPLEMENT_EFFORT}=max`, ['Save (off)', 'Undo all (off)']]);
+    const sent = page.requests.length;
+    pickOf(page, IMPLEMENT_EFFORT, 'max')!.click();
+    await page.flush();
+    assert.equal(page.requests.length, sent);
+    await form.settle();
+    const refused = 'Not changed. Change it in the YAML: line 4 holds several values at once.';
+    assert.deepEqual([noteOf(page, IMPLEMENT_EFFORT), barLines(page), focused(page), pickOf(page, IMPLEMENT_EFFORT, 'high')!.disabled], [refused, before, `fm:${IMPLEMENT_EFFORT}=max`, false]);
+
+    // Another step was selected before the answer: named above that step's settings, until the next.
+    pickOf(page, IMPLEMENT_EFFORT, 'max')!.click();
+    select(page, 'fix');
+    root(page).querySelector('.wf-inspector [data-wf="close"]')!.focus();
+    await form.settle();
+    assert.equal(settingsPart(page).querySelector('.fm-note')!.textContent, `Implement, Effort: ${refused}`);
+    assert.equal(focused(page), 'close');
+    select(page, 'commit');
+    assert.ok(settingsPart(page).querySelector('.fm-note') === null);
+
+    // The focus moved to a step's name before the answer stays on it, in the page as drawn then.
+    select(page, 'fix');
+    pickOf(page, fix, 'high')!.click();
+    pickOf(page, fix, 'max')!.click();
+    const nameOfStep = (): FakeElement => root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === 'commit')!;
+    select(page, 'commit');
+    const first = nameOfStep();
+    first.focus();
+    await form.settle();
+    assert.deepEqual([nameOfStep() === first, page.document.activeElement === nameOfStep()], [false, true]);
+    select(page, 'fix');
+    pickOf(page, fix, 'high')!.click();
+    await form.settle();
+    assert.deepEqual(barLines(page), before);
+
+    // An answer that fails, and one that never comes: the controls are on again.
+    select(page, 'fix');
+    for (const [end, reason] of [[(request: FetchRequest) => request.fail('cut'), 'cut'], [() => page.tick(60_000), 'no answer within 60 s']] as const) {
+      pickOf(page, fix, 'max')!.click();
+      end(await form.next());
+      await page.flush();
+      assert.deepEqual([noteOf(page, fix), pickOf(page, fix, 'low')!.disabled, barLines(page)], [`Not changed. The answer did not arrive (${reason}). Choose again.`, false, before]);
+    }
+
+    // Without a draft the file is read first.
+    const fresh = await openForm(site, '#workflow/fix');
+    pickOf(fresh.page, fix, 'high')!.click();
+    (await fresh.next()).fail('cut');
+    await fresh.page.flush();
+    assert.equal(noteOf(fresh.page, fix), 'Not changed. The workflow file could not be read (cut).');
+    await site.put(undefined, `${braces}nope: 1\n`);
+    pickOf(fresh.page, fix, 'high')!.click();
+    await fresh.settle();
+    assert.deepEqual([noteOf(fresh.page, fix), barShown(fresh.page)], ['Not changed. Unknown field.', false]);
+  });
+});
+
+test('an answer to a choice that comes after the page was left, after another workspace was chosen or after Edit was opened changes nothing; the page opened again shows the unsaved draft again, and so does its workspace chosen again', async () => {
+  await withSite(async (site) => {
+    await site.put(COMMON);
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    const pickWorkspace = (name: string): void => {
+      const select = root(page).querySelector('.dg-pick')!;
+      select.value = name;
+      select.dispatch('change');
+    };
+    for (const leave of [
+      () => root(page).querySelector('[data-back]')!.click(), () => pickWorkspace('beta'), () => named(page, 'edit')!.click(),
+    ]) {
+      pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+      const read = await form.next();
+      leave();
+      await form.pass(read);
+      await form.settle();
+      if (root(page).querySelector('textarea') !== null) {
+        assert.equal(source(page).value, 'schema_version: 1\nextends: shared\n');
+        named(page, 'cancel')!.click();
+      }
+      page.location.hash = '#board';
+      page.window.dispatch('hashchange');
+      page.location.hash = '#workflow/implement';
+      page.window.dispatch('hashchange');
+      await form.settle();
+      pickWorkspace('app');
+      await form.settle();
+      select(page, 'implement');
+      assert.deepEqual([barShown(page), onRail(page, IMPLEMENT_EFFORT), pickOf(page, IMPLEMENT_EFFORT, 'low')!.disabled], [false, 'Effort high', false]);
+    }
+
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    const lines = barLines(page);
+    assert.equal(lines.length, 1);
+    // Left and opened again: the file's values without controls until the draft's check passed.
+    root(page).querySelector('[data-back]')!.click();
+    page.location.hash = '#workflow/implement';
+    page.window.dispatch('hashchange');
+    await form.pass(await form.next());
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), pickOf(page, IMPLEMENT_EFFORT, 'low') === undefined, barSays(page), barLines(page)], ['Effort high', true,'Checking the draft…', []]);
+    await form.settle();
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), barLines(page), barButtons(page)], ['Effort low only here, not saved', lines, ['Save', 'Undo all']]);
+    pickWorkspace('beta');
+    await form.settle();
+    assert.equal(barShown(page), false);
+    pickWorkspace('app');
+    await form.settle();
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), barLines(page)], ['Effort low only here, not saved', lines]);
+  }, { others: ['beta'] });
+});
+
+test('a file that changed before Save, and a Save without an answer: the draft is kept, Save waits, and Reload in place of Undo all reads the file again at its second click', async () => {
+  await withSite(async (site) => {
+    await site.put(COMMON);
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    const reload = async (): Promise<void> => {
+      assert.deepEqual(barButtons(page), ['Save (off)', 'Reload']);
+      named(page, 'reload')!.click();
+      assert.deepEqual(barButtons(page), ['Save (off)', 'Click again to discard']);
+      named(page, 'reload')!.click();
+      await form.settle();
+      assert.equal(barShown(page), false);
+    };
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    const theirs = 'schema_version: 1\nextends: shared\nsteps:\n  implement:\n    effort: max\n';
+    await site.put(COMMON, theirs);
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.equal(barSays(page), 'The file changed since it was read; your draft is kept. Reload reads the file again and discards the draft.');
+    assert.deepEqual([barLines(page).length, onRail(page, IMPLEMENT_EFFORT), await ownText(site)], [1, 'Effort low only here, not saved', theirs]);
+    await reload();
+    assert.equal(onRail(page, IMPLEMENT_EFFORT), 'Effort max only here');
+
+    // The one change taken back after a conflict: nothing unsaved is left, so the page is read again,
+    // scrolled as it was, with the focus on the value in force.
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    await site.put(COMMON, theirs.replace('max', 'medium'));
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.deepEqual(barButtons(page), ['Save (off)', 'Reload']);
+    const takeBack = async (): Promise<void> => {
+      root(page).querySelector('.form2')!.scrollTop = 240;
+      root(page).querySelector('.wf-inspector')!.scrollTop = 90;
+      pickOf(page, IMPLEMENT_EFFORT, 'max')!.click();
+      await form.pass(await form.next());
+      // While it is read the steps stay, their controls off, and so does the focus.
+      assert.deepEqual([focused(page), noteOf(page, IMPLEMENT_EFFORT), pickOf(page, IMPLEMENT_EFFORT, 'low')!.disabled], [`fm:${IMPLEMENT_EFFORT}=max`, 'Checking your choice…', true]);
+      await form.settle();
+      assert.deepEqual([barShown(page), onRail(page, IMPLEMENT_EFFORT)], [false, 'Effort medium only here']);
+      assert.deepEqual([root(page).querySelector('.form2')!.scrollTop, root(page).querySelector('.wf-inspector')!.scrollTop], [240, 90]);
+    };
+    await takeBack();
+    assert.equal(focused(page), `fm:${IMPLEMENT_EFFORT}=max`);
+    // Where the person moved the focus while the page was read, it stays.
+    pickOf(page, IMPLEMENT_EFFORT, 'max')!.click();
+    await form.settle();
+    await site.put(COMMON, theirs);
+    named(page, 'save')!.click();
+    await form.settle();
+    await site.put(COMMON, theirs.replace('max', 'medium'));
+    root(page).querySelector('.form2')!.scrollTop = 0;
+    pickOf(page, IMPLEMENT_EFFORT, 'medium')!.click();
+    await form.pass(await form.next());
+    named(page, 'workspace')!.focus();
+    await form.settle();
+    assert.deepEqual([barShown(page), focused(page)], [false, 'workspace']);
+
+    // A read that fails takes the steps away and says so; the focus then waits on Back.
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    await site.put(COMMON, theirs);
+    named(page, 'save')!.click();
+    await form.settle();
+    pickOf(page, IMPLEMENT_EFFORT, 'medium')!.click();
+    await form.pass(await form.next());
+    (await form.next()).fail('cut');
+    await page.flush();
+    assert.deepEqual([root(page).querySelector('.wf-body')!.textContent, focused(page), barShown(page)], ['The workflow could not be read (cut).Retry', 'back', false]);
+    named(page, 'retry')!.click();
+    await form.settle();
+    select(page, 'implement');
+
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    named(page, 'save')!.click();
+    (await form.next()).fail('cut');
+    await page.flush();
+    assert.equal(barSays(page), 'The answer did not arrive (cut): the file may or may not be saved. Reload to read it before saving again.');
+    await reload();
+    assert.equal(onRail(page, IMPLEMENT_EFFORT), 'Effort max only here');
+  });
+});
+
+test('the last change taken back after a Save that was refused, and the page\'s read then never answers: after the time limit the page says so, nothing is off, and Retry shows the file as it is', async () => {
+  await withSite(async (site) => {
+    await site.put(COMMON);
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    await site.put(COMMON, `${HEAD}steps:\n  implement:\n    effort: max\n`);
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.deepEqual(barButtons(page), ['Save (off)', 'Reload']);
+    pickOf(page, IMPLEMENT_EFFORT, 'high')!.click();
+    await form.pass(await form.next());
+    const stalled = await form.next();
+    assert.deepEqual([stalled.method, stalled.path.startsWith('api/workflows'), noteOf(page, IMPLEMENT_EFFORT)], ['GET', true, 'Checking your choice…']);
+    page.tick(60_000);
+    await page.flush();
+    const says = 'The workflow could not be read (no answer within 60 s).Retry';
+    assert.deepEqual([root(page).querySelector('.wf-body')!.textContent, focused(page), barShown(page)], [says, 'back', false]);
+    // Its answer after all is late: it changes nothing.
+    await form.pass(stalled);
+    assert.equal(root(page).querySelector('.wf-body')!.textContent, says);
+    named(page, 'retry')!.click();
+    await form.settle();
+    select(page, 'implement');
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), pickOf(page, IMPLEMENT_EFFORT, 'low')!.disabled], ['Effort max only here', false]);
+
+    // The editor's own read has the same limit, and then its buttons.
+    named(page, 'edit')!.click();
+    await form.next();
+    page.tick(60_000);
+    await page.flush();
+    assert.ok(root(page).querySelector('.we')!.textContent.startsWith('The workflow file could not be read (no answer within 60 s).'));
+    named(page, 'reload')!.click();
+    await form.settle();
+    assert.deepEqual([source(page).value, status(page)], [`${HEAD}steps:\n  implement:\n    effort: max\n`, 'The draft passes its checks.']);
+  });
+});
+
+test('the file changed while the page was away, and the draft\'s last change taken back without a Save: the page shows the file as it is, not the text the draft began with; a draft kept instead still meets the changed file at Save', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined, effort('high'));
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    // Chosen, then the file changed by someone else while another page showed.
+    const away = async (level: string): Promise<void> => {
+      pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+      await form.settle();
+      root(page).querySelector('[data-back]')!.click();
+      await site.put(undefined, effort(level));
+      page.location.hash = '#workflow/implement';
+      page.window.dispatch('hashchange');
+      await form.settle();
+      assert.deepEqual(barLines(page), [`Implement, Effort: ${level} · set for this workspace → low · set for this workspace`]);
+    };
+    const shows = (level: string): void => assert.deepEqual(
+      [barShown(page), onRail(page, IMPLEMENT_EFFORT), valueOf(rows(page).Effort!), offered(page, IMPLEMENT_EFFORT).filter((name) => name.endsWith('*'))],
+      [false,`Effort ${level} only here`, `${level} · set for this workspace`, [`${level}*`]],
+    );
+    await away('medium');
+    pickOf(page, IMPLEMENT_EFFORT, 'high')!.click();
+    await form.settle();
+    shows('medium');
+
+    await away('max');
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.deepEqual([barButtons(page), await ownText(site)], [['Save (off)', 'Reload'], effort('max')]);
+    pickOf(page, IMPLEMENT_EFFORT, 'medium')!.click();
+    await form.settle();
+    shows('max');
+
+    // The file changed while the steps stayed open: they show it too.
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    await site.put(undefined, effort('xhigh'));
+    pickOf(page, IMPLEMENT_EFFORT, 'max')!.click();
+    await form.settle();
+    shows('xhigh');
+  });
+});
+
+test('the draft\'s original text typed again in Edit after the page read a changed file: the bar compares the next change with the file as last read, Save still meets the changed file; so does a draft without changes, and one whose workspace was chosen again; an answer from before a Save does not count', async () => {
+  await withSite(async (site) => {
+    const theirs = effort('medium');
+    const line = (from: string, to: string): string => `Implement, Effort: ${from} · set for this workspace → ${to} · set for this workspace`;
+    await site.put(undefined, effort('high'));
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    const reopen = async (): Promise<void> => {
+      page.location.hash = '#workflow/implement';
+      page.window.dispatch('hashchange');
+      await form.settle();
+    };
+    const pickWorkspace = (name: string): void => {
+      const pick = root(page).querySelector('.dg-pick')!;
+      pick.value = name;
+      pick.dispatch('change');
+    };
+    const write = async (text: string): Promise<void> => {
+      source(page).value = text;
+      source(page).dispatch('input');
+      page.tick(300);
+      await form.settle();
+      assert.equal(named(page, 'steps')!.disabled, false);
+    };
+    const edit = async (): Promise<void> => {
+      named(page, 'edit')!.click();
+      await form.settle();
+    };
+    // The bar after "max" was typed; Save is refused, and Reload brings the page back to "high".
+    const compared = async (): Promise<void> => {
+      await write(effort('max'));
+      named(page, 'steps')!.click();
+      assert.deepEqual([barLines(page), onRail(page, IMPLEMENT_EFFORT)], [[line('medium', 'max')], 'Effort max only here, not saved']);
+      named(page, 'save')!.click();
+      await form.settle();
+      assert.deepEqual([barButtons(page), barLines(page), await ownText(site)], [['Save (off)', 'Reload'], [line('medium', 'max')], theirs]);
+      await site.put(undefined, effort('high'));
+      named(page, 'reload')!.click();
+      named(page, 'reload')!.click();
+      await form.settle();
+      assert.deepEqual([barShown(page), onRail(page, IMPLEMENT_EFFORT)], [false, 'Effort high only here']);
+    };
+
+    // A choice, the file changed while the page was away, and the original text typed again.
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    root(page).querySelector('[data-back]')!.click();
+    await site.put(undefined, theirs);
+    await reopen();
+    await edit();
+    await write(effort('high'));
+    await compared();
+
+    // The page left with the editor open on a draft without changes.
+    await edit();
+    root(page).querySelector('[data-back]')!.click();
+    await site.put(undefined, theirs);
+    await reopen();
+    await edit();
+    assert.equal(source(page).value, effort('high'));
+    await compared();
+
+    // Another workspace and the first one again, the editor open all the time.
+    await edit();
+    pickWorkspace('beta');
+    await form.settle();
+    await site.put(undefined, theirs);
+    pickWorkspace('app');
+    await form.settle();
+    assert.equal(source(page).value, effort('high'));
+    await compared();
+
+    // The same while a Save is under way: the page's read from before it answers after it.
+    await edit();
+    await write(effort('low'));
+    named(page, 'save')!.click();
+    const save = await form.next();
+    pickWorkspace('beta');
+    await form.settle();
+    pickWorkspace('app');
+    await form.pass(await form.next());
+    const read = await form.next();
+    assert.deepEqual([save.method, read.method, read.path], ['POST', 'GET', 'api/workflows?workspace=app']);
+    const before = await fetchRaw(new URL(read.path, site.dashboard.url));
+    await form.pass(save);
+    read.respond(before.status, before.body);
+    await form.settle();
+    await write(effort('max'));
+    named(page, 'steps')!.click();
+    assert.deepEqual([barLines(page), await ownText(site)], [[line('low', 'max')], effort('low')]);
+  }, { others: ['beta'] });
+});
+
+test('the bar compares with the file as last read, whoever read it: a choice that found its value in the file already, the editor\'s Reload before an older read of the page answers, and the editor\'s first check, answered after the person began to type', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined, effort('high'));
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    const write = (text: string): void => {
+      source(page).value = text;
+      source(page).dispatch('input');
+    };
+    // "max" typed over a file that says medium, and all of it dropped again.
+    const compared = async (): Promise<void> => {
+      write(effort('max'));
+      page.tick(300);
+      await form.settle();
+      named(page, 'steps')!.click();
+      assert.deepEqual(barLines(page), ['Implement, Effort: medium · set for this workspace → max · set for this workspace']);
+      await site.put(undefined, effort('high'));
+      named(page, 'cancel')!.click();
+      named(page, 'cancel')!.click();
+      await form.settle();
+      assert.deepEqual([barShown(page), onRail(page, IMPLEMENT_EFFORT)], [false, 'Effort high only here']);
+    };
+
+    // The editor left with a draft without changes; then the choice reads the changed file.
+    named(page, 'edit')!.click();
+    await form.settle();
+    root(page).querySelector('[data-back]')!.click();
+    page.location.hash = '#workflow/implement';
+    page.window.dispatch('hashchange');
+    await form.settle();
+    await site.put(undefined, effort('medium'));
+    pickOf(page, IMPLEMENT_EFFORT, 'medium')!.click();
+    await form.settle();
+    assert.deepEqual([barShown(page), onRail(page, IMPLEMENT_EFFORT)], [false, 'Effort medium only here']);
+    named(page, 'edit')!.click();
+    await form.settle();
+    assert.equal(source(page).value, effort('medium'));
+    await compared();
+
+    // The page's read of the workspace chosen again answers last, with the file from before.
+    named(page, 'edit')!.click();
+    await form.settle();
+    const pick = root(page).querySelector('.dg-pick')!;
+    pick.value = 'app';
+    pick.dispatch('change');
+    const read = await form.next();
+    assert.deepEqual([read.method, read.path], ['GET', 'api/workflows?workspace=app']);
+    const before = await fetchRaw(new URL(read.path, site.dashboard.url));
+    await site.put(undefined, effort('medium'));
+    named(page, 'reload')!.click();
+    await form.settle();
+    read.respond(before.status, before.body);
+    await form.settle();
+    assert.equal(source(page).value, effort('medium'));
+    await compared();
+
+    // Typed before the check of the text as read answered.
+    await site.put(undefined, effort('medium'));
+    named(page, 'edit')!.click();
+    await form.pass(await form.next());
+    const check = await form.next();
+    assert.equal(check.method, 'POST');
+    write(effort('low'));
+    await form.pass(check);
+    await compared();
+  });
+});
+
+test('the check of the text as read, answered after a later one: the bar and the rail compare with it at once, in the steps and in the editor\'s preview; the newer draft\'s check, the focus and the scroll stay', async () => {
+  await withSite(async (site) => {
+    const line = (from: string): string => `Implement, Effort: ${from} · set for this workspace → max · set for this workspace`;
+    await site.put(undefined, effort('high'));
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    // The page has read "high" and the editor reads "medium", whose check waits; the text typed over it
+    // passes its own first.
+    await site.put(undefined, effort('medium'));
+    const typedFirst = async (level: string): Promise<FetchRequest> => {
+      named(page, 'edit')!.click();
+      await form.pass(await form.next());
+      const check = await form.next();
+      assert.deepEqual([check.method, JSON.parse(check.body!)], ['POST', { content: effort('medium') }]);
+      source(page).value = effort(level);
+      source(page).dispatch('input');
+      page.tick(300);
+      await form.settle();
+      assert.equal(status(page), 'The draft passes its checks; it is not saved yet.');
+      return check;
+    };
+    const scrolled = (): number[] => ['.form2', '.wf-inspector'].map((part) => root(page).querySelector(part)!.scrollTop);
+    const scroll = (): void => {
+      root(page).querySelector('.form2')!.scrollTop = 240;
+      root(page).querySelector('.wf-inspector')!.scrollTop = 90;
+    };
+
+    const inSteps = await typedFirst('max');
+    named(page, 'steps')!.click();
+    assert.deepEqual(barLines(page), [line('high')]);
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.focus();
+    scroll();
+    const asked = page.requests.length;
+    await form.pass(inSteps);
+    assert.deepEqual([barLines(page), barSays(page), barButtons(page)], [[line('medium')], 'The draft passes its checks; it is not saved yet.', ['Save', 'Undo all']]);
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), focused(page), scrolled(), page.requests.length], ['Effort max only here, not saved', `fm:${IMPLEMENT_EFFORT}=low`, [240, 90], asked]);
+    assert.deepEqual(offered(page, IMPLEMENT_EFFORT).filter((name) => name.endsWith('*')), ['max*']);
+
+    // The page reads "high" again, and so does the draft typed in the editor.
+    await site.put(undefined, effort('high'));
+    named(page, 'cancel')!.click();
+    named(page, 'cancel')!.click();
+    await form.settle();
+    await site.put(undefined, effort('medium'));
+    const inEditor = await typedFirst('high');
+    assert.equal(onRail(page, IMPLEMENT_EFFORT), 'Effort high only here');
+    const step = (): FakeElement => root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === 'fix')!;
+    step().focus();
+    scroll();
+    await form.pass(inEditor);
+    assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), status(page), source(page).value], ['Effort high only here, not saved', 'The draft passes its checks; it is not saved yet.', effort('high')]);
+    assert.deepEqual([page.document.activeElement === step(), scrolled()], [true, [240, 90]]);
+  });
+});
+
+test('typed in the editor while a Save is under way: the Save\'s text, digest and values are the saved ones, but only a draft that is that text says it is saved; the newer one says it is not, in the editor and in the bar, and a second Save takes it', async () => {
+  await withSite(async (site) => {
+    const unsaved = 'The draft passes its checks; it is not saved yet.';
+    await site.put(undefined, effort('high'));
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    const write = (text: string): void => {
+      source(page).value = text;
+      source(page).dispatch('input');
+    };
+    const checked = async (): Promise<void> => {
+      page.tick(300);
+      await form.settle();
+    };
+    const saving = async (level: string): Promise<FetchRequest> => {
+      write(effort(level));
+      await checked();
+      named(page, 'save')!.click();
+      const save = await form.next();
+      assert.deepEqual([save.path, status(page)], [OVERLAY_API, 'Saving…']);
+      return save;
+    };
+    // The bar after "Back to the steps", and its Save.
+    const compared = async (from: string, to: string): Promise<void> => {
+      assert.equal(status(page), unsaved);
+      named(page, 'steps')!.click();
+      assert.deepEqual([barLines(page), barSays(page), barButtons(page)], [[`Implement, Effort: ${from} · set for this workspace → ${to} · set for this workspace`], unsaved, ['Save', 'Undo all']]);
+      assert.equal(await ownText(site), effort(from));
+      named(page, 'save')!.click();
+      await form.settle();
+      assert.deepEqual([barSays(page), barButtons(page), await ownText(site)], ['Saved workflows/app.yaml.', [], effort(to)]);
+    };
+    named(page, 'edit')!.click();
+    await form.settle();
+
+    // The Save answers before the newer text is checked.
+    const first = await saving('low');
+    write(effort('max'));
+    await form.pass(first);
+    assert.equal(status(page), 'Checking the draft…');
+    await checked();
+    await compared('low', 'max');
+
+    // The newer text passes its check before the Save answers.
+    named(page, 'edit')!.click();
+    await form.settle();
+    const second = await saving('medium');
+    write(effort('xhigh'));
+    await checked();
+    assert.equal(status(page), 'Saving…');
+    await form.pass(second);
+    await compared('medium', 'xhigh');
+
+    // Typed and taken back meanwhile: the draft is the saved text.
+    named(page, 'edit')!.click();
+    await form.settle();
+    const third = await saving('low');
+    write(effort('max'));
+    write(effort('low'));
+    await form.pass(third);
+    await checked();
+    assert.deepEqual([status(page), named(page, 'save')!.disabled, await ownText(site)], ['Saved workflows/app.yaml.', true, effort('low')]);
+  });
+});
+
+test('the page left and opened again while a Save is under way: the controls wait for its answer, which takes no choice away; a text typed meanwhile is checked and said as it is; a check that fails beside the Save does not hide that it is saved', async () => {
+  await withSite(async (site) => {
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    const reopen = async (): Promise<void> => {
+      root(page).querySelector('[data-back]')!.click();
+      page.location.hash = '#workflow/implement';
+      page.window.dispatch('hashchange');
+      await form.settle();
+    };
+    const write = (text: string): void => {
+      source(page).value = text;
+      source(page).dispatch('input');
+      page.tick(300);
+    };
+    const save = async (): Promise<FetchRequest> => {
+      named(page, 'save')!.click();
+      const request = await form.next();
+      assert.equal(request.path, OVERLAY_API);
+      return request;
+    };
+
+    // The first file: the starter saved as it is, so the draft has no unsaved change meanwhile.
+    named(page, 'edit')!.click();
+    await form.settle();
+    const first = await save();
+    await reopen();
+    assert.equal(pickOf(page, IMPLEMENT_EFFORT, 'low')!.disabled, true);
+    const asked = page.requests.length;
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await page.flush();
+    assert.equal(page.requests.length, asked);
+    await form.pass(first);
+    await form.settle();
+    assert.deepEqual([barSays(page), await ownText(site)], ['Saved workflows/app.yaml.', HEAD]);
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.equal(await ownText(site), effort('low'));
+
+    // The text from before typed again during a Save, and the page left before its check answers.
+    named(page, 'edit')!.click();
+    await form.settle();
+    write(effort('max'));
+    await form.settle();
+    const second = await save();
+    write(effort('low'));
+    await form.next();
+    await reopen();
+    assert.equal(pickOf(page, IMPLEMENT_EFFORT, 'xhigh')!.disabled, true);
+    await form.pass(second);
+    await form.settle();
+    assert.deepEqual([barLines(page), barSays(page), barButtons(page), await ownText(site)], [
+      ['Implement, Effort: max · set for this workspace → low · set for this workspace'], 'The draft passes its checks; it is not saved yet.', ['Save', 'Undo all'], effort('max'),
+    ]);
+
+    // Saved from the steps, Edit opened meanwhile; its check fails before the Save answers, or after.
+    for (const [level, checkFirst] of [['low', true], ['max', false]] as const) {
+      if (!checkFirst) {
+        named(page, 'steps')!.click();
+        await form.settle();
+        pickOf(page, IMPLEMENT_EFFORT, level)!.click();
+        await form.settle();
+      }
+      const third = await save();
+      named(page, 'edit')!.click();
+      const check = await form.next();
+      assert.equal(check.path, `${OVERLAY_API}/validate`);
+      if (checkFirst) {
+        check.fail('cut');
+        await page.flush();
+      }
+      await form.pass(third);
+      if (!checkFirst) {
+        check.fail('cut');
+        await page.flush();
+      }
+      assert.deepEqual([status(page), onRail(page, IMPLEMENT_EFFORT), await ownText(site)], ['Saved workflows/app.yaml.', `Effort ${level} only here`, effort(level)]);
+    }
+  });
+});
+
+test('the shared file changed while a draft waits: once the page is read again the bar names the draft\'s change alone, not the other file\'s', async () => {
+  await withSite(async (site) => {
+    await site.put(COMMON);
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    const line = 'Implement, Effort: high · from the shared settings → low · set for this workspace';
+    assert.deepEqual(barLines(page), [line]);
+    await site.put(COMMON.replace('claude-opus-5-6[1m]', 'claude-opus-5-5'));
+    root(page).querySelector('[data-back]')!.click();
+    page.location.hash = '#workflow/implement';
+    page.window.dispatch('hashchange');
+    await form.settle();
+    assert.deepEqual([barLines(page), onRail(page, IMPLEMENT_MODEL), onRail(page, IMPLEMENT_EFFORT)], [[line], 'Model Opus 5.5', 'Effort low only here, not saved']);
+  });
+});
+
+test('one draft, two views: Edit shows the form\'s text, its preview without controls and what runs beside Save; "Back to the steps" keeps the draft and is off while it fails its checks; with nothing unsaved it closes the editor', async () => {
+  await withSite(async (site) => {
+    await site.put(COMMON);
+    const form = await openForm(site, '#workflow/implement');
+    const { page } = form;
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    named(page, 'edit')!.click();
+    await form.settle();
+    const text = 'schema_version: 1\nextends: shared\nsteps:\n  implement:\n    effort: low\n';
+    assert.deepEqual([source(page).value, root(page).querySelectorAll('.fm').length, barShown(page), root(page).querySelector('.we-runs')!.textContent], [text, 0, false, RUNS]);
+    // The rail's values lead to their rows here too.
+    named(page, `rail:${IMPLEMENT_EFFORT}`)!.click();
+    assert.equal(focused(page), `row:${IMPLEMENT_EFFORT}`);
+
+    source(page).value = `${text}nope: 1\n`;
+    source(page).dispatch('input');
+    assert.equal(named(page, 'steps')!.disabled, true);
+    page.tick(300);
+    await form.settle();
+    assert.equal(named(page, 'steps')!.disabled, true);
+    source(page).value = text.replace('low', 'max');
+    source(page).dispatch('input');
+    page.tick(300);
+    await form.settle();
+    named(page, 'steps')!.click();
+    assert.deepEqual([root(page).querySelector('textarea') === null, barLines(page), focused(page)], [true,['Implement, Effort: high · from the shared settings → max · set for this workspace'], 'edit']);
+    pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
+    await form.settle();
+    assert.deepEqual(barLines(page), ['Implement, Effort: high · from the shared settings → low · set for this workspace']);
+
+    named(page, 'edit')!.click();
+    await form.settle();
+    named(page, 'save')!.click();
+    await form.settle();
+    named(page, 'steps')!.click();
+    await form.settle();
+    assert.deepEqual([root(page).querySelector('textarea') === null, barShown(page), onRail(page, IMPLEMENT_EFFORT), await ownText(site)], [true, false, 'Effort low only here', text]);
+  });
+});
+
+test('a workspace on the old engine: its steps show the factory\'s settings on the rail, as text, and in the details, without controls, whatever the file says, with the sentence at both places; the plan check and the plan revision keep their values and controls', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined, file('classic', { steps: { implement: { model: 'own', effort: 'low' } }, planning: { task_check: { claude: { effort: 'low' } }, plan_revision: { enabled: true, rounds: 2 } } }));
+    const { page, settle } = await openForm(site, '#workflow/implement');
+    const sentence = 'This workspace runs on the old engine: its steps take the factory\'s settings. Values chosen here for a step count once it runs on the new one.';
+    assert.deepEqual([root(page).querySelector('.wp-railcard .wp-engine')!.textContent, settingsPart(page).querySelector('.wp-engine')!.textContent], [sentence, sentence]);
+    assert.deepEqual([onRail(page, IMPLEMENT_MODEL), root(page).querySelector('[data-wfrow="implement"] .wp-facts')!.textContent], [undefined, 'Model Opus 5.5Effort Claude Code default']);
+    assert.deepEqual([valueOf(rows(page).Model!), valueOf(rows(page).Effort!), root(page).querySelectorAll('.fm').length], ['Opus 5.5 · set for the whole factory (SF_MODEL)', 'Claude Code default', 0]);
+    select(page, 'plan:task_check');
+    assert.ok(settingsPart(page).querySelector('.wp-engine') === null);
+    assert.deepEqual([onRail(page, 'planning.task_check.claude.effort'), offered(page, 'planning.task_check.claude.effort')], ['Claude effort low only here', ['low*', 'medium', 'high', 'xhigh', 'max']]);
+    select(page, 'plan:plan_revision');
+    pickOf(page, 'planning.plan_revision.effort', 'high')!.click();
+    await settle();
+    const planned = 'Plan revision, Codex effort: Codex default → high · set for this workspace';
+    assert.deepEqual(barLines(page), [planned]);
+    // A step's model changed in the editor: as the rail, the bar does not say that jobs take it.
+    named(page, 'edit')!.click();
+    await settle();
+    const text = source(page).value;
+    source(page).value = text.replace('model: own', 'model: other');
+    assert.notEqual(source(page).value, text);
+    source(page).dispatch('input');
+    page.tick(300);
+    await settle();
+    named(page, 'steps')!.click();
+    assert.deepEqual([barLines(page), barButtons(page)], [[planned], ['Save', 'Undo all']]);
+  }, { old: true, settings: { SF_MODEL: 'claude-opus-5-5' } });
+});
+
+test('a workspace on the old engine whose saved file is not valid, repaired in Edit: the preview and the steps show the factory\'s settings with the sentence, the bar lists no step\'s value; so does a draft from before the file broke', async () => {
+  await withSite(async (site) => {
+    const steps = 'steps:\n  implement:\n    model: own\n    effort: low\n';
+    const facts = (page: Page): string => root(page).querySelector('[data-wfrow="implement"] .wp-facts')!.textContent;
+    const old = (page: Page): unknown[] => {
+      select(page, 'implement');
+      return [root(page).querySelector('.wp-railcard .wp-engine') !== null, settingsPart(page).querySelector('.wp-engine') !== null, facts(page), valueOf(rows(page).Model!), root(page).querySelectorAll('.fm').length];
+    };
+    const FACTORY = [true, true, 'Model Opus 5.5Effort Claude Code default', 'Opus 5.5 · set for the whole factory (SF_MODEL)', 0];
+    const write = async (form: Form, text: string): Promise<void> => {
+      source(form.page).value = text;
+      source(form.page).dispatch('input');
+      form.page.tick(300);
+      await form.settle();
+    };
+    await site.put(undefined, `${HEAD}${steps}nope: 1\n`);
+    const form = await openForm(site);
+    const { page } = form;
+    assert.ok(root(page).querySelector('.wf-body')!.textContent.includes('The workflow does not pass its checks.'));
+    named(page, 'edit')!.click();
+    await form.settle();
+    await write(form, `${HEAD}${steps}`);
+    assert.deepEqual(old(page), FACTORY);
+    named(page, 'steps')!.click();
+    assert.deepEqual([old(page), barLines(page), barButtons(page)], [FACTORY, [], ['Save', 'Undo all']]);
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.deepEqual([old(page), barSays(page), await ownText(site)], [FACTORY, 'Saved workflows/app.yaml.', `${HEAD}${steps}`]);
+
+    // The old values are known here: the planning's line alone.
+    named(page, 'edit')!.click();
+    await form.settle();
+    await write(form, `${HEAD}${steps.replace('own', 'other')}planning:\n  plan_revision:\n    effort: high\n`);
+    named(page, 'steps')!.click();
+    const planned = ['Plan revision, Codex effort: Codex default → high · set for this workspace'];
+    assert.deepEqual(barLines(page), planned);
+    root(page).querySelector('[data-back]')!.click();
+    await site.put(undefined, `${HEAD}nope: 1\n`);
+    page.location.hash = '#workflow';
+    page.window.dispatch('hashchange');
+    await form.settle();
+    assert.deepEqual([old(page), barLines(page)], [FACTORY, planned]);
+  }, { old: true, settings: { SF_MODEL: 'claude-opus-5-5' } });
+});
+
+test('Design review offers its effort alone and says why; where its model is chosen the skills\' row says so too; everybody sees the values, the controls only who can edit', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined, file('classic', { steps: { design_review: { enabled: true } } }));
+    const form = await openForm(site, '#workflow/design_review');
+    const { page } = form;
+    const effort = 'steps.design_review.effort';
+    assert.deepEqual([rows(page).Model!.textContent, rows(page).Model!.querySelectorAll('button').length], ['Claude Code default (SF_REVIEW_MODEL is not set)This step always takes the factory\'s model.', 0]);
+    assert.deepEqual([onRail(page, 'steps.design_review.model'), onRail(page, effort), offered(page, effort).length], [undefined, 'Effort high', 5]);
+    pickOf(page, effort, 'low')!.focus();
+    pickOf(page, effort, 'low')!.click();
+    await form.settle();
+    assert.deepEqual([focused(page), onRail(page, effort)], [`fm:${effort}=low`, 'Effort low only here, not saved']);
+    select(page, 'claude_review');
+    assert.ok(rows(page).Skills!.textContent.endsWith('Skills are chosen in the YAML, step by step.'));
+  });
+});
+
+test('the address of one step: #workflow/<step> and #workflow/plan:<id> open the page with that step\'s details and leave #workflow; a step the workflow lacks selects nothing; a job of a workspace named workflow keeps its address', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined);
+    const heading = (page: Page): string => root(page).querySelector('.wf-inspector h3')!.textContent;
+    for (const [hash, title] of [['#workflow/implement', 'Implement'], ['#workflow/plan:task_check', 'Plan check'], ['#workflow/unknown', 'Where you act'], ['#workflow/fix-login', 'Where you act']] as const) {
+      const { page } = await openForm(site, hash);
+      assert.deepEqual([root(page).hidden, page.location.hash, heading(page), page.pushed], [false, '#workflow', title, []], hash);
+    }
+    const row = (ticket: string) => ({
+      workspace: 'workflow', ticket, branch: ticket, base: 'main', state: 'working', iteration: 1, mr_attempts: 0, updated_at: '2026-11-05T10:00:00.000Z', created_at: '2026-11-05T10:00:00.000Z',
+      error: null, prepared_commit: null, worktree: `/wt/${ticket}`, fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 0, undeclared: 0, deleted: 0, title: ticket, cost_usd: null, review: null, review_ended_at: null,
+      gate: null, now: null, tool_calls: 0, stop: null,
+    });
+    for (const ticket of ['SF-1', 'fix-login']) {
+      const page = await openPage(`#workflow/${ticket}`, [row('SF-1'), row('fix-login')]);
+      assert.deepEqual([root(page).hidden, page.$('job').hidden, page.location.hash], [true, false, `#workflow/${ticket}`], ticket);
+    }
+  });
+});
+
+test('a step that only the unsaved draft has: its address, and the page opened again while it was selected, wait for the draft\'s check and then open its details; a step chosen meanwhile, or a closed panel, stays; one the draft lacks too selects nothing', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined, HEAD);
+    const form = await openForm(site);
+    const { page } = form;
+    const heading = (): string => root(page).querySelector('.wf-inspector h3')!.textContent;
+    const reopen = async (hash: string): Promise<FetchRequest> => {
+      root(page).querySelector('[data-back]')!.click();
+      page.location.hash = hash;
+      page.window.dispatch('hashchange');
+      await form.pass(await form.next());
+      assert.deepEqual([heading(), barSays(page)], ['Where you act', 'Checking the draft…'], hash);
+      return form.next();
+    };
+    named(page, 'edit')!.click();
+    await form.settle();
+    source(page).value = `${HEAD}insert_after:\n  - after: clean\n    step:\n      id: polish\n      executor: claude\n      action: simplify\n`;
+    source(page).dispatch('input');
+    page.tick(300);
+    await form.settle();
+    named(page, 'steps')!.click();
+
+    await form.pass(await reopen('#workflow/polish'));
+    const name = (): FakeElement => root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === 'polish')!;
+    assert.deepEqual([heading(), name().getAttribute('aria-pressed'), name().scrolledIntoView, page.location.hash], ['Polish', 'true', 1, '#workflow']);
+    // Opened again without a step's address: the selected one comes back the same way.
+    await form.pass(await reopen('#workflow'));
+    assert.equal(heading(), 'Polish');
+
+    let check = await reopen('#workflow/polish');
+    select(page, 'fix');
+    await form.pass(check);
+    assert.equal(heading(), 'Fix');
+    check = await reopen('#workflow/unknown');
+    await form.pass(check);
+    assert.equal(heading(), 'Where you act');
+    check = await reopen('#workflow/polish');
+    check.fail('cut');
+    await page.flush();
+    assert.deepEqual([heading(), barSays(page)], ['Where you act', 'The draft could not be checked (cut).']);
+
+    // A step both have is open at once, and closed before the answer it stays closed.
+    root(page).querySelector('[data-back]')!.click();
+    page.location.hash = '#workflow/implement';
+    page.window.dispatch('hashchange');
+    await form.pass(await form.next());
+    assert.equal(heading(), 'Implement');
+    root(page).querySelector('.wf-inspector [data-wf="close"]')!.click();
+    await form.settle();
+    assert.equal(heading(), 'Where you act');
+
+    // A Save under way when the page was left, answered before the check: its answer decides.
+    named(page, 'save')!.click();
+    const save = await form.next();
+    root(page).querySelector('[data-back]')!.click();
+    page.location.hash = '#workflow/polish';
+    page.window.dispatch('hashchange');
+    await form.pass(await form.next());
+    check = await form.next();
+    assert.equal(heading(), 'Where you act');
+    await form.pass(save);
+    assert.deepEqual([heading(), barSays(page)], ['Polish', 'Saved workflows/app.yaml.']);
+    await form.pass(check);
+    assert.deepEqual([heading(), barSays(page)], ['Polish', 'Saved workflows/app.yaml.']);
+  });
+});
+
+test('the editor open while another workspace is chosen: its preview waits for the page\'s read of that workspace, so it never shows the engine of the one before; a read that fails says so, and Retry brings the preview', async () => {
+  await withSite(async (site) => {
+    // app runs on the new engine, beta on the old one; both files say the same.
+    const text = `${HEAD}steps:\n  implement:\n    effort: low\n`;
+    await site.put(undefined, text);
+    await writeFile(site.path('beta'), text);
+    const form = await openForm(site);
+    const { page } = form;
+    named(page, 'edit')!.click();
+    await form.settle();
+    const preview = (): string => root(page).querySelector('.we-panes')!.textContent;
+    const facts = (): string | undefined => root(page).querySelector('[data-wfrow="implement"] .wp-facts')?.textContent;
+    const engine = (): boolean => root(page).querySelector('.wp-railcard .wp-engine') !== null;
+    // The workspace chosen, and its draft's check answered before the page's read, which is returned.
+    const choose = async (name: string, drafted: boolean): Promise<FetchRequest> => {
+      const pick = root(page).querySelector('.dg-pick')!;
+      pick.value = name;
+      pick.dispatch('change');
+      const first = await form.next();
+      const read = await form.next();
+      assert.ok(read.path.startsWith('api/workflows?'), read.path);
+      await form.pass(first);
+      if (!drafted) {
+        await form.pass(await form.next());
+      }
+      assert.deepEqual([status(page), preview(), facts()], ['The draft passes its checks.', 'The workflow preview appears once the workspace\'s settings are read.', undefined], name);
+      return read;
+    };
+    assert.deepEqual([facts(), engine()], ['Model Claude Code defaultEffort low only here', false]);
+    await form.pass(await choose('beta', false));
+    assert.deepEqual([facts(), engine(), onRail(page, IMPLEMENT_EFFORT)], ['Model Claude Code defaultEffort Claude Code default', true, undefined]);
+    await form.pass(await choose('app', true));
+    assert.deepEqual([facts(), engine()], ['Model Claude Code defaultEffort low only here', false]);
+
+    (await choose('beta', true)).fail('cut');
+    await page.flush();
+    assert.deepEqual([preview(), facts()], ['The workspace\'s settings could not be read (cut). The preview needs them.Retry', undefined]);
+    named(page, 'retry')!.click();
+    await form.settle();
+    assert.deepEqual([facts(), engine(), source(page).value], ['Model Claude Code defaultEffort Claude Code default', true, text]);
+  }, { others: ['beta'] });
 });
 
 test('the effective workflow and its sources are the same in Preview, after Save and on the page', async () => {

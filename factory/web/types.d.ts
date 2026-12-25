@@ -1540,8 +1540,10 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // skills_from: whether its skills are its own list or its role's, null when its launch uses none;
 // skills_in: as model_in, for its own list; overlay_paths: what a workspace overlay may set on it;
 // action_settings: each field of the action with the setting it reads, its value in the selection's
-// settings. skills_from, skills_in and action_settings are absent in an older projection, such as the
-// one a dashboard capture serves from the installed factory).
+// settings; launch_settings: the settings an agent step's launch takes its model and effort from on
+// each engine where no file states them, null for the agent's own default and for any other step.
+// skills_from, skills_in, action_settings and launch_settings are absent in an older projection, such
+// as the one a dashboard capture serves from the installed factory).
 interface WorkflowViewStep {
   type: 'step';
   id: string;
@@ -1555,6 +1557,7 @@ interface WorkflowViewStep {
   action: string;
   action_handler: string | null;
   action_settings?: Array<{ field: string; setting: string }>;
+  launch_settings?: Record<'classic' | 'workflow', { model: string | null; effort: string | null }> | null;
   model: string | null;
   model_from: WorkflowViewSource;
   model_in: 'shared' | 'overlay' | null;
@@ -1710,7 +1713,11 @@ interface WorkflowViewPlanning {
 // The selected workspace's workflow: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
 // flow in depth-first child order, the flow's own group first; planning: null without one;
 // settings: the settings referenced, with their values and sources; overlay and shared: whether the
-// workspace's own file and the shared settings file take part).
+// workspace's own file and the shared settings file take part; choices: each model and effort the
+// form can set, by its place in the workspace's file, with the agent that takes it, whether that file
+// states it (a null too) and what holds without that file; mark and below_mark: what tells a model's
+// name that is not shown, the one that holds and below's, from another such name; choices is absent
+// from an older server).
 type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
@@ -1718,17 +1725,22 @@ type WorkflowViewSelection =
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
+    choices?: Record<string, { agent: 'claude' | 'codex'; own: boolean; below: WorkflowViewPolicyValue; mark?: string; below_mark?: string }>;
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
 // The payload: src/dashboard-workflow.ts WorkflowViewPayload (can_edit_overlay: the editor's routes
 // answer on this listener; codex_defaults: what Codex's config.toml gives, each value with the
 // profile it comes from, null for the top level or no value; absent without a valid selection and
-// from an older server).
+// from an older server; form: the workspace's engine, the model names in use and the effort levels,
+// each under its agent, absent as codex_defaults; engine: the engine alone, with an invalid selection
+// only, for a draft that repairs the file).
 interface WorkflowViewPayload {
   workspaces: string[];
   selection: WorkflowViewSelection | null;
   can_edit_overlay: boolean;
+  form?: { engine: 'classic' | 'workflow'; models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] } };
+  engine?: 'classic' | 'workflow';
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 }
 
@@ -1750,9 +1762,10 @@ interface WorkflowOverlayDiagnostic {
   column?: number;
 }
 
-// Preview's result, POST .../workflow-overlay/validate: src/workflow-overlay.ts OverlayPreview.
+// Preview's result, POST .../workflow-overlay/validate: src/workflow-overlay.ts OverlayPreview
+// (content: the changed text, for a draft sent with a change).
 type WorkflowOverlayPreview =
-  | { valid: true; projection: Extract<WorkflowViewSelection, { state: 'ok' }> }
+  | { valid: true; projection: Extract<WorkflowViewSelection, { state: 'ok' }>; content?: string }
   | { valid: false; diagnostic: WorkflowOverlayDiagnostic };
 
 // Save's result, POST .../workflow-overlay: src/workflow-overlay.ts OverlaySaved.

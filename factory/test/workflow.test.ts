@@ -1072,6 +1072,8 @@ test('the Workflow page\'s steps (SF-416): what an overlay may set by the execut
   const agent = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate'];
   assert.deepEqual(paths('implement'), agent.map((field) => `steps.implement.${field}`));
   assert.deepEqual(paths('simplify'), [...agent, 'enabled'].map((field) => `steps.simplify.${field}`));
+  // Design review's launch takes no model: only null there, as on a step that is no agent's.
+  assert.deepEqual(paths('design_review'), [...agent, 'enabled'].map((field) => `steps.design_review.${field}${field === 'model' ? ' (null only)' : ''}`));
   // A command step: the agent's list with model and effort null only, session fresh only and escalate false only, then command, lock and ports.
   const limited = (id: string, fields: string[]): string[] => fields.map((field) => `steps.${id}.${field}${{ model: ' (null only)', effort: ' (null only)', session: ' (fresh only)', escalate: ' (false only)' }[field] ?? ''}`);
   assert.deepEqual(paths('tests'), limited('tests', [...agent, 'command', 'lock', 'ports']));

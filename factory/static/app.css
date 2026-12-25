@@ -1076,7 +1076,10 @@ pre.raw.doc .heading { font-weight: 700; }
 .wf-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 16px; align-items: start; min-width: 0; }
 @media (max-width: 980px) { .wf-main { grid-template-columns: minmax(0, 1fr); } }
 .wf-left { display: grid; gap: 12px; min-width: 0; }
-.wf-inspector { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; min-width: 0; font-size: 13.5px; }
+/* The sticky panel is never higher than what scrolls beside it, also while the bar takes a part of
+   the page (cqh leaves out that part's padding of 40px). */
+#workflow .form2 { container-type: size; }
+.wf-inspector { position: sticky; top: 12px; max-height: calc(100cqh + 16px); overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; min-width: 0; font-size: 13.5px; }
 @media (max-width: 980px) { .wf-inspector { position: static; max-height: none; } }
 .wf-inspector h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
 .wf-inspector p { margin: 6px 0 0; }
@@ -1137,9 +1140,16 @@ pre.raw.doc .heading { font-weight: 700; }
 .wp-off > .wp-title .wp-name, .wp-off > .wp-does, .wp-card.wp-off { opacity: .65; }
 .wp-when { color: var(--muted); font-size: 12.5px; }
 .wp-does { margin: 2px 0 0; max-width: 72ch; }
-.wp-facts { display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 4px; color: var(--muted); font-size: 12.5px; }
-.wp-fact { min-width: 0; overflow-wrap: anywhere; }
+.wp-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-top: 4px; color: var(--muted); font-size: 12.5px; }
+.wp-fact { min-width: 0; overflow-wrap: anywhere; margin-right: 8px; }
 .wp-facts b { color: var(--fg); }
+/* A value that leads to its row in the details (workflow-settings.js), .wp-here: the workspace's own. */
+.wp-value { min-width: 0; max-width: 100%; padding: 1px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); color: var(--muted); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.wp-value.wp-here { border-color: var(--accent); background: var(--selected); }
+.wp-value:hover { border-color: var(--accent); }
+.wp-mark { color: var(--accent); }
+.wp-engine { font-size: 13px; }
+.wp-band > .wp-engine { margin: 8px 0 0; padding-left: calc(var(--wp-x) + 22px); max-width: calc(72ch + var(--wp-x) + 22px); }
 .wp-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 8px; max-width: 760px; }
 .wp-card { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--wp-c); border-radius: var(--radius-sm); padding: 6px 10px; min-width: 0; }
 .wp-cardhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
@@ -1175,7 +1185,7 @@ pre.raw.doc .heading { font-weight: 700; }
 .wp-pill { position: relative; background: var(--bar); color: var(--bar-fg); border-radius: 999px; padding: 2px 12px; font: 600 12.5px var(--sans); }
 .wp-gatenote { position: relative; background: var(--panel); color: var(--muted); font-size: 12.5px; padding: 0 8px; }
 /* The overlay's editor (workflow-editor.js): the source and its diff side by side, the status with
-   Save, Reload and Cancel, then the draft's panes as the page draws them. */
+   its buttons, then the draft's panes as the page draws them. */
 .we { display: grid; gap: 12px; min-width: 0; }
 .we-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; min-width: 0; }
 @media (max-width: 980px) { .we-top { grid-template-columns: minmax(0, 1fr); } }
@@ -1187,7 +1197,31 @@ pre.raw.doc .heading { font-weight: 700; }
 .we-status { margin: 0; flex: 1 1 20em; overflow-wrap: anywhere; }
 .we-status.we-ok { color: var(--add); }
 .we-status.we-warn { color: var(--warn); }
-.we-actions { display: flex; gap: 8px; }
+.we-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.we-runs { margin: 0; flex-basis: 100%; }
+/* The form (workflow-form.js): the controls under a value's row, a line kept free for what became of
+   the last choice, and the bar under the part that scrolls. */
+.fm { display: grid; justify-items: start; gap: 6px; margin-top: 4px; min-width: 0; }
+.wf-inspector .fm p { margin: 0; }
+.fm .seg2 { flex-wrap: wrap; max-width: 100%; }
+.fm-names { display: grid; gap: 4px; justify-self: stretch; }
+.fm-names .fm-pick { padding: 3px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); text-align: left; font-size: 12.5px; overflow-wrap: anywhere; cursor: pointer; }
+.fm-names .fm-pick:hover { border-color: var(--accent); }
+.fm-names .fm-pick code { color: var(--muted); font-size: 11.5px; }
+.fm-names .fm-pick.on { background: var(--fg); border-color: var(--fg); color: var(--bg); }
+.fm-names .fm-pick.on code { color: inherit; }
+.fm-typed { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; justify-self: stretch; }
+.fm-other { display: grid; gap: 2px; flex: 1 1 150px; min-width: 0; color: var(--muted); font-size: 12px; }
+.fm-other input { width: 100%; height: 26px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: var(--fg); font: 12px var(--mono); }
+.fm .fm-back { height: auto; min-height: 26px; max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.fm :is(button, input):is(:disabled, [aria-disabled="true"]) { opacity: .5; cursor: not-allowed; }
+.wf-inspector .fm-note { min-height: 1.5em; font-size: 12px; overflow-wrap: anywhere; }
+.fm-bar { font-size: 13px; }
+.fm-bar p { margin: 0; overflow-wrap: anywhere; }
+.fm-bar .fm-title { font-weight: 600; }
+.fm-changes { margin: 0; padding-left: 18px; max-height: 7.5em; overflow-y: auto; overflow-wrap: anywhere; }
+.fm-status.we-ok { color: var(--add); }
+.fm-status.we-warn { color: var(--warn); }
 .st-body { max-width: 1440px; margin: 0 auto; display: grid; gap: 18px; min-width: 0; }
 .st-sec { display: grid; gap: 10px; min-width: 0; }
 .st-sec > h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
@@ -1482,7 +1516,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 /* A phone: one list, the top bar scrolls away, the header's whole title and full-width switch, the
    Stream's time and actor above the text, the composer's full-width box, Changes stacked. */
 @media (max-width: 767px) {
-  #job, #ticket, #digest, #settings, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  #job, #ticket, #digest, #workflow, #settings, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
   .kbd { display: none; }
   .cols { flex-direction: column; align-items: stretch; }
   .col, .col.empty { flex: 0 0 auto; }
@@ -1510,6 +1544,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 @media (max-width: 767px), (hover: none) {
   .btn, .btn.small, :is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn { min-height: 44px; min-width: 44px; height: auto; white-space: normal; max-width: 100%; }
   .switch button, .seg2 button { display: inline-flex; align-items: center; min-height: 44px; }
+  .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input { min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"] { min-height: 44px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }

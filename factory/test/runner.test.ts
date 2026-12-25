@@ -16,6 +16,7 @@ import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { verifiedScreenshots } from '../src/dashboard-screenshots.js';
 import { DECISIONS_FILE } from '../src/decision-records.js';
+import { iterationLimitMessage } from '../src/execution/turns.js';
 import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import type { EngineSelector } from '../src/execution/workflow-dispatch.js';
 import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
@@ -1475,11 +1476,11 @@ test('the workflow engine over IPC: a Fix round stopped at the round limit throu
   const stopRow = rows.findLast((row) => row.to === 'needs_human');
   assert.ok(stopRow !== undefined && (stopRow.results ?? []).length > 0, JSON.stringify(stopRow));
   assert.equal(job.workflow_decision?.startsWith('join:'), true);
-  // The classic round asked for a Fix; the workflow stopped it at review_fix's cap (used once).
+  // The classic round asked for a Fix; the workflow stopped it at review_fix's cap (its counter holds the one round without progress).
   const checkpoint = await checkpointIn(jobs.dir('app', 'L-1'));
   const last = checkpoint.decisions.last!.decision;
   assert.deepEqual([last.kind, last.kind === 'needs_human' ? last.reason.code : undefined, checkpoint.counters.edgeUses[0]], ['needs_human', 'edge_cap', 1]);
-  assert.equal(job.error!.message, 'The reviews sent this job 1 Fix round, the most it gets.\nThe findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.');
+  assert.deepEqual([job.error!.message, job.stalled_fixes, job.least_open], [iterationLimitMessage(1, 1, { open: 2, raised: 1, reopened: 0, progress: false, least: 1 }, 2), 1, 1]);
 });
 
 test('the workflow engine over IPC: a classic round stop (the gate failed) is the join\'s result: every planned reviewer settles needs_human, the stop keeps its classic code, review_fix untouched', async () => {

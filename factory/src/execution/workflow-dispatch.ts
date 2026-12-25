@@ -116,10 +116,12 @@ export interface ClassicStop {
   // MR preparation's: the target commit Clean selected (StepOutcome.target), which its carried checks are proved for.
   target?: string;
   // What the classic step writes before its own stop (a Fix round's ledger): run before a stop's
-  // state change, never when the classic continuation runs.
-  beforeStop?: () => Promise<void>;
-  // A failed check's bound message (the test or e2e step's failedMessage): the stop of its Fix
-  // edge's cap (tests_fix, e2e_fix) carries it with tests_failed or e2e_failed.
+  // state change, never when the classic continuation runs. It gives what that write counts for in the
+  // job (the round's judgeRound counts), which the stop is classified on and written with.
+  beforeStop?: () => Promise<Pick<Job, 'stalled_fixes' | 'least_open'>>;
+  // The message of the step's own limit, for the stop at its Fix edge's cap: a failed check's (the test
+  // or e2e step's failedMessage, with tests_failed or e2e_failed), a review round's at the limit of
+  // rounds without progress (iterationLimitMessage).
   failedMessage?: string;
   // The action handlers the classic continuation runs next (a Fix turn, the review round's reviewers,
   // Clean, MR preparation's children, the commit, the hand-over): a step the evaluator selects that is
@@ -156,8 +158,9 @@ const REVIEW_LIMIT_GOES_ON = 'The findings of the last round stay open. Go on gi
 
 // What a decision's stop publishes, by its reason (the Task's table): classic: the classic pair the
 // step that ended would have stopped with (TurnsPart's idle, the review round, the Simplify offer,
-// the check's and the delivery's settlement); failedMessage: the test or e2e step's bound message,
-// for the cap of tests_fix or e2e_fix.
+// the check's and the delivery's settlement); failedMessage: the step's own message for the cap of its
+// Fix edge (ClassicStop). review_fix's cap without one: a number the workflow gives it, which counts
+// every Fix round, or a stop recovery publishes with nothing but the checkpoint.
 export function workflowStop(reason: StopReason, at: string, classic?: ClassicPair, failedMessage?: string): WorkflowStop {
   switch (reason.code) {
     case 'result_mismatch':
@@ -174,7 +177,7 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
         : stopOf({ code: 'workflow_human_step', message: 'The workflow is waiting for your decision.' }, 'other');
     case 'edge_cap': {
       if (reason.edgeId === 'review_fix') {
-        return stopOf({ code: 'iteration_limit', message: `The reviews sent this job ${reason.cap} Fix ${rounds(reason.cap)}, the most it gets.\n${REVIEW_LIMIT_GOES_ON}` }, 'iteration_limit');
+        return stopOf({ code: 'iteration_limit', message: failedMessage ?? `The reviews sent this job ${reason.cap} Fix ${rounds(reason.cap)}, the most it gets.\n${REVIEW_LIMIT_GOES_ON}` }, 'iteration_limit');
       }
       const limit = `Workflow edge ${reason.edgeId} reached limit ${reason.cap}.`;
       if (reason.edgeId === 'tests_fix' || reason.edgeId === 'e2e_fix') {
@@ -184,8 +187,7 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
       return stopOf({ code: 'workflow_edge_cap', message: limit }, 'other');
     }
     case 'iteration_cap': {
-      // The workflow's own limit counts every edge that goes back, the review's join the rounds
-      // without progress, so the text names no kind of round.
+      // The limit of the whole job counts every edge that goes back, so the text names no kind of round.
       const limit = `This job reached its limit of ${reason.cap} ${rounds(reason.cap)}.`;
       return stopOf({ code: 'iteration_limit', message: reason.edgeId === 'review_fix' ? `${limit}\n${REVIEW_LIMIT_GOES_ON}` : limit }, 'iteration_limit');
     }

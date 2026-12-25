@@ -2583,6 +2583,8 @@ function reviewRoute(page: Page): Array<string | undefined> {
   const part = root(page).querySelectorAll('.wf-inspector .wf-part').find((node) => node.querySelector('h4')!.textContent === 'By itself')!;
   return [on, part.querySelectorAll('li').map((node) => node.textContent).find((line) => line.startsWith('Findings go back to Fix, up to') && !line.endsWith('up to 1 round.'))];
 }
+// Its words in both places: the cap counts the rounds without progress alone.
+const returns = (rounds: number): string[] => ['', '.'].map((end) => `Findings go back to Fix, up to ${rounds} rounds without progress${end}`);
 
 test('the limits of a step are those its next job gets: the shared file\'s 300 at Implement, Fix and the MR text, the workspace\'s own over it, with the rounds of the route; a draft typed in YAML shows its number beside the text and in Steps', async () => {
   await withSite(async (site) => {
@@ -2599,7 +2601,7 @@ test('the limits of a step are those its next job gets: the shared file\'s 300 a
     const form = await openForm(site, '#workflow/implement');
     const own = { ...turns, 'Turn limit': '150 · set for this workspace' };
     assert.deepEqual([limitRows(form.page, 'implement'), limitRows(form.page, 'fix')], [own, { ...own, 'Rounds without progress': '2 · set for this workspace' }]);
-    assert.deepEqual(reviewRoute(form.page), ['Findings go back to Fix, up to 2 rounds', 'Findings go back to Fix, up to 2 rounds.']);
+    assert.deepEqual(reviewRoute(form.page), returns(2));
     // The draft's number, before it is saved: beside the text on a line of the step, then in Steps.
     named(form.page, 'yaml')!.click();
     await form.settle();
@@ -2609,7 +2611,7 @@ test('the limits of a step are those its next job gets: the shared file\'s 300 a
     named(form.page, 'steps')!.click();
     assert.equal(limitRows(form.page, 'implement')['Turn limit'], '420 · set for this workspace');
     assert.equal(limitRows(form.page, 'fix')['Rounds without progress'], '4 · from the shared settings');
-    assert.deepEqual(reviewRoute(form.page), ['Findings go back to Fix, up to 4 rounds', 'Findings go back to Fix, up to 4 rounds.']);
+    assert.deepEqual(reviewRoute(form.page), returns(4));
   }, { settings: { SF_MAX_TURNS: '80', SF_REVIEW_MAX_TURNS: '45' } });
 });
 
@@ -2623,7 +2625,7 @@ test('the limits on the old engine: the settings\' numbers in the rows and in th
       turns, turns, { ...turns, 'Rounds without progress': '6 · set for the whole factory (SF_MAX_ITERATIONS)' }, { 'Turn limit': '60 · the factory\'s own (SF_REVIEW_MAX_TURNS is not set)' },
       { 'Token budget': '5,000,000 tokens for every started 2,000 changed lines · the factory\'s own (SF_GATE_MAX_TOKENS is not set)', 'Rounds without progress': '5 · the factory\'s own (SF_GATE_MAX_ROUNDS is not set)' },
     ]);
-    assert.deepEqual(reviewRoute(page), ['Findings go back to Fix, up to 6 rounds', 'Findings go back to Fix, up to 6 rounds.']);
+    assert.deepEqual(reviewRoute(page), returns(6));
   }, { old: true, settings: { SF_MAX_TURNS: '80', SF_MAX_ITERATIONS: '6' } });
 });
 
@@ -2642,7 +2644,7 @@ test('the limits under All workspaces: the shared file\'s, set for all workspace
       const form = await openForm(site, '#workflow/_shared');
       const { page } = form;
       assert.deepEqual([limitRows(page, 'implement'), limitRows(page, 'fix')], [{ 'Turn limit': turns, ...continues }, { 'Turn limit': turns, ...continues, 'Rounds without progress': rounds }]);
-      assert.deepEqual(reviewRoute(page), [`Findings go back to Fix, up to ${count} rounds`, `Findings go back to Fix, up to ${count} rounds.`]);
+      assert.deepEqual(reviewRoute(page), returns(count));
       if (old) { // the draft once, with app on the new engine
         return;
       }

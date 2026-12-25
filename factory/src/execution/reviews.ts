@@ -37,7 +37,7 @@ import { stockLaunch } from './workflow-stock-launch.js';
 import { publishBudgetStop, publishRefusedRound, settleDetached, settleParkedRound } from './workflow-budget.js';
 import { BudgetRefusal } from '../workflow-checkpoint-budget.js';
 import type { SavedRound } from './workflow-dispute-settlement.js';
-import { fixCounts } from './workflow-settled-round.js';
+import { fixCounts, judgeRound } from './workflow-settled-round.js';
 import { runSimplifyAttempt } from './simplify-step.js';
 // A reviewer's end in a round, or its guarded launch's hold.
 // refused: its launch the budget's final admission refused (workflow-stock-launch.ts): the round publishes that stop.
@@ -60,7 +60,7 @@ import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { reviewAttemptInput } from './review-attempt-input.js';
 import { denialScope, reviewRedactor, sessionDenials } from './review-denials.js';
-import { launchModel, reviewRules, simplifyOn, stepOff } from './workflow-step-model.js';
+import { launchModel, reviewLimits, reviewRules, simplifyOn, stepOff } from './workflow-step-model.js';
 import {
   type ClaudeSettings, hasEvent, publishGateEnd, publishReviewEnd, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip,
 } from './review-result-hooks.js';
@@ -262,11 +262,13 @@ export class ReviewsPart {
       return;
     }
     const note = { results: await recordReviewRound(this.#roundDeps, job, round, outcome), iterationResults };
+    // A Fix's round, judged against the limit of rounds without progress it started with: TurnsPart.fix counts the same.
+    const judged = outcome.kind === 'fix' ? judgeRound(job, outcome.progress, (limit.limits ?? await reviewLimits(this.#holdPorts, job)).stalled_review_rounds) : undefined;
     // A workflow job's gate (workflow-dispatch-steps.ts): the round's join decides; false: it stopped the job. gateHeld: the budget held the Codex gate, which never ran.
-    const gate = async (status: 'pass' | 'findings' | 'needs_human', classic?: { code: string; message: string }): Promise<boolean> => (await this.#settings.steps?.gate(job, 'review', { status, ...(place === 'budget' ? { gateHeld: true as const } : {}) }, {
+    const gate = async (status: 'pass' | 'findings' | 'needs_human', classic?: { code: string; message: string }): Promise<boolean> => (await this.#settings.steps?.gate(job, 'review', { status, ...(place === 'budget' ? { gateHeld: true as const } : {}), ...(judged !== undefined ? { stalled: judged.uses } : {}) }, {
       ...(classic !== undefined ? { classic } : {}), note, expect: status === 'findings' ? ['fix'] : ['clean'],
-      // A workflow stop of a Fix round keeps the round's ledger, as a classic stop does.
-      ...(outcome.kind === 'fix' ? { beforeStop: () => this.#store.jobs.writeLedger(job.workspace, job.ticket, outcome.ledger) } : {}),
+      // A workflow stop of a Fix round keeps the round's ledger and counts, as a classic stop does.
+      ...(outcome.kind === 'fix' && judged !== undefined ? { failedMessage: judged.message, beforeStop: () => this.#store.jobs.writeLedger(job.workspace, job.ticket, outcome.ledger).then(() => judged.counts) } : {}),
     }))?.go !== false;
     if (outcome.kind === 'fix' && !(await gate('findings'))) {
       return;

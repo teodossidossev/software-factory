@@ -475,7 +475,7 @@ test('workflow client (SF-416): the classic routes: only the automatic returns, 
   // The command edges (the user's answers) and the forward simplify_failed draw nothing: no "no round limit" anywhere.
   assert.deepEqual(labels(page), [
     ['plan_revision', '↺ Back to Plan check, up to 2 rounds'],
-    ['review_fix', '↺ Findings go back to Fix, up to 8 rounds'],
+    ['review_fix', '↺ Findings go back to Fix, up to 8 rounds without progress'],
     ['tests_fix e2e_fix', '↺ A failure goes back to Fix, up to 2 rounds each'],
     // The triage's capped route keeps the generic route words.
     ['last_review_triage_fix', '↺ Findings go back to Fix, up to 1 round'],
@@ -507,6 +507,13 @@ test('workflow client (SF-416): the classic routes: only the automatic returns, 
   const other = await openWorkflow(split);
   assert.deepEqual(labels(other).slice(-3, -1), [['tests_fix', '↺ A failure goes back to Fix, up to 2 rounds'], ['e2e_fix', '↺ A failure goes back to Fix, up to 1 round']]);
   assert.deepEqual([pieces(other, 'tests_fix')[0]![2], pieces(other, 'e2e_fix')[0]![2]], ['1', '2']);
+  // The review's return counts the rounds without progress only under its setting; a number of the workflow's own counts every round. Two returns that share the setting: "each" last.
+  const reviewReturns = async (...edges: Array<Partial<Classic['transitions'][number]>>): Promise<Array<[string, string]>> => labels(await openWorkflow({
+    ...selection, transitions: selection.transitions.flatMap((item) => (item.id === 'review_fix' ? edges.map((given) => ({ ...item, ...given })) : [item])),
+  })).filter(([routes]) => routes.startsWith('review_fix'));
+  assert.deepEqual(await reviewReturns({ cap: 8, resolved_cap: 8 }), [['review_fix', '↺ Findings go back to Fix, up to 8 rounds']]);
+  assert.deepEqual(await reviewReturns({ resolved_cap: 1 }), [['review_fix', '↺ Findings go back to Fix, up to 1 round without progress']]);
+  assert.deepEqual(await reviewReturns({}, { id: 'review_fix_too' }), [['review_fix review_fix_too', '↺ Findings go back to Fix, up to 8 rounds without progress each']]);
   // A destination of its own splits it too, with the same words otherwise.
   const elsewhere = { ...selection, transitions: selection.transitions.map((item) => (item.id === 'e2e_fix' ? { ...item, to: 'implement' } : item)) };
   assert.deepEqual(labels(await openWorkflow(elsewhere)).slice(-3, -1), [['tests_fix', '↺ A failure goes back to Fix, up to 2 rounds'], ['e2e_fix', '↺ A failure goes back to Implement, up to 2 rounds']]);
@@ -524,7 +531,7 @@ test('workflow client (SF-416): changed endpoints and caps: a card\'s return lea
   assert.equal(rowOf(page, 'review_round').querySelector('.wp-does')!.textContent, 'These run at once: Claude review and Checks. Both must pass.');
   assert.deepEqual(labels(page), [
     ['fix_again', '↺ A failure goes back to Implement, no round limit'],
-    ['review_fix', '↺ Findings go back to Fix, up to 3 rounds'],
+    ['review_fix', '↺ Findings go back to Fix, up to 3 rounds without progress'],
     ['review_retry', '↺ A failure goes back to Implement, up to 1 round'],
     ['recheck', '↺ Findings go back to Lint, up to 2 rounds'],
     ['commit_again', '↺ Repeat Commit, up to 3 rounds'],
@@ -628,11 +635,11 @@ test('workflow client (SF-416): a return between two steps of one parallel row n
   // The details: by itself, in the rail's words, a forward route inside the row naming the step it goes to.
   stepButton(page, 'tests').click();
   assert.deepEqual(inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent), [
-    'Findings go back to Fix, up to 3 rounds.', 'On pass: goes on to Tests.', 'A failure goes back to Lint, up to 2 rounds.', 'Back to Lint, no round limit.', 'Findings go back to Tests, up to 1 round.',
+    'Findings go back to Fix, up to 3 rounds without progress.', 'On pass: goes on to Tests.', 'A failure goes back to Lint, up to 2 rounds.', 'Back to Lint, no round limit.', 'Findings go back to Tests, up to 1 round.',
   ]);
   stepButton(page, 'lint').click();
   assert.deepEqual(inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent), [
-    'Findings go back to Fix, up to 3 rounds.', 'Findings go back to Lint, up to 2 rounds.', 'On pass: goes on to Tests.', 'A failure goes back to Lint, up to 2 rounds.', 'Back to Lint, no round limit.',
+    'Findings go back to Fix, up to 3 rounds without progress.', 'Findings go back to Lint, up to 2 rounds.', 'On pass: goes on to Tests.', 'A failure goes back to Lint, up to 2 rounds.', 'Back to Lint, no round limit.',
     'Repeat Lint, no round limit.', 'Findings go back to Tests, up to 1 round.',
   ]);
 });
@@ -852,13 +859,13 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
   assert.deepEqual([settingRows(page).Model, settingRows(page)['Turn limit'], settingRows(page).Session], ['Opus 5.5 · set for the whole factory (SF_MODEL)', '150 · the factory\'s own (SF_MAX_TURNS is not set)', 'a fresh session']);
   assert.deepEqual([lines('By itself'), lines('When it stops for you'), settingRows(page, 'Your answers')], [[], ['Question for you'], { Send: 'your message goes to the Implementer.' }]);
   stepButton(page, 'fix').click();
-  assert.deepEqual(lines('By itself'), ['Findings go back to Fix, up to 8 rounds.', 'A failure goes back to Fix, up to 2 rounds each.', 'Findings go back to Fix, up to 1 round.']);
+  assert.deepEqual(lines('By itself'), ['Findings go back to Fix, up to 8 rounds without progress.', 'A failure goes back to Fix, up to 2 rounds each.', 'Findings go back to Fix, up to 1 round.']);
   assert.deepEqual([lines('When it stops for you'), settingRows(page, 'Your answers')], [['Question for you'], { Send: 'your message goes to the Implementer.' }]);
   assert.equal(settingRows(page).Session, 'resumes Implement\'s session');
   // A card of Reviews: its group's stops and answers, each once.
   stepButton(page, 'claude_review').click();
   assert.deepEqual(partNames(), ['wf-ihead', 'wf-purpose', 'wf-when', 'Settings', 'By itself', 'When it stops for you', 'Your answers', 'What the workspace overlay may change', 'wf-origin']);
-  assert.deepEqual(lines('By itself'), ['Findings go back to Fix, up to 8 rounds.']);
+  assert.deepEqual(lines('By itself'), ['Findings go back to Fix, up to 8 rounds without progress.']);
   assert.deepEqual(lines('When it stops for you'), [
     'Codex round limit reached', 'Codex token budget used up', 'Codex gate gave no verdict', 'Fixes keep making findings', 'A reviewer disputes a contest', 'Fix round limit reached',
   ]);
@@ -1744,7 +1751,7 @@ test('workflow client: a step\'s limits by its action: each once, in the place o
     assert.deepEqual(actionRows(page, 'design_review'), [`${TURNS}|${design}`]);
     assert.ok(actionRows(page, 'tests').every((row) => ![TURNS, CONTINUES, ROUNDS, BUDGET, HUNG, LINES, FILES].includes(row.split('|')[0]!)));
     // No limit on the canvas but the rounds of a route.
-    assert.doesNotMatch(shownText(root(page).querySelector('.wp-railcard')!), /turn limit|token budget|without progress|hung command|quick fix/i);
+    assert.doesNotMatch(shownText(root(page).querySelector('.wp-railcard')!).replace(/, up to \d+ rounds without progress/, ''), /turn limit|token budget|without progress|hung command|quick fix/i);
   }
   for (const [minutes, words] of [[1, 'ended after 1 minute with no process running'], [0, 'not watched']] as const) {
     const page = await openWorkflow(await classic('app', {}, [`limits: {tool_stall_minutes: ${minutes}}`]));
@@ -1806,11 +1813,11 @@ test('workflow client: an answer without job_limits shows the settings\' rows an
   for (const page of [await openWorkflow(older), await openOld(older)]) {
     assert.deepEqual(actionRows(page, 'fix'), ['Turn limit|80 (SF_MAX_TURNS, environment)', 'Continues after the turn limit|1 (SF_TURN_LIMIT_CONTINUES, default)', 'Fix session|resume (SF_FIX_SESSION, default)']);
     assert.deepEqual(actionRows(page, 'codex_gate').slice(-2), ['Tokens per 2000 changed lines|5000000 (SF_GATE_MAX_TOKENS, default)', 'Rounds without progress|5 (SF_GATE_MAX_ROUNDS, default)']);
-    assert.equal(route(page), '↺ Findings go back to Fix, up to 2 rounds');
+    assert.equal(route(page), '↺ Findings go back to Fix, up to 2 rounds without progress');
   }
-  assert.equal(route(await openWorkflow(selection)), '↺ Findings go back to Fix, up to 2 rounds');
+  assert.equal(route(await openWorkflow(selection)), '↺ Findings go back to Fix, up to 2 rounds without progress');
   const old = await openOld(selection);
-  assert.deepEqual([route(old), route(old, 'tests_fix')], ['↺ Findings go back to Fix, up to 8 rounds', '↺ A failure goes back to Fix, up to 2 rounds each']);
+  assert.deepEqual([route(old), route(old, 'tests_fix')], ['↺ Findings go back to Fix, up to 8 rounds without progress', '↺ A failure goes back to Fix, up to 2 rounds each']);
   assert.deepEqual(actionRows(old, 'fix').filter((row) => !/^(Continues|Fix session)/.test(row)), [
     'Turn limit|80 · set for the whole factory (SF_MAX_TURNS)', 'Rounds without progress|8 · set for the whole factory (SF_MAX_ITERATIONS)', 'Hung command|not watched · set for the whole factory (SF_TOOL_STALL_MIN)',
     'Quick fix without a review, changed lines|at most 30 · the factory\'s own (SF_QUICK_FIX_MAX_LINES is not set)', 'Quick fix without a review, files|at most 2 · the factory\'s own (SF_QUICK_FIX_MAX_FILES is not set)',

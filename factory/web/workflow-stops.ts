@@ -7,13 +7,14 @@
 // command edge, going backward or onto its own node) is a dashed bracket from the row it leaves to
 // the row it enters, its words in the row it leaves: "Findings go back to <node>" on findings, "A
 // failure goes back to <node>" on failure, "Back to <node>" otherwise, "Repeat <node>" for a node's
-// loop onto itself, then "up to N rounds" ("each" when shared) or "no round limit". Returns with the
-// same rows, direction, destination, words and cap share one bracket. A return between two nodes of
-// one row (a parallel group's, or Fix folded under Implement) draws no bracket: its words sit beside
-// the node it leaves. A forward transition and every command edge (the user's answer at a stop) stay
-// off the rail. Under each job row that can stop for the user, one line: the row's own words
-// (WP_COPY's stops, else "Can stop for you.") and what the user can answer there ("You accept, run
-// it again or answer."), from the answers its command edges carry and the row's copy.
+// loop onto itself, then "up to N rounds" ("without progress" where the cap counts those alone, "each"
+// when shared) or "no round limit". Returns with the same rows, direction, destination, words and cap
+// share one bracket. A return between two nodes of one row (a parallel group's, or Fix folded under
+// Implement) draws no bracket: its words sit beside the node it leaves. A forward transition and every
+// command edge (the user's answer at a stop) stay off the rail. Under each job row that can stop for
+// the user, one line: the row's own words (WP_COPY's stops, else "Can stop for you.") and what the user
+// can answer there ("You accept, run it again or answer."), from the answers its command edges carry
+// and the row's copy.
 //
 // A step's details (the selected step or card with the groups around it) say, after its settings:
 // "By itself", the automatic transitions touching it in the rail's words, a forward one as "On
@@ -27,13 +28,14 @@
 
 // A route's words: "Go to" a row (the planning's loops), a return by the status it leaves on, or
 // "Repeat" for a node's loop onto itself; then its cap: "up to N rounds" ("each" for a cap several
-// routes share), "no round limit" for an uncapped return or loop, nothing for an uncapped go.
+// routes share), "no round limit" for an uncapped return or loop, nothing for an uncapped go. stalled:
+// a cap that counts only the rounds without progress, "up to N rounds without progress" (wpStalled).
 type WpRouteKind = 'go' | 'back' | 'findings' | 'failure' | 'repeat';
 const WP_ROUTE_HEADS: Readonly<Record<WpRouteKind, string>> = { go: 'Go to', back: 'Back to', findings: 'Findings go back to', failure: 'A failure goes back to', repeat: 'Repeat' };
-function wpRouteText(kind: WpRouteKind, target: string, cap: number | null, shared: boolean): string {
+function wpRouteText(kind: WpRouteKind, target: string, cap: number | null, shared: boolean, stalled = false): string {
   const head = `${WP_ROUTE_HEADS[kind]} ${target}`;
   if (cap !== null) {
-    return `${head}, up to ${cap} round${cap === 1 ? '' : 's'}${shared ? ' each' : ''}`;
+    return `${head}, up to ${cap} round${cap === 1 ? '' : 's'}${stalled ? ' without progress' : ''}${shared ? ' each' : ''}`;
   }
   return kind === 'go' ? head : `${head}, no round limit`;
 }
@@ -49,6 +51,10 @@ function wpRounds(shown: WfShown, { cap, resolved_cap: resolved }: WorkflowViewT
   return typeof own === 'number' ? own : resolved;
 }
 
+// Whether a transition's cap counts the rounds without progress alone: a return on findings under the
+// setting SF_MAX_ITERATIONS, on both engines. A cap that is a number counts every round.
+const wpStalled = ({ direction, status, cap }: WorkflowViewTransition): boolean => direction === 'backward' && status === 'findings' && cap !== null && typeof cap === 'object' && cap.setting === 'SF_MAX_ITERATIONS';
+
 // A transition placed: the row it leaves and the row it enters, whether it stays inside one row
 // between two nodes (inner), and its words by its projected direction: a node's loop onto itself
 // repeats that node, a return names the node it goes to, a forward route the row it enters (the node,
@@ -63,7 +69,7 @@ function wpRouteOf(shown: WfShown, rows: readonly WpRow[], anchors: ReadonlyMap<
   const inner = from === to && edge.from !== edge.to;
   const kind: WpRouteKind = edge.from === edge.to ? 'repeat' : edge.direction !== 'backward' ? 'go' : edge.status === 'findings' ? 'findings' : edge.status === 'fail' ? 'failure' : 'back';
   const target = kind === 'go' && !inner ? rows[to]!.name : wpNodeName(shown, edge.to, rows);
-  return { from, to, inner, label: wpRouteText(kind, target, wpRounds(shown, edge), shared) };
+  return { from, to, inner, label: wpRouteText(kind, target, wpRounds(shown, edge), shared, wpStalled(edge)) };
 }
 
 // A return inside a row: its words beside the node it leaves, the routes it stands for and the token

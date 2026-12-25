@@ -1,15 +1,13 @@
 // A workflow job's decision requests at its stops and their continuations (ADR 0006, decision modes;
 // the records: src/workflow-decision-records.ts, the policy: src/workflow-decision-policy.ts).
 //
-// The request: before a workflow stop publishes needs_human, decisionRequestFor classifies it, and a
-// stop whose category the frozen workflow binds is staged: the caps the evaluator counted
-// (edge_cap, iteration_cap, cost_cap: the frozen limit with the counter or the usage that reached
-// it), offering Stop alone; and the native stops (classifyNative: the review caps, the
-// simplification's offer, the escalated and review_disputed disputes, a check that could not run, the
-// Implementer's execution_error), each bound to its own proof. The prelaunch gate_budget hold, a review
-// cap that stopped at the setting's limit (not frozen, or the run unreadable then), a classic run (a rollback, a pin), an unbound category and
-// an unproved stop (a bound result of the cursor's attempt that does not read back, or none that is
-// the cause's own) keep their native stop. A staged request is in the checkpoint and its
+// The request: before a workflow stop publishes needs_human, decisionRequestFor classifies it, and a stop whose category the frozen workflow binds
+// is staged: the native stops (classifyNative: the review caps, the simplification's offer, the escalated and review_disputed disputes, a check that
+// could not run, the Implementer's execution_error), each bound to its own proof; and the caps the evaluator counted (edge_cap, iteration_cap,
+// cost_cap: the frozen limit with the counter or the usage that reached it), offering Stop alone. The cap of the review's edge is the review cap
+// iteration_limit where that is proved, and a counted one otherwise. The prelaunch gate_budget hold, a review cap that stopped at the setting's
+// limit (not frozen, or the run unreadable then), a classic run (a rollback, a pin), an unbound category and an unproved stop (a bound result of the
+// cursor's attempt that does not read back, or none that is the cause's own) keep their native stop. A staged request is in the checkpoint and its
 // decision_requested event appended, both before the job's state changes (a cut in between
 // leaves the request, which the pickup publishes: restoreDecisionHold), and the stop published as
 // decision_requested, the stop row that offers only Abort and points to sf decision list. The mode
@@ -345,7 +343,10 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
   if (compared && given === undefined) {
     return undefined;
   }
-  const classified: Classified | undefined = given ?? (counted ? classify(checkpoint, workflow, decision.reason) : await classifyNative(ports, job, snapshot.payload, checkpoint, error.code));
+  const reviewCap = decision.reason.code === 'edge_cap' && error.code === 'iteration_limit'; // the review's edge: the job's rounds without progress and the reviewers' own results prove it, else its counter alone
+  const native = given === undefined && (!counted || reviewCap) ? await classifyNative(ports, job, snapshot.payload, checkpoint, error.code) : undefined;
+  const byCount = counted && (native === undefined || (await evidenceFor(ports, job, checkpoint, native.cause, false)) === undefined);
+  const classified: Classified | undefined = given ?? (byCount ? classify(checkpoint, workflow, decision.reason) : native);
   const bound = classified === undefined ? undefined : decisionBinding(workflow, classified.category);
   // An infrastructure error offers Stop alone in every mode (filtered before the offers are made).
   const allowed = classified?.category === 'infrastructure_error' && classified.cause.kind === 'infrastructure' && classified.cause.code === 'execution_error' ? ['stop'] : classified?.allowed ?? [];
@@ -353,7 +354,7 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
   const offers = (bound === undefined ? [] : offersFor(bound.binding, allowed, classified!.requiredIds ?? [])).filter((offer) => e2eRetry || offer.handler !== 'retry');
   // A native stop is proved by its own results (proofSpec), never by counters alone, and by the
   // records its cause binds beside them (a round's capture and cited results, a pass's sidecar).
-  const own = offers.length === 0 ? undefined : given !== undefined ? [] : await evidenceFor(ports, job, checkpoint, classified!.cause, counted);
+  const own = offers.length === 0 ? undefined : given !== undefined ? [] : await evidenceFor(ports, job, checkpoint, classified!.cause, byCount);
   const evidence = own === undefined ? undefined : [...own, ...(classified!.extra ?? []).filter((item) => !own.some((each) => each.path === item.path))];
   if (evidence === undefined) {
     return undefined;

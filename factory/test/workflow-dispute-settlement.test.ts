@@ -686,28 +686,36 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
     });
   });
 
-  test('another finding at the review_fix cap once both are accepted: the stop and the actions of an ordinary round at that cap', TIMEOUT, async () => {
-    const caps = OVERLAY('bindings:', '  decisions:', '    caps: { category_handler: cap_reached, mode: human, rule_version: v1, actions: { stop: stop, accept: accept } }');
-    const other = item('a.txt', { severity: 'blocker' });
+  test('two other findings at the review_fix cap once both are accepted: the stop and the actions of an ordinary round at that cap; its accept prepares the MR', TIMEOUT, async () => {
+    const caps = OVERLAY('limits: { stalled_review_rounds: 1 }', 'bindings:', '  decisions:', '    caps: { category_handler: cap_reached, mode: human, rule_version: v1, actions: { stop: stop, accept: accept } }');
+    // As many as the first review found: the round makes no progress.
+    const others = [item('a.txt', { severity: 'blocker' }), item('a.txt', { problem: 'a.txt names nobody.' })];
     const shown = async (w: World): Promise<unknown> => {
       const job = await jobOf(w);
       const pending = Object.values((await checkpointOf(w)).decision_requests ?? {}).filter((entry) => entry.consumed === null);
       return [job.state, job.error, pending.map(({ request }) => [request.category, request.cause, request.offers, request.stop_code, request.stop_message])];
     };
-    const plain = await disputed('cap-round', { overlay: caps, code: 'decision_requested', extra: { SF_MAX_ITERATIONS: '1' }, reviews: [FOUND, verdict([other])] });
+    const plain = await disputed('cap-round', { overlay: caps, code: 'decision_requested', reviews: [FOUND, verdict(others)] });
     let ordinary: unknown;
     await within(plain, async () => {
       ordinary = await shown(plain);
     });
-    const w = await disputed('cap-settled', { overlay: caps, extra: { SF_MAX_ITERATIONS: '1' }, reviews: [FOUND, verdict([...AGAIN, other])] });
+    const w = await disputed('cap-settled', { overlay: caps, reviews: [FOUND, verdict([...AGAIN, ...others])] });
     await within(w, async () => {
       await settled(w, 'R1', 'accept');
       await settled(w, 'R2', 'accept');
-      await reached(w.jobs, atStop('decision_requested'));
+      const { stalled_fixes: stalled, least_open: least } = await reached(w.jobs, atStop('decision_requested'));
+      assert.deepEqual([stalled, least], [1, 2]);
       assert.deepEqual(await shown(w), ordinary);
-      assert.deepEqual((ordinary as [string, unknown, Array<[string, { code: string }, Array<{ action: string }>]>])[2].map(([category, cause, offers]) => [category, cause.code, offers.map((offer) => offer.action)]), [['cap_reached', 'edge_cap', ['stop']]]);
-      assert.deepEqual([await statuses(w), await fixesOf(w)], [['R1:accepted_risk', 'R2:accepted_risk', 'R3:open'], [1]]);
-      await onWorkflow(w);
+      assert.deepEqual((ordinary as [string, unknown, Array<[string, { code: string }, Array<{ action: string }>]>])[2].map(([category, cause, offers]) => [category, cause.code, offers.map((offer) => offer.action).toSorted()]), [['cap_reached', 'iteration_limit', ['accept', 'stop']]]);
+      assert.deepEqual([await statuses(w), await fixesOf(w)], [['R1:accepted_risk', 'R2:accepted_risk', 'R3:open', 'R4:open'], [1]]);
+      const stopped = await onWorkflow(w);
+      // The round's result is its open findings, which the ways on from this stop leave it on.
+      assert.deepEqual([stopped.results.review_round?.status, stopped.results.review_round?.findings.length], ['findings', 2]);
+      const accept = await runCli(w.env, ['decision', 'resolve', 'app', T, await requestOf(w), 'none', 'accept', 'none', 'As agreed.']);
+      assert.equal(accept.code, 0, accept.stdout + accept.stderr);
+      await reached(w.jobs, isReady);
+      assert.deepEqual([entered(await onWorkflow(w), stopped.position.attempt!)[0], (await reviewLog(w.env)).length], ['mr_prep', 2]);
     });
   });
 

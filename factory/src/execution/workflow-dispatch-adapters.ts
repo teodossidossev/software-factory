@@ -432,10 +432,10 @@ export async function postReviewBudget(jobs: JobStore, job: Job, frozen: { token
 
 // The review join's inputs from the round the classic execution captured (reviewParallelInput over
 // latestRound's capture and the results it cites): by reviewer step, its result for the join and the
-// binding of the capture's attempt (capture IDs mapped to the checkpoint's child attempts by step);
-// and the classic stalled-Fix cap the round was judged under (null: none). Disabled, skipped and
-// budget-held reviewers need no sidecar; undefined when the capture withholds the inputs (a gap, a budget hold) or there is none.
-export async function roundJoin(jobs: JobStore, job: Job): Promise<{ results: Map<string, { result: WorkflowResult; bind: { adapterAttempt: string; resultRef: BoundResultRef } }>; cap: number | null; stalled: number } | undefined> {
+// binding of the capture's attempt (capture IDs mapped to the checkpoint's child attempts by step).
+// Disabled, skipped and budget-held reviewers need no sidecar; undefined when the capture withholds the
+// inputs (a gap, a budget hold) or there is none.
+export async function roundJoin(jobs: JobStore, job: Job): Promise<{ results: Map<string, { result: WorkflowResult; bind: { adapterAttempt: string; resultRef: BoundResultRef } }> } | undefined> {
   const captured = await latestRound(jobs, job);
   const input = captured === undefined ? undefined : reviewParallelInput(captured.round, captured.cited);
   if (captured === undefined || input?.kind !== 'join') {
@@ -451,7 +451,7 @@ export async function roundJoin(jobs: JobStore, job: Job): Promise<{ results: Ma
     }
     results.set(step, { result: completion.result, bind: { adapterAttempt: completion.result.attempt, resultRef: { attempt: completion.result.attempt, path, step, iteration: job.iteration, sha256: read.sha256 } } });
   }
-  return { results, cap: captured.round.policy.max_iterations, stalled: captured.round.policy.stalled_fixes };
+  return { results };
 }
 
 // The simplification's verified offer settled before it is published (ReviewsPart.#offerSimplify), on

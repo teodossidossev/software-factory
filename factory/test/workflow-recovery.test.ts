@@ -23,6 +23,7 @@ import { budgetEventId, type BudgetWarning, type FrozenBudgetFuse } from '../src
 import { BudgetRefusal } from '../src/workflow-checkpoint-budget.js';
 import { publishBudgetWarning, replayBudgetNotes } from '../src/execution/workflow-budget.js';
 import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { stalledUses } from '../src/execution/workflow-settled-round.js';
 import { admitStockLaunch, stockLaunch } from '../src/execution/workflow-stock-launch.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
@@ -66,7 +67,7 @@ after(async () => {
 
 let jobs = 0;
 // A job held by this process as its runner, its checkpoint initialized at a.
-async function job(workflow: EffectiveWorkflow = flow()): Promise<WorkflowCheckpointStore> {
+async function job(workflow: EffectiveWorkflow = flow(), edgeCapSettings: { SF_MAX_ITERATIONS?: number } = {}): Promise<WorkflowCheckpointStore> {
   jobs += 1;
   const dir = join(root, `job-${jobs}`);
   const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
@@ -75,7 +76,7 @@ async function job(workflow: EffectiveWorkflow = flow()): Promise<WorkflowCheckp
   assert.ok('held' in taken);
   locks.push(taken.held);
   const store = new WorkflowCheckpointStore(dir, JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] }));
-  await store.initialize({ stepId: 'a', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage: ZERO, now: NOW, edgeCapSettings: {} });
+  await store.initialize({ stepId: 'a', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage: ZERO, now: NOW, edgeCapSettings });
   return store;
 }
 
@@ -687,6 +688,36 @@ test('a partial join replayed: the settled child kept, the interrupted one repla
   assert.deepEqual(checkpoint.decisions.applied.filter((id) => id.startsWith('join:')), [`join:${group}`]);
   assert.equal(checkpoint.usage.codex_tokens.total, 150);
   assert.equal(checkpoint.attempts[z]!.disposition, 'active');
+});
+
+// The review round's own cut: its number is in its edge's counter before its children complete
+// (src/execution/workflow-dispatch-steps.ts), so the finished round, evaluated again, goes by it and not
+// by what an earlier round left there.
+test('a review round whose children all completed before a cut, evaluated again: with its edge\'s counter at the cap SF_MAX_ITERATIONS the run stops, with 0 it goes back to the Fix', async () => {
+  const review = { ...grouped(), transitions: [{ id: 'review_fix', from: { node: 'grp', status: 'findings' as const }, to: 'a', cap: { setting: 'SF_MAX_ITERATIONS' as const } }, { id: 'numbered', from: { node: 'grp', status: 'fail' as const }, to: 'a', cap: 3 }] };
+  for (const [before, uses] of [[0, 2], [2, 0]] as const) {
+    const store = await job(review, { SF_MAX_ITERATIONS: 2 });
+    const a = readyAt(await recover(store), 'a');
+    await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, {});
+    const group = readyAt(await recover(store), 'grp');
+    const begun = await store.beginJoin({ groupId: 'grp', groupAttempt: group, childIds: ['c1', 'c2'] }, '2026-12-12T12:00:01.000Z', () => ['claude']);
+    const { c1, c2 } = begun.joins![group]!.childAttempts as { c1: string; c2: string };
+    // What the last round left, then this round's number, as its gate writes it.
+    await store.amend((next) => (next.counters.edgeUses = { 0: before, 1: 1 }, true));
+    await store.amend((next) => (next.counters.edgeUses = stalledUses(review, 'grp', next.counters.edgeUses, uses), true));
+    await store.completeChild(group, { stepId: 'c1', attempt: c1, status: 'findings', findings: [{ severity: 'major', path: 'a.txt', line: null, text: 'Wrong.', source: 'claude' }] }, [], {});
+    await store.completeChild(group, { stepId: 'c2', attempt: c2, status: 'pass', findings: [] }, [], {});
+    const outcome = await recover(store);
+    const { counters, decisions } = checkpointOf(outcome);
+    if (uses === 0) {
+      readyAt(outcome, 'a');
+      assert.deepEqual([decisions.last!.id, decisions.last!.decision.kind, counters], [`join:${group}`, 'back', { iterations: 1, edgeUses: { 0: 1, 1: 1 } }]);
+    } else {
+      assert.deepEqual([decisions.last!.id, (decisions.last!.decision as { reason?: unknown }).reason, counters], [`join:${group}`, { code: 'edge_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 2 }, { iterations: 0, edgeUses: { 0: 2, 1: 1 } }]);
+      const bytes = await bytesOf(store);
+      assert.deepEqual([(await recover(store)).kind, await bytesOf(store)], [outcome.kind, bytes], 'the stop holds');
+    }
+  }
 });
 
 test('steps owned elsewhere: an active attempt, a join with an unsettled child, is left (running) with no byte changed; a position without an attempt is allocated none (dispatch); a settled join still decides', async () => {

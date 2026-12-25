@@ -93,7 +93,7 @@ describe('a change asked for in a finished job', PARALLEL, () => {
     }
   });
 
-  test('a first delivery that used up the review rounds\' cap and one Tests Fix: a finding of the new review takes review_fix again, from no use, and tests_fix keeps its use', TIMEOUT, async () => {
+  test('a first delivery that used up the review rounds\' cap and one Tests Fix: a finding of the new review takes review_fix again, its counter from 0, and tests_fix keeps its use', TIMEOUT, async () => {
     const first = { turns: [turn('one'), turn('two'), turn('three'), FIRST, PREPARED], reviews: [FINDING, FINDING, CLEAN, CLEAN], iteration: 4 };
     const w = await finished('change-caps', 'ready_for_human_review', { first, command: 'grep -q reader README.md', extra: { SF_MAX_ITERATIONS: '2' }, turns: [held('reader first'), turn('reader last'), PREPARED], reviews: [FINDING, CLEAN] });
     try {
@@ -110,7 +110,8 @@ describe('a change asked for in a finished job', PARALLEL, () => {
       assert.deepEqual(await uses(), [0, 1]);
       await release(w, 'reader first');
       await reach(w, 'ready_for_human_review', 6);
-      assert.deepEqual(await uses(), [1, 1]);
+      // The new review leaves as many findings open as before: one round without progress, and its way back.
+      assert.deepEqual(await uses(), [2, 1]);
       assert.deepEqual(begunSince(at.checkpoint, await checkpointOf(w)), ['fix', 'review_round', 'fix', 'review_round', 'mr_prep', 'mr_text', 'commit']);
       await assertToldOnce(w, 1);
     } finally {

@@ -14,6 +14,7 @@ import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowDecision } from '../workflow-evaluator.js';
 import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import { canonical } from '../workflow-snapshot.js';
+import type { EffectiveWorkflow } from '../workflow.js';
 import { digestOf, journaledJobWrite, journaledLedger, reconcileJournal, withJournal } from './continuation-journal.js';
 import { fixTurn, launchProved, settleJournal } from './continuation-effects.js';
 import { admittedNow, keptLedger, LEDGER_CHANGED, roundProof, roundRecords } from './settled-round-evidence.js';
@@ -25,8 +26,8 @@ import { applyContinuation } from './workflow-continuations.js';
 import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, stopRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { workflowStop } from './workflow-dispatch.js';
 import { roundUnsettled, startsRound } from './workflow-escalation-settlement.js';
-import { fixCounts, judgedAgain } from './workflow-settled-round.js';
-import { type WorkflowRecord, type SettlementHandlers, type SavedRound, atDispute, SETTLE_KEY, published, FIX_STEP, ESCALATED, repairSettles, userFix, isSettlement } from './workflow-dispute-settlement.js';
+import { fixCounts, judgedAgain, openFindings, type RoundJudgement, stalledUses } from './workflow-settled-round.js';
+import { type WorkflowRecord, type SettlementHandlers, type SavedRound, atDispute, SETTLE_KEY, published, FIX_STEP, ESCALATED, judgedFix, repairSettles, userFix, isSettlement } from './workflow-dispute-settlement.js';
 
 const SETTLED_BY: DecisionNote = { by: { command: 'settle', actor: 'user' } };
 
@@ -222,10 +223,12 @@ async function handOff(ports: WorkflowPorts, handlers: SettlementHandlers, job: 
     return stands.reason;
   }
   const { saved, round, outcome } = stands;
+  const fixJudged = await judgedFix(ports, job, round, outcome);
+  await (fixJudged === undefined ? undefined : countRound(store, (await validateRecovery(ports, job)).snapshot.payload.workflow, key, fixJudged.uses));
   await applyContinuation(ports, job, key);
   if (decision.kind === 'needs_human') {
     await saved.record(round, outcome);
-    await publishStop(ports, marked, decision, outcome);
+    await publishStop(ports, store, marked, decision, outcome, fixJudged);
   } else if (outcome.kind === 'fix') {
     const { stored, storedGate } = round;
     const results = await hasStagedFix(jobs, job) ? [] : await saved.record(round, outcome); // one saved before the cut carries its own row
@@ -243,15 +246,41 @@ async function handOff(ports: WorkflowPorts, handlers: SettlementHandlers, job: 
   return undefined;
 }
 
+// The number of a settled round that asks for a Fix (judgeRound's uses) in its edges' counters, before
+// its decision is applied: an ordinary round's gate writes its own before the round completes. The staged
+// decision goes from the position with it, by which a recovery knows a stop that holds. A decision a cut
+// left applied had its number written.
+async function countRound(store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, key: string, uses: number): Promise<void> {
+  await store.amend((next) => {
+    const { pending } = next.decisions;
+    if (pending?.id !== key) {
+      return false;
+    }
+    const edgeUses = stalledUses(workflow, REVIEW_ROUND_GROUP, next.counters.edgeUses, uses);
+    next.counters.edgeUses = edgeUses;
+    pending.decision = { ...pending.decision, source: { ...pending.decision.source, edgeUses: { ...edgeUses } } };
+    return true;
+  });
+}
+
 // The stop the settled round comes to instead, its outcome captured: the ledger it leaves, then the
 // stop written at the job's stop, with the decision request the decision itself gives, as an ordinary
-// round's gate publishes it (WorkflowSteps' stop).
-async function publishStop(ports: WorkflowPorts, job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, outcome: RoundOutcome): Promise<void> {
+// round's gate publishes it (WorkflowSteps' stop). judged: a round's that asks for a Fix; the stop then
+// has its counts and its message, and the round's result is its open findings instead of the dispute:
+// the ways on from this stop (an Accept, a message) leave the round on findings.
+async function publishStop(ports: WorkflowPorts, store: WorkflowCheckpointStore, given: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, outcome: RoundOutcome, judged: RoundJudgement | undefined): Promise<void> {
+  const job: Job = { ...given, ...judged?.counts };
   if (outcome.kind !== 'park' && outcome.ledger !== undefined) {
     const left = outcome.ledger;
     await journaledLedger(ports.store.jobs, job, 'fix', () => ({ ledger: left }));
   }
-  const stop = workflowStop(decision.reason, decision.at, outcome.kind === 'stop' ? { code: outcome.code, message: outcome.message } : undefined);
+  if (outcome.kind === 'fix') {
+    await store.amend((next) => {
+      next.results[REVIEW_ROUND_GROUP] = { stepId: REVIEW_ROUND_GROUP, attempt: decision.source.attempt!, status: 'findings', findings: openFindings(outcome.ledger, store.scrub) };
+      return true;
+    });
+  }
+  const stop = workflowStop(decision.reason, decision.at, outcome.kind === 'stop' ? { code: outcome.code, message: outcome.message } : undefined, judged?.message);
   const native = stop.kind === 'stop' ? stop.error : { code: 'workflow_result_needs_human', message: 'A workflow result needs your decision.' };
   const error = (await decisionRequestFor(ports, job, decision, native)) ?? native;
   await journaledJobWrite(ports.store.jobs, 'publish', { ...job, error, updated_at: now() });

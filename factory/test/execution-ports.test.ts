@@ -455,7 +455,10 @@ test('the stop table: each reason\'s job.error and stop row with its actions, or
   assert.deepEqual(row(workflowStop({ code: 'human_step', ...edge }, 'ask')), ['workflow_human_step', 'The workflow is waiting for your decision.', 'other', ['say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'tests_fix', edgeIndex: 2, cap: 2 }, 'tests', undefined, 'The tests still fail.')), ['tests_failed', 'The tests still fail.', 'tests_failed', ['accept', 'say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'e2e_fix', edgeIndex: 3, cap: 2 }, 'e2e', undefined, 'The specs still fail.')), ['e2e_failed', 'The specs still fail.', 'e2e_failed', ['accept', 'say', 'abort']]);
-  // The limit of Fix rounds in words, by its cap; at review_fix what goes on from there follows.
+  // The review round's own message at its edge's cap (iterationLimitMessage); the limit of the whole job keeps its own.
+  assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 2 }, 'review_round', undefined, '2 rounds made no progress.')), ['iteration_limit', '2 rounds made no progress.', 'iteration_limit', ['accept', 'goon', 'say', 'restart', 'abort']]);
+  assert.match((row(workflowStop({ code: 'iteration_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 2 }, 'review_round', undefined, '2 rounds made no progress.')) as string[])[1]!, /^This job reached its limit of 2 rounds\./);
+  // Without a message, the limit of Fix rounds in words, by its cap; at review_fix what goes on from there follows.
   const limitActions = ['accept', 'goon', 'say', 'restart', 'abort'];
   const goesOn = 'The findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.';
   const reviewFix = { edgeId: 'review_fix', edgeIndex: 0 };

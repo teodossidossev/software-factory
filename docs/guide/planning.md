@@ -339,8 +339,9 @@ Reload.
 
 ### Settings all workspaces share
 
-To set the plan check, the plan revision, the approval, the plan source, a step's model or a limit
-once for all workspaces, create `workflows/_shared.yaml` in the settings folder
+To set the plan check, the plan revision, the approval, the plan source, the budget of the rule files
+([`rules_max_bytes`](configuration.md#coding-rules)), a step's model or a limit once for all
+workspaces, create `workflows/_shared.yaml` in the settings folder
 (`~/.config/software-factory`) with any editor. It extends a template and takes the fields of a
 workspace's own file, except `limits.calibrated_budget`, a step's `preview` and `run_on` ([the tests on
 GitHub's machines](tests-on-github.md)), which each workspace sets itself:
@@ -663,7 +664,9 @@ sf check-task my-app APP-12   # prints the paraphrase, the findings by severity,
 
 or press *Check* in the card's ⋯ menu or *Check again* on the page. A check that ends
 `not_ready` or `failed` by itself is notified ("APP-12: plan not ready"). It uses
-`SF_REVIEW_MODEL` and at most `SF_TASK_CHECK_MAX_TURNS` steps; the page says "About $0.50".
+`SF_REVIEW_MODEL` and at most `SF_TASK_CHECK_MAX_TURNS` steps, or as many as
+`planning.task_check.claude.max_turns` says in the workspace's or the shared workflow file; the page
+says "About $0.50".
 `sf check-task` exits 0 when the check ran (ready or not) and 1 when it failed.
 
 **How it gates the queue.** The queue starts a queued ticket only when the Task check of its

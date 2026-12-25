@@ -814,7 +814,7 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
   assert.match(check['Check needed']!, /^always for a plan whose front matter says required, never for one that says skip; otherwise not needed for a small plan: /);
   assert.match(check['Story points']!, /^On the workflow engine, when a plan lacks points: and has no Jira estimate usable on the scale \(1, 2, 3, 5, 8, 13\), Plan check can propose points or advise a split\. Off-scale Jira estimates round up, with split advice above 13\. Approved numeric proposals are saved\.$/);
   assert.equal(check['Plan revision'], 'A Task enters plan revision only when queued: 2 (plan_revision.rounds, workspaces.json); majors alone start the job at the cap: no (plan_revision.force_majors, default)');
-  assert.equal(check.SF_TASK_CHECK_MAX_TURNS, '30 (SF_TASK_CHECK_MAX_TURNS, default)');
+  assert.deepEqual([check['Claude turn limit'], check.SF_TASK_CHECK_MAX_TURNS], ['30 · the factory\'s own (SF_TASK_CHECK_MAX_TURNS is not set)', undefined]);
   assert.deepEqual(inspector(page).querySelectorAll('.wf-paths li').map((node) => node.textContent).slice(0, 2), ['planning.task_check.enabled', 'planning.task_check.executor']);
   assert.match(inspector(page).textContent, /A workspace overlay may change "a step's fields, an optional step on or off, a step added after a named one\."/);
   // The planner's stage: its skills first, the one field the overlay may change; the planning dir only as set or not.
@@ -1312,6 +1312,49 @@ test('workflow client: the plan check\'s line has a pair per vendor with its own
   assert.deepEqual(await lines([], env, (selection) => ({
     ...selection, planning: { ...selection.planning!, stages: selection.planning!.stages.map((stage) => ({ ...stage, facts: stage.facts.filter((fact) => fact.label !== 'Codex') })) },
   })), [[...claude, ...codexOwn], codexOwn]);
+});
+
+test('workflow client: the plan check\'s details have Claude\'s turns after its effort and the rules budget after Codex\'s effort, each with who set it; with Codex alone the turns are not used and the budget is; an older answer keeps the row of the setting', async () => {
+  const [TURNS, BUDGET] = ['Claude turn limit', 'Rules budget (plan check and Start)'];
+  const env = { SF_TASK_CHECK_MAX_TURNS: '100', SF_RULES_MAX_BYTES: '409600' };
+  const opened = async (selection: Awaited<ReturnType<typeof classic>>): Promise<Record<string, string>> => {
+    const page = await openWorkflow(selection);
+    // Neither number is on the canvas.
+    assert.doesNotMatch(shownText(root(page).querySelector('.wp-railcard')!), /turn limit|409,600|49,152|Rules budget/i);
+    stepButton(page, 'plan:task_check').click();
+    return settingRows(page);
+  };
+  const numbers = ['planning:', '  rules_max_bytes: 409600', '  task_check: {claude: {max_turns: 100}}'];
+  for (const [given, overlay, turns, budget] of [
+    [{}, [], '30 · the factory\'s own (SF_TASK_CHECK_MAX_TURNS is not set)', '49,152 bytes · the factory\'s own (SF_RULES_MAX_BYTES is not set)'],
+    [env, [], '100 · set for the whole factory (SF_TASK_CHECK_MAX_TURNS)', '409,600 bytes · set for the whole factory (SF_RULES_MAX_BYTES)'],
+    [{ SF_TASK_CHECK_MAX_TURNS: '9', SF_RULES_MAX_BYTES: '9' }, numbers, '100 · set for this workspace', '409,600 bytes · set for this workspace'],
+  ] as const) {
+    const rows = await opened(await classic('app', given, [...overlay]));
+    assert.deepEqual([rows[TURNS], rows[BUDGET]], [turns, budget]);
+    const names = Object.keys(rows);
+    assert.deepEqual(names.slice(names.indexOf('Claude model'), names.indexOf('Check needed')), ['Claude model', 'Claude effort', TURNS, 'Codex model', 'Codex effort', BUDGET, 'Claude skills', 'Codex skills']);
+    assert.ok(names.every((name) => name !== 'SF_TASK_CHECK_MAX_TURNS' && name !== 'SF_RULES_MAX_BYTES'));
+  }
+  const shared = await classic('app', {}, numbers);
+  const policy = shared.planning!.stages.find((stage) => stage.id === 'task_check')!.policy!;
+  policy.claude.max_turns.from = 'shared';
+  policy.rules_max_bytes.from = 'shared';
+  const common = await opened(shared);
+  assert.deepEqual([common[TURNS], common[BUDGET]], ['100 · from the shared settings', '409,600 bytes · from the shared settings']);
+
+  // Codex alone.
+  const alone = await opened(await classic('app', {}, ['planning:', '  task_check: {executor: codex}']));
+  assert.deepEqual([alone[TURNS], alone[BUDGET]], ['30 · the factory\'s own (SF_TASK_CHECK_MAX_TURNS is not set)Not used: only Codex checks.', '49,152 bytes · the factory\'s own (SF_RULES_MAX_BYTES is not set)']);
+
+  // An older answer.
+  const older = await classic('app', env) as unknown as { planning: { stages: Array<{ policy: { claude: { max_turns?: unknown }; rules_max_bytes?: unknown } | null }> } };
+  for (const { policy: old } of older.planning.stages) {
+    delete old?.claude.max_turns;
+    delete old?.rules_max_bytes;
+  }
+  const before = await opened(older as unknown as Awaited<ReturnType<typeof classic>>);
+  assert.deepEqual([before[TURNS], before[BUDGET], before.SF_TASK_CHECK_MAX_TURNS], [undefined, undefined, '100 (SF_TASK_CHECK_MAX_TURNS, environment)']);
 });
 
 test('workflow client: the details\' Model and Effort say each value and where it comes from: the step, its setting, Codex\'s config.toml at its top level or in a profile, else the agent\'s default, for a step, the plan check and the plan revision', async () => {

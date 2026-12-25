@@ -409,16 +409,18 @@ const planningSchema = planningOf(stageSchema);
 // SF_TASK_CHECK_CODEX and the Task's author decide) and each provider's model and effort (an omitted
 // one inherits its setting: SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT) and
 // its skills (installed skills' names, each once; omitted: those of the role task_check; empty: none).
-// src/task-check-settings.ts reads it.
+// Claude's turns too (max_turns, in the bounds of SF_TASK_CHECK_MAX_TURNS, which an omitted one
+// inherits); Codex has none, as time and tokens bound its part. src/task-check-settings.ts reads it.
 export const TASK_CHECK_STAGE = 'task_check';
 export const TASK_CHECK_EXECUTORS = ['claude', 'codex', 'both'] as const;
 export type TaskCheckExecutor = (typeof TASK_CHECK_EXECUTORS)[number];
-const provider = <E extends readonly [string, ...string[]]>(efforts: E) => z.strictObject({ model: z.string().regex(MODEL_PATTERN).optional(), effort: z.enum(efforts).optional(), skills: skills.optional() });
+const MAX_CHECK_TURNS = 100_000;
+const checkerModel = z.string().regex(MODEL_PATTERN).optional();
 const taskCheckPolicyFields = {
   enabled: z.boolean().optional(),
   executor: z.enum(TASK_CHECK_EXECUTORS).optional(),
-  claude: provider(CLAUDE_EFFORTS).optional(),
-  codex: provider(CODEX_EFFORTS).optional(),
+  claude: z.strictObject({ model: checkerModel, effort: z.enum(CLAUDE_EFFORTS).optional(), max_turns: z.int().min(1).max(MAX_CHECK_TURNS).optional(), skills: skills.optional() }).optional(),
+  codex: z.strictObject({ model: checkerModel, effort: z.enum(CODEX_EFFORTS).optional(), skills: skills.optional() }).optional(),
 };
 export const TASK_CHECK_POLICY_FIELDS = Object.keys(taskCheckPolicyFields) as ReadonlyArray<keyof typeof taskCheckPolicyFields>;
 const taskCheckPolicySchema = z.strictObject(taskCheckPolicyFields);
@@ -506,11 +508,20 @@ const effectiveStageSchema = stageSchema.extend({
     }
   });
 export type EffectivePlanningStage = z.output<typeof effectiveStageSchema>;
-export type Planning = z.output<ReturnType<typeof planningOf<typeof effectiveStageSchema>>>;
+
+// The budget of rule files, set by a workspace overlay's planning.rules_max_bytes: the bytes of rule
+// file content a job may start with and a plan check gives, in the bounds of SF_RULES_MAX_BYTES, which
+// an omitted one inherits. It stands on the planning itself, as no one stage has it.
+// src/task-check-settings.ts reads it.
+const MAX_RULES_BYTES = 16 * 1024 * 1024;
+const rulesBytes = z.int().min(1).max(MAX_RULES_BYTES).optional();
+const effectivePlanningSchema = planningOf(effectiveStageSchema).safeExtend({ rules_max_bytes: rulesBytes });
+export type Planning = z.output<typeof effectivePlanningSchema>;
 
 // The fields only a template may hold, by their path; an overlay's are refused as template-only
-// (src/workflow.ts): planning's own fields, beside the plan check's policy, the plan revision's
-// patch, the plan approval's mode, the plan source and the planner's skills an overlay may set.
+// (src/workflow.ts): planning's own fields, beside the budget of rule files, the plan check's policy,
+// the plan revision's patch, the plan approval's mode, the plan source and the planner's skills an
+// overlay may set.
 export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning.note', 'planning.stages'];
 
 export const templateSchema = z.strictObject({
@@ -536,6 +547,7 @@ export const overlaySchema = z.strictObject({
   extends: id,
   bindings: bindings.optional(),
   planning: z.strictObject({
+    rules_max_bytes: rulesBytes,
     task_check: taskCheckPolicySchema.optional(), plan_revision: planRevisionPolicySchema.optional(), approval: approvalPolicySchema.optional(), request: requestPolicySchema.optional(),
     planner_session: plannerSessionPolicySchema.optional(),
   }).optional(),
@@ -550,12 +562,12 @@ export const overlaySchema = z.strictObject({
 });
 
 // The effective workflow (a template with its overlay and a Task's overrides merged, or a job's
-// snapshot read back): the template's shape, with the plan check's policy allowed on the task_check
-// planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
+// snapshot read back): the template's shape, with the budget of rule files allowed on its planning,
+// the plan check's policy on the task_check planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
 // approval's mode on the approval stage alone, the plan source on the request stage alone and the
 // planner's skills on the planner_session stage alone; and a preview on a builtin handover step alone
 // (previewProblems).
-const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: planningOf(effectiveStageSchema).optional(), flow }).superRefine((value, context) => {
+const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: effectivePlanningSchema.optional(), flow }).superRefine((value, context) => {
   for (const problem of previewProblems(value)) {
     context.addIssue({ code: 'custom', ...problem });
   }

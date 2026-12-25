@@ -275,9 +275,9 @@ test("a user's file over what is left is cut at the last full UTF-8 character, w
   assertWithinBudget(skipped.list);
 });
 
-// The message of a Start refused by the budget.
-const overBudgetMessage = (workspace: string, needed: number, maxBytes: number, files: string): string =>
-  `The rule files of ${workspace} need ${needed} bytes and the budget is ${maxBytes} (SF_RULES_MAX_BYTES). Over the budget: ${files}. Raise SF_RULES_MAX_BYTES to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json) to leave it out on purpose.`;
+// The message of a Start refused by the budget; place: where the budget is set.
+const overBudgetMessage = (workspace: string, needed: number, maxBytes: number, files: string, place = 'SF_RULES_MAX_BYTES'): string =>
+  `The rule files of ${workspace} need ${needed} bytes and the budget is ${maxBytes} (${place}). Over the budget: ${files}. Raise ${place} to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json) to leave it out on purpose.`;
 
 test('collectStartRules: every file whole, or rules_over_budget with the files over the budget, the budget and the bytes needed; a rules_skip file does not count', async () => {
   const { repo, commit } = await repoWith('start-budget', { 'AGENTS.md': 'Repo rule\n' });
@@ -297,6 +297,11 @@ test('collectStartRules: every file whole, or rules_over_budget with the files o
     assert.equal(error.message, overBudgetMessage('app', 28, 10, 'AGENTS.md (10 bytes), rules/app.md (14 bytes), rules/global.md (4 bytes)'));
     return true;
   });
+  // A budget that a settings file states: its field and the file in place of the setting; the list says nothing of it.
+  await assert.rejects(collectStartRules(repo, commit, options(config, { maxBytes: 27, file: 'workflows/app.yaml' })), {
+    code: 'rules_over_budget', message: overBudgetMessage('app', 28, 27, 'AGENTS.md (10 bytes)', 'planning.rules_max_bytes in workflows/app.yaml'),
+  });
+  assert.deepEqual(await collectStartRules(repo, commit, options(config, { maxBytes: 28, file: 'workflows/app.yaml' })), await collectRules(repo, commit, options(config, { maxBytes: 28 })));
   const skipped = await collectStartRules(repo, commit, options(config, { maxBytes: 27, skip: ['AGENTS.md'] }));
   assert.deepEqual(skipped.list.skipped, ['AGENTS.md']);
   assert.deepEqual(skipped.list.left_out, []);
@@ -310,8 +315,11 @@ test('overBudgetLines: one line when a Start would be refused, none when every f
   assert.deepEqual(overBudgetLines(over.list), [
     "A Start would be refused (rules_over_budget): the rule files need 28 bytes. Raise SF_RULES_MAX_BYTES to at least 28, or list a repository file in the workspace's rules_skip (workspaces.json).",
   ]);
+  assert.deepEqual(overBudgetLines(over.list, 'workflows/_shared.yaml'), [
+    "A Start would be refused (rules_over_budget): the rule files need 28 bytes. Raise planning.rules_max_bytes in workflows/_shared.yaml to at least 28, or list a repository file in the workspace's rules_skip (workspaces.json).",
+  ]);
   const fits = await collectRules(repo, commit, options(config, { maxBytes: 28 }));
-  assert.deepEqual(overBudgetLines(fits.list), []);
+  assert.deepEqual([overBudgetLines(fits.list), overBudgetLines(fits.list, 'workflows/app.yaml')], [[], []]);
   assert.deepEqual(overBudgetLines({ commit, max_bytes: 10, files: [], left_out: [], skipped: [] }), []);
 });
 

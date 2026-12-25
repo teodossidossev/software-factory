@@ -13,6 +13,9 @@
 //   own (SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT); and its skills, the list
 //   with the file that set it (without one: the role task_check's skills). Whether the listed skills are
 //   installed is asked at each run, not here: a wrong name must not turn the automatic checks off.
+//   Claude's turns too (max_turns, else SF_TASK_CHECK_MAX_TURNS).
+// - rulesMaxBytes: the budget of rule files, planning.rules_max_bytes, else SF_RULES_MAX_BYTES. A Start
+//   and sf rules go by the same number, read by rulesBudget.
 // The plan revision runs with the gate's Codex settings (codexSettings) under its own patch
 // (revisionPatch, src/plan-revision-settings.ts) and its own skills (revisionSkills), whatever the plan
 // check's policy says.
@@ -56,8 +59,9 @@ export function codexSettings(config: Pick<Config, 'gate' | 'codexModel' | 'code
 export interface TaskCheckPolicy {
   enabled: boolean;
   executor: TaskCheckExecutor | undefined;
-  claude: { model?: string; effort?: ReviewEffort; skills?: SkillList };
+  claude: { model?: string; effort?: ReviewEffort; max_turns?: number; skills?: SkillList };
   codex: { model?: string; effort?: CodexEffort; skills?: SkillList };
+  rulesMaxBytes?: number;
   revisionPatch?: PlanRevisionPatch;
   revisionSkills?: SkillList;
 }
@@ -73,21 +77,28 @@ function revisionPatchOf(workflow: EffectiveWorkflow): PlanRevisionPatch | undef
   return declared.length === 0 ? undefined : Object.fromEntries(declared) as PlanRevisionPatch;
 }
 
-// The policy the task_check planning stage of a loaded workflow carries, with its revision's patch and
-// the lists of skills, each with the file that set it.
+// The policy the task_check planning stage of a loaded workflow carries, with the planning's budget of
+// rule files, its revision's patch and the lists of skills, each with the file that set it.
 export function policyOf(loaded: Pick<BuiltWorkflow, 'workflow' | 'setIn'>): TaskCheckPolicy {
   const { workflow } = loaded;
   const stage = workflow.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
+  const rulesMaxBytes = workflow.planning?.rules_max_bytes;
   const [revisionPatch, revisionSkills] = [revisionPatchOf(workflow), skillListOf(loaded, PLAN_REVISION_STAGE)];
-  const revision = { ...(revisionPatch !== undefined ? { revisionPatch } : {}), ...(revisionSkills !== undefined ? { revisionSkills } : {}) };
+  const outsideStage = {
+    ...(rulesMaxBytes !== undefined ? { rulesMaxBytes } : {}), ...(revisionPatch !== undefined ? { revisionPatch } : {}), ...(revisionSkills !== undefined ? { revisionSkills } : {}),
+  };
   if (stage === undefined) {
-    return { ...DEFAULT_TASK_CHECK_POLICY, ...revision };
+    return { ...DEFAULT_TASK_CHECK_POLICY, ...outsideStage };
   }
   const provider = <E extends string>(name: 'claude' | 'codex', fields: { model?: string | undefined; effort?: E | undefined } | undefined): { model?: string; effort?: E; skills?: SkillList } => {
     const skills = skillListOf(loaded, TASK_CHECK_STAGE, name);
     return { ...(fields?.model !== undefined ? { model: fields.model } : {}), ...(fields?.effort !== undefined ? { effort: fields.effort } : {}), ...(skills !== undefined ? { skills } : {}) };
   };
-  return { enabled: stage.enabled ?? true, executor: stage.executor, claude: provider('claude', stage.claude), codex: provider('codex', stage.codex), ...revision };
+  const maxTurns = stage.claude?.max_turns;
+  return {
+    enabled: stage.enabled ?? true, executor: stage.executor, claude: { ...provider('claude', stage.claude), ...(maxTurns !== undefined ? { max_turns: maxTurns } : {}) }, codex: provider('codex', stage.codex),
+    ...outsideStage,
+  };
 }
 
 // The workspace's plan check policy, from its effective workflow as loadWorkflow reads it now (its
@@ -120,6 +131,22 @@ export function policyProblem(workspace: string, error: unknown): string {
     return first === undefined ? `${head}.` : `${head}: ${formatDiagnostic(first)}${error.diagnostics.length > 1 ? ` (and ${error.diagnostics.length - 1} more)` : ''}`;
   }
   return error instanceof FactoryError ? `${head}: ${error.message}` : `${head}; see sf workflow validate ${workspace}.`;
+}
+
+// The budget of rule files of a workspace, read afresh for a Start, a Restart and sf rules: the number
+// planning.rules_max_bytes with the file that states it (workflows/<workspace>.yaml or
+// workflows/_shared.yaml), else the setting (SF_RULES_MAX_BYTES) without a file. The files are read
+// without the plan revision's cap and the installed skills: neither has a say here. Files that cannot be
+// read or fail their checks are rules_failed, with a safe diagnostic (policyProblem).
+export async function rulesBudget(workspace: string, configRoot: string, setting: number): Promise<{ maxBytes: number; file?: string }> {
+  let loaded: BuiltWorkflow;
+  try {
+    loaded = await loadWorkflow(workspace, configRoot);
+  } catch (error) {
+    throw new FactoryError('rules_failed', policyProblem(workspace, error));
+  }
+  const file = loaded.setIn(['planning', 'rules_max_bytes']);
+  return { maxBytes: loaded.workflow.planning?.rules_max_bytes ?? setting, ...(file !== undefined ? { file } : {}) };
 }
 
 // The refusal of a check whose workspace's policy cannot be read.
@@ -157,8 +184,8 @@ export async function manualCheckSettings(config: Config, configRoot: string, wo
 export const checkerWords = (settings: Pick<CheckSettings, 'executor'>): string =>
   (settings.executor === 'codex' ? 'a read-only Codex run reads' : settings.executor === 'both' ? 'a read-only Claude session and Codex read' : 'a read-only Claude session reads');
 
-// A check's settings with the policy applied: its executor, Claude's model and effort and Codex's
-// model and effort, each the policy's when it states one, else the setting's (overlay: the Codex
+// A check's settings with the policy applied: its executor, Claude's model, effort and turns, Codex's
+// model and effort and the budget of rule files, each the policy's when it states one, else the setting's (overlay: the Codex
 // fields the policy supplied, cited as the overlay's), and each one's list of skills when the policy
 // has one. With the executor omitted, Codex checks
 // beside Claude only with settings.codex (SF_TASK_CHECK_CODEX=auto); an explicit codex or both runs
@@ -172,7 +199,8 @@ export function withPolicy(settings: CheckSettings, policy: TaskCheckPolicy): Ch
   const { codex: _auto, executor: _executor, ...rest } = settings;
   const codex = policy.executor === undefined ? codexOf(settings.codex) : policy.executor === 'claude' ? undefined : codexOf(settings.codexDefaults ?? settings.codex);
   return {
-    ...rest, model: policy.claude.model ?? settings.model, effort: policy.claude.effort ?? settings.effort, ...(policy.claude.skills !== undefined ? { skills: policy.claude.skills } : {}),
+    ...rest, model: policy.claude.model ?? settings.model, effort: policy.claude.effort ?? settings.effort,
+    maxTurns: policy.claude.max_turns ?? settings.maxTurns, rulesMaxBytes: policy.rulesMaxBytes ?? settings.rulesMaxBytes, ...(policy.claude.skills !== undefined ? { skills: policy.claude.skills } : {}),
     ...(policy.executor !== undefined ? { executor: policy.executor } : {}), ...(codex !== undefined ? { codex } : {}),
   };
 }

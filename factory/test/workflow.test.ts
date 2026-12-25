@@ -30,6 +30,7 @@ import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings, type WorkflowVie
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
 import { revisionCodexSettings, revisionPolicy, sourcedRevisionPolicy } from '../src/plan-revision-settings.js';
+import { DEFAULT_TASK_CHECK_POLICY, policyOf, resolveTaskCheckPolicy, rulesBudget } from '../src/task-check-settings.js';
 import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview, taskWriteFiles } from '../src/task-file.js';
 import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
@@ -1054,7 +1055,7 @@ test('planning is left out of the job snapshot: the classic snapshot holds none,
 const VIEW_CONFIG: WorkflowViewConfig = {
   model: undefined, maxTurns: 150, turnLimitContinues: 1, fixSession: 'resume', maxIterations: 3, reviewModel: undefined, reviewEffort: 'high', reviewMaxTurns: 60,
   codexModel: undefined, codexEffort: undefined, gateTimeoutMs: 900_000, gateMaxTokens: 5_000_000, gateMaxRounds: 5, testTimeoutMs: 1_800_000, testLane: true,
-  e2eTimeoutMs: 1_800_000, handoff: 'checkout', taskCheckAuto: true, taskCheckMaxTurns: 30, taskCheckCodex: 'off', maxJobs: 3, queueMaxLoad: 4, queueMinMemoryGb: 6, queueMinDiskGb: 15,
+  e2eTimeoutMs: 1_800_000, handoff: 'checkout', taskCheckAuto: true, taskCheckMaxTurns: 30, taskCheckCodex: 'off', rulesMaxBytes: 49_152, maxJobs: 3, queueMaxLoad: 4, queueMinMemoryGb: 6, queueMinDiskGb: 15,
 };
 const ENTRY = { read_checkout: '/repo' } as WorkspaceEntry;
 
@@ -1076,8 +1077,8 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   assert.deepEqual(view.stages.filter((stage) => stage.planning_source !== null).map((stage) => [stage.id, stage.planning_source]), [['request', { value: 'planner', from: 'default', setting: null }]]);
   // The request, planner, plan check, revision and approval stages expose the fields an overlay may set.
   assert.deepEqual(view.stages.filter((stage) => stage.overlay_paths.length > 0).map((stage) => [stage.id, stage.overlay_paths]), [['request', ['planning.request.planning_source']], ['planner_session', ['planning.planner_session.skills']], ['task_check', [
-    'planning.task_check.enabled', 'planning.task_check.executor', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.claude.skills',
-    'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.task_check.codex.skills',
+    'planning.task_check.enabled', 'planning.task_check.executor', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.claude.max_turns', 'planning.task_check.claude.skills',
+    'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.task_check.codex.skills', 'planning.rules_max_bytes',
   ]], ['plan_revision', [
     'planning.plan_revision.enabled', 'planning.plan_revision.executor', 'planning.plan_revision.model', 'planning.plan_revision.effort', 'planning.plan_revision.rounds', 'planning.plan_revision.skills',
   ]], ['approval', ['planning.approval.mode']]]);
@@ -1171,15 +1172,17 @@ test('the plan check\'s policy on the Workflow page (SF-412): each value the ove
   const policyOf = (loaded: Template, given: WorkflowViewConfig = config) => projectWorkflowView('demo', { workflow: loaded, template: 'classic.yaml', layers: () => [] }, ENTRY, given).planning!.stages.find((stage) => stage.id === 'task_check')!.policy;
   assert.deepEqual(policyOf(inherited), {
     enabled: value('on', 'default'), automatic: value('on', 'default', 'SF_TASK_CHECK_AUTO'), executor: value('default', 'default'), codex_beside: value('off', 'default', 'SF_TASK_CHECK_CODEX'),
-    claude: { model: value('claude-opus-4-1', 'setting', 'SF_REVIEW_MODEL'), effort: value('high', 'default', 'SF_REVIEW_EFFORT') },
+    claude: { model: value('claude-opus-4-1', 'setting', 'SF_REVIEW_MODEL'), effort: value('high', 'default', 'SF_REVIEW_EFFORT'), max_turns: value('30', 'default', 'SF_TASK_CHECK_MAX_TURNS') },
     codex: { model: value(null, 'default', 'SF_CODEX_MODEL'), effort: value('medium', 'setting', 'SF_CODEX_EFFORT') },
+    rules_max_bytes: value('49152', 'default', 'SF_RULES_MAX_BYTES'),
   });
   // Stated by the overlay: from overlay, a model with a path's shape not shown; an explicit executor drops SF_TASK_CHECK_CODEX.
   const stated = (await loadWorkflow('demo', await settings(policyOverlay(['enabled: false', 'executor: codex', 'claude: {effort: low}', 'codex: {model: org/team/model, effort: xhigh}'])))).workflow;
   assert.deepEqual(policyOf(stated), {
     enabled: value('off', 'overlay'), automatic: value('on', 'default', 'SF_TASK_CHECK_AUTO'), executor: value('codex', 'overlay'), codex_beside: null,
-    claude: { model: value('claude-opus-4-1', 'setting', 'SF_REVIEW_MODEL'), effort: value('low', 'overlay') },
+    claude: { model: value('claude-opus-4-1', 'setting', 'SF_REVIEW_MODEL'), effort: value('low', 'overlay'), max_turns: value('30', 'default', 'SF_TASK_CHECK_MAX_TURNS') },
     codex: { model: value(NOT_SHOWN, 'overlay'), effort: value('xhigh', 'overlay') },
+    rules_max_bytes: value('49152', 'default', 'SF_RULES_MAX_BYTES'),
   });
   // A Config without sources (one made by hand): every inherited value counts as a default; the overlay's still show.
   const bare = projectWorkflowView('demo', { workflow: stated, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG).planning!.stages.find((stage) => stage.id === 'task_check')!.policy!;
@@ -1189,6 +1192,92 @@ test('the plan check\'s policy on the Workflow page (SF-412): each value the ove
   assert.match(yaml, /\nplanning:\n {2}task_check:\n {4}enabled: false\n {4}executor: codex\n {4}claude:\n {6}effort: low\n {4}codex:\n {6}model: "<may be a path: not shown>"\n {6}effort: xhigh\n/);
   assert.ok(!yaml.includes('org/team'));
   assert.ok(!projectWorkflowView('demo', { workflow: inherited, template: 'classic.yaml', layers: () => [] }, ENTRY, config).yaml.includes('planning'));
+});
+
+// The two numbers of the planning a settings file may state: the budget of rule files and the turns of
+// the plan check's Claude, each left out when undefined.
+const numbersFile = (base: string, bytes?: number | string, turns?: number | string): string => [
+  'schema_version: 1', `extends: ${base}`, 'planning:', ...(bytes === undefined ? [] : [`  rules_max_bytes: ${bytes}`]), ...(turns === undefined ? [] : ['  task_check:', '    claude:', `      max_turns: ${turns}`]), '',
+].join('\n');
+
+test('the budget of rule files and the turns of the plan check: from the workspace\'s file, from the shared one, the own over the shared one by one, from neither; the plan check\'s policy, the budget of a Start, the page with each origin and its YAML; the snapshot stays the same', async () => {
+  const value = (v: string, from: string, setting: string | null = null) => ({ value: v, from, setting });
+  const [OWN, SHARED] = ['workflows/demo.yaml', 'workflows/_shared.yaml'];
+  const both = numbersFile('classic', 409_600, 100);
+  const config: WorkflowViewConfig = { ...VIEW_CONFIG, taskCheckMaxTurns: 45, rulesMaxBytes: 60_000, sources: { ...settingSources({}), SF_TASK_CHECK_MAX_TURNS: 'environment', SF_RULES_MAX_BYTES: 'environment' } };
+  const set = { turns: value('45', 'setting', 'SF_TASK_CHECK_MAX_TURNS'), bytes: value('60000', 'setting', 'SF_RULES_MAX_BYTES') };
+  // The settings folder, then the number of each with the file that states it (undefined: neither does), the page's two values and the planning in its YAML.
+  const cases: Array<[string, { turns?: number; bytes?: [number, string]; page: { turns: unknown; bytes: unknown }; yaml: unknown }]> = [
+    [await settings(), { page: set, yaml: undefined }],
+    [await settings(both), { turns: 100, bytes: [409_600, OWN], page: { turns: value('100', 'overlay'), bytes: value('409600', 'overlay') }, yaml: { rules_max_bytes: 409_600, task_check: { claude: { max_turns: 100 } } } }],
+    [await sharing(both), { turns: 100, bytes: [409_600, SHARED], page: { turns: value('100', 'shared'), bytes: value('409600', 'shared') }, yaml: { rules_max_bytes: 409_600, task_check: { claude: { max_turns: 100 } } } }],
+    [await sharing(both, numbersFile('shared', 1)), { turns: 100, bytes: [1, OWN], page: { turns: value('100', 'shared'), bytes: value('1', 'overlay') }, yaml: { rules_max_bytes: 1, task_check: { claude: { max_turns: 100 } } } }],
+    [await sharing(both, numbersFile('shared', undefined, 1)), { turns: 1, bytes: [409_600, SHARED], page: { turns: value('1', 'overlay'), bytes: value('409600', 'shared') }, yaml: { rules_max_bytes: 409_600, task_check: { claude: { max_turns: 1 } } } }],
+    // The most each may be, and one alone.
+    [await settings(numbersFile('classic', 16_777_216, 100_000)), { turns: 100_000, bytes: [16_777_216, OWN], page: { turns: value('100000', 'overlay'), bytes: value('16777216', 'overlay') }, yaml: { rules_max_bytes: 16_777_216, task_check: { claude: { max_turns: 100_000 } } } }],
+    [await settings(numbersFile('classic', 5)), { bytes: [5, OWN], page: { ...set, bytes: value('5', 'overlay') }, yaml: { rules_max_bytes: 5 } }],
+    // A file that extends the template takes nothing of the shared one.
+    [await sharing(both, 'schema_version: 1\nextends: classic\n'), { page: set, yaml: undefined }],
+  ];
+  for (const [root, expected] of cases) {
+    const loaded = await loadWorkflow('demo', root);
+    const policy = await resolveTaskCheckPolicy('demo', root);
+    assert.deepEqual(policy, {
+      ...DEFAULT_TASK_CHECK_POLICY, claude: expected.turns === undefined ? {} : { max_turns: expected.turns }, ...(expected.bytes === undefined ? {} : { rulesMaxBytes: expected.bytes[0] }),
+    });
+    const [bytes, file] = expected.bytes ?? [];
+    assert.deepEqual(await rulesBudget('demo', root, 70_000), file === undefined ? { maxBytes: 70_000 } : { maxBytes: bytes, file });
+    const view = projectWorkflowView('demo', loaded, ENTRY, config);
+    const shown = view.planning!.stages.find((stage) => stage.id === 'task_check')!.policy!;
+    assert.deepEqual({ turns: shown.claude.max_turns, bytes: shown.rules_max_bytes }, expected.page);
+    assert.deepEqual((parseYaml(view.yaml) as { planning?: unknown }).planning, expected.yaml);
+    // The merged document passes the effective checks read back as a value.
+    assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(loaded.workflow))), loaded.workflow);
+  }
+  // The setting's default, where neither a file nor the environment has a number.
+  const plain = projectWorkflowView('demo', await loadWorkflow('demo', await settings()), ENTRY, { ...VIEW_CONFIG, sources: settingSources({}) }).planning!.stages.find((stage) => stage.id === 'task_check')!.policy!;
+  assert.deepEqual([plain.claude.max_turns, plain.rules_max_bytes], [value('30', 'default', 'SF_TASK_CHECK_MAX_TURNS'), value('49152', 'default', 'SF_RULES_MAX_BYTES')]);
+  // sf workflow validate prints both, read back the same.
+  const printedOut = sf(['workflow', 'validate', 'demo'], await registered(both));
+  assert.deepEqual([printedOut.status, printedOut.stderr], [0, '']);
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(printedOut.stdout)), printed((await loadWorkflow('demo', await settings(both))).workflow));
+  // A job's snapshot has neither.
+  const [without, numbered] = [await prepare(), await prepare({ overlay: both })];
+  assert.deepEqual([numbered.bytes, numbered.digest], [without.bytes, without.digest]);
+});
+
+test('the budget of rule files and the turns of the plan check refused at their line: out of bounds, no whole number, turns under codex, in a template, for a template without planning; a Start\'s budget says so as rules_failed, and asks for no rounds of the plan revision and no installed skill', async () => {
+  const refusal = async (text: string): Promise<string[]> => failure(async () => loadWorkflow('demo', await settings(text)));
+  for (const [bad, message] of [[0, 'Must be at least 1.'], [16_777_217, 'Must be at most 16777216.'], ['many', 'Expected number.'], [1.5, 'Expected int.'], ['null', 'Expected number.']] as const) {
+    const text = numbersFile('classic', bad);
+    assert.deepEqual(await refusal(text), [`workflows/demo.yaml:${at(text, 'rules_max_bytes')}: planning.rules_max_bytes: ${message}`], String(bad));
+  }
+  for (const [bad, message] of [[0, 'Must be at least 1.'], [100_001, 'Must be at most 100000.'], ['many', 'Expected number.'], [1.5, 'Expected int.']] as const) {
+    const text = numbersFile('classic', undefined, bad);
+    assert.deepEqual(await refusal(text), [`workflows/demo.yaml:${at(text, 'max_turns')}: planning.task_check.claude.max_turns: ${message}`], String(bad));
+  }
+  const codex = policyOverlay(['codex: {max_turns: 5}']);
+  assert.deepEqual(await refusal(codex), [`workflows/demo.yaml:${at(codex, 'max_turns')}: planning.task_check.codex.max_turns: Unknown field.`]);
+  // A template states neither.
+  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  const budgeted = classic.replace('planning:\n', 'planning:\n  rules_max_bytes: 5\n');
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', budgeted)), [`classic.yaml:${at(budgeted, 'rules_max_bytes')}: planning.rules_max_bytes: Unknown field.`]);
+  const turned = classic.replace('    - id: task_check\n', '    - id: task_check\n      claude: {max_turns: 5}\n');
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', turned)), [`classic.yaml:${at(turned, 'claude: {max_turns')}: planning.stages.5.claude: Unknown field.`]);
+  // The budget needs a planning, and no stage of it.
+  const mine = numbersFile('mini', 5);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', mini([A]), { workspace: 'demo', text: mine })), [`workflows/demo.yaml:${at(mine, 'rules_max_bytes')}: planning.rules_max_bytes: The template has no planning section.`]);
+  const stageless = buildWorkflow('mini', planned([stageLine('s_one')]), { workspace: 'demo', text: mine });
+  assert.deepEqual([stageless.workflow.planning!.rules_max_bytes, policyOf(stageless)], [5, { ...DEFAULT_TASK_CHECK_POLICY, rulesMaxBytes: 5 }]);
+
+  const broken = numbersFile('classic', 16_777_217);
+  await assert.rejects(rulesBudget('demo', await settings(broken), 100), {
+    code: 'rules_failed', message: `The plan check settings of demo cannot be read: workflows/demo.yaml:${at(broken, 'rules_max_bytes')}: planning.rules_max_bytes: Must be at most 16777216.`,
+  });
+  // The revision on without rounds, and a skill nobody installed: the plan check's reader refuses the first.
+  const open = await settings(`${numbersFile('classic', 5)}  plan_revision: {enabled: true}\n  task_check: {claude: {skills: [nobody-has-it]}}\n`);
+  await assert.rejects(resolveTaskCheckPolicy('demo', open), WorkflowError);
+  assert.deepEqual(await rulesBudget('demo', open, 100), { maxBytes: 5, file: 'workflows/demo.yaml' });
 });
 
 // A workspace overlay's plan revision patch, its lines under planning.plan_revision.

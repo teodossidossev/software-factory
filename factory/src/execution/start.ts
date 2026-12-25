@@ -28,6 +28,7 @@ import { Runners } from '../runner.js';
 import { jobSkills, recordSkills, skillMembers, stepLists, turnSkills } from '../skills.js';
 import { pickUpAgentScratch, releaseAllAgentScratch } from '../agent-scratch.js';
 import { claimWriteGrant } from '../protected-paths.js';
+import { rulesBudget } from '../task-check-settings.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, taskFixSession, taskImportant, taskPoints, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import { WorkflowError } from '../workflow.js';
 import { claimsDesign, DesignFreeze, touchesDesign } from '../workflow-principles.js';
@@ -473,10 +474,10 @@ export class StartPart {
 
   // The job's coding rules, collected once at its first base commit and stored in its
   // directory (rules.md, rules.json) for every later prompt; the block, '' when none were found.
-  // Throws when they cannot be collected or stored, or when a file does not fit SF_RULES_MAX_BYTES whole (rules_over_budget): the job does not start without them.
+  // Throws when they cannot be collected or stored, or when a file does not fit the workspace's budget (rulesBudget) whole (rules_over_budget): the job does not start without them.
   async #collectJobRules(workspace: Workspace, ticket: string, baseCommit: string): Promise<string> {
     const collected = await collectStartRules(workspace.workCheckout, baseCommit, {
-      workspace: workspace.name, skip: workspace.rulesSkip ?? [], configDir: configDir(), maxBytes: this.#settings.config.rulesMaxBytes,
+      workspace: workspace.name, skip: workspace.rulesSkip ?? [], configDir: configDir(), ...(await rulesBudget(workspace.name, configDir(), this.#settings.config.rulesMaxBytes)),
     });
     await writeJobRules(this.#store.jobs.dir(workspace.name, ticket), collected);
     return collected.block;

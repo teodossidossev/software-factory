@@ -438,6 +438,33 @@ test('sf check-task is not refused by the rules budget: its prompt gives what fi
   assert.ok(!entry!.prompt.includes('Name things plainly.'));
 });
 
+test('sf check-task and an automatic check take Claude\'s turns and the budget of rule files from the workspace\'s workflow file, over both settings of the environment; a new number in the file counts from the next check', async () => {
+  const { env, repo } = await checkEnv('check-file-numbers', 'C-14', taskText('C-14'), { SF_RULES_MAX_BYTES: '200' });
+  // The rule files need 106 bytes: at 100, docs/style.md (30) is left out; the setting would give them all.
+  await putRules(env, repo);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  const numbers = (bytes: number, turns: number): Promise<void> =>
+    writeFile(join(env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nplanning:\n  rules_max_bytes: ${bytes}\n  task_check:\n    claude:\n      max_turns: ${turns}\n`);
+  const seen = async (): Promise<[string | undefined, boolean, boolean]> => {
+    const { argv, prompt } = (await reviewLog(env)).at(-1)!;
+    return [option(argv, 'max-turns'), prompt.includes('Name things plainly.'), prompt.includes('\n\nNot included, read them if relevant: docs/style.md\n</rules>')];
+  };
+  await numbers(100, 100);
+  await reviewScript(env, [{ output: OUTPUT }, { output: OUTPUT }, { output: OUTPUT }]);
+  const run = await runCli(env, ['check-task', 'app', 'C-14']);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(await seen(), ['100', false, true]);
+
+  // The automatic check of one TaskChecks, as sf serve holds it, before and after a change of the file.
+  const checks = new TaskChecks({ ...checkSettings(loadConfig(processEnv(env)), env.config), followUp: false, resolve: async () => ({ name: 'app', readCheckout: repo, workCheckout: repo }) });
+  const auto = async (): Promise<string | undefined> => (await asEnv(env, async () => (await checks.startAuto('app', 'C-14', new AbortController().signal)).ended))?.status;
+  assert.equal(await auto(), 'checked');
+  assert.deepEqual(await seen(), ['100', false, true]);
+  await numbers(106, 7);
+  assert.equal(await auto(), 'checked');
+  assert.deepEqual(await seen(), ['7', true, false]);
+});
+
 test('sf check-task (SF-220): the workspace\'s own slice.change_max_files of norms.json holds the expected files; the prompt does not change', async () => {
   const content = taskText('C-12');
   const { env } = await checkEnv('check-norms', 'C-12', content);

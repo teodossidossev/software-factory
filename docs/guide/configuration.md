@@ -766,13 +766,24 @@ no rule format of its own. They are collected in this order:
 disagree. Neither changes the factory's own rules (Git, the Task file, the Report, the Fix
 sections, the tools).
 
-**Budget** (`SF_RULES_MAX_BYTES`, default 48 KiB of file content): a job starts only when every
-rule file fits whole. When the files need more, Start, Restart and the queue's own start fail the
-job with `rules_over_budget`; the message names the files over the budget with their sizes, and
-the bytes all the files need. Raise `SF_RULES_MAX_BYTES` to at least that number and restart
-`sf serve`, or list a repository file in `rules_skip` (below), the one deliberate way to leave a
-document out; then `sf restart` the ticket. A job that already runs keeps the rules it started
-with.
+**Budget** (48 KiB of file content by default): a job starts only when every rule file fits whole.
+When the files need more, Start, Restart and the queue's own start fail the job with
+`rules_over_budget`; the message names the files over the budget with their sizes, the bytes all the
+files need, and the place where the budget is set. Raise it there to at least that number:
+
+- for one workspace, in its `workflows/<workspace>.yaml`, or for all of them in
+  `workflows/_shared.yaml` ([Planning](planning.md#settings-all-workspaces-share)); it counts from
+  the next Start and the next plan check, without a restart:
+
+  ```yaml
+  planning:
+    rules_max_bytes: 409600
+  ```
+
+- where neither file states it, in `SF_RULES_MAX_BYTES`; then restart `sf serve`.
+
+Or list a repository file in `rules_skip` (below), the one deliberate way to leave a document out.
+Then `sf restart` the ticket. A job that already runs keeps the rules it started with.
 
 The Task check is never refused: it gets what fits. Your files come first, so the repository's
 never push them out. The workspace file is given whole if it fits, else cut to the budget; then the

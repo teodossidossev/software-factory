@@ -2,7 +2,8 @@
 // Codex gate, Simplify and the hand-over. Through the real sf serve, runner and CLI with the fake Claude and
 // Codex, on claims of the workflow engine: none of them runs where the job's frozen workflow has it off,
 // whatever starts it; the claims that would lose a review the Task names, or leave the review round without
-// a reviewer, are refused; the strip; and the classic engine, which reads no enabled.
+// a reviewer, are refused; the strip; and the classic engine, which reads no enabled. And the review rules a
+// settings file states (when the gate runs in full, the full and the sensitive paths) at each place that asks.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -244,6 +245,59 @@ test('the hand-over off with SF_HANDOFF=checkout: ready with the notice, the che
   assert.deepEqual([git(w.repo, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), await readFile(join(w.repo, 'README.md'), 'utf8'), await gateRuns(w)], [handed.branch, 'hello user\n', 1]);
   await unpinned(w);
 }));
+
+describe('the review rules of a settings file', PARALLEL, () => {
+  const rules = (...lines: string[]): string => `${file([])}reviews:\n${lines.map((line) => `  ${line}\n`).join('')}`;
+  const written = (path: string, text: string): Fields => ({ write: { [path]: `${text}\n` }, text: `Report of ${text}` });
+  const [DEPLOY, DB] = ['deploy/run.txt', 'db/a.sql'];
+  const accepting: Fields = { output: { verdict: 'clean', summary: 'Read.', items: [], accepted_sensitive: [DEPLOY] } };
+  const reasonsOf = async (w: World, iteration: number): Promise<unknown[]> => {
+    const level = await levelOf(w, iteration);
+    return [level?.level, level?.ran, level?.reasons];
+  };
+
+  // The settings name neither folder where the file does: a place that reads one of them gives another level, mark, whole file or hand-over below.
+  test('gate_level: auto and one folder in each list, over SF_GATE_LEVEL=full and other lists: the level, the marks, the hand-over, a delta round\'s whole file and a quick fix go by the file', TIMEOUT, () => world('rules', {
+    own: rules('gate_level: auto', 'gate_full_paths: ["db/**"]', 'sensitive_paths: ["deploy/**"]'), front: 'review: claude',
+    extra: { SF_GATE_LEVEL: 'full', SF_HANDOFF: 'checkout', SF_GATE_FULL_PATHS: 'deploy/**', SF_SENSITIVE_PATHS: 'other/**' },
+    turns: [written(DEPLOY, 'one'), PREPARED, written(DB, 'two'), PREPARED, written(DB, 'three'), PREPARED], reviews: [accepting, accepting, accepting], gates: [accepting, accepting, accepting],
+  }, async (w) => {
+    const marksOf = async (iteration: number): Promise<unknown[]> => ((await w.jobs.readMeta('app', T, iteration)).files ?? []).map(({ path, sensitive }) => [path, sensitive]).sort();
+    const waits = { code: 'handoff_sensitive', message: `it changes files your IDE or tools may run: ${DEPLOY}; read them, then hand it over` };
+    const NAMED = `the workflow's gate_full_paths: ${DB}`;
+    await start(w);
+    await reach(w, READY, 1);
+    assert.deepEqual([await reasonsOf(w, 1), await marksOf(1), (await jobOf(w)).handoff_skipped], [['full', true, [`sensitive: ${DEPLOY}`]], [[DEPLOY, 'undeclared']], waits]);
+
+    await sf(w, 'say', 'Add the table.');
+    await reach(w, READY, 2);
+    assert.deepEqual([await reasonsOf(w, 2), await marksOf(2), (await jobOf(w)).handoff_skipped], [['full', true, ['delta since iteration 1: 1 file, 1 line', NAMED]], [[DB, 'no'], [DEPLOY, 'undeclared']], waits]);
+    const whole = `their whole section of the change is in <patch> below and judged whole: ${DB}.`;
+    for (const { prompt } of [(await reviewLog(w.env)).at(-1)!, (await codexLog(w.env)).at(-1)!]) {
+      assert.ok(prompt.includes(whole), prompt.slice(0, 3000));
+    }
+
+    await sf(w, 'quickfix', 'Rename the table.');
+    await reach(w, READY, 3);
+    assert.deepEqual((await typed(w, 'quick_fix')).map(({ action, reasons }) => [action, reasons]), [['asked', undefined], ['full', [NAMED]]]);
+    assert.deepEqual(await reasonsOf(w, 3), ['full', true, ['delta since iteration 2: 1 file, 2 lines', NAMED]]);
+    assert.deepEqual((await typed(w, 'gate_level')).map(({ iteration, reasons }) => [iteration, (reasons as string[]).at(-1)]), [[1, `sensitive: ${DEPLOY}`], [2, NAMED], [3, NAMED]]);
+    assert.deepEqual([await claudeRuns(w), await gateRuns(w)], [['review 1', 'review 2', 'review 3'], 3]);
+    await unpinned(w);
+  }));
+
+  test('gate_level: full with SF_GATE_LEVEL=auto: Codex reads both rounds of a change of Markdown alone, beside Claude', TIMEOUT, () => world('rules-text', {
+    own: rules('gate_level: full'), front: 'review: claude', extra: { SF_GATE_LEVEL: 'auto' }, turns: [turn('world'), turn('reader'), PREPARED], reviews: [FIX, CLEAN], gates: [CLEAN, CLEAN],
+  }, async (w) => {
+    await start(w);
+    await reach(w, READY, 2);
+    for (const iteration of [1, 2]) {
+      assert.deepEqual([(await w.jobs.readMeta('app', T, iteration)).files?.map(({ path }) => path), await reasonsOf(w, iteration)], [['README.md'], ['full', true, ['the workflow\'s gate_level: full']]], `iteration ${iteration}`);
+    }
+    assert.deepEqual([await claudeRuns(w), await gateRuns(w)], [['review 1', 'review 2'], 2]);
+    await unpinned(w);
+  }));
+});
 
 describe('the frozen run decides, not the file of the moment', PARALLEL, () => {
   const steps = ['codex_gate', 'simplify', 'handover'];

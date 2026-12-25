@@ -1644,6 +1644,27 @@
                 "ticket",
                 "always"
               ]
+            },
+            "gate_level": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "full"
+              ]
+            },
+            "gate_full_paths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "sensitive_paths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           },
           "additionalProperties": false

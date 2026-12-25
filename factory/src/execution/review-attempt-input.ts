@@ -12,12 +12,13 @@ import { TASK_DIR } from '../task-file.js';
 import { pinBearing } from '../workflow-skills.js';
 import { readCheckNotes } from './check-notes.js';
 import type { SettingsPort } from './ports.js';
+import { reviewRules } from './workflow-step-model.js';
 
 // What the input is read with: the job store, the settings, and the review part's may_touch of the
 // Task file (undefined: unreadable) and its reads of a delta round.
 export interface ReviewInputDeps {
   jobs: JobStore;
-  settings: Pick<SettingsPort, 'config' | 'handbook' | 'resolve'>;
+  settings: Pick<SettingsPort, 'config' | 'handbook' | 'resolve' | 'engine'>;
   mayTouch: (job: Job) => Promise<string[] | undefined>;
   deltaReads: (job: Job) => DeltaReads;
 }
@@ -49,7 +50,7 @@ export async function reviewAttemptInput(deps: ReviewInputDeps, job: Job, worktr
   const [{ report, patch }, meta] = await Promise.all([jobs.readIteration(name, ticket, iteration), jobs.readMeta(name, ticket, iteration)]);
   // A delta round's material; none when its delta can no longer be rebuilt (then recorded as skipped: a whole round).
   const deltaOf = async (): Promise<Pick<ReviewInput, 'delta'>> => {
-    const delta = await deltaMaterial(meta, patch, { mayTouch: await deps.mayTouch(job), fullPaths: config.gateFullPaths, sensitivePaths: config.sensitivePaths }, deps.deltaReads(job));
+    const delta = await deltaMaterial(meta, patch, { mayTouch: await deps.mayTouch(job), ...(await reviewRules({ store: { jobs }, settings }, job)) }, deps.deltaReads(job));
     return delta === undefined ? {} : { delta };
   };
   return {

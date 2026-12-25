@@ -6,7 +6,7 @@
 // (quickFixDecision); src/execution/quick-fix-step.ts applies it.
 import * as z from 'zod/v4';
 import { FactoryError } from './errors.js';
-import { pathRiskReasons } from './gate-level.js';
+import { pathRiskReasons, type ReviewRules } from './gate-level.js';
 import { runGit } from './git.js';
 import type { FileChange, IterationMeta, Job } from './jobs.js';
 
@@ -93,17 +93,14 @@ export async function readDelta(cwd: string, from: string, to: string): Promise<
   return delta;
 }
 
-// What quickFixDecision judges.
-export interface QuickFixInput {
+// What quickFixDecision judges, with the job's full and sensitive paths (ReviewRules).
+export interface QuickFixInput extends Omit<ReviewRules, 'setting'> {
   // The change since the hand-over, or why it could not be read.
   delta: DeltaEntry[] | { error: string };
   // The new iteration's file list (meta.json files); undefined when it has none.
   files: readonly FileChange[] | undefined;
   // The Task's may_touch; undefined when the Task file could not be read.
   mayTouch: readonly string[] | undefined;
-  // SF_GATE_FULL_PATHS, SF_SENSITIVE_PATHS.
-  fullPaths: readonly string[];
-  sensitivePaths: readonly string[];
   // SF_QUICK_FIX_MAX_LINES, SF_QUICK_FIX_MAX_FILES.
   maxLines: number;
   maxFiles: number;
@@ -135,7 +132,7 @@ export function quickFixDecision(input: QuickFixInput): { quick: boolean; files:
   if (input.files === undefined) {
     reasons.push('unknown: the iteration has no file list');
   }
-  reasons.push(...pathRiskReasons(paths, { mayTouch: input.mayTouch ?? [], fullPaths: input.fullPaths, sensitivePaths: input.sensitivePaths, files: input.files ?? [] }));
+  reasons.push(...pathRiskReasons(paths, { mayTouch: input.mayTouch ?? [], fullPaths: input.fullPaths, sensitivePaths: input.sensitivePaths, stated: input.stated, files: input.files ?? [] }));
   const outside = new Set((input.files ?? []).filter((file) => file.scope === 'out').map((file) => file.path));
   reasons.push(...paths.filter((path) => outside.has(path)).map((path) => `scope: ${path}`));
   return { quick: reasons.length === 0, files: delta.length, lines, reasons };

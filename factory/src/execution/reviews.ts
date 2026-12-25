@@ -60,7 +60,7 @@ import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { reviewAttemptInput } from './review-attempt-input.js';
 import { denialScope, reviewRedactor, sessionDenials } from './review-denials.js';
-import { launchModel, stepOff } from './workflow-step-model.js';
+import { launchModel, reviewRules, stepOff } from './workflow-step-model.js';
 import {
   type ClaudeSettings, hasEvent, publishGateEnd, publishReviewEnd, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip,
 } from './review-result-hooks.js';
@@ -606,7 +606,7 @@ export class ReviewsPart {
   // either review and before the gate's budget check, so a gate that does not run never stops on gate_budget. A decision already recorded in
   // gate-level.json (the job picked up again after a pause, a park or a restart of sf serve) is used as it is, and its event appended when a runner killed
   // between the two left it out of the log (#recordLevel); otherwise the level is decided from the job's change at the iteration (its meta.json files), or
-  // in a delta round from its delta (skipped first if it can no longer be rebuilt, checkedMeta), and the Task's may_touch (roundGateDecision), and
+  // in a delta round from its delta (skipped first if it can no longer be rebuilt, checkedMeta), the Task's may_touch and the job's rules (reviewRules), and
   // recorded with its gate_level event. A gate that the job's frozen workflow turns off (stepOff), beside the Claude review, is at level none instead.
   // record false: decided so, and nothing written (a skipped delta neither). Only under the lock.
   async #gateRuns(job: Job, record: boolean): Promise<GateDecision> {
@@ -628,11 +628,9 @@ export class ReviewsPart {
       // No file list: the level cannot be known, so it is full.
       console.error(error);
     }
-    const { config } = this.#settings;
     // Without the Claude review the gate is the job's only review: it always runs, at level full.
     const decision = roundGateDecision({
-      files: meta?.files, patchTruncated: meta?.patch_truncated === true, mayTouch: claudeReviews(job) ? await this.#mayTouch(job) : [], setting: config.gateLevel,
-      fullPaths: config.gateFullPaths, sensitivePaths: config.sensitivePaths,
+      files: meta?.files, patchTruncated: meta?.patch_truncated === true, mayTouch: claudeReviews(job) ? await this.#mayTouch(job) : [], ...(await reviewRules(this.#holdPorts, job)),
     }, { claudeReview: claudeReviews(job), gateFixes: job.gate_fixes, clean: job.clean }, meta?.delta);
     await (record ? this.#recordLevel(job, decision) : undefined);
     return decision;

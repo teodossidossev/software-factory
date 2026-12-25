@@ -499,6 +499,45 @@ test('the reviews section: from the shared file, from the workspace\'s and from 
   assert.deepEqual(await failure(async () => buildWorkflow('classic', template)), [`${at(CLASSIC, template, 'reviews: {')}: reviews: Unknown field.`]);
 });
 
+test('the review rules of the reviews section: each alone from the shared file and from the workspace\'s, each with its file; a list takes the place of the shared one whole, an empty one too; a wrong word, a text for a list and an empty text are refused at their line', async () => {
+  const rules = (base: string, ...lines: string[]): string => file(base, 'reviews:', ...lines.map((line) => `  ${line}`));
+  const reviewsOf = async (shared?: string, own?: string) => {
+    const { workflow, setIn } = await loadWorkflow('app', await settings(shared, own));
+    return [workflow.reviews, ...['gate_level', 'gate_full_paths', 'sensitive_paths'].map((field) => setIn(['reviews', field]))];
+  };
+  const [LEVEL, FULL, SENSITIVE] = ['gate_level: full', 'gate_full_paths: ["migrations/**", "*.sql"]', 'sensitive_paths: ["deploy/**"]'] as const;
+  const alone = [
+    [LEVEL, { gate_level: 'full' }], [FULL, { gate_full_paths: ['migrations/**', '*.sql'] }], [SENSITIVE, { sensitive_paths: ['deploy/**'] }],
+  ] as const;
+  for (const [index, [line, value]] of alone.entries()) {
+    const from = (label: string): unknown[] => [value, ...[0, 1, 2].map((place) => (place === index ? label : undefined))];
+    assert.deepEqual(await reviewsOf(rules('classic', line)), from(SHARED));
+    assert.deepEqual(await reviewsOf(undefined, rules('classic', line)), from(OWN));
+  }
+  // Field by field: each from the last file that says it.
+  const shared = rules('classic', LEVEL, FULL, SENSITIVE);
+  assert.deepEqual(await reviewsOf(shared, rules('shared', 'gate_level: auto', 'gate_full_paths: ["src/billing/**"]')),
+    [{ gate_level: 'auto', gate_full_paths: ['src/billing/**'], sensitive_paths: ['deploy/**'] }, OWN, OWN, SHARED]);
+  assert.deepEqual(await reviewsOf(shared, rules('shared', 'gate_full_paths: []', 'sensitive_paths: []')),
+    [{ gate_level: 'full', gate_full_paths: [], sensitive_paths: [] }, SHARED, OWN, OWN]);
+  for (const [label, base] of [[SHARED, 'classic'], [OWN, 'shared']] as const) {
+    const refusal = async (text: string): Promise<string[]> => failure(async () => loadWorkflow('app', label === SHARED ? await settings(text) : await settings(file('classic'), text)));
+    const light = rules(base, SENSITIVE, 'gate_level: light');
+    assert.deepEqual(await refusal(light), [`${at(label, light, 'gate_level')}: reviews.gate_level: Expected "auto" or "full".`]);
+    for (const field of ['gate_full_paths', 'sensitive_paths']) {
+      const bare = rules(base, LEVEL, `${field}: src/**`);
+      assert.deepEqual(await refusal(bare), [`${at(label, bare, field)}: reviews.${field}: Expected array.`]);
+      const empty = rules(base, LEVEL, `${field}: ["src/**", ""]`);
+      assert.deepEqual(await refusal(empty), [`${at(label, empty, '""')}: reviews.${field}.1: Must not be empty.`]);
+    }
+  }
+  // What the claim freezes: the merged values, and nothing for a field no file says.
+  const frozen = async (...files: string[]) => parseSnapshot(await prepare(await settings(...files), [], CONFIG, CLAIM), 'workflow').payload.workflow.reviews;
+  assert.deepEqual(await frozen(shared, rules('shared', 'sensitive_paths: []')), { gate_level: 'full', gate_full_paths: ['migrations/**', '*.sql'], sensitive_paths: [] });
+  assert.deepEqual(await frozen(file('classic', 'reviews: {claude_review: always}')), { claude_review: 'always' });
+  assert.equal(await frozen(file('classic')), undefined);
+});
+
 test('the frozen Claude review follows the files\' claude_review on the workflow engine, under the Task\'s key and at each layer; a classic claim keeps the section and goes by the setting', async () => {
   const frozen = async (word: string, review: 'claude' | 'codex' | undefined, claudeReview: 'ticket' | 'always', workflow: boolean): Promise<unknown[]> => {
     const root = await settings(file('classic', 'reviews:', `  claude_review: ${word}`));

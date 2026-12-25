@@ -551,11 +551,20 @@ const patch = z.strictObject({
   preview: previewSchema.optional(),
 });
 
-// Who reviews a job, set by a settings file and never by a template. claude_review: which Tasks get
-// the Claude review, in the words of SF_CLAUDE_REVIEW, which decides where no file says anything:
-// ticket, only one that says review: claude; always, every one but those that say review: codex
-// (src/config.ts's claudeReviewDecision).
-const reviews = z.strictObject({ claude_review: z.enum(['ticket', 'always']).optional() });
+// Who reviews a job and how closely, set by a settings file and never by a template. claude_review:
+// which Tasks get the Claude review, in the words of SF_CLAUDE_REVIEW, which decides where no file says
+// anything: ticket, only one that says review: claude; always, every one but those that say
+// review: codex (src/config.ts's claudeReviewDecision). gate_level, gate_full_paths and
+// sensitive_paths: when the Codex gate runs in full and which paths are sensitive, in the words of
+// SF_GATE_LEVEL, SF_GATE_FULL_PATHS and SF_SENSITIVE_PATHS, each of which decides where no file says
+// anything (src/execution/workflow-step-model.ts's reviewRules). A list takes the place of a lower
+// file's and of the setting's whole; an empty one leaves none.
+const reviews = z.strictObject({
+  claude_review: z.enum(['ticket', 'always']).optional(),
+  gate_level: z.enum(['auto', 'full']).optional(),
+  gate_full_paths: z.array(text).optional(),
+  sensitive_paths: z.array(text).optional(),
+});
 
 // A settings file, the shared one or a workspace's own: what it extends (a template, or for a
 // workspace's file the shared one) and what it changes.

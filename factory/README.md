@@ -803,7 +803,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_PLANNING_DIR` | `~/planning` | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; absolute; `sf serve` reads it too, for the prototypes it serves: set it in `auth.env`, since the service copies none from your shell. |
 | `SF_PLANNER_TRUST` | `ask` | Who accepts Claude Code's trust dialog for a planning copy: `ask`, you, once per copy (`sf planner trust`); `auto`, the factory, for its own planning copies only (section The planner session). Read by `sf planner setup` and `sf planner start` at their start; empty is the default, anything else stops them (`invalid_config`). |
 | `SF_MAX_JOBS` | `3` | The default of the run queue's limit `max_running` (section Run queue), within 1-20, while `queue.json` does not exist yet; `sf queue limit` and the board's stepper change the limit from then on. |
-| `SF_SENSITIVE_PATHS` | empty | Comma-separated globs added to the sensitive paths of `src/rules.ts`. |
+| `SF_SENSITIVE_PATHS` | empty | Comma-separated globs added to the sensitive paths of `src/rules.ts`. On the workflow engine the list `reviews.sensitive_paths` in the job's frozen workflow takes the place of this one (section Jobs, the gate level). |
 | `SF_CHECK_AFTER_START_MIN` | `15` | `check_after_minutes` in the result of a start and of the job's status during the first iteration. |
 | `SF_CHECK_AFTER_FIX_MIN` | `5` | `check_after_minutes` in the job's status during later iterations. |
 | `SF_MAX_TURNS` | `150` | `maxTurns` of every Implementer turn. |
@@ -847,8 +847,8 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_TEST_HEAP_MB` | `4096` | Node's old-space heap in MB in each run of a workspace's `test_command` and `e2e_command` (SF-410, section MR preparation): `--max-old-space-size=<MB>` appended to the run's `NODE_OPTIONS`; 1 to 100000 (digits only), empty is `4096`, `off` adds nothing. Read by each run from the environment of the process that runs it; neither it nor the factory's own `NODE_OPTIONS` reaches the sandbox. An invalid value makes the run `unavailable` with its message. A failed run whose output has Node's `FATAL ERROR: … JavaScript heap out of memory` line gets the reason "Node heap limit reached"; after it an e2e run probes its ports again as after a failure without a reason, and a port that stopped answering makes it `unavailable` as before. |
 | `SF_SERVICE_MEMORY_MAX` | `75%` | `MemoryMax=` of the service's `memory.conf` drop-in (SF-410, section Service): `off` (no `MemoryMax=` line), a whole percentage `1%` to `100%`, or a positive number of bytes with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `75%`; written as given (`48G` stays `48G`). Read by `sf service install` and a normal `sf update` (from the shell, else `auth.env`) before either writes anything or looks at the install; anything else refuses with `invalid_config` naming it. `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it, nor does `sf serve`. |
 | `SF_PROCESS_MEMORY_MAX` | `15G` | The memory each single process may ask for, `sf serve` itself and all it starts (`src/process-limit.ts`): `off`, or a number of bytes from `1G` up with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `15G`; anything else refuses to start (`invalid_config`). `sf serve` and `sf up` run `prlimit --pid <own pid> --data=<bytes> --core=1` before they start any other program; what they start inherits both limits and cannot raise them (`--core=1`: no crash dump). A `prlimit` that is missing or fails is one line, `warning: the memory limit of each process (SF_PROCESS_MEMORY_MAX) could not be set in full: <reason>; sf serve goes on.` `off` runs nothing. |
-| `SF_GATE_LEVEL` | `auto` | The gate level of each iteration (SF-092, section Jobs): `auto` by the risk of the job's change (`full`, `light` or `none`); `full` runs the gate in every round, as before SF-092. Empty is the default; anything else refuses to start (`invalid_config`). |
-| `SF_GATE_FULL_PATHS` | empty | Comma-separated globs (as `SF_SENSITIVE_PATHS`) whose changed paths make an iteration's gate level `full`. |
+| `SF_GATE_LEVEL` | `auto` | The gate level of each iteration (SF-092, section Jobs): `auto` by the risk of the job's change (`full`, `light` or `none`); `full` runs the gate in every round, as before SF-092. Empty is the default; anything else refuses to start (`invalid_config`). On the workflow engine `reviews.gate_level` in the job's frozen workflow comes before it. |
+| `SF_GATE_FULL_PATHS` | empty | Comma-separated globs (as `SF_SENSITIVE_PATHS`) whose changed paths make an iteration's gate level `full`. On the workflow engine the list `reviews.gate_full_paths` in the job's frozen workflow takes the place of this one. |
 | `SF_SMOKE_MODEL` | `haiku` | The model of `sf smoke`'s job (section Live smoke test): its `SF_MODEL` and `SF_REVIEW_MODEL` (Implementer, Claude review, Task check). |
 | `SF_SMOKE_CODEX_MODEL` | unset | The gate's model in `sf smoke`, its `SF_CODEX_MODEL`; unset uses Codex's default. |
 | `SF_SANDBOX` | on | `off` runs the Implementer, the reviews, the simplification pass and the Task check without Claude Code's sandbox, and the Codex gate (SF-125) and the Implementer's Claude Code (SF-181) without their bubblewrap wrappers. The path denials for the tools (SF-100) still apply; those for Bash go with the sandbox. |
@@ -1502,6 +1502,10 @@ settings.
 Version 31: the workflow in a job's `workflow.snapshot.json` may hold the settings files' section
 `reviews`; an older factory's check refuses such a snapshot. Its migration from 30 changes nothing,
 since a job without the section goes on with the `claude_review` of its `job.json`.
+
+Version 32: that section may hold `gate_level`, `gate_full_paths` and `sensitive_paths`; an older
+factory's check refuses such a snapshot. Its migration from 31 changes nothing, since a job whose
+section states none of them goes on with the settings.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -2681,22 +2685,33 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   job with it whose workflow turns the gate off, always `none` (reason `the job's workflow turns it
   off`, `files` and `lines` `null`); on any other, from the job's whole change at that iteration (its `meta.json` `files`), or in a
   delta round from its delta (below):
-  - `full` (the gate's rounds, up to `SF_GATE_MAX_ROUNDS`) when `SF_GATE_LEVEL=full`; or a changed
-    path (a rename's old path too, by `SENSITIVE_PATHS` and `SF_SENSITIVE_PATHS`) is sensitive
+  - `full` (the gate's rounds, up to `SF_GATE_MAX_ROUNDS`) when the job's gate level is `full`
+    (reason `the workflow's gate_level: full`, or `SF_GATE_LEVEL=full` by the setting); or a changed
+    path (a rename's old path too, by `SENSITIVE_PATHS` and the job's sensitive paths) is sensitive
     (`declared` or `undeclared`, section Marked paths), named by the Task's `may_touch` (read from
     the Task file in the work checkout, as the marks are; one that cannot be read is `full`),
     security-relevant (one of its words is in `SECURITY_WORDS`: `auth`, `oauth`, `token(s)`,
     `secret(s)`, `credential(s)`, `password(s)`, `crypto`, `cipher`, `sandbox`, `permission(s)`,
     `redact`, `session(s)`, `login`, `signing`, `signature`, `jwt`, `cert(s)`; the words of a path
     are split on `/`, `.`, `-`, `_` and camelCase boundaries, lowercased: so `src/authToken.ts` is,
-    `src/author.ts` is not), matched by `SF_GATE_FULL_PATHS`, or a `CLAUDE.md` or `AGENTS.md` at any
-    depth; or the change is large (more than 400 added plus deleted lines, or more than 12 files);
+    `src/author.ts` is not), matched by the job's full paths (reason `the workflow's
+    gate_full_paths: <paths>`, or `SF_GATE_FULL_PATHS: <paths>` by the setting), or a `CLAUDE.md` or
+    `AGENTS.md` at any depth; or the change is large (more than 400 added plus deleted lines, or more than 12 files);
     or the level cannot be known (no `files` in `meta.json`, or `patch_truncated`).
   - `none` when every changed path is documentation (a `.md` file at any depth, or anything under
     the root's `docs/`) and no `full` rule matches; an empty change is `light`.
   - `light` otherwise: one round. The gate runs only while the job's `gate_fixes` is 0; once it has
     asked for a fix, a later `light` iteration skips it: the Claude review checks the fixes of the
     gate's items through the ledger, and Claude's verdict decides, as with `SF_GATE=off`.
+  - The job's gate level, full paths and sensitive paths (`reviewRules` in
+    `src/execution/workflow-step-model.ts`): on the workflow engine each is what
+    `reviews.gate_level` (`auto` or `full`), `reviews.gate_full_paths` and
+    `reviews.sensitive_paths` (lists of globs) say in the job's frozen workflow: the word of the
+    workspace's settings file, else of the shared one, as the files were at Start. A list replaces a
+    lower file's and the setting's whole, and `[]` leaves none; what the factory itself holds for
+    risky or sensitive counts all the same. One that no file states, and all three on the classic
+    engine and for a workflow run that cannot be read (which is logged), follows its setting, in a
+    running job too: `SF_GATE_LEVEL`, `SF_GATE_FULL_PATHS`, `SF_SENSITIVE_PATHS`.
   - With `none` and a skipped `light` the Claude review runs alone and its clean verdict goes to
     the clean path as the gate-off path does (the simplification pass, MR preparation, Claude's
     `accepted_sensitive`), never stopping on `gate_budget`. The level is decided again at each
@@ -3026,8 +3041,9 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     `git diff --numstat --no-renames` from the baseline to the new iteration's `commit_tree`. It is
     quick with at most `SF_QUICK_FIX_MAX_LINES` added plus deleted lines (default 30) and at most
     `SF_QUICK_FIX_MAX_FILES` files (default 2), and none of: a binary or submodule entry; a path
-    the gate level's path rules name (`pathRiskReasons`: sensitive, `may_touch`, security words,
-    `SF_GATE_FULL_PATHS`, agents' files), applied to the change's paths only; a path the new
+    the gate level's path rules name (`pathRiskReasons`: sensitive, `may_touch`, security words, the
+    job's full paths, agents' files; the full and the sensitive paths of the job's frozen workflow,
+    else of `SF_GATE_FULL_PATHS` and `SF_SENSITIVE_PATHS`), applied to the change's paths only; a path the new
     iteration marks outside the Task's scope; a change, a Task file or a frozen workflow that cannot
     be read. Reasons: `size: 31 lines`, `size: 3 files`, `binary: <path>`, `submodule: <path>`, the gate level's
     (`sensitive: package.json`), `scope: <path>`, `unknown: <message>`, and `review: the workflow has
@@ -3805,8 +3821,10 @@ build files at any depth and the build wrappers (`**/pom.xml`, `**/build.gradle`
 `compose*.yml`, `.dockerignore`, `Makefile`), IDE and agent files (`.idea/**`, `.vscode/**`,
 `.claude/**`, `.codex/**`, `CLAUDE.md`, `AGENTS.md`), Git hooks (`.husky/**`, `.githooks/**`) and
 every dotfile in the root (`.envrc` and `.mcp.json` among them). A sensitive path also keeps the
-automatic hand-over from running (section Hand-over to your checkout). `SF_SENSITIVE_PATHS`
-(comma-separated globs) adds patterns. The Task file's front matter may declare `may_touch:` with
+automatic hand-over from running (section Hand-over to your checkout). A settings file's
+`reviews.sensitive_paths` (a list of globs) adds patterns on the workflow engine, as the job's
+frozen workflow holds it; where no file states it, and on the classic engine, `SF_SENSITIVE_PATHS`
+(comma-separated globs) does. The Task file's front matter may declare `may_touch:` with
 paths or globs the ticket is expected to change (`[a, b]` or `a, b`): a sensitive path matching it
 is `declared`, every other sensitive path `undeclared`. The Report's `## Changed files` lists the
 sensitive paths first under `### Sensitive` (each `declared` or `undeclared`, `deleted` when it
@@ -5120,8 +5138,8 @@ VS Code runs `tasks.json` tasks on folder open, a `.claude/settings.json` hook r
 `claude` start, `.husky/` hooks at the next commit. Before the automatic hand-over the factory
 lists the prepared change's paths (`git diff --name-status -z -M <base> <prepared>`, with the
 factory's Git safety arguments): every added, changed and deleted path, and both paths of a
-rename. When one of them is sensitive (section Marked paths: `SENSITIVE_PATHS` and
-`SF_SENSITIVE_PATHS`; the Task's `may_touch` exempts nothing here, nor does a reviewer's
+rename. When one of them is sensitive (section Marked paths: `SENSITIVE_PATHS` and the frozen
+workflow's `reviews.sensitive_paths`, else `SF_SENSITIVE_PATHS`; the Task's `may_touch` exempts nothing here, nor does a reviewer's
 acceptance), the job is not handed over: it waits in `ready_for_human_review` with
 `handoff_skipped` `{code: "handoff_sensitive", message: "it changes files your IDE or tools may
 run: <up to 5 paths>[ and N more]; read them, then hand it over"}`. When Git cannot list them,

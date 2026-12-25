@@ -1,10 +1,10 @@
 // The gate level of an iteration: how much of the Codex gate a clean Claude verdict gets,
 // by the risk of the job's whole change at that iteration (its meta.json files), or in a delta
 // round by the risk of the delta since the clean round (src/review-delta.ts).
-// - full: every round of the gate, up to SF_GATE_MAX_ROUNDS. When SF_GATE_LEVEL=full, or
-//   a changed path is sensitive, named by the Task's may_touch, security-relevant (SECURITY_WORDS,
-//   SF_GATE_FULL_PATHS) or an agents' instructions file (CLAUDE.md, AGENTS.md at any depth), or the
-//   change is large, or its files cannot be known.
+// - full: every round of the gate, up to SF_GATE_MAX_ROUNDS. When the job's rules ask for it
+//   (ReviewRules.setting), or a changed path is sensitive, named by the Task's may_touch,
+//   security-relevant (SECURITY_WORDS, ReviewRules.fullPaths) or an agents' instructions file
+//   (CLAUDE.md, AGENTS.md at any depth), or the change is large, or its files cannot be known.
 // - none: every changed path is documentation, and no full rule matches.
 // - light: otherwise; one round: the gate runs only while it has asked for no fix in the job.
 // This module is pure: the Execution (src/execution/reviews.ts) reads the inputs and records the
@@ -48,22 +48,28 @@ export function pathWords(path: string): string[] {
     .map((word) => word.toLowerCase());
 }
 
-export interface GateLevelInput {
+// What a job's settings files (their reviews section, frozen at the claim) or else the factory's
+// settings say about its reviews (src/execution/workflow-step-model.ts's reviewRules).
+export interface ReviewRules {
+  // reviews.gate_level, else SF_GATE_LEVEL.
+  setting: 'auto' | 'full';
+  // reviews.gate_full_paths, else SF_GATE_FULL_PATHS.
+  fullPaths: readonly string[];
+  // reviews.sensitive_paths, else SF_SENSITIVE_PATHS: counted beside SENSITIVE_PATHS.
+  sensitivePaths: readonly string[];
+  // Those of the two fields a reason names that the job's workflow states; absent when it states neither.
+  stated?: ReadonlyArray<'gate_level' | 'gate_full_paths'>;
+}
+
+export interface GateLevelInput extends ReviewRules {
   // The job's change at the iteration (meta.json files); undefined when meta.json has none.
   files: FileChange[] | undefined;
   patchTruncated: boolean;
   // The Task's may_touch; undefined when the Task file could not be read.
   mayTouch: readonly string[] | undefined;
-  // SF_GATE_LEVEL.
-  setting: 'auto' | 'full';
-  // SF_GATE_FULL_PATHS.
-  fullPaths: readonly string[];
-  // SF_SENSITIVE_PATHS: with SENSITIVE_PATHS, the sensitive rule of a rename's old path, which no
-  // FileChange mark covers.
-  sensitivePaths: readonly string[];
 }
 
-// Whether one of the paths or globs names path (as may_touch and SF_SENSITIVE_PATHS do).
+// Whether one of the paths or globs names path (as may_touch and the sensitive paths do).
 const names = (globs: readonly string[], path: string): boolean => globs.some((glob) => glob === path || matchesGlob(path, glob));
 
 // One reason naming the paths a rule matched.
@@ -74,9 +80,10 @@ function named(rule: string, paths: string[]): string {
 
 // The path rules that make a change full, one reason for each rule some of paths match, in this
 // order: sensitive (a path's mark in files, or sensitivityOf for a path files does not mark, as a
-// rename's old path), may_touch, security (SECURITY_WORDS), SF_GATE_FULL_PATHS and agents (an
-// agents' instructions file at any depth). The gate level applies them to its iteration's paths;
-// a quick fix (src/quick-fix.ts) to the paths of its change since the hand-over.
+// rename's old path), may_touch, security (SECURITY_WORDS), the full paths (by the name of the
+// workflow's field or the setting's, whichever gave them) and agents (an agents' instructions file at
+// any depth). The gate level applies them to its iteration's paths; a quick fix (src/quick-fix.ts) to
+// the paths of its change since the hand-over.
 export function pathRiskReasons(paths: readonly string[], rules: PathRules): string[] {
   const reasons: string[] = [];
   for (const [rule, matches] of riskChecks(rules)) {
@@ -95,12 +102,10 @@ export function fullRulePaths(paths: readonly string[], rules: PathRules): strin
   return paths.filter((path) => checks.some(([, matches]) => matches(path)));
 }
 
-// What the path rules read: the Task's may_touch, SF_GATE_FULL_PATHS, SF_SENSITIVE_PATHS and the
+// What the path rules read: the Task's may_touch, the job's full and sensitive paths and the
 // iteration's file list with its marks.
-export interface PathRules {
+export interface PathRules extends Omit<ReviewRules, 'setting'> {
   mayTouch: readonly string[];
-  fullPaths: readonly string[];
-  sensitivePaths: readonly string[];
   files?: readonly FileChange[];
 }
 
@@ -110,7 +115,7 @@ function riskChecks(rules: PathRules): Array<[string, (path: string) => boolean]
     ['sensitive', (path) => files.some((file) => file.path === path && file.sensitive !== 'no') || sensitivityOf(path, [], rules.sensitivePaths) !== 'no'],
     ['may_touch', (path) => names(rules.mayTouch, path)],
     ['security', (path) => pathWords(path).some((word) => SECURITY_WORDS.has(word))],
-    ['SF_GATE_FULL_PATHS', (path) => names(rules.fullPaths, path)],
+    [rules.stated?.includes('gate_full_paths') === true ? 'the workflow\'s gate_full_paths' : 'SF_GATE_FULL_PATHS', (path) => names(rules.fullPaths, path)],
     ['agents', (path) => AGENT_FILES.includes(path.split('/').at(-1)!)],
   ];
 }
@@ -118,7 +123,7 @@ function riskChecks(rules: PathRules): Array<[string, (path: string) => boolean]
 // The level of an iteration, with the rules that decided it (at least one).
 export function gateLevel(input: GateLevelInput): { level: GateLevel; reasons: string[] } {
   if (input.setting === 'full') {
-    return { level: 'full', reasons: ['SF_GATE_LEVEL=full'] };
+    return { level: 'full', reasons: [input.stated?.includes('gate_level') === true ? 'the workflow\'s gate_level: full' : 'SF_GATE_LEVEL=full'] };
   }
   const { files } = input;
   if (files === undefined) {
@@ -133,7 +138,7 @@ export function gateLevel(input: GateLevelInput): { level: GateLevel; reasons: s
   }
   // Each changed path, a rename's old path too.
   const paths = [...new Set(files.flatMap((file) => (file.from !== undefined ? [file.path, file.from] : [file.path])))];
-  reasons.push(...pathRiskReasons(paths, { mayTouch: input.mayTouch ?? [], fullPaths: input.fullPaths, sensitivePaths: input.sensitivePaths, files }));
+  reasons.push(...pathRiskReasons(paths, { mayTouch: input.mayTouch ?? [], fullPaths: input.fullPaths, sensitivePaths: input.sensitivePaths, stated: input.stated, files }));
   const lines = changedLines(files);
   if (lines > MAX_LIGHT_LINES) {
     reasons.push(`size: ${lines} lines`);

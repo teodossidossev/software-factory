@@ -20,7 +20,7 @@ import { lineEntries, streamContext } from '../src/job-stream.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { lockPath } from '../src/runner.js';
-import { conflictHoldMessage, STOPS } from '../src/stops.js';
+import { STOPS } from '../src/stops.js';
 import { retriedNotifier, retryCommand, type RetryCommand, RETRIED_STOPS, RETRY_AFTER_MS, technicalRetryLook, technicalRetryNote } from '../src/technical-retry.js';
 import { markerPath } from '../src/update.js';
 import { formatEvent, technicalRetryText } from '../src/watch.js';
@@ -149,7 +149,7 @@ async function world(retries?: number, from: JobState = 'working', extra: Partia
   return w;
 }
 
-test('retryCommand: every code and alias of STOPS, and workflow_floor_unmet: the listed ones alone, each with its own command; none at a usage limit, an exhausted login, a held conflict or a floor that asks for an instruction', () => {
+test('retryCommand: every code and alias of STOPS, and workflow_floor_unmet: the listed ones alone, each with its own command; none at a usage limit, an exhausted login or a floor that asks for an instruction', () => {
   const commandOf = (code: string, message = 'It broke.'): RetryCommand | undefined => retryCommand({ state: 'needs_human', error: { code, message } }, new Date(START));
   const listed: Record<string, RetryCommand> = {
     session_failed: 'go_on', turn_failed: 'go_on', workflow_auth_refresh_required: 'go_on',
@@ -164,7 +164,6 @@ test('retryCommand: every code and alias of STOPS, and workflow_floor_unmet: the
     assert.equal(commandOf(code, "You've hit your session limit · resets 11:30pm (Europe/Sofia)"), undefined, code);
     assert.equal(commandOf(code, LOGIN_EXHAUSTED_MESSAGE), undefined, code);
   }
-  assert.equal(commandOf('workflow_auth_refresh_required', conflictHoldMessage('The sign-in failed.')), undefined);
   // A workspace without a test command: only a setting helps.
   assert.deepEqual([commandOf('tests_unavailable', NO_TEST_COMMAND), commandOf('tests_unavailable', 'bwrap is not installed.')], [undefined, 'retry']);
   // Only a job at its stop.

@@ -171,28 +171,6 @@ test('job client: a workflow command\'s sandbox refusal at stored iteration 2 sh
   assert.deepEqual(facts(page).slice(0, 2), ['Waiting for you', 'Round 3, since 12:05']);
 });
 
-test('job client: a hold of a rebase conflict\'s turn at Commit (its sandbox refusal, its failed sign-in) shows its reason and its persisted instructions, and offers only Restart and Abort', async () => {
-  const sandbox = job('needs_human', { iteration: 2, error: { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start: bubblewrap (bwrap) is not installed. Restart or Abort the job.' } });
-  const signIn = job('needs_human', { iteration: 2, error: { code: 'workflow_auth_refresh_required', message: 'Sign in to the agent on this machine before restarting. Restart or Abort the job.' } });
-  const refusal = 'Conflict resolution is stopped. Restart or Abort the job.';
-  for (const [row, code, reason] of [[sandbox, 'sandbox_unavailable', 'Workflow agent sandbox could not start'], [signIn, 'workflow_auth_refresh_required', 'Agent sign-in required']] as const) {
-    const served = row as unknown as { stop_code: string; actions: Array<{ label: string }>; availability: Record<string, string>; error: { message: string } };
-    assert.equal(served.stop_code, code);
-    // Only Restart and Abort; Go on, Send and Retry say why not.
-    assert.deepEqual(served.actions.map((action) => action.label), ['Restart…', 'Abort…']);
-    assert.deepEqual([served.availability.goon, served.availability.say, served.availability.retry, served.availability.restart], [refusal, refusal, refusal, '']);
-    const entries = [{ k: '0', ts: '2026-11-01T10:05:00.000Z', it: 2, who: 'factory', t: 'state', from: 'preparing_mr', to: 'needs_human', code, msg: served.error.message }];
-    const page = await openJob(detail(row), (path) => (/\/stream\?from=0$/.test(path) ? { entries, next: 1, end: true } : undefined));
-    // The header: the persisted instructions as its sentence.
-    assert.equal(page.$('jhead').querySelector('.sentence')!.getAttribute('title'), served.error.message.replace(/\.$/, ''));
-    // The Stream's stop block: the reason in its head, the instructions whole; no Go on, Send or Retry button.
-    const block = texts(page.$('stopblock'));
-    assert.ok(block[0]!.includes(reason), block[0]);
-    assert.ok(block.includes(served.error.message), JSON.stringify(block));
-    assert.deepEqual((page.$('acts').children as FakeElement[]).map((node) => node.textContent).filter((label) => /go on|Send|Try again|Retry/.test(label)), []);
-  }
-});
-
 // The detail's steps_facts (src/dashboard-payloads.ts stepsFacts), with a test's changes.
 const stepsFacts = (extra: Record<string, unknown> = {}) => ({
   gate_level: 'full', enabled: { claude_review: true, codex_gate: true, tests: true, e2e: false, mr_text: true }, active: [], checks: { tests: null, e2e: null },

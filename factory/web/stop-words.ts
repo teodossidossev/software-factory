@@ -212,7 +212,7 @@ const STOPS = {
   },
   mr_conflict: {
     reason: 'Rebase conflict', button: () => 'Tell it how',
-    sentence: (job: JobRow) => `The rebase onto ${job.base} conflicts and the Implementer could not resolve it. Tell it how, or abort.`,
+    sentence: (job: JobRow) => `The change conflicts with ${job.base}. Tell the Implementer how to go on, or abort.`,
   },
   tool_stalled: {
     reason: 'Command hung', button: () => 'Tell it how',
@@ -291,24 +291,6 @@ const WORKFLOW_SANDBOX: Readonly<Record<'native' | 'request', StopWords>> = {
     sentence: (job: JobRow) => `${WORKFLOW_SANDBOX_STOP}. Answer the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the job.`,
   },
 };
-// The last words of a hold of a rebase conflict's resolution at Commit (src/stops.ts's CONFLICT_HOLD_TAIL):
-// its sandbox refusal, its failed sign-in, or the recovery stop that keeps its record. Its persisted
-// message is its instructions, shown whole; only Restart and Abort go on.
-// The recovery stop's code has no row of its own (its stop_code is other): its first words tell it.
-const CONFLICT_HOLD_TAIL = 'Restart or Abort the job.';
-const RECOVERY_INVALID_WORDS = 'Workflow recovery data is missing or invalid.';
-const CONFLICT_HOLD_REASONS: Readonly<Record<string, string>> = {
-  sandbox_unavailable: 'Workflow agent sandbox could not start', workflow_auth_refresh_required: 'Agent sign-in required', other: 'Conflict resolution interrupted',
-};
-// The words of a conflict hold, or undefined for any other stop.
-function conflictHoldWords(code: unknown, message: unknown): StopWords | undefined {
-  if (typeof message !== 'string' || typeof code !== 'string' || !Object.hasOwn(CONFLICT_HOLD_REASONS, code) || !message.endsWith(` ${CONFLICT_HOLD_TAIL}`) || (code === 'other' && !message.startsWith(RECOVERY_INVALID_WORDS))) {
-    return undefined;
-  }
-  return { reason: CONFLICT_HOLD_REASONS[code]!, button: () => 'Restart or abort', sentence: (job: JobRow) => firstLine(job.error?.message) };
-}
-// Whether a job waits at a conflict hold: its board card says its saved instructions (web/board-cards.ts's nextStep).
-const conflictHeld = (job: JobRow): boolean => job.state === 'needs_human' && conflictHoldWords(job.stop_code, job.error?.message) !== undefined;
 // The first words of the stop of a workspace's own step that failed (src/own-step-result.ts's
 // ownStepFailed), with the step's id; its code is a failed Claude review's.
 const OWN_STEP_STOP = /^The step ([a-z][a-z0-9_-]*) failed: /;
@@ -325,10 +307,10 @@ function ownStepWords(code: unknown, message: unknown): StopWords | undefined {
   };
 }
 // The entry of STOPS for a stop's canonical code (the server's stop_code); message: the stop's
-// message, which tells a workflow agent's sandbox refusal from the Implementer's classic one, a
-// workspace's own step from the Claude review, and a conflict hold at Commit by its last words.
+// message, which tells a workflow agent's sandbox refusal from the Implementer's classic one, and a
+// workspace's own step from the Claude review.
 function stopEntry(code: unknown, message?: unknown): StopWords {
-  const told = conflictHoldWords(code, message) ?? ownStepWords(code, message);
+  const told = ownStepWords(code, message);
   if (told !== undefined) {
     return told;
   }

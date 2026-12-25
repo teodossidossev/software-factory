@@ -61,9 +61,8 @@ import { moveGoesOn } from './workflow-command.js';
 import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
 import { settledBeforeStop } from './workflow-budget.js';
 import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
-import { commitConflictIdle, conflictFailure, enterReview, workflowConflictOwned } from './workflow-commit-conflict.js';
+import { enterReview } from './workflow-guard-fix.js';
 import { backToBase, CONFLICT_TITLE, conflictAt, conflictFixContent, metAtCommit, whyItStays } from './onto-target.js';
-import { refuseConflictHold } from '../turn-admission.js';
 import { MrScreen } from './mr-screen.js';
 
 // What MrPart calls of the other parts (their methods in mr-peers.ts); visual: the screenshot judgement's session (a test's), else Codex.
@@ -143,8 +142,7 @@ export class MrPart {
       return this.#store.transition(current, 'needs_human', 'mr_turn_end', { code, message }, undefined, { workspace: used });
     };
     try {
-      // A workflow run's conflict at Commit ends there even when Git no longer shows the rebase (workflow-commit-conflict.ts).
-      if ((await rebaseInProgress(cwd)) || (await workflowConflictOwned(this.#workflowPorts(), job))) {
+      if (await rebaseInProgress(cwd)) {
         await this.conflictIdle(job, live, outcome);
         return;
       }
@@ -263,7 +261,6 @@ export class MrPart {
       await this.#ready(job, live.cwd, live.workspace, mrText.text);
     } catch (error) {
       console.error(error);
-      if (await conflictFailure(this.#workflowPorts(), job).catch(() => false)) return; // a workflow conflict's record left: its recovery stop; a newer durable state kept
       // A send not settled yet stops for the user with the job.
       await this.#mrText.settle(job, HUMAN_STOP).catch((settleError: unknown) => console.error(settleError));
       await needsHuman('mr_failed', `MR preparation failed inside the factory: ${(error as Error).message}`.slice(0, 1000));
@@ -324,8 +321,6 @@ export class MrPart {
     const targetCommit = job.target_commit!;
     const origin = live.mr?.origin;
     live.mr = { targetRef };
-    // Commit's conflict turn of a workflow run ends on the workflow engine (workflow-commit-conflict.ts).
-    if (await commitConflictIdle({ ports: this.#workflowPorts(), publish: (...args) => this.#peers.turns.publish(...args), startReview: (next) => this.#peers.reviews.startReview(next) }, job, live, outcome)) return;
     // A classic job's usage limit: the rebase aborted, the job parked (mr-limit.ts).
     if (await this.#limit.conflictIdle(job, live, outcome, origin, targetRef)) return;
     if (!outcome.ok) {
@@ -446,7 +441,6 @@ export class MrPart {
 
   // sf retry needs needs_human with one of MR_RETRY_CODES (or a guarded launch's hold, or the workflow's quality floor, whose Retry its route checks: WorkflowRecovery.command), the worktree, no prepared commit and no conflict turn since MR preparation began. No turn ran since: any turn leaves needs_human.
   checkRetryMr(job: Job): void {
-    refuseConflictHold(job); // a hold of Commit's conflict turn: Restart or Abort only (turn-admission.ts)
     if (job.handover !== undefined && job.handover.step !== null) {
       throw cutOffError(job, job.handover.step);
     }

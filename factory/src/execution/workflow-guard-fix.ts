@@ -18,6 +18,9 @@
 // guard-fix:<iteration>; the step's attempt begins. The job's change to working publishes the decision
 // (WorkflowSteps.enterGuardFix marks it). Each part is inert once done, so the saved Fix that goes on
 // after a cut finishes the entry.
+//
+// And the other way out of the commit: a change that no reviewer saw, published there as the next
+// iteration, goes back to the review round (enterReview, through the job's WorkflowSteps: stepsOf).
 import { readFile } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobStore, now } from '../jobs.js';
@@ -25,11 +28,13 @@ import { answered } from '../runner.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { WorkflowDecision } from '../workflow-evaluator.js';
+import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { implementCommand } from './prompts.js';
 import { closeCursor, entryStep } from './workflow-command.js';
-import { usageKeysOf } from './workflow-dispatch-adapters.js';
-import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { isDeliveryStep, usageKeysOf } from './workflow-dispatch-adapters.js';
+import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { WorkflowSteps } from './workflow-dispatch-steps.js';
 import { onWorkflow, withFixDue } from './workflow-landing-recovery.js';
 import { settleActive } from './workflow-sessions.js';
 
@@ -102,6 +107,27 @@ export async function enterGuardFix(ports: WorkflowPorts, job: Job, pinPending: 
     await store.beginAttempt(positionOf(applied), now(), usageKeysOf(workflow, applied.position.stepId));
   }
   return id;
+}
+
+const stepsOf = (ports: WorkflowPorts): WorkflowSteps => (ports.settings.steps instanceof WorkflowSteps ? ports.settings.steps : new WorkflowSteps(ports));
+
+// A change that no reviewer has seen, published at Commit as the next iteration (MrPart's unreviewed change; the job is
+// at awaiting_review already): the run goes from Commit's ended attempt back to the review round (no counter charged, no
+// continuation). True: the round may start, also where nothing is to be entered (a classic or pinned run, or one that
+// left the delivery already). False: a stop was published. A cut between the job's change and this entry leaves it to
+// the runner's pickup (WorkflowRecovery.#replay). Only under the operation lock.
+export async function enterReview(ports: WorkflowPorts, job: Job): Promise<boolean> {
+  if (!onWorkflow(ports, job)) return true;
+  const recovery = await validateRecovery(ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
+  const checkpoint = recovery?.checkpoint;
+  if (recovery === undefined || checkpoint === undefined) {
+    await stopInvalidRecovery(ports, job);
+    return false;
+  }
+  const { stepId, attempt } = checkpoint.position;
+  if (attempt === null || !isDeliveryStep(recovery.snapshot.payload.workflow, stepId)) return true;
+  const decision: WorkflowDecision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'back', to: REVIEW_ROUND_GROUP, rule: { kind: 'entry' } };
+  return (await stepsOf(ports).backToReview(job, `unreviewed-review:${attempt}`, decision)).go;
 }
 
 type LoggedEvent = { ts?: unknown; iteration?: unknown; type?: unknown; state?: unknown; prompt?: unknown; by?: unknown; said?: unknown; attempt?: unknown; message?: { type?: unknown; subtype?: unknown; session_id?: unknown } };

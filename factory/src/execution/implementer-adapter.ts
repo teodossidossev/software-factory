@@ -47,11 +47,10 @@ import { withoutRefused } from './workflow-decision-continue.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, validateRecovery } from './workflow-dispatch-recovery.js';
-import { attemptSessions, identityOf, settleSessions } from './workflow-sessions.js';
+import { attemptSessions, settleSessions } from './workflow-sessions.js';
 import { turnModel, type TurnSelection } from './workflow-step-model.js';
 import { messageAnswered, unpublishedTexts, waitingMessages } from './working-messages.js';
 import { joinedTexts, type WaitingMessage } from '../turn-input.js';
-import { admitConflictTurn } from '../turn-admission.js';
 
 // A workflow job's turn that ended with its chain going on (a continuation after the turn limit, a
 // stall's resend): the next paid turn passes the final admission first (admittedLaunch: this turn's
@@ -100,10 +99,6 @@ export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: 
   const store = await checkpointStore(ports, job);
   const read = await store.load();
   const found = read === undefined ? [] : matching(read);
-  // A rebase turn with no Implementer attempt to run as is Commit's conflict turn, stamped by its own dequeue admission (src/turn-admission.ts).
-  if (found.length === 0 && kind === 'rebase') {
-    return;
-  }
   if (found.length !== 1) {
     throw new FactoryError('turn_unmatched', `No single active attempt runs this ${kind} turn (${found.length} found).`);
   }
@@ -132,27 +127,22 @@ export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: 
 // A fused workflow run's stamped turn that ended with no record of its own (its publication failed),
 // settled at once: the active attempt stamped with turn has its sessions settled in ended mode, each
 // once, that turn's unknown keyed by its id (src/execution/workflow-sessions.ts). Otherwise only the
-// budget's pending view would hold it, and an Abort from a park would drop it. Commit's conflict turn
-// (turn_stamp, on a fused or an unfused snapshot) is settled by its idle, which binds a sandbox refusal
-// first (src/execution/workflow-commit-conflict.ts): here only when the session closed (closing: Abort,
-// Pause, a reset), which tells no idle, whether or not its record was written; once (its settled id kept).
-// Not a workflow run, an unfused snapshot (but for Commit's turn) or no attempt stamped with turn:
-// nothing. A read or a change that fails rejects.
-export async function settleUnrecordedTurn(ports: AdapterPorts, job: Job, turn: string, ended: { recorded: boolean; closing: boolean } = { recorded: false, closing: false }): Promise<void> {
+// budget's pending view would hold it, and an Abort from a park would drop it. Not a workflow run, an
+// unfused snapshot or no attempt stamped with turn: nothing. A read or a change that fails rejects.
+export async function settleUnrecordedTurn(ports: AdapterPorts, job: Job, turn: string): Promise<void> {
   if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return;
   }
   const store = await checkpointStore(ports, job);
   const snapshot = await store.snapshot();
-  const read = snapshot === undefined ? undefined : await store.load();
-  const stamped = (key: string): boolean => (!ended.recorded && snapshot!.payload.budget_fuse !== undefined && read!.attempts[key]!.admitted_turn === turn) || (ended.closing && read!.attempts[key]!.turn_stamp?.turn === turn);
-  const id = Object.keys(read?.attempts ?? {}).find((key) => read!.attempts[key]!.disposition === 'active' && stamped(key));
+  const read = snapshot?.payload.budget_fuse === undefined ? undefined : await store.load();
+  const id = Object.keys(read?.attempts ?? {}).find((key) => read!.attempts[key]!.disposition === 'active' && read!.attempts[key]!.admitted_turn === turn);
   if (id === undefined) {
     return;
   }
   const record = read!.attempts[id]!;
-  const sessions = (await attemptSessions(ports.store.jobs, job, stepHandler(snapshot!.payload.workflow, record.stepId), record, true, identityOf(read!, id))) ?? []; // the turn ended
-  await store.amend((next) => next.attempts[id]?.disposition === 'active' && (next.attempts[id].admitted_turn === turn || next.attempts[id].turn_stamp?.turn === turn) && settleSessions(next, next.attempts[id], sessions));
+  const sessions = (await attemptSessions(ports.store.jobs, job, stepHandler(snapshot!.payload.workflow, record.stepId), record, true)) ?? []; // the turn ended
+  await store.amend((next) => next.attempts[id]?.disposition === 'active' && next.attempts[id].admitted_turn === turn && settleSessions(next, next.attempts[id], sessions));
 }
 
 // The skill the Implementer's first prompt runs (/implement, firstPrompt) when chosen, and the event of its absence.
@@ -347,11 +337,7 @@ class ImplementerAdapter {
           this.#unpublished ??= workflow ? { texts: await this.#readUnpublished() } : undefined;
           await this.#turnStarted(turn);
         },
-        // Commit's rebase conflict turn (sent with sendAdmitted) stamped before its prompt or launch, or refused (src/turn-admission.ts).
-        admit: async (turn) => admitConflictTurn(this.#ports, (await this.#ownJob()) ?? job, turn),
         turnFinished: (turn) => this.#turnFinished(turn),
-        // Closed (Abort, Pause, a reset): no idle follows, so Commit's conflict turn is settled here, once, however and whenever it ended.
-        closed: async (outcome) => this.#closed(outcome),
         prompt: (prompt, continued, images, by, said, say, attempt, launch) => this.#prompt(prompt, continued, images, by, said, say, attempt, launch),
         turnLimit: (turn) => this.#turnLimit(turn),
         // The session ended a stream stuck after its result; the turn goes on with that result.
@@ -404,13 +390,6 @@ class ImplementerAdapter {
     }
   }
 
-  // The session closed with no idle: the last settled turn, when it is Commit's stamped conflict turn, charged once.
-  async #closed(outcome: IdleOutcome | undefined): Promise<void> {
-    const turn = outcome?.settled?.turn;
-    const job = turn === undefined ? undefined : await this.#ownJob();
-    await (job === undefined ? undefined : settleUnrecordedTurn(this.#ports, job, turn!, { recorded: true, closing: true }).catch(() => this.#gap()));
-  }
-
   // A turn ended: its record (with the usage limit a working job's failure reports), then its receipt
   // removed. at: the one time of the settlement, its end and the limit's.
   async #turnFinished(finished: FinishedTurn): Promise<SettledTurn | undefined> {
@@ -429,12 +408,11 @@ class ImplementerAdapter {
         this.#gap();
       }
       await clearReceipt(this.#dir, this.#createdAt, finished.attempt).catch(() => this.#gap());
-      // No record of the turn: a fused run's stamped turn charged unknown now, so a park or an Abort cannot lose it
-      // (Commit's conflict turn is settled by its idle, or by #closed when the session's close leaves none).
+      // No record of the turn: a fused run's stamped turn charged unknown now, so a park or an Abort cannot lose it.
       await (ref === undefined ? settleUnrecordedTurn(this.#ports, job, finished.attempt).catch(() => this.#gap()) : undefined);
     }
     const refused = job === undefined ? undefined : await chainAdmission(this.#ports, job, finished.end);
-    return { ref, at, limit, turn: finished.attempt, ...(refused !== undefined ? { refused } : {}) };
+    return { ref, at, limit, ...(refused !== undefined ? { refused } : {}) };
   }
 
   // say: a held Say's delivery evidence (runner.ts's sayMarker), kept on the prompt's record with the
@@ -640,7 +618,7 @@ class ImplementerAdapter {
     const job = (await this.#ownJob()) ?? claimed;
     const kind = await turnKind(job, this.#cwd);
     const launch = await implementerLaunch(this.#ports, job, kind);
-    // A rebase turn (Commit's conflict turn) runs without the step's hooks.
+    // A rebase turn (the classic engine's conflict turn, of a pinned run) runs without the step's hooks.
     return kind === 'rebase' && launch !== undefined ? { ...launch, hooks: undefined } : launch;
   }
 }

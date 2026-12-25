@@ -437,6 +437,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **A worktree that may not move.** The job stops with the files and the reason, nothing committed, the change on its base again. The turn inside the rebase took such a conflict too; this is narrower.
 > - **A cut.** A runner that ends on the way leaves a Retry at worst, never a Restart: Commit begins again, or the saved Fix goes on. A message works as well, except while the Fix's entry into the workflow is staged and not applied.
 > - **What stays.** The classic engine and the runs pinned to it, a part's move onto its base, and the recovery of an automatic landing. A job that is inside the old turn when the version changes still ends in it; no new job enters it, and its code goes next.
+> - **The old turn is gone (SF-472-3).** With its code, the pickup on `commit-conflict.json` and the holds with only Restart and Abort have ended. On the workflow engine no commit takes a conflict in a turn of its own any more, although SF-538's amendment above still says so. A job still inside the old turn no longer ends in it: the pickup stops it at `mr_serve_restarted`, like every other MR preparation that was cut off.
 
 > Amendment 2026-12-25: The stages after the job, and a workspace's message after the merge (SF-573).
 >

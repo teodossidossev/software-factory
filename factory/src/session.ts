@@ -15,8 +15,6 @@
 // Each turn taken from the queue (a prompt sent, a continuation, a resend) is an attempt with its own id
 // (attemptId of the time it was taken): turnStarted is told then, and turnFinished once it ended,
 // however it ended, before the next one is taken or idle is told; a dropped prompt has none.
-// A turn sent with sendAdmitted passes the admit hook once taken, before its prompt is told or its
-// query starts (a rejection fails it), and runs once: no continuation, no resend.
 // With the hooks waiting and told, the user's waiting messages go into the turn that runs (turn-input.ts),
 // and after a turn that succeeded the oldest one left is the next turn; wake() makes the session look for them.
 import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
@@ -185,8 +183,7 @@ export interface FinishedTurn extends StartedTurn { end: TurnEnd; requested?: st
 // limit) and, for a usage limit or an expired login, the limit with its absolute reset (its at: when it
 // was seen); carried to the idle outcome of the last turn.
 // refused: the turn's chain may not go on (a workflow budget refused its continuation or resend; its stop is published): the chain fails with it.
-// turn: the settled turn's attempt id, whether or not its record could be written.
-export interface SettledTurn { ref?: ResultRef | undefined; at?: string | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined; refused?: { code: string; message: string }; turn?: string }
+export interface SettledTurn { ref?: ResultRef | undefined; at?: string | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined; refused?: { code: string; message: string } }
 
 export type IdleOutcome = (
   | {
@@ -220,12 +217,6 @@ export interface SessionHooks extends MessageHooks {
   sandboxRestarted?: RestartLog;
   // A turn was taken from the queue, before its prompt hook; a failure is logged.
   turnStarted?(turn: StartedTurn): Promise<void>;
-  // A turn sent with sendAdmitted, taken from the queue: its admission after turnStarted and before its prompt hook and its
-  // launch, mandatory. A rejection (or no hook) fails the turn with the rejection's code and message: nothing delivered or launched.
-  admit?(turn: StartedTurn): Promise<void>;
-  // The queue's end once close() was called, in place of idle: the last settled turn (outcome.settled), however it
-  // ended, even when it had finished before the close; undefined when no turn ran. A failure is logged.
-  closed?(outcome: IdleOutcome | undefined): Promise<void>;
   // A turn ended (also by close(), which waits for it); awaited before the next turn or idle, its
   // answer goes on the idle outcome. A failure is logged and settles nothing.
   turnFinished?(turn: FinishedTurn): Promise<SettledTurn | undefined>;
@@ -336,19 +327,6 @@ export class ImplementerSession {
     }
   }
 
-  // A factory prompt as one turn its dequeue admits (SessionHooks.admit) before anything is delivered or launched; a turn
-  // limit or a stall ends it as a failed turn, with no continuation and no resend.
-  sendAdmitted(prompt: string, disallowedTools: string[]): void {
-    if (this.#closed) {
-      throw new Error('The session is closed.');
-    }
-    this.#queue.push({ prompt, disallowedTools, by: 'factory', admitted: true, continued: 0, stalls: 0 });
-    if (!this.#running) {
-      this.#running = true;
-      this.#drained = this.#drain();
-    }
-  }
-
   // The session's temporary folder, once its first turn has made it.
   get tmp(): string | undefined {
     return this.#tmp;
@@ -381,7 +359,6 @@ export class ImplementerSession {
         const started = await this.#started(next);
         let turn: TurnResult;
         try {
-          await (next.admitted === true ? this.#admit(started) : undefined);
           turn = await this.#turn(next, started.attempt);
         } catch (error) {
           let again: Queued;
@@ -411,8 +388,6 @@ export class ImplementerSession {
     }
     if (this.#closed) {
       this.#running = false;
-      // No idle once closed, however the last turn ended (close() waits for this).
-      await this.#hooks.closed?.(outcome).catch((error: unknown) => console.error(error));
       return;
     }
     try {
@@ -448,16 +423,6 @@ export class ImplementerSession {
     }
     await this.#hooks.turnStarted?.(started).catch((error: unknown) => console.error(error));
     return started;
-  }
-
-  // The admission of a turn sent with sendAdmitted (SessionHooks.admit): its rejection, or no hook, as the turn's failure.
-  async #admit(started: StartedTurn): Promise<void> {
-    try {
-      await (this.#hooks.admit === undefined ? Promise.reject(new TurnError('turn_unadmitted', 'The turn has no admission.')) : this.#hooks.admit(started));
-    } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code;
-      throw error instanceof TurnError ? error : new TurnError(typeof code === 'string' ? code : 'turn_unadmitted', error instanceof Error ? error.message : String(error));
-    }
   }
 
   // The end of a turn, told to turnFinished with what the SDK reported; its USD is the running
@@ -496,7 +461,7 @@ export class ImplementerSession {
     if (error instanceof StallError) {
       return this.#resend(turn, error);
     }
-    if (!(error instanceof TurnError) || error.code !== 'max_turns' || turn.admitted === true) {
+    if (!(error instanceof TurnError) || error.code !== 'max_turns') {
       throw error;
     }
     const continuation = await this.#continuation(turn);
@@ -517,7 +482,7 @@ export class ImplementerSession {
     if (this.#closed) {
       throw error;
     }
-    const action: StallAction = turn.stalls === 0 && turn.admitted !== true ? 'resent' : 'stopped';
+    const action: StallAction = turn.stalls === 0 ? 'resent' : 'stopped';
     await this.#hooks.toolStalled?.(error.stall, action).catch((failure: unknown) => console.error(failure));
     if (action === 'stopped' || this.#closed) {
       throw error;

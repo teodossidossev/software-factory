@@ -17,13 +17,14 @@ import { checklistText } from '../src/findings-checklist.js';
 import { noTokens } from '../src/gate.js';
 import { lineEntries, streamContext, type StreamEntry } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
-import { saveRegistry } from '../src/registry.js';
 import { CHECK_NOTES_REVIEW_LINE, type Severity } from '../src/review.js';
 import { type CheckFinding, type CheckOutput, type CheckRecord, CheckStore, taskSha256 } from '../src/task-check.js';
 import { revisionFindings } from '../src/task-check-codex.js';
-import { CLAUDE_CLEAN, exists, GATE_CLEAN, gateEnv, GATE_FIX, mrText } from './support/gate.js';
-import { assertRules, call, codexLog, codexScript, type Env, fakeLog, jobPrompt, newEnv, newRepo, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, type Served, stop, task, temp, turnsStarted, waitFor } from './support/harness.js';
+import { CLAUDE_CLEAN, exists, GATE_CLEAN, gateEnv, GATE_FIX, mrText, testedPrompt } from './support/gate.js';
+import { assertRules, call, codexLog, codexScript, type Env, fakeLog, newEnv, newRepo, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, type Served, stop, task, temp, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 import { LONG } from './support/pause.js';
+
+wholeFlow();
 
 const finding = (severity: Severity, where: string, problem: string, expected = 'Say it.'): CheckFinding => ({ kind: 'unclear', severity, where, problem, expected });
 const NIT = finding('nit', '## Goal', 'The reader is not named.', 'Name the reader.');
@@ -193,7 +194,7 @@ test('an Implementer without the implement skill: its first prompt, the Task fil
   const prompts = runs.map((entry) => entry.prompt);
   for (const [index, [ticket, notes]] of ([['B-1', `\n\n${BLOCK}`], ['B-2', '']] as const).entries()) {
     const command = `.software-factory/${ticket}.md`;
-    assert.equal(prompts[index], await jobPrompt(env, `${command}\n\n${CHECKS}${notes}`, ticket, 1));
+    assert.equal(prompts[index], await testedPrompt(env, `${command}\n\n${CHECKS}${notes}`, ticket, 1));
     const [shown] = await streamPrompts(env, ticket);
     assert.deepEqual([shown!.who, shown!.kind, shown!.first, shown!.text], ['factory', 'implement', command, `${command}${notes}`]);
   }
@@ -223,7 +224,7 @@ test('every round: the first prompt has the block after the checklist, the Fix r
   const runs = await fakeLog(env);
   runs.forEach((run) => assertRules(run, rules)); // the MR text's and the message's turns too
   const [first, ...later] = runs.map((entry) => entry.prompt);
-  assert.equal(first, await jobPrompt(env, `/implement .software-factory/T-1.md\n\n${CHECKS}\n\n${BLOCK}`, 'T-1', 1));
+  assert.equal(first, await testedPrompt(env, `/implement .software-factory/T-1.md\n\n${CHECKS}\n\n${BLOCK}`, 'T-1', 1));
   assert.ok(later[0]!.startsWith(`/implement .software-factory/T-1.md Fix 1\n\n${CHECKS}\n\n<previous_report iteration="1">\n`), later[0]);
   assert.ok(later.every((prompt) => !prompt.includes('task_check_notes')));
 
@@ -239,10 +240,9 @@ test('every round: the first prompt has the block after the checklist, the Fix r
   assert.deepEqual([shown!.who, shown!.kind, shown!.first, shown!.text], ['factory', 'implement', '/implement .software-factory/T-1.md', `/implement .software-factory/T-1.md\n\n${BLOCK}`]);
 });
 
-test('the workflow engine: the first prompt and both reviewers\' prompts of the first round hold the block', async () => {
-  const env = await newEnv('notes-workflow', gateEnv({ SF_TEST_ENGINE: 'workflow' }));
+test('without rules and a checklist: the first prompt and both reviewers\' prompts of the first round hold the block', async () => {
+  const env = await newEnv('notes-workflow', gateEnv());
   const repo = await newRepo(env, 'notes-workflow-repo', false);
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, 'W-1', TITLE);
   await putCheck(env, repo, 'W-1', [NIT, MAJOR]);
   await script(env, [code('W-1'), prepared('W-1')]);
@@ -297,7 +297,7 @@ test('nothing is added without a check, with one of an earlier text, a failed on
   const gates = await codexLog(env);
   assert.deepEqual([first.length, reviews.length, gates.length], [7, 7, 7]);
   for (const [index, ticket] of tickets.entries()) {
-    assert.equal(first[index]!.prompt, await jobPrompt(env, `/implement .software-factory/${ticket}.md`, ticket, 1));
+    assert.equal(first[index]!.prompt, await testedPrompt(env, `/implement .software-factory/${ticket}.md`, ticket, 1));
     for (const log of [reviews, gates]) {
       assert.ok(!log[index]!.prompt.includes('task_check_notes'), ticket);
       assert.equal(log[index]!.prompt.replaceAll(ticket, 'A-1'), log[0]!.prompt);
@@ -373,10 +373,10 @@ test('Resume before a session opened: the first prompt again with the block, or 
   const runs = await fakeLog(env);
   runs.forEach((run) => assertRules(run, rules));
   const prompts = runs.map((entry) => entry.prompt);
-  const again = await jobPrompt(env, `/implement .software-factory/P-1.md\n\n${CHECKS}\n\n${BLOCK}`, 'P-1', 1);
+  const again = await testedPrompt(env, `/implement .software-factory/P-1.md\n\n${CHECKS}\n\n${BLOCK}`, 'P-1', 1);
   const beforeMr = (ticket: string): string => prompts[prompts.findIndex((prompt) => prompt.startsWith(`MR preparation for ${ticket} `)) - 1]!;
   assert.equal(beforeMr('P-1'), again);
-  assert.equal(beforeMr('P-2'), await jobPrompt(env, `${CHECKS}\n\n${BLOCK}\n\ngo on`, 'P-2', 1));
+  assert.equal(beforeMr('P-2'), await testedPrompt(env, `${CHECKS}\n\n${BLOCK}\n\ngo on`, 'P-2', 1));
   for (const log of [await reviewLog(env), await codexLog(env)]) {
     assert.equal(log.length, 2);
     assertReviewed(log[0]!.prompt, BLOCK, 'None.\n</user_decisions>');

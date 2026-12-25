@@ -1,5 +1,5 @@
 // End-to-end tests of the Codex gate before Clean (SF-039) with the real sf serve, the fake Claude
-// (its --json-schema runs are the Claude reviews, clean unless scripted) and the fake Codex
+// (its --json-schema runs are the Claude reviews, clean after reviewScript(env, [])) and the fake Codex
 // (test/support/fake-codex.ts, scripted by $HOME/fake-codex.json), both in a joint round: a clean
 // round runs Clean, a fix goes through Claude and the gate again, the argv, prompt and environment of the call, the round
 // limit, the token ceiling, failures, abort and serve restart during a gate, the gate off, and the
@@ -10,19 +10,22 @@
 import assert from 'node:assert/strict';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { gateFullPaths, loadConfig, sensitivePaths } from '../src/config.js';
 import type { FactoryError } from '../src/errors.js';
+import { guardedCommand } from '../src/execution/workflow-agent-launch.js';
 import { codexModelUpgrade, codexRunSettings, GATE_OUTPUT_FILE, GATE_SCHEMA, gateArgs, type GateOptions, runGate } from '../src/gate.js';
-import { type GateSandbox, SANDBOX_RESTARTS, type SandboxRestart, startedCommand } from '../src/sandbox-restart.js';
+import { type GateSandbox, SANDBOX_RESTARTS, type SandboxRestart } from '../src/sandbox-restart.js';
 import { WITHHELD } from '../src/redact.js';
 import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
 import { writeTask } from '../src/task-file.js';
 import { fetchRaw } from './support/dashboard-client.js';
-import { bwrapLog, call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, git, newEnv, newRepo, ownReviewMethod, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
+import { bwrapLog, call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, git, newEnv, newRepo, ownReviewMethod, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor, wholeFlow } from './support/harness.js';
 import { byRound, CLAUDE_CLEAN, eventsOf, exists, FIX_SECTION, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText, option, taskFile, until, withoutTime, worktreeOf } from './support/gate.js';
+
+wholeFlow();
 
 // The run settings of a gate with no override and no config.toml (SF-350).
 const UNKNOWN_SETTINGS = { model: null, model_source: 'unknown', reasoning_effort: null, reasoning_effort_source: 'unknown' } as const;
@@ -167,6 +170,7 @@ test('SF-350: without overrides the gate\'s argv is unchanged and gate.json keep
     { write: { '.software-factory/G-30.mr.md': mrText('feat(G-30): Greet the reader') }, text: 'prepared' },
     { write: { 'WRITER.md': 'hello writer\n' }, text: 'Report of iteration 1' },
   ]);
+  await reviewScript(env, []);
   await codexScript(env, [{ output: GATE_FIX, startFile: 'gate-1-started', waitFile: 'config-changed' }, { output: GATE_CLEAN }, { error: 'Codex broke.' }]);
   const served = await serve(env);
   try {
@@ -291,11 +295,22 @@ test('clean: Claude and the gate in a read-only Codex in the worktree, then Clea
     { write: { '.software-factory/G-1.mr.md': mrText('feat(G-1): Greet the reader') }, text: 'prepared' },
   ]);
   await reviewScript(env, [{ output: CLAUDE_CLEAN }]);
-  await codexScript(env, [{ output: GATE_CLEAN, usage: { input_tokens: 1200, cached_input_tokens: 300, output_tokens: 34 }, bigMessageBytes: 20 * 1024 }]);
+  await codexScript(env, [{ output: GATE_CLEAN, usage: { input_tokens: 1200, cached_input_tokens: 300, output_tokens: 34 }, bigMessageBytes: 20 * 1024, waitFile: 'schema-read' }]);
   const served = await serve(env);
   try {
     assert.doesNotMatch(served.output, /^gate:/m);
     await call(served, 'start', { workspace: 'app', ticket: 'G-1' });
+    // The schema Codex gets, read while it runs: its folder ends with the run.
+    await until('the gate run', () => exists(join(env.home, 'fake-codex.log')));
+    const out = dirname(option((await codexLog(env))[0]!.argv, 'output-schema')!);
+    // That folder is "out" in a session's own temporary folder (src/host-tmp.ts), directly under the
+    // temporary root the harness gives sf serve: no other place may stand in for it below.
+    const session = dirname(out);
+    assert.equal(dirname(session), join(temp, 'tmp'));
+    assert.match(basename(session), /^sf-claude-\d+-[A-Za-z0-9]{6}$/);
+    assert.equal(out, join(session, 'out'));
+    assert.deepEqual(JSON.parse(await readFile(join(out, 'gate-schema.json'), 'utf8')), GATE_SCHEMA);
+    await writeFile(join(env.home, 'schema-read'), '');
     const ready = await waitFor(served, 'G-1', 'ready_for_human_review', 1);
     assert.deepEqual(ready.review, { status: 'done', verdict: 'clean', summary: CLAUDE_CLEAN.summary, gate: { status: 'done', verdict: 'clean', summary: GATE_CLEAN.summary } });
     assert.equal(git(repo, 'show', 'G-1-greet-the-reader:README.md'), 'hello reader\n');
@@ -306,24 +321,30 @@ test('clean: Claude and the gate in a read-only Codex in the worktree, then Clea
     assert.equal((await reviewLog(env)).length, 1);
 
     // The call: exec, read-only, without the user's memories, in the worktree, the schema and output
-    // files in the iteration's directory, JSONL, no --model, the prompt on stdin; no SF_* variable.
+    // files in the launch's private folder, JSONL, no --model, the prompt on stdin; no SF_* variable.
     const [run] = await codexLog(env);
     const dir = iterationDir(env, 'G-1', 1);
     assert.deepEqual(run!.argv, [
       'exec', '--ephemeral', '--sandbox', 'read-only', '--disable', 'memories', '-c', 'memories.use_memories=false', '--cd', worktreeOf(env, 'G-1'),
-      '--output-schema', join(dir, 'gate-schema.json'), '--output-last-message', join(dir, 'gate-output.json'), '--json', '-',
+      '--output-schema', join(out, 'gate-schema.json'), '--output-last-message', join(out, 'gate-output.json'), '--json', '-',
     ]);
     assert.equal(run!.cwd, worktreeOf(env, 'G-1'));
-    // SF-125: Codex ran inside bwrap (the harness's fake, first on PATH) with the wrapper of the
-    // job's denials, then "--", the codex executable and its argv (SF-448: after the shell that
-    // writes the start line); its raw output file is gone.
-    const [wrapped] = await bwrapLog(env);
-    const cut = wrapped!.argv.indexOf('--');
-    assert.deepEqual(wrapped!.argv.slice(cut + 1), startedCommand(wrapped!.argv[cut + 4]!, [fakeCodex, ...run!.argv]));
-    assert.deepEqual(wrapped!.argv.slice(0, 2), ['--die-with-parent', '--unshare-pid']);
-    assert.deepEqual(wrapped!.argv.slice(cut - 6, cut), ['--bind', join(env.home, '.codex'), join(env.home, '.codex'), '--bind', dir, dir]);
+    // SF-125: Codex ran inside bwrap (the harness's fake, first on PATH) with the guarded launch's
+    // wrapper, then "--", and, after the shell that waits for the host's approval, the codex
+    // executable and its argv; it writes in its launch's own folders alone, never in the worktree, the
+    // iteration's directory or the user's ~/.codex. Its private folder is gone, the raw output with it.
+    const wraps = (await bwrapLog(env)).filter((each) => each.argv.includes('--output-schema'));
+    assert.equal(wraps.length, 1);
+    const wrapped = wraps[0]!.argv;
+    const cut = wrapped.indexOf('--');
+    assert.deepEqual(wrapped.slice(cut + 1), guardedCommand(wrapped[cut + 4]!, fakeCodex, run!.argv));
+    assert.deepEqual(wrapped.slice(0, 2), ['--die-with-parent', '--unshare-pid']);
+    const scratch = join(env.state, 'jobs', 'app', 'G-1', 'agent-scratch', 'gate-codex_gate');
+    const writable = wrapped.slice(0, cut).flatMap((arg, index) => (arg === '--bind' ? [[wrapped[index + 1], wrapped[index + 2]]] : []));
+    assert.deepEqual(writable, [scratch, session].map((path) => [path, path]));
+    assert.ok(run!.env.includes('CODEX_HOME'));
     assert.equal(await exists(join(dir, GATE_OUTPUT_FILE)), false);
-    assert.deepEqual(JSON.parse(await readFile(join(dir, 'gate-schema.json'), 'utf8')), GATE_SCHEMA);
+    assert.equal(await exists(session), false);
     assert.ok(!run!.env.some((name) => name.startsWith('SF_')), run!.env.join(','));
     assert.ok(run!.env.includes('HOME') && run!.env.includes('PATH'));
     const job = (await new JobStore(env.state).read('app', 'G-1'))!;
@@ -577,6 +598,7 @@ test('fix: the joint round\'s Fix section, the next iteration, Claude and the ga
     { write: { 'README.md': 'hello reader\n' }, text: 'Report of iteration 2\n\n| R1 | fixed | The reader is greeted. |' },
     { write: { '.software-factory/G-2.mr.md': mrText('feat(G-2): Greet the reader') }, text: 'prepared' },
   ]);
+  await reviewScript(env, []);
   await codexScript(env, [{ output: GATE_FIX }, { output: GATE_CLEAN }]);
   const served = await serve(env);
   try {

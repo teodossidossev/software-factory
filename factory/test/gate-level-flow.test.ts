@@ -8,13 +8,15 @@ import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, stat, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { REFUSALS_DIR } from '../src/execution/agent-holds.js';
 import { LIGHT_SKIPPED } from '../src/gate-level.js';
-import { GATE_SANDBOX_UNAVAILABLE } from '../src/gate.js';
 import { JobStore } from '../src/jobs.js';
 import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import {
-  call, codexLog, codexScript, type Env, fakeBwrapBin, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor,
+  call, codexLog, codexScript, type Env, fakeBwrapBin, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor, wholeFlow,
 } from './support/harness.js';
+
+wholeFlow();
 
 const CLEAN = { verdict: 'clean', summary: 'Claude found it right.', items: [], accepted_sensitive: [] };
 const CLAUDE_FIX = {
@@ -91,6 +93,7 @@ test('light: the gate runs once; its fix is a Fix section; the next clean Claude
     { write: { 'src/app.ts': 'export const value = 2;\n' }, text: 'Report of iteration 2\n\n| R1 | fixed | It exports 2. |' },
     { write: { '.software-factory/GL-1.mr.md': mrText('feat(GL-1): Export the value') }, text: 'prepared' },
   ]);
+  await reviewScript(env, []);
   await codexScript(env, [{ output: GATE_FIX }, { output: GATE_CLEAN }]);
   const served = await serve(env);
   try {
@@ -124,6 +127,7 @@ test('full by SF_GATE_FULL_PATHS: the gate runs again after its fix, as before S
     { write: { 'src/app.ts': 'export const value = 2;\n' }, text: 'Report of iteration 2\n\n| R1 | fixed | It exports 2. |' },
     { write: { '.software-factory/GF-1.mr.md': mrText('feat(GF-1): Export the value') }, text: 'prepared' },
   ]);
+  await reviewScript(env, []);
   await codexScript(env, [{ output: GATE_FIX }, { output: GATE_CLEAN }]);
   const served = await serve(env);
   try {
@@ -189,12 +193,14 @@ test('decided once per iteration: a pause while the gate runs and the Resume kee
     { write: { 'src/app.ts': 'export const value = 1;\n' } },
     { write: { '.software-factory/GP-1.mr.md': mrText('feat(GP-1): Export the value') }, text: 'prepared' },
   ]);
+  await reviewScript(env, []);
   await codexScript(env, [{ delayMs: LONG, output: GATE_CLEAN }, { output: GATE_CLEAN }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'GP-1' });
-    await until('the gate to run', async () => exists(join(env.home, 'fake-codex.log')));
     const jobs = new JobStore(env.state);
+    // Claude's verdict is in, so the gate alone still runs.
+    await until('the gate to run alone', async () => (await exists(join(env.home, 'fake-codex.log'))) && (await jobs.readReview('app', 'GP-1', 1)) !== undefined);
     const decided = await jobs.readGateLevel('app', 'GP-1', 1);
     assert.equal(decided?.level, 'light');
     const paused = await runCli(env, ['pause', 'app', 'GP-1']);
@@ -289,6 +295,7 @@ test('redacted (SF-125): a gate finding holding an environment value is stored i
     { write: { '.software-factory/GR-1.mr.md': mrText('feat(GR-1): Export the value') }, text: 'prepared' },
   ]);
   const leaky = { ...GATE_FIX, summary: `It logs ${secret}.`, items: [{ ...GATE_FIX.items[0]!, problem: `It logs ${secret}.` }] };
+  await reviewScript(env, []);
   await codexScript(env, [{ output: leaky }, { output: GATE_CLEAN }]);
   const served = await serve(env);
   try {
@@ -308,19 +315,20 @@ test('redacted (SF-125): a gate finding holding an environment value is stored i
   }
 });
 
-test('fail closed (SF-125): with the sandbox on and no bwrap on PATH, the gate never starts Codex; the job is needs_human with gate_sandbox_unavailable, gate.json and the event say why', async () => {
-  // A PATH with git and node only (the factory's and the Claude SDK's), and the fake bwrap only for the
-  // Implementer's turn, which runs inside it (SF-181): the turn removes it, so the gate finds none.
+test('fail closed (SF-125): with the sandbox on and no bwrap on PATH, the gate never starts Codex; the job is needs_human with sandbox_unavailable, whose message and refusal record say why', async () => {
+  // A PATH with only what the factory, the Claude SDK and a guarded launch run (git, node, nice), and the
+  // fake bwrap only for the Implementer's turn, which runs inside it (SF-181): the turn removes it, so the
+  // gate, the round's only reviewer (SF_CLAUDE_REVIEW=ticket), finds none.
   const bin = join(temp, 'no-bwrap-bin');
   await mkdir(bin, { recursive: true });
-  for (const [name, target] of [['node', process.execPath], ['git', await gitPath()], ['bwrap', join(fakeBwrapBin, 'bwrap')]] as const) {
+  for (const [name, target] of [['node', process.execPath], ['git', await onPath('git')], ['nice', await onPath('nice')], ['bwrap', join(fakeBwrapBin, 'bwrap')]] as const) {
     await symlink(target, join(bin, name)).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'EEXIST') {
         throw error;
       }
     });
   }
-  const env = await newEnv('level-no-bwrap', levelEnv({ SF_GATE_LEVEL: 'full', PATH: bin }));
+  const env = await newEnv('level-no-bwrap', levelEnv({ SF_GATE_LEVEL: 'full', SF_CLAUDE_REVIEW: 'ticket', PATH: bin }));
   const repo = await newRepo(env, 'level-no-bwrap-repo', false);
   await putTask(env, repo, 'GN-1', 'Export the value');
   await script(env, [{ write: { 'src/app.ts': 'export const value = 1;\n' }, run: [['/bin/rm', join(bin, 'bwrap')]], text: 'Report of iteration 1' }]);
@@ -329,23 +337,29 @@ test('fail closed (SF-125): with the sandbox on and no bwrap on PATH, the gate n
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'GN-1' });
     const stopped = await waitFor(served, 'GN-1', 'needs_human', 1);
-    assert.equal(stopped.error.code, GATE_SANDBOX_UNAVAILABLE);
-    assert.match(stopped.error.message, /no bwrap on PATH/);
+    assert.deepEqual(stopped.error, { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start: bubblewrap (bwrap) is not installed.' });
     assert.equal(await codexRuns(env), 0);
-    const gate = await new JobStore(env.state).readGate('app', 'GN-1', 1);
-    assert.ok(gate !== undefined && 'error' in gate && gate.error === stopped.error.message, JSON.stringify(gate));
-    assert.ok((await eventsOf(env, 'GN-1')).some((event) => event.type === 'review_failed' && event.reviewer === 'codex' && event.error === stopped.error.message));
+    // The one refusal on record is the gate's launch.
+    const jobs = new JobStore(env.state);
+    const refusals = join(jobs.dir('app', 'GN-1'), REFUSALS_DIR);
+    const records = await Promise.all((await readdir(refusals)).map(async (name) => JSON.parse(await readFile(join(refusals, name), 'utf8')) as Record<string, unknown>));
+    assert.deepEqual(records.map((record) => [record.step_id, record.role, record.reason]), [['codex_gate', 'gate', 'bwrap_missing']]);
+    // A launch that was refused counts as no failure of the gate: no gate.json, no review_failed event.
+    assert.equal(await jobs.readGate('app', 'GN-1', 1), undefined);
+    const events = await eventsOf(env, 'GN-1');
+    assert.deepEqual(events.filter((event) => event.type === 'review_failed'), []);
+    assert.deepEqual(events.filter((event) => event.state?.to === 'needs_human').map((event) => [event.state.from, event.state.error]), [['awaiting_review', stopped.error]]);
   } finally {
     await stop(served);
   }
 });
 
-// The git executable of the test's PATH.
-async function gitPath(): Promise<string> {
+// An executable of the test's PATH.
+async function onPath(name: string): Promise<string> {
   for (const dir of (process.env.PATH ?? '').split(':')) {
-    if (dir !== '' && (await exists(join(dir, 'git')))) {
-      return join(dir, 'git');
+    if (dir !== '' && (await exists(join(dir, name)))) {
+      return join(dir, name);
     }
   }
-  assert.fail('no git on PATH');
+  assert.fail(`no ${name} on PATH`);
 }

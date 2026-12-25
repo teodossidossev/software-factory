@@ -4,6 +4,8 @@
 import assert from 'node:assert/strict';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { JobStore } from '../../src/jobs.js';
+import { factoryPrompt } from '../../src/prompts.js';
 import { type Env, fakeCodex } from './harness.js';
 
 export const CLAUDE_CLEAN = { verdict: 'clean', summary: 'Claude found it right.', items: [], accepted_sensitive: [] };
@@ -39,6 +41,12 @@ export const option = (argv: string[], name: string): string | undefined => {
   const index = argv.indexOf(`--${name}`);
   return index >= 0 ? argv[index + 1] : undefined;
 };
+
+// jobPrompt (test/support/harness.ts) in a workspace with a test command, as the factory sends it to a
+// job of a file that called wholeFlow(): its tests line leaves the whole suite to the factory.
+export async function testedPrompt(env: Env, first: string, ticket: string, iteration: number, images?: { dir: string; names: string[] }): Promise<string> {
+  return factoryPrompt(first, ticket, iteration, images, (await new JobStore(env.state).read('app', ticket))?.base_commit ?? null, true);
+}
 
 export async function exists(path: string): Promise<boolean> {
   try {

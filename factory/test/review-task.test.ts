@@ -9,8 +9,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { addAttachment, removeAttachment } from '../src/attachments.js';
 import { JobStore } from '../src/jobs.js';
-import { call, codexLog, codexScript, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, turnsStarted, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 import { CLEAN, count, FIX, LONG, mrText, nothingRuns, until } from './support/pause.js';
+
+wholeFlow();
 
 // What the Implementer writes into the worktree's Task file in every iteration.
 const REWRITE = '---\nticket: S-1\ntitle: Rewritten\nbase: main\n---\n\n# S-1: Rewritten\n\n## Only in the rewrite\n\nAnything goes.\n';
@@ -178,7 +180,7 @@ test('a Resume that brings a changed image writes nothing through a link at the 
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'P-1' });
     await waitFor(served, 'P-1', 'awaiting_review', 1);
-    assert.equal((await runCli(env, ['say', 'app', 'P-1', 'Go', 'on'])).code, 0);
+    await call(served, 'request_fix', { workspace: 'app', ticket: 'P-1', content: 'Go on.' });
     await turnsStarted(env, 2);
     assert.equal((await runCli(env, ['pause', 'app', 'P-1'])).code, 0);
     await nothingRuns(env, served);

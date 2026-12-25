@@ -3915,6 +3915,215 @@ test('dashboard landings: one row per Task, the run merged last (the mark\'s mer
   ]);
 });
 
+// The clock of the cases below, and times a number of hours before it.
+const LANDINGS_NOW = Date.parse('2026-12-13T12:00:00.000Z');
+const hoursAgo = (hours: number): string => new Date(LANDINGS_NOW - Math.round(hours * 60 * 60_000)).toISOString();
+
+// A landed run (landedRun) whose log changed last at changed.
+async function landedAt(jobs: JobStore, base: Job, ticket: string, run: Parameters<typeof landedRun>[4], changed: string): Promise<string> {
+  const dir = await landedRun(jobs, base, 'app', ticket, run);
+  await fs.promises.utimes(jobs.eventsPath('app', dir), new Date(changed), new Date(changed));
+  return dir;
+}
+
+// Runs work with every open of an event log passed to seen first, which may hold it back.
+async function withLogOpens<T>(seen: (path: string) => void | Promise<void>, work: () => Promise<T>): Promise<T> {
+  const open = fs.promises.open;
+  const mocked = mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
+    if (String(args[0]).endsWith('events.jsonl')) {
+      await seen(String(args[0]));
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    return await work();
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test('dashboard landings: recent leaves out unread a log that changed over five minutes before its window, one that cannot be read too, without a word; search reads it and leaves an unreadable one out with its warning', async () => {
+  const { jobs, job } = await fixture('dash-landings-left-out');
+  await rm(jobs.dir('app', job.ticket), { recursive: true });
+  const setup = fakeSetup();
+  await landedAt(jobs, job, 'N-1', { created_at: hoursAgo(5), merged_at: hoursAgo(4) }, hoursAgo(4));
+  // Merged at the window's edge by the host's clock, the log changed up to five minutes before it.
+  await landedAt(jobs, job, 'N-2', { created_at: hoursAgo(80), merged_at: hoursAgo(72) }, hoursAgo(72 + 5 / 60));
+  // Merged before the window; its log changed within it, a day later.
+  await landedAt(jobs, job, 'N-3', { created_at: hoursAgo(90), merged_at: hoursAgo(80) }, hoursAgo(50));
+  await landedAt(jobs, job, 'N-4', { created_at: hoursAgo(200), merged_at: hoursAgo(190) }, hoursAgo(190));
+  // A folder in the place of an old log.
+  await landedAt(jobs, job, 'N-5', { created_at: hoursAgo(200), merged_at: hoursAgo(190) }, hoursAgo(190));
+  const folder = jobs.eventsPath('app', 'N-5');
+  await rm(folder);
+  await mkdir(folder);
+  await fs.promises.utimes(folder, new Date(hoursAgo(190)), new Date(hoursAgo(190)));
+
+  const landings = new Landings(jobs, { now: () => LANDINGS_NOW });
+  const opened: string[] = [];
+  const errors = mock.method(console, 'error', () => undefined);
+  try {
+    await withLogOpens((path) => void opened.push(path), async () => {
+      assert.deepEqual((await landings.recent(setup)).map((row) => row.ticket), ['N-1', 'N-2']);
+      assert.deepEqual(opened.sort(), ['N-1', 'N-2', 'N-3'].map((ticket) => jobs.eventsPath('app', ticket)));
+      assert.deepEqual(errors.mock.calls.map((call) => call.arguments), []);
+      // A search right after it reads the log left out, and no other again.
+      assert.deepEqual((await landings.search(setup, null, 'n-')).landings.map((row) => [row.ticket, row.merged_at]), [['N-3', hoursAgo(80)], ['N-4', hoursAgo(190)]]);
+      assert.deepEqual(opened.slice(3), [jobs.eventsPath('app', 'N-4')]);
+      assert.deepEqual(errors.mock.calls.map((call) => String(call.arguments[0])), ['warning: the landings of app/N-5 could not be read: events.jsonl is not a regular file']);
+    });
+  } finally {
+    errors.mock.restore();
+  }
+});
+
+test('dashboard landings: a Task landed twice, once in the window, is in recent with the later landing and not in search, nor is its archived Task file', async () => {
+  const { jobs, job } = await fixture('dash-landings-twice');
+  const setup = fakeSetup([], [], [{ workspace: 'app', ticket: 'T-20', title: 'Twice' }, { workspace: 'app', ticket: 'T-21', title: 'Once' }, { workspace: 'app', ticket: 'T-22', title: 'Never' }]);
+  await landedAt(jobs, job, 'T-20', { created_at: hoursAgo(300), merged_at: hoursAgo(290), archive: true }, hoursAgo(290));
+  await landedAt(jobs, job, 'T-20', { created_at: hoursAgo(9), merged_at: hoursAgo(8) }, hoursAgo(8));
+  await landedAt(jobs, job, 'T-21', { created_at: hoursAgo(300), merged_at: hoursAgo(280) }, hoursAgo(280));
+  // Whichever is asked first.
+  for (const first of ['recent', 'search'] as const) {
+    const landings = new Landings(jobs, { now: () => LANDINGS_NOW });
+    if (first === 'recent') {
+      await landings.recent(setup);
+    }
+    const found = await landings.search(setup, null, 't-2');
+    assert.deepEqual([found.landings.map((row) => row.ticket), found.archived.map((row) => row.ticket)], [['T-21'], ['T-22']], first);
+    assert.deepEqual((await landings.recent(setup)).map((row) => [row.ticket, row.created_at, row.merged_at, row.archived_run]), [['T-20', hoursAgo(9), hoursAgo(8), false]], first);
+  }
+});
+
+test('dashboard landings: a finished full listing serves recent for 60 s, one that still runs does not hold it up; what a log told is kept until the log changes, by a listing that leaves it out too', async () => {
+  const { jobs, job } = await fixture('dash-landings-listings');
+  const setup = fakeSetup();
+  let clock = LANDINGS_NOW;
+  const landings = new Landings(jobs, { now: () => clock });
+  await landedAt(jobs, job, 'K-1', { created_at: hoursAgo(5), merged_at: hoursAgo(4) }, hoursAgo(4));
+  await landedAt(jobs, job, 'K-2', { created_at: hoursAgo(200), merged_at: hoursAgo(190) }, hoursAgo(190));
+  const listAll = mock.method(jobs, 'listAll');
+  const opened: string[] = [];
+  const old = jobs.eventsPath('app', 'K-2');
+  let release = (): void => undefined;
+  let held: Promise<void> | undefined = new Promise((resolve) => {
+    release = resolve;
+  });
+  let reach = (): void => undefined;
+  const reached = new Promise<void>((resolve) => {
+    reach = resolve;
+  });
+  const recent = async (): Promise<string[]> => (await landings.recent(setup)).map((row) => row.ticket);
+  const search = async (): Promise<string[]> => (await landings.search(setup, null, 'k-')).landings.map((row) => row.ticket);
+  await withLogOpens(async (path) => {
+    opened.push(path);
+    if (path === old && held !== undefined) {
+      reach();
+      await held;
+    }
+  }, async () => {
+    // The search's full listing waits for the old log: recent answers from a listing of its own.
+    let searched = false;
+    const searching = search().finally(() => {
+      searched = true;
+    });
+    await reached;
+    assert.deepEqual(await recent(), ['K-1']);
+    assert.deepEqual([searched, listAll.mock.callCount()], [false, 2]);
+    release();
+    held = undefined;
+    assert.deepEqual(await searching, ['K-2']);
+
+    // Both listings are over: 60 s later a search lists again, and recent right after it does not, nor
+    // is any log opened again.
+    clock += LANDINGS_READ_MS;
+    opened.length = 0;
+    assert.deepEqual(await search(), ['K-2']);
+    assert.equal(listAll.mock.callCount(), 3);
+    assert.deepEqual(await recent(), ['K-1']);
+    clock += LANDINGS_READ_MS - 1;
+    assert.deepEqual(await recent(), ['K-1']);
+    assert.equal(listAll.mock.callCount(), 3);
+    // Then recent lists itself, which serves no search; the log it left out is still known.
+    clock += 1;
+    assert.deepEqual(await recent(), ['K-1']);
+    assert.equal(listAll.mock.callCount(), 4);
+    assert.deepEqual(await search(), ['K-2']);
+    assert.equal(listAll.mock.callCount(), 5);
+    assert.deepEqual(opened, []);
+    // A log that changed is read again.
+    await appendFile(old, '\n');
+    clock += LANDINGS_READ_MS;
+    assert.deepEqual(await search(), ['K-2']);
+    assert.deepEqual(opened, [old]);
+  });
+});
+
+test('dashboard landings: of two listings that read a log at once, before and after it changed, what the later look told is kept, whichever ends last', async () => {
+  const setup = fakeSetup();
+  for (const [index, last] of ['the earlier', 'the earlier, which cannot read the log', 'the later'].entries()) {
+    const { jobs, job } = await fixture(`dash-landings-overlap-${index}`);
+    await rm(jobs.dir('app', job.ticket), { recursive: true });
+    let clock = LANDINGS_NOW;
+    const landings = new Landings(jobs, { now: () => clock });
+    await landedAt(jobs, job, 'O-1', { created_at: hoursAgo(5), merged_at: hoursAgo(4) }, hoursAgo(4));
+    const log = jobs.eventsPath('app', 'O-1');
+    // The opens of the log in their order, each held until it is told to go on or to fail.
+    const opens: Array<{ go: () => void; fail: (error: Error) => void }> = [];
+    let holding = true;
+    let arrived = (): void => undefined;
+    // Begins a listing and waits until it opens the log; its promise in a list, so it is not awaited too.
+    const begin = async <T>(listing: () => Promise<T>): Promise<Promise<T>[]> => {
+      const open = new Promise<void>((resolve) => {
+        arrived = resolve;
+      });
+      const listed = listing();
+      await open;
+      return [listed];
+    };
+    const errors = mock.method(console, 'error', () => undefined);
+    try {
+      await withLogOpens(() => new Promise<void>((go, fail) => {
+        opens.push({ go, fail });
+        arrived();
+        if (!holding) {
+          go();
+        }
+      }), async () => {
+        const [earlier] = await begin(() => landings.search(setup, null, 'o-'));
+        await writeFile(log, (await readFile(log, 'utf8')).replaceAll(hoursAgo(4), hoursAgo(3)));
+        await fs.promises.utimes(log, new Date(hoursAgo(3)), new Date(hoursAgo(3)));
+        const [later] = await begin(() => landings.recent(setup));
+        assert.equal(opens.length, 2);
+        if (last === 'the later') {
+          opens[0]!.go();
+          await earlier;
+          opens[1]!.go();
+          await later;
+        } else {
+          opens[1]!.go();
+          await later;
+          if (last === 'the earlier') {
+            opens[0]!.go();
+          } else {
+            opens[0]!.fail(new Error('the log cannot be opened'));
+          }
+          await earlier;
+        }
+        // The next listing opens no log.
+        holding = false;
+        clock += LANDINGS_READ_MS;
+        assert.deepEqual((await landings.recent(setup)).map((row) => [row.ticket, row.merged_at]), [['O-1', hoursAgo(3)]], last);
+        assert.equal(opens.length, 2, `the log is read again when ${last} ends last`);
+      });
+    } finally {
+      errors.mock.restore();
+    }
+  }
+});
+
 test('dashboard landings: api/jobs and the stream\'s jobs event carry the Tasks landed within 72 hours', async () => {
   const store = await fixture('dash-landings-jobs');
   const hour = 60 * 60_000;

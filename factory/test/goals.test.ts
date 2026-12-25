@@ -16,7 +16,8 @@
 // the scan limit); and the user_action events themselves: their helper (its gap file) and the
 // runner's Say, Resume with a message and Settle.
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { appendFile, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { acceptsOf, claudeTokensOf, Goals, type GoalsPayload, type GoalsTicket, mondayOf, userActionsOf } from '../src/goals.js';
@@ -1174,23 +1175,40 @@ test('a landing mark written with spaces in its JSON is a landing for Goals and 
   assert.deepEqual([week.completed, week.human_mr_findings.pending, week.recorded_linked_bugs.merge_time_known], [1, 1, 1]);
 });
 
-test('readLandings splits lines as a line reader does (\\r\\n, \\n, a lone \\r) and reads a mark whose type is spelled with \\u escapes; a last line without a newline counts', async () => {
+test('readLandings: the marks of both types in the log\'s order, lines ended by \\r\\n or \\n, a last line without a newline too, an undated one told apart; a log of more than 4 MB gives the same as a short one; a link and a pipe are unreadable', { timeout: 60_000 }, async () => {
   const env = await newEnv('goals-landing-lines');
   const jobs = new JobStore(env.state);
   await makeJob(jobs, 'app', 'W-2', job('app', 'W-2', { created_at: on('2026-11-02') }));
-  await appendFile(jobs.eventsPath('app', 'W-2'), [
+  const path = jobs.eventsPath('app', 'W-2');
+  const marks = [
     '{"ts":"2026-11-03T00:00:00.000Z","type":"merge_request","mr_state":"merged","host":"github","number":1,"url":"https://x/1"}\r\n',
-    '{"ts":"2026-11-04T00:00:00.000Z","type":"\\u006derge_request","mr_state":"merged","host":"github","number":2,"url":"https://x/2"}\n',
-    '{"type":"merge_request",\r"mr_state":"merged","ts":"2026-11-05T00:00:00.000Z","host":"github","number":3,"url":"https://x/3"}\n',
+    '{"ts":"2026-11-04T00:00:00.000Z","type":"merged_on_target","mr_host":"github","mr":2,"mr_url":"https://x/2"}\n',
+    // No marks: a merge request that is open, another event that names the type, and a torn line.
+    '{"ts":"2026-11-05T00:00:00.000Z","type":"merge_request","mr_state":"open","host":"github","number":3,"url":"https://x/3"}\n',
+    '{"ts":"2026-11-05T00:00:00.000Z","type":"text","text":"\\"type\\":\\"merge_request\\""}\n',
+    '{"ts":"2026-11-05T00:00:00.000Z","type":"merge_request","mr_st\n',
     '{"ts":"not a time","type":"merged_on_target"}',
-  ].join(''));
-  const read = await readLandings(jobs.eventsPath('app', 'W-2'));
-  assert.deepEqual([read.status, read.landings.map((landing) => landing.mr?.number), read.undated], ['read', [1, 2], true]);
-  // A log over the whole-read size is read line by line, with the same marks.
-  const text = await readFile(jobs.eventsPath('app', 'W-2'), 'utf8');
-  await writeFile(jobs.eventsPath('app', 'W-2'), `${'{"type":"text","text":"filler"}\n'.repeat(160_000)}${text}`);
-  const large = await readLandings(jobs.eventsPath('app', 'W-2'));
-  assert.deepEqual([large.status, large.landings.map((landing) => landing.mr?.number), large.undated], ['read', [1, 2], true]);
+  ];
+  await writeFile(path, marks.join(''));
+  const read = await readLandings(path);
+  assert.deepEqual(read, {
+    status: 'read', undated: true, landings: [
+      { ts: '2026-11-03T00:00:00.000Z', how: 'merge_request', merged_at: null, mr: { host: 'github', number: 1, url: 'https://x/1' } },
+      { ts: '2026-11-04T00:00:00.000Z', how: 'merged_on_target', merged_at: null, mr: { host: 'github', number: 2, url: 'https://x/2' } },
+    ],
+  });
+  // The same marks at the start, in the middle and at the end of a log of about 5 MB.
+  const filler = '{"type":"text","text":"filler"}\n'.repeat(80_000);
+  await writeFile(path, [marks[0], filler, ...marks.slice(1, 5), filler, marks[5]].join(''));
+  assert.ok((await stat(path)).size > 4 * 1024 * 1024);
+  assert.deepEqual(await readLandings(path), read);
+  // A link to it and a pipe in its place are unreadable, and the pipe holds nothing up.
+  await rename(path, `${path}.target`);
+  await symlink(`${path}.target`, path);
+  assert.deepEqual(await readLandings(path), { status: 'unreadable', landings: [], undated: false });
+  await rm(path);
+  execFileSync('mkfifo', [path]);
+  assert.deepEqual(await readLandings(path), { status: 'unreadable', landings: [], undated: false });
 });
 
 test('firstLanding: the earliest mark by time; on a tie the newer run, then the first directory name, then the first mark of the log', () => {

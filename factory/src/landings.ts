@@ -20,6 +20,7 @@ import { constants } from 'node:fs';
 import { type FileHandle, open } from 'node:fs/promises';
 import type { ForgeKind } from './forge.js';
 import { type JobMr, sameMr } from './jobs.js';
+import { linesWith } from './log-lines.js';
 import { mergeTime } from './merge-time.js';
 import { STATS_MAX_EVENTS_BYTES } from './stats.js';
 
@@ -65,38 +66,20 @@ export function readLanding(record: unknown): Landing | 'undated' | undefined {
   return { ts, how: record.type, merged_at: mergeTime(record.merged_at) ?? null, mr };
 }
 
-// A line that can hold a landing mark: its type, merge_request or merged_on_target, is written out,
-// or spelled with a \u escape (JSON's only other way to write a letter). No other line is parsed.
-const MAYBE_MARK = /merge|\\u/;
+// The types of the two landing marks. Only a line that holds one of them is parsed.
+const MARK_TYPES = ['merge_request', 'merged_on_target'];
 
-// A log up to this size is read whole (wholeLines); a larger one line by line, so the scans that read
-// many logs at once hold little of them.
-const WHOLE_READ_BYTES = 4 * 1024 * 1024;
-
-// The lines of the first size bytes of an open file, split as a line reader splits them (\r\n, \n or \r).
-async function wholeLines(handle: FileHandle, size: number): Promise<string[]> {
-  const bytes = Buffer.alloc(size);
-  let filled = 0;
-  while (filled < size) {
-    const { bytesRead } = await handle.read(bytes, filled, size - filled, filled);
-    if (bytesRead === 0) {
-      break;
-    }
-    filled += bytesRead;
-  }
-  return bytes.toString('utf8', 0, filled).split(/\r\n|\n|\r/);
-}
-
-// The landing marks of an event log, in the log's order: read up to the size it had when opened
-// (whole up to WHOLE_READ_BYTES, else line by line), every line that can hold a mark parsed (a mark written with spaces in its JSON is one too), without following a symbolic
-// link; skipped over the Stats page's STATS_MAX_EVENTS_BYTES, unreadable when it is not a regular
-// file or a read fails. A missing log has none. undated: a mark without a readable time was seen.
+// The landing marks of an event log, in the log's order: its lines that hold a mark's type
+// (src/log-lines.ts, which passes over a line of more than 64 KiB), up to the size it had when
+// opened, each parsed (a mark written with spaces in its JSON is one too), without following a
+// symbolic link; skipped over the Stats page's STATS_MAX_EVENTS_BYTES, unreadable when it is not a
+// regular file or a read fails. A missing log has none. undated: a mark without a readable time was seen.
 export async function readLandings(path: string): Promise<{ status: 'read' | 'skipped' | 'unreadable'; landings: Landing[]; undated: boolean }> {
   const landings: Landing[] = [];
   let undated = false;
   let handle: FileHandle;
   try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   } catch (error) {
     return { status: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'read' : 'unreadable', landings, undated };
   }
@@ -108,21 +91,18 @@ export async function readLandings(path: string): Promise<{ status: 'read' | 'sk
     if (info.size > STATS_MAX_EVENTS_BYTES) {
       return { status: 'skipped', landings: [], undated: false };
     }
-    const lines = info.size <= WHOLE_READ_BYTES ? await wholeLines(handle, info.size) : handle.readLines({ start: 0, end: info.size - 1, autoClose: false });
-    for await (const line of lines) {
-      if (MAYBE_MARK.test(line)) {
-        let record: unknown;
-        try {
-          record = JSON.parse(line);
-        } catch { // a torn line, or one of no JSON, is no landing
-          continue;
-        }
-        const landing = readLanding(record);
-        if (landing === 'undated') {
-          undated = true;
-        } else if (landing !== undefined) {
-          landings.push(landing);
-        }
+    for await (const line of linesWith(handle, info.size, MARK_TYPES)) {
+      let record: unknown;
+      try {
+        record = JSON.parse(line);
+      } catch { // a torn line, or one of no JSON, is no landing
+        continue;
+      }
+      const landing = readLanding(record);
+      if (landing === 'undated') {
+        undated = true;
+      } else if (landing !== undefined) {
+        landings.push(landing);
       }
     }
     return { status: 'read', landings, undated };

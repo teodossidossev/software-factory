@@ -1,12 +1,13 @@
 // A running job's progress for the board and the job page: the steps the Implementer keeps in
 // .software-factory/<ticket>.steps.md of its worktree (a checklist, read where it is, never copied),
-// the phase the job is in, and when it is likely ready: a range from the history of the finished
-// jobs' iterations (their meta.json, review.json and gate.json, and the MR text's span in
-// events.jsonl), recomputed at most once an hour. Read-only.
+// the phase the job is in, and when it is likely ready: a range from the history of the iterations of
+// each workspace's last finished jobs (their meta.json, review.json and gate.json, and the MR text's
+// span between the state changes in events.jsonl), recomputed at most once an hour. Read-only.
 import { constants } from 'node:fs';
-import { open, readFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { claudeReviews, type Job, type JobDir, type JobStore, statesWith, TERMINAL_STATES } from './jobs.js';
+import { linesWith } from './log-lines.js';
 import { TASK_DIR } from './task-file.js';
 
 // The steps file is read up to this size; each step's text is cut to STEP_CHARS.
@@ -16,6 +17,8 @@ const STEP_CHARS = 200;
 // MIN_JOBS is estimated from every workspace's.
 export const HISTORY_TTL_MS = 60 * 60_000;
 export const MIN_JOBS = 10;
+// How many finished jobs of a workspace the history reads, the last ones.
+const LAST_JOBS = 50;
 // How many finished jobs a read of the history reads at once.
 const HISTORY_READS_AT_ONCE = 16;
 // Finished: ended (pushed, aborted, failed) or ready for the user (ready_for_human_review,
@@ -127,7 +130,7 @@ const workingMs = (meta: { started_at?: unknown; ended_at?: unknown; duration_ms
 
 // The durations of one finished job: per iteration its working turn (meta.json), its Claude review
 // (review.json with a verdict) and its gate (gate.json); each span of preparing_mr up to the next
-// state change in events.jsonl. A file that is missing or cannot be read is skipped.
+// state change (mrTextSpans). A file that is missing or cannot be read is skipped.
 async function jobSamples(jobs: JobStore, dir: JobDir & { job: Job }): Promise<Samples> {
   const samples: Samples = { working: [], claude: [], codex: [], mr_text: [] };
   const add = (list: number[], ms: number | null): void => {
@@ -142,28 +145,43 @@ async function jobSamples(jobs: JobStore, dir: JobDir & { job: Job }): Promise<S
     add(samples.claude, review !== undefined && 'verdict' in review ? span(review) : null);
     add(samples.codex, span(await quiet(() => jobs.readGate(dir.workspace, dir.name, number))));
   }
-  const text = await quiet(() => readFile(jobs.eventsPath(dir.workspace, dir.name), 'utf8'));
-  let since: number | null = null;
-  for (const line of (text ?? '').split('\n')) {
-    if (!line.includes('"state":{')) {
-      continue;
-    }
-    let record: { ts?: unknown; state?: { to?: unknown } };
-    try {
-      record = JSON.parse(line) as typeof record;
-    } catch { // a cut line: not a state change
-      continue;
-    }
-    const at = Date.parse(String(record.ts));
-    if (record.state === undefined || record.state === null || Number.isNaN(at)) {
-      continue;
-    }
-    if (since !== null) {
-      add(samples.mr_text, at - since);
-    }
-    since = record.state.to === 'preparing_mr' ? at : null;
-  }
+  samples.mr_text.push(...((await quiet(() => mrTextSpans(jobs.eventsPath(dir.workspace, dir.name)))) ?? []));
   return samples;
+}
+
+// The spans (ms) of preparing_mr up to the next state change in an event log, from its lines that
+// hold a state change (src/log-lines.ts, which passes over a line of more than 64 KiB), up to the
+// size it has when opened; none when it is not a regular file. Throws when it is missing, a link or
+// cannot be read.
+async function mrTextSpans(path: string): Promise<number[]> {
+  const spans: number[] = [];
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      return spans;
+    }
+    let since: number | null = null;
+    for await (const line of linesWith(handle, info.size, ['"state":{'])) {
+      let record: { ts?: unknown; state?: { to?: unknown } };
+      try {
+        record = JSON.parse(line) as typeof record;
+      } catch { // a cut line: not a state change
+        continue;
+      }
+      const at = Date.parse(String(record.ts));
+      if (record.state === undefined || record.state === null || Number.isNaN(at)) {
+        continue;
+      }
+      if (since !== null) {
+        spans.push(at - since);
+      }
+      since = record.state.to === 'preparing_mr' ? at : null;
+    }
+    return spans;
+  } finally {
+    await handle.close();
+  }
 }
 
 // The durations of the jobs' samples together: the working turn's spread, the other medians.
@@ -180,9 +198,9 @@ export interface HistoryReads {
   current: readonly Job[];
 }
 
-// The durations of the history per workspace, read from every finished job of the store at most
-// once per HISTORY_TTL_MS (one read at a time); a workspace with fewer than MIN_JOBS finished jobs
-// gets every workspace's.
+// The durations of the history per workspace, read from the last LAST_JOBS finished jobs of each at
+// most once per HISTORY_TTL_MS (one read at a time); a workspace with fewer than MIN_JOBS finished
+// jobs gets those of every workspace.
 export class History {
   #read: { at: number; samples: Promise<Map<string, Samples[]>> } | undefined;
 
@@ -204,20 +222,31 @@ export class History {
     return durationsOf(own.length >= MIN_JOBS ? own : [...byWorkspace.values()].flat());
   }
 
-  // The finished jobs' samples, read HISTORY_READS_AT_ONCE jobs at a time (the dashboard's first jobs
-  // payload waits for them), kept in the listing's order; with reads, through the build's store and
-  // its current jobs (JobStore.listAll).
+  // The samples of each workspace's last finished jobs (lastJobs), read HISTORY_READS_AT_ONCE jobs at
+  // a time (the dashboard's first jobs payload waits for them); with reads, through the build's store
+  // and its current jobs (JobStore.listAll).
   async #samples(reads?: HistoryReads): Promise<Map<string, Samples[]>> {
     const byWorkspace = new Map<string, Samples[]>();
     const store = reads?.store ?? this.jobs;
-    const finished = (await this.jobs.listAll(reads?.current)).flatMap((dir) => (dir.job !== undefined && FINISHED.includes(dir.job.state) ? [{ ...dir, job: dir.job }] : []));
-    for (let start = 0; start < finished.length; start += HISTORY_READS_AT_ONCE) {
-      const batch = finished.slice(start, start + HISTORY_READS_AT_ONCE);
+    const last = lastJobs((await this.jobs.listAll(reads?.current)).flatMap((dir) => (dir.job !== undefined && FINISHED.includes(dir.job.state) ? [{ ...dir, job: dir.job }] : [])));
+    for (let start = 0; start < last.length; start += HISTORY_READS_AT_ONCE) {
+      const batch = last.slice(start, start + HISTORY_READS_AT_ONCE);
       const read = await Promise.all(batch.map((dir) => jobSamples(store, dir)));
       batch.forEach((dir, index) => byWorkspace.set(dir.workspace, [...(byWorkspace.get(dir.workspace) ?? []), read[index]!]));
     }
     return byWorkspace;
   }
+}
+
+// The LAST_JOBS last jobs of each workspace: by updated_at, then by the directory's name, both descending.
+function lastJobs<D extends JobDir & { job: Job }>(dirs: readonly D[]): D[] {
+  const newest = [...dirs].sort((a, b) => Date.parse(b.job.updated_at) - Date.parse(a.job.updated_at) || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+  const taken = new Map<string, number>();
+  return newest.filter(({ workspace }) => {
+    const count = (taken.get(workspace) ?? 0) + 1;
+    taken.set(workspace, count);
+    return count <= LAST_JOBS;
+  });
 }
 
 // One History per job store, so every payload of a dashboard shares its hourly read.

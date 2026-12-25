@@ -15,7 +15,9 @@ import { SNAPSHOT_FILE } from '../src/workflow-snapshot.js';
 import { act, fetchRaw } from './support/dashboard-client.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { killGroup } from './support/children.js';
-import { call, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { call, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const TITLE = 'feat(T-1): Change the README';
 const NOTE_LINE = 11;
@@ -47,14 +49,28 @@ async function guardEnv(name: string, guard: boolean, extra: Record<string, stri
   return { env, repo, origin: join(temp, `${name}-repo-origin.git`) };
 }
 
-// guardEnv's workspaces.json, written again with app's settings.
+// guardEnv's workspaces.json, written again with app's settings; its test command passes unless they give another, or undefined for none.
 async function writeApp(env: Env, repo: string, guard: boolean, settings: Record<string, unknown> = {}): Promise<void> {
   const pf = join(temp, `${basename(dirname(env.config))}-pf`);
-  await writeFile(join(env.config, 'workspaces.json'), `${JSON.stringify({ workspaces: { app: { read_checkout: repo, ...(guard ? { guard: true } : {}), ...settings }, 'product-frontend': { read_checkout: pf } } }, null, 2)}\n`);
+  await writeFile(join(env.config, 'workspaces.json'), `${JSON.stringify({ workspaces: { app: { read_checkout: repo, test_command: 'echo all tests passed', ...(guard ? { guard: true } : {}), ...settings }, 'product-frontend': { read_checkout: pf } } }, null, 2)}\n`);
 }
 
 const taskText = (repo: string, ticket: string): Promise<string> => readFile(join(repo, '.software-factory', `${ticket}.md`), 'utf8');
 const jobJson = (env: Env, ticket: string): Promise<string> => readFile(join(env.state, 'jobs', 'app', ticket, 'job.json'), 'utf8');
+
+// T-1's state changes in an iteration, from its review on, in order: from>to.
+async function moves(env: Env, iteration: number): Promise<string[]> {
+  const rows = (await readFile(join(env.state, 'jobs', 'app', 'T-1', 'events.jsonl'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as { iteration?: number; state?: { from: string | null; to: string } });
+  const all = rows.filter((row) => row.iteration === iteration && row.state?.to !== undefined).map((row) => `${row.state!.from}>${row.state!.to}`);
+  const from = all.findIndex((move) => move.startsWith('awaiting_review>'));
+  assert.notEqual(from, -1, `no move out of the review in iteration ${iteration}: ${all.join(', ')}`);
+  return all.slice(from);
+}
+
+// The MR text as the job keeps it: the text given, with the factory's line of the test command's run
+// under its ## Testing. How long the run took is N in both texts that are compared.
+const withTestRun = (text: string): string => text.replace('npm test: passed\n', 'npm test: passed\n\n### Checks\n- Tests: passed in N s.\n\n');
+const secondsAway = (text: string): string => text.replace(/passed in \d+ s\./, 'passed in N s.');
 
 function onOrigin(origin: string, branch: string): boolean {
   try {
@@ -88,8 +104,9 @@ test('Clean: a ticket key of another workspace is a Guard fix naming its place; 
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'awaiting_review', 1);
-    assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' })).state, 'working');
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'awaiting_review', 2);
+    assert.deepEqual(await moves(env, 1), ['awaiting_review>working']);
     const task = await taskText(repo, 'T-1');
     assert.ok(task.includes([
       '## Fix 1: Guard', '',
@@ -98,11 +115,10 @@ test('Clean: a ticket key of another workspace is a Guard fix naming its place; 
       '- G1: src/a.txt:2:5 (7 characters, ticket key of another workspace)',
     ].join('\n')), task);
     assert.equal(task.includes('ABC-123'), false);
-    assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' })).state, 'preparing_mr');
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'ready_for_human_review', 2);
-    // A classic job: no workflow run, nothing pinned.
-    assert.equal(JSON.parse(await jobJson(env, 'T-1')).workflow_superseded, undefined);
-    assert.equal(await exists(join(env.state, 'jobs', 'app', 'T-1', 'workflow.checkpoint.json')), false);
+    assert.deepEqual(await moves(env, 2), ['awaiting_review>preparing_mr', 'preparing_mr>ready_for_human_review']);
+    await guardedOnWorkflow(env, [1], 1);
   } finally {
     await stop(served);
   }
@@ -150,7 +166,6 @@ const GATE_FIX_ITEM = { path: 'README.md', problem: 'It greets the world.', expe
 const HIT = { 'src/a.txt': 'one\nsee ABC-123 here\n' };
 const REMOVED = { write: { 'src/a.txt': 'one\nsee the other ticket here\n' }, text: 'Guard fixed.' };
 const PREPARED = (ticket = 'T-1'): Record<string, unknown> => ({ write: { [`.software-factory/${ticket}.mr.md`]: mrText(TITLE.replace('T-1', ticket)) }, text: 'prepared' });
-const WORKFLOW = { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on' };
 const jobOf = async (env: Env, ticket = 'T-1'): Promise<Record<string, any>> => JSON.parse(await jobJson(env, ticket)) as Record<string, any>;
 const checkpointOf = async (env: Env, ticket = 'T-1'): Promise<Record<string, any>> => JSON.parse(await readFile(join(env.state, 'jobs', 'app', ticket, 'workflow.checkpoint.json'), 'utf8')) as Record<string, any>;
 const guardHeadings = async (repo: string, ticket = 'T-1'): Promise<number> => (await taskText(repo, ticket)).match(/^## Fix \d+: Guard(?=$| \(full text: )/gmu)?.length ?? 0;
@@ -190,7 +205,7 @@ async function guardedOnWorkflow(env: Env, fixed: number[], fixSteps: number | s
 }
 
 test('a workflow job accepted at review_churn: the Guard Fix MR preparation finds enters the run\'s Fix step; the next iteration removes the hit, is reviewed and reaches ready', async () => {
-  const { env, repo } = await guardEnv('guard-churn', true, { ...WORKFLOW, SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex }, { test_command: 'true' });
+  const { env, repo } = await guardEnv('guard-churn', true, { SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex }, { test_command: 'true' });
   await putTask(env, repo, 'T-1', 'Change README');
   await script(env, [
     { write: { 'README.md': 'hello world\n', ...HIT }, text: 'iteration 1' },
@@ -221,7 +236,7 @@ test('a workflow job accepted at review_churn: the Guard Fix MR preparation find
 });
 
 test('a workflow job whose clean review reaches Clean: its Guard Fix enters the run\'s Fix step and reaches ready; a hit never removed stops it after exactly two Guard Fixes', async () => {
-  const { env, repo } = await guardEnv('guard-wf-review', true, WORKFLOW, { test_command: 'true' });
+  const { env, repo } = await guardEnv('guard-wf-review', true, {}, { test_command: 'true' });
   await putTask(env, repo, 'T-1', 'Change README');
   await putTask(env, repo, 'T-2', 'Change README again');
   await script(env, [{ write: HIT, text: 'iteration 1' }, REMOVED, PREPARED(), { write: HIT, text: 'iteration 1' }, { write: { 'b.txt': 'b\n' }, text: 'kept' }, { write: { 'c.txt': 'c\n' }, text: 'kept' }]);
@@ -251,7 +266,7 @@ test('a recorded workflow claim (the production selector, fix_session fresh) who
   await reviewScript(env, [CLEAN_REVIEW, CLEAN_REVIEW]);
   const served = await serve(env);
   try {
-    const started = await runCli(env, ['start', 'app', 'T-1', '--workflow-canary']);
+    const started = await runCli(env, ['start', 'app', 'T-1']);
     assert.equal(started.code, 0, started.stdout + started.stderr);
     await waitFor(served, 'T-1', 'ready_for_human_review', 2);
     const job = await jobOf(env);
@@ -276,7 +291,7 @@ test('a recorded workflow claim (fix_session fresh) whose runner dies once the G
   const served = await serve(env);
   let session: string | undefined;
   try {
-    const started = await runCli(env, ['start', 'app', 'T-1', '--workflow-canary']);
+    const started = await runCli(env, ['start', 'app', 'T-1']);
     assert.equal(started.code, 0, started.stdout + started.stderr);
     // The Guard Fix's session saved as the job's, its scratch owned by the run; until then job.json has the turn's before, or none.
     for (const deadline = Date.now() + 60_000; session === undefined;) {
@@ -321,7 +336,7 @@ const killAt = (mark: string, cut: string, skip: number): Record<string, string>
 async function startedAndKilled(env: Env, mark: string): Promise<void> {
   const served = await serve(env);
   try {
-    const started = await runCli(env, ['start', 'app', 'T-1', '--workflow-canary']);
+    const started = await runCli(env, ['start', 'app', 'T-1']);
     assert.equal(started.code, 0, started.stdout + started.stderr);
     for (const deadline = Date.now() + 60_000; !/^\d/m.test(await readFile(mark, 'utf8').catch(() => ''));) {
       assert.ok(Date.now() < deadline, 'timed out waiting for the cut');
@@ -413,7 +428,7 @@ for (const { own, title, steps } of [
     await reviewScript(env, [CLEAN_REVIEW, CLEAN_REVIEW]);
     const served = await serve(env);
     try {
-      const started = await runCli(env, ['start', 'app', 'T-1', '--workflow-canary']);
+      const started = await runCli(env, ['start', 'app', 'T-1']);
       assert.equal(started.code, 0, started.stdout + started.stderr);
       await waitFor(served, 'T-1', 'ready_for_human_review', 2);
       await guardedOnWorkflow(env, [1], 0);
@@ -431,7 +446,8 @@ for (const { own, title, steps } of [
 }
 
 test('a workflow MR Retry that reruns Clean over a hit in the worktree: its Guard Fix enters the run\'s Fix step, and the run reaches ready', async () => {
-  const { env, repo } = await guardEnv('guard-wf-retry', true, WORKFLOW, { test_command: 'exit 127' });
+  // No test command at first: MR preparation stops after Clean's scan.
+  const { env, repo } = await guardEnv('guard-wf-retry', true, {}, { test_command: undefined });
   await putTask(env, repo, 'T-1', 'Change README');
   await script(env, [{ write: { 'README.md': 'hello reader\n' }, text: 'iteration 1' }, REMOVED, PREPARED()]);
   await reviewScript(env, [CLEAN_REVIEW, CLEAN_REVIEW]);
@@ -440,7 +456,7 @@ test('a workflow MR Retry that reruns Clean over a hit in the worktree: its Guar
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
     assert.equal((await jobOf(env)).workflow_superseded, undefined);
-    // A hit in the worktree after Clean's scan passed, and a test command that runs now.
+    // A hit in the worktree after Clean's scan passed, and a test command.
     await mkdir(join(env.state, 'worktrees', 'app', 'T-1', 'src'), { recursive: true });
     await writeFile(join(env.state, 'worktrees', 'app', 'T-1', 'src', 'a.txt'), HIT['src/a.txt']);
     await writeApp(env, repo, true, { test_command: 'echo all tests passed' });
@@ -455,7 +471,7 @@ test('a workflow MR Retry that reruns Clean over a hit in the worktree: its Guar
 });
 
 test('a workflow review picked up after sf serve restarted reaches Clean: its Guard Fix enters the run\'s Fix step, and the run reaches ready', async () => {
-  const { env, repo } = await guardEnv('guard-wf-pickup', true, WORKFLOW, { test_command: 'true' });
+  const { env, repo } = await guardEnv('guard-wf-pickup', true, {}, { test_command: 'true' });
   await putTask(env, repo, 'T-1', 'Change README');
   await script(env, [{ write: HIT, text: 'iteration 1' }, REMOVED, PREPARED()]);
   await reviewScript(env, [{ ...CLEAN_REVIEW, startFile: 'review-started', waitFile: 'never-made' }, CLEAN_REVIEW, CLEAN_REVIEW]);
@@ -479,7 +495,7 @@ test('a workflow review picked up after sf serve restarted reaches Clean: its Gu
 });
 
 test('a workflow MR preparation already started, its runner gone during the tests: the replay goes on from its saved stage, with no second scan, no Guard Fix and no pin', async () => {
-  const { env, repo } = await guardEnv('guard-wf-replay', true, WORKFLOW);
+  const { env, repo } = await guardEnv('guard-wf-replay', true);
   const started = join(temp, 'guard-wf-replay-tests-started');
   await writeApp(env, repo, true, { test_command: `if [ -e '${started}' ]; then echo all tests passed; else touch '${started}'; sleep 30; fi` });
   await putTask(env, repo, 'T-1', 'Change README');
@@ -507,7 +523,7 @@ test('a workflow MR preparation already started, its runner gone during the test
 });
 
 test('a workflow sf retry no edge takes (at a guard stop) whose new scan selects a Guard Fix: the Fix enters the run\'s Fix step, and the run reaches ready on its workflow', async () => {
-  const { env, repo } = await guardEnv('guard-wf-fallback', true, WORKFLOW, { test_command: 'echo all tests passed' });
+  const { env, repo } = await guardEnv('guard-wf-fallback', true, {}, { test_command: 'echo all tests passed' });
   await putTask(env, repo, 'T-1', 'Change README');
   await writeFile(join(env.config, 'guard-terms.txt'), 're:(unclosed\n');
   await script(env, [{ write: HIT, text: 'iteration 1' }, REMOVED, PREPARED()]);
@@ -554,7 +570,7 @@ const COUNTED = 'echo run >> "$HOME/test-runs"';
 const ran = async (env: Env): Promise<number[]> => [(await fakeLog(env)).length, (await readFile(join(env.home, 'test-runs'), 'utf8').catch(() => '')).split('\n').length - 1, (await reviewLog(env)).length];
 
 test('a workflow job whose guard list Clean cannot read: sf retry with the list still broken comes to the same stop, and with the list right goes on to ready, never pinned', async () => {
-  const { env, repo } = await guardEnv('guard-wf-list', true, WORKFLOW, { test_command: COUNTED });
+  const { env, repo } = await guardEnv('guard-wf-list', true, {}, { test_command: COUNTED });
   await putTask(env, repo, 'T-1', 'Change README');
   await writeFile(join(env.config, 'guard-terms.txt'), 're:(unclosed\n');
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, PREPARED()]);
@@ -573,7 +589,7 @@ test('a workflow job whose guard list Clean cannot read: sf retry with the list 
 });
 
 test('a workflow job whose guard list breaks while the last review runs: once the list is right, sf retry goes on to ready with no second review and no MR text turn', async () => {
-  const { env, repo } = await guardEnv('guard-wf-late', true, WORKFLOW);
+  const { env, repo } = await guardEnv('guard-wf-late', true);
   const skill = join(env.home, 'team-review');
   await mkdir(skill);
   await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\nRead every changed line.\n');
@@ -597,7 +613,7 @@ test('a workflow job whose guard list breaks while the last review runs: once th
 });
 
 test('a workflow job stopped after three MR texts with a guarded name: sf retry has the text written once more, with no test run, to ready', async () => {
-  const { env, repo } = await guardEnv('guard-wf-text', true, WORKFLOW, { test_command: COUNTED });
+  const { env, repo } = await guardEnv('guard-wf-text', true, {}, { test_command: COUNTED });
   await putTask(env, repo, 'T-1', 'Change README');
   const named = { write: { '.software-factory/T-1.mr.md': mrText(TITLE, '- Shared with product-frontend.') }, text: 'prepared' };
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, named, named, named, PREPARED()]);
@@ -615,7 +631,7 @@ test('a workflow job stopped after three MR texts with a guarded name: sf retry 
 
 test('a workflow guard stop (an invalid guard list) is no pin: its code and message survive sf serve\'s pickup, and once the list is right sf retry and sf say each reach ready', async () => {
   // sf say keeps its run on the workflow, whose tests check is required: the workspace has one that passes.
-  const { env, repo } = await guardEnv('guard-wf-stop', true, WORKFLOW, { test_command: 'true' });
+  const { env, repo } = await guardEnv('guard-wf-stop', true, {}, { test_command: 'true' });
   await putTask(env, repo, 'T-1', 'Change README');
   await putTask(env, repo, 'T-2', 'Change README again');
   await writeFile(join(env.config, 'guard-terms.txt'), 're:(unclosed\n');
@@ -653,12 +669,15 @@ test('a workflow guard stop (an invalid guard list) is no pin: its code and mess
   }
 });
 
-test('a Tests Fix saved and not applied goes before the guard: sf retry with a hit in the worktree starts the saved Fix\'s turn, no Guard Fix uses its iteration, and the guard reads the next one', async () => {
-  const { env, repo, origin } = await guardEnv('guard-staged', true, { SF_REVIEW: 'on' });
+test('a Tests Fix saved and not applied goes before the guard: sf retry with a hit in the worktree starts the saved Fix\'s turn, no Guard Fix uses its iteration, and the guard reads the next one', { skip: process.getuid?.() === 0 ? 'root ignores the folder permissions' : false }, async () => {
+  const { env, repo } = await guardEnv('guard-staged', true);
+  // The first test run fails and leaves the Task's folder read-only: its Tests Fix is saved, and stops before its Task text is written.
+  const folder = join(repo, '.software-factory');
+  const failed = join(temp, 'guard-staged-failed');
+  await writeApp(env, repo, true, { test_command: `if [ -e '${failed}' ]; then echo all tests passed; else touch '${failed}'; chmod 555 '${folder}'; echo not ok 1; exit 1; fi` });
   await putTask(env, repo, 'T-1', 'Change README');
-  // The first turn points origin at a missing path, so MR preparation stops with fetch_failed.
   await script(env, [
-    { write: { 'src/a.txt': 'one\n' }, run: [['git', 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git')]], text: 'iteration 1' },
+    { write: { 'src/a.txt': 'one\n' }, text: 'iteration 1' },
     { write: { 'src/a.txt': 'one\ntwo\n' }, text: 'Fixed as saved.' },
     { write: { '.software-factory/T-1.mr.md': mrText(TITLE) }, text: 'prepared' },
   ]);
@@ -667,24 +686,24 @@ test('a Tests Fix saved and not applied goes before the guard: sf retry with a h
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'fetch_failed');
-    // A hit in the worktree, and what a stop right after a Tests Fix's fix.md leaves at iteration 1.
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'mr_failed');
+    const saved = (await new JobStore(env.state).readFix('app', 'T-1', { kind: 'iteration', n: 1 }))!;
+    assert.match(saved, /^## Fix 1: Tests\n/);
+    assert.doesNotMatch(await taskText(repo, 'T-1'), /^## Fix/mu);
+    // A hit in the worktree, and the folder as it was.
     await writeFile(join(env.state, 'worktrees', 'app', 'T-1', 'src', 'a.txt'), 'see ABC-123 here\n');
-    const jobs = new JobStore(env.state);
-    await jobs.writeLegacyFixIndex('app', 'T-1', []);
-    await jobs.writeFixLedger('app', 'T-1', 1, { ledger: null, action: 'tests', by: 'factory', counts: {}, note: { results: ['tests-1.json'] } });
-    await jobs.writeFix('app', 'T-1', { kind: 'iteration', n: 1 }, '## Fix 1: Tests\n\nThe tests failed before the stop.\n');
-    git(repo, 'remote', 'set-url', 'origin', origin);
+    await chmod(folder, 0o755);
     const retried = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(retried.code, 0, retried.stdout + retried.stderr);
     assert.match(retried.stdout, /^state: working$/m);
     await waitFor(served, 'T-1', 'ready_for_human_review', 2);
     const text = await taskText(repo, 'T-1');
-    assert.ok(text.endsWith('\n\n## Fix 1: Tests\n\nThe tests failed before the stop.\n'), text);
+    assert.ok(text.endsWith(`\n\n${saved}`), text);
     assert.doesNotMatch(text, /: Guard/u);
     const job = JSON.parse(await jobJson(env, 'T-1')) as Record<string, unknown>;
     assert.deepEqual([job.fixes, job.last_applied_fix], [0, { n: 1, visibility: 'full' }]);
   } finally {
+    await chmod(folder, 0o755); // so the test's folder can go
     await stop(served);
   }
 });
@@ -710,7 +729,7 @@ test('the MR text: a name of another workspace gets a second MR text turn told t
     await waitFor(served, 'T-1', 'awaiting_review', 1);
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     const ready = await waitFor(served, 'T-1', 'ready_for_human_review', 1);
-    assert.equal(ready.mr, mrText(TITLE));
+    assert.equal(secondsAway(ready.mr), withTestRun(mrText(TITLE)));
     const place = `MR text:${NOTE_LINE + 1}:15 (16 characters, name of another workspace)`;
     const log = await fakeLog(env);
     assert.equal(log.length, 3);
@@ -741,12 +760,13 @@ test('a workspace setting this runner does not know, added to the registry durin
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'awaiting_review', 1);
-    assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' })).state, 'preparing_mr');
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     const started = join(env.home, 'k-started');
     for (const deadline = Date.now() + 60_000; !(await stat(started).then(() => true, () => false));) {
       assert.ok(Date.now() < deadline, 'timed out waiting for the MR text turn to start');
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    assert.equal((await jobOf(env)).state, 'preparing_mr');
     const registryFile = join(env.config, 'workspaces.json');
     const registry = JSON.parse(await readFile(registryFile, 'utf8'));
     registry.workspaces.app.future_setting = true;
@@ -755,7 +775,7 @@ test('a workspace setting this runner does not know, added to the registry durin
     const before = await readFile(runnerLog, 'utf8');
     await writeFile(join(env.home, 'k-release'), '');
     const ready = await waitFor(served, 'T-1', 'ready_for_human_review', 1);
-    assert.equal(ready.mr, mrText(TITLE));
+    assert.equal(secondsAway(ready.mr), withTestRun(mrText(TITLE)));
     assert.equal((await new JobStore(env.state).read('app', 'T-1'))!.mr_attempts, 1);
     const added = (await readFile(runnerLog, 'utf8')).slice(before.length);
     assert.doesNotMatch(before, /future_setting/);
@@ -804,8 +824,9 @@ test('a workspace without guard: the same change goes to ready with no Guard fix
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'awaiting_review', 1);
-    assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' })).state, 'preparing_mr');
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.deepEqual(await moves(env, 1), ['awaiting_review>preparing_mr', 'preparing_mr>ready_for_human_review']);
     assert.equal((await taskText(repo, 'T-1')).includes('## Fix'), false);
   } finally {
     await stop(served);
@@ -833,7 +854,10 @@ test('the push: a term in the branch name refuses sf approve (--as-is too) and s
     await writeFile(join(env.config, 'guard-terms.txt'), 'zebra\n');
     const before = await jobJson(env, 'T-1');
     const refusal = /^sf: The guard refused the push of app\/T-1: branch name:12 \(5 characters, private list line 1\)\. See the matches with: sf guard app [0-9a-f]{12} --mr T-1$/m;
-    for (const args of [['approve', 'app', 'T-1'], ['approve', 'app', 'T-1', '--as-is'], ['mr', 'create', 'app', 'T-1']]) {
+    // A push needs the approval of the commit it sends: the prepared one, or the branch's as it is.
+    const { prepared_commit: prepared, worktree } = JSON.parse(before) as { prepared_commit: string; worktree: string };
+    const commit = ['--commit', prepared];
+    for (const args of [['approve', 'app', 'T-1', ...commit], ['approve', 'app', 'T-1', '--as-is', '--commit', git(worktree, 'rev-parse', 'HEAD').trim()], ['mr', 'create', 'app', 'T-1', ...commit]]) {
       const refused = await runCli(env, args);
       assert.equal(refused.code, 1, args.join(' '));
       assert.match(refused.stderr, refusal);
@@ -844,7 +868,11 @@ test('the push: a term in the branch name refuses sf approve (--as-is too) and s
     assert.deepEqual(fake.requests, []);
 
     await writeFile(join(env.config, 'guard-terms.txt'), '');
-    const pushed = await runCli(env, ['approve', 'app', 'T-1']);
+    const unapproved = await runCli(env, ['approve', 'app', 'T-1']);
+    assert.equal(unapproved.code, 1);
+    assert.match(unapproved.stderr, /^sf: The push of app\/T-1 needs your approval of this run and of the commit it sends/m);
+    assert.equal(onOrigin(origin, branch), false);
+    const pushed = await runCli(env, ['approve', 'app', 'T-1', ...commit]);
     assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
     assert.equal(onOrigin(origin, branch), true);
 
@@ -893,8 +921,8 @@ test('the push of LFS files: a guarded workspace refuses sf approve before anyth
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
     const before = await jobJson(env, 'T-1');
-    const { branch, prepared_commit: prepared } = JSON.parse(before) as { branch: string; prepared_commit: string };
-    for (const args of [['approve', 'app', 'T-1'], ['approve', 'app', 'T-1', '--as-is']]) {
+    const { branch, prepared_commit: prepared, worktree } = JSON.parse(before) as { branch: string; prepared_commit: string; worktree: string };
+    for (const args of [['approve', 'app', 'T-1', '--commit', prepared], ['approve', 'app', 'T-1', '--as-is', '--commit', git(worktree, 'rev-parse', 'HEAD').trim()]]) {
       const refused = await runCli(env, args);
       assert.equal(refused.code, 1, args.join(' '));
       assert.match(refused.stderr, /^sf: The guard cannot read LFS content; this workspace is guarded, so LFS files are not pushed: a\.bin, b\.bin, c\.bin, d\.bin, e\.bin and 2 more$/m);
@@ -908,7 +936,7 @@ test('the push of LFS files: a guarded workspace refuses sf approve before anyth
     const workspaces = JSON.parse(await readFile(registry, 'utf8')) as { workspaces: { app: { guard?: boolean } } };
     delete workspaces.workspaces.app.guard;
     await writeFile(registry, `${JSON.stringify(workspaces, null, 2)}\n`);
-    const pushed = await runCli(env, ['approve', 'app', 'T-1']);
+    const pushed = await runCli(env, ['approve', 'app', 'T-1', '--commit', prepared]);
     assert.equal(pushed.code, 0, pushed.stdout + pushed.stderr);
     assert.equal(onOrigin(origin, branch), true);
     assert.deepEqual(await lfsCalls(), ['version', `push origin ${prepared}`]);
@@ -961,7 +989,8 @@ test('an invalid MR text never carries a secret into its refusal, also one past 
     const jobs = new JobStore(env.state);
     await jobs.writeMrFactoryText('app', 'T-1', mrText(TITLE));
     await jobs.writeMrText('app', 'T-1', mrText(`feat(T-1): Use ${secret}.`));
-    const refused = await runCli(env, ['approve', 'app', 'T-1']);
+    const approve = ['approve', 'app', 'T-1', '--commit', (await jobOf(env)).prepared_commit as string];
+    const refused = await runCli(env, approve);
     assert.equal(refused.code, 1);
     assert.match(refused.stderr, /^sf: The MR text is invalid: its first line "feat\(T-1\): Use \*+\." is not a valid title/m);
     assert.ok(refused.stderr.includes(masked), refused.stderr);
@@ -969,7 +998,7 @@ test('an invalid MR text never carries a secret into its refusal, also one past 
     assert.equal(onOrigin(origin, 'T-1-change-readme'), false);
     // The secret past the quoted 100 characters: masked before it is cut, no part of it shown.
     await jobs.writeMrText('app', 'T-1', mrText(long('T-1')));
-    const cut = await runCli(env, ['approve', 'app', 'T-1']);
+    const cut = await runCli(env, approve);
     assert.equal(cut.code, 1);
     assert.match(cut.stderr, /^sf: The MR text is invalid: its first line "feat\(T-1\): w{86} \*\*" is not a valid title/m);
     assert.equal(`${cut.stdout}${cut.stderr}`.includes(`${'w'.repeat(86)} to`), false);
@@ -1045,10 +1074,11 @@ test('secrets in a workspace without guard: the value of SF_GITHUB_TOKEN in a co
     await writeFile(join(worktree, 'cred.txt'), `key=${secret}\n`);
     git(worktree, 'add', 'cred.txt');
     git(worktree, 'commit', '-q', '-m', 'cred');
-    const sha = git(worktree, 'rev-parse', 'HEAD').trim().slice(0, 12);
+    const tip = git(worktree, 'rev-parse', 'HEAD').trim();
+    const sha = tip.slice(0, 12);
     await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=${secret}\n`);
 
-    const refused = await runCli(env, ['approve', 'app', 'T-1', '--as-is']);
+    const refused = await runCli(env, ['approve', 'app', 'T-1', '--as-is', '--commit', tip]);
     assert.equal(refused.code, 1);
     assert.match(refused.stderr, new RegExp(`^sf: The guard refused the push of app/T-1: cred\\.txt:1:5 in commit ${sha} \\(20 characters, secret\\)\\. See the matches with: sf guard app ${sha} --mr T-1$`, 'm'));
     assert.equal(onOrigin(origin, branch), false);

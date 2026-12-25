@@ -2,25 +2,24 @@
 // (its --json-schema runs are the Claude reviews and the last reviews, in order) and a skill folder
 // under the test's home: none without last_review_skill; one read-only session per clean iteration
 // that reads the skill's copy, the Task file and the Patch, and whose comments are stored with the
-// iteration and go into no MR text; MR preparation's commit waits for it; a failure runs once more,
-// and a second one (an error, a skill folder without SKILL.md) stops the job on last_review_failed
-// before the commit, whose Retry runs it again or, with last_review_skill removed, prepares the MR
-// without it; an Accept over a stop runs it before the commit, a quick fix none, and the end of a
-// move's conflict turn is not stopped for one; Abort leaves no record; a Tests Fix's new iteration replaces the earlier iteration's run with its own;
+// iteration and go into no MR text; it runs after the MR text turn, and MR preparation's commit waits
+// for it; a failure runs once more, and a second one (an error, a skill folder without SKILL.md) stops
+// the job on last_review_failed before the commit, whose Retry runs it alone again (with
+// last_review_skill removed it cannot start: mr_failed); an Accept over a stop runs it before the
+// commit, a quick fix none; Abort leaves no record; an iteration whose tests fail runs none;
 // what the user told the job is in the prompt of the iteration that followed it, not in an earlier one's.
 // Each session leaves one unified result in its run's iteration with what it measured: a failed one
-// and its retry, one whose stream failed after its result, and one cancelled by Abort, by a newer
-// iteration's run or by a reset (in the archived job, not the ticket's next one) as cancelled. On the
-// workflow engine, Retry at a failed capture or last review runs that step again and stays on it. On
-// both engines a list at the step in a workflow file decides before last_review_skill: its skills are
-// the method, an empty one or one switched off runs none, and the job keeps the list it recorded.
+// and its retry, one whose stream failed after its result, and one cancelled by Abort or by a reset (in
+// the archived job, not the ticket's next one) as cancelled. Retry at a failed capture or last review
+// runs that step again. A list at the step in a workflow file decides before last_review_skill: its
+// skills are the method, an empty one or one switched off runs none, and the job keeps the list it recorded.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { verifiedScreenshots } from '../src/dashboard-screenshots.js';
-import { lastReviewNotStarted, lastReviewRecord, lastReviewStop } from '../src/execution/last-review-step.js';
+import { lastReviewNotStarted, lastReviewRecord } from '../src/execution/last-review-step.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { skillSha256 } from '../src/last-review.js';
 import { saveRegistry, type Workspace } from '../src/registry.js';
@@ -31,9 +30,13 @@ import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-chec
 import { SNAPSHOT_FILE } from '../src/workflow-snapshot.js';
 import { type FakeChromeMode, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
 import { gateEnv } from './support/gate.js';
-import { assertPathDenials, call, codexScript, type Env, FAKE_SKILLS, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
+import { assertPathDenials, call, codexScript, type Env, FAKE_SKILLS, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const ENV = { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off' };
+// A test command that passes.
+const PASSES = 'echo all tests passed';
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
 const FIX = { verdict: 'fix', summary: 'Unchecked.', items: [{ path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' }], accepted_sensitive: [] };
 const COMMENT_TEXT = 'Say which reader the greeting is for.';
@@ -112,13 +115,13 @@ async function skillFolder(env: Env, name: string, skill = true): Promise<string
   return dir;
 }
 
-// Workspace app (no origin) with last_review_skill set to skill and, given, its test_command; the
-// factory's settings are ENV unless given.
+// Workspace app (no origin) with last_review_skill set to skill and its test_command (one that passes
+// unless given); the factory's settings are ENV unless given.
 async function lastReviewEnv(name: string, options: { skill?: boolean; command?: string; settings?: Record<string, string> } = {}): Promise<{ env: Env; repo: string; skill: string }> {
   const env = await newEnv(name, options.settings ?? ENV);
   const repo = await newRepo(env, `${name}-repo`, false);
   const skill = await skillFolder(env, 'team-review', options.skill ?? true);
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, last_review_skill: skill, ...(options.command !== undefined ? { test_command: options.command } : {}) } } }, env.config);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, last_review_skill: skill, test_command: options.command ?? PASSES } } }, env.config);
   return { env, repo, skill };
 }
 
@@ -149,7 +152,7 @@ test('LR2-2, LR2-3: one read-only session after the clean round holds the commit
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-2' });
     await until(() => exists(join(env.home, 'lr-started')), 'the last review to start');
-    // LR2-3: the MR text turn ends while the last review waits; MR preparation holds before its commit.
+    // LR2-3: the MR text turn ended and the last review waits; MR preparation holds before its commit.
     await until(async () => (await turnsEnded(env, 'L-2')) === 2, 'the MR text turn to end');
     await new Promise((resolve) => setTimeout(resolve, 1000));
     const held = await jobOf(env, 'L-2');
@@ -190,9 +193,8 @@ test('LR2-2, LR2-3: one read-only session after the clean round holds the commit
   }
 });
 
-// The message of last_review_failed after two failed runs whose last error is error.
-const failedTwice = (iteration: number, error: string): string =>
-  `The last review of iteration ${iteration} failed after one retry: ${error} The MR was not prepared. Retry runs it again with the MR preparation; to go on without it, remove last_review_skill from the workspace in workspaces.json, then Retry.`;
+// The message of last_review_failed after two failed runs; last-review.json has the reason.
+const didNotPass = (iteration: number): string => `The last review of iteration ${iteration} did not pass. The MR was not prepared. Retry runs it again with the MR preparation.`;
 
 // The job stopped on last_review_failed before its commit: no prepared commit, nothing handed
 // over, its branch still at its base. Returns the stop.
@@ -212,7 +214,7 @@ test('LF-1 (LR2-4): a last review that fails twice stops the job on last_review_
   const { env, repo } = await lastReviewEnv('last-review-failed');
   await putTask(env, repo, 'L-3', 'Greet the reader');
   await script(env, cleanTurns('L-3'));
-  // The second run fails only once the MR text turn has ended: the held preparation stops at its end.
+  // The second run is held: MR preparation waits for it after its MR text turn, and stops when it fails.
   await reviewScript(env, [{ output: CLEAN }, BROKE, { ...BROKE_AGAIN, startFile: 'lr-again-started', waitFile: 'lr-again' }]);
   const served = await serve(env);
   try {
@@ -228,7 +230,7 @@ test('LF-1 (LR2-4): a last review that fails twice stops the job on last_review_
     assert.ok(record !== undefined && 'error' in record, JSON.stringify(record));
     assert.match(record.error, /The last review broke again\./);
     assert.equal(record.timed_out, false);
-    assert.equal(error.message, failedTwice(1, record.error));
+    assert.equal(error.message, didNotPass(1));
     const [ended, ...more] = await lastReviewEvents(env, 'L-3');
     assert.deepEqual(more, []);
     assert.equal(ended!.comments, 0);
@@ -241,40 +243,6 @@ test('LF-1 (LR2-4): a last review that fails twice stops the job on last_review_
   const at = '2026-11-21T10:00:00.000Z';
   const timedOut = lastReviewRecord({ ok: false, message: 'The last review was aborted.', model: null, startedAt: at, endedAt: at, timedOut: true }, null);
   assert.deepEqual(timedOut, { reviewer: 'last_review', error: 'The last review timed out after 10 minutes.', timed_out: true, skill: null, started_at: at, ended_at: at });
-});
-
-test('lastReviewStop: with a skill, no successful record stops the commit; no skill, a quick fix and the end of a conflict turn (the move of a part) pass', async () => {
-  const jobs = new JobStore(join(temp, 'last-review-stop-state'));
-  const at = '2026-11-21T10:00:00.000Z';
-  const job = {
-    workspace: 'app', ticket: 'L-11', branch: 'L-11-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
-    mr_attempts: 1, mr_conflict_turn: false, state: 'preparing_mr', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, created_at: at, updated_at: at,
-  } as Job;
-  const didNotRun = 'The last review of iteration 1 did not run. The MR was not prepared. Retry runs it with the MR preparation.';
-  const KEY = { key: '/skills/team-review' };
-  assert.equal(await lastReviewStop(jobs, job, KEY), didNotRun);
-  assert.equal(await lastReviewStop(jobs, job, undefined), undefined);
-  assert.equal(await lastReviewStop(jobs, { ...job, quick_fix: {} as Job['quick_fix'] }, KEY), undefined);
-  // The conflict turn of a move (or of a preparation whose commit passed the check) ends with no last review.
-  assert.equal(await lastReviewStop(jobs, { ...job, mr_conflict_turn: true }, KEY), undefined);
-
-  await mkdir(jobs.iterationDir('app', 'L-11', 1), { recursive: true });
-  const failed = lastReviewRecord({ ok: false, message: 'The last review broke.', model: null, startedAt: at, endedAt: at, timedOut: false }, null);
-  await jobs.writeLastReview('app', 'L-11', 1, failed);
-  assert.equal(await lastReviewStop(jobs, job, KEY), failedTwice(1, 'The last review broke.'));
-  assert.equal(await lastReviewStop(jobs, { ...job, mr_conflict_turn: true }, KEY), undefined);
-  // A list's text names the workflow file and makes the error a sentence.
-  const list = { folder: '/skills', skills: ['tdd'] };
-  const listed = 'The last review of iteration 1 failed after one retry: The last review broke. The MR was not prepared. Retry runs it again with the MR preparation; to go on without it, turn the step last_review off in the workflow file, then restart the job and keep its files.';
-  assert.equal(await lastReviewStop(jobs, job, list), listed);
-  await jobs.writeLastReview('app', 'L-11', 1, { ...failed, error: 'The last review broke' } as typeof failed);
-  assert.equal(await lastReviewStop(jobs, job, list), listed);
-  // A record that cannot be read is no run.
-  await writeFile(join(jobs.iterationDir('app', 'L-11', 1), 'last-review.json'), '{ not json');
-  assert.equal(await lastReviewStop(jobs, job, KEY), didNotRun);
-  assert.equal(await lastReviewStop(jobs, job, list), didNotRun);
-  await jobs.writeLastReview('app', 'L-11', 1, { reviewer: 'last_review', summary: 'Fine.', comments: [], dropped: 0, skill: { path: '/skills/team-review', sha256: 'a'.repeat(64), files: 1 }, cost_usd: null, model: null, started_at: at, ended_at: at });
-  assert.equal(await lastReviewStop(jobs, job, KEY), undefined);
 });
 
 test('LF-2: a last review that fails once runs again; its comments are stored and the job is ready', async () => {
@@ -372,10 +340,10 @@ test('a message to the ready job: the last review of the next iteration has it i
   }
 });
 
-test('LF-3 (LR2-6): a skill folder without SKILL.md fails twice and stops the job; with last_review_skill removed from the registry, Retry prepares the MR', async () => {
+test('LF-3 (LR2-6): a skill folder without SKILL.md fails twice and stops the job', async () => {
   const { env, repo, skill } = await lastReviewEnv('last-review-noskill', { skill: false });
   await putTask(env, repo, 'L-5', 'Greet the reader');
-  await script(env, [...cleanTurns('L-5'), { write: { '.software-factory/L-5.mr.md': mrText('L-5') }, text: 'prepared again' }]);
+  await script(env, cleanTurns('L-5'));
   await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
   const served = await serve(env);
   try {
@@ -387,23 +355,41 @@ test('LF-3 (LR2-6): a skill folder without SKILL.md fails twice and stops the jo
     assert.ok(record !== undefined && 'error' in record, JSON.stringify(record));
     assert.equal(record.error, `The last review's skill folder ${skill} has no SKILL.md.`);
     assert.deepEqual([record.timed_out, record.skill], [false, null]);
-    assert.equal(error.message, failedTwice(1, record.error));
+    assert.equal(error.message, didNotPass(1));
     assert.deepEqual((await lastReviewEvents(env, 'L-5')).map((event) => event.error), [record.error]);
-
-    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo } } }, env.config);
-    const retried = await runCli(env, ['retry', 'app', 'L-5']);
-    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
-    await waitFor(served, 'L-5', 'ready_for_human_review', 1);
-    assert.notEqual((await jobOf(env, 'L-5')).prepared_commit, null);
-    assert.equal((await reviewLog(env)).length, 1);
-    assert.equal((await lastReviewEvents(env, 'L-5')).length, 1);
   } finally {
     await stop(served);
   }
 });
 
-// The workflow engine (SF_TEST_ENGINE: the runner's dispatch runs the job's frozen workflow), the review on, a test command.
-const WORKFLOW_ENV = { ...ENV, SF_TEST_ENGINE: 'workflow' };
+test('LF-3 (LR2-6): with last_review_skill removed from the registry after last_review_failed, Retry repeats the last review alone, which cannot start: the job stops (mr_failed) naming the list, with no commit, no session, no text turn and no test run', async () => {
+  const { env, repo } = await lastReviewEnv('last-review-removed', { skill: false, command: COUNTED });
+  await putTask(env, repo, 'L-9', 'Greet the reader');
+  await script(env, cleanTurns('L-9'));
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-9' });
+    await stoppedBeforeCommit(env, served, repo, 'L-9');
+    // The Claude review alone, the Implementer's turn and the MR text's, one test run, and the failed last review's one event.
+    const done = async (): Promise<number[]> => [(await reviewLog(env)).length, (await fakeLog(env)).length, await testRuns(env), (await lastReviewEvents(env, 'L-9')).length];
+    assert.deepEqual(await done(), [1, 2, 1, 1]);
+    const before = await stateOf(env, 'app', 'L-9');
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: COUNTED } } }, env.config);
+    const retried = await runCli(env, ['retry', 'app', 'L-9']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await until(async () => ((job) => job.state === 'ready_for_human_review' || (job.state === 'needs_human' && job.error.code !== 'last_review_failed'))(await jobOf(env, 'L-9')), 'the Retry to come to its end', 60_000);
+    const job = await jobOf(env, 'L-9');
+    assert.deepEqual([job.state, job.error?.code, job.error?.message], ['needs_human', 'mr_failed', NO_SKILL]);
+    assert.deepEqual([job.prepared_commit, job.handover], [null, undefined]);
+    assert.equal(git(repo, 'rev-parse', `refs/heads/${job.branch}`).trim(), job.base_commit);
+    assert.deepEqual(await done(), [1, 2, 1, 1], 'nothing ran again');
+    assert.deepEqual(await stateOf(env, 'app', 'L-9'), before);
+  } finally {
+    await stop(served);
+  }
+});
+
 const checkpointOf = async (env: Env, ticket: string): Promise<{ position: { stepId: string }; results: Record<string, { status: string }> }> =>
   JSON.parse(await readFile(join(env.state, 'jobs', 'app', ticket, 'workflow.checkpoint.json'), 'utf8')) as never;
 
@@ -435,7 +421,7 @@ async function retriedToReady(env: Env, ws: string, ticket: string, before: unkn
 }
 
 test('the workflow engine: the last review launches once, when dispatch reaches its eligible step after the MR text; MR preparation waits for it, and its pass lets dispatch go on to the commit', async () => {
-  const { env, repo } = await lastReviewEnv('last-review-workflow', { command: 'true', settings: WORKFLOW_ENV });
+  const { env, repo } = await lastReviewEnv('last-review-workflow', { command: 'true' });
   await putTask(env, repo, 'L-20', 'Greet the reader');
   await script(env, cleanTurns('L-20'));
   await reviewScript(env, [{ output: CLEAN }, { output: ANSWER, startFile: 'lr-started', waitFile: 'lr' }]);
@@ -459,7 +445,7 @@ test('the workflow engine: the last review launches once, when dispatch reaches 
 });
 
 test('the workflow engine and the budget: a simplification pass that offers nothing and a passing last review each settle their bound result\'s cost; the Claude total stays complete through ready', async () => {
-  const { env, repo } = await lastReviewEnv('last-review-workflow-budget', { command: 'true', settings: { ...WORKFLOW_ENV, SF_SIMPLIFY: 'on' } });
+  const { env, repo } = await lastReviewEnv('last-review-workflow-budget', { command: 'true', settings: { ...ENV, SF_SIMPLIFY: 'on' } });
   await putTask(env, repo, 'L-21', 'Greet the reader');
   // A Fix round first: the simplification pass runs only after review fixes.
   await script(env, [
@@ -495,7 +481,7 @@ test('lastReviewNotStarted: a job with a skill for its last review only retries;
 });
 
 test('the workflow engine: a last review dispatch reaches on a job without a list, pinned skills or last_review_skill cannot start: MR preparation stops (mr_failed) naming the list, never last_review_failed; once last_review_skill is set, Retry starts it on the workflow', async () => {
-  const env = await newEnv('last-review-workflow-unset', WORKFLOW_ENV);
+  const env = await newEnv('last-review-workflow-unset', ENV);
   const repo = await newRepo(env, 'last-review-workflow-unset-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
   // An overlay that makes the last review eligible without the setting.
@@ -523,15 +509,14 @@ test('the workflow engine: a last review dispatch reaches on a job without a lis
 
 // ---------- The step's own list (steps.last_review.skills of a workflow file) ----------
 
-const ENGINES = [['classic', ENV], ['workflow', WORKFLOW_ENV]] as const;
 // The workspace's workflow file with these fields of the step last_review; none: the step as the template has it.
 async function stepFile(env: Env, fields?: string): Promise<void> {
   await mkdir(join(env.config, 'workflows'), { recursive: true });
   await writeFile(join(env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\n${fields === undefined ? '' : `steps:\n  last_review: ${fields}\n`}`);
 }
 // Workspace app with that file and, with key, a last_review_skill beside it; its test command passes.
-async function listedEnv(name: string, settings: Record<string, string>, fields: string, key = false): Promise<{ env: Env; repo: string }> {
-  const { env, repo, skill } = await lastReviewEnv(name, { command: 'true', settings });
+async function listedEnv(name: string, fields: string, key = false): Promise<{ env: Env; repo: string }> {
+  const { env, repo, skill } = await lastReviewEnv(name);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true', ...(key ? { last_review_skill: skill } : {}) } } }, env.config);
   await stepFile(env, fields);
   return { env, repo };
@@ -541,77 +526,75 @@ const methodOf = (...skills: string[]): string => `<review_method>\n${skills.map
 // The folder of the job's copies its skills event recorded.
 const copiesOf = async (env: Env, ticket: string): Promise<string> => join(env.state, (await events(env, ticket)).find((event) => event.type === 'skills')!.folder as string);
 
-for (const [engine, settings] of ENGINES) {
-  test(`a list at last_review, ${engine} engine: two skills and no key give one last review before the commit, by both texts in order; no copy of last_review_skill, skill: null, and the list in the skills event`, async () => {
-    const { env, repo } = await listedEnv(`last-review-list-${engine}`, settings, '{skills: [prototype, tdd]}');
-    await putTask(env, repo, 'L-30', 'Greet the reader');
-    await script(env, cleanTurns('L-30'));
-    await reviewScript(env, [{ output: CLEAN }, { output: ANSWER, startFile: 'lr-started', waitFile: 'lr' }]);
-    const served = await serve(env);
-    try {
-      await call(served, 'start', { workspace: 'app', ticket: 'L-30' });
-      await until(() => exists(join(env.home, 'lr-started')), 'the last review to start');
-      await until(async () => (await turnsEnded(env, 'L-30')) === 2, 'the MR text turn to end');
-      const held = await jobOf(env, 'L-30');
-      assert.deepEqual([held.state, held.prepared_commit], ['preparing_mr', null]);
-      await writeFile(join(env.home, 'lr'), '');
-      await waitFor(served, 'L-30', 'ready_for_human_review', 1);
-      const log = await reviewLog(env);
-      assert.equal(log.length, 2);
-      assert.match(log[1]!.prompt, /^Last review of ticket L-30, iteration 1: /);
-      assert.ok(log[1]!.prompt.includes(methodOf('prototype', 'tdd')), log[1]!.prompt);
-      const jobs = new JobStore(env.state);
-      const record = await jobs.readLastReview('app', 'L-30', 1);
-      assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
-      assert.deepEqual([record.skill, record.comments.map((comment) => comment.text)], [null, [COMMENT_TEXT]]);
-      assert.deepEqual([await exists(jobs.lastReviewSkillDir('app', 'L-30')), await jobs.readLastReviewSkill('app', 'L-30')], [false, undefined]);
-      assert.deepEqual((await events(env, 'L-30')).filter((event) => event.type === 'skills').map((event) => (event.steps as Record<string, string[]>).last_review), [['prototype', 'tdd']]);
-    } finally {
-      await stop(served);
-    }
-  });
+test('a list at last_review: two skills and no key give one last review before the commit, by both texts in order; no copy of last_review_skill, skill: null, and the list in the skills event', async () => {
+  const { env, repo } = await listedEnv('last-review-list', '{skills: [prototype, tdd]}');
+  await putTask(env, repo, 'L-30', 'Greet the reader');
+  await script(env, cleanTurns('L-30'));
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER, startFile: 'lr-started', waitFile: 'lr' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-30' });
+    await until(() => exists(join(env.home, 'lr-started')), 'the last review to start');
+    await until(async () => (await turnsEnded(env, 'L-30')) === 2, 'the MR text turn to end');
+    const held = await jobOf(env, 'L-30');
+    assert.deepEqual([held.state, held.prepared_commit], ['preparing_mr', null]);
+    await writeFile(join(env.home, 'lr'), '');
+    await waitFor(served, 'L-30', 'ready_for_human_review', 1);
+    const log = await reviewLog(env);
+    assert.equal(log.length, 2);
+    assert.match(log[1]!.prompt, /^Last review of ticket L-30, iteration 1: /);
+    assert.ok(log[1]!.prompt.includes(methodOf('prototype', 'tdd')), log[1]!.prompt);
+    const jobs = new JobStore(env.state);
+    const record = await jobs.readLastReview('app', 'L-30', 1);
+    assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
+    assert.deepEqual([record.skill, record.comments.map((comment) => comment.text)], [null, [COMMENT_TEXT]]);
+    assert.deepEqual([await exists(jobs.lastReviewSkillDir('app', 'L-30')), await jobs.readLastReviewSkill('app', 'L-30')], [false, undefined]);
+    assert.deepEqual((await events(env, 'L-30')).filter((event) => event.type === 'skills').map((event) => (event.steps as Record<string, string[]>).last_review), [['prototype', 'tdd']]);
+  } finally {
+    await stop(served);
+  }
+});
 
-  test(`a list at last_review beside last_review_skill, ${engine} engine: the last review follows the list, not the key`, async () => {
-    const { env, repo } = await listedEnv(`last-review-both-${engine}`, settings, '{skills: [tdd]}', true);
-    await putTask(env, repo, 'L-31', 'Greet the reader');
-    await script(env, cleanTurns('L-31'));
+test('a list at last_review beside last_review_skill: the last review follows the list, not the key', async () => {
+  const { env, repo } = await listedEnv('last-review-both', '{skills: [tdd]}', true);
+  await putTask(env, repo, 'L-31', 'Greet the reader');
+  await script(env, cleanTurns('L-31'));
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-31' });
+    await waitFor(served, 'L-31', 'ready_for_human_review', 1);
+    const log = await reviewLog(env);
+    assert.equal(log.length, 2);
+    assert.ok(log[1]!.prompt.includes(methodOf('tdd')) && !log[1]!.prompt.includes('as its next reader would'), log[1]!.prompt);
+  } finally {
+    await stop(served);
+  }
+});
+
+for (const [name, fields] of [['a list with enabled: false', '{skills: [tdd], enabled: false}'], ['an empty list', '{skills: []}']] as const) {
+  test(`${name} at last_review beside last_review_skill: no last review, and the job is ready`, async () => {
+    const { env, repo } = await listedEnv(`last-review-${name === 'an empty list' ? 'empty' : 'off'}`, fields, true);
+    await putTask(env, repo, 'L-32', 'Greet the reader');
+    await script(env, cleanTurns('L-32'));
     await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
     const served = await serve(env);
     try {
-      await call(served, 'start', { workspace: 'app', ticket: 'L-31' });
-      await waitFor(served, 'L-31', 'ready_for_human_review', 1);
-      const log = await reviewLog(env);
-      assert.equal(log.length, 2);
-      assert.ok(log[1]!.prompt.includes(methodOf('tdd')) && !log[1]!.prompt.includes('as its next reader would'), log[1]!.prompt);
+      await call(served, 'start', { workspace: 'app', ticket: 'L-32' });
+      await waitFor(served, 'L-32', 'ready_for_human_review', 1);
+      assert.notEqual((await jobOf(env, 'L-32')).prepared_commit, null);
+      assert.equal((await reviewLog(env)).length, 1);
+      assert.deepEqual([await exists(lastReviewPath(env, 'L-32', 1)), await lastReviewEvents(env, 'L-32')], [false, []]);
     } finally {
       await stop(served);
     }
   });
-
-  for (const [name, fields] of [['a list with enabled: false', '{skills: [tdd], enabled: false}'], ['an empty list', '{skills: []}']] as const) {
-    test(`${name} at last_review beside last_review_skill, ${engine} engine: no last review, and the job is ready`, async () => {
-      const { env, repo } = await listedEnv(`last-review-${name === 'an empty list' ? 'empty' : 'off'}-${engine}`, settings, fields, true);
-      await putTask(env, repo, 'L-32', 'Greet the reader');
-      await script(env, cleanTurns('L-32'));
-      await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
-      const served = await serve(env);
-      try {
-        await call(served, 'start', { workspace: 'app', ticket: 'L-32' });
-        await waitFor(served, 'L-32', 'ready_for_human_review', 1);
-        assert.notEqual((await jobOf(env, 'L-32')).prepared_commit, null);
-        assert.equal((await reviewLog(env)).length, 1);
-        assert.deepEqual([await exists(lastReviewPath(env, 'L-32', 1)), await lastReviewEvents(env, 'L-32')], [false, []]);
-      } finally {
-        await stop(served);
-      }
-    });
-  }
 }
 
 // A job with the list [prototype] whose copy of that skill is taken away (moved to aside) while its
 // Claude review runs: both runs of the last review fail, and it stops on last_review_failed.
-async function stoppedWithoutCopy(name: string, settings: Record<string, string>, ticket: string, more: { turns: unknown[]; reviews: unknown[] }): Promise<{ env: Env; repo: string; served: Awaited<ReturnType<typeof serve>>; copy: string; aside: string; message: string }> {
-  const { env, repo } = await listedEnv(name, settings, '{skills: [prototype]}');
+async function stoppedWithoutCopy(name: string, ticket: string, more: { turns: unknown[]; reviews: unknown[] }): Promise<{ env: Env; repo: string; served: Awaited<ReturnType<typeof serve>>; copy: string; aside: string; message: string }> {
+  const { env, repo } = await listedEnv(name, '{skills: [prototype]}');
   await putTask(env, repo, ticket, 'Greet the reader');
   await script(env, [...cleanTurns(ticket), ...more.turns]);
   await reviewScript(env, [{ output: CLEAN, startFile: 'review-started', waitFile: 'review' }, ...more.reviews]);
@@ -635,31 +618,26 @@ async function stoppedWithoutCopy(name: string, settings: Record<string, string>
   }
 }
 const NO_COPY = 'The last review could not start: the job has no copy of the skill prototype';
-// The classic stop of a job whose last review follows a list: the error as a sentence, and the way out in the workflow file.
-const LISTED_FAILED = `The last review of iteration 1 failed after one retry: ${NO_COPY}. The MR was not prepared. Retry runs it again with the MR preparation; to go on without it, turn the step last_review off in the workflow file, then restart the job and keep its files.`;
 
-for (const [engine, settings] of ENGINES) {
-  test(`a listed skill the job has no copy of, ${engine} engine: both runs fail and the job stops on last_review_failed; with the copy back and the list gone from the file, Retry runs the last review by the recorded list`, async () => {
-    const again = engine === 'classic' ? [{ write: { '.software-factory/L-33.mr.md': mrText('L-33') }, text: 'prepared again' }] : [];
-    const { env, served, copy, aside, message } = await stoppedWithoutCopy(`last-review-copy-${engine}`, settings, 'L-33', { turns: again, reviews: [{ output: ANSWER }] });
-    try {
-      assert.equal(message, engine === 'classic' ? LISTED_FAILED : 'The last review of iteration 1 did not pass. The MR was not prepared. Retry runs it again with the MR preparation.');
-      await rename(aside, copy);
-      await stepFile(env);
-      const retried = await runCli(env, ['retry', 'app', 'L-33']);
-      assert.equal(retried.code, 0, retried.stdout + retried.stderr);
-      await waitFor(served, 'L-33', 'ready_for_human_review', 1);
-      const log = await reviewLog(env);
-      assert.equal(log.length, 2);
-      assert.ok(log[1]!.prompt.includes(methodOf('prototype')), log[1]!.prompt);
-    } finally {
-      await stop(served);
-    }
-  });
-}
+test('a listed skill the job has no copy of: both runs fail and the job stops on last_review_failed; with the copy back and the list gone from the file, Retry runs the last review by the recorded list', async () => {
+  const { env, served, copy, aside, message } = await stoppedWithoutCopy('last-review-copy', 'L-33', { turns: [], reviews: [{ output: ANSWER }] });
+  try {
+    assert.equal(message, didNotPass(1));
+    await rename(aside, copy);
+    await stepFile(env);
+    const retried = await runCli(env, ['retry', 'app', 'L-33']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await waitFor(served, 'L-33', 'ready_for_human_review', 1);
+    const log = await reviewLog(env);
+    assert.equal(log.length, 2);
+    assert.ok(log[1]!.prompt.includes(methodOf('prototype')), log[1]!.prompt);
+  } finally {
+    await stop(served);
+  }
+});
 
-test('the way out of that stop on the classic engine: the step off in the workflow file and sf restart --keep-files make the job ready without a last review, with the change from before', async () => {
-  const { env, repo, served } = await stoppedWithoutCopy('last-review-way-out', ENV, 'L-34', {
+test('the way out of that stop: the step off in the workflow file and sf restart --keep-files make the job ready without a last review, with the change from before', async () => {
+  const { env, repo, served } = await stoppedWithoutCopy('last-review-way-out', 'L-34', {
     turns: [{ text: 'The kept files are the change.' }, { write: { '.software-factory/L-34.mr.md': mrText('L-34') }, text: 'prepared again' }], reviews: [{ output: CLEAN }, { output: ANSWER }],
   });
   try {
@@ -676,7 +654,7 @@ test('the way out of that stop on the classic engine: the step off in the workfl
 });
 
 test('the workflow engine: an empty list at a last review the workspace\'s own condition reaches, beside last_review_skill: MR preparation stops (mr_failed) and says where to name a skill; none runs', async () => {
-  const { env, repo } = await listedEnv('last-review-empty-reached', WORKFLOW_ENV, '{skills: [], when: {fact: review_enabled, equals: true}}', true);
+  const { env, repo } = await listedEnv('last-review-empty-reached', '{skills: [], when: {fact: review_enabled, equals: true}}', true);
   await putTask(env, repo, 'L-35', 'Greet the reader');
   await script(env, cleanTurns('L-35'));
   await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
@@ -692,7 +670,7 @@ test('the workflow engine: an empty list at a last review the workspace\'s own c
 });
 
 test('the workflow engine: Retry after last_review_failed runs the last review alone again, on the workflow: no Implementer turn and no test run', async () => {
-  const { env, repo } = await lastReviewEnv('last-review-workflow-retry', { command: COUNTED, settings: WORKFLOW_ENV });
+  const { env, repo } = await lastReviewEnv('last-review-workflow-retry', { command: COUNTED });
   await putTask(env, repo, 'L-22', 'Greet the reader');
   await script(env, cleanTurns('L-22'));
   await reviewScript(env, [{ output: CLEAN }, BROKE, BROKE_AGAIN, { output: ANSWER }]);
@@ -705,34 +683,8 @@ test('the workflow engine: Retry after last_review_failed runs the last review a
     const record = await new JobStore(env.state).readLastReview('app', 'L-22', 1);
     assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
     assert.deepEqual(record.comments.map((comment) => comment.text), [COMMENT_TEXT]);
-  } finally {
-    await stop(served);
-  }
-});
-
-test('LF-4: Retry after last_review_failed runs the last review again with the MR preparation; its success makes the job ready', async () => {
-  const { env, repo } = await lastReviewEnv('last-review-retry');
-  await putTask(env, repo, 'L-9', 'Greet the reader');
-  await script(env, [...cleanTurns('L-9'), { write: { '.software-factory/L-9.mr.md': mrText('L-9') }, text: 'prepared again' }]);
-  await reviewScript(env, [{ output: CLEAN }, BROKE, BROKE_AGAIN, { output: ANSWER }]);
-  const served = await serve(env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'L-9' });
-    await stoppedBeforeCommit(env, served, repo, 'L-9');
-    const retried = await runCli(env, ['retry', 'app', 'L-9']);
-    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
-    await waitFor(served, 'L-9', 'ready_for_human_review', 1);
-    assert.notEqual((await jobOf(env, 'L-9')).prepared_commit, null);
-    assert.equal((await reviewLog(env)).length, 4);
-    const record = await new JobStore(env.state).readLastReview('app', 'L-9', 1);
-    assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
-    assert.deepEqual(record.comments.map((comment) => comment.text), [COMMENT_TEXT]);
-    assert.deepEqual((await lastReviewEvents(env, 'L-9')).map((event) => event.comments), [0, 1]);
-    // The Retry's MR text turn is not told the stop as its previous error.
-    const prompts = (await fakeLog(env)).map((run) => run.prompt);
-    assert.equal(prompts.length, 3);
-    assert.match(prompts[2]!, /^MR preparation for L-9 /);
-    assert.ok(!prompts[2]!.includes('The previous attempt failed'), prompts[2]);
+    assert.deepEqual((await lastReviewEvents(env, 'L-22')).map((event) => event.comments), [0, 1]);
+    assert.notEqual((await jobOf(env, 'L-22')).prepared_commit, null);
   } finally {
     await stop(served);
   }
@@ -831,29 +783,22 @@ test('reset while the last review runs: its cancelled session\'s result goes wit
   }
 });
 
-test("LR2-8: after a Tests Fix, iteration 2's clean round replaces iteration 1's last review with its own, which holds iteration 2's MR text turn", async () => {
+test("LR2-8: a Tests Fix comes before iteration 1's last review: none runs there, and iteration 2's one last review holds its commit", async () => {
   // Fails on iteration 1 (README.md says one), passes on iteration 2.
   const { env, repo } = await lastReviewEnv('last-review-tests', { command: 'grep -q two README.md' });
   await putTask(env, repo, 'L-7', 'Greet the reader');
   await script(env, [
     { write: { 'README.md': 'one\n' }, text: 'Report of iteration 1' },
-    // The Tests Fix turn runs once iteration 1's last review has started, so the reviews keep their order.
-    { write: { 'README.md': 'two\n' }, text: 'Tests pass now.', waitFile: 'lr-1-started' },
+    { write: { 'README.md': 'two\n' }, text: 'Tests pass now.' },
     { write: { '.software-factory/L-7.mr.md': mrText('L-7') }, text: 'prepared' },
   ]);
-  await reviewScript(env, [
-    { output: CLEAN },
-    { output: ANSWER, startFile: 'lr-1-started', waitFile: 'lr-1' },
-    { output: CLEAN },
-    { output: ANSWER, startFile: 'lr-2-started', waitFile: 'lr-2' },
-  ]);
+  await reviewScript(env, [{ output: CLEAN }, { output: CLEAN }, { output: ANSWER, startFile: 'lr-2-started', waitFile: 'lr-2' }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-7' });
     await until(() => exists(join(env.home, 'lr-2-started')), "iteration 2's last review to start");
-    // Iteration 1's run was cancelled when iteration 2's started: it leaves no classic trace.
-    await writeFile(join(env.home, 'lr-1'), '');
-    await until(async () => (await turnsEnded(env, 'L-7')) === 3, "iteration 2's MR text turn to end");
+    // Iteration 2's MR text turn ended; its commit waits for the last review.
+    assert.equal(await turnsEnded(env, 'L-7'), 3);
     await new Promise((resolve) => setTimeout(resolve, 1000));
     assert.equal(await exists(lastReviewPath(env, 'L-7', 1)), false);
     const held = await jobOf(env, 'L-7');
@@ -864,9 +809,11 @@ test("LR2-8: after a Tests Fix, iteration 2's clean round replaces iteration 1's
     assert.equal(await exists(lastReviewPath(env, 'L-7', 1)), false);
     assert.ok(await exists(lastReviewPath(env, 'L-7', 2)));
     assert.deepEqual((await lastReviewEvents(env, 'L-7')).map((event) => event.iteration), [2]);
-    assert.equal((await reviewLog(env)).length, 4);
-    // One result per session, each in its own iteration: the replaced one's cancelled, before any result.
-    assert.deepEqual((await lastReviewResults(env, 'L-7', 1)).map(shapeOf), [['fail', 'cancelled', 0, null, null]]);
+    // The Claude review of each iteration, and the one last review, whose result is in its own iteration.
+    const prompts = (await reviewLog(env)).map((run) => run.prompt);
+    assert.equal(prompts.length, 3);
+    assert.match(prompts[2]!, /^Last review of ticket L-7, iteration 2: /);
+    assert.deepEqual(await lastReviewResults(env, 'L-7', 1), []);
     assert.deepEqual((await lastReviewResults(env, 'L-7', 2)).map((result) => [result.iteration, result.status, result.reason]), [[2, 'pass', null]]);
   } finally {
     await stop(served);
@@ -885,7 +832,7 @@ const dashboardTurns = (ticket: string): unknown[] => [
 ];
 const BOARD_LABELS = ['#board [light]', '#board [dark]'];
 
-// Workspace software-factory (no origin, no e2e command; its test_command when given) with a fake Chrome
+// Workspace software-factory (no origin, no e2e command; its test_command passes unless given) with a fake Chrome
 // of mode, and a last review when skill; its repository holds the capture's fixture package on main,
 // before any job checks it out. The factory's settings are ENV unless given.
 async function dashboardEnv(name: string, options: { skill?: boolean; mode?: FakeChromeMode; command?: string; settings?: Record<string, string> } = {}): Promise<{ env: Env; repo: string; chrome: Awaited<ReturnType<typeof writeFakeChrome>> }> {
@@ -896,7 +843,7 @@ async function dashboardEnv(name: string, options: { skill?: boolean; mode?: Fak
   git(repo, 'add', 'factory');
   git(repo, 'commit', '-q', '-m', 'the fixture package');
   const skill = options.skill === true ? await skillFolder(env, 'team-review') : undefined;
-  await saveRegistry({ workspaces: { [FACTORY_WS]: { read_checkout: repo, work_checkout: repo, ...(skill !== undefined ? { last_review_skill: skill } : {}), ...(options.command !== undefined ? { test_command: options.command } : {}) } } }, env.config);
+  await saveRegistry({ workspaces: { [FACTORY_WS]: { read_checkout: repo, work_checkout: repo, ...(skill !== undefined ? { last_review_skill: skill } : {}), test_command: options.command ?? PASSES } } }, env.config);
   return { env, repo, chrome };
 }
 
@@ -1000,7 +947,7 @@ test('a capture that fails stops the job before its MR text (dashboard_screensho
 });
 
 test('the workflow engine: a capture that fails after passing tests; Retry captures once more on the workflow, with no test run and no review again, and the MR text is written once', async () => {
-  const { env, repo, chrome } = await dashboardEnv('shots-workflow', { mode: 'error', command: COUNTED, settings: WORKFLOW_ENV });
+  const { env, repo, chrome } = await dashboardEnv('shots-workflow', { mode: 'error', command: COUNTED });
   await script(env, dashboardTurns('D-4'));
   await reviewScript(env, [{ output: CLEAN }]);
   const served = await startDashboardJob(env, repo, 'D-4');
@@ -1016,7 +963,7 @@ test('the workflow engine: a capture that fails after passing tests; Retry captu
 });
 
 test('the workflow engine: the screenshots become unreadable during the MR text turn; Retry captures again on the workflow, and the MR text is written again', async () => {
-  const { env, repo, chrome } = await dashboardEnv('shots-workflow-lost', { command: COUNTED, settings: WORKFLOW_ENV });
+  const { env, repo, chrome } = await dashboardEnv('shots-workflow-lost', { command: COUNTED });
   const [first, text] = dashboardTurns('D-5') as [unknown, Record<string, unknown>];
   await script(env, [first, { ...text, startFile: 'text-started', waitFile: 'text' }, text]);
   await reviewScript(env, [{ output: CLEAN }]);

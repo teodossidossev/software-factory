@@ -3,9 +3,9 @@
 // Claude and the fake Codex: two contested findings the review reopens, settled through sf settle, the
 // dashboard's Settle and sf decision resolve. The run stays on its frozen workflow: every finding
 // accepted goes on to Clean with no new review; one to fix is one Fix in the Implementer's session,
-// then a fresh review, the tests and the E2E run. Then the paths that stay as they were (a round without
-// the gate's verdict, a batch's Yes, a workflow without the stock routes, its own command_settle,
-// classic and pinned runs), the refusals that write nothing (stale evidence, a spent budget), the stale
+// then a fresh review, the tests and the E2E run. Then the paths with no such settlement (a round without
+// the gate's verdict, a batch's Yes, a workflow without the stock routes, its own command_settle),
+// the refusals that write nothing (stale evidence, a spent budget), the stale
 // checks and the withheld approval that keep the change from delivery. A runner killed at each write of the
 // handoff is workflow-dispute-kill.test.ts's; what its pickup finds changed, and what else it carries on,
 // workflow-dispute-recovery.test.ts's. The jobs run eight at a time.
@@ -25,7 +25,9 @@ import { type ArbitrationRecordV1, requestId } from '../src/workflow-decision-re
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { act } from './support/dashboard-client.js';
 import { AGAIN, atStop, begun, BOUND, changedMeta, checkpointOf, choices, CLEAN, DISPUTE, disputed, DISPUTES, DOCS_BLOCKED, entered, eventsOf, type Fields, fileOf, FIXED, fixesOf, fixText, FOUND, gateSince, isReady, item, jobOf, jsonOf, levelBesideFix, levelsOf, type Meta, offerOf, one, onWorkflow, type Options, OVERLAY, PREPARED, reached, recorded, reopened, REOPENED, requestOf, resolve, restarted, RULED, settle, settled, settlesOf, statuses, T, TIMEOUT, verdict, within, withoutFile, withoutRules, type World } from './support/dispute-world.js';
-import { codexLog, codexScript, type Env, fakeCodex, fakeLog, git, reviewLog, runCli } from './support/harness.js';
+import { codexLog, codexScript, type Env, fakeCodex, fakeLog, git, reviewLog, runCli, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 // The bound result of the stopped round's Claude review.
 const claudeResult = (checkpoint: WorkflowCheckpointV1): string => checkpoint.attempts[checkpoint.joins![checkpoint.position.attempt!]!.childAttempts.claude_review!]!.resultRef!.path;
@@ -760,24 +762,6 @@ describe('a dispute settled on the workflow engine', { concurrency: 8 }, () => {
       await settled(w, 'R2', 'accept');
       await reached(w.jobs, isReady);
       assert.deepEqual((await settlesOf(w)).map((event) => event.id), ['R1', 'R2']);
-    });
-  });
-
-  test('a run pinned already and a classic run keep today\'s path: all accepted runs the review again; no settlement continuation', TIMEOUT, async () => {
-    const pinned = await disputed('pinned', { reviews: [FOUND, REOPENED, CLEAN] });
-    await within(pinned, async () => {
-      await restarted(pinned, async () => writeFile(fileOf(pinned, 'job.json'), JSON.stringify({ ...(await jobOf(pinned)), workflow_superseded: 'command' })));
-      await settled(pinned, 'R1', 'accept');
-      await settled(pinned, 'R2', 'accept');
-      await reached(pinned.jobs, isReady);
-      assert.deepEqual([(await jobOf(pinned)).workflow_superseded, (await checkpointOf(pinned)).continuations, (await reviewLog(pinned.env)).length], ['command', undefined, 3]);
-    });
-    const classic = await disputed('classic', { classic: true, reviews: [FOUND, REOPENED, CLEAN] });
-    await within(classic, async () => {
-      await settled(classic, 'R1', 'accept');
-      await settled(classic, 'R2', 'accept');
-      await reached(classic.jobs, isReady);
-      assert.deepEqual([(await jobOf(classic)).engine, (await reviewLog(classic.env)).length], ['classic', 3]);
     });
   });
 

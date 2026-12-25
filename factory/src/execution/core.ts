@@ -9,7 +9,6 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { SNAPSHOT_FILE } from '../workflow-snapshot.js';
 import { withoutImageData } from '../attachments.js';
-import { recordClassicProof } from '../classic-proof.js';
 import type { Config } from '../config.js';
 import { type DecisionNote, DecisionRecorder } from '../decision-records.js';
 import { observeSettings } from '../decision-settings.js';
@@ -342,12 +341,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     if (TERMINAL_STATES.includes(to) && next.engine === 'workflow' && !(await keepsSession(this.resolve, next, from, action))) {
       await releaseAllAgentScratch(this.jobs.dir(next.workspace, next.ticket))
         .catch((scratchError: unknown) => console.error(`${next.workspace}/${next.ticket}: the agents' scratch could not be released: ${scratchError instanceof Error ? scratchError.message : String(scratchError)}`));
-    }
-    // A classic job ready for the user (src/classic-proof.ts): the classic engine's proof. A write
-    // that fails is reported and leaves the job ready.
-    if (action === 'ready' && (to === 'ready_for_human_review' || to === 'handed_over') && this.engine(next) === 'classic') {
-      await recordClassicProof(this.config.stateDir, { completedAt: new Date(next.updated_at), source: 'job', job: `${next.workspace}/${next.ticket}` })
-        .catch((proofError: unknown) => console.error(`${next.workspace}/${next.ticket}: the classic proof could not be recorded: ${proofError instanceof Error ? proofError.message : String(proofError)}`));
     }
     return next;
   }

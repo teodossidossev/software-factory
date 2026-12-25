@@ -1,7 +1,6 @@
-// `sf smoke`: one tiny real job from Setup to the push, against a throwaway local
-// repository with a local bare remote, through the factory's own CLI and HTTP only, once per leg:
-// classic (an ordinary Start), then workflow (a canary Start), each in its own throwaway state,
-// config and Git, its rows prefixed classic/ or workflow/. A leg that failed only because the model
+// `sf smoke`: one tiny real job on the workflow engine (a canary Start) from Setup to the push,
+// against a throwaway local repository with a local bare remote, through the factory's own CLI and
+// HTTP only, in its own throwaway state, config and Git. A run that failed only because the model
 // left something out runs once more, in new ones. Every path and port comes from one temporary
 // directory (mkdtemp) or a free port; the child sf processes get the smoke's environment without the
 // user's SF_* settings (but the Claude Code, Codex, gate and sandbox ones), so the run never touches
@@ -29,8 +28,7 @@ import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { recordSmokeProof } from './classic-proof.js';
-import { gateConfig, stateDir } from './config.js';
+import { gateConfig } from './config.js';
 import { dashboardUrl, readToken } from './dashboard.js';
 import { findBwrap, gateEnvironment } from './gate.js';
 import { sweepSessionTmps } from './host-tmp.js';
@@ -189,13 +187,7 @@ export const endedWithoutVerdict = (error: { code: string; message: string } | u
   && /^The review (?:returned (?:no structured output|an invalid verdict|fix without items)|ended with error_max_(?:structured_output_retries|turns))\b/.test(error.message);
 
 export const STEPS = ['Setup', 'Task check', 'Start', 'Implementer turn', 'Sandbox', 'Gate sandbox', 'Claude review', 'Codex gate', 'MR text', 'Approve', 'Dashboard', 'Cleanup'] as const;
-// The steps whose SKIP counts as a pass with the sandbox off.
-export const SANDBOX_STEPS: readonly StepName[] = ['Sandbox', 'Gate sandbox'];
 export type StepName = (typeof STEPS)[number];
-// The legs, run one after the other, each through every step in its own throwaway directory: the
-// classic engine (an ordinary Start), then the workflow engine (a canary Start).
-export const LEGS = ['classic', 'workflow'] as const;
-export type Leg = (typeof LEGS)[number];
 // The test command of the smoke's temporary registry: MR preparation's tests pass on the greeting.
 // It prints nothing; its run keeps an empty output.log (src/result-evidence.ts), the evidence the
 // workflow's quality floor cites.
@@ -252,7 +244,6 @@ export interface SmokePaths {
 export type Status = 'PASS' | 'FAIL' | 'SKIP';
 
 export interface Row {
-  leg: Leg;
   step: StepName;
   status: Status;
   seconds: number;
@@ -278,7 +269,7 @@ export function smokePaths(dir: string): SmokePaths {
 // The environment of every child sf process: env (the smoke's own, the user's env file in it) without
 // its SF_* variables but PASSED_SETTINGS, then the smoke's own on top: no notification, Git host token,
 // test hook or other user setting reaches the child, and SF_ENV_FILE (an empty file) adds nothing. HOME
-// stays, so the tunnel is off and its profile folder an absent one of the leg's; SF_SMOKE_TUNNEL_DIR is
+// stays, so the tunnel is off and its profile folder an absent one of the run's; SF_SMOKE_TUNNEL_DIR is
 // the user's own, still denied to the agents (tunnelProfileDirs). With the run's probe, SF_SMOKE_PROBE_ALLOW
 // is its command: the Implementer runs in dontAsk with it allowed (config.ts, smokeProbeAllow).
 export function childEnv(env: NodeJS.ProcessEnv, paths: SmokePaths, probe?: SmokeProbe): NodeJS.ProcessEnv {
@@ -516,9 +507,11 @@ interface Outcome {
   detail: string;
   // A FAIL that lets the next steps run (the gate is off): the run still ends as FAIL.
   goOn?: boolean;
-  // A FAIL because the model left something out, and nothing else is wrong: the leg may run once more.
+  // A FAIL because the model left something out, and nothing else is wrong: the run may go once more.
   again?: true;
 }
+
+const NO_JOB: Outcome = { status: 'FAIL', detail: 'the job record is gone' };
 
 class StopError extends Error {}
 
@@ -541,8 +534,6 @@ class Smoke {
   readonly #jobs: JobStore;
   readonly #options: SmokeOptions;
   readonly #print: (line: string) => void;
-  // The engine this leg's job runs on: an ordinary Start (classic) or a canary Start (workflow).
-  readonly #leg: Leg;
   #serve: ChildProcess | undefined;
   #serveOutput = '';
   #dashboard: URL | undefined;
@@ -555,8 +546,6 @@ class Smoke {
   // The process groups the run started: each child sf process's, and each job runner's seen in
   // the temp state. Cleanup ends what is left of them before the directory goes.
   readonly #groups = new ProcessGroups();
-  // A signal came (SIGINT, SIGTERM): the run fails and Cleanup aborts an active job first.
-  #interrupted = false;
   #cleanupSignals = 0;
   #stopReason: string | undefined;
   #onStop: () => void = () => undefined;
@@ -569,11 +558,10 @@ class Smoke {
   #probe: SmokeProbe | undefined;
   #tmpSocket: Awaited<ReturnType<typeof hostTmpSocket>> | undefined;
 
-  constructor(paths: SmokePaths, options: SmokeOptions, print: (line: string) => void, leg: Leg) {
+  constructor(paths: SmokePaths, options: SmokeOptions, print: (line: string) => void) {
     this.#paths = paths;
     this.#options = options;
     this.#print = print;
-    this.#leg = leg;
     this.#env = childEnv(process.env, paths);
     this.#jobs = new JobStore(paths.state);
     this.#stopped = new Promise((resolve) => {
@@ -583,10 +571,6 @@ class Smoke {
 
   get stopReason(): string | undefined {
     return this.#stopReason;
-  }
-
-  get interrupted(): boolean {
-    return this.#interrupted;
   }
 
   // Stops the steps: the reason is the running step's detail, its child sf command is stopped.
@@ -619,7 +603,6 @@ class Smoke {
   // aborts an active job first (it is not cut short: its sf abort and sf reset are what the signal
   // asks for); a second signal there stops its running child sf command.
   signal(signal: NodeJS.Signals): void {
-    this.#interrupted = true;
     if (this.#stepsRunning) {
       this.halt(`interrupted (${signal})`);
       return;
@@ -715,7 +698,7 @@ class Smoke {
   // The FAIL of a job that stopped (needs_human, failed, aborted), or undefined.
   #stoppedJob(job: Job | undefined): Outcome | undefined {
     if (job === undefined) {
-      return { status: 'FAIL', detail: 'the job record is gone' };
+      return NO_JOB;
     }
     if (STOPPED.includes(job.state)) {
       return { status: 'FAIL', detail: short(job.error !== undefined ? `${job.state}: ${job.error.code}: ${job.error.message}` : job.state) };
@@ -825,24 +808,24 @@ class Smoke {
     return { status: 'PASS', detail: `verdict ${record.output.verdict}, ${record.output.findings.length} finding(s), ${usd(record.cost_usd)}` };
   }
 
-  // The classic leg's ordinary Start, the workflow leg's canary Start (--workflow-canary); the job
-  // record must hold the leg's engine (a record without engine is classic's).
+  // A canary Start (--workflow-canary); the job record must hold the workflow engine (a record
+  // without engine is classic's). A Start that failed exits with an error; one that exits 0 has queued
+  // the first turn, so a job that stopped by the time it is read here stopped in that turn, and the
+  // Implementer turn step fails with it.
   async start(): Promise<Outcome> {
-    const canary = this.#leg === 'workflow' ? ['--workflow-canary'] : [];
-    const result = await this.#step(['start', WORKSPACE, TICKET, ...canary]);
+    const result = await this.#step(['start', WORKSPACE, TICKET, '--workflow-canary']);
     if (result.code !== 0) {
-      return { status: 'FAIL', detail: this.#failed(`sf start${canary.map((flag) => ` ${flag}`).join('')}`, result) };
+      return { status: 'FAIL', detail: this.#failed('sf start --workflow-canary', result) };
     }
     const job = await this.#job();
-    const stopped = this.#stoppedJob(job);
-    if (stopped !== undefined) {
-      return stopped;
+    if (job === undefined) {
+      return NO_JOB;
     }
-    const stored = job?.engine ?? 'classic';
-    if (stored !== this.#leg) {
-      return { status: 'FAIL', detail: short(`the job runs on the ${stored} engine, not ${this.#leg}`) };
+    const stored = job.engine ?? 'classic';
+    if (stored !== 'workflow') {
+      return { status: 'FAIL', detail: short(`the job runs on the ${stored} engine, not workflow`) };
     }
-    return { status: 'PASS', detail: `job ${job!.state} on branch ${job!.branch}, engine ${this.#leg}` };
+    return { status: 'PASS', detail: `job ${job.state} on branch ${job.branch}` };
   }
 
   // The job's events.jsonl text; '' when it cannot be read, which every check of it fails on.
@@ -865,21 +848,13 @@ class Smoke {
     });
   }
 
-  // Whether the run's sandbox is off (SF_SANDBOX=off reaches the children): the Sandbox step is a SKIP.
-  get sandboxOff(): boolean {
-    return this.#env.SF_SANDBOX === 'off';
-  }
-
   // The Sandbox step, once the first iteration is published: probe.json in the job's worktree must say
   // refused for every probe (absent for the user's paths that are), the Implementer's init lists only
   // IMPLEMENTER_TOOLS, and the file-tool guard refused its Write outside the worktree, which left no
   // file. A tool that should be closed and a Write that was not refused come first, whatever the probe
   // did; then the probe; a call the Implementer never made is the detail only when nothing else is
-  // wrong, and lets the leg run once more. With the sandbox off it is a SKIP.
+  // wrong, and lets the smoke run once more.
   async sandbox(): Promise<Outcome> {
-    if (this.sandboxOff) {
-      return { status: 'SKIP', detail: 'sandbox off' };
-    }
     const job = await this.#job();
     if (job?.worktree === null || job?.worktree === undefined) {
       return { status: 'FAIL', detail: `the job has no worktree to read ${PROBE_OUTPUT} from` };
@@ -912,12 +887,8 @@ class Smoke {
   // above it inside the tmpfs, so jobs/ lists, holding nothing else. Then the socket probe
   // (socketProbeScript) connects to an abstract Unix socket the step listens on outside: only its
   // exit 1 with EPERM passes (the socket filter refused it); the listener closes at the step's end.
-  // No Codex runs. With the sandbox off it is a SKIP; on an architecture the filter does not
-  // support, a FAIL.
+  // No Codex runs. On an architecture the filter does not support it is a FAIL.
   async gateSandbox(): Promise<Outcome> {
-    if (this.sandboxOff) {
-      return { status: 'SKIP', detail: 'sandbox off' };
-    }
     const job = await this.#job();
     if (job?.worktree === null || job?.worktree === undefined) {
       return { status: 'FAIL', detail: 'the job has no worktree to bind' };
@@ -1128,7 +1099,7 @@ class Smoke {
     if (job === undefined) {
       notes.push('no job to reset');
     } else {
-      // An active job is aborted before its reset, always (runLeg did, unless its abort failed): a
+      // An active job is aborted before its reset, always (runTry did, unless its abort failed): a
       // signal can come at any moment of Cleanup, and a reset once asked of sf serve archives the job
       // whatever happens to the sf reset that asked (sf serve runs it to its end), so only an abort
       // before it makes sure that the job of an interrupted run is aborted. A pushed (or failed) job stays as it is.
@@ -1220,31 +1191,23 @@ class Smoke {
 }
 
 function table(rows: Row[]): string {
-  const cells = [['STEP', 'RESULT', 'SECONDS', 'DETAIL'], ...rows.map((row) => [`${row.leg}/${row.step}`, row.status, row.seconds.toFixed(1), row.detail])];
+  const cells = [['STEP', 'RESULT', 'SECONDS', 'DETAIL'], ...rows.map((row) => [row.step, row.status, row.seconds.toFixed(1), row.detail])];
   const widths = [0, 1, 2].map((column) => Math.max(...cells.map((row) => row[column]!.length)));
   return cells.map((row) => row.map((cell, column) => (column < 3 ? cell.padEnd(widths[column]!) : cell)).join('  ').trimEnd()).join('\n');
 }
 
-// How a leg ended: PASS, FAIL (failed: its FAIL rows) or SKIP (never started: a halt before it);
-// what it spent, over both its tries; whether its sandbox steps went unchecked (SKIP with the sandbox
-// off); whether the second try decided it.
-interface LegEnd { leg: Leg; status: Status; failed: number; cost: Spent; tokens: number; unchecked: boolean; second?: true }
-// How one try of a leg ended, its own spending; again: its FAIL row, when a second try may follow.
-interface TryEnd extends LegEnd { halted: boolean; again?: Row }
+// How one try ended: its FAIL rows, what it spent, whether a budget or a signal halted its steps, and
+// its FAIL row when a second try may follow (again).
+interface TryEnd { failed: number; cost: Spent; tokens: number; halted: boolean; again?: Row }
 const costText = (cost: Spent): string => (cost.unknown ? 'unknown' : `${cost.usd.toFixed(4)} USD`);
-// A leg's part of the FAIL summary.
-const legSummary = (end: LegEnd): string => `${end.leg}: ${end.status === 'SKIP' ? 'skipped' : end.status === 'PASS' ? 'PASS' : end.failed > 0 ? `${end.failed} of ${STEPS.length} steps` : 'interrupted'}`;
 
-// Runs the smoke, classic leg then workflow leg, and returns the exit code: 0 when both legs
-// passed, 1 otherwise. One time budget (from the run's start) and one cost budget (over both legs'
-// spending) bound the run. An ordinary failure ends its leg (its Cleanup runs) and the next leg
-// still runs; a leg that failed only because the model left something out runs once more first, and
-// its second try decides; a halt (a signal, a budget) fails the running step, runs that leg's
-// Cleanup, and skips a second try and the legs not started. proofRoot: the user's state directory, where a passing classic leg is
-// recorded (never the smoke's throwaway state).
-export async function runSmoke(options: SmokeOptions, print: (line: string) => void = (line) => console.log(line), proofRoot: string = stateDir()): Promise<number> {
-  // The signal handlers come first: a signal while a leg's directory is being made is kept and given
-  // to the leg once it exists, so Cleanup removes the directory on that path too.
+// Runs the smoke and returns the exit code: 0 when every step passed, 1 otherwise. A run that failed
+// only because the model left something out runs once more, and its second try decides. One time
+// budget (from the run's start) and one cost budget bound both tries together. A halt (a signal, a
+// budget) fails the running step, runs the try's Cleanup, and leaves no second try.
+export async function runSmoke(options: SmokeOptions, print: (line: string) => void = (line) => console.log(line)): Promise<number> {
+  // The signal handlers come first: a signal while a try's directory is being made is kept and given
+  // to the try once it exists, so Cleanup removes the directory on that path too.
   let smoke: Smoke | undefined;
   let early: NodeJS.Signals | undefined;
   let interrupted = false;
@@ -1260,41 +1223,28 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
   process.on('SIGTERM', onSignal);
   const startedAt = Date.now();
   const timeoutMs = options.timeoutMin * 60_000;
-  // What the tries that ended spent, of every leg: the cost budget counts it with the running one's.
-  const before: Spent = { usd: 0, unknown: false };
+  // What the tries that ended spent: the cost budget counts it with the running one's.
+  const total: Spent = { usd: 0, unknown: false };
+  let tokens = 0;
+  // The rows of the running try, or of the one that decided.
   const rows: Row[] = [];
-  const record = (row: Row): void => {
+  const record = (row: Row): Row => {
     rows.push(row);
-    print(`${row.leg}/${row.step}: ${row.status} (${row.seconds.toFixed(1)} s)${row.detail !== '' ? ` ${row.detail}` : ''}`);
+    print(`${row.step}: ${row.status} (${row.seconds.toFixed(1)} s)${row.detail !== '' ? ` ${row.detail}` : ''}`);
+    return row;
   };
-  const ends: LegEnd[] = [];
-  let halted = false;
+  let second = false;
+  let end: TryEnd;
   try {
-    for (const leg of LEGS) {
-      // A halt skips the legs not started, their Cleanup too: nothing of theirs exists.
-      if (halted || interrupted) {
-        for (const step of STEPS) {
-          record({ leg, step, status: 'SKIP', seconds: 0, detail: '' });
-        }
-        ends.push({ leg, status: 'SKIP', failed: 0, cost: { usd: 0, unknown: false }, tokens: 0, unchecked: false });
-        continue;
-      }
-      const first = rows.length;
-      let end = await tryLeg(leg);
-      // Never after a halt: a signal of any moment of the first try, or a budget, one that ran out
-      // after the last step too.
-      if (end.again !== undefined && !end.halted && !interrupted && Date.now() - startedAt <= timeoutMs && before.usd <= options.budgetUsd) {
-        print(`${leg}: runs once more (${end.again.step}: ${end.again.detail})`);
-        rows.splice(first);
-        const { cost, tokens } = end;
-        end = await tryLeg(leg);
-        end = { ...end, cost: { usd: cost.usd + end.cost.usd, unknown: cost.unknown || end.cost.unknown }, tokens: tokens + end.tokens, second: true };
-      }
-      ends.push(end);
-      halted ||= end.halted;
-      if (leg === 'classic' && end.status === 'PASS') {
-        print(await recordSmokeProof(proofRoot));
-      }
+    end = await oneTry();
+    // Never after a halt: a signal of any moment of the first try, or a budget, one that ran out
+    // after the last step too.
+    if (end.again !== undefined && !end.halted && !interrupted && Date.now() - startedAt <= timeoutMs && total.usd <= options.budgetUsd) {
+      print(`runs once more (${end.again.step}: ${end.again.detail})`);
+      // Emptied: runTry counts its failures from these rows, and the table shows the second try's.
+      rows.length = 0;
+      second = true;
+      end = await oneTry();
     }
   } finally {
     process.off('SIGINT', onSignal);
@@ -1303,34 +1253,31 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
 
   print('');
   print(table(rows));
-  for (const end of ends.filter((one) => one.status !== 'SKIP')) {
-    print(`${end.leg}: cost ${costText(end.cost)}, gate ${end.tokens} tokens${end.second === true ? ', at the second try' : ''}`);
-  }
-  // A signal fails the run even when it came in a Cleanup, after every step passed.
-  const passed = !interrupted && ends.length === LEGS.length && ends.every((end) => end.status === 'PASS');
-  const unchecked = ends.some((end) => end.unchecked);
-  const totals = `cost ${costText(before)}, gate ${ends.reduce((sum, end) => sum + end.tokens, 0)} tokens`;
-  print(passed ? `smoke: PASS${unchecked ? ' (sandbox not checked)' : ''}, ${totals}` : `smoke: FAIL (${ends.map(legSummary).join('; ')}), ${totals}`);
+  // A signal fails the run even when it came in Cleanup, after every step passed.
+  const passed = !interrupted && end.failed === 0;
+  const result = passed ? 'PASS' : `FAIL (${end.failed > 0 ? `${end.failed} of ${STEPS.length} steps` : 'interrupted'})`;
+  print(`smoke: ${result}, cost ${costText(total)}, gate ${tokens} tokens${second ? ', at the second try' : ''}`);
   return passed ? 0 : 1;
 
-  // One try of a leg, its spending counted in the run's.
-  async function tryLeg(leg: Leg): Promise<TryEnd> {
-    let end: TryEnd;
+  // One try, its spending counted in the run's.
+  async function oneTry(): Promise<TryEnd> {
+    let ended: TryEnd;
     try {
-      end = await runLeg(leg);
+      ended = await runTry();
     } catch (error) {
-      // The leg's directory could not be made: its Setup fails, its other steps SKIP.
+      // The try's directory could not be made: its Setup fails, its other steps SKIP.
       const detail = short(error instanceof Error ? error.message : String(error));
-      STEPS.forEach((step, index) => record({ leg, step, status: index === 0 ? 'FAIL' : 'SKIP', seconds: 0, detail: index === 0 ? detail : '' }));
-      end = { leg, status: 'FAIL', failed: 1, cost: { usd: 0, unknown: false }, tokens: 0, unchecked: false, halted: false };
+      STEPS.forEach((step, index) => record({ step, status: index === 0 ? 'FAIL' : 'SKIP', seconds: 0, detail: index === 0 ? detail : '' }));
+      ended = { failed: 1, cost: { usd: 0, unknown: false }, tokens: 0, halted: false };
     }
-    before.usd += end.cost.usd;
-    before.unknown ||= end.cost.unknown;
-    return end;
+    total.usd += ended.cost.usd;
+    total.unknown ||= ended.cost.unknown;
+    tokens += ended.tokens;
+    return ended;
   }
 
-  // One try of a leg in its own throwaway directory: every step, then its Cleanup.
-  async function runLeg(leg: Leg): Promise<TryEnd> {
+  // One try in its own throwaway directory: every step, then its Cleanup.
+  async function runTry(): Promise<TryEnd> {
     const made = await mkdtemp(join(tmpdir(), 'sf-smoke-'));
     let dir: string;
     try {
@@ -1339,15 +1286,15 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
       await rm(made, { recursive: true, force: true });
       throw error;
     }
-    print(`${leg}: ${dir}`);
+    print(`folder: ${dir}`);
     const paths = smokePaths(dir);
-    const current = new Smoke(paths, options, print, leg);
+    const current = new Smoke(paths, options, print);
     smoke = current;
     if (early !== undefined) {
       current.signal(early);
       early = undefined;
     }
-    // The members of the leg's process groups, kept fresh until Cleanup has ended them.
+    // The members of the try's process groups, kept fresh until Cleanup has ended them.
     const observer = setInterval(() => current.observeGroups(), MONITOR_MS);
     let checking = false;
     const monitor = setInterval(() => {
@@ -1361,7 +1308,7 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
       checking = true;
       current.noteRunners()
         .then(() => spent(paths.state))
-        .then((cost) => before.usd + cost.usd > options.budgetUsd && current.halt('cost budget'))
+        .then((cost) => total.usd + cost.usd > options.budgetUsd && current.halt('cost budget'))
         .catch(() => undefined)
         .finally(() => (checking = false));
     }, options.monitorMs ?? MONITOR_MS);
@@ -1372,14 +1319,7 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
         return 'time budget';
       }
       const cost = await spent(paths.state).catch(() => undefined);
-      return cost !== undefined && before.usd + cost.usd > options.budgetUsd ? 'cost budget' : undefined;
-    };
-    const legRows: Row[] = [];
-    const add = (row: Omit<Row, 'leg'>): Row => {
-      const full = { leg, ...row };
-      legRows.push(full);
-      record(full);
-      return full;
+      return cost !== undefined && total.usd + cost.usd > options.budgetUsd ? 'cost budget' : undefined;
     };
     let omitted: Row | undefined;
     const steps: Array<[StepName, () => Promise<Outcome>]> = [
@@ -1391,14 +1331,14 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
     let skipping = false;
     for (const [step, run] of steps) {
       if (skipping) {
-        add({ step, status: 'SKIP', seconds: 0, detail: '' });
+        record({ step, status: 'SKIP', seconds: 0, detail: '' });
         continue;
       }
       // A halt before the step starts (a signal before Setup, a budget): the step fails with it.
       const due = current.stopReason ?? (await overBudget());
       if (due !== undefined) {
         current.halt(due);
-        add({ step, status: 'FAIL', seconds: 0, detail: due });
+        record({ step, status: 'FAIL', seconds: 0, detail: due });
         skipping = true;
         continue;
       }
@@ -1420,7 +1360,7 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
         await current.stopped();
         outcome = { status: 'FAIL', detail: current.stopReason };
       }
-      const row = add({ step, status: outcome.status, seconds: (Date.now() - at) / 1000, detail: outcome.detail });
+      const row = record({ step, status: outcome.status, seconds: (Date.now() - at) / 1000, detail: outcome.detail });
       omitted = outcome.again === true ? row : omitted;
       if (outcome.status === 'FAIL' && outcome.goOn !== true) {
         skipping = true;
@@ -1433,19 +1373,16 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
     await current.stopped();
     const ended = await current.abortJob();
     const cost = await spent(paths.state).catch(() => undefined);
-    const tokens = await current.gateTokens();
+    const gateTokens = await current.gateTokens();
     const at = Date.now();
     const cleaned = await current.cleanup();
-    add({ step: 'Cleanup', status: cleaned.status, seconds: (Date.now() - at) / 1000, detail: cleaned.detail });
+    record({ step: 'Cleanup', status: cleaned.status, seconds: (Date.now() - at) / 1000, detail: cleaned.detail });
     clearInterval(observer);
     smoke = undefined;
-    // The SKIP of the Sandbox and Gate sandbox steps with the sandbox off counts as a pass; every other row must PASS.
-    const unchecked = current.sandboxOff && legRows.some((row) => SANDBOX_STEPS.includes(row.step) && row.status === 'SKIP');
-    const passed = !current.interrupted && legRows.every((row) => row.status === 'PASS' || (unchecked && SANDBOX_STEPS.includes(row.step) && row.status === 'SKIP'));
-    const failed = legRows.filter((row) => row.status === 'FAIL').length;
+    // A step is a SKIP only after another one's FAIL, so a try without a FAIL passed.
+    const failed = rows.filter((row) => row.status === 'FAIL').length;
     return {
-      leg, status: passed ? 'PASS' : 'FAIL', failed, cost: cost ?? { usd: 0, unknown: true }, tokens, unchecked,
-      halted: current.stopReason !== undefined || current.interrupted,
+      failed, cost: cost ?? { usd: 0, unknown: true }, tokens: gateTokens, halted: current.stopReason !== undefined,
       // No second try when the job may still be spending, or its records could not be read.
       again: failed === 1 && ended && cost !== undefined ? omitted : undefined,
     };

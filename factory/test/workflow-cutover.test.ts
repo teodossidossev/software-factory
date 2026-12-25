@@ -5,8 +5,8 @@
 // frozen claim the selector reads; a canary Start, ordinary Starts, an active run's rollback and its
 // Restart on classic through a real Execution; sf workflow engine offline (inspection, the
 // standalone rollback, its update and state version gates) and through sf serve; Accept hidden on a
-// workflow job's unavailable check; readyStep's pin when the hand-over's gate does not go, through
-// the real Core.transition; and the classic engine's proof (src/classic-proof.ts).
+// workflow job's unavailable check; and readyStep's pin when the hand-over's gate does not go, through
+// the real Core.transition.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -14,7 +14,6 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { CLASSIC_PROOF_FILE, readClassicProof, recordClassicProof, recordSmokeProof } from '../src/classic-proof.js';
 import { checkArgs, COMMANDS, UsageError } from '../src/commands.js';
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
@@ -1101,146 +1100,6 @@ test('sf workflow engine through sf serve: the switch with --yes, two exact cana
   } finally {
     await stop(served);
   }
-});
-
-// ------------------------------------------------------------------ the classic engine's proof
-
-// The classic proof (src/classic-proof.ts): <stateDir>/classic-proof.json read strictly (a link, a
-// folder, a file that is not JSON or not a proof is unusable), written under its own lock and only
-// with a newer proof, the newest kept under concurrent writers; sf smoke's write refused on a state
-// written by a newer factory; and Core.transition's record of a classic job made ready.
-const atTime = (iso: string): Date => new Date(iso);
-const proofAt = async (dir: string): Promise<string | undefined> => {
-  const read = await readClassicProof(dir);
-  return read.kind === 'proof' ? read.proof.completed_at : undefined;
-};
-
-test('the classic proof: absent without a file; a recorded proof reads back exactly, in a 0600 file, the lock released', async () => {
-  const dir = await tempDir('proof');
-  assert.deepEqual(await readClassicProof(dir), { kind: 'absent' });
-  assert.equal(await recordClassicProof(dir, { completedAt: atTime('2026-12-13T10:00:00.000Z'), source: 'smoke' }), 'written');
-  assert.deepEqual(await readClassicProof(dir), { kind: 'proof', proof: { schema_version: 1, completed_at: '2026-12-13T10:00:00.000Z', source: 'smoke' } });
-  assert.equal((await stat(join(dir, CLASSIC_PROOF_FILE))).mode & 0o777, 0o600);
-  assert.deepEqual((await readdir(dir)).sort(), [CLASSIC_PROOF_FILE]);
-  await recordClassicProof(dir, { completedAt: atTime('2026-12-13T11:00:00.000Z'), source: 'job', job: 'app/T-1' });
-  assert.deepEqual(await readClassicProof(dir), { kind: 'proof', proof: { schema_version: 1, completed_at: '2026-12-13T11:00:00.000Z', source: 'job', job: 'app/T-1' } });
-});
-
-test('the classic proof: only a newer proof replaces the recorded one; an older or equally old one is kept out', async () => {
-  const dir = await tempDir('proof-newer');
-  await recordClassicProof(dir, { completedAt: atTime('2026-12-13T10:00:00.000Z'), source: 'job', job: 'app/T-1' });
-  assert.equal(await recordClassicProof(dir, { completedAt: atTime('2026-12-13T09:59:59.999Z'), source: 'smoke' }), 'kept');
-  assert.equal(await recordClassicProof(dir, { completedAt: atTime('2026-12-13T10:00:00.000Z'), source: 'smoke' }), 'kept');
-  assert.deepEqual(await readClassicProof(dir), { kind: 'proof', proof: { schema_version: 1, completed_at: '2026-12-13T10:00:00.000Z', source: 'job', job: 'app/T-1' } });
-  assert.equal(await recordClassicProof(dir, { completedAt: atTime('2026-12-13T10:00:00.001Z'), source: 'smoke' }), 'written');
-  assert.equal(await proofAt(dir), '2026-12-13T10:00:00.001Z');
-});
-
-test('the classic proof: concurrent writers in any order leave the newest proof, never an older one or a torn file', async () => {
-  const dir = await tempDir('proof-concurrent');
-  const times = Array.from({ length: 24 }, (_, index) => new Date(Date.UTC(2026, 11, 13, 10, 0, 0, index * 7 % 24)));
-  // Interleaved: the newest starts in the middle, older ones start after it.
-  const outcomes = await Promise.all(times.map((time, index) => recordClassicProof(dir, { completedAt: time, source: index % 2 === 0 ? 'smoke' : 'job', ...(index % 2 === 0 ? {} : { job: `app/T-${index}` }) })));
-  assert.ok(outcomes.includes('written') && outcomes.includes('kept'));
-  const newest = new Date(Math.max(...times.map((time) => time.getTime()))).toISOString();
-  assert.equal(await proofAt(dir), newest);
-  assert.deepEqual((await readdir(dir)).sort(), [CLASSIC_PROOF_FILE], 'no temp file or lock left');
-});
-
-test('the classic proof: a link or a folder at its path is unusable to read and refused to write (classic_proof_unsafe), left as it is', async () => {
-  const dir = await tempDir('proof-link');
-  const target = join(dir, 'elsewhere.json');
-  await writeFile(target, JSON.stringify({ schema_version: 1, completed_at: '2026-12-13T10:00:00.000Z', source: 'smoke' }));
-  await symlink(target, join(dir, CLASSIC_PROOF_FILE));
-  assert.deepEqual(await readClassicProof(dir), { kind: 'unusable', reason: 'the proof file is a symbolic link' });
-  await assert.rejects(recordClassicProof(dir, { completedAt: atTime('2026-12-14T10:00:00.000Z'), source: 'smoke' }), codeOf('classic_proof_unsafe'));
-  assert.ok((await lstat(join(dir, CLASSIC_PROOF_FILE))).isSymbolicLink());
-  assert.match(await readFile(target, 'utf8'), /2026-12-13T10/);
-  const other = await tempDir('proof-folder');
-  await mkdir(join(other, CLASSIC_PROOF_FILE));
-  assert.deepEqual(await readClassicProof(other), { kind: 'unusable', reason: 'the proof file is not a regular file' });
-  await assert.rejects(recordClassicProof(other, { completedAt: atTime('2026-12-14T10:00:00.000Z'), source: 'smoke' }), codeOf('classic_proof_unsafe'));
-});
-
-test('the classic proof: a file that is not JSON, not a proof, with extra keys, a non-UTC time or a job on a smoke proof is unusable; a write replaces it', async () => {
-  const dir = await tempDir('proof-unusable');
-  const path = join(dir, CLASSIC_PROOF_FILE);
-  const unusable = async (text: string, reason: string): Promise<void> => {
-    await writeFile(path, text);
-    assert.deepEqual(await readClassicProof(dir), { kind: 'unusable', reason }, text);
-  };
-  await unusable('{', 'the proof file is not JSON');
-  await unusable('[]', 'the proof file is not a classic proof');
-  await unusable(JSON.stringify({ schema_version: 1, completed_at: '2026-12-13T10:00:00.000Z', source: 'smoke', extra: true }), 'the proof file is not a classic proof');
-  await unusable(JSON.stringify({ schema_version: 2, completed_at: '2026-12-13T10:00:00.000Z', source: 'smoke' }), 'the proof file is not a classic proof');
-  await unusable(JSON.stringify({ schema_version: 1, completed_at: '2026-12-13T10:00:00+02:00', source: 'smoke' }), 'the proof file is not a classic proof');
-  await unusable(JSON.stringify({ schema_version: 1, completed_at: '2026-12-13T10:00:00.000Z', source: 'smoke', job: 'app/T-1' }), 'the proof file is not a classic proof');
-  await unusable(JSON.stringify({ schema_version: 1, completed_at: '2026-12-13T10:00:00.000Z', source: 'job' }), 'the proof file is not a classic proof');
-  assert.equal(await recordClassicProof(dir, { completedAt: atTime('2020-01-01T00:00:00.000Z'), source: 'smoke' }), 'written', 'an unusable file holds no proof to keep');
-  assert.equal(await proofAt(dir), '2020-01-01T00:00:00.000Z');
-  await assert.rejects(recordClassicProof(dir, { completedAt: atTime('2026-12-13T10:00:00.000Z'), source: 'job' }), codeOf('invalid_argument'));
-});
-
-test('the classic proof: sf smoke\'s write checks the state version first; a state written by a newer factory is refused with state_too_new and gets no proof', async () => {
-  const dir = await tempDir('proof-smoke');
-  assert.equal(await recordSmokeProof(dir, () => atTime('2026-12-13T10:00:00.000Z')), 'classic proof recorded');
-  assert.equal((await readFile(join(dir, STATE_VERSION_FILE), 'utf8')).trim(), String(STATE_VERSION));
-  assert.equal(await recordSmokeProof(dir, () => atTime('2026-12-13T09:00:00.000Z')), 'classic proof kept: a newer one is recorded');
-  const newer = await tempDir('proof-smoke-newer');
-  await writeFile(join(newer, STATE_VERSION_FILE), `${STATE_VERSION + 1}\n`);
-  assert.match(await recordSmokeProof(newer), /^classic proof not recorded: state_too_new: /);
-  assert.deepEqual(await readClassicProof(newer), { kind: 'absent' });
-});
-
-// A job at MR preparation's end in a Core over a fresh state directory: classic, or frozen on the
-// workflow engine (its claim's engine, or an injected selector over a snapshot).
-async function readyCore(engine?: 'claim' | 'selector'): Promise<{ core: Core; job: Job; dir: string }> {
-  const dir = await tempDir('proof-core');
-  const config = { stateDir: dir, checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true } } as Config;
-  const resolve = async (): Promise<Workspace> => {
-    throw new Error('not resolved here');
-  };
-  const core = new Core(config, resolve, () => undefined, '', engine === 'selector' ? { engine: () => 'workflow' } : {});
-  const job = record('T-1', { state: 'preparing_mr', ...(engine === 'claim' ? { engine: 'workflow' as const } : {}) });
-  await core.jobs.write(job);
-  if (engine === 'selector') {
-    await writeFile(join(core.jobs.dir('app', 'T-1'), SNAPSHOT_FILE), '{}');
-  }
-  return { core, job, dir };
-}
-
-test('Core.transition: a classic job\'s ready into ready_for_human_review or handed_over records a job proof at its update time; other actions and states, and a workflow job, do not', async () => {
-  const review = await readyCore();
-  const ready = await review.core.transition(review.job, 'ready_for_human_review', 'ready');
-  assert.deepEqual(await readClassicProof(review.dir), { kind: 'proof', proof: { schema_version: 1, completed_at: ready.updated_at, source: 'job', job: 'app/T-1' } });
-  const handed = await readyCore();
-  const over = await handed.core.transition(handed.job, 'handed_over', 'ready');
-  assert.equal(await proofAt(handed.dir), over.updated_at);
-  const stopped = await readyCore();
-  await stopped.core.transition(stopped.job, 'needs_human', 'ready', { code: 'handover_interrupted', message: 'cut off' });
-  assert.deepEqual(await readClassicProof(stopped.dir), { kind: 'absent' });
-  for (const engine of ['claim', 'selector'] as const) {
-    const workflow = await readyCore(engine);
-    await workflow.core.transition(workflow.job, 'ready_for_human_review', 'ready');
-    assert.deepEqual(await readClassicProof(workflow.dir), { kind: 'absent' }, engine);
-  }
-});
-
-test('Core.transition: a proof that cannot be written is reported and leaves the job ready', async () => {
-  const { core, job, dir } = await readyCore();
-  await mkdir(join(dir, CLASSIC_PROOF_FILE));
-  const errors: string[] = [];
-  const original = console.error;
-  console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
-  let ready: Job;
-  try {
-    ready = await core.transition(job, 'ready_for_human_review', 'ready');
-  } finally {
-    console.error = original;
-  }
-  assert.equal(ready.state, 'ready_for_human_review');
-  assert.equal((await new JobStore(dir).read('app', 'T-1'))!.state, 'ready_for_human_review');
-  assert.ok(errors.some((line) => line.startsWith('app/T-1: the classic proof could not be recorded: ') && line.includes('not a regular file')), errors.join('\n'));
 });
 
 // ------------------------------------------------------------------ continuations replayed after a fault

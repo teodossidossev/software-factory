@@ -119,12 +119,6 @@ const PARTS: readonly string[] = [
 
 // What is about both engines or the switch between them, and stays until the classic engine is gone.
 const UNTIL_IT_GOES: readonly string[] = [
-  'live-smoke',
-  'live-smoke-budget',
-  'live-smoke-gate',
-  'live-smoke-halt',
-  'live-smoke-sandbox',
-  'smoke-session',
   'workflow-cutover',
 ];
 

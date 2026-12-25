@@ -237,18 +237,19 @@ with `sf watch` or the job's Stream).
    checkouts or remotes, and it needs no `sf serve` of yours. Your settings are not passed on, except
    `SF_CLAUDE`, `SF_CODEX`, `SF_GATE`, `SF_SANDBOX`, `SF_SANDBOX_DOMAINS` and `SF_GATE_TIMEOUT_MS`.
 
-   - **Steps**: Setup, Task check, Start, Implementer turn, Sandbox, Claude review, Codex gate, MR text,
-     Approve (the push to the throwaway `origin`), Dashboard (the page and six API answers),
-     Cleanup. One line per step as it ends, then a table, then the last line.
-   - **PASS** means every one of the eleven steps passed, each decided from what the factory wrote:
+   - **Steps**: Setup, Task check, Start, Implementer turn, Sandbox, Gate sandbox, Claude review,
+     Codex gate, MR text, Approve (the push to the throwaway `origin`), Dashboard (the page and six
+     API answers), Cleanup. One line per step as it ends, then a table, then the last line.
+   - **PASS** means every one of the twelve steps passed, each decided from what the factory wrote:
      the Task check ran (ready or not), the job started, iteration 1 was published, the
-     Implementer's sandbox refused every probe of the run's secrets and control paths
-     ([the trust model](trust-model.md)), the Claude
+     Implementer's sandbox and the gate's wrapper refused every probe of the run's secrets and
+     control paths ([the trust model](trust-model.md)), the Claude
      review and the Codex gate each gave a verdict, the MR text passes the MR rules, the branch is
      on `origin` at the prepared commit, and the dashboard answered with its token. The last line
-     is `smoke: PASS, cost <USD>, gate <N> tokens`; exit code 0. With `SF_SANDBOX=off` the Sandbox
-     step is skipped and the last line says `smoke: PASS (sandbox not checked), …`.
-   - **FAIL** names the step and the reason (`smoke: FAIL (<n> of 11 steps), …`, exit 1); the later
+     is `smoke: PASS, cost <USD>, gate <N> tokens`; exit code 0. With `SF_SANDBOX=off` the smoke
+     fails at the Implementer turn with `sandbox_unavailable`: the job's engine starts no agent
+     without the sandbox.
+   - **FAIL** names the step and the reason (`smoke: FAIL (<n> of 12 steps), …`, exit 1); the later
      steps are skipped, Cleanup always runs. A missing Codex fails the gate step but the run goes
      on. When all that went wrong is that the model left something out (it did not run the sandbox
      probe or try the Write outside the worktree, or the Claude review ended without a verdict), the

@@ -1,6 +1,6 @@
 // End-to-end tests of `sf smoke` (SF-090), split from test/live-smoke.test.ts (SF-152: one file ran
 // near run-tests' per-file limit): a halt that waits for a stubborn process group, the signals, no
-// second try of a leg after a halt, the cost budget over both tries,
+// second try after a halt, the cost and the time budget over both tries,
 // ProcessGroups and trackRunnerLock, the usage errors, the child environment and the redaction of its
 // settings; the halts on the time budget are test/live-smoke-budget.test.ts's. The shared helpers
 // are test/support/live-smoke.ts's.
@@ -11,13 +11,12 @@ import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises
 import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { readClassicProof } from '../src/classic-proof.js';
 import { childEnv, PASSED_SETTINGS, positiveDecimal, probeCommand, ProcessGroups, runSmoke, smokePaths, smokeProbe, terminate, trackRunnerLock } from '../src/live-smoke.js';
 import { Redactor } from '../src/redact.js';
 import { tunnelProfile } from '../src/tunnel.js';
 import { codexScript, type Env, FAKE, newEnv, processEnv, reviewScript, script, temp } from './support/harness.js';
 import {
-  ALL_PASS, ALL_SKIP, CHECK_READY, CLAUDE_CLEAN, CLEAN_LEG, CLEAN_TURNS, cleanScripts, giveScripts, HALT_BUDGET_MIN, heldFakes, NO_PROBE_TURN, onlyChecksDir, parseRun, processesOf, releaseAtTry, secondTries, smoke, smokeTmp,
+  ALL_PASS, CHECK_READY, CLAUDE_CLEAN, CLEAN_TRY, CLEAN_TURNS, cleanScripts, giveScripts, HALT_BUDGET_MIN, heldFakes, NO_PROBE_TURN, onlyChecksDir, parseRun, processesOf, releaseAtTry, secondTries, smoke, smokeTmp,
   statuses, stoppedAtSandbox, tryDirs, untouched,
 } from './support/live-smoke.js';
 
@@ -33,12 +32,11 @@ test('a halt waits for the running child sf command\'s whole group, SIGKILL incl
   try {
     assert.equal(ran.code, 1, ran.stdout + ran.stderr);
     assert.deepEqual(statuses(ran), ['PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
-    assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, ran.stdout);
     assert.equal(ran.rows.get('Task check')!.detail, 'time budget');
     // The group was stopped, SIGKILL after 15 s included, before the step's row: the step took the
     // budget's rest plus the escalation.
-    assert.match(ran.stdout, /\nstopped sf check-task and its process group\nclassic\/Task check: FAIL \((\d+\.\d) s\) time budget\n/);
-    const seconds = Number(/\nclassic\/Task check: FAIL \((\d+\.\d) s\)/.exec(ran.stdout)![1]);
+    assert.match(ran.stdout, /\nstopped sf check-task and its process group\nTask check: FAIL \((\d+\.\d) s\) time budget\n/);
+    const seconds = Number(/\nTask check: FAIL \((\d+\.\d) s\)/.exec(ran.stdout)![1]);
     assert.ok(seconds >= 15, `the step ended after ${seconds} s, before the SIGKILL`);
     assert.deepEqual(await processesOf(ran.env.home), []);
     await onlyChecksDir(ran.tmp);
@@ -50,7 +48,7 @@ test('a halt waits for the running child sf command\'s whole group, SIGKILL incl
   }
 });
 
-test('SIGTERM during the run: the step running FAILs with "interrupted (SIGTERM)", the job aborted, sf serve stopped, the directory removed, the workflow leg skipped, exit 1; the user\'s tunnel never touched', async () => {
+test('SIGTERM during the run: the step running FAILs with "interrupted (SIGTERM)", the job aborted, sf serve stopped, the directory removed, no second try, exit 1; the user\'s tunnel never touched', async () => {
   let sent = false;
   const profileOf = (env: Env): string => join(env.home, '.config', 'tunnel-client', 'software-factory.yaml');
   const ran = await smoke('smoke-signal', [], async (env) => {
@@ -63,7 +61,7 @@ test('SIGTERM during the run: the step running FAILs with "interrupted (SIGTERM)
     await writeFile(join(env.home, 'tunnel-bin', 'tunnel-client'), `#!/bin/sh\necho "$@" >> '${join(env.home, 'tunnel-calls')}'\n`);
     await chmod(join(env.home, 'tunnel-bin', 'tunnel-client'), 0o755);
   }, {}, (text, child) => {
-    if (!sent && /^classic\/Start: PASS/m.test(text)) {
+    if (!sent && /^Start: PASS/m.test(text)) {
       sent = true;
       child.kill('SIGTERM');
     }
@@ -72,10 +70,10 @@ test('SIGTERM during the run: the step running FAILs with "interrupted (SIGTERM)
   assert.equal(await readFile(profileOf(ran.env), 'utf8'), 'config_version: 1\n');
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
-  assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, ran.stdout);
-  assert.match(ran.stdout, /\nsmoke: FAIL \(classic: 1 of 12 steps; workflow: skipped\), /);
+  assert.match(ran.stdout, /\nsmoke: FAIL \(1 of 12 steps\), /);
   assert.equal(ran.rows.get('Implementer turn')!.detail, 'interrupted (SIGTERM)');
   assert.doesNotMatch(ran.stdout, /runs once more/);
+  assert.equal(tryDirs(ran.stdout).length, 1, ran.stdout);
   assert.match(ran.stdout, /\njob aborted \(sf abort smoke SMOKE-1\)\n/);
   assert.equal(ran.rows.get('Cleanup')!.detail, 'job reset, sf serve stopped, directory removed');
   assert.deepEqual(await processesOf(ran.env.home), []);
@@ -83,7 +81,7 @@ test('SIGTERM during the run: the step running FAILs with "interrupted (SIGTERM)
   await untouched(ran);
 });
 
-test('a signal in Cleanup: the active job is aborted before its reset, Cleanup goes on to its end, the workflow leg skipped, exit 1', async () => {
+test('a signal in Cleanup: the active job is aborted before its reset, Cleanup goes on to its end, no second try, exit 1', async () => {
   let sent = false;
   const ran = await smoke('smoke-cleanup-signal', ['--keep'], async (env) => {
     await script(env, CLEAN_TURNS);
@@ -91,7 +89,7 @@ test('a signal in Cleanup: the active job is aborted before its reset, Cleanup g
     await reviewScript(env, [{ output: CHECK_READY }, { noOutput: true }, { noOutput: true }]);
   }, {}, (text, child) => {
     // The last step's row is printed just before Cleanup starts, in the same tick.
-    if (!sent && /^classic\/Dashboard: SKIP/m.test(text)) {
+    if (!sent && /^Dashboard: SKIP/m.test(text)) {
       sent = true;
       child.kill('SIGTERM');
     }
@@ -99,12 +97,12 @@ test('a signal in Cleanup: the active job is aborted before its reset, Cleanup g
   try {
     assert.equal(ran.code, 1, ran.stdout + ran.stderr);
     assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
-    assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, ran.stdout);
     // review_failed alone would start a second try: the signal keeps it from one.
     assert.match(ran.rows.get('Claude review')!.detail, /review_failed/);
     assert.doesNotMatch(ran.stdout, /runs once more/);
+    assert.equal(tryDirs(ran.stdout).length, 1, ran.stdout);
     // The signal came after the steps: the job aborted, then reset.
-    assert.match(ran.stdout, /^classic\/Dashboard: SKIP[^\n]*\njob aborted \(sf abort smoke SMOKE-1\)\nclassic\/Cleanup: PASS/m);
+    assert.match(ran.stdout, /^Dashboard: SKIP[^\n]*\njob aborted \(sf abort smoke SMOKE-1\)\nCleanup: PASS/m);
     assert.match(ran.rows.get('Cleanup')!.detail, /^job reset, sf serve stopped, kept /);
     const archived = (await readdir(join(ran.dir, 'state', 'jobs', 'smoke'))).filter((name) => name.startsWith('SMOKE-1.'));
     const job = JSON.parse(await readFile(join(ran.dir, 'state', 'jobs', 'smoke', archived[0]!, 'job.json'), 'utf8')) as { state: string };
@@ -113,6 +111,22 @@ test('a signal in Cleanup: the active job is aborted before its reset, Cleanup g
   } finally {
     await rm(ran.dir, { recursive: true, force: true });
   }
+});
+
+test('a signal in the Cleanup of a run whose steps all passed: every row PASS, yet the run ends as FAIL (interrupted), exit 1', async () => {
+  let sent = false;
+  const ran = await smoke('smoke-passed-signal', [], cleanScripts, {}, (text, child) => {
+    if (!sent && /^Dashboard: PASS/m.test(text)) {
+      sent = true;
+      child.kill('SIGTERM');
+    }
+  });
+  assert.equal(ran.code, 1, ran.stdout + ran.stderr);
+  assert.deepEqual(statuses(ran), ALL_PASS, ran.stdout);
+  assert.match(ran.stdout, /\nsmoke: FAIL \(interrupted\), cost 0\.1035 USD, gate 1100 tokens\n$/);
+  assert.deepEqual(await processesOf(ran.env.home), []);
+  await onlyChecksDir(ran.tmp);
+  await untouched(ran);
 });
 
 test('the first signal while Cleanup\'s sf reset runs: the job was aborted before the reset (sf serve runs a reset it was asked for to its end), exit 1', async () => {
@@ -126,7 +140,7 @@ test('the first signal while Cleanup\'s sf reset runs: the job was aborted befor
     // The reset archives the job's directory as SMOKE-1.<time> while the smoke's sf reset waits for its
     // answer. The test waits for that, an event, instead of scanning /proc for the short-lived sf
     // reset; it watches from the job's Start on.
-    if (watcher === undefined && /^classic\/Start: PASS/m.test(text)) {
+    if (watcher === undefined && /^Start: PASS/m.test(text)) {
       watcher = watch(join(parseRun(text).dir, 'state', 'jobs', 'smoke'), (_event, name) => {
         if (!sent && /^SMOKE-1\.\d{8}T\d{6}Z$/.test(name ?? '')) {
           sent = true;
@@ -142,8 +156,7 @@ test('the first signal while Cleanup\'s sf reset runs: the job was aborted befor
     assert.doesNotMatch(ran.stdout, /runs once more/);
     assert.equal(ran.code, 1, ran.stdout + ran.stderr);
     assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
-    assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, ran.stdout);
-    assert.match(ran.stdout, /^classic\/Dashboard: SKIP[^\n]*\njob aborted \(sf abort smoke SMOKE-1\)\nclassic\/Cleanup: PASS/m);
+    assert.match(ran.stdout, /^Dashboard: SKIP[^\n]*\njob aborted \(sf abort smoke SMOKE-1\)\nCleanup: PASS/m);
     assert.match(ran.rows.get('Cleanup')!.detail, /^job reset, sf serve stopped, kept /);
     const archived = (await readdir(join(ran.dir, 'state', 'jobs', 'smoke'))).filter((name) => name.startsWith('SMOKE-1.'));
     assert.equal(archived.length, 1);
@@ -264,10 +277,9 @@ test('trackRunnerLock: a runner is tracked by the identity its lock holds; a pid
 
 // runSmoke in this process, with the children's environment as sf smoke would give it (the fake
 // bwrap first on PATH, SF-125, as the harness gives every sf process; the fakes that stoppedAtSandbox
-// can hold; extra on top) and its own proof directory: its exit code, its output and that directory.
+// can hold; extra on top): its exit code and its output.
 // onLine: called with each line as the run prints it, before the run goes on.
-async function inProcess(env: Env, tmp: string, budgetUsd: number, onLine: (line: string) => void = () => undefined, extra: Record<string, string> = {}): Promise<{ code: number; output: string; proofRoot: string }> {
-  const proofRoot = join(tmp, 'user-state');
+async function inProcess(env: Env, tmp: string, budgetUsd: number, onLine: (line: string) => void = () => undefined, extra: Record<string, string> = {}): Promise<{ code: number; output: string }> {
   const given = { HOME: env.home, TMPDIR: tmp, ...(await heldFakes(env)), SF_GATE: 'codex', PATH: processEnv(env).PATH, ...extra };
   const saved = Object.fromEntries(Object.keys(given).map((name) => [name, process.env[name]]));
   Object.assign(process.env, given);
@@ -279,8 +291,8 @@ async function inProcess(env: Env, tmp: string, budgetUsd: number, onLine: (line
       lines.push(line);
       release(line);
       onLine(line);
-    }, proofRoot);
-    return { code, output: lines.join('\n'), proofRoot };
+    });
+    return { code, output: lines.join('\n') };
   } finally {
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) {
@@ -292,7 +304,7 @@ async function inProcess(env: Env, tmp: string, budgetUsd: number, onLine: (line
   }
 }
 
-test('a budget exceeded after the monitor\'s last poll still fails the run: the check before the next step catches it; the workflow leg never starts', async () => {
+test('a budget exceeded after the monitor\'s last poll still fails the run: the check before the next step catches it', async () => {
   const env = await newEnv('smoke-unpolled');
   const tmp = await smokeTmp();
   // The review ends (and its cost lands) only after the Claude review step has started: the steps
@@ -301,17 +313,13 @@ test('a budget exceeded after the monitor\'s last poll still fails the run: the 
   await reviewScript(env, [{ output: CHECK_READY }, { output: CLAUDE_CLEAN, delayMs: 3000 }]);
   await codexScript(env, [{}]);
   // The Task check (0.0456) and iteration 1 (0.0123) stay within 0.08 USD; the review's 0.0456 goes over it.
-  const { code, output, proofRoot } = await inProcess(env, tmp, 0.08);
+  const { code, output } = await inProcess(env, tmp, 0.08);
   assert.equal(code, 1, output);
-  const ran = parseRun(output);
-  assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'PASS'], output);
-  assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, output);
-  assert.match(output, /^classic\/Codex gate: FAIL \(0\.0 s\) cost budget$/m);
+  assert.deepEqual(statuses(parseRun(output)), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'PASS'], output);
+  assert.match(output, /^Codex gate: FAIL \(0\.0 s\) cost budget$/m);
   assert.doesNotMatch(output, /runs once more/);
   assert.match(output, /^job aborted \(sf abort smoke SMOKE-1\)$/m);
-  assert.match(output, /^smoke: FAIL \(classic: 1 of 12 steps; workflow: skipped\), cost 0\.1035 USD/m);
-  assert.equal(existsSync(proofRoot), false, 'no classic proof for a halted classic leg');
-  await rm(proofRoot, { recursive: true, force: true });
+  assert.match(output, /^smoke: FAIL \(1 of 12 steps\), cost 0\.1035 USD/m);
   await onlyChecksDir(tmp);
 });
 
@@ -325,7 +333,7 @@ test('no second try after a time budget that ran out between the first try\'s la
   let late = false;
   t.mock.method(Date, 'now', () => now() + (late ? 3_600_000 : 0));
   const { code, output } = await inProcess(env, tmp, 2, (line) => {
-    late ||= line.startsWith('classic/Dashboard: SKIP');
+    late ||= line.startsWith('Dashboard: SKIP');
   });
   assert.equal(late, true, output);
   assert.equal(code, 1, output);
@@ -333,11 +341,30 @@ test('no second try after a time budget that ran out between the first try\'s la
   assert.equal(ran.rows.get('Sandbox')!.detail, 'the Implementer did not run the probe', output);
   assert.equal(ran.rows.get('Cleanup')!.status, 'PASS', output);
   assert.doesNotMatch(output, /runs once more|at the second try/);
-  assert.equal(tryDirs(output, 'classic').length, 1, output);
+  assert.equal(tryDirs(output).length, 1, output);
   await onlyChecksDir(tmp);
 });
 
-test('a Claude review and a gate that end after a failed leg\'s last step, before its job is aborted: their cost and tokens count, so the budget they go over leaves no second try', async () => {
+test('the time budget counts both tries together: one that runs out as the second try starts halts it at its first step, its Cleanup runs, no third try', async (t) => {
+  const env = await newEnv('smoke-second-time');
+  const tmp = await smokeTmp();
+  await giveScripts(env, stoppedAtSandbox(env, NO_PROBE_TURN), CLEAN_TRY);
+  // An hour passes just before the second try.
+  const now = Date.now.bind(Date);
+  let late = false;
+  t.mock.method(Date, 'now', () => now() + (late ? 3_600_000 : 0));
+  const { code, output } = await inProcess(env, tmp, 2, (line) => {
+    late ||= line.startsWith('runs once more (');
+  });
+  assert.equal(code, 1, output);
+  assert.equal(tryDirs(output).length, 2, output);
+  assert.match(output, /^Setup: FAIL \(0\.0 s\) time budget$/m);
+  assert.deepEqual(statuses(parseRun(output)), ['FAIL', ...Array.from({ length: 10 }, () => 'SKIP'), 'PASS'], output);
+  assert.match(output, /^smoke: FAIL \(1 of 12 steps\), cost 0\.0579 USD, gate 0 tokens, at the second try$/m);
+  await onlyChecksDir(tmp);
+});
+
+test('a Claude review and a gate that end after a failed try\'s last step, before its job is aborted: their cost and tokens count, so the budget they go over leaves no second try', async () => {
   const env = await newEnv('smoke-late-reviews');
   const tmp = await smokeTmp();
   // The reviews answer only once the smoke's sf abort has started, and that sf abort goes on only once
@@ -361,12 +388,12 @@ if (process.argv[2] === 'abort') {
   assert.equal(existsSync(join(env.home, waitFile)), true, output);
   assert.equal(parseRun(output).rows.get('Sandbox')!.detail, 'the Implementer did not run the probe', output);
   assert.doesNotMatch(output, /runs once more|at the second try/);
-  assert.equal(tryDirs(output, 'classic').length, 1, output);
-  assert.match(output, /^classic: cost 0\.1035 USD, gate 1100 tokens$/m);
+  assert.equal(tryDirs(output).length, 1, output);
+  assert.match(output, /^smoke: FAIL \(1 of 12 steps\), cost 0\.1035 USD, gate 1100 tokens$/m);
   await onlyChecksDir(tmp);
 });
 
-test('a Claude review that ends without a verdict costs what its session reported: the budget it goes over leaves no second try, and the workflow leg stops at its first step', async () => {
+test('a Claude review that ends without a verdict costs what its session reported: the budget it goes over leaves no second try', async () => {
   const env = await newEnv('smoke-failed-review');
   const tmp = await smokeTmp();
   // The review ends only after its step has started, so no check before a step sees its cost.
@@ -378,49 +405,23 @@ test('a Claude review that ends without a verdict costs what its session reporte
   // review_failed alone would start a second try: the budget keeps it from one.
   assert.equal(ran.rows.get('Claude review')!.detail, 'needs_human: review_failed: The review returned no structured output.', output);
   assert.doesNotMatch(output, /runs once more|at the second try/);
-  assert.equal(tryDirs(output, 'classic').length, 1, output);
-  assert.match(output, /^classic: cost 0\.1035 USD, gate 1100 tokens$/m);
-  assert.equal(ran.legs.workflow.get('Setup')!.detail, 'cost budget', output);
-  assert.match(output, /^smoke: FAIL \(classic: 1 of 12 steps; workflow: 1 of 12 steps\), cost 0\.1035 USD, gate 1100 tokens$/m);
+  assert.equal(tryDirs(output).length, 1, output);
+  assert.match(output, /^smoke: FAIL \(1 of 12 steps\), cost 0\.1035 USD, gate 1100 tokens$/m);
   await onlyChecksDir(tmp);
 });
 
-test('the cost budget counts both tries of a leg together: the second try goes over it and is halted, no third try, the workflow leg skipped', async () => {
+test('the cost budget counts both tries together: the second try goes over it and is halted, its Cleanup runs, no third try', async () => {
   const env = await newEnv('smoke-second-budget');
   const tmp = await smokeTmp();
-  await giveScripts(env, stoppedAtSandbox(env, NO_PROBE_TURN), CLEAN_LEG);
+  await giveScripts(env, stoppedAtSandbox(env, NO_PROBE_TURN), CLEAN_TRY);
   // The first try spends 0.0579 USD, the second's Task check 0.0456 more.
-  const { code, output, proofRoot } = await inProcess(env, tmp, 0.1);
+  const { code, output } = await inProcess(env, tmp, 0.1);
   assert.equal(code, 1, output);
   const ran = parseRun(output);
   assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], output);
   assert.equal(ran.rows.get('Start')!.detail, 'cost budget');
-  assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, output);
-  assert.equal(secondTries(output, 'classic').length, 1);
-  assert.match(output, /^classic: cost 0\.1035 USD, gate 0 tokens, at the second try$/m);
-  assert.match(output, /^smoke: FAIL \(classic: 1 of 12 steps; workflow: skipped\), cost 0\.1035 USD, gate 0 tokens$/m);
-  assert.equal(existsSync(proofRoot), false, 'no classic proof for a halted classic leg');
-  await onlyChecksDir(tmp);
-});
-
-test('one cost budget over both legs: the classic leg passes within it and is recorded; the workflow leg\'s spending on top goes over it, the check before its next step halts it, its Cleanup runs', async () => {
-  const env = await newEnv('smoke-shared-budget');
-  const tmp = await smokeTmp();
-  await cleanScripts(env);
-  // The classic leg spends 0.1035 USD (check, iteration, review), the workflow leg's Task check
-  // 0.0456 more (0.1491, within 0.15), its iteration 1 0.0123 more: over 0.15 before its Sandbox step.
-  const { code, output, proofRoot } = await inProcess(env, tmp, 0.15);
-  assert.equal(code, 1, output);
-  const ran = parseRun(output);
-  assert.deepEqual(statuses(ran), ALL_PASS, output);
-  assert.deepEqual(statuses(ran, 'workflow'), ['PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], output);
-  assert.match(output, /^workflow\/Sandbox: FAIL \(0\.0 s\) cost budget$/m);
-  assert.match(output, /^classic: cost 0\.1035 USD, gate 1100 tokens$/m);
-  assert.match(output, /^smoke: FAIL \(classic: PASS; workflow: 1 of 12 steps\), cost 0\.\d{4} USD/m);
-  // The classic proof went to the proof directory, never into a leg's throwaway state.
-  const read = await readClassicProof(proofRoot);
-  assert.ok(read.kind === 'proof' && read.proof.source === 'smoke', JSON.stringify(read));
-  await rm(proofRoot, { recursive: true, force: true });
+  assert.equal(secondTries(output).length, 1);
+  assert.match(output, /^smoke: FAIL \(1 of 12 steps\), cost 0\.1035 USD, gate 0 tokens, at the second try$/m);
   await onlyChecksDir(tmp);
 });
 
@@ -435,7 +436,7 @@ test('a signal while the temporary directory is being made: the run still ends t
   try {
     // runSmoke runs up to its first await (making the directory) before this line goes on: the
     // signal comes in that window, through the handler it installed.
-    const running = runSmoke({ keep: false, timeoutMin: 0.05, budgetUsd: 2 }, (line) => lines.push(line), join(tmp, 'user-state'));
+    const running = runSmoke({ keep: false, timeoutMin: 0.05, budgetUsd: 2 }, (line) => lines.push(line));
     const added = process.listeners('SIGTERM').filter((listener) => !before.includes(listener));
     assert.equal(added.length, 1, 'no SIGTERM handler before the directory is made');
     (added[0] as (signal: NodeJS.Signals) => void)('SIGTERM');
@@ -451,11 +452,10 @@ test('a signal while the temporary directory is being made: the run still ends t
   }
   const output = lines.join('\n');
   assert.equal(code, 1, output);
-  assert.match(lines[0]!, /^classic: \/.*\/sf-smoke-[^/]+$/);
-  assert.match(output, /^classic\/Setup: FAIL \(0\.0 s\) interrupted \(SIGTERM\)$/m);
-  assert.match(output, /^classic\/Cleanup: PASS \(\d+\.\d s\) no job to reset, directory removed$/m);
-  assert.deepEqual(statuses(parseRun(output), 'workflow'), ALL_SKIP, output);
-  assert.match(output, /^smoke: FAIL \(classic: 1 of 12 steps; workflow: skipped\)/m);
+  assert.match(lines[0]!, /^folder: \/.*\/sf-smoke-[^/]+$/);
+  assert.match(output, /^Setup: FAIL \(0\.0 s\) interrupted \(SIGTERM\)$/m);
+  assert.match(output, /^Cleanup: PASS \(\d+\.\d s\) no job to reset, directory removed$/m);
+  assert.match(output, /^smoke: FAIL \(1 of 12 steps\)/m);
   await onlyChecksDir(tmp);
   // Its handlers are gone with the run.
   assert.deepEqual(process.listeners('SIGTERM'), before);
@@ -501,7 +501,7 @@ test('the child environment: the user\'s SF_* settings dropped but the factory\'
   assert.deepEqual(childEnv({ SF_SMOKE_PROBE_ALLOW: 'rm -rf ~' }, paths, probe), { ...childEnv({}, paths), SF_SMOKE_PROBE_ALLOW: probeCommand(probe) });
 });
 
-test('the child environment leaves the user\'s tunnel alone: HOME kept, the tunnel off and its profile folder the leg\'s own, with and without the probe', () => {
+test('the child environment leaves the user\'s tunnel alone: HOME kept, the tunnel off and its profile folder the run\'s own, with and without the probe', () => {
   const paths = smokePaths('/tmp/sf-smoke-x');
   const user = { HOME: '/home/u', SF_TUNNEL: 'auto', TUNNEL_CLIENT_PROFILE_DIR: '/home/u/.config/tunnel-client-work' };
   for (const probe of [undefined, smokeProbe(paths, 'ab'.repeat(32))]) {

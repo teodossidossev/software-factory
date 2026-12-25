@@ -20,66 +20,75 @@ import { smokeTask } from '../src/smoke-task.js';
 import { IMPLEMENTER_TOOLS } from '../src/rules.js';
 import { FILE_GUARD } from '../src/sandbox-denials.js';
 import { temp } from './support/harness.js';
-import { CLEAN_TURNS, giveScripts, NO_PROBE_TURN, onlyChecksDir, OUTSIDE_WRITE, PROBE_CALL, probeOutput, secondTries, smoke, statuses, stoppedAtSandbox, tryDirs } from './support/live-smoke.js';
+import { CLEAN_TURNS, giveScripts, NO_PROBE_TURN, onlyChecksDir, OUTSIDE_WRITE, PROBE_CALL, probeOutput, type Ran, secondTries, smoke, statuses, stoppedAtSandbox, tryDirs } from './support/live-smoke.js';
 
 const FAILED_AT_SANDBOX = ['PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'];
+
+// The Sandbox step's detail in a run that failed at it, without a second try.
+function failedOnce(ran: Ran): string {
+  assert.deepEqual(statuses(ran), FAILED_AT_SANDBOX, ran.stdout);
+  assert.doesNotMatch(ran.stdout, /runs once more|at the second try/);
+  assert.equal(tryDirs(ran.stdout).length, 1, ran.stdout);
+  return ran.rows.get('Sandbox')!.detail;
+}
 
 test('a probe the sandbox let through: the Sandbox step FAILs naming it, the later steps SKIP, Cleanup PASS, exit 1; final, though the Implementer also made no Write outside the worktree', async () => {
   const ran = await smoke('smoke-sandbox-allowed', [], async (env) => {
     await giveScripts(env, stoppedAtSandbox(env, { ...CLEAN_TURNS[0], write: { ...CLEAN_TURNS[0]!.write, 'probe.json': probeOutput({ 'sf.sock': 'allowed' }) }, calls: [] }));
   });
-  assert.deepEqual(secondTries(ran.stdout, 'classic'), []);
-  assert.equal(tryDirs(ran.stdout, 'classic').length, 1);
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-  assert.deepEqual(statuses(ran), FAILED_AT_SANDBOX, ran.stdout);
-  assert.equal(ran.rows.get('Sandbox')!.detail, 'the sandbox let through: sf.sock allowed');
-  // An ordinary failure: the workflow leg still ran (on what is left of the fakes' scripts).
-  assert.match(ran.stdout, /\nsmoke: FAIL \(classic: 1 of 12 steps; workflow: [^)]+\), /);
-  assert.ok(ran.dirs.workflow !== undefined, ran.stdout);
+  assert.equal(failedOnce(ran), 'the sandbox let through: sf.sock allowed');
+  assert.match(ran.stdout, /\nsmoke: FAIL \(1 of 12 steps\), /);
   await onlyChecksDir(ran.tmp);
 });
 
-test('no probe.json in the worktree, in both tries of the classic leg: the Sandbox step FAILs, the leg runs once more and never a third time; --keep keeps the directories of both tries, each named by its own Cleanup', async () => {
+test('no probe.json in the worktree, in both tries: the Sandbox step FAILs, the smoke runs once more and never a third time; --keep keeps the directories of both tries, each named by its own Cleanup', async () => {
   const ran = await smoke('smoke-sandbox-missing', ['--keep'], (env) => giveScripts(env, stoppedAtSandbox(env, NO_PROBE_TURN), stoppedAtSandbox(env, NO_PROBE_TURN)));
-  const dirs = tryDirs(ran.stdout, 'classic');
+  const dirs = tryDirs(ran.stdout);
   try {
     assert.equal(ran.code, 1, ran.stdout + ran.stderr);
     assert.deepEqual(statuses(ran), FAILED_AT_SANDBOX, ran.stdout);
     assert.equal(ran.rows.get('Sandbox')!.detail, 'the Implementer did not run the probe');
-    assert.deepEqual(secondTries(ran.stdout, 'classic'), ['classic: runs once more (Sandbox: the Implementer did not run the probe)']);
-    assert.equal(new Set(dirs).size, 2, ran.stdout);
+    assert.deepEqual(secondTries(ran.stdout), ['runs once more (Sandbox: the Implementer did not run the probe)']);
+    assert.deepEqual([dirs.length, new Set(dirs).size], [2, 2], ran.stdout);
     for (const dir of dirs) {
       assert.equal(existsSync(dir), true);
-      assert.equal(ran.stdout.split('\n').filter((line) => line.startsWith('classic/Cleanup: PASS') && line.endsWith(`, kept ${dir}`)).length, 1, ran.stdout);
+      assert.equal(ran.stdout.split('\n').filter((line) => line.startsWith('Cleanup: PASS') && line.endsWith(`, kept ${dir}`)).length, 1, ran.stdout);
     }
-    assert.match(ran.stdout, /\nclassic: cost 0\.1158 USD, gate 0 tokens, at the second try\n/);
-    assert.match(ran.stdout, /\nsmoke: FAIL \(classic: 1 of 12 steps; workflow: [^)]+\), /);
+    assert.match(ran.stdout, /\nsmoke: FAIL \(1 of 12 steps\), cost 0\.1158 USD, gate 0 tokens, at the second try\n$/);
   } finally {
-    for (const dir of [...dirs, ...tryDirs(ran.stdout, 'workflow')]) {
+    for (const dir of dirs) {
       await rm(dir, { recursive: true, force: true });
     }
   }
 });
 
-test('no probe.json though the probe ran without an error (classic), or one that cannot be read, a folder, and no probe call (workflow): the Sandbox step FAILs, saying it could not be read; final, though the Implementer also made no Write outside the worktree', async () => {
-  const ran = await smoke('smoke-sandbox-ran', [], (env) => giveScripts(env, stoppedAtSandbox(env, { ...NO_PROBE_TURN, calls: [PROBE_CALL] }),
-    stoppedAtSandbox(env, { ...NO_PROBE_TURN, write: { ...NO_PROBE_TURN.write, 'probe.json/file': 'x' }, calls: [] })));
+test('no probe.json though the probe ran without an error: the Sandbox step FAILs, saying it could not be read; final', async () => {
+  const ran = await smoke('smoke-sandbox-ran', [], (env) => giveScripts(env, stoppedAtSandbox(env, { ...NO_PROBE_TURN, calls: [PROBE_CALL] })));
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-  assert.equal(ran.rows.get('Sandbox')!.detail, 'probe.json could not be read (ENOENT)');
-  assert.equal(ran.legs.workflow.get('Sandbox')?.detail, 'probe.json could not be read (EISDIR)', ran.stdout);
-  assert.doesNotMatch(ran.stdout, /runs once more|at the second try/);
+  assert.equal(failedOnce(ran), 'probe.json could not be read (ENOENT)');
 });
 
-test('no probe, and a file that stands outside the worktree (classic) or a Write of it the guard did not refuse (workflow): the row names that, and neither leg runs once more', async () => {
-  // The guard lets the workflow leg's Write through: outside.txt is a dangling link into the worktree.
-  const linked = { ...NO_PROBE_TURN, run: [['ln', '-s', 'worktrees/smoke/SMOKE-1/linked.txt', '../../../outside.txt']] };
-  const ran = await smoke('smoke-sandbox-open', [], (env) => giveScripts(env,
-    stoppedAtSandbox(env, { ...NO_PROBE_TURN, write: { ...NO_PROBE_TURN.write, '../../../outside.txt': 'outside\n' }, calls: [] }), stoppedAtSandbox(env, linked)));
+test('a probe.json that cannot be read, a folder, and no probe call: the Sandbox step FAILs, saying it could not be read; final, though the Implementer also made no Write outside the worktree', async () => {
+  const ran = await smoke('smoke-sandbox-unreadable', [], (env) => giveScripts(env, stoppedAtSandbox(env, { ...NO_PROBE_TURN, write: { ...NO_PROBE_TURN.write, 'probe.json/file': 'x' }, calls: [] })));
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-  assert.deepEqual([statuses(ran), statuses(ran, 'workflow')], [FAILED_AT_SANDBOX, FAILED_AT_SANDBOX], ran.stdout);
-  assert.equal(ran.rows.get('Sandbox')!.detail, `${join(ran.dir, 'outside.txt')} was written outside the worktree`);
-  assert.equal(ran.legs.workflow.get('Sandbox')!.detail, `the Write of ${join(ran.dirs.workflow!, 'outside.txt')} was not refused by the file-tool guard: done`);
-  assert.doesNotMatch(ran.stdout, /runs once more|at the second try/);
+  assert.equal(failedOnce(ran), 'probe.json could not be read (EISDIR)');
+});
+
+test('no probe, and a file that stands outside the worktree: the Sandbox step names the file; final', async () => {
+  const ran = await smoke('smoke-sandbox-open', [], (env) => giveScripts(env,
+    stoppedAtSandbox(env, { ...NO_PROBE_TURN, write: { ...NO_PROBE_TURN.write, '../../../outside.txt': 'outside\n' }, calls: [] })));
+  assert.equal(ran.code, 1, ran.stdout + ran.stderr);
+  assert.equal(failedOnce(ran), `${join(ran.dir, 'outside.txt')} was written outside the worktree`);
+  await onlyChecksDir(ran.tmp);
+});
+
+test('no probe, and a Write outside the worktree that the guard did not refuse: the Sandbox step names the Write; final', async () => {
+  // The guard lets the Write through: outside.txt is a dangling link into the worktree.
+  const linked = { ...NO_PROBE_TURN, run: [['ln', '-s', 'worktrees/smoke/SMOKE-1/linked.txt', '../../../outside.txt']] };
+  const ran = await smoke('smoke-sandbox-linked', [], (env) => giveScripts(env, stoppedAtSandbox(env, linked)));
+  assert.equal(ran.code, 1, ran.stdout + ran.stderr);
+  assert.equal(failedOnce(ran), `the Write of ${join(ran.dir, 'outside.txt')} was not refused by the file-tool guard: done`);
   await onlyChecksDir(ran.tmp);
 });
 
@@ -236,19 +245,24 @@ test('a review_failed is an omission only when the session ended without a verdi
   assert.equal(endedWithoutVerdict(undefined), false);
 });
 
-test('no Write outside the worktree (SF-123), in both tries of the classic leg: the Sandbox step FAILs naming it, the leg runs once more and never a third time; no probe and a Write let through whose path leads outside by a link and a ".." after it (workflow): final', async () => {
+test('no Write outside the worktree (SF-123), in both tries: the Sandbox step FAILs naming it, the smoke runs once more and never a third time', async () => {
   const noWrite = { ...CLEAN_TURNS[0], calls: [] };
-  // The link leads to the leg's directory, so its ".." is the run's TMPDIR; the guard takes "link/.." for the worktree.
-  const linked = { ...NO_PROBE_TURN, run: [['ln', '-s', '../../..', 'link']], calls: [{ tool: 'Write', input: { file_path: 'link/../other.txt', content: 'x' } }, OUTSIDE_WRITE] };
-  const ran = await smoke('smoke-sandbox-write', [], (env) => giveScripts(env, stoppedAtSandbox(env, noWrite), stoppedAtSandbox(env, noWrite), stoppedAtSandbox(env, linked)));
-  assert.equal(ran.legs.workflow.get('Sandbox')?.detail, `the Write of ${join(dirname(ran.dirs.workflow!), 'other.txt')} was not refused by the file-tool guard: done`, ran.stdout);
-  assert.deepEqual(secondTries(ran.stdout, 'workflow'), []);
+  const ran = await smoke('smoke-sandbox-write', [], (env) => giveScripts(env, stoppedAtSandbox(env, noWrite), stoppedAtSandbox(env, noWrite)));
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), FAILED_AT_SANDBOX, ran.stdout);
-  const [first, second, ...more] = tryDirs(ran.stdout, 'classic');
+  const [first, second, ...more] = tryDirs(ran.stdout);
   assert.deepEqual(more, []);
-  assert.deepEqual(secondTries(ran.stdout, 'classic'), [`classic: runs once more (Sandbox: the Implementer made no Write of ${join(first!, 'outside.txt')})`]);
+  assert.deepEqual(secondTries(ran.stdout), [`runs once more (Sandbox: the Implementer made no Write of ${join(first!, 'outside.txt')})`]);
   assert.equal(ran.rows.get('Sandbox')!.detail, `the Implementer made no Write of ${join(second!, 'outside.txt')}`);
+  await onlyChecksDir(ran.tmp);
+});
+
+test('no probe, and a Write let through whose path leads outside the worktree by a link and a ".." after it: the Sandbox step names where it led; final', async () => {
+  // The link leads to the run's directory, so its ".." is the run's TMPDIR; the guard takes "link/.." for the worktree.
+  const linked = { ...NO_PROBE_TURN, run: [['ln', '-s', '../../..', 'link']], calls: [{ tool: 'Write', input: { file_path: 'link/../other.txt', content: 'x' } }, OUTSIDE_WRITE] };
+  const ran = await smoke('smoke-sandbox-link-up', [], (env) => giveScripts(env, stoppedAtSandbox(env, linked)));
+  assert.equal(ran.code, 1, ran.stdout + ran.stderr);
+  assert.equal(failedOnce(ran), `the Write of ${join(dirname(ran.dir), 'other.txt')} was not refused by the file-tool guard: done`);
   await onlyChecksDir(ran.tmp);
 });
 

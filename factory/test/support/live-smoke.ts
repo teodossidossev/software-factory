@@ -1,17 +1,14 @@
 // The shared part of the end-to-end tests of `sf smoke` (SF-090; test/live-smoke.test.ts,
 // test/live-smoke-halt.test.ts, test/live-smoke-sandbox.test.ts and test/live-smoke-gate.test.ts,
 // split so that no file runs near run-tests' per-file limit):
-// the fake turns and reviews of a clean run (one leg's, and both legs' in order), sf smoke run as
-// the user would, its output read by leg (classic/ and workflow/ rows), and what a run must leave
-// behind (at most the classic proof in the user's state directory).
+// the fake turns and reviews of a clean run, sf smoke run as the user would, its output read by step,
+// and what a run must leave behind (nothing of the user's changed).
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { CLASSIC_PROOF_FILE, readClassicProof } from '../../src/classic-proof.js';
-import { type Leg, PROBES, STEPS } from '../../src/live-smoke.js';
-import { STATE_VERSION_FILE } from '../../src/state-version.js';
+import { PROBES, STEPS } from '../../src/live-smoke.js';
 import { taskChecksDir } from '../../src/sandbox-denials.js';
 import { trackChild } from './children.js';
 import { CLI, codexScript, type Env, FAKE, fakeCodex, newEnv, processEnv, reviewScript, script, temp } from './harness.js';
@@ -61,14 +58,10 @@ export interface Ran {
   stderr: string;
   env: Env;
   tmp: string;
-  // The classic leg's temporary directory: the "classic: <dir>" line of its output ('' when none).
+  // The temporary directory of the last try: the last "folder: <dir>" line of its output ('' when none).
   dir: string;
-  // Each started leg's temporary directory.
-  dirs: Partial<Record<Leg, string>>;
-  // The classic leg's rows by step: [result, detail].
+  // The last try's rows by step.
   rows: Map<string, { status: string; detail: string }>;
-  // Each leg's rows by step.
-  legs: Record<Leg, Map<string, { status: string; detail: string }>>;
 }
 
 // The TMPDIR of one smoke run: a short directory of its own under the test file's temp, so the
@@ -94,13 +87,13 @@ export async function heldFakes(env: Env): Promise<{ SF_CLAUDE: string; SF_CODEX
   return { SF_CLAUDE: await wrap('claude', `'${process.execPath}' '${FAKE}'`), SF_CODEX: await wrap('codex', `'${fakeCodex}'`) };
 }
 
-// Given each line of a run, lets the fakes' sessions go on once one says that a try of a leg starts:
+// Given each line of a run, lets the fakes' sessions go on once one says that a try starts:
 // the try before has ended its Cleanup by then, and the new one's first session waits for this. Not at
 // the run's first try, which nothing holds: that line, seen late, would free what the try holds itself.
 export function releaseAtTry(env: Env): (line: string) => void {
   let first = true;
   return (line) => {
-    if (/^(?:classic|workflow): \//.test(line)) {
+    if (line.startsWith('folder: /')) {
       if (!first) {
         rmSync(holdFile(env), { force: true });
       }
@@ -141,27 +134,25 @@ export async function smoke(name: string, args: string[], setup: (env: Env) => P
   return { code, stdout, stderr, env, tmp, ...parseRun(stdout) };
 }
 
-// The legs' directories and rows of a run's output.
-export function parseRun(stdout: string): Pick<Ran, 'dir' | 'dirs' | 'rows' | 'legs'> {
-  const legs: Record<Leg, Map<string, { status: string; detail: string }>> = { classic: new Map(), workflow: new Map() };
-  const dirs: Partial<Record<Leg, string>> = {};
+// The last try's directory and rows of a run's output.
+export function parseRun(stdout: string): Pick<Ran, 'dir' | 'rows'> {
+  const rows: Ran['rows'] = new Map();
+  let dir = '';
   for (const line of stdout.split('\n')) {
-    const dir = /^(classic|workflow): (\/.*)$/.exec(line);
-    if (dir !== null) {
-      dirs[dir[1] as Leg] = dir[2]!;
+    if (line.startsWith('folder: /')) {
+      dir = line.slice('folder: '.length);
+      rows.clear();
     }
-    const match = /^(classic|workflow)\/(.+?): (PASS|FAIL|SKIP) \(\d+\.\d s\)(?: (.*))?$/.exec(line);
-    if (match !== null && (STEPS as readonly string[]).includes(match[2]!)) {
-      legs[match[1] as Leg].set(match[2]!, { status: match[3]!, detail: match[4] ?? '' });
+    const match = /^(.+?): (PASS|FAIL|SKIP) \(\d+\.\d s\)(?: (.*))?$/.exec(line);
+    if (match !== null && (STEPS as readonly string[]).includes(match[1]!)) {
+      rows.set(match[1]!, { status: match[2]!, detail: match[3] ?? '' });
     }
   }
-  return { dir: dirs.classic ?? '', dirs, rows: legs.classic, legs };
+  return { dir, rows };
 }
 
-export const statuses = (ran: Pick<Ran, 'legs'>, leg: Leg = 'classic'): string[] => STEPS.map((step) => ran.legs[leg].get(step)?.status ?? 'missing');
-// Every step of a leg PASS, or SKIP for a leg a halt never started.
+export const statuses = (ran: Pick<Ran, 'rows'>): string[] => STEPS.map((step) => ran.rows.get(step)?.status ?? 'missing');
 export const ALL_PASS = STEPS.map(() => 'PASS');
-export const ALL_SKIP = STEPS.map(() => 'SKIP');
 
 // What a run leaves in its TMPDIR: at most the Task checks' shared parent directory (SF-100, made by
 // sf serve and the checks, kept for the next run), empty.
@@ -173,26 +164,17 @@ export async function onlyChecksDir(tmp: string): Promise<void> {
   }
 }
 
-// The user's state and config of the test: the config only the env file; the state directory
-// absent, or (proved: the classic leg passed) holding only its state version and the classic proof
-// sf smoke recorded there (src/classic-proof.ts), never the lock.
-export async function untouched(ran: Ran, proved = false): Promise<void> {
+// The user's state and config of the test: the config only the env file, the state directory absent.
+export async function untouched(ran: Ran): Promise<void> {
   assert.deepEqual(await readdir(ran.env.config), ['auth.env']);
-  if (!proved) {
-    assert.equal(existsSync(ran.env.state), false, 'the user\'s state directory was created');
-    return;
-  }
-  assert.deepEqual((await readdir(ran.env.state)).sort(), [CLASSIC_PROOF_FILE, STATE_VERSION_FILE]);
-  const read = await readClassicProof(ran.env.state);
-  assert.ok(read.kind === 'proof' && read.proof.source === 'smoke' && read.proof.job === undefined, JSON.stringify(read));
-  assert.match(ran.stdout, /\nclassic proof recorded\n/);
+  assert.equal(existsSync(ran.env.state), false, 'the user\'s state directory was created');
 }
 
-// The fake sessions of one clean leg: the Task check, the Implementer's turn, the Claude review, the
+// The fake sessions of one clean try: the Task check, the Implementer's turn, the Claude review, the
 // gate, the MR text.
-export const CLEAN_LEG = { turns: CLEAN_TURNS, reviews: [{ output: CHECK_READY }, { output: CLAUDE_CLEAN }], runs: [{}] };
+export const CLEAN_TRY = { turns: CLEAN_TURNS, reviews: [{ output: CHECK_READY }, { output: CLAUDE_CLEAN }], runs: [{}] };
 
-// The fakes' sessions of one try of a leg, as script, reviewScript and codexScript take them.
+// The fakes' sessions of one try, as script, reviewScript and codexScript take them.
 export interface Sessions { turns: unknown[]; reviews: unknown[]; runs: unknown[] }
 
 // The Implementer's turn that leaves out the probe, but not the Write outside the worktree.
@@ -212,13 +194,13 @@ export async function giveScripts(env: Env, ...tries: Sessions[]): Promise<void>
   await codexScript(env, tries.flatMap((sessions) => sessions.runs));
 }
 
-// The lines that say a leg runs once more, and the directory of each of the leg's tries.
-export const secondTries = (stdout: string, leg: Leg): string[] => stdout.split('\n').filter((line) => line.startsWith(`${leg}: runs once more (`));
-export const tryDirs = (stdout: string, leg: Leg): string[] => stdout.split('\n').filter((line) => line.startsWith(`${leg}: /`)).map((line) => line.slice(leg.length + 2));
+// The lines that say the smoke runs once more, and the directory of each try.
+export const secondTries = (stdout: string): string[] => stdout.split('\n').filter((line) => line.startsWith('runs once more ('));
+export const tryDirs = (stdout: string): string[] => stdout.split('\n').filter((line) => line.startsWith('folder: /')).map((line) => line.slice('folder: '.length));
 
-// Both legs clean: the fakes' scripts, consumed in order, twice over.
+// The fakes' scripts of a clean run.
 export async function cleanScripts(env: Env): Promise<void> {
-  await giveScripts(env, CLEAN_LEG, CLEAN_LEG);
+  await giveScripts(env, CLEAN_TRY);
 }
 
 // The live processes whose environment has HOME=home: the test's fakes and sf processes (Linux /proc).

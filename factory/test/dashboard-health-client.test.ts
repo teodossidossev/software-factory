@@ -1,7 +1,7 @@
 // The top bar's health dot in web/health.ts (SF-153, SF-160, SF-421), run under node:vm against the
 // fake page of test/support/fake-dom.ts: grey with "Checking…" beside it until the first check has
 // run; then green only when every check that is not off passes, and red, without words beside it,
-// for down, recovering or warning, or for a stream lost for more than 30 s once checks arrived; its
+// for down or recovering, or for a stream lost for more than 30 s once checks arrived; its
 // title "<words>. Click for the details." and its accessible label the words. The popover a click
 // opens: "Checking…" before the first check, then "N of M checks down · checked <age>", the failing
 // checks first with their detail and since, then the passing ones one line each, read again from
@@ -15,7 +15,7 @@ import { loadPage, type Page } from './support/fake-dom.js';
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 process.env.TZ = 'Europe/Sofia';
 
-type Status = 'ok' | 'recovering' | 'down' | 'off' | 'warning';
+type Status = 'ok' | 'recovering' | 'down' | 'off';
 const check = (id: string, label: string, status: Status, detail = `${label} detail`) => ({ id, label, status, detail, since: '2026-11-09T08:00:00.000Z' });
 const ALL_OK = [check('mcp', 'MCP endpoint', 'ok'), check('tunnel', 'ChatGPT tunnel', 'off', 'no tunnel profile'), check('jobs', 'Jobs', 'ok')];
 
@@ -40,7 +40,7 @@ function dot(page: Page): { colour: string; words: string; title: string; label:
 // The dot as words say it: its title and label from them.
 const said = (colour: string, words: string, short = ''): ReturnType<typeof dot> => ({ colour: `hlight ${colour}`, words: short, title: `${words}${words.endsWith('…') ? '' : '.'} Click for the details.`, label: words });
 
-test('the dot is grey with "Checking…" before any check; red for down, recovering and warning; green only when every check that is not off is ok; its title and label say it in words', async () => {
+test('the dot is grey with "Checking…" before any check; red for down and recovering; green only when every check that is not off is ok; its title and label say it in words', async () => {
   const page = await openPage();
   assert.deepEqual(dot(page), said('unknown', 'Factory health: checking…', 'Checking…'));
   assert.equal(page.document.querySelectorAll('#health-run').length, 0, 'no running count beside the dot');
@@ -54,8 +54,6 @@ test('the dot is grey with "Checking…" before any check; red for down, recover
   assert.deepEqual(dot(page), said('red', 'Factory health: down: MCP endpoint, Disk space; recovering: ChatGPT tunnel'));
   stream.emit('health', [check('mcp', 'MCP endpoint', 'ok'), check('tunnel', 'ChatGPT tunnel', 'recovering')]);
   assert.deepEqual(dot(page), said('red', 'Factory health: recovering: ChatGPT tunnel'));
-  stream.emit('health', [check('mcp', 'MCP endpoint', 'ok'), check('classic-engine', 'Classic engine', 'warning')]);
-  assert.deepEqual(dot(page), said('red', 'Factory health: warning: Classic engine'));
   stream.emit('health', ALL_OK);
   assert.deepEqual(dot(page), said('green', 'Factory health: every check passes'));
   // Off alone is not configured, never red.
@@ -63,29 +61,26 @@ test('the dot is grey with "Checking…" before any check; red for down, recover
   assert.equal(dot(page).colour, 'hlight green');
 });
 
-test('a Classic engine warning: the dot red; the popover shows it with the proof\'s time and source, an ok one shows them on its line', async () => {
-  const proof = 'last classic proof 2026-12-11T09:00:00.000Z (sf smoke), older than 24 hours';
-  const warned = [check('mcp', 'MCP endpoint', 'ok', 'answers'), check('classic-engine', 'Classic engine', 'warning', proof)];
-  // What api/health answers: the warning, then a fresh proof.
-  const answer = [...warned];
+test('a check that recovers: the dot red; the popover shows it first and does not count it as down; ok again, it is one line among the others in their order', async () => {
+  // What api/health answers: the recovering check, then the same one ok.
+  const mcp = check('mcp', 'MCP endpoint', 'ok', 'answers');
+  const answer = [mcp, check('sandboxes', 'Sandbox leftovers', 'recovering', 'reaping 2')];
   const page = await openPage(answer);
   const stream = page.streams.at(-1)!;
   stream.emit('open');
-  stream.emit('health', warned);
-  assert.deepEqual([dot(page).colour, dot(page).words, dot(page).label], ['hlight red', '', 'Factory health: warning: Classic engine']);
+  stream.emit('health', [...answer]);
+  assert.deepEqual([dot(page).colour, dot(page).words, dot(page).label], ['hlight red', '', 'Factory health: recovering: Sandbox leftovers']);
   page.$('health-light').click();
   await page.flush();
-  const rows = page.$('health-list').querySelectorAll('li');
-  assert.deepEqual(rows.map((row) => row.className), ['hrow warning', 'hline ok']);
-  assert.ok(rows[0]!.textContent.startsWith(`Classic enginewarning${proof}since `), rows[0]!.textContent);
+  const rows = (): Array<[string, string]> => page.$('health-list').querySelectorAll('li').map((row) => [row.className, row.textContent]);
+  assert.deepEqual(rows().map(([name]) => name), ['hrow recovering', 'hline ok']);
   assert.match(page.$('health-head').textContent, /^0 of 2 checks down · /);
-  const fresh = [check('classic-engine', 'Classic engine', 'ok', 'last classic proof 2026-12-13T09:00:00.000Z (job app/T-1)')];
-  answer.splice(0, answer.length, ...fresh);
+  answer.splice(0, answer.length, mcp, check('sandboxes', 'Sandbox leftovers', 'ok', 'no orphaned sandbox'));
   page.$('health-light').click();
   page.$('health-light').click();
   await page.flush();
   assert.deepEqual([dot(page).colour, dot(page).words], ['hlight green', '']);
-  assert.equal(page.$('health-list').querySelectorAll('li')[0]!.textContent, 'Classic enginelast classic proof 2026-12-13T09:00:00.000Z (job app/T-1)');
+  assert.deepEqual(rows(), [['hline ok', 'MCP endpointanswers'], ['hline ok', 'Sandbox leftoversno orphaned sandbox']]);
 });
 
 test('a stream lost for more than 30 s after checks arrived turns the dot red, "sf serve does not answer"; a shorter loss does not; a stream that answers again restores it', async () => {

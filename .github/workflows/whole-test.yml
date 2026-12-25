@@ -24,6 +24,18 @@ jobs:
       run:
         working-directory: factory
     steps:
+      # The factory deletes the branch of a run that it gave up (main moved on, the job was paused), and
+      # it cannot cancel the run. A part that still waited for a machine then ends here, so the machine is
+      # free for the next run. Any other answer, such as none from a private repository, lets it go on.
+      - name: Set up only while the branch is there
+        working-directory: ${{ github.workspace }}
+        run: |
+          code=0
+          git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF" > /dev/null || code=$?
+          if [ "$code" -eq 2 ]; then
+            echo '::error::The branch of this run is gone: nobody waits for its result.'
+            exit 1
+          fi
       - name: Set up the change
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: { persist-credentials: false, fetch-depth: 0 }

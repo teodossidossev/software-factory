@@ -1323,10 +1323,11 @@ async function mrReset(key: string): Promise<void> {
   renderMrChecks();
 }
 
-// Leaving the page with an unsaved MR text, or with a draft on the New ticket page
-// (planning-source.js ntDirty), asks first (the browser's "leave the page?").
+// Leaving the page with an unsaved MR text, with a draft on the New ticket page (planning-source.js
+// ntDirty), or with unsaved changes in a workflow file (workflow-editor.js) asks first (the browser's
+// "leave the page?").
 function onBeforeUnload(event: BeforeUnloadEvent): void {
-  if ([...MR.values()].some((m) => mrDirty(m)) || ntDirty()) {
+  if ([...MR.values()].some((m) => mrDirty(m)) || ntDirty() || workflowUnsaved()) {
     event.preventDefault?.();
     event.returnValue = '';
   }

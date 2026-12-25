@@ -54,6 +54,7 @@ import { resolveAgent } from '../src/execution/workflow-agent-session.js';
 import { resolveWorkflowModel } from '../src/workflow-agent.js';
 import { place, STOCK_EDGES } from '../src/workflow-graph.js';
 import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
+import type { OverlayPreview } from '../src/workflow-overlay.js';
 import type { Predicate, Step } from '../src/workflow-schema.js';
 import { tryLock } from '../src/pid-lock.js';
 import { followJobs, lockPath } from '../src/runner.js';
@@ -158,9 +159,10 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // stops, workflow-stops.js, between goals.js and workflow-planning.js; SF-388: the job page's
     // confirmation of workflow proposals, workflow-confirmation.js, right before job-page.js;
     // the Workflow page's settings in words, workflow-settings.js, right before workflow-view.js, and
-    // its form, workflow-form.js, right after workflow-editor.js; the Stream's test runs,
+    // its form, workflow-form.js, right after workflow-editor.js, then the settings file's view,
+    // workflow-yaml.js; the Stream's test runs,
     // test-entries.js, right after job-screens.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-settings.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-settings.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -1305,9 +1307,12 @@ test('dashboard (SF-404, SF-508): the editor\'s routes answer on both listeners 
 
     // The read, with the token and with the local cookie; none without either or with the remote cookie.
     const read = await fetchRaw(new URL('api/workspaces/app/workflow-overlay', base));
-    assert.deepEqual([read.status, read.headers['content-type'], read.headers['cache-control'], JSON.parse(read.body)], [200, 'application/json; charset=utf-8', 'no-store', { content: null, sha256: null }]);
+    // Without a file, the starter and the check of it, what Preview answers for it.
+    const startsWith = { content: null, sha256: null, starter: STARTER, check: JSON.parse((await act(base, 'api/workspaces/app/workflow-overlay/validate', { content: STARTER })).body).result };
+    assert.deepEqual([startsWith.check.valid, startsWith.check.places], [true, ['schema_version', 'extends', 'extends']]);
+    assert.deepEqual([read.status, read.headers['content-type'], read.headers['cache-control'], JSON.parse(read.body)], [200, 'application/json; charset=utf-8', 'no-store', startsWith]);
     const cookieRead = await fetchRaw(new URL('/api/workspaces/app/workflow-overlay', base), { headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, 'local')}` } });
-    assert.deepEqual([cookieRead.status, JSON.parse(cookieRead.body)], [200, { content: null, sha256: null }]);
+    assert.deepEqual([cookieRead.status, JSON.parse(cookieRead.body)], [200, startsWith]);
     const cookiePost = await act(base, `/api/workspaces/app/workflow-overlay/validate`, { content: STARTER }, { headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, 'local')}` } });
     assert.equal(cookiePost.status, 200, cookiePost.body);
     for (const [path, options] of [
@@ -1418,9 +1423,14 @@ test('dashboard (SF-508): a listed login reads, checks and saves the overlay on 
 
     // By the token and by the remote cookie alike: the read, Preview and Save, as the local listener answers them.
     let current: string | null = null;
+    // What the read answers for the file of now: its text, or the starter, with Preview's check of it.
+    const readOf = async (content: string | null): Promise<unknown> => ({
+      content, sha256: content === null ? null : digest(content), ...(content === null ? { starter: STARTER } : {}),
+      check: JSON.parse((await act(dashboard.url, validate, { content: content ?? STARTER })).body).result,
+    });
     for (const [prefix, headers, comment] of [['', {}, 'by token'], ['/', { cookie }, 'by cookie']] as const) {
       const read = await fetchRaw(new URL(`${prefix}${save}`, remote), { host, headers: { ...LOGIN, ...headers } });
-      assert.deepEqual([read.status, JSON.parse(read.body)], [200, { content: current, sha256: current === null ? null : digest(current) }], comment);
+      assert.deepEqual([read.status, JSON.parse(read.body)], [200, await readOf(current)], comment);
       const draft: string = `${STARTER}steps:\n  simplify: {enabled: false}\n# SENTINEL_TEXT ${comment}\n`;
       const preview = await post(`${prefix}${validate}`, { content: draft }, headers);
       const localPreview = await act(dashboard.url, validate, { content: draft });
@@ -1439,7 +1449,7 @@ test('dashboard (SF-508): a listed login reads, checks and saves the overlay on 
     const farView = await fetchRaw(new URL('api/workflows?workspace=app', remote), { host, headers: LOGIN });
     assert.deepEqual(JSON.parse(farView.body), JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', dashboard.url))).body));
     const localRead = await fetchRaw(new URL(save, dashboard.url));
-    assert.deepEqual(JSON.parse(localRead.body), { content: kept, sha256: digest(kept) });
+    assert.deepEqual(JSON.parse(localRead.body), await readOf(kept));
 
     const unchanged = async (body: string, what: string): Promise<void> => {
       assert.ok(!body.includes('SENTINEL') && !body.includes('schema_version'), what);
@@ -1592,7 +1602,9 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     // Preview's envelope: valid with the projection; refused with the first of two problems and
     // its place in the draft; a floor refusal without coordinates.
     const valid = JSON.parse((await sent(validate, { content: `${STARTER}steps:\n  simplify: {enabled: false}\n# SENTINEL_COMMENT\n` })).body);
-    assert.deepEqual([valid.ok, valid.result.valid, Object.keys(valid.result).sort()], [true, true, ['projection', 'valid']]);
+    assert.deepEqual([valid.ok, valid.result.valid, Object.keys(valid.result).sort()], [true, true, ['places', 'projection', 'valid']]);
+    // Where each of its lines is: the last key at or above it.
+    assert.deepEqual(valid.result.places, ['schema_version', 'extends', 'steps', 'steps.simplify', 'steps.simplify', 'steps.simplify']);
     const twoProblems = JSON.parse((await sent(validate, { content: `${STARTER}steps:\n  implement:\n    escalate: SENTINEL_VALUE\n    sentinel_key: 1\n` })).body);
     assert.deepEqual(twoProblems, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected boolean.', line: 5, column: 5 } } });
     const floor = JSON.parse((await sent(validate, { content: `${STARTER}bindings:\n  commands:\n    own: {shell: echo SENTINEL_SHELL}\nsteps:\n  tests: {command: own}\n` })).body);
@@ -1610,7 +1622,9 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
       ['planning.plan_revision.enabled', false, 'planning:\n  plan_revision:\n    enabled: false\n'],
     ] as const) {
       const answer = JSON.parse((await sent(validate, { content: commented, change: { at, value } })).body);
+      // The lines' places are the changed text's.
       const unchanged = JSON.parse((await sent(validate, { content: `${commented}${lines}` })).body);
+      assert.equal(answer.result.places.at(-2), at);
       assert.deepEqual(answer, { ok: true, result: { ...unchanged.result, content: `${commented}${lines}` } }, at);
       assert.equal(answer.result.projection.choices[at].own, true, at);
     }
@@ -1652,7 +1666,7 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
       assert.deepEqual([savedBody.ok, Object.keys(savedBody.result).sort(), savedBody.result.sha256], [true, ['projection', 'sha256'], createHash('sha256').update(draft, 'utf8').digest('hex')]);
       assert.deepEqual(savedBody.result.projection, valid.result.projection);
       assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', base))).body).selection, savedBody.result.projection);
-      assert.deepEqual(JSON.parse((await fetchRaw(new URL(save, base))).body), { content: draft, sha256: savedBody.result.sha256 });
+      assert.deepEqual(JSON.parse((await fetchRaw(new URL(save, base))).body), { content: draft, sha256: savedBody.result.sha256, check: valid.result });
       await new Promise((done) => setTimeout(done, 100));
       assert.deepEqual(stream.events.slice(opening).map((event) => event.event), [], 'Save tells no page');
     } finally {
@@ -1845,7 +1859,9 @@ test('dashboard: the editor\'s three routes take _shared on both listeners, a ch
     const reach = [['app', true, []], ['bad', false, []], ['web', true, ['steps.implement.effort']]].map(([workspace, reads, own]) => ({ workspace, reads, engine: 'classic', own }));
     for (const [base, options, level] of [[dashboard.url, {}, 'low'], [remote, far, 'high']] as const) {
       const read = await fetchRaw(new URL(path, base), options);
-      assert.deepEqual([read.status, JSON.parse(read.body)], [200, { content: current, sha256: current === null ? null : digest(current) }]);
+      const asRead: OverlayPreview = JSON.parse((await act(base, `${path}/validate`, { content: current ?? STARTER }, options)).body).result;
+      assert.equal(asRead.valid, true);
+      assert.deepEqual([read.status, JSON.parse(read.body)], [200, { content: current, sha256: current === null ? null : digest(current), ...(current === null ? { starter: STARTER } : {}), check: asRead }]);
       const checked = await act(base, `${path}/validate`, { content: current ?? STARTER, change: { at: 'steps.implement.effort', value: level } }, options);
       const { ok, result } = JSON.parse(checked.body);
       const text = `${STARTER}steps:\n  implement:\n    effort: ${level}\n`;

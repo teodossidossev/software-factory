@@ -1,7 +1,7 @@
 // The Workflow page's editor routes (src/workflow-overlay.ts does the work): GET
-// api/workspaces/<ws>/workflow-overlay reads the overlay, POST on it saves a draft, and POST
-// .../workflow-overlay/validate checks one (Preview), after changing one value in it when the body
-// has a change (the page's form). startDashboard (src/dashboard.ts) answers them on both listeners
+// api/workspaces/<ws>/workflow-overlay reads the overlay and checks what it read, POST on it saves a
+// draft, and POST .../workflow-overlay/validate checks one (Preview), after changing one value in it
+// when the body has a change (the page's form). startDashboard (src/dashboard.ts) answers them on both listeners
 // (the remote one only for its listed Tailscale logins), behind the token or that listener's cookie,
 // with the editor configured and without a query; anything else there is an empty 404, before the
 // method's 405. The GET goes through the reads' route table (src/dashboard-reads.ts), the POSTs through handlePost's checks (that listener's exact Origin, the
@@ -19,7 +19,7 @@ import { FactoryError } from './errors.js';
 import { internalError, sendJson, statusOf } from './http.js';
 import { WORKFLOW_VALUE_PATTERN } from './workflow-edit.js';
 import { SHA256 } from './workflow-snapshot.js';
-import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, type OverlayService, previewWorkflowOverlay, readWorkflowOverlay, saveWorkflowOverlay } from './workflow-overlay.js';
+import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, openWorkflowOverlay, type OverlayService, previewWorkflowOverlay, saveWorkflowOverlay } from './workflow-overlay.js';
 
 // The editor's settings: the service's Config, which Preview and Save check a draft with, and the
 // settings folder (configDir()).
@@ -49,12 +49,12 @@ function sanitized(error: unknown, what: 'read' | 'preview' | 'save'): FactoryEr
   return new FactoryError(failure.code, failure.message);
 }
 
-// GET api/workspaces/<ws>/workflow-overlay: 200 {content, sha256}, or the refusal.
+// GET api/workspaces/<ws>/workflow-overlay: 200 {content, sha256, starter?, check}, or the refusal.
 export function workflowOverlayRead(editor: WorkflowEditor): (res: ServerResponse, workspace: string) => Promise<void> {
   return async (res, workspace) => {
     let found;
     try {
-      found = await readWorkflowOverlay(workspace, editor.configRoot);
+      found = await openWorkflowOverlay(workspace, editor);
     } catch (error) {
       const refused = sanitized(error, 'read');
       sendJson(res, statusOf(refused.code), { ok: false, error: { code: refused.code, message: refused.message } });

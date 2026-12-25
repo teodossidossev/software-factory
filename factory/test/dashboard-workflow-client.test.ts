@@ -9,10 +9,11 @@
 // dots, disabled steps; every route a bracket in the gutter (shared when rows, direction and cap
 // match, split otherwise, on lanes of their own where they overlap, a compact loop on one row) with
 // its words beside the row it leaves; "Who does what" highlights an actor; the keyboard moves the
-// selection; the details panel in its order, IDs only with Show step IDs; the YAML pane's keys and
-// the selected step's lines. Then the overlay's editor (SF-404): its validated draft drawn on the
-// same rail, the preview message while pending, refused or stale; Save, Reload and Cancel. Script
-// checks, not browser acceptance.
+// selection; the details panel in its order, IDs only with Show step IDs; the keys of the workflow in
+// force and the selected step's lines. The page's address with its views, Back and Forward, and both
+// views for somebody who cannot edit. Then the file as text beside the steps: late answers, a conflict,
+// a Save without an answer, Reload's second click, Ctrl+S and Escape, and the browser's question before
+// unsaved changes are lost. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -22,7 +23,7 @@ import { loadConfig } from '../src/config.js';
 import { projectWorkflowView, readWorkflowView } from '../src/dashboard-workflow.js';
 import { saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
-import { changeWorkflowText, type WorkflowValue } from '../src/workflow-edit.js';
+import { changeWorkflowText, workflowPlaces, type WorkflowValue } from '../src/workflow-edit.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
@@ -121,10 +122,12 @@ const storageOf = (map: Map<string, string>) => ({
   getItem: (name: string) => map.get(name) ?? null, setItem: (name: string, value: string) => void map.set(name, value), removeItem: (name: string) => void map.delete(name),
 });
 
-// The page at the hash, with the board's data; GETs of api/workflows stay pending for the test.
-async function openPage(hash: string, globals: Record<string, unknown> = {}): Promise<Page> {
+// The page at the hash, with the board's data; GETs of api/workflows stay pending for the test. loaded:
+// called once its scripts ran, before the page starts.
+async function openPage(hash: string, globals: Record<string, unknown> = {}, loaded: (page: Page) => void = () => undefined): Promise<Page> {
   const jobs = [job('T-1', 'working')];
   const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined), undefined, globals);
+  loaded(page);
   page.location.hash = hash;
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
@@ -135,6 +138,38 @@ async function openPage(hash: string, globals: Record<string, unknown> = {}): Pr
   stream.emit('tickets', { tickets: [], archived: [] });
   await page.flush();
   return page;
+}
+
+// The page at the hash with a history as a browser keeps it: its entries, and Back or Forward.
+async function openWithHistory(hash: string, globals: Record<string, unknown> = {}): Promise<{ page: Page; entries: () => string[]; go: (by: number) => Promise<void> }> {
+  const entries = [hash];
+  let at = 0;
+  let page: Page | undefined;
+  const history = {
+    state: null,
+    // Without a URL (the history mark of the page's start) the entry keeps its own.
+    replaceState: (_state: unknown, _title: string, url = entries[at]!): void => {
+      entries[at] = url;
+      page!.location.hash = url;
+    },
+    pushState: (_state: unknown, _title: string, url: string): void => {
+      at += 1;
+      entries.splice(at, entries.length, url);
+      page!.location.hash = url;
+    },
+  };
+  await openPage(hash, { ...globals, history }, (loaded) => {
+    page = loaded;
+  });
+  const shown = page!;
+  const go = async (by: number): Promise<void> => {
+    at += by;
+    assert.ok(entries[at] !== undefined, 'the history has that entry');
+    shown.location.hash = entries[at]!;
+    shown.window.dispatch('hashchange');
+    await shown.flush();
+  };
+  return { page: shown, entries: () => entries.map((entry, index) => (index === at ? `> ${entry}` : entry)), go };
 }
 
 const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/workflows'));
@@ -162,6 +197,21 @@ const settingRows = (page: Page, title = 'Settings'): Record<string, string> => 
   }
   return rows;
 };
+// The entry chosen in the list, and the view by its button.
+async function pickEntry(page: Page, name: string): Promise<void> {
+  const pick = root(page).querySelector('select')!;
+  pick.value = name;
+  pick.dispatch('change');
+  await page.flush();
+}
+async function pickView(page: Page, view: 'steps' | 'yaml'): Promise<void> {
+  const chosen = control(page, view)!;
+  chosen.focus();
+  chosen.click();
+  await page.flush();
+}
+const viewShown = (page: Page): string | undefined => ['steps', 'yaml'].find((view) => control(page, view)?.getAttribute('aria-pressed') === 'true');
+const lede = (page: Page): string => root(page).querySelector('.jhead .t2')!.textContent;
 const marked = (page: Page): string[] => root(page).querySelectorAll('.wf-yaml li.hl').map((line) => line.querySelector('code')!.textContent);
 const control = (page: Page, name: string): FakeElement | undefined => root(page).querySelectorAll('button, select, textarea, input').find((node) => node.dataset.wf === name);
 // The rows of a band, by their data-wfrow.
@@ -307,8 +357,11 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   const page = await openWorkflow(await classic());
   const head = root(page).querySelector('.jhead')!;
   assert.equal(head.querySelector('.t2')!.textContent, 'From your request to a merge in app. You act at the request, the grilling and the plan approval; after Start only when the factory asks.');
-  assert.deepEqual(head.querySelectorAll('.tools button, .tools select').map((node) => node.dataset.wf), ['workspace', 'yaml']);
-  assert.deepEqual([control(page, 'yaml')!.textContent, control(page, 'yaml')!.getAttribute('aria-pressed')], ['Show YAML', 'false']);
+  assert.deepEqual(head.querySelectorAll('.tools button, .tools select').map((node) => node.dataset.wf), ['workspace', 'steps', 'yaml']);
+  // The two views, one of them pressed.
+  const view = head.querySelector('.tools .seg2')!;
+  assert.deepEqual([view.getAttribute('role'), view.getAttribute('aria-label')], ['group', 'View']);
+  assert.deepEqual(view.querySelectorAll('button').map((node) => [node.textContent, node.getAttribute('aria-pressed')]), [['Steps', 'true'], ['YAML', 'false']]);
   // The rail: Planning, the Start rule, the job.
   const rail = root(page).querySelector('.wp-railcard')!;
   assert.deepEqual((rail.children as FakeElement[]).map((node) => `${node.className}:${node.getAttribute('aria-label')}`), ['wp-band:Planning', 'wp-gate:Start: the queue starts the job in its own worktree', 'wp-band:The job']);
@@ -868,27 +921,48 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
   assert.equal(inspector(app).querySelector('.wf-paths')!.textContent, 'insert_after[].step (the entry whose step.id is this step\'s ID)');
 });
 
-test('workflow client (SF-416): Show YAML opens the YAML pane, its keys marked and the selected step\'s lines highlighted and scrolled into view', async () => {
+test('workflow client (SF-416): without edit access YAML is the whole workflow in the place of the rail, unfolded and without a read of the file: its keys marked, the lines of the step chosen in Steps highlighted and scrolled into view, its details beside them; for a workspace and for all', async () => {
   const page = await openWorkflow();
-  const pane = root(page).querySelector('.wf-def')!;
-  assert.deepEqual([pane.hidden, pane.getAttribute('aria-label'), pane.querySelector('h3')!.textContent], [true, 'Show YAML', 'Show YAML']);
+  assert.equal(root(page).querySelector('.wf-def'), null);
+  await pickView(page, 'yaml');
+  // Nothing chosen: "Where you act" beside it.
+  assert.deepEqual([viewShown(page), lede(page), detailsTitle(page), marked(page)], ['yaml', 'The workflow in force in app, as text.', 'Where you act', []]);
+  assert.equal(page.document.activeElement, control(page, 'yaml'));
+  const main = root(page).querySelector('.wf-main')!;
+  assert.deepEqual((main.children as FakeElement[]).map((node) => node.className), ['wf-def', 'wf-inspector']);
+  assert.equal(main.querySelector('.wf-def')!.getAttribute('aria-label'), 'The whole workflow in force');
+  assert.deepEqual([root(page).querySelector('.wf-who'), root(page).querySelector('.wp-railcard'), root(page).querySelector('textarea'), root(page).querySelector('details')], [null, null, null, null]);
+  await pickView(page, 'steps');
+  assert.deepEqual([viewShown(page), root(page).querySelector('.wf-def'), page.document.activeElement === control(page, 'steps')], ['steps', null, true]);
   stepButton(page, 'tests').click();
-  assert.deepEqual(marked(page), ['  - id: tests', '    executor: claude', '    action: tests']);
-  control(page, 'yaml')!.click();
-  assert.deepEqual([pane.hidden, control(page, 'yaml')!.getAttribute('aria-pressed')], [false, 'true']);
+  await pickView(page, 'yaml');
+  assert.deepEqual([detailsTitle(page), control(page, 'close'), marked(page)], ['Tests', undefined, ['  - id: tests', '    executor: claude', '    action: tests']]);
   const line = root(page).querySelectorAll('.wf-yaml li').find((node) => node.querySelector('code')!.textContent === '  - id: tests')!;
   assert.deepEqual([line.classList.contains('hl'), line.querySelector('.wf-yk')!.textContent, line.querySelector('.ln')!.textContent], [true, 'id', '16']);
-  stepButton(page, 'lint').click();
-  assert.ok(root(page).querySelectorAll('.wf-yaml li.hl')[0]!.scrolledIntoView > 0);
+  assert.ok(line.scrolledIntoView > 0);
+  // The step stays chosen on the way back.
+  await pickView(page, 'steps');
+  assert.deepEqual([detailsTitle(page), stepButton(page, 'tests').getAttribute('aria-pressed')], ['Tests', 'true']);
   // A planning stage has no lines of its own.
   const classicPage = await openWorkflow(await classic());
   stepButton(classicPage, 'plan:request').click();
-  assert.deepEqual(marked(classicPage), []);
+  await pickView(classicPage, 'yaml');
+  assert.deepEqual([detailsTitle(classicPage), marked(classicPage)], ['Request', []]);
+  // What the shared settings give.
+  const shared = await openPage('#workflow?ws=_shared&view=yaml');
+  reads(shared)[0]!.respond(200, answer(await classic('_shared')));
+  await shared.flush();
+  assert.deepEqual([lede(shared), root(shared).querySelectorAll('.wf-yaml li').length > 10], ['What the shared settings give, as text.', true]);
+  for (const each of [page, classicPage, shared]) {
+    assert.deepEqual(each.requests.filter((request) => request.path.includes('workflow-overlay')), []);
+  }
   // The factory's own attempts at a technical failure: the number in force, whether a file names it or not.
   for (const [overlay, number] of [[[], 1], [['limits: {technical_failure_retries: 0}'], 0], [['limits: {technical_failure_retries: 3}'], 3]] as const) {
     const selection = await classic('app', {}, [...overlay]);
     assert.equal(selection.limits.technical_failure_retries, number);
-    const lines = root(await openWorkflow(selection)).querySelectorAll('.wf-yaml li').map((node) => node.querySelector('code')!.textContent);
+    const text = await openWorkflow(selection);
+    await pickView(text, 'yaml');
+    const lines = root(text).querySelectorAll('.wf-yaml li').map((node) => node.querySelector('code')!.textContent);
     assert.deepEqual(lines.filter((text) => text.includes('technical_failure_retries')), [`  technical_failure_retries: ${number}`]);
   }
 });
@@ -951,12 +1025,13 @@ test('workflow client: "All workspaces" is the list\'s first entry, never chosen
   assert.deepEqual([options(next), root(next).querySelector('select')!.disabled], [[], true]);
 });
 
-test('workflow client: #workflow/_shared opens the page on "All workspaces", with :<step> or :plan:<stage> on its details; the address is not remembered, the page opened again shows the one that is, and a 404 of it leaves that one', async () => {
+test('workflow client: #workflow/_shared and #workflow?ws=_shared open the page on "All workspaces", the first with :<step> or :plan:<stage> on its details; the address is not remembered, the page opened again shows the one that is, and a 404 of it leaves that one', async () => {
   const shared = await classic('_shared');
-  for (const [hash, title] of [['#workflow/_shared', 'Where you act'], ['#workflow/_shared:implement', 'Implement'], ['#workflow/_shared:plan:task_check', 'Plan check'], ['#workflow/_shared:unknown', 'Where you act']] as const) {
+  for (const [hash, title] of [['#workflow/_shared', 'Where you act'], ['#workflow/_shared:implement', 'Implement'], ['#workflow/_shared:plan:task_check', 'Plan check'], ['#workflow/_shared:unknown', 'Where you act'], ['#workflow?ws=_shared', 'Where you act']] as const) {
     const stored = new Map([['sf-workflow-workspace', 'web']]);
-    const page = await openPage(hash, { localStorage: storageOf(stored) });
-    assert.deepEqual([reads(page).map((request) => request.path), page.location.hash], [['api/workflows?workspace=_shared'], '#workflow'], hash);
+    const { page, entries } = await openWithHistory(hash, { localStorage: storageOf(stored) });
+    // The entry of history takes the page's own address.
+    assert.deepEqual([reads(page).map((request) => request.path), entries()], [['api/workflows?workspace=_shared'], ['> #workflow?ws=_shared']], hash);
     assert.equal(root(page).querySelector('select')!.value, '_shared');
     reads(page)[0]!.respond(200, answer(shared));
     await page.flush();
@@ -964,7 +1039,7 @@ test('workflow client: #workflow/_shared opens the page on "All workspaces", wit
     // Retry and another step's address stay with what each names; the page opened again goes back.
     root(page).querySelector('[data-back]')!.click();
     await openFromSettings(page);
-    assert.deepEqual([reads(page).at(-1)!.path, stored.get('sf-workflow-workspace')], ['api/workflows?workspace=web', 'web'], hash);
+    assert.deepEqual([reads(page).at(-1)!.path, stored.get('sf-workflow-workspace'), page.location.hash], ['api/workflows?workspace=web', 'web', '#workflow?ws=web'], hash);
     reads(page).at(-1)!.respond(200, answer(webSelection()));
     await page.flush();
     assert.deepEqual([detailsTitle(page), root(page).querySelector('select')!.value], ['Where you act', 'web'], hash);
@@ -983,11 +1058,168 @@ test('workflow client: #workflow/_shared opens the page on "All workspaces", wit
   const gone = await openPage('#workflow/_shared:implement', { localStorage: storageOf(stored) });
   reads(gone)[0]!.respond(404, '');
   await gone.flush();
-  assert.deepEqual([reads(gone).map((request) => request.path), stored.get('sf-workflow-workspace')], [['api/workflows?workspace=_shared', 'api/workflows?workspace=app'], 'app']);
+  assert.deepEqual([reads(gone).map((request) => request.path), stored.get('sf-workflow-workspace'), gone.location.hash], [['api/workflows?workspace=_shared', 'api/workflows?workspace=app'], 'app', '#workflow?ws=app']);
   // No such address: neither a step nor that name.
   for (const hash of ['#workflow/_other', '#workflow/_shared:', '#workflow/_shared:Implement', '#workflow/_sharedx']) {
     assert.deepEqual(reads(await openPage(hash)).map((request) => request.path), [], hash);
   }
+});
+
+// What the server answers for the entry a read of api/workflows names, the default app's without one.
+async function answerEntry(page: Page): Promise<string> {
+  const { path } = reads(page).at(-1)!;
+  const name = new URLSearchParams(path.split('?')[1] ?? '').get('workspace') ?? 'app';
+  reads(page).at(-1)!.respond(200, answer({ ...(name === 'web' ? webSelection() : appSelection()), workspace: name }));
+  await page.flush();
+  return path;
+}
+
+test('workflow client: the address names the workspace and the YAML view; the entry of the first choice gets the workspace it showed; a view and a workspace chosen are entries of their own, which Back and Forward go through, the remembered choice kept', async () => {
+  const stored = new Map<string, string>();
+  const { page, entries, go } = await openWithHistory('#workflow', { localStorage: storageOf(stored) });
+  await answerEntry(page);
+  // The default without a choice has the bare address; the read alone puts nothing into it.
+  assert.deepEqual([entries(), viewShown(page)], [['> #workflow'], 'steps']);
+  // The view that shows already is no choice.
+  await pickView(page, 'steps');
+  assert.deepEqual(entries(), ['> #workflow']);
+  // The first choice may be a view: both entries say the workspace that showed; none is remembered.
+  await pickView(page, 'yaml');
+  assert.deepEqual([entries(), stored.get('sf-workflow-workspace')], [['#workflow?ws=app', '> #workflow?ws=app&view=yaml'], undefined]);
+  await pickEntry(page, 'web');
+  assert.deepEqual([await answerEntry(page), entries(), viewShown(page)], ['api/workflows?workspace=web', ['#workflow?ws=app', '#workflow?ws=app&view=yaml', '> #workflow?ws=web&view=yaml'], 'yaml']);
+  await pickView(page, 'steps');
+  await pickEntry(page, '_shared');
+  await answerEntry(page);
+  const all = ['#workflow?ws=app', '#workflow?ws=app&view=yaml', '#workflow?ws=web&view=yaml', '#workflow?ws=web', '#workflow?ws=_shared'];
+  assert.deepEqual([entries(), stored.get('sf-workflow-workspace')], [[...all.slice(0, 4), `> ${all[4]}`], '_shared']);
+  const seen = async (): Promise<unknown[]> => [root(page).querySelector('select')!.value, viewShown(page), reads(page).length];
+  const count = reads(page).length;
+  await go(-1);
+  assert.equal(await answerEntry(page), 'api/workflows?workspace=web');
+  assert.deepEqual(await seen(), ['web', 'steps', count + 1]);
+  // Between the two views of one workspace nothing is read again.
+  await go(-1);
+  assert.deepEqual(await seen(), ['web', 'yaml', count + 1]);
+  await go(-1);
+  assert.equal(await answerEntry(page), 'api/workflows?workspace=app');
+  assert.deepEqual(await seen(), ['app', 'yaml', count + 2]);
+  await go(-1);
+  assert.deepEqual(await seen(), ['app', 'steps', count + 2]);
+  // No entry is made on the way, and the choice remembered is the last one made in the list.
+  assert.deepEqual([entries(), stored.get('sf-workflow-workspace')], [[`> ${all[0]}`, ...all.slice(1)], '_shared']);
+  await go(3);
+  assert.equal(await answerEntry(page), 'api/workflows?workspace=web');
+  assert.deepEqual(await seen(), ['web', 'steps', count + 3]);
+  // Two entries of the same view and workspace apart, over another page of the dashboard.
+  await go(1);
+  await answerEntry(page);
+  page.$('open-settings').click();
+  await page.flush();
+  await go(-1);
+  assert.deepEqual([root(page).hidden, await answerEntry(page), entries().at(-1)], [false, 'api/workflows?workspace=_shared', '#settings']);
+  // From another page's link: the choice remembered, in Steps.
+  await go(-2);
+  await answerEntry(page);
+  assert.equal(viewShown(page), 'yaml');
+  root(page).querySelector('[data-back]')!.click();
+  await page.flush();
+  await openFromSettings(page);
+  assert.deepEqual([await answerEntry(page), viewShown(page), page.location.hash], ['api/workflows?workspace=_shared', 'steps', '#workflow?ws=_shared']);
+});
+
+test('workflow client: "Change it for" makes a history entry of its own in either view, also as the first choice; Back and Forward go over them from one workspace to all and back, each with its own file, and make no entry', async () => {
+  const shown = { app: await classic(), _shared: await classic('_shared') };
+  const texts = { app: `${STARTER}steps:\n  implement:\n    effort: high\n`, _shared: `${STARTER}# for all\nsteps:\n  implement:\n    effort: low\n` };
+  for (const view of ['steps', 'yaml'] as const) {
+    const stored = new Map<string, string>();
+    const end = view === 'yaml' ? '&view=yaml' : '';
+    const { page, entries, go } = await openWithHistory(view === 'yaml' ? '#workflow?view=yaml' : '#workflow', { localStorage: storageOf(stored) });
+    // The page's read answered, and in YAML the file's; what shows then, with the number of page reads.
+    const arrive = async (name: 'app' | '_shared'): Promise<unknown[]> => {
+      reads(page).at(-1)!.respond(200, { ...editable(shown[name]), form: FORM });
+      await page.flush();
+      if (view === 'yaml') {
+        overlayReads(page, name).at(-1)!.respond(200, fileOf(texts[name], shown[name]));
+        await page.flush();
+      }
+      return [reads(page).at(-1)!.path, root(page).querySelector('select')!.value, viewShown(page), view === 'yaml' ? source(page).value : null, reads(page).length];
+    };
+    const at = (name: 'app' | '_shared', count: number, path = `api/workflows?workspace=${name}`): unknown[] => [path, name, view, view === 'yaml' ? texts[name] : null, count];
+    // The pair of the step that shows: the pressed button, and the step's name.
+    const pair = (): string[] => [control(page, 'pair:here')!.textContent, detailsTitle(page)];
+    const change = async (): Promise<void> => {
+      control(page, 'pair:other')!.click();
+      await page.flush();
+    };
+    const [one, all] = [`#workflow?ws=app${end}`, `#workflow?ws=_shared${end}`];
+
+    assert.deepEqual(await arrive('app'), at('app', 1, 'api/workflows'), view);
+    if (view === 'steps') {
+      stepButton(page, 'implement').click();
+    }
+    assert.deepEqual([entries(), pair()], [[`> #workflow${end.replace('&', '?')}`], ['Only app', 'Implement']], view);
+    await change();
+    assert.deepEqual([await arrive('_shared'), entries(), pair(), stored.get('sf-workflow-workspace')], [at('_shared', 2), [one, `> ${all}`], ['All workspaces', 'Implement'], '_shared'], view);
+    await change();
+    assert.deepEqual([await arrive('app'), entries(), pair(), stored.get('sf-workflow-workspace')], [at('app', 3), [one, all, `> ${one}`], ['Only app', 'Implement'], 'app'], view);
+    // Back over both changes, and Forward over them again.
+    for (const [index, [by, name, where]] of ([[-1, '_shared', 1], [-1, 'app', 0], [1, '_shared', 1], [1, 'app', 2]] as const).entries()) {
+      await go(by);
+      const expected = [one, all, one].map((entry, place) => (place === where ? `> ${entry}` : entry));
+      assert.deepEqual([await arrive(name), entries(), stored.get('sf-workflow-workspace')], [at(name, 4 + index), expected, 'app'], `${view}, ${index}`);
+      assert.equal(page.location.hash, expected[where]!.slice(2), `${view}, ${index}`);
+    }
+    // Two entries back the same workspace and view show: nothing is read. Changed again from there, the
+    // new entry takes the place of those after it.
+    await go(-2);
+    assert.deepEqual([entries(), reads(page).length], [[`> ${one}`, all, one], 7], view);
+    if (view === 'steps') {
+      stepButton(page, 'implement').click();
+    }
+    await change();
+    assert.deepEqual([await arrive('_shared'), entries()], [at('_shared', 8), [one, `> ${all}`]], view);
+    await go(-1);
+    assert.deepEqual([await arrive('app'), entries()], [at('app', 9), [`> ${one}`, all]], view);
+  }
+});
+
+test('workflow client: an address is read beside the remembered workspace, which it leaves alone; an unknown workspace of it falls back to the remembered one and then to the default, an unknown view to Steps, each in the same entry; a step\'s old address opens Steps', async () => {
+  const cases: Array<{ hash: string; remembered: string | null; missing?: string[]; paths: string[]; entry: string; view: string; keeps: string | undefined }> = [
+    { hash: '#workflow', remembered: 'web', paths: ['?workspace=web'], entry: '#workflow?ws=web', view: 'steps', keeps: 'web' },
+    { hash: '#workflow?view=yaml', remembered: null, paths: [''], entry: '#workflow?view=yaml', view: 'yaml', keeps: undefined },
+    { hash: '#workflow?view=yaml', remembered: 'web', paths: ['?workspace=web'], entry: '#workflow?ws=web&view=yaml', view: 'yaml', keeps: 'web' },
+    { hash: '#workflow?ws=app&view=yaml', remembered: 'web', paths: ['?workspace=app'], entry: '#workflow?ws=app&view=yaml', view: 'yaml', keeps: 'web' },
+    { hash: '#workflow?ws=_shared&view=yaml', remembered: null, paths: ['?workspace=_shared'], entry: '#workflow?ws=_shared&view=yaml', view: 'yaml', keeps: undefined },
+    { hash: '#workflow?ws=gone&view=yaml', remembered: 'web', missing: ['gone'], paths: ['?workspace=gone', '?workspace=web'], entry: '#workflow?ws=web&view=yaml', view: 'yaml', keeps: 'web' },
+    { hash: '#workflow?ws=gone', remembered: 'old', missing: ['gone', 'old'], paths: ['?workspace=gone', '?workspace=old', ''], entry: '#workflow', view: 'steps', keeps: undefined },
+    { hash: '#workflow?ws=gone&view=yaml', remembered: null, missing: ['gone'], paths: ['?workspace=gone', ''], entry: '#workflow?view=yaml', view: 'yaml', keeps: undefined },
+    { hash: '#workflow?ws=web&view=graph', remembered: null, paths: ['?workspace=web'], entry: '#workflow?ws=web', view: 'steps', keeps: undefined },
+    { hash: '#workflow?ws=&view=', remembered: null, paths: [''], entry: '#workflow', view: 'steps', keeps: undefined },
+    { hash: '#workflow/tests', remembered: 'app', paths: ['?workspace=app'], entry: '#workflow?ws=app', view: 'steps', keeps: 'app' },
+  ];
+  for (const { hash, remembered, missing = [], paths, entry, view, keeps } of cases) {
+    const stored = new Map(remembered === null ? [] : [['sf-workflow-workspace', remembered]]);
+    const { page, entries } = await openWithHistory(hash, { localStorage: storageOf(stored) });
+    for (const name of missing) {
+      assert.equal(reads(page).at(-1)!.path, `api/workflows?workspace=${name}`, hash);
+      reads(page).at(-1)!.respond(404, '');
+      await page.flush();
+    }
+    await answerEntry(page);
+    assert.deepEqual([reads(page).map((request) => request.path), entries(), viewShown(page), stored.get('sf-workflow-workspace')], [paths.map((query) => `api/workflows${query}`), [`> ${entry}`], view, keeps], hash);
+    assert.equal(detailsTitle(page), hash.endsWith('/tests') ? 'Tests' : 'Where you act', hash);
+  }
+  // Turned to by hand while the page is open: the same rules.
+  const stored = new Map([['sf-workflow-workspace', 'web']]);
+  const { page, entries } = await openWithHistory('#workflow', { localStorage: storageOf(stored) });
+  await answerEntry(page);
+  page.location.hash = '#workflow?ws=gone&view=graph';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  reads(page).at(-1)!.respond(404, '');
+  await page.flush();
+  assert.deepEqual([await answerEntry(page), entries(), stored.get('sf-workflow-workspace')], ['api/workflows?workspace=web', ['> #workflow?ws=web'], 'web']);
 });
 
 test('workflow client: a workspace change reads again and clears the rail and the details; an older answer, or one after the page was left, is dropped; the choice is kept', async () => {
@@ -1024,7 +1256,9 @@ test('workflow client: a workspace change reads again and clears the rail and th
   assert.deepEqual([railKeys(page), root(page).querySelectorAll('.wp-br')], [['build', 'ship'], []]);
   stepButton(page, 'ship').click();
   assert.deepEqual([detailsTitle(page), inspector(page).querySelector('.wf-purpose .wp-tag')!.textContent, settingRows(page).Model], ['Ship', 'You', undefined]);
+  await pickView(page, 'yaml');
   assert.deepEqual(marked(page), ['  - id: ship', '    executor: claude', '    action: ship']);
+  await pickView(page, 'steps');
 
   // The page left and opened again reads the workspace chosen and keeps the step.
   root(page).querySelector('[data-back]')!.click();
@@ -1042,7 +1276,7 @@ test('workflow client: a workspace change reads again and clears the rail and th
   assert.deepEqual([root(page).querySelector('select')!.value, detailsTitle(page), stepButton(page, 'ship').getAttribute('aria-pressed')], ['web', 'Ship', 'true']);
 });
 
-test('workflow client: loading, empty, failed and invalid states; Retry reads again; the rail and YAML beside the details', async () => {
+test('workflow client: loading, empty, failed and invalid states, the same in both views; Retry reads again; the rail beside the details', async () => {
   const page = await openPage('#workflow');
   reads(page)[0]!.respond(500, '');
   await page.flush();
@@ -1067,15 +1301,29 @@ test('workflow client: loading, empty, failed and invalid states; Retry reads ag
   assert.match(body(page).textContent, /^The workflow does not pass its checks\. Run sf workflow validate with the workspace for the details\.First problem at workflows\/bad\.yaml:5:7\. 2 problems\.Retry$/);
   const pick = root(page).querySelector('select')!;
   assert.deepEqual([pick.value, pick.disabled, pick.querySelectorAll('option').map((option) => option.textContent)], ['bad', false, ['All workspaces', 'app', 'bad']]);
-  assert.equal(control(page, 'yaml'), undefined);
+  // The workspace is known, so both views are there; without edit access each has the same card.
+  const card = body(page).textContent;
+  await pickView(page, 'yaml');
+  assert.deepEqual([viewShown(page), body(page).textContent, control(page, 'saved-line')], ['yaml', card, undefined]);
+  await pickView(page, 'steps');
+  // The page's own loading and error in YAML: the same words, no buttons before the workspace is known.
+  const text = await openPage('#workflow?view=yaml');
+  assert.deepEqual([body(text).textContent, control(text, 'steps'), text.location.hash], ['Loading the workflow…', undefined, '#workflow?view=yaml']);
+  reads(text)[0]!.respond(500, '');
+  await text.flush();
+  assert.equal(body(text).textContent, 'The workflow could not be read (api/workflows: HTTP 500).Retry');
+  control(text, 'retry')!.click();
+  await text.flush();
+  reads(text)[1]!.respond(200, answer(appSelection()));
+  await text.flush();
+  assert.deepEqual([viewShown(text), root(text).querySelector('.wf-def') !== null], ['yaml', true]);
   root(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
   await page.flush();
-  assert.equal(reads(page).at(-1)!.path, 'api/workflows');
+  assert.equal(reads(page).at(-1)!.path, 'api/workflows?workspace=bad', 'the one that showed at the first change of the view');
   reads(page).at(-1)!.respond(200, answer({ ...appSelection(), workspace: 'bad' }, ['app', 'bad']));
   await page.flush();
   assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.className), ['wf-who', 'wf-main']);
-  assert.deepEqual((root(page).querySelector('.wf-main')!.children as FakeElement[]).map((node) => node.className), ['wf-left', 'wf-inspector']);
-  assert.deepEqual((root(page).querySelector('.wf-left')!.children as FakeElement[]).map((node) => node.className), ['wp-railcard', 'wf-def']);
+  assert.deepEqual((root(page).querySelector('.wf-main')!.children as FakeElement[]).map((node) => node.className), ['wp-railcard', 'wf-inspector']);
 });
 
 test('workflow client: the classic checks send both failure routes through the gutter, outside the cards and standalone delivery steps', async () => {
@@ -1766,9 +2014,14 @@ test('workflow client: whether Simplify runs and who decides: the workspace\'s f
   await editing.flush();
   for (; seen < editing.requests.length; seen += 1) {
     const request = editing.requests[seen]!;
-    const { content, change } = request.method === 'GET' ? {} as { content?: string; change?: unknown } : JSON.parse(request.body!) as { content: string; change?: unknown };
-    request.respond(200, content === undefined ? { content: null, sha256: null }
-      : { ok: true, result: { valid: true, projection: change === undefined ? nobody : await classic('app', {}, lines(true)), ...(change === undefined ? {} : { content: `${content}steps:\n  simplify:\n    enabled: true\n` }) } });
+    if (request.method === 'GET') {
+      request.respond(200, fileOf(null, nobody));
+    } else {
+      const { content, change } = JSON.parse(request.body!) as { content: string; change?: unknown };
+      assert.deepEqual([content, change], [STARTER, { at: 'steps.simplify.enabled', value: true }]);
+      const changed = `${content}steps:\n  simplify:\n    enabled: true\n`;
+      request.respond(200, { ok: true, result: { ...passes(changed, await classic('app', {}, lines(true))), content: changed } });
+    }
     await editing.flush();
   }
   assert.deepEqual(root(editing).querySelectorAll('.fm-bar .fm-changes li').map((node) => node.textContent), ['Simplify, Enabled: off · the factory\'s own → on · set for this workspace']);
@@ -1790,13 +2043,13 @@ test('workflow client: the rail shows a draft\'s switches, who checks and the ro
     for (; seen < page.requests.length; seen += 1) {
       const request = page.requests[seen]!;
       if (request.method === 'GET') {
-        request.respond(200, { content: null, sha256: null });
+        request.respond(200, { content: null, sha256: null, starter: STARTER, check: { valid: true, projection: await classic('app', env), places: workflowPlaces(STARTER) } });
       } else {
         const { content, change } = JSON.parse(request.body!) as { content: string; change?: { at: string; value: WorkflowValue | null } };
         const changed = change === undefined ? { content } : changeWorkflowText(content, change.at, change.value);
         assert.ok('content' in changed);
         const projection = await classic('app', env, changed.content.split('\n').slice(2, -1));
-        request.respond(200, { ok: true, result: { valid: true, projection, ...(change === undefined ? {} : { content: changed.content }) } });
+        request.respond(200, { ok: true, result: { valid: true, projection, places: workflowPlaces(changed.content), ...(change === undefined ? {} : { content: changed.content }) } });
       }
       await page.flush();
     }
@@ -1830,23 +2083,38 @@ test('workflow client: a workflow without planning has no Planning band and no S
   assert.equal(root(page).querySelector('.wp-gate'), null);
 });
 
-// ---------- SF-404: the overlay's editor (workflow-editor.js) ----------
+// ---------- SF-404: the workspace's file as text (workflow-editor.js, workflow-yaml.js) ----------
 
 const STARTER = 'schema_version: 1\nextends: classic\n';
 const DIGEST = 'a'.repeat(64);
-const PREVIEW_PENDING = 'The workflow preview appears once the draft passes its checks.';
 const editable = (selection: unknown = appSelection()) => ({ workspaces: ['app', 'web'], selection, can_edit_overlay: true });
 const overlayReads = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === `api/workspaces/${workspace}/workflow-overlay`);
 const checksOf = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/workspaces/${workspace}/workflow-overlay/validate`);
 const savesOf = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/workspaces/${workspace}/workflow-overlay`);
 const source = (page: Page): FakeElement => root(page).querySelector('textarea')!;
-const status = (page: Page): string => root(page).querySelector('.we-status')!.textContent;
-const diffRows = (page: Page): string[] => root(page).querySelectorAll('.we-diff .r').map((row) => `${row.className === 'r' ? ' ' : row.className === 'r add' ? '+' : '-'}${row.querySelector('.c')!.textContent}`);
-// The three parts the draft's projection fills: the rail, the details panel and the YAML pane.
-const panes = (page: Page) => [root(page).querySelector('.wp-railcard'), root(page).querySelector('.wf-inspector'), root(page).querySelector('.wf-def')];
-const previewText = (page: Page): string => root(page).querySelector('.we-panes')!.textContent;
-const valid = (projection: unknown = appSelection()) => ({ ok: true, result: { valid: true, projection } });
+const status = (page: Page): string | undefined => root(page).querySelector('.fm-bar .fm-status')?.textContent;
+// The panel's title, or what stands there without one.
+const panel = (page: Page): string => (inspector(page).querySelector('h3') ?? inspector(page)).textContent;
+// The lines of the layer behind the text with a mark: the cursor's, and an error's with its message.
+const layerMarks = (page: Page): string[] => root(page).querySelectorAll('.wy-layer li').flatMap((line) => [
+  ...(line.classList.contains('cur') ? [`cursor ${line.dataset.line}`] : []), ...(line.classList.contains('err') ? [`error ${line.dataset.line}: ${line.querySelector('.wy-message')!.textContent}`] : []),
+]);
+const foldOf = (page: Page, name: string): FakeElement => root(page).querySelectorAll('details.wy-fold').find((node) => node.dataset.fold === name)!;
+function openFold(page: Page, name: string): FakeElement {
+  const fold = foldOf(page, name);
+  fold.open = true;
+  fold.dispatch('toggle');
+  return fold;
+}
+const diffRows = (page: Page): string[] => foldOf(page, 'lines').querySelectorAll('.r').map((row) => `${row.className === 'r' ? ' ' : row.className === 'r add' ? '+' : '-'}${row.querySelector('.c')!.textContent}`);
+const passes = (text: string, projection: unknown = appSelection()) => ({ valid: true, projection, places: workflowPlaces(text) });
+// The answer to a check: the projection the server gives for its text, or its refusal.
+const checked = (request: FetchRequest, projection: unknown = appSelection()): void =>
+  request.respond(200, { ok: true, result: passes((JSON.parse(request.body!) as { content: string }).content, projection) });
 const refused = (message: string, at: { line?: number; column?: number } = {}) => ({ ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message, ...at } } });
+// The file's read as it is answered, with its check; no file: with the text it starts from.
+const fileOf = (content: string | null, projection: unknown = appSelection()) =>
+  ({ content, sha256: content === null ? null : DIGEST, ...(content === null ? { starter: STARTER } : {}), check: passes(content ?? STARTER, projection) });
 
 async function typeInto(page: Page, text: string): Promise<void> {
   const area = source(page);
@@ -1854,63 +2122,80 @@ async function typeInto(page: Page, text: string): Promise<void> {
   area.dispatch('input');
   await page.flush();
 }
+// Typed, and its check answered.
+async function typeChecked(page: Page, text: string, workspace = 'app'): Promise<void> {
+  await typeInto(page, text);
+  page.tick(300);
+  await page.flush();
+  checked(checksOf(page, workspace).at(-1)!, workspace === 'web' ? webSelection() : appSelection());
+  await page.flush();
+}
+async function press(page: Page, name: string): Promise<void> {
+  control(page, name)!.click();
+  await page.flush();
+}
 
-// The Workflow page with can_edit_overlay, Edit pressed and the overlay's read answered.
-async function openEditor(content: string | null = null, sha256: string | null = null, selection: unknown = appSelection()): Promise<Page> {
+// The Workflow page with can_edit_overlay, YAML pressed and the file's read answered.
+async function openText(content: string | null = null, selection: unknown = appSelection()): Promise<Page> {
   const page = await openPage('#workflow');
   reads(page).at(-1)!.respond(200, editable(selection));
   await page.flush();
-  control(page, 'edit')!.click();
-  await page.flush();
-  overlayReads(page).at(-1)!.respond(200, { content, sha256 });
+  await pickView(page, 'yaml');
+  overlayReads(page).at(-1)!.respond(200, fileOf(content, selection));
   await page.flush();
   return page;
 }
 
-test('workflow editor: Edit shows only with can_edit_overlay, for a valid and a diagnostic selection; it is a button the keyboard reaches; the read starts from the starter without a file, diffed against nothing, the focus in the source', async () => {
-  const off = await openWorkflow();
-  assert.equal(control(off, 'edit'), undefined, 'no Edit without can_edit_overlay');
-  const invalid = await openPage('#workflow');
-  reads(invalid).at(-1)!.respond(200, editable({ workspace: 'app', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks.', file: 'workflows/app.yaml', line: 3, column: 1, problems: 1 } }));
-  await invalid.flush();
-  assert.equal(control(invalid, 'edit')?.tagName, 'BUTTON');
-
+test('workflow text: with can_edit_overlay YAML shows the workspace\'s file, read with its check once the view opens: one field over its numbered lines, the folds closed under it, the focus on the button; without a file the text it starts from, which is no change; a read that fails says so and Retry reads again', async () => {
   const page = await openPage('#workflow');
   reads(page).at(-1)!.respond(200, editable());
   await page.flush();
-  const edit = control(page, 'edit')!;
-  assert.deepEqual([edit.tagName, edit.getAttribute('type'), edit.getAttribute('title')], ['BUTTON', 'button', 'Edit workflows/app.yaml, the workspace\'s overlay']);
-  edit.focus();
-  edit.click();
+  await pickView(page, 'yaml');
+  assert.deepEqual([overlayReads(page).length, reads(page).length, viewShown(page), lede(page)], [1, 1, 'yaml', 'The same settings as text. A change here shows in the steps, and a change there is written here.']);
+  assert.equal(body(page).textContent, 'Reading the workflow file…');
+  overlayReads(page)[0]!.respond(500, '');
   await page.flush();
-  assert.deepEqual(overlayReads(page).length, 1);
-  assert.match(body(page).textContent, /Reading the workflow file…/);
-  overlayReads(page)[0]!.respond(200, { content: null, sha256: null });
+  assert.equal(body(page).textContent, 'The workflow file could not be read (api/workspaces/app/workflow-overlay: HTTP 500).Retry');
+  await press(page, 'retry');
+  assert.deepEqual([overlayReads(page).length, body(page).textContent], [2, 'Reading the workflow file…']);
+  // The focus waits on Back while the file is read, then goes to the text.
+  assert.equal(page.document.activeElement?.dataset.wf, 'back');
+  overlayReads(page)[1]!.respond(200, fileOf(null));
   await page.flush();
-  // The starter, diffed against nothing; the focus in the source, which its label names.
-  assert.equal(source(page).value, STARTER);
   assert.equal(page.document.activeElement, source(page));
-  assert.equal(root(page).querySelector('label')!.getAttribute('for'), source(page).id);
-  assert.deepEqual(diffRows(page).filter((row) => row !== ' '), ['+schema_version: 1', '+extends: classic']);
-  assert.match(root(page).querySelector('.jhead .t2')!.textContent, /^app · editing workflows\/app\.yaml · no saved file yet$/);
-  // Checked at once: the preview pending, Save off, until the answer.
-  assert.deepEqual(checksOf(page).map((request) => JSON.parse(request.body!)), [{ content: STARTER }]);
-  assert.deepEqual([panes(page), previewText(page)], [[null, null, null], PREVIEW_PENDING]);
-  assert.equal(control(page, 'save')!.disabled, true);
-  assert.match(status(page), /^Checking the draft…$/);
-  assert.equal(root(page).querySelector('.we-status')!.getAttribute('role'), 'status');
-  checksOf(page)[0]!.respond(200, valid());
-  await page.flush();
-  // The validated preview: the same rail as the page's.
-  assert.deepEqual(railKeys(page), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
-  assert.equal(root(page).querySelector('.we-panes .wp-railcard')!.getAttribute('aria-label'), 'How a ticket reaches main');
-  // A starter without a file can be saved; the buttons are buttons.
-  assert.equal(control(page, 'save')!.disabled, false);
-  assert.deepEqual(['save', 'reload', 'cancel'].map((name) => control(page, name)!.tagName), ['BUTTON', 'BUTTON', 'BUTTON']);
-  assert.equal(page.document.activeElement, source(page), 'the check\'s answer leaves the focus in the source');
+  // The text to start from, named and explained; nothing to save, nothing checked again.
+  const file = root(page).querySelector('.wy-file')!;
+  assert.deepEqual([file.querySelector('h3')!.textContent, file.querySelector('.wy-holds')!.textContent, source(page).value], ['workflows/app.yaml', 'app has no file of its own yet. Save writes this one.', STARTER]);
+  assert.deepEqual([checksOf(page), root(page).querySelector('.fm-bar'), control(page, 'save'), root(page).querySelector('.wf-who')], [[], null, undefined, null]);
+  // One field, named, without the browser's help; its lines behind it for the eye alone.
+  const area = source(page);
+  assert.deepEqual([area.getAttribute('aria-label'), area.getAttribute('spellcheck'), area.getAttribute('autocomplete'), area.getAttribute('autocapitalize'), area.getAttribute('translate'), area.getAttribute('aria-invalid'), area.getAttribute('aria-describedby')], ['workflows/app.yaml', 'false', 'off', 'off', 'no', 'false', null]);
+  const layer = root(page).querySelector('.wy-layer')!;
+  assert.equal(root(page).querySelector('.wy-behind')!.getAttribute('aria-hidden'), 'true');
+  assert.deepEqual(layer.querySelectorAll('li').map((line) => [line.querySelector('.ln')!.textContent, line.querySelector('.wf-yk')?.textContent, line.querySelector('code')!.textContent]), [['1', 'schema_version', 'schema_version: 1'], ['2', 'extends', 'extends: classic'], ['3', undefined, '']]);
+  // No line of a step: the cursor at the top, and the panel says what that is.
+  assert.deepEqual([layerMarks(page), inspector(page).textContent, control(page, 'close')], [['cursor 1'], 'This lineIt belongs to no step. On a line of a step its values show here, and you can change them. A step that this file does not name yet is changed in Steps.', undefined]);
+  // The folds after the text and the panel, closed; no changed lines yet.
+  assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.dataset.fold ?? node.className), ['wf-main', 'lines', 'whole']);
+  assert.deepEqual([foldOf(page, 'lines').hidden, foldOf(page, 'whole').hidden, foldOf(page, 'whole').open, foldOf(page, 'whole').querySelector('.wf-yaml')], [true, false, false, null]);
+  assert.deepEqual(openFold(page, 'whole').querySelectorAll('.wf-yaml li').length, 24);
+
+  // From the button the focus stays there; the file with its own sentence, the cursor at the first step's line.
+  const saved = `${STARTER}steps:\n  tests: {command: tests}\n`;
+  const there = await openText(saved);
+  assert.equal(there.document.activeElement, control(there, 'yaml'));
+  assert.deepEqual([root(there).querySelector('.wy-holds')!.textContent, layerMarks(there), panel(there)], ['Only what app sets apart. Everything else comes from what this file extends.', ['cursor 4'], 'Tests']);
+  // The chosen step's lines of the whole workflow are marked.
+  openFold(there, 'whole');
+  assert.deepEqual(marked(there), ['  - id: tests', '    executor: claude', '    action: tests']);
+  // Steps and back without a change: the file is read again, for it may have another text by now.
+  await pickView(there, 'steps');
+  assert.deepEqual([root(there).querySelector('textarea'), railKeys(there).length, detailsTitle(there)], [null, 7, 'Tests']);
+  await pickView(there, 'yaml');
+  assert.deepEqual([overlayReads(there).length, reads(there).length, checksOf(there)], [2, 1, []]);
 });
 
-test('workflow editor: the draft is drawn with the Codex values of the page\'s last answer, on the rail and in the details; without codex_defaults it says the default', async () => {
+test('workflow text: the draft is drawn with the Codex values of the page\'s last answer, on the rail and in the details; without codex_defaults it says the default', async () => {
   const draft = await classic('app', { SF_MODEL: '' });
   for (const [codex, line, row] of [
     [codexOf('gpt-6.3-astra', 'high', 'work'), ['Model|gpt-6.3-astra', 'Effort|high'], 'gpt-6.3-astra (Codex\'s config.toml, profile work; SF_CODEX_MODEL is not set)'],
@@ -1919,288 +2204,546 @@ test('workflow editor: the draft is drawn with the Codex values of the page\'s l
     const page = await openPage('#workflow');
     reads(page).at(-1)!.respond(200, { ...editable(), ...(codex === undefined ? {} : { codex_defaults: codex }) });
     await page.flush();
-    control(page, 'edit')!.click();
+    await pickView(page, 'yaml');
+    overlayReads(page).at(-1)!.respond(200, fileOf(null));
     await page.flush();
-    overlayReads(page).at(-1)!.respond(200, { content: null, sha256: null });
+    // The draft's projection, another one than the page's.
+    await typeInto(page, `${STARTER}steps:\n  codex_gate: {enabled: true}\n`);
+    page.tick(300);
     await page.flush();
-    checksOf(page)[0]!.respond(200, valid(draft));
+    checked(checksOf(page)[0]!, draft);
     await page.flush();
-    assert.deepEqual(pairs(cardOf(page, 'Codex gate')), line);
-    stepButton(page, 'codex_gate').click();
-    assert.equal(settingRows(page).Model, row);
+    source(page).setSelectionRange(STARTER.length + 10, STARTER.length + 10);
+    source(page).dispatch('keyup');
+    assert.deepEqual([panel(page), settingRows(page).Model], ['Codex gate', row]);
+    await pickView(page, 'steps');
+    assert.deepEqual([pairs(cardOf(page, 'Codex gate')), detailsTitle(page), settingRows(page).Model], [line.map((pair) => `${pair}|not saved`), 'Codex gate', row]);
   }
 });
 
-test('workflow editor: the source and the diff are set as text, never as markup', async () => {
+test('workflow text: the text, its lines, an error and the changed lines are set as text, never as markup', async () => {
   const saved = `${STARTER}# <b>bold</b> &amp; <img src=x onerror=alert(1)>\n`;
-  const page = await openEditor(saved, DIGEST);
+  const page = await openText(saved);
   assert.equal(source(page).value, saved);
+  openFold(page, 'whole');
   await typeInto(page, `${saved}# <script>alert(2)</script>\n`);
+  openFold(page, 'lines');
   assert.deepEqual(diffRows(page).filter((row) => row.startsWith('+')), ['+# <script>alert(2)</script>']);
   assert.ok(diffRows(page).includes(' # <b>bold</b> &amp; <img src=x onerror=alert(1)>'));
-  assert.deepEqual([root(page).querySelectorAll('b').length, root(page).querySelectorAll('img').length, root(page).querySelectorAll('script').length], [0, 0, 0]);
-  checksOf(page)[0]!.respond(200, refused('Unknown field <i>x</i>.', { line: 3, column: 1 }));
+  assert.equal(root(page).querySelectorAll('.wy-layer li')[2]!.querySelector('code')!.textContent, '# <b>bold</b> &amp; <img src=x onerror=alert(1)>');
   page.tick(300);
   await page.flush();
-  checksOf(page)[1]!.respond(200, refused('Unknown field <i>x</i>.', { line: 3, column: 1 }));
+  checksOf(page)[0]!.respond(200, refused('Unknown field <i>x</i>.', { line: 3, column: 1 }));
   await page.flush();
-  assert.equal(status(page), 'The draft does not pass its checks (line 3, column 1): Unknown field <i>x</i>.');
-  assert.equal(root(page).querySelectorAll('i').length, 0);
+  assert.equal(status(page), 'workflows/app.yaml, line 3: Unknown field <i>x</i>.');
+  assert.deepEqual([panel(page), inspector(page).querySelector('.err-text')!.textContent, layerMarks(page)[0]], ['Error on line 3', 'Unknown field <i>x</i>.', 'error 3: Unknown field <i>x</i>.']);
+  assert.deepEqual(['b', 'i', 'img', 'script'].map((name) => root(page).querySelectorAll(name).length), [0, 0, 0, 0]);
 });
 
-test('workflow editor: an edit clears the preview and turns Save off until its check, sent 300 ms after the last edit; one projection fills the rail, the details and the YAML; answers to an older draft (stale), another workspace or an older editor are dropped', async () => {
-  const page = await openEditor(STARTER, DIGEST);
-  checksOf(page)[0]!.respond(200, valid());
-  await page.flush();
-  assert.equal(control(page, 'save')!.disabled, true, 'nothing to save in an unchanged file');
-  await typeInto(page, `${STARTER}# a\n`);
-  assert.deepEqual([panes(page), previewText(page)], [[null, null, null], PREVIEW_PENDING]);
-  assert.equal(control(page, 'save')!.disabled, true);
-  assert.equal(page.document.activeElement, source(page));
-  await typeInto(page, `${STARTER}# ab\n`);
+test('workflow text: a text is checked 300 ms after the last edit, the panel as it was until the answer; one projection fills the panel, the whole workflow and the steps; an error marks its line and stands in the panel; answers to an older text, another workspace or a view left since are dropped', async () => {
+  const saved = `${STARTER}steps:\n  tests: {command: tests}\n  lint: {command: lint}\n`;
+  const page = await openText(saved);
+  source(page).focus();
+  assert.equal(root(page).querySelector('.fm-bar'), null, 'nothing to save in an unchanged file');
+  const field = source(page);
+  await typeInto(page, `${saved}# a\n`);
+  // The panel of before, and the line of the cursor right away.
+  source(page).setSelectionRange(STARTER.length + 8, STARTER.length + 8);
+  page.document.dispatch('selectionchange');
+  assert.deepEqual([status(page), panel(page), layerMarks(page)], ['Checking the draft…', 'Tests', ['cursor 4']]);
+  assert.deepEqual([page.document.activeElement === field, source(page) === field], [true, true]);
+  await typeInto(page, `${saved}# ab\n`);
   // One timer per quiet time: the first edit's was cleared.
   assert.deepEqual(page.timers.filter((timer) => timer.ms === 300).map((timer) => timer.cleared), [true, false]);
   assert.equal(page.tick(300), 1);
   await page.flush();
-  assert.deepEqual(checksOf(page).map((request) => JSON.parse(request.body!).content), [STARTER, `${STARTER}# ab\n`]);
+  assert.deepEqual(checksOf(page).map((request) => JSON.parse(request.body!)), [{ content: `${saved}# ab\n` }]);
   // An edit while the check runs: its answer is stale and dropped.
-  await typeInto(page, `${STARTER}# abc\n`);
-  checksOf(page)[1]!.respond(200, valid(webSelection()));
+  await typeInto(page, `${saved}# abc\n`);
+  checked(checksOf(page)[0]!, webSelection());
   await page.flush();
-  assert.deepEqual([panes(page), previewText(page)], [[null, null, null], PREVIEW_PENDING]);
+  assert.equal(status(page), 'Checking the draft…');
   page.tick(300);
   await page.flush();
-  // A refusal: no preview, Save off, the message and its place.
-  checksOf(page)[2]!.respond(200, refused('Expected boolean.', { line: 5, column: 5 }));
+  // A refusal: its line marked with the message, the panel of it, the field said to be invalid.
+  checksOf(page)[1]!.respond(200, refused('Expected boolean.', { line: 4, column: 5 }));
   await page.flush();
-  assert.deepEqual([panes(page), previewText(page), control(page, 'save')!.disabled, status(page)], [[null, null, null], PREVIEW_PENDING, true, 'The draft does not pass its checks (line 5, column 5): Expected boolean.']);
-  await typeInto(page, `${STARTER}# abcd\n`);
+  assert.deepEqual(layerMarks(page), ['error 4: Expected boolean.', 'cursor 7']);
+  assert.deepEqual([...(inspector(page).children as FakeElement[]).map((node) => node.textContent)], ['Error on line 4', 'Expected boolean.', 'The values show here again once it is repaired.']);
+  assert.deepEqual([field.getAttribute('aria-invalid'), field.getAttribute('aria-describedby'), inspector(page).id], ['true', 'wy-panel', 'wy-panel']);
+  assert.deepEqual([status(page), control(page, 'save')!.disabled, control(page, 'line')!.textContent], ['workflows/app.yaml, line 4: Expected boolean.', false, 'Go to line 4']);
+  // The error stays while the next text is checked; its line's mark goes, since the text is another one.
+  await typeInto(page, `${saved}# abcd\n`);
+  assert.deepEqual([panel(page), layerMarks(page)], ['Error on line 4', ['cursor 7']]);
   page.tick(300);
   await page.flush();
-  // A floor refusal has no place.
-  checksOf(page)[3]!.respond(200, refused('Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.'));
+  // An error without a line in this file, as a floor's refusal: no mark and no button.
+  const floor = 'Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.';
+  checksOf(page)[2]!.respond(200, refused(floor));
   await page.flush();
-  assert.equal(status(page), 'The draft does not pass its checks: Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.');
-  await typeInto(page, `${STARTER}# abcde\n`);
+  assert.deepEqual([status(page), panel(page), layerMarks(page), control(page, 'line')], [floor, 'Error', ['cursor 7'], undefined]);
+  await typeChecked(page, `${saved}# abcde\n`);
+  assert.deepEqual([status(page), field.getAttribute('aria-invalid'), field.getAttribute('aria-describedby')], ['The draft passes its checks; it is not saved yet.', 'false', null]);
+  // The panel of the cursor's line, the lines of that step in the whole workflow, and the steps from the one projection.
+  openFold(page, 'whole');
+  field.setSelectionRange(saved.length - 3, saved.length - 3);
+  page.document.dispatch('selectionchange');
+  assert.deepEqual([detailsTitle(page), marked(page)], ['Lint', ['  - id: lint', '    executor: claude', '    action: lint']]);
+  await pickView(page, 'steps');
+  assert.deepEqual([detailsTitle(page), root(page).querySelectorAll('button[aria-pressed="true"][data-wfstep]').map((node) => node.dataset.wfstep)], ['Lint', ['lint']]);
+  await pickView(page, 'yaml');
+  assert.deepEqual([source(page).value, checksOf(page).length, overlayReads(page).length, detailsTitle(page)], [`${saved}# abcde\n`, 4, 1, 'Lint']);
+  // A failed check: its reason; Save asks for a new one.
+  await typeInto(page, `${saved}# x\n`);
   page.tick(300);
   await page.flush();
-  checksOf(page)[4]!.respond(200, valid());
+  checksOf(page)[4]!.fail();
   await page.flush();
-  // The rail, the details and the YAML of the one projection, the selection shared.
-  assert.equal(control(page, 'save')!.disabled, false);
-  stepButton(page, 'tests').click();
-  control(page, 'yaml')!.click();
-  assert.deepEqual([detailsTitle(page), marked(page)], ['Tests', ['  - id: tests', '    executor: claude', '    action: tests']]);
-  stepButton(page, 'lint').click();
-  assert.deepEqual([detailsTitle(page), marked(page)[0], root(page).querySelectorAll('button[aria-pressed="true"][data-wfstep]').map((node) => node.dataset.wfstep)], ['Lint', '  - id: lint', ['lint']]);
-  // A failed check: its reason, the preview pending.
-  await typeInto(page, `${STARTER}# x\n`);
-  page.tick(300);
-  await page.flush();
-  checksOf(page)[5]!.fail();
-  await page.flush();
-  assert.match(status(page), /^The draft could not be checked \(Failed to fetch\)\.$/);
-  assert.deepEqual([panes(page), previewText(page)], [[null, null, null], PREVIEW_PENDING]);
+  assert.equal(status(page), 'The draft could not be checked (Failed to fetch).');
+  assert.deepEqual([control(page, 'save')!.disabled, panel(page)], [false, 'Lint']);
 
   // Another workspace chosen while app's check runs: app's answer is dropped there.
-  page.tick(300);
-  await typeInto(page, `${STARTER}# y\n`);
+  await typeInto(page, `${saved}# y\n`);
   page.tick(300);
   await page.flush();
   const pending = checksOf(page).at(-1)!;
-  const pick = control(page, 'workspace')!;
-  pick.value = 'web';
-  pick.dispatch('change');
-  await page.flush();
-  overlayReads(page, 'web')[0]!.respond(200, { content: null, sha256: null });
-  await page.flush();
-  pending.respond(200, valid());
-  await page.flush();
-  assert.deepEqual([source(page).value, panes(page)], [STARTER, [null, null, null]]);
-  // An older editor's answer: Cancel, Edit again, then the old check answers.
-  const oldCheck = checksOf(page, 'web')[0]!;
-  control(page, 'cancel')!.click();
-  await page.flush();
+  await pickEntry(page, 'web');
   reads(page).at(-1)!.respond(200, editable(webSelection()));
   await page.flush();
-  control(page, 'edit')!.click();
+  overlayReads(page, 'web')[0]!.respond(200, fileOf(null, webSelection()));
   await page.flush();
-  overlayReads(page, 'web')[1]!.respond(200, { content: null, sha256: null });
+  pending.respond(200, refused('Expected boolean.', { line: 1, column: 1 }));
   await page.flush();
-  oldCheck.respond(200, valid(appSelection()));
+  assert.deepEqual([source(page).value, layerMarks(page), panel(page), root(page).querySelector('.fm-bar')], [STARTER, ['cursor 1'], 'This line', null]);
+  // The view left and opened again while web's text is checked: the answer to the older one is dropped.
+  await typeInto(page, `${STARTER}# z\n`);
+  page.tick(300);
   await page.flush();
-  assert.deepEqual(panes(page), [null, null, null]);
-  checksOf(page, 'web')[1]!.respond(200, valid(webSelection()));
+  const oldCheck = checksOf(page, 'web')[0]!;
+  root(page).querySelector('[data-back]')!.click();
   await page.flush();
+  await openFromSettings(page);
+  reads(page).at(-1)!.respond(200, editable(webSelection()));
+  await page.flush();
+  await pickView(page, 'yaml');
+  oldCheck.respond(200, refused('Expected boolean.', { line: 1, column: 1 }));
+  await page.flush();
+  assert.deepEqual([layerMarks(page), panel(page), status(page)], [['cursor 1'], 'This line', 'Checking the draft…']);
+  checked(checksOf(page, 'web')[1]!, webSelection());
+  await page.flush();
+  assert.equal(status(page), 'The draft passes its checks; it is not saved yet.');
+  await pickView(page, 'steps');
   assert.deepEqual(railKeys(page), ['build', 'ship']);
 });
 
-test('workflow editor: each workspace keeps its draft in memory; the picker switches the draft shown, reading only a workspace without one', async () => {
-  const page = await openEditor(STARTER, DIGEST);
+test('workflow text: each workspace keeps its draft in memory, marked in the list where it does not show; the list switches the text shown, reading only a workspace without unsaved changes; the page left and opened again shows it in both views', async () => {
+  const page = await openText(STARTER);
   await typeInto(page, `${STARTER}# app draft\n`);
-  const pick = control(page, 'workspace')!;
-  pick.value = 'web';
-  pick.dispatch('change');
+  await pickEntry(page, 'web');
+  assert.deepEqual(root(page).querySelectorAll('.dg-pick option').map((option) => option.textContent), ['All workspaces', 'app · not saved', 'web']);
+  reads(page).at(-1)!.respond(200, editable(webSelection()));
   await page.flush();
   assert.equal(overlayReads(page, 'web').length, 1);
-  overlayReads(page, 'web')[0]!.respond(200, { content: `${STARTER}# web saved\n`, sha256: DIGEST });
+  overlayReads(page, 'web')[0]!.respond(200, fileOf(`${STARTER}# web saved\n`, webSelection()));
   await page.flush();
   assert.equal(source(page).value, `${STARTER}# web saved\n`);
   await typeInto(page, `${STARTER}# web draft\n`);
-  const back = control(page, 'workspace')!;
-  back.value = 'app';
-  back.dispatch('change');
+  await pickEntry(page, 'app');
+  reads(page).at(-1)!.respond(200, editable());
   await page.flush();
-  assert.deepEqual([overlayReads(page, 'app').length, source(page).value], [1, `${STARTER}# app draft\n`]);
-  assert.match(root(page).querySelector('.jhead .t2')!.textContent, /^app · editing workflows\/app\.yaml · unsaved changes$/);
-  // The page left and opened again: Edit shows the draft kept, checked again.
+  assert.deepEqual([overlayReads(page, 'app').length, source(page).value, JSON.parse(checksOf(page).at(-1)!.body!).content], [1, `${STARTER}# app draft\n`, `${STARTER}# app draft\n`]);
+  assert.equal(root(page).querySelector('.fm-title')!.textContent, 'Unsaved changes in workflows/app.yaml');
+  // The page left and opened again: Steps, the draft kept and checked again.
   root(page).querySelector('[data-back]')!.click();
   await page.flush();
   await openFromSettings(page);
   reads(page).at(-1)!.respond(200, editable());
   await page.flush();
-  control(page, 'edit')!.click();
+  assert.deepEqual([viewShown(page), status(page), JSON.parse(checksOf(page).at(-1)!.body!).content], ['steps', 'Checking the draft…', `${STARTER}# app draft\n`]);
+  await pickView(page, 'yaml');
+  assert.deepEqual([overlayReads(page, 'app').length, source(page).value], [1, `${STARTER}# app draft\n`]);
+  checked(checksOf(page).at(-1)!);
   await page.flush();
-  assert.deepEqual([overlayReads(page, 'app').length, source(page).value, JSON.parse(checksOf(page).at(-1)!.body!).content], [1, `${STARTER}# app draft\n`, `${STARTER}# app draft\n`]);
+  assert.equal(status(page), 'The draft passes its checks; it is not saved yet.');
 });
 
-test('workflow editor: Save sends the text over the digest read and adopts the text, the new digest and the projection it answers; a conflict keeps the draft and offers Reload; an answer that does not arrive leaves Save off until Reload', async () => {
-  const page = await openEditor(STARTER, DIGEST);
-  checksOf(page)[0]!.respond(200, valid());
+const CHANGED = { ok: false, error: { code: 'overlay_changed', message: 'The workflow file changed since it was read: Reload it.' } };
+// Reload confirmed by its second click, then the page and the file read, which has that text now.
+async function reload(page: Page, content: string): Promise<void> {
+  await press(page, 'reload');
+  await press(page, 'reload');
+  reads(page).at(-1)!.respond(200, editable());
+  await page.flush();
+  overlayReads(page).at(-1)!.respond(200, fileOf(content));
+  await page.flush();
+}
+
+test('workflow text: Save sends the text over the digest read and adopts the text, the new digest and the projection it answers; a conflict keeps the draft and offers Reload; an answer that does not arrive leaves Save off until Reload', async () => {
+  const page = await openText(STARTER);
   const draft = `${STARTER}steps:\n  simplify: {enabled: false}\n`;
-  await typeInto(page, draft);
-  page.tick(300);
-  await page.flush();
-  checksOf(page)[1]!.respond(200, valid());
-  await page.flush();
-  control(page, 'save')!.click();
-  await page.flush();
+  await typeChecked(page, draft);
+  await press(page, 'save');
   assert.deepEqual(savesOf(page).map((request) => JSON.parse(request.body!)), [{ content: draft, sha256: DIGEST }]);
   assert.deepEqual([control(page, 'save')!.disabled, control(page, 'save')!.textContent, status(page)], [true, 'Saving…', 'Saving…']);
-  // While the Save is unresolved, Reload and Cancel can neither drop the draft nor read the file
-  // again: both are off, and a click does nothing.
-  assert.deepEqual([control(page, 'reload')!.disabled, control(page, 'cancel')!.disabled], [true, true]);
-  for (const name of ['reload', 'reload', 'cancel', 'cancel']) {
-    control(page, name)!.click();
-    await page.flush();
-  }
+  // While the Save is unresolved nothing can drop the draft: "Undo all" is off, and a click does nothing.
+  assert.deepEqual([control(page, 'undo')!.disabled, control(page, 'reload')], [true, undefined]);
+  await press(page, 'undo');
   assert.deepEqual([overlayReads(page).length, source(page).value, reads(page).length], [1, draft, 1]);
   const next = 'b'.repeat(64);
   savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: next, projection: webSelection() } });
   await page.flush();
-  assert.deepEqual([control(page, 'reload')!.disabled, control(page, 'cancel')!.disabled], [false, false]);
-  assert.deepEqual([status(page), railKeys(page), diffRows(page)], ['Saved workflows/app.yaml.', ['build', 'ship'], []]);
-  assert.equal(root(page).querySelector('.we-diff')!.textContent, 'No difference.');
-  assert.equal(control(page, 'save')!.disabled, true, 'nothing left to save');
-  assert.equal(page.requests.filter((request) => request.path.startsWith('api/workflows')).length, 1, 'Save reads no other page data');
+  assert.deepEqual([status(page), control(page, 'save'), source(page).value, foldOf(page, 'lines').hidden], ['Saved workflows/app.yaml.', undefined, draft, true]);
+  assert.equal(root(page).querySelector('.wy-holds')!.textContent, 'Only what app sets apart. Everything else comes from what this file extends.');
+  assert.deepEqual([reads(page).length, overlayReads(page).length, checksOf(page).length], [1, 1, 1], 'Save reads nothing again');
+  // The projection the Save answered is what the whole workflow shows, and the steps.
+  assert.ok(openFold(page, 'whole').textContent.includes('- id: ship'));
 
-  // A conflict: the draft kept, the refusal shown, Reload offered.
-  await typeInto(page, `${draft}# mine\n`);
-  page.tick(300);
-  await page.flush();
-  checksOf(page).at(-1)!.respond(200, valid());
-  await page.flush();
-  control(page, 'save')!.click();
-  await page.flush();
+  // A conflict: the draft kept, the refusal shown, Reload offered in the place of "Undo all".
+  await typeChecked(page, `${draft}# mine\n`);
+  await press(page, 'save');
   assert.equal(JSON.parse(savesOf(page)[1]!.body!).sha256, next, 'the digest Save answered');
-  savesOf(page)[1]!.respond(409, { ok: false, error: { code: 'overlay_changed', message: 'The workflow file changed since it was read: Reload it.' } });
+  savesOf(page)[1]!.respond(409, CHANGED);
   await page.flush();
   assert.equal(source(page).value, `${draft}# mine\n`);
-  assert.match(status(page), /^The file changed since it was read; your draft is kept\./);
+  assert.match(status(page)!, /^The file changed since it was read; your draft is kept\./);
   assert.match(control(page, 'reload')!.className, /primary/);
   // Save waits for Reload: a retry over the same digest would only conflict again.
-  assert.equal(control(page, 'save')!.disabled, true);
-  control(page, 'reload')!.click();
-  control(page, 'reload')!.click();
-  await page.flush();
-  overlayReads(page).at(-1)!.respond(200, { content: draft, sha256: next });
-  await page.flush();
-  await typeInto(page, `${draft}# mine\n`);
-  page.tick(300);
-  await page.flush();
-  checksOf(page).at(-1)!.respond(200, valid());
-  await page.flush();
+  assert.deepEqual([control(page, 'save')!.disabled, control(page, 'undo')], [true, undefined]);
+  await reload(page, draft);
+  assert.deepEqual([source(page).value, root(page).querySelector('.fm-bar')], [draft, null]);
+  await typeChecked(page, `${draft}# mine\n`);
   assert.equal(control(page, 'save')!.disabled, false);
-  // Another refusal: its message.
-  control(page, 'save')!.click();
-  await page.flush();
+  // Another refusal: its message; the text stays.
+  await press(page, 'save');
+  assert.equal(JSON.parse(savesOf(page)[2]!.body!).sha256, DIGEST, 'the digest Reload read');
   savesOf(page)[2]!.respond(400, { ok: false, error: { code: 'overlay_invalid', message: 'Expected boolean.' } });
   await page.flush();
-  assert.equal(status(page), 'Not saved: Expected boolean.');
+  assert.deepEqual([status(page), source(page).value], ['Not saved: Expected boolean.', `${draft}# mine\n`]);
 
   // No answer: the save may have happened; Save stays off, even after a new valid check.
-  control(page, 'save')!.click();
-  await page.flush();
+  await press(page, 'save');
   savesOf(page)[3]!.fail();
   await page.flush();
-  assert.match(status(page), /^The answer did not arrive \(Failed to fetch\): the file may or may not be saved\. Reload to read it before saving again\.$/);
+  assert.equal(status(page), 'The answer did not arrive (Failed to fetch): the file may or may not be saved. Reload to read it before saving again.');
   assert.equal(control(page, 'save')!.disabled, true);
-  await typeInto(page, `${draft}# mine again\n`);
-  page.tick(300);
-  await page.flush();
-  checksOf(page).at(-1)!.respond(200, valid());
-  await page.flush();
-  assert.equal(control(page, 'save')!.disabled, true);
-  // Reload (armed, the draft has changes) reads the file again; Save works again.
-  control(page, 'reload')!.click();
-  control(page, 'reload')!.click();
-  await page.flush();
-  overlayReads(page).at(-1)!.respond(200, { content: draft, sha256: next });
-  await page.flush();
+  await typeChecked(page, `${draft}# mine again\n`);
+  assert.deepEqual([control(page, 'save')!.disabled, control(page, 'undo'), savesOf(page).length], [true, undefined, 4]);
+  // Reload reads the file again; Save works again.
+  await reload(page, draft);
   assert.equal(source(page).value, draft);
-  await typeInto(page, `${draft}# after reload\n`);
-  page.tick(300);
-  await page.flush();
-  checksOf(page).at(-1)!.respond(200, valid());
-  await page.flush();
+  await typeChecked(page, `${draft}# after reload\n`);
   assert.equal(control(page, 'save')!.disabled, false);
 });
 
-test('workflow editor: Reload and Cancel of a draft with changes arm in place (no confirm()), a second click within ARM_MS discards it, ARM_MS later they disarm; with no change they act at once', async () => {
-  const page = await openEditor(STARTER, DIGEST);
-  checksOf(page)[0]!.respond(200, valid());
+test('workflow text: a refused Save is said until the text changes or a later check of it, on the page opened again, finds an error or has no answer, which the bar then says', async () => {
+  const sent = `${STARTER}steps:\n  simplify: {enabled: false}\n`;
+  for (const [answer, says] of [
+    [checked, 'Not saved: The disk is full.'],
+    [(check: FetchRequest) => check.respond(200, refused('Expected boolean.', { line: 4, column: 3 })), 'workflows/app.yaml, line 4: Expected boolean.'],
+    [(check: FetchRequest) => check.fail(), 'The draft could not be checked (Failed to fetch).'],
+  ] as const) {
+    const page = await openText(STARTER);
+    await typeChecked(page, sent);
+    await press(page, 'save');
+    savesOf(page)[0]!.respond(400, { ok: false, error: { code: 'overlay_unwritable', message: 'The disk is full.' } });
+    await page.flush();
+    assert.equal(status(page), 'Not saved: The disk is full.');
+    root(page).querySelector('[data-back]')!.click();
+    await page.flush();
+    await openFromSettings(page);
+    reads(page).at(-1)!.respond(200, editable());
+    await page.flush();
+    answer(checksOf(page).at(-1)!);
+    await page.flush();
+    assert.equal(status(page), says);
+    await pickView(page, 'yaml');
+    await typeChecked(page, `${sent}# more\n`);
+    assert.equal(status(page), 'The draft passes its checks; it is not saved yet.');
+  }
+});
+
+test('workflow text: Reload of a draft with changes arms in place (no confirm()), a second click within ARM_MS discards it, ARM_MS later it disarms; typed text disarms it; so also where the draft is the saved text again after a conflict', async () => {
+  const page = await openText(STARTER);
+  await typeChecked(page, `${STARTER}# change\n`);
+  await press(page, 'save');
+  savesOf(page)[0]!.respond(409, CHANGED);
   await page.flush();
-  // Clean: Reload reads again at once.
-  control(page, 'reload')!.click();
-  await page.flush();
-  assert.equal(overlayReads(page).length, 2);
-  overlayReads(page)[1]!.respond(200, { content: STARTER, sha256: DIGEST });
-  await page.flush();
-  // Dirty: the first click arms, with its title; ARM_MS later it disarms.
-  await typeInto(page, `${STARTER}# change\n`);
-  const reload = control(page, 'reload')!;
-  assert.equal(reload.getAttribute('title'), 'Discards your changes and reads the saved file again. Click twice.');
-  reload.click();
-  await page.flush();
-  assert.deepEqual([control(page, 'reload')!.textContent, /primary/.test(control(page, 'reload')!.className), overlayReads(page).length], ['Click again to discard', true, 2]);
+  // The first click arms, with its title; ARM_MS later it disarms.
+  assert.deepEqual([control(page, 'reload')!.textContent, control(page, 'reload')!.getAttribute('title')], ['Reload', 'Discards your changes and reads the saved file again. Click twice.']);
+  await press(page, 'reload');
+  assert.deepEqual([control(page, 'reload')!.textContent, overlayReads(page).length, reads(page).length, source(page).value], ['Click again to discard', 1, 1, `${STARTER}# change\n`]);
   assert.equal(page.tick(4000), 1);
   assert.equal(control(page, 'reload')!.textContent, 'Reload');
-  // Armed then clicked again: the draft is discarded and the file read.
-  control(page, 'reload')!.click();
-  control(page, 'reload')!.click();
+  // Armed, then typed into: the next click arms again.
+  await press(page, 'reload');
+  await typeChecked(page, `${STARTER}# change more\n`);
+  assert.equal(control(page, 'reload')!.textContent, 'Reload');
+  // Armed then clicked again: the draft is discarded, the page and the file read, the focus in the text.
+  await reload(page, `${STARTER}# saved\n`);
+  assert.deepEqual([source(page).value, reads(page).length, overlayReads(page).length, page.document.activeElement === source(page)], [`${STARTER}# saved\n`, 2, 2, true]);
+  // The text typed back to the one read, after another conflict: an unsaved change still, so nothing is
+  // read by itself, the browser asks, and Reload needs its second click.
+  await typeChecked(page, `${STARTER}# change\n`);
+  await press(page, 'save');
+  savesOf(page)[1]!.respond(409, CHANGED);
   await page.flush();
-  assert.equal(overlayReads(page).length, 3);
-  overlayReads(page)[2]!.respond(200, { content: `${STARTER}# saved\n`, sha256: DIGEST });
+  await typeChecked(page, `${STARTER}# saved\n`);
+  assert.deepEqual([reads(page).length, overlayReads(page).length, asksToLeave(page), control(page, 'save')!.disabled], [2, 2, true, true]);
+  assert.match(status(page)!, /^The file changed since it was read; your draft is kept\./);
+  await reload(page, `${STARTER}# theirs\n`);
+  assert.deepEqual([source(page).value, root(page).querySelector('.fm-bar'), asksToLeave(page)], [`${STARTER}# theirs\n`, null, false]);
+});
+
+test('workflow text: a Save under way while the workspace changes: its answer is its own workspace\'s, shown when that shows again; the other\'s text stays', async () => {
+  const page = await openText(STARTER);
+  await typeChecked(page, `${STARTER}# mine\n`);
+  await press(page, 'save');
+  await pickEntry(page, 'web');
+  reads(page).at(-1)!.respond(200, editable(webSelection()));
   await page.flush();
-  assert.equal(source(page).value, `${STARTER}# saved\n`);
-  // Cancel of a draft with changes arms; a second click closes the editor and drops the draft.
-  await typeInto(page, `${STARTER}# change\n`);
-  control(page, 'cancel')!.click();
+  overlayReads(page, 'web')[0]!.respond(200, fileOf(`${STARTER}# web saved\n`, webSelection()));
   await page.flush();
-  assert.deepEqual([control(page, 'cancel')!.textContent, control(page, 'cancel')!.getAttribute('title')], ['Click again to discard', 'Discards your changes and closes the editor. Click twice.']);
-  control(page, 'cancel')!.click();
+  // Another workspace's Save holds nothing up here.
+  await typeChecked(page, `${STARTER}# web draft\n`, 'web');
+  assert.deepEqual([control(page, 'save')!.disabled, status(page)], [false, 'The draft passes its checks; it is not saved yet.']);
+  savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: 'b'.repeat(64), projection: appSelection() } });
   await page.flush();
-  assert.equal(root(page).querySelector('textarea'), null);
-  // The page reads the workflow again; Edit then reads the file again (no draft kept).
+  assert.deepEqual([source(page).value, status(page), root(page).querySelectorAll('.dg-pick option').map((option) => option.textContent)], [`${STARTER}# web draft\n`, 'The draft passes its checks; it is not saved yet.', ['All workspaces', 'app', 'web']]);
+  // app again: saved, so its file is read anew.
+  await pickEntry(page, 'app');
   reads(page).at(-1)!.respond(200, editable());
   await page.flush();
-  control(page, 'edit')!.click();
+  assert.equal(overlayReads(page).length, 2);
+  overlayReads(page)[1]!.respond(200, fileOf(`${STARTER}# mine\n`));
   await page.flush();
-  assert.equal(overlayReads(page).length, 4);
-  overlayReads(page)[3]!.respond(200, { content: STARTER, sha256: DIGEST });
+  assert.deepEqual([source(page).value, root(page).querySelector('.fm-bar')], [`${STARTER}# mine\n`, null]);
+});
+
+// Ctrl+S or Cmd+S where the focus is: whether the browser's own dialog was kept away.
+async function ctrlS(page: Page, init: Record<string, unknown> = { ctrlKey: true }): Promise<boolean> {
+  const event = page.key('s', init);
   await page.flush();
-  // Clean: Cancel closes at once.
-  control(page, 'cancel')!.click();
+  return event.defaultPrevented;
+}
+
+test('workflow keys: Ctrl+S saves from the text, a field of the panel, a step of the rail and the page itself, and does nothing where there is nothing to save or Save is off, never with the browser\'s dialog; another page keeps the key', async () => {
+  const shown = { ...editable(await classic()), form: FORM };
+  const page = await openPage('#workflow');
+  reads(page).at(-1)!.respond(200, shown);
   await page.flush();
-  assert.equal(root(page).querySelector('textarea'), null);
+  // Nothing to save, in Steps and in YAML.
+  stepButton(page, 'implement').focus();
+  assert.deepEqual([await ctrlS(page), savesOf(page).length], [true, 0]);
+  await pickView(page, 'yaml');
+  assert.equal(await ctrlS(page), true);
+  const text = `${STARTER}steps:\n  implement: {effort: high}\n`;
+  overlayReads(page).at(-1)!.respond(200, fileOf(text, await classic('app', {}, text.split('\n').slice(2, -1))));
+  await page.flush();
+  source(page).focus();
+  assert.deepEqual([await ctrlS(page), savesOf(page).length, root(page).querySelector('.fm-bar')], [true, 0, null]);
+  const projection = await classic('app', {}, ['steps:', '  implement: {effort: low}']);
+  let saved = text;
+  // Unsaved changes, checked; then the key at each place saves them.
+  const places: Array<[string, () => FakeElement, Record<string, unknown>]> = [
+    ['the text', () => source(page), { ctrlKey: true }],
+    ['a field of the panel', () => control(page, 'fm:steps.implement.model:name')!, { metaKey: true }],
+    ['the list of workspaces', () => control(page, 'workspace')!, { ctrlKey: true }],
+    ['a button of the head', () => control(page, 'yaml')!, { ctrlKey: true }],
+    ['the bar', () => control(page, 'save')!, { ctrlKey: true }],
+  ];
+  for (const [index, [where, node, init]] of places.entries()) {
+    await typeInto(page, `${text}# ${index}\n`);
+    page.tick(300);
+    await page.flush();
+    checked(checksOf(page).at(-1)!, projection);
+    await page.flush();
+    const at = node();
+    at.focus();
+    assert.equal(await ctrlS(page, init), true, where);
+    assert.deepEqual([savesOf(page).length, JSON.parse(savesOf(page).at(-1)!.body!).content], [index + 1, `${text}# ${index}\n`], where);
+    // During its own Save the key does nothing more.
+    assert.deepEqual([await ctrlS(page, init), savesOf(page).length], [true, index + 1], where);
+    saved = `${text}# ${index}\n`;
+    savesOf(page).at(-1)!.respond(200, { ok: true, result: { sha256: DIGEST, projection } });
+    await page.flush();
+    assert.equal(status(page), 'Saved workflows/app.yaml.', where);
+    // The focus stays where it was, but for the bar, whose button is gone.
+    assert.equal(page.document.activeElement === (where === 'the bar' ? root(page).querySelector('.fm-bar') : node()), true, where);
+  }
+  // In Steps, from a value of the rail.
+  await typeInto(page, `${saved}# steps\n`);
+  page.tick(300);
+  await page.flush();
+  checked(checksOf(page).at(-1)!, projection);
+  await page.flush();
+  await pickView(page, 'steps');
+  valueButton(page, 'steps.implement.effort')!.focus();
+  assert.deepEqual([await ctrlS(page), savesOf(page).length], [true, places.length + 1]);
+  savesOf(page).at(-1)!.fail();
+  await page.flush();
+  // Off after a Save without an answer.
+  assert.deepEqual([control(page, 'save')!.disabled, await ctrlS(page), savesOf(page).length], [true, true, places.length + 1]);
+  // With Alt, or the letter alone: not this key; nor on another page.
+  assert.deepEqual([await ctrlS(page, { ctrlKey: true, altKey: true }), await ctrlS(page, {})], [false, false]);
+  root(page).querySelector('[data-back]')!.click();
+  await page.flush();
+  assert.deepEqual([await ctrlS(page), savesOf(page).length], [false, places.length + 1]);
+});
+
+test('workflow keys: Escape in the panel, its fields too, closes the details in Steps, back to the value that led there or to the step\'s name, and in YAML goes to the text at its line; elsewhere it does what it did', async () => {
+  const lines = ['steps:', '  implement: {effort: high}'];
+  const selection = await classic('app', {}, lines);
+  const page = await openPage('#workflow');
+  reads(page).at(-1)!.respond(200, { ...editable(selection), form: FORM });
+  await page.flush();
+  const field = (): FakeElement => control(page, 'fm:steps.implement.model:name')!;
+  // A value of the rail led into the panel; Escape from the field goes back to it.
+  valueButton(page, 'steps.implement.effort')!.click();
+  assert.equal(page.document.activeElement?.dataset.wf, 'fm:steps.implement.effort=high');
+  field().focus();
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([root(page).hidden, detailsTitle(page), page.document.activeElement?.dataset.wf, page.location.hash], [false, 'Where you act', 'rail:steps.implement.effort', '#workflow']);
+  // The step's name led there: from a button and from a field alike.
+  for (const from of [() => control(page, 'fm:steps.implement.effort=high')!, field]) {
+    stepButton(page, 'implement').click();
+    from().focus();
+    page.key('Escape');
+    await page.flush();
+    assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'implement')], ['Where you act', true]);
+  }
+  // The value of a step that was left for another one does not lead back.
+  valueButton(page, 'steps.implement.effort')!.click();
+  stepButton(page, 'commit').click();
+  control(page, 'close')!.focus();
+  page.key('Escape');
+  await page.flush();
+  assert.equal(page.document.activeElement, stepButton(page, 'commit'));
+  // On the rail with open details Escape closes them; the page stays. Then it goes to the board.
+  stepButton(page, 'implement').click();
+  stepButton(page, 'implement').focus();
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([root(page).hidden, detailsTitle(page)], [false, 'Where you act']);
+
+  // YAML: from the panel to the text at its line; from the text, a field, only out of it.
+  stepButton(page, 'implement').click();
+  await pickView(page, 'yaml');
+  overlayReads(page).at(-1)!.respond(200, fileOf(`${STARTER}${lines.join('\n')}\n`, selection));
+  await page.flush();
+  for (const from of [() => control(page, 'fm:steps.implement.effort=high')!, field]) {
+    from().focus();
+    page.key('Escape');
+    await page.flush();
+    assert.deepEqual([page.document.activeElement === source(page), source(page).selectionStart, detailsTitle(page), root(page).hidden], [true, STARTER.length + 7, 'Implement', false]);
+  }
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([root(page).hidden, source(page).value.startsWith(STARTER)], [false, true]);
+  // From the page's head, beside the text, it goes to the board.
+  control(page, 'steps')!.focus();
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([root(page).hidden, page.$('board').hidden], [true, false]);
+});
+
+// Whether the browser asks before the page is closed now.
+function asksToLeave(page: Page): boolean {
+  let prevented = false;
+  const event = page.window.dispatch('beforeunload', { preventDefault: () => { prevented = true; } });
+  assert.equal(event.returnValue, prevented ? '' : undefined);
+  return prevented;
+}
+
+test('workflow text: the browser asks before the page is closed while any workspace has unsaved changes, also one that does not show and on another page of the dashboard; not without any', async () => {
+  const page = await openText(STARTER);
+  const asks = (): boolean => asksToLeave(page);
+  assert.equal(asks(), false);
+  // From the first letter, before its check.
+  await typeInto(page, `${STARTER}# app draft\n`);
+  assert.equal(asks(), true);
+  await pickEntry(page, 'web');
+  reads(page).at(-1)!.respond(200, editable(webSelection()));
+  await page.flush();
+  overlayReads(page, 'web')[0]!.respond(200, fileOf(STARTER, webSelection()));
+  await page.flush();
+  assert.equal(asks(), true, 'for a workspace that does not show');
+  // The dashboard itself asks nothing on the way to another page, where the browser still does.
+  root(page).querySelector('[data-back]')!.click();
+  await page.flush();
+  assert.deepEqual([root(page).hidden, asks()], [true, true]);
+  await openFromSettings(page);
+  await pickEntry(page, 'app');
+  reads(page).at(-1)!.respond(200, editable());
+  await page.flush();
+  // The text is the file's again.
+  await pickView(page, 'yaml');
+  await typeInto(page, STARTER);
+  assert.equal(asks(), false);
+  await typeInto(page, `${STARTER}# again\n`);
+  assert.equal(asks(), true);
+  await press(page, 'undo');
+  assert.equal(asks(), false);
+});
+
+test('workflow text: a text whose Save is under way is an unsaved change until the answer: the browser asks, also with another workspace or another page of the dashboard shown, and the list says so; saved, nothing is left to ask for', async () => {
+  const [old, sent] = [`${STARTER}# low\n`, `${STARTER}# max\n`];
+  const page = await openText(old);
+  const listed = (): string[] => root(page).querySelectorAll('.dg-pick option').map((option) => option.textContent);
+  await typeChecked(page, sent);
+  await press(page, 'save');
+  assert.equal(asksToLeave(page), true);
+  await pickEntry(page, 'web');
+  assert.deepEqual([asksToLeave(page), listed()], [true, ['All workspaces', 'app · not saved', 'web']]);
+  reads(page).at(-1)!.respond(200, editable(webSelection()));
+  await page.flush();
+  overlayReads(page, 'web')[0]!.respond(200, fileOf(STARTER, webSelection()));
+  await page.flush();
+  root(page).querySelector('[data-back]')!.click();
+  await page.flush();
+  assert.deepEqual([root(page).hidden, asksToLeave(page)], [true, true]);
+  savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: 'b'.repeat(64), projection: appSelection() } });
+  await page.flush();
+  assert.equal(asksToLeave(page), false);
+  await openFromSettings(page);
+  await pickEntry(page, 'app');
+  reads(page).at(-1)!.respond(200, editable());
+  await page.flush();
+  assert.deepEqual([listed(), root(page).querySelector('.fm-bar')], [['All workspaces', 'app', 'web'], null]);
+});
+
+test('workflow text: after a Save without an answer the text from before it, typed again, is an unsaved change too: it stays through the views, the workspaces and the pages, the bar offers Reload and the browser asks until then', async () => {
+  const [old, sent] = [`${STARTER}# low\n`, `${STARTER}# max\n`];
+  const page = await openText(old);
+  const kept = (where: string): void => {
+    assert.deepEqual([asksToLeave(page), control(page, 'save')!.disabled, control(page, 'reload')!.textContent, status(page)], [true, true, 'Reload', 'The answer did not arrive (Failed to fetch): the file may or may not be saved. Reload to read it before saving again.'], where);
+  };
+  await typeChecked(page, sent);
+  await press(page, 'save');
+  savesOf(page)[0]!.fail();
+  await page.flush();
+  await typeChecked(page, old);
+  kept('in YAML');
+  // Nothing was changed as far as the page knows, so there is nothing to list.
+  assert.equal(foldOf(page, 'lines').hidden, true);
+  await pickView(page, 'steps');
+  kept('in Steps');
+  await pickView(page, 'yaml');
+  await pickEntry(page, 'web');
+  assert.equal(asksToLeave(page), true);
+  reads(page).at(-1)!.respond(200, editable(webSelection()));
+  await page.flush();
+  root(page).querySelector('[data-back]')!.click();
+  await page.flush();
+  assert.equal(asksToLeave(page), true);
+  await openFromSettings(page);
+  await pickEntry(page, 'app');
+  reads(page).at(-1)!.respond(200, editable());
+  await page.flush();
+  await pickView(page, 'yaml');
+  assert.deepEqual([source(page).value, overlayReads(page).length], [old, 1]);
+  kept('opened again');
+  // Reload says what the file has.
+  await reload(page, sent);
+  assert.deepEqual([source(page).value, root(page).querySelector('.fm-bar'), asksToLeave(page)], [sent, null, false]);
 });

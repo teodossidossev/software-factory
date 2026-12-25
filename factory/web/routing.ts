@@ -101,7 +101,7 @@ function boardQuery(): string {
 
 // The URL hash of the view: #board for the board, #board?ws=<name>&q=<text> with a filter or a
 // search (the board only), #home, #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes, /mr,
-// /ticket and the pages' own; a new one is a new history entry, so Back and Forward move between
+// /ticket and the pages' own (the Workflow page's with its query, workflowQuery); a new one is a new history entry, so Back and Forward move between
 // them, each pushed one with the next history mark (planning-source.js navMark); replace (the search's typing) changes the current entry
 // instead, its mark kept. An empty hash shows the Home and is left as it is while the Home shows. Each call records the view's hash (planning-source.js shownHash).
 // Every view change comes here, so the archived run's page (job-delivery.js) shows only on its own view.
@@ -110,8 +110,10 @@ function setHash(replace = false): void {
   let h: string;
   if (ui.screen === 'board') {
     h = `board${boardQuery()}`;
+  } else if (ui.screen === 'workflow') {
+    h = `workflow${workflowQuery()}`;
   } else {
-    const page = ['home', 'stats', 'goals', 'workflow', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    const page = ['home', 'stats', 'goals', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
   // An archived run's merge request has its own hash, its parts encoded by job-delivery.js.
@@ -269,6 +271,9 @@ function route(): void {
     }
     return;
   }
+  // The Workflow page with its workspace and view (#workflow?ws=…&view=yaml, workflow-yaml.js).
+  const workflowHash = /^workflow(?:\?(.*))?$/.exec(raw);
+  if (workflowHash !== null) return readWorkflowQuery(workflowHash[1] ?? '');
   // An archived run's merge request (#archive/<ws>/<ticket>/<encoded run>/mr), read before the hash
   // is decoded: the run's own escapes stay in its part (job-delivery.js).
   if (archiveRoute(raw)) {
@@ -297,10 +302,10 @@ function route(): void {
     return;
   }
   if (routeSettings(hash)) return; // #settings, #settings/<section>, the old #skills (settings.js)
-  // The Stats, the Goals, the Workflow, the Worklog and the New ticket pages.
-  if (hash === 'stats' || hash === 'goals' || hash === 'workflow' || hash === 'worklog' || hash === 'new-ticket') {
+  // The Stats, the Goals, the Worklog and the New ticket pages.
+  if (hash === 'stats' || hash === 'goals' || hash === 'worklog' || hash === 'new-ticket') {
     if (ui.screen !== hash) {
-      ({ stats: openStats, goals: openGoals, workflow: openWorkflow, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
+      ({ stats: openStats, goals: openGoals, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
     }
     return;
   }
@@ -634,6 +639,16 @@ function onKey(event: KeyboardEvent): void {
   if (ui.screen === 'ticket' && (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === 's' || event.key === 'S') && ui.ticket !== null && TK[ui.ticket]?.tab === 'edit') {
     event.preventDefault();
     tkAction('save');
+    return;
+  }
+  // The Workflow page: Ctrl+S saves and Escape leaves its panel, in a field or not (workflow-view.js).
+  if (ui.screen === 'workflow' && (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === 's' || event.key === 'S')) {
+    event.preventDefault();
+    workflowSave();
+    return;
+  }
+  if (event.key === 'Escape' && !event.isComposing && workflowEscape(target)) {
+    event.preventDefault();
     return;
   }
   if (target !== null && target.closest('textarea, input, select, [contenteditable="true"]') !== null) {

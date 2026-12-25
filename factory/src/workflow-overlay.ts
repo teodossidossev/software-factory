@@ -26,6 +26,10 @@
 // one-based line and column when they point into the overlay itself; a problem in the shared file
 // names that file before the message); never a supplied value.
 //
+// The answer of a draft that passes has the place each of its lines belongs to (places:
+// src/workflow-edit.ts workflowPlaces). openWorkflowOverlay reads the file and answers Preview's check
+// of it along with it, or without a file the text to start from and that text's check.
+//
 // Save makes the workflows folder (0700) when it is missing and, under the folder's lock file
 // <workspace>.yaml.lock, reads the file's bytes again, compares their SHA-256 with the digest the
 // page read (null: no file; a file created, changed or removed since is overlay_changed), checks
@@ -58,7 +62,7 @@ import { shownChatGptList } from './planning-skills.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace, type WorkspaceEntry } from './registry.js';
 import { skillMembers } from './skills.js';
 import { type BuiltWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { changeWorkflowText, type WorkflowValue } from './workflow-edit.js';
+import { changeWorkflowText, type WorkflowValue, workflowPlaces } from './workflow-edit.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 import { readWorkspaceEngine } from './workspace-engine.js';
@@ -68,6 +72,8 @@ export const MAX_OVERLAY_BYTES = 65_536;
 const WORKFLOWS_DIR = 'workflows';
 // The text a workspace without a file of its own starts from beside a shared settings file.
 const SHARED_STARTER = `schema_version: 1\nextends: ${SHARED_BASE}\n`;
+// The one it starts from without a shared settings file, and the shared settings file itself.
+const STARTER = 'schema_version: 1\nextends: classic\n';
 
 // The service's settings Preview and Save check a draft with, and the settings folder.
 export interface OverlayService {
@@ -75,17 +81,20 @@ export interface OverlayService {
   configRoot: string;
 }
 
-// The overlay as the editor opens it: its text and the lowercase SHA-256 of its bytes, both null
-// when there is none; then starter, the text to start from, when there is a shared settings file
-// (without it the editor has its own).
+// The overlay as it is read: its text and the lowercase SHA-256 of its bytes, both null when there is
+// none; then starter, the text to start from, when there is a shared settings file.
 export type OverlaySource = { content: string | null; sha256: string | null; starter?: string };
+// The overlay as the page opens it: starter whenever there is no file, and the check of the text or
+// of the starter; null after an error that is no refusal of the workflow.
+export type OpenedOverlay = OverlaySource & { check: OverlayPreview | null };
 // A refused draft: the first problem's message, and where it is in the draft when it is there.
 export type OverlayDiagnostic = { code: 'overlay_invalid'; message: string; line?: number; column?: number };
 // One value to change in a draft: its place (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN) and its new
 // value, null to give it back.
 export type OverlayChange = { at: string; value: WorkflowValue | null };
-// content: the changed text, for a draft sent with a change.
-export type OverlayPreview = { valid: true; projection: WorkflowViewProjection; content?: string } | { valid: false; diagnostic: OverlayDiagnostic };
+// places: the place of each line of the text checked; content: that text, for a draft sent with a
+// change.
+export type OverlayPreview = { valid: true; projection: WorkflowViewProjection; places: Array<string | null>; content?: string } | { valid: false; diagnostic: OverlayDiagnostic };
 export type OverlaySaved = { sha256: string; projection: WorkflowViewProjection };
 
 // The editor's refusals, each with its fixed message.
@@ -354,7 +363,7 @@ export async function previewWorkflowOverlay(workspace: string, content: string,
   }
   checkSize(next.content);
   try {
-    return { valid: true, projection: await checkDraft(workspace, next.content, service), ...(change === undefined ? {} : { content: next.content }) };
+    return { valid: true, projection: await checkDraft(workspace, next.content, service), places: workflowPlaces(next.content), ...(change === undefined ? {} : { content: next.content }) };
   } catch (error) {
     if (!(error instanceof WorkflowError)) {
       throw error;
@@ -366,6 +375,21 @@ export async function previewWorkflowOverlay(workspace: string, content: string,
       diagnostic: { code: 'overlay_invalid', message: firstMessage(error, workspace), ...(inDraft ? { line: first.line!, column: first.column! } : {}) },
     };
   }
+}
+
+// The overlay read and checked, with the text to start from and its check where there is no file. A
+// refusal of the name or of the file is the read's own; an error of the check that is no refusal of
+// the workflow (a checkout that is gone, a skill folder that cannot be read) leaves the check null.
+export async function openWorkflowOverlay(workspace: string, service: OverlayService): Promise<OpenedOverlay> {
+  const found = await readWorkflowOverlay(workspace, service.configRoot);
+  const source = found.content === null ? { ...found, starter: found.starter ?? STARTER } : found;
+  let check: OverlayPreview | null;
+  try {
+    check = await previewWorkflowOverlay(workspace, source.content ?? source.starter!, service);
+  } catch { // the checkout is gone or a skill folder cannot be read: the page asks for the check itself, and says why it fails
+    check = null;
+  }
+  return { ...source, check };
 }
 
 // The draft written as the workspace's overlay over the version read (sha256: its digest, null when

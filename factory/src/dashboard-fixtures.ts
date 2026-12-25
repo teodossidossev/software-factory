@@ -22,7 +22,7 @@
 // here: WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
 import { at, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
-import { workflowView } from './dashboard-fixture-workflow.js';
+import { workflowFile, workflowView } from './dashboard-fixture-workflow.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 // The fixture's workspace.
@@ -46,7 +46,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
 // shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first
 // step, that step's effort and who checks a plan, each with its controls, that effort for all workspaces
-// with the ones it reaches, both Goals weeks (on a
+// with the ones it reaches, the workspace's file with that step beside it, both Goals weeks (on a
 // Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
 // worklog's list read after the digest), the Stats tiles, the
@@ -73,6 +73,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
   ['#workflow/plan:task_check', { selector: '.wf-inspector .fm:has([data-wf^="fm:planning.task_check.executor="]) [data-wf="fm:planning.task_check.executor:back"]' }],
   ['#workflow/_shared:implement', { selector: '.wf-inspector [data-wf="row:steps.implement.effort"] > p:last-child', text: 'Changes 1 of 2 workspaces' }],
+  // The file's text up to its last line, once the step at the cursor stands beside it: Implement, the first the file names.
+  ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '11' }],
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
   // The Worklog's Approve in Waits on you; a page from before it, its Brief's first section.
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
@@ -125,7 +127,7 @@ export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#sta
 const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
-  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
+  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml'],
   'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'],
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
@@ -749,6 +751,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/digests': () => DIGESTS,
     [`/api/digests/${DIGEST.id}`]: () => DIGEST,
     '/api/workspaces': () => WORKSPACES,
+    [`/api/workspaces/${WS}/workflow-overlay`]: () => workflowFile(WS),
     [`/api/workspaces/${WS}/engine`]: () => ENGINE,
     [`/api/workspaces/${FACTORY_WORKSPACE}/engine`]: () => ({ ...ENGINE, workspace: FACTORY_WORKSPACE } satisfies WorkspaceEngineView),
     '/api/skills': () => SKILLS,

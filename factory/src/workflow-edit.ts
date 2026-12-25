@@ -11,6 +11,8 @@
 // above it that has nothing left. A comment at the end of a removed line stays as a line of its own.
 // The result is parsed again, and refused unless this value is all that differs. What cannot be
 // changed this way is refused with a sentence for the person, a line in it counted from one.
+//
+// workflowPlaces says of each line of such a text which key it belongs to.
 import { isDeepStrictEqual } from 'node:util';
 import { type CST, isAlias, isMap, isScalar, isSeq, LineCounter, type Node, type Pair, parseDocument, Parser, type YAMLMap } from 'yaml';
 import type { Path } from './workflow-graph.js';
@@ -167,6 +169,62 @@ function pathOf(root: unknown, at: string): Path {
     throw new Refused(CANNOT);
   }
   return own.length === 1 ? ['insert_after', own[0]!, 'step', keys[2]!] : keys;
+}
+
+// The place each line of a text belongs to, one entry for each line split at \n: the last key at or
+// above the line, the first where several stand on one line, null above the first key. A place is the
+// key's dotted path, an entry of a list by its number; an entry of insert_after is the step it puts
+// in, its after and step lines too (steps.<step>, steps.<step>.effort), wherever its id stands. A
+// text that cannot be read has no places: null for every line.
+export function workflowPlaces(content: string): Array<string | null> {
+  const places: Array<string | null> = content.split('\n').map(() => null);
+  let contents: Node | null;
+  let line: (offset: number) => number;
+  try {
+    ({ contents, line } = parsed(content));
+  } catch (error) {
+    if (error instanceof Refused) {
+      return places;
+    }
+    throw error;
+  }
+  const own = new Map<number, string>();
+  keyPlaces(contents, '', (offset, place) => {
+    const at = line(offset) - 1;
+    if (!own.has(at)) {
+      own.set(at, place);
+    }
+  });
+  let last: string | null = null;
+  return places.map((_, index) => (last = own.get(index) ?? last));
+}
+
+// Every key below a node in the order of the text, with its place; above: the node's own place.
+function keyPlaces(node: unknown, above: string, found: (offset: number, place: string) => void): void {
+  const inside = (key: string | number): string => (above === '' ? String(key) : `${above}.${key}`);
+  if (isSeq(node)) {
+    for (const [index, item] of node.items.entries()) {
+      const step: unknown = above === 'insert_after' && isMap(item) ? item.get('step') : undefined;
+      const id: unknown = isMap(step) ? step.get('id') : undefined;
+      if (typeof id !== 'string') {
+        keyPlaces(item, inside(index), found);
+        continue;
+      }
+      for (const pair of (item as YAMLMap).items) {
+        found((pair.key as Node).range![0], `steps.${id}`);
+        keyPlaces(pair.value, `steps.${id}`, found);
+      }
+    }
+  } else if (isMap(node)) {
+    for (const pair of node.items) {
+      const key = pair.key as Node | null;
+      const place = isScalar(key) ? inside(String(key.value)) : above;
+      if (isScalar(key)) {
+        found(key.range![0], place);
+      }
+      keyPlaces(pair.value, place, found);
+    }
+  }
 }
 
 // Whether the document has the key at a path, whatever its value.

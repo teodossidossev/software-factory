@@ -15,6 +15,7 @@
 // worktree script run in the worker's own sandbox; and the fixture replies.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmod, cp, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -33,6 +34,7 @@ import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
 import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
 import type { WorkflowViewPayload } from '../src/dashboard-workflow.js';
+import type { OpenedOverlay } from '../src/workflow-overlay.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
 import { type IterationMeta, JobStore } from '../src/jobs.js';
 import { type DashboardShot, MAX_DASHBOARD_ATTEMPT_BYTES, saveDashboardScreenshots } from '../src/result-evidence.js';
@@ -72,7 +74,9 @@ const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashe
 test('each file of factory/web/ shows its pages; every other file there and every file of factory/static/ the shared ones; other paths none; each page once, in PAGES order', () => {
   const cases: Array<[string, string[]]> = [
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
-    ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
+    ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']],
+    // The workspace's file as the page's second view: what keeps it, and what draws it.
+    ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml']], ['workflow-yaml.ts', ['#workflow?view=yaml']],
     // The rows of the form's values and their controls: the pages of one step, of the plan check and of
     // that step's values for all workspaces.
     ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
@@ -972,7 +976,7 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
   const reads = [
     '/api/jobs', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
-    '/api/workspaces', '/api/workspaces/fixture/engine',
+    '/api/workspaces', '/api/workspaces/fixture/engine', '/api/workspaces/fixture/workflow-overlay',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
   ];
@@ -1063,8 +1067,19 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([all.workspaces, all.selection.workspace, all.selection.shared, all.selection.overlay, all.can_edit_overlay], [workflow.workspaces, '_shared', true, false, true]);
   assert.deepEqual(all.selection.choices?.['steps.implement.effort'], { agent: 'claude', own: true, below: { value: null, from: 'default', setting: null } });
   assert.deepEqual(all.form?.reach, [{ workspace: 'fixture', reads: true, engine: 'workflow', own: [] }, { workspace: 'software-factory', reads: true, engine: 'workflow', own: ['steps.implement.effort'] }]);
-  // The page of one step comes right after the whole page, then the plan check's and that step's for all workspaces.
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 4), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']);
+  // The workspace's file, as the YAML view reads it: with a comment and a line longer than the page
+  // is wide, of the workflow the page shows, its check among it; a file of its own, not the shared one's.
+  const file = jsonOf('/api/workspaces/fixture/workflow-overlay') as OpenedOverlay;
+  assert.equal(file.sha256, createHash('sha256').update(file.content!).digest('hex'));
+  assert.ok(file.check?.valid === true);
+  assert.deepEqual(file.check.projection, workflow.selection);
+  const lines = file.content!.split('\n');
+  assert.deepEqual([lines[0]!.startsWith('#'), lines.some((line) => line.startsWith('#') && line.length > 200), file.check.places.length], [true, true, lines.length]);
+  assert.equal(file.check.places[lines.indexOf('    effort: medium')], 'steps.implement.effort');
+  assert.equal(fixtureReply('/api/workspaces/_shared/workflow-overlay', new URLSearchParams()), undefined);
+  // The page of one step comes right after the whole page, then the plan check's, that step's for all
+  // workspaces, and the file.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 5), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow?view=yaml']);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });

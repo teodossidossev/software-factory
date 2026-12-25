@@ -107,9 +107,9 @@ function wpUnsaved(): void {
 }
 
 // The pair above the settings of a step or a stage of which one row at least has a control: the
-// workspace alone or all of them, the entry shown pressed; the other leads to the same step there
-// (wfChoose), with the focus as after "Undo all". A sentence in its place for a step that only the
-// workspace's own file adds.
+// workspace alone or all of them, the entry shown pressed; the other leads to the same step there in
+// the view that shows (wfChoose), while the focus waits on Back (fmReturn). A sentence in its place for
+// a step that only the workspace's own file adds.
 function wpPair(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): HTMLElement[] {
   if (wf.workspace === null || !rows.some(([, , at]) => at !== undefined && fmChoosable(shown, at))) {
     return [];
@@ -133,8 +133,7 @@ function wpPair(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
     if (!here) {
       pick.addEventListener('click', () => {
         wfChoose(workspace, wf.step);
-        fm.returning = true;
-        byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
+        fmWaitOnBack();
       });
     }
     group.append(pick);
@@ -426,9 +425,9 @@ function wfSkillsText(of: Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'ski
   return `${of.skills.join(', ') || 'none'} · ${of.skills_in ? wfFileWords(of.skills_in) : WF_FACTORY_OWN}`;
 }
 
-// A row of the details: its name, its text and, where the form has a control or a sentence for the
-// value, the value's place in the workspace's file ("steps.implement.effort"). The place alone says
-// which value a row is: an action's setting has none, and may be named like one of the step's rows.
+// A row of the details: its name, its text and, where the workspace's file can set the value, its place
+// there ("steps.implement.effort"), by which the form knows the value it has a control or a sentence
+// for, and the YAML view marks the row of its cursor's line. The place alone says which value a row is: an action's setting has none, and may be named like one of the step's rows.
 type WfSettingRow = [name: string, text: string, at?: string | undefined];
 
 // The limits a job gets on one engine, by their names; an older projection leaves out those it does not know.
@@ -511,18 +510,18 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
     return found?.kind === 'step' ? wpStepWords(found.step).name : wpHuman(id);
   };
   const extra: Array<WfSettingRow | [name: string, text: null, at?: string]> = [
-    ['Time limit', step.timeout_ms === null ? null : `${wfDuration(step.timeout_ms)} (this step)`],
-    ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`],
-    ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate'],
+    ['Time limit', step.timeout_ms === null ? null : `${wfDuration(step.timeout_ms)} (this step)`, at('timeout_ms')],
+    ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`, at('session')],
+    ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate', at('escalate')],
     ['Skills', wfSkillsText(step), at('skills')],
-    ['Principles', step.principles.length === 0 ? null : step.principles.join(', ')],
-    ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none'],
-    ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor],
-    ['Optional', step.optional ? 'yes: a workspace may turn it off' : null],
+    ['Principles', step.principles.length === 0 ? null : step.principles.join(', '), at('principles')],
+    ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none', at('budget')],
+    ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor, at('floor')],
+    ['Optional', step.optional ? 'yes: a workspace may turn it off' : null, at('optional')],
     ['Enabled', step.optional || step.origin === 'inserted' ? wfEnabledText(step) : null, at('enabled')],
-    ['Command', step.command],
-    ['Lock', step.command === null ? null : step.lock ?? 'none'],
-    ['Ports', step.command === null ? null : step.ports.length === 0 ? 'none' : step.ports.join(', ')],
+    ['Command', step.command, at('command')],
+    ['Lock', step.command === null ? null : step.lock ?? 'none', at('lock')],
+    ['Ports', step.command === null ? null : step.ports.length === 0 ? 'none' : step.ports.join(', '), at('ports')],
   ];
   return [...agent, ...wpActionRows(shown, step), ...extra.filter((row): row is WfSettingRow => row[1] !== null)];
 }
@@ -643,12 +642,12 @@ function wpRevisionText(item: WpRevisionValue, registry: string, unset: string, 
 // The plan revision's settings for the selected workspace, each with its value and who set it, the
 // rounds nobody set with where to set them; Codex's model and effort without a value of their own by
 // wpUnsetText.
-function wpRevisionRows(policy: WorkflowViewRevisionPolicy): Array<[string, string]> {
+function wpRevisionRows(policy: WorkflowViewRevisionPolicy): WfSettingRow[] {
   const codex = (field: WpField, setting: string): string => (policy[field].value === null ? wpUnsetText(true, field, setting) : wpRevisionText(policy[field], 'plan_revision', '', ''));
   return [
     [wpHere('Revision'), wpRevisionText(policy.enabled, 'plan_revision', 'off', 'no plan_revision in workspaces.json')],
     ['Rounds', policy.rounds.value === null && !wpEachOwn(policy.rounds.value, policy.rounds.source) ? 'not set (default: set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json)' : wpRevisionText(policy.rounds, 'plan_revision.rounds', '', '')],
-    ['Who revises', wpRevisionText(policy.executor, 'plan_revision', 'codex', 'Codex, the only one')],
+    ['Who revises', wpRevisionText(policy.executor, 'plan_revision', 'codex', 'Codex, the only one'), 'planning.plan_revision.executor'],
     ['Codex model', codex('model', 'SF_CODEX_MODEL')],
     ['Codex effort', codex('effort', 'SF_CODEX_EFFORT')],
     ['Start anyway with majors left at the cap', wpRevisionText(policy.force_majors, 'plan_revision.force_majors', 'off', 'plan_revision.force_majors is not set in workspaces.json')],
@@ -673,10 +672,10 @@ function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): WfSe
     ...wfStageSkills(stage), ...(stage.policy === null ? [] : wfCheckRules(stage, shown)),
   ];
   if (stage.approval_mode !== null) {
-    rows.push(['Approval mode', wpPolicyText(stage.approval_mode, 'advisory')]);
+    rows.push(['Approval mode', wpPolicyText(stage.approval_mode, 'advisory'), 'planning.approval.mode']);
   }
   if (stage.planning_source !== null) {
-    rows.push(['Plan source', wpPolicyText(stage.planning_source, 'planner', (value) => (value === 'jira' ? 'a Jira issue' : 'a planner session'))]);
+    rows.push(['Plan source', wpPolicyText(stage.planning_source, 'planner', (value) => (value === 'jira' ? 'a Jira issue' : 'a planner session')), 'planning.request.planning_source']);
   }
   for (const setting of stage.settings) {
     if (stage.policy !== null && (WF_POLICY_SETTINGS.has(setting.name) || setting.name.startsWith('check:'))) {

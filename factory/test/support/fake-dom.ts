@@ -4,7 +4,7 @@
 // its text), elements with the properties the scripts use (parentNode, closest, matches, dataset,
 // classList, style.setProperty, querySelector and querySelectorAll with tag, id, class and attribute
 // selectors), events that bubble to the document (so the page's delegated listeners get them),
-// document.visibilityState, document.createElementNS (the Stats page's SVG, SF-117), a scripted
+// a text field's selection, document.visibilityState, document.createElementNS (the Stats page's SVG, SF-117), a scripted
 // fetch (a Blob body sent or answered too), a scripted EventSource, timers that fire only when
 // the test says so, the viewport's size, element boxes the test sets, animation frames that run
 // once the page's pending work did and, when the test gives one, a clipboard; for a ticket's images (SF-064) Node's Blob and File (with arrayBuffer), paste and drop
@@ -92,7 +92,9 @@ export class FakeElement {
   accessor disabled = false;
   accessor checked = false;
   accessor indeterminate = false;
-  accessor value = '';
+  accessor valueHeld = '';
+  // The selection of a text field: from, to, and which end moves.
+  accessor selectionHeld: { start: number; end: number; direction: string } = { start: 0, end: 0, direction: 'none' };
   accessor type = '';
   accessor href = '';
   accessor rel = '';
@@ -139,6 +141,47 @@ export class FakeElement {
 
   get parentElement(): FakeElement | null {
     return this.parentNode;
+  }
+
+  get value(): string {
+    return this.valueHeld;
+  }
+
+  // Like a browser: another text puts a text field's cursor at its end.
+  set value(value: string) {
+    if (value !== this.valueHeld) {
+      this.valueHeld = value;
+      this.selectionHeld = { start: String(value).length, end: String(value).length, direction: 'none' };
+    }
+  }
+
+  private get textField(): boolean {
+    return this.tagName === 'TEXTAREA' || (this.tagName === 'INPUT' && ['', 'text', 'search', 'password', 'url', 'tel'].includes(this.type));
+  }
+
+  get selectionStart(): number | null {
+    return this.textField ? this.selectionHeld.start : null;
+  }
+
+  set selectionStart(start: number | null) {
+    this.selectionHeld = { ...this.selectionHeld, start: start ?? 0 };
+  }
+
+  get selectionEnd(): number | null {
+    return this.textField ? this.selectionHeld.end : null;
+  }
+
+  set selectionEnd(end: number | null) {
+    this.selectionHeld = { ...this.selectionHeld, end: end ?? 0 };
+  }
+
+  get selectionDirection(): string | null {
+    return this.textField ? this.selectionHeld.direction : null;
+  }
+
+  setSelectionRange(start: number, end: number, direction = 'none'): void {
+    const last = String(this.valueHeld).length;
+    this.selectionHeld = { start: Math.min(start, end, last), end: Math.min(end, last), direction };
   }
 
   get textContent(): string {
@@ -340,8 +383,11 @@ export class FakeElement {
     }
   }
 
+  // Like a browser: a disabled control takes no focus.
   focus(): void {
-    this.document.activeElement = this;
+    if (!this.disabled) {
+      this.document.activeElement = this;
+    }
   }
 
   blur(): void {
@@ -924,7 +970,9 @@ export async function loadPage(
       return due.length;
     },
     key(key, init = {}) {
-      return (document.activeElement ?? document.body).dispatch('keydown', { key, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...init });
+      // Like a browser: an element taken out of the page has the focus no more.
+      const { activeElement: active, body } = document;
+      return (active !== null && document.documentElement.contains(active) ? active : body).dispatch('keydown', { key, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...init });
     },
     async flush() {
       for (let round = 0; round < 5; round += 1) {

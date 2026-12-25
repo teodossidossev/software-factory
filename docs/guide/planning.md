@@ -341,8 +341,8 @@ Reload.
 To set the plan check, the plan revision, the approval, the plan source, the budget of the rule files
 ([`rules_max_bytes`](configuration.md#coding-rules)), a step's model or a limit once for all
 workspaces, choose **All workspaces**, the first entry in the Workflow page's list of workspaces. Its
-buttons, **Edit** and **Save** work as for one workspace. The page says before Save which workspaces a
-value reaches, and refuses a value that would break one of them.
+buttons, the **YAML** view with the file as text and **Save** work as for one workspace. The page says
+before Save which workspaces a value reaches, and refuses a value that would break one of them.
 
 The page writes `workflows/_shared.yaml` in the settings folder (`~/.config/software-factory`), which
 you can also change by hand with any editor. The file extends a template and takes the fields of a
@@ -362,8 +362,8 @@ steps:
 
 - A workspace **without a file of its own** inherits the shared file as it is.
 - To **change a field** for one workspace, give it `workflows/<workspace>.yaml` with
-  `extends: shared` and only the fields that differ. **Edit** on the Workflow page starts such a file
-  for you.
+  `extends: shared` and only the fields that differ. The Workflow page starts such a file for you in
+  its **YAML** view; it is written with your first change and **Save**.
 - To **leave the shared file**, write `extends: classic` in the workspace's file: nothing of the
   shared file then reaches that workspace.
 

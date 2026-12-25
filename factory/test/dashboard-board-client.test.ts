@@ -1103,6 +1103,7 @@ test('board client: the search finds keys and titles in any case; with a text, E
   page.$('board-search').blur();
   assert.equal(page.key('/').defaultPrevented, true);
   assert.equal(page.document.activeElement, page.$('board-search'));
+  page.$('msg').disabled = false;
   page.$('msg').focus();
   page.key('/');
   assert.equal(page.document.activeElement, page.$('msg'));
@@ -1424,6 +1425,7 @@ test('board client: Escape on a job screen goes to its Stream, from the Stream t
   page.key('Escape');
   assert.deepEqual([page.$('ticket').hidden, page.location.hash, page.document.activeElement], [true, '#board', card(page, 'app/T-2')]);
   // A key in a text field is not the board's.
+  page.$('msg').disabled = false;
   page.$('msg').focus();
   page.key('j');
   assert.equal(page.document.activeElement, page.$('msg'));

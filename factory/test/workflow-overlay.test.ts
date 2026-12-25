@@ -26,7 +26,7 @@ import { FactoryError } from '../src/errors.js';
 import { tryLock } from '../src/pid-lock.js';
 import { saveRegistry, type WorkspaceEntry } from '../src/registry.js';
 import { loadWorkflow, workflowOverlayPath } from '../src/workflow.js';
-import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, OVERLAY_UNDECODABLE, type OverlayService, previewWorkflowOverlay, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
+import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, OVERLAY_UNDECODABLE, openWorkflowOverlay, type OverlayService, previewWorkflowOverlay, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { newEnv, newRepo } from './support/harness.js';
 
 const CONFIG: Config = {
@@ -127,6 +127,41 @@ test('Preview: a valid draft\'s projection is the one the Workflow page reads on
   for (const reply of [schema, graph, floor]) {
     assert.ok(!JSON.stringify(reply).includes('SENTINEL') && !JSON.stringify(reply).includes(root));
   }
+});
+
+test('the page opens the file with its check: the text or, without a file, the text to start from beside a shared file and without one, each with the check Preview answers; an error with its line; a checkout that is gone gives the text without a check', async () => {
+  const { root, service, repo } = await settings('ov-open');
+  const alone = await openWorkflowOverlay('app', service);
+  assert.deepEqual(alone, { content: null, sha256: null, starter: STARTER, check: await previewWorkflowOverlay('app', STARTER, service) });
+  assert.equal(alone.check?.valid, true);
+  assert.equal(await stat(join(root, 'workflows')).then(() => true, () => false), false, 'opening writes nothing');
+
+  await mkdir(join(root, 'workflows'));
+  await writeFile(overlay(root, '_shared'), `${STARTER}steps:\n  implement: {effort: low}\n`);
+  const beside = await openWorkflowOverlay('app', service);
+  assert.deepEqual(beside, { content: null, sha256: null, starter: EXTENDS_SHARED, check: await previewWorkflowOverlay('app', EXTENDS_SHARED, service) });
+  assert.equal(beside.check?.valid, true);
+
+  const text = `${STARTER}steps:\n  implement:\n    effort: medium\n`;
+  await writeFile(overlay(root), text);
+  const found = await openWorkflowOverlay('app', service);
+  assert.deepEqual(found, { content: text, sha256: sha(text), check: await previewWorkflowOverlay('app', text, service) });
+  assert.deepEqual(found.check?.valid && [found.check.places, found.check.content], [['schema_version', 'extends', 'steps', 'steps.implement', 'steps.implement.effort', 'steps.implement.effort'], undefined]);
+  // Sent with a change, the places are those of the changed text.
+  const changed = await previewWorkflowOverlay('app', text, service, { at: 'steps.implement.model', value: 'opus' });
+  assert.deepEqual(changed.valid && [changed.content, changed.places], [`${text}    model: opus\n`, [...found.check!.valid ? found.check!.places.slice(0, 5) : [], 'steps.implement.model', 'steps.implement.model']]);
+
+  const broken = `${STARTER}steps:\n  implement:\n    escalate: 1\n`;
+  await writeFile(overlay(root), broken);
+  assert.deepEqual(await openWorkflowOverlay('app', service), { content: broken, sha256: sha(broken), check: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected boolean.', line: 5, column: 5 } } });
+  // A refusal of the file is the read's own.
+  await writeFile(overlay(root), Buffer.from([0xff]));
+  await assert.rejects(openWorkflowOverlay('app', service), refusal('overlay_invalid', OVERLAY_UNDECODABLE));
+
+  await writeFile(overlay(root), text);
+  await saveRegistry({ workspaces: { app: { read_checkout: join(root, 'gone') }, web: { read_checkout: repo } } }, root);
+  assert.deepEqual(await openWorkflowOverlay('app', service), { content: text, sha256: sha(text), check: null });
+  await assert.rejects(openWorkflowOverlay('nobody', service), refusal('workspace_invalid', OVERLAY_ERRORS.workspace_invalid));
 });
 
 test('SF-416: GET, Preview and Save answer the same projection: the policy, a nondefault cap with its source, the revision settings with and without the workspace\'s policy, a model patch, Simplify off and an insert', async () => {
@@ -588,6 +623,24 @@ test('a shared draft that breaks a workspace is refused by its name: the first o
   // A step of the shared file that app's own file changes goes: the fault stands in that file.
   await writeFile(overlay(root), `${EXTENDS_SHARED}steps:\n  implement: {effort: low}\n  polish: {effort: low}\n`);
   await refusedBoth(site, STARTER, 'app would not pass its checks (workflows/app.yaml, line 5): Unknown template step.');
+});
+
+test('_shared opened: without a file the text that extends the template, else its own text, with a check that names the workspace which the text breaks', async () => {
+  const site = await sharing('ov-shared-open', { app: {}, web: {} });
+  const none = await openWorkflowOverlay('_shared', site.service);
+  assert.deepEqual([none.content, none.sha256, none.starter, none.check?.valid], [null, null, STARTER, true]);
+  assert.deepEqual(none.check, await previewWorkflowOverlay('_shared', STARTER, site.service));
+  const inserting = `${STARTER}insert_after:\n  - {after: clean, step: {id: polish, executor: claude, action: simplify}}\n`;
+  await writeFile(overlay(site.root, '_shared'), inserting);
+  const found = await openWorkflowOverlay('_shared', site.service);
+  assert.deepEqual([found.content, found.sha256, 'starter' in found, found.check?.valid && found.check.places], [inserting, sha(inserting), false, ['schema_version', 'extends', 'insert_after', 'steps.polish', 'steps.polish']]);
+  await writeFile(overlay(site.root, '_shared'), `${STARTER}steps:\n  implement:\n    escalate: 1\n`);
+  assert.deepEqual((await openWorkflowOverlay('_shared', site.service)).check, refused('Expected boolean.', 5, 5));
+  // The step that app's own file changes is in the saved text, which passes; a text without it names app.
+  await writeFile(overlay(site.root, 'app'), `${EXTENDS_SHARED}steps:\n  polish: {effort: low}\n`);
+  await writeFile(overlay(site.root, '_shared'), inserting);
+  assert.equal((await openWorkflowOverlay('_shared', site.service)).check?.valid, true);
+  assert.deepEqual(await previewWorkflowOverlay('_shared', STARTER, site.service), refused('app would not pass its checks (workflows/app.yaml, line 4): Unknown template step.'));
 });
 
 test('each workspace is checked by the rules of its own engine: the Codex gate off for all is taken where the new engine runs, and refused by the name of the one on the old', async () => {

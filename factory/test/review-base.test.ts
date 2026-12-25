@@ -10,7 +10,9 @@ import { JobStore } from '../src/jobs.js';
 import { reviewBase } from '../src/review-base.js';
 import { writeTask } from '../src/task-file.js';
 import { CLAUDE_CLEAN, iterationDir, mrText, worktreeOf } from './support/gate.js';
-import { call, git, newEnv, newRepo, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { call, git, newEnv, newRepo, reviewScript, runCli, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 // A commit on the current branch of repo that writes path.
 async function commit(repo: string, path: string, content: string): Promise<string> {

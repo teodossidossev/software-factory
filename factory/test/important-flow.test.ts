@@ -3,16 +3,18 @@
 // counted (stalled_fixes, gate_stalled). In a file of its own: test/gate-limits.test.ts runs near
 // run-tests' per-file limit. Also the long Fix history of such a job (src/fix-history.ts): Fixes
 // that together pass the Task file's cap, across a Pause in a review and an sf serve restart, and a
-// cut Fix that reaches a new session's Resume whole.
+// cut Fix that reaches a new session whole: on a Resume, with sf say and after an sf serve restart.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fixSectionBlock } from '../src/execution/prompts.js';
 import { JobStore } from '../src/jobs.js';
 import { MAX_TASK_BYTES, writeTask } from '../src/task-file.js';
-import { assertRules, call, codexLog, codexScript, fakeLog, newEnv, newRepo, putRules, reviewScript, runCli, script, serve, stop, task, turnsStarted, waitFor } from './support/harness.js';
+import { assertRules, call, codexLog, codexScript, type Env, fakeLog, newEnv, newRepo, putRules, reviewScript, runCli, script, serve, stop, task, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 import { CLAUDE_CLEAN, eventsOf, GATE_CLEAN, GATE_FIX, gateEnv, mrText, taskFile, until } from './support/gate.js';
+
+wholeFlow();
 
 // The Fix headings of a Task file, an earlier Fix's pointer line read as its heading.
 const FIX_HEADINGS = /^## Fix \d+(?=$| \(full text: )/gmu;
@@ -143,21 +145,57 @@ test('fresh fix sessions: a cut Fix\'s turn paused before its session started re
   }
 });
 
-test('fresh fix sessions: a cut Fix\'s turn cut off by an sf serve restart before its session started: sf say opens a new session with the rules as its system prompt and the saved Fix whole before the message, and publishes', async () => {
-  const env = await newEnv('important-say', { SF_REVIEW: 'on', SF_FIX_SESSION: 'fresh' });
-  const repo = await newRepo(env, 'important-say-repo', false);
+// A job whose Fix 1 the Task file shows cut and a new session applies: cutTurn is that session's turn,
+// the next one fixes once the file fix-go is there, the last writes the MR text. The rules are the
+// workspace's.
+async function cutFixJob(name: string, ticket: string, cutTurn: Record<string, unknown>): Promise<{ env: Env; rules: string }> {
+  const env = await newEnv(name, { SF_REVIEW: 'on', SF_FIX_SESSION: 'fresh' });
+  const repo = await newRepo(env, `${name}-repo`, false);
   const rules = await putRules(env, repo);
-  const base = `${task('IM-5', 'Say')}\n${`${'f'.repeat(99)}\n`.repeat(2_400)}`;
-  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'IM-5', base, new JobStore(env.state));
+  // A base this large leaves no room for the whole Fix: the Task shows it cut.
+  const base = `${task(ticket, 'Cut')}\n${`${'f'.repeat(99)}\n`.repeat(2_400)}`;
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, base, new JobStore(env.state));
   const problem = `${'p'.repeat(199)} `.repeat(150).trimEnd();
   const fix = { verdict: 'fix', summary: 'Too short.', items: [{ path: 'README.md', problem, expected: 'Longer.', severity: 'major' }], accepted_sensitive: [] };
   await script(env, [
     { write: { 'README.md': 'one\n' } },
-    { delayMs: 60_000 },
-    { write: { 'README.md': 'one two\n' }, text: '| R1 | fixed | Done. |' },
-    { write: { '.software-factory/IM-5.mr.md': mrText('feat(IM-5): Say') }, text: 'prepared' },
+    cutTurn,
+    { waitFile: 'fix-go', write: { 'README.md': 'one two\n' }, text: '| R1 | fixed | Done. |' },
+    { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Cut`) }, text: 'prepared' },
   ]);
   await reviewScript(env, [{ output: fix }, { output: CLAUDE_CLEAN }]);
+  return { env, rules };
+}
+
+test('fresh fix sessions: a cut Fix\'s turn whose session could not start: sf say opens a new session with the rules as its system prompt and the saved Fix whole before the message, and publishes', async () => {
+  const { env, rules } = await cutFixJob('important-say', 'IM-6', { startupFailure: 'The sandbox could not start.' });
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'IM-6' });
+    await waitFor(served, 'IM-6', 'needs_human', 1);
+    const jobs = new JobStore(env.state);
+    const stopped = (await jobs.read('app', 'IM-6'))!;
+    assert.deepEqual([stopped.error?.code, stopped.session_id, stopped.last_applied_fix], ['sandbox_unavailable', null, { n: 1, visibility: 'cut' }]);
+    const block = fixSectionBlock(1, await fixFile(env, 'IM-6', 1));
+    const said = await runCli(env, ['say', 'app', 'IM-6', 'Go on.']);
+    assert.equal(said.code, 0, said.stderr);
+    await writeFile(join(env.home, 'fix-go'), '');
+    await waitFor(served, 'IM-6', 'ready_for_human_review', 2);
+    const run = (await fakeLog(env))[2]!;
+    assert.ok(!run.argv.some((arg) => arg.startsWith('--resume')), run.argv.join(' '));
+    assert.ok(run.prompt.startsWith(`${block}\n\nGo on.\n\n`), run.prompt.slice(0, 300));
+    assertRules(run, rules);
+    // The user's own words are recorded beside the prompt, so the Stream shows them and nothing of the frame.
+    const userPrompts = (await eventsOf(env, 'IM-6')).filter((event) => event.by === 'user' && typeof event.prompt === 'string');
+    assert.deepEqual(userPrompts.map((event) => event.said), ['Go on.']);
+    assert.match((await jobs.readIteration('app', 'IM-6', 2)).report, /\| R1 \| fixed \| Done\. \|/u);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('fresh fix sessions: a cut Fix\'s turn cut off by an sf serve restart before its session started goes on by itself in a new session with the rules as its system prompt and the saved Fix whole first in the message, and publishes', async () => {
+  const { env, rules } = await cutFixJob('important-restart', 'IM-5', { delayMs: 60_000 });
   let served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'IM-5' });
@@ -179,19 +217,18 @@ test('fresh fix sessions: a cut Fix\'s turn cut off by an sf serve restart befor
   served = await serve(env);
   try {
     const jobs = new JobStore(env.state);
-    const stopped = (await jobs.read('app', 'IM-5'))!;
-    assert.deepEqual([stopped.state, stopped.error?.code, stopped.session_id, stopped.last_applied_fix], ['needs_human', 'serve_restarted', null, { n: 1, visibility: 'cut' }]);
+    // The turn goes on from the checkpoint: no stop, and no command of the user's.
+    const cut = (await jobs.read('app', 'IM-5'))!;
+    assert.deepEqual([cut.state, cut.error, cut.session_id, cut.last_applied_fix], ['working', undefined, null, { n: 1, visibility: 'cut' }]);
     const block = fixSectionBlock(1, await fixFile(env, 'IM-5', 1));
-    const said = await runCli(env, ['say', 'app', 'IM-5', 'Go on.']);
-    assert.equal(said.code, 0, said.stderr);
+    await writeFile(join(env.home, 'fix-go'), '');
     await waitFor(served, 'IM-5', 'ready_for_human_review', 2);
     const run = (await fakeLog(env))[1]!;
     assert.ok(!run.argv.some((arg) => arg.startsWith('--resume')), run.argv.join(' '));
-    assert.ok(run.prompt.startsWith(`${block}\n\nGo on.\n\n`), run.prompt.slice(0, 300));
+    assert.ok(run.prompt.startsWith(`${block}\n\nContinue where you stopped.\n\n`), run.prompt.slice(0, 300));
     assertRules(run, rules);
-    // The user's own words are recorded beside the prompt, so the Stream shows them and nothing of the frame.
-    const userPrompts = (await eventsOf(env, 'IM-5')).filter((event) => event.by === 'user' && typeof event.prompt === 'string');
-    assert.deepEqual(userPrompts.map((event) => event.said), ['Go on.']);
+    const events = await eventsOf(env, 'IM-5');
+    assert.ok(!events.some((event) => (event.state as { to?: string } | undefined)?.to === 'needs_human'), JSON.stringify(events.filter((event) => event.state)));
     assert.match((await jobs.readIteration('app', 'IM-5', 2)).report, /\| R1 \| fixed \| Done\. \|/u);
   } finally {
     await stop(served);

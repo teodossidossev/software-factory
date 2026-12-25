@@ -18,8 +18,10 @@ import { mrNotes } from '../src/mr-notes.js';
 import { loadHandbook } from '../src/server.js';
 import { writeTask } from '../src/task-file.js';
 import {
-  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, newEnv, newRepo, reviewScript, runCli, script, serve, stop, task, waitFor,
+  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, newEnv, newRepo, reviewScript, runCli, script, serve, stop, task, waitFor, wholeFlow,
 } from './support/harness.js';
+
+wholeFlow();
 
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
 const ITEM = { path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' };
@@ -205,7 +207,7 @@ test('review: claude under ticket runs the Claude review and the gate in one rou
 });
 
 test('the fix session of a job (SF-316), decided at Start beside the review: by the Task key, by alternate\'s pick, by the setting; each in job.json and a fix_session_setup event; a later setting leaves a started job\'s arm as it was', async () => {
-  // The review off: the fix rounds are asked for by hand.
+  // No review has a script, so each waits: the fix round is asked for by hand.
   const env = await newEnv('setting-fix-session', { SF_FIX_SESSION: 'alternate' });
   const repo = await newRepo(env, 'setting-fix-session-repo', false);
   // A ticket alternate gives the fresh arm: the first byte of sha256("app/<ticket>") even.

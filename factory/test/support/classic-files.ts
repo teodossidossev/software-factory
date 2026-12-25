@@ -63,20 +63,6 @@ const RUNNER: readonly string[] = [
 
 // The review rounds, their reviewers and their limits.
 const REVIEWS: readonly string[] = [
-  'check-notes',
-  'escalation-fix-flow',
-  'execution-guards',
-  'findings-prompt',
-  'gate',
-  'gate-level-flow',
-  'gate-limits',
-  'important-flow',
-  'review',
-  'review-base',
-  'review-delta-flow',
-  'review-setting-flow',
-  'review-task',
-  'round-flow',
 ];
 
 // The findings and their settlement, the guard, the simplification, the last review.

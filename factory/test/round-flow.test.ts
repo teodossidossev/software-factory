@@ -3,26 +3,26 @@
 // say fix (one Fix section with both lead lines and both lists, a shared item once with one ledger
 // entry); Claude fix and gate clean, then Claude clean and gate fix (one Fix section each,
 // gate_fixes 0, then 1), then both clean (MR preparation); a failed Claude review beside a clean gate
-// verdict (review_failed, gate.json kept, sf review runs Claude alone, then both apply); both
-// reviewers started before either ended; on the classic and on the workflow engine, a fix of one
-// reviewer beside the other one's failure (its Fix section alone, no stop, the Stream says a failed
-// gate runs again, and the next round runs both), one whose fix is only an earlier finding still
-// open, and one stored while the round waited for the other's usage limit. Each round's capture
-// (execution/review-round.ts) names its reviewers' attempts: fresh ones, and on a retry and after a
-// runner's recovery the stored verdict's exact attempt.
+// verdict (review_failed, gate.json kept, sf review runs both again, then both apply); both
+// reviewers started before either ended; a fix of one reviewer beside the other one's failure (its
+// Fix section alone, no stop, the Stream says a failed gate runs again, and the next round runs both),
+// one whose fix is only an earlier finding still open, and one stored while the round waited for the
+// other's usage limit. Each round's capture (execution/review-round.ts) names its reviewers' attempts:
+// fresh ones, on a retry too, and after a runner's recovery the stored verdict's exact attempt.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
-import { saveRegistry } from '../src/registry.js';
 import { codexCheckDue } from '../src/task-check-codex.js';
 import { taskSha256 } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
-import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const ITEM = { path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' };
 const CLAUDE_FIX = { verdict: 'fix', summary: 'The greeting is wrong.', items: [ITEM], accepted_sensitive: [] };
@@ -212,7 +212,7 @@ test('Claude fix and gate clean, then Claude clean and gate fix: one Fix section
   }
 });
 
-test('a failed Claude review beside a clean gate verdict: review_failed, gate.json kept; sf review runs Claude alone, then both apply', async () => {
+test('a failed Claude review beside a clean gate verdict: review_failed, gate.json kept; sf review runs both reviewers again, then both apply', async () => {
   const env = await newEnv('round-claude-failed', roundEnv());
   const repo = await newRepo(env, 'round-claude-failed-repo', false);
   await putTask(env, repo, 'J-3', 'Greet the reader');
@@ -221,7 +221,7 @@ test('a failed Claude review beside a clean gate verdict: review_failed, gate.js
     { write: { '.software-factory/J-3.mr.md': mrText('feat(J-3): Greet the reader') }, text: 'prepared' },
   ]);
   await reviewScript(env, [{ noOutput: true }, { output: CLAUDE_CLEAN }]);
-  await codexScript(env, [{ output: GATE_CLEAN }]);
+  await codexScript(env, [{ output: GATE_CLEAN }, { output: GATE_CLEAN }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'J-3' });
@@ -235,14 +235,18 @@ test('a failed Claude review beside a clean gate verdict: review_failed, gate.js
     const retried = await runCli(env, ['review', 'app', 'J-3']);
     assert.equal(retried.code, 0, retried.stderr);
     await waitFor(served, 'J-3', 'ready_for_human_review', 1);
-    // The retry's round reuses the stored gate attempt exactly; Claude's is a fresh one.
+    // The retry's round is one of its own: both attempts are fresh ones, and the capture of the failed round
+    // keeps the stored gate attempt.
     const [failed, retry] = await roundsIn(jobs, 'J-3', 1);
     assert.deepEqual([failed!.classic.code, failed!.children.claude_review.status, failed!.children.codex_gate.origin], ['review_failed', 'fail', 'fresh']);
-    assert.deepEqual([retry!.classic.kind, retry!.children.claude_review.origin, retry!.children.codex_gate.origin], ['clean', 'fresh', 'stored']);
-    assert.deepEqual([retry!.children.codex_gate.result_attempt, failed!.children.codex_gate.result_attempt], [storedGate, storedGate]);
+    assert.deepEqual([retry!.classic.kind, retry!.children.claude_review.origin, retry!.children.codex_gate.origin], ['clean', 'fresh', 'fresh']);
+    const again = (await jobs.readGate('app', 'J-3', 1))!;
+    assert.ok('verdict' in again && again.verdict === 'clean', JSON.stringify(again));
+    assert.deepEqual([retry!.children.codex_gate.result_attempt, failed!.children.codex_gate.result_attempt], [again.result_attempt, storedGate]);
+    assert.notDeepEqual(again.result_attempt, storedGate);
     assert.notDeepEqual(retry!.children.claude_review.result_attempt, failed!.children.claude_review.result_attempt);
-    // The retry ran Claude alone; the kept gate verdict made the round clean with it.
-    assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [2, 1]);
+    // The retry ran each reviewer once more, and both clean verdicts made the round clean.
+    assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [2, 2]);
     assert.ok(!(await taskFile(repo, 'J-3')).includes('## Fix'));
     assert.equal((await jobs.read('app', 'J-3'))!.gate_fixes, 0);
   } finally {
@@ -280,17 +284,6 @@ test('both reviewers start before either ends: each records its start and is hel
   }
 });
 
-// The workspace app on the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts), with
-// the test command that engine requires.
-async function workflowEngine(env: Env, repo: string): Promise<void> {
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
-    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-    history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-  }), { mode: 0o600 });
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
-}
-
 // The job's checkpoint, still on its workflow, and what each reviewer of each review round completed as.
 async function joined(jobs: JobStore, ticket: string): Promise<{ checkpoint: WorkflowCheckpointV1; rounds: Array<Record<string, string>> }> {
   const job = (await jobs.read('app', ticket))!;
@@ -300,80 +293,73 @@ async function joined(jobs: JobStore, ticket: string): Promise<{ checkpoint: Wor
   return { checkpoint, rounds: rounds.map((join) => Object.fromEntries(join.completions.map(({ result }) => [result.stepId, result.status]))) };
 }
 
-for (const engine of ['classic', 'workflow'] as const) {
-  for (const { failing, ticket, reviews, gates, fix, gateFixes, notes: expected } of [
-    {
-      failing: 'gate', ticket: 'J-5', reviews: [{ output: CLAUDE_FIX }, { output: CLAUDE_CLEAN }], gates: [{ exitCode: 3 }, { output: GATE_CLEAN }], gateFixes: 0,
-      fix: ['Review by Claude: The greeting is wrong.', '', '1. [R1, major] `README.md`: It greets the world. Expected: It greets the reader.'],
-      notes: ['The gate failed (gate_failed); it runs again in the next round, with the Claude review.'],
-    },
-    {
-      failing: 'Claude review', ticket: 'J-9', reviews: [{ noOutput: true }, { output: CLAUDE_CLEAN }], gates: [{ output: GATE_FIX }, { output: GATE_CLEAN }], gateFixes: 1,
-      fix: ['Review by Codex: a.txt is empty.', '', '1. [R1, major] `a.txt`: It is empty. Expected: A line.'], notes: [],
-    },
-  ]) {
-    test(`${engine} engine, the ${failing} fails beside the other reviewer's fix: that Fix section alone, no stop on the way; the next round runs both reviewers, then ready`, async () => {
-      const gateFailed = failing === 'gate';
-      const name = `round-${engine}-${ticket}`;
-      const env = await newEnv(name, roundEnv());
-      const repo = await newRepo(env, `${name}-repo`, false);
-      if (engine === 'workflow') {
-        await workflowEngine(env, repo);
-      }
-      await putTask(env, repo, ticket, 'Greet the reader');
-      await script(env, [
-        { write: { 'README.md': 'hello world\n', 'a.txt': '\n' }, text: 'Report of iteration 1' },
-        { write: { 'README.md': 'hello reader\n', 'a.txt': 'a line\n' }, text: '| R1 | fixed | Done. |' },
-        { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Greet the reader`) }, text: 'prepared' },
-      ]);
-      await reviewScript(env, reviews);
-      await codexScript(env, gates);
-      const served = await serve(env);
-      try {
-        await call(served, 'start', { workspace: 'app', ticket });
-        await waitFor(served, ticket, 'ready_for_human_review', 2);
-        // Exactly the Fix section the reviewer that finished makes alone.
-        assert.ok((await taskFile(repo, ticket)).endsWith(['## Fix 1', '', ...fix, ''].join('\n')), await taskFile(repo, ticket));
-        const jobs = new JobStore(env.state);
-        const failed = gateFailed ? await jobs.readGate('app', ticket, 1) : await jobs.readReview('app', ticket, 1);
-        assert.ok(failed !== undefined && 'error' in failed, JSON.stringify(failed));
-        // The capture keeps the failed attempt beside the other's fix; the next round runs both afresh.
-        const [{ classic, children }] = await roundsIn(jobs, ticket, 1) as [ReviewRoundInputV1];
-        const [broken, other] = gateFailed ? [children.codex_gate, children.claude_review] : [children.claude_review, children.codex_gate];
-        assert.deepEqual([classic.kind, broken.status, broken.result_attempt, other.status], ['fix', 'fail', failed.result_attempt, 'findings']);
-        const [second] = await roundsIn(jobs, ticket, 2);
-        assert.deepEqual([second!.children.claude_review.origin, second!.children.codex_gate.origin, second!.classic.kind], ['fresh', 'fresh', 'clean']);
-        assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [2, 2]);
-        const job = (await jobs.read('app', ticket))!;
-        assert.deepEqual([job.fixes, job.gate_fixes, (await jobs.readLedger('app', ticket)).map((entry) => `${entry.id}:${entry.status}`)], [1, gateFixes, ['R1:fixed']]);
-        // No stop on the way: the job never went to needs_human.
-        const raw = (await readFile(jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n');
-        assert.ok(!raw.some((line) => line.includes('"to":"needs_human"')));
-        // The Stream: a failed gate's line that it runs again.
-        const ctx = streamContext(jobs, 'app', ticket);
-        const notes: string[] = [];
-        for (const [index, line] of raw.entries()) {
-          for (const entry of await lineEntries(line, index, ctx)) {
-            if (entry.t === 'note' && entry.who === 'factory' && entry.text.startsWith('The gate failed')) {
-              notes.push(entry.text);
-            }
+for (const { failing, ticket, reviews, gates, fix, gateFixes, notes: expected } of [
+  {
+    failing: 'gate', ticket: 'J-5', reviews: [{ output: CLAUDE_FIX }, { output: CLAUDE_CLEAN }], gates: [{ exitCode: 3 }, { output: GATE_CLEAN }], gateFixes: 0,
+    fix: ['Review by Claude: The greeting is wrong.', '', '1. [R1, major] `README.md`: It greets the world. Expected: It greets the reader.'],
+    notes: ['The gate failed (gate_failed); it runs again in the next round, with the Claude review.'],
+  },
+  {
+    failing: 'Claude review', ticket: 'J-9', reviews: [{ noOutput: true }, { output: CLAUDE_CLEAN }], gates: [{ output: GATE_FIX }, { output: GATE_CLEAN }], gateFixes: 1,
+    fix: ['Review by Codex: a.txt is empty.', '', '1. [R1, major] `a.txt`: It is empty. Expected: A line.'], notes: [],
+  },
+]) {
+  test(`the ${failing} fails beside the other reviewer's fix: that Fix section alone, no stop on the way; the next round runs both reviewers, then ready`, async () => {
+    const gateFailed = failing === 'gate';
+    const name = `round-failed-${ticket}`;
+    const env = await newEnv(name, roundEnv());
+    const repo = await newRepo(env, `${name}-repo`, false);
+    await putTask(env, repo, ticket, 'Greet the reader');
+    await script(env, [
+      { write: { 'README.md': 'hello world\n', 'a.txt': '\n' }, text: 'Report of iteration 1' },
+      { write: { 'README.md': 'hello reader\n', 'a.txt': 'a line\n' }, text: '| R1 | fixed | Done. |' },
+      { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Greet the reader`) }, text: 'prepared' },
+    ]);
+    await reviewScript(env, reviews);
+    await codexScript(env, gates);
+    const served = await serve(env);
+    try {
+      await call(served, 'start', { workspace: 'app', ticket });
+      await waitFor(served, ticket, 'ready_for_human_review', 2);
+      // Exactly the Fix section the reviewer that finished makes alone.
+      assert.ok((await taskFile(repo, ticket)).endsWith(['## Fix 1', '', ...fix, ''].join('\n')), await taskFile(repo, ticket));
+      const jobs = new JobStore(env.state);
+      const failed = gateFailed ? await jobs.readGate('app', ticket, 1) : await jobs.readReview('app', ticket, 1);
+      assert.ok(failed !== undefined && 'error' in failed, JSON.stringify(failed));
+      // The capture keeps the failed attempt beside the other's fix; the next round runs both afresh.
+      const [{ classic, children }] = await roundsIn(jobs, ticket, 1) as [ReviewRoundInputV1];
+      const [broken, other] = gateFailed ? [children.codex_gate, children.claude_review] : [children.claude_review, children.codex_gate];
+      assert.deepEqual([classic.kind, broken.status, broken.result_attempt, other.status], ['fix', 'fail', failed.result_attempt, 'findings']);
+      const [second] = await roundsIn(jobs, ticket, 2);
+      assert.deepEqual([second!.children.claude_review.origin, second!.children.codex_gate.origin, second!.classic.kind], ['fresh', 'fresh', 'clean']);
+      assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [2, 2]);
+      const job = (await jobs.read('app', ticket))!;
+      assert.deepEqual([job.fixes, job.gate_fixes, (await jobs.readLedger('app', ticket)).map((entry) => `${entry.id}:${entry.status}`)], [1, gateFixes, ['R1:fixed']]);
+      // No stop on the way: the job never went to needs_human.
+      const raw = (await readFile(jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n');
+      assert.ok(!raw.some((line) => line.includes('"to":"needs_human"')));
+      // The Stream: a failed gate's line that it runs again.
+      const ctx = streamContext(jobs, 'app', ticket);
+      const notes: string[] = [];
+      for (const [index, line] of raw.entries()) {
+        for (const entry of await lineEntries(line, index, ctx)) {
+          if (entry.t === 'note' && entry.who === 'factory' && entry.text.startsWith('The gate failed')) {
+            notes.push(entry.text);
           }
         }
-        assert.deepEqual(notes, expected);
-        if (engine === 'workflow') {
-          const { checkpoint, rounds } = await joined(jobs, ticket);
-          const [skipped, found] = gateFailed ? ['codex_gate', 'claude_review'] : ['claude_review', 'codex_gate'];
-          assert.deepEqual(rounds, [{ [skipped]: 'skipped', [found]: 'findings' }, { claude_review: 'pass', codex_gate: 'pass' }]);
-          // The skipped reviewer's own result stays bound to its attempt, and both gate runs are charged, each once.
-          const attempt = Object.values(checkpoint.attempts).find((record) => record.stepId === skipped)!;
-          assert.deepEqual([attempt.disposition, attempt.resultRef?.path], ['completed', failed.result_attempt!.path]);
-          assert.deepEqual([checkpoint.usage.codex_tokens, job.gate_tokens], [{ total: 2200, complete: true }, 2200]);
-        }
-      } finally {
-        await stop(served);
       }
-    });
-  }
+      assert.deepEqual(notes, expected);
+      const { checkpoint, rounds } = await joined(jobs, ticket);
+      const [skipped, found] = gateFailed ? ['codex_gate', 'claude_review'] : ['claude_review', 'codex_gate'];
+      assert.deepEqual(rounds, [{ [skipped]: 'skipped', [found]: 'findings' }, { claude_review: 'pass', codex_gate: 'pass' }]);
+      // The skipped reviewer's own result stays bound to its attempt, and both gate runs are charged, each once.
+      const attempt = Object.values(checkpoint.attempts).find((record) => record.stepId === skipped)!;
+      assert.deepEqual([attempt.disposition, attempt.resultRef?.path], ['completed', failed.result_attempt!.path]);
+      assert.deepEqual([checkpoint.usage.codex_tokens, job.gate_tokens], [{ total: 2200, complete: true }, 2200]);
+    } finally {
+      await stop(served);
+    }
+  });
 }
 
 const CODEX_LIMITED = { error: "You've hit your usage limit. Try again in 2 hours." };
@@ -382,7 +368,6 @@ const CODEX_LIMITED = { error: "You've hit your usage limit. Try again in 2 hour
 const carriedRound = async (T: string, parked: boolean): Promise<void> => {
   const env = await newEnv(`round-carried-${T}`, roundEnv());
   const repo = await newRepo(env, `round-carried-${T}-repo`, false);
-  await workflowEngine(env, repo);
   await putTask(env, repo, T, 'Greet the reader');
   // R1 is contested and then accepted by the user; R2 stays open until the last Fix turn answers it.
   await script(env, [
@@ -419,8 +404,8 @@ const carriedRound = async (T: string, parked: boolean): Promise<void> => {
     await stop(served);
   }
 };
-test('workflow engine, the gate fails beside a Claude fix that raises only an accepted risk while an earlier finding is still open: the round goes on with the open finding', () => carriedRound('J-10', false));
-test('workflow engine, the same round when the gate first meets its usage limit and fails after Resume: it goes on with the open finding', () => carriedRound('J-14', true));
+test('the gate fails beside a Claude fix that raises only an accepted risk while an earlier finding is still open: the round goes on with the open finding', () => carriedRound('J-10', false));
+test('the same round when the gate first meets its usage limit and fails after Resume: it goes on with the open finding', () => carriedRound('J-14', true));
 
 // A clean verdict that leaves the marked path package.json unaccepted, stored while the round waits for the
 // other reviewer's usage limit: its Fix goes on whatever the other one's run after Resume ends with.
@@ -441,11 +426,10 @@ for (const { ticket, what, step, reviews, gates, lead, joins, runs } of [
     reviews: [{ output: CLAUDE_CLEAN }, acceptedPath(CLAUDE_CLEAN)], gates: [CODEX_LIMITED, { exitCode: 3 }, acceptedPath(GATE_CLEAN)], joins: { claude_review: 'findings', codex_gate: 'skipped' }, runs: [2, 3],
   },
 ]) {
-  test(`workflow engine, ${what}: the marked path the stored verdict does not accept is the Fix, no stop on the way, each gate run charged once`, async () => {
+  test(`${what}: the marked path the stored verdict does not accept is the Fix, no stop on the way, each gate run charged once`, async () => {
     const name = `round-parked-${ticket}`;
     const env = await newEnv(name, roundEnv());
     const repo = await newRepo(env, `${name}-repo`, false);
-    await workflowEngine(env, repo);
     await putTask(env, repo, ticket, 'Greet the reader');
     await script(env, [...UNACCEPTED, { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Greet the reader`) }, text: 'prepared' }]);
     await reviewScript(env, reviews);

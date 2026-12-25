@@ -1,5 +1,5 @@
-// End-to-end execution tests, second part: what the factory keeps out of a job's results or asks
-// to be acknowledged (sandbox placeholders, the Task's scope, sensitive paths), the job's images,
+// End-to-end execution tests, second part: what the factory keeps out of a job's results or a
+// clean verdict must accept (sandbox placeholders, the Task's scope, sensitive paths), the job's images,
 // the Fix round limit and the cloud credentials. The real `sf serve` and `sf` CLI with private
 // config and state directories, throwaway Git repositories and the fake Claude Code as the
 // Implementer executable, as in test/execution.test.ts, which runs the cycle, the rules and the
@@ -20,10 +20,12 @@ import { sandboxSettings } from '../src/config.js';
 import { ImplementerSession, type IdleOutcome, sandboxEnvDenials, sessionEnvironment } from '../src/session.js';
 import { writeTask } from '../src/task-file.js';
 import {
-  call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, refused, reviewLog, reviewScript, runCli, script, serve, stop, task, useFakeBwrap,
-  jobPrompt, waitFor,
+  call, codexLog, codexScript, type Env, FAKE, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, refused, reviewLog, reviewScript, runCli, script, serve, stop, task, useFakeBwrap,
+  waitFor, wholeFlow,
 } from './support/harness.js';
-import { CLAUDE_CLEAN, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, until } from './support/gate.js';
+import { CLAUDE_CLEAN, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, taskFile, testedPrompt, until } from './support/gate.js';
+
+wholeFlow();
 
 // The Fix headings of a Task file, an earlier Fix's pointer line (src/fix-history.ts) read as its heading.
 const FIX_HEADINGS = /^## Fix \d+(?=$| \(full text: )/gmu;
@@ -94,14 +96,23 @@ test('sandbox placeholders: the Patch leaves them out, they are removed from the
   await stop(served);
 });
 
-test("the Task's scope (SF-053): mark_clean needs the paths outside it acknowledged, with the undeclared sensitive ones; the Report and sf status name them", async () => {
+// The items of the Fix that each of the iterations 1 to count got, as the job saved it whole, each item without its number.
+const fixItems = (env: Env, ticket: string, count: number): Promise<string[][]> => Promise.all(Array.from({ length: count }, async (_, index) => {
+  const saved = await readFile(join(iterationDir(env, ticket, index + 1), 'fix.md'), 'utf8');
+  return [...saved.matchAll(/^\d+\. (.+)$/gmu)].map((match) => match[1]!);
+}));
+const sensitivePathItem = (id: string, path: string): string => `[${id}, major] \`${path}\`: Undeclared sensitive path. Expected: Remove it, or justify it in the Report.`;
+const scopePathItem = (id: string, path: string): string => `[${id}, major] \`${path}\`: Outside the Task's scope. Expected: Remove the change, or justify it in the Report.`;
+
+test("the Task's scope (SF-053): a clean verdict must accept the paths outside it, with the undeclared sensitive ones, else they are its Fix; the Report and sf status name them", async () => {
   const env = await newEnv('scope');
   const repo = await newRepo(env, 'scope-repo', true);
   const content = `---\nticket: O-2\ntitle: Scoped change\nbase: main\nscope: [README.md, src/**]\n---\n\n# O-2: Scoped change\n\nChange things.\n`;
   await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'O-2', content, new JobStore(env.state));
   await script(env, [
     { write: { 'README.md': 'x\n', 'src/a.ts': 'a\n', 'notes.txt': 'n\n', '.editorconfig': 'root = true\n' }, text: 'iteration 1' },
-    { write: { '.software-factory/O-2.mr.md': mrText('feat(O-2): Scoped change') }, text: 'prepared' },
+    { text: 'iteration 2' }, { text: 'iteration 3' },
+    { waitFile: 'prepare', write: { '.software-factory/O-2.mr.md': mrText('feat(O-2): Scoped change') }, text: 'prepared' },
   ]);
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'O-2' });
@@ -110,16 +121,24 @@ test("the Task's scope (SF-053): mark_clean needs the paths outside it acknowled
   assert.match(first.report, /\n## Changed files\n\n### Sensitive\n\n- \.editorconfig \(undeclared\)\n\n### Outside the Task's scope\n\n- \.editorconfig\n- notes\.txt\n\n\| Path/);
   const one = await runCli(env, ['status', 'app', 'O-2']);
   assert.match(one.stdout, /\nsensitive: \.editorconfig \(undeclared\)\nout of scope: \.editorconfig, notes\.txt\ndeleted: none\n$/);
-  const unacknowledged = await refused(served, 'mark_clean', { workspace: 'app', ticket: 'O-2' });
-  assert.equal(unacknowledged.code, 'sensitive_unacknowledged');
-  assert.equal(unacknowledged.message, "Undeclared sensitive path(s) in the reviewed iteration: .editorconfig. Path(s) outside the Task's scope in the reviewed iteration: .editorconfig, notes.txt. Each must be named in the accepted sensitive paths with the reason it is needed; otherwise it is a fix item.");
-  assert.equal((await refused(served, 'mark_clean', { workspace: 'app', ticket: 'O-2', sensitive: ['.editorconfig'] })).message, "Path(s) outside the Task's scope in the reviewed iteration: notes.txt. Each must be named in the accepted sensitive paths with the reason it is needed; otherwise it is a fix item.");
-  assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'O-2', sensitive: ['.editorconfig', 'notes.txt'] })).state, 'preparing_mr');
-  await waitFor(served, 'O-2', 'ready_for_human_review', 1);
+  // Accepted by the clean verdict: nothing, then .editorconfig alone, then both.
+  await call(served, 'mark_clean', { workspace: 'app', ticket: 'O-2' });
+  await waitFor(served, 'O-2', 'awaiting_review', 2);
+  await call(served, 'mark_clean', { workspace: 'app', ticket: 'O-2', sensitive: ['.editorconfig'] });
+  await waitFor(served, 'O-2', 'awaiting_review', 3);
+  assert.deepEqual((await taskFile(repo, 'O-2')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2']);
+  assert.deepEqual(await fixItems(env, 'O-2', 2), [
+    [sensitivePathItem('R1', '.editorconfig'), scopePathItem('R2', '.editorconfig'), scopePathItem('R3', 'notes.txt')],
+    [scopePathItem('R3', 'notes.txt')],
+  ]);
+  await call(served, 'mark_clean', { workspace: 'app', ticket: 'O-2', sensitive: ['.editorconfig', 'notes.txt'] });
+  await waitFor(served, 'O-2', 'preparing_mr', 3);
+  await writeFile(join(env.home, 'prepare'), '');
+  await waitFor(served, 'O-2', 'ready_for_human_review', 3);
   await stop(served);
 });
 
-test('sensitive paths (SF-024): declared by may_touch or not, deleted files, mark_clean needs the undeclared ones acknowledged, the Report and notifications name them', async () => {
+test('sensitive paths (SF-024): declared by may_touch or not, deleted files, a clean verdict must accept the undeclared ones, else they are its Fix; the Report and sf status name them', async () => {
   const env = await newEnv('sensitive', { SF_SENSITIVE_PATHS: 'docs/*.lock' });
   const repo = await newRepo(env, 'sensitive-repo', true);
   await writeFile(join(repo, 'package.json'), '{}\n');
@@ -137,7 +156,8 @@ test('sensitive paths (SF-024): declared by may_touch or not, deleted files, mar
       run: [['rm', 'src/old.ts', 'package-lock.json']],
       text: 'iteration 1',
     },
-    { write: { '.software-factory/S-1.mr.md': mrText('feat(S-1): Touch files') }, text: 'prepared' },
+    { text: 'iteration 2' }, { text: 'iteration 3' },
+    { waitFile: 'prepare', write: { '.software-factory/S-1.mr.md': mrText('feat(S-1): Touch files') }, text: 'prepared' },
   ]);
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'S-1' });
@@ -155,16 +175,21 @@ test('sensitive paths (SF-024): declared by may_touch or not, deleted files, mar
   const one = await runCli(env, ['status', 'app', 'S-1']);
   assert.match(one.stdout, /\nsensitive: package-lock\.json \(undeclared\), package\.json, \.github\/workflows\/ci\.yml \(undeclared\), docs\/dep\.lock\ndeleted: package-lock\.json, src\/old\.ts\n$/);
 
-  // Clean without the undeclared paths is refused and starts nothing; with them it prepares the branch.
-  const unacknowledged = await refused(served, 'mark_clean', { workspace: 'app', ticket: 'S-1' });
-  assert.equal(unacknowledged.code, 'sensitive_unacknowledged');
-  assert.match(unacknowledged.message, /^Undeclared sensitive path\(s\) in the reviewed iteration: package-lock\.json, \.github\/workflows\/ci\.yml\. Each must be named in the accepted sensitive paths with the reason it is needed; otherwise it is a fix item\.$/);
-  assert.doesNotMatch(unacknowledged.message, /request_fix|mark_clean/);
-  assert.equal((await refused(served, 'mark_clean', { workspace: 'app', ticket: 'S-1', sensitive: ['package-lock.json'] })).code, 'sensitive_unacknowledged');
-  assert.equal((await call(served, 'check', { workspace: 'app', ticket: 'S-1' })).state, 'awaiting_review');
-  assert.equal((await fakeLog(env)).length, 1);
-  assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'S-1', sensitive: ['package-lock.json', '.github/workflows/ci.yml'] })).state, 'preparing_mr');
-  await waitFor(served, 'S-1', 'ready_for_human_review', 1);
+  // A clean verdict without the undeclared paths prepares nothing: those it leaves are a Fix, and the
+  // same change waits for the next verdict; with them the branch is prepared.
+  await call(served, 'mark_clean', { workspace: 'app', ticket: 'S-1' });
+  await waitFor(served, 'S-1', 'awaiting_review', 2);
+  await call(served, 'mark_clean', { workspace: 'app', ticket: 'S-1', sensitive: ['package-lock.json'] });
+  await waitFor(served, 'S-1', 'awaiting_review', 3);
+  assert.deepEqual(await fixItems(env, 'S-1', 2), [
+    [sensitivePathItem('R1', 'package-lock.json'), sensitivePathItem('R2', '.github/workflows/ci.yml')],
+    [sensitivePathItem('R2', '.github/workflows/ci.yml')],
+  ]);
+  assert.deepEqual((await fakeLog(env)).slice(1).map((run) => run.prompt.split('\n')[0]), ['/implement .software-factory/S-1.md Fix 1', '/implement .software-factory/S-1.md Fix 2']);
+  await call(served, 'mark_clean', { workspace: 'app', ticket: 'S-1', sensitive: ['package-lock.json', '.github/workflows/ci.yml'] });
+  await waitFor(served, 'S-1', 'preparing_mr', 3);
+  await writeFile(join(env.home, 'prepare'), '');
+  await waitFor(served, 'S-1', 'ready_for_human_review', 3);
   assert.equal(git(repo, 'show', '--name-status', '--format=', 'S-1-touch-files').trim().split('\n').sort().join(','), 'A\t.github/workflows/ci.yml,A\tdocs/dep.lock,A\tsrc/a.ts,D\tpackage-lock.json,D\tsrc/old.ts,M\tpackage.json');
   await stop(served);
 });
@@ -233,7 +258,7 @@ test('images (SF-065): Start refuses an unusable image; the job copies the refer
     const log = await fakeLog(env);
     // The first turn: the prompt text as before with the images line, then each image named and its block.
     assert.deepEqual(log[0]!.blocks, [
-      { type: 'text', text: await jobPrompt(env, firstPrompt('D-1', []), 'D-1', 1, imagesLine) },
+      { type: 'text', text: await testedPrompt(env, firstPrompt('D-1', []), 'D-1', 1, imagesLine) },
       { type: 'text', text: 'Image D-1/form.gif ("the form"), referenced in the Task file:' },
       { type: 'image', media_type: 'image/gif', bytes: GIF.length, sha256: sha(GIF) },
       { type: 'text', text: 'Image D-1/1.png ("one"), referenced in the Task file:' },
@@ -241,7 +266,7 @@ test('images (SF-065): Start refuses an unusable image; the job copies the refer
     ]);
     assert.ok(log[0]!.prompt.startsWith('/implement .software-factory/D-1.md\n\nThe Task\'s images are in '), log[0]!.prompt);
     // A Fix prompt names the folder; no blocks. The MR text turn is as before.
-    assert.equal(log[1]!.prompt, await jobPrompt(env, '/implement .software-factory/D-1.md Fix 1', 'D-1', 2, imagesLine));
+    assert.equal(log[1]!.prompt, await testedPrompt(env, '/implement .software-factory/D-1.md Fix 1', 'D-1', 2, imagesLine));
     assert.equal(log[1]!.blocks, undefined);
     assert.doesNotMatch(log[2]!.prompt, /The Task's images/);
     assert.equal(log[2]!.blocks, undefined);
@@ -297,7 +322,7 @@ test('the Fix round limit by default (SF-131): the fourth Fix is refused; its it
     const limited = await waitFor(served, 'LIM-1', 'needs_human', 4);
     assert.deepEqual(limited.error, {
       code: 'iteration_limit',
-      message: "3 of the job's review rounds made no progress (SF_MAX_ITERATIONS is 3): each left no fewer open blocker and major findings than the fewest before, or reopened a fixed or left one. Open blocker or major findings: 1 (1 raised by the last review, 0 of them reopened; 0 carried from earlier rounds). The user decides how to go on: sf accept takes iteration 4 as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.",
+      message: "3 of the job's review rounds made no progress, reaching the workflow's limit of 3 stalled review rounds (stalled_review_rounds). Each left no fewer open blocker or major findings than the fewest before, or reopened a fixed or left one. Open blocker or major findings: 1 (1 raised by the last review, 0 of them reopened; 0 carried from earlier rounds). The user decides how to go on: sf accept takes iteration 4 as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.",
     });
     assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-1.md'), 'utf8')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2', '## Fix 3']);
     const jobs = new JobStore(env.state);
@@ -356,7 +381,7 @@ test("the user's message at the Fix round limit starts the count again and carri
     await waitFor(served, 'LIM-3', 'ready_for_human_review', 5);
     const note = heldBackNote(ledger, 3);
     assert.match(note, /^- \[R3, major\] `a\.txt`: Problem 3\. Expected: Solved 3\.$/m);
-    assert.equal((await fakeLog(env))[3]!.prompt, await jobPrompt(env, `Go on.\n\n${note}`, 'LIM-3', 4));
+    assert.equal((await fakeLog(env))[3]!.prompt, await testedPrompt(env, `Go on.\n\n${note}`, 'LIM-3', 4));
     const after = await jobs.readLedger('app', 'LIM-3');
     assert.equal(after.find((entry) => entry.id === 'R3')?.status, 'fixed');
     assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-3.md'), 'utf8')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2', '## Fix 4']);
@@ -492,7 +517,7 @@ test('the Fix round limit counts rounds without progress: a round that lowers th
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'LIM-2' });
     const limited = await waitFor(served, 'LIM-2', 'needs_human', 3);
-    assert.deepEqual(limited.error, { code: 'iteration_limit', message: iterationLimitMessage(1, 1, { open: 1, raised: 1, reopened: 1, progress: false, least: 1 }, 3) });
+    assert.deepEqual(limited.error, { code: 'iteration_limit', message: iterationLimitMessage(1, 1, { open: 1, raised: 1, reopened: 1, progress: false, least: 1 }, 3, true) });
     assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-2.md'), 'utf8')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2']);
     const jobs = new JobStore(env.state);
     const job = await jobs.read('app', 'LIM-2');

@@ -15,7 +15,9 @@ import { test } from 'node:test';
 import { LIGHT_SKIPPED } from '../src/gate-level.js';
 import { JobStore } from '../src/jobs.js';
 import { writeTask } from '../src/task-file.js';
-import { call, codexLog, codexScript, type Env, fakeCodex, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeCodex, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const T = 'DL-1';
 const GATE_CLEAN = { verdict: 'clean', summary: 'Codex found it right.', items: [], accepted_sensitive: [] };
@@ -42,6 +44,8 @@ const CSS_FIX = turn({ 'src/app.css': '.a { color: blue; }\n' }, 'Report of the 
 async function deltaEnv(name: string, extra: Record<string, string> = {}, scope?: string): Promise<Env> {
   const env = await newEnv(name, { SF_REVIEW: 'on', SF_GATE: 'codex', SF_CODEX: fakeCodex, ...extra });
   const repo = await newRepo(env, `${name}-repo`, false);
+  // A Claude review that the test does not script is clean.
+  await reviewScript(env, []);
   if (scope === undefined) {
     await putTask(env, repo, T, 'Style the page');
   } else {
@@ -209,18 +213,20 @@ test('DL-10: a delta built at publish whose baseline tree is gone when its revie
   try {
     await call(served, 'start', { workspace: 'app', ticket: T });
     await waitFor(served, T, 'ready_for_human_review', 1);
-    // The delta round's first Claude review fails, so the review runs again on sf review, its gate
-    // level and the gate's verdict kept: the reviewer is the first to meet the gone tree.
+    // The delta round's first Claude review fails, so the round runs again on sf review, its gate
+    // level kept: a reviewer is the first to meet the gone tree.
     await reviewScript(env, [{ noOutput: true }]);
     await say(env, 'Make', 'it', 'blue');
     assert.equal((await waitFor(served, T, 'needs_human', 2)).error.code, 'review_failed');
     const second = JSON.parse(await readFile(metaPath(env, 2), 'utf8'));
     assert.equal(second.delta.from, 1);
     await writeFile(metaPath(env, 2), JSON.stringify({ ...second, delta: { ...second.delta, from_tree: 'b'.repeat(40) } }));
+    const decided = await level(env, 2);
     const retried = await runCli(env, ['review', 'app', T]);
     assert.equal(retried.code, 0, retried.stderr);
     const ready = await waitFor(served, T, 'ready_for_human_review', 2);
     assert.equal(ready.error, undefined);
+    assert.deepEqual(await level(env, 2), decided);
     const why = 'git could not rebuild the delta from the trees of iteration 1 and this iteration';
     assert.deepEqual((await store(env).readMeta('app', T, 2)).delta, { from: 1, skipped: why });
     const whole = (await reviewLog(env)).at(-1)!.prompt;

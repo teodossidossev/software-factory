@@ -21,8 +21,10 @@ import { loadHandbook } from '../src/server.js';
 import { writeTask } from '../src/task-file.js';
 import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import { fetchRaw } from './support/dashboard-client.js';
-import { call, codexLog, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
-import { alive, CLAUDE_CLEAN, eventsOf, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText, taskFile, until } from './support/gate.js';
+import { call, codexLog, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor, wholeFlow } from './support/harness.js';
+import { alive, CLAUDE_CLEAN, eventsOf, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText, option, taskFile, until } from './support/gate.js';
+
+wholeFlow();
 
 // The Fix headings of a Task file, an earlier Fix's pointer line (src/fix-history.ts) read as its heading.
 const FIX_HEADINGS = /^## Fix \d+(?=$| \(full text: )/gmu;
@@ -46,7 +48,7 @@ test('SF_GATE_MAX_ROUNDS=1: the second fix of the gate is not applied; needs_hum
     await call(served, 'start', { workspace: 'app', ticket: 'G-3' });
     const limited = await waitFor(served, 'G-3', 'needs_human', 2);
     assert.equal(limited.error.code, 'gate_rounds');
-    assert.match(limited.error.message, /SF_GATE_MAX_ROUNDS \(1\)/);
+    assert.ok(limited.error.message.includes("reached 1, the workflow's limit of 1 stalled gate rounds (stalled_gate_rounds). The fix was not applied."), limited.error.message);
     assert.ok(limited.error.message.includes(`Claude: ${CLAUDE_CLEAN.summary}`), limited.error.message);
     assert.ok(limited.error.message.includes('Codex: Still wrong.'), limited.error.message);
     assert.deepEqual((await taskFile(repo, 'G-3')).match(/^## Fix \d+$/gm), ['## Fix 1']);
@@ -78,7 +80,7 @@ test('SF_GATE_MAX_ROUNDS=2 counts the gate\'s fix rounds without progress: a new
     await call(served, 'start', { workspace: 'app', ticket: 'G-21' });
     const limited = await waitFor(served, 'G-21', 'needs_human', 4);
     assert.equal(limited.error.code, 'gate_rounds');
-    assert.equal(limited.error.message, gateRoundsMessage(2, 2, { open: 1, raised: 1, reopened: 0, progress: false, least: 1 }, CLAUDE_CLEAN.summary, 'Still wrong.'));
+    assert.equal(limited.error.message, gateRoundsMessage(2, 2, { open: 1, raised: 1, reopened: 0, progress: false, least: 1 }, CLAUDE_CLEAN.summary, 'Still wrong.', true));
     // The earlier Fixes are pointer lines, their bodies saved whole in the job directory.
     assert.deepEqual((await taskFile(repo, 'G-21')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2', '## Fix 3']);
     assert.match((await readFile(join(env.state, 'jobs', 'app', 'G-21', 'iterations', '001', 'fix.md'), 'utf8')), /^## Fix 1\n\nReview by Claude: /u);
@@ -149,6 +151,7 @@ test('SF_GATE_MAX_TOKENS: a run that pushes the job over is not applied, and no 
   const env = await newEnv('gate-budget', gateEnv({ SF_GATE_MAX_TOKENS: '1000' }));
   const repo = await newRepo(env, 'gate-budget-repo', false);
   await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: '| R1 | fixed | Done. |' }, { write: { 'b.txt': '1\n' } }]);
+  await reviewScript(env, []);
   await codexScript(env, [
     { output: GATE_FIX, usage: { input_tokens: 900, cached_input_tokens: 0, output_tokens: 100 } },
     { output: GATE_CLEAN, usage: { input_tokens: 1400, cached_input_tokens: 1000, output_tokens: 100 } },
@@ -241,7 +244,7 @@ test('the gate budget grows with the change: SF_GATE_MAX_TOKENS for every starte
     await call(served, 'start', { workspace: 'app', ticket: 'B-4' });
     const stopped = await waitFor(served, 'B-4', 'needs_human', 3);
     assert.equal(stopped.error.code, 'gate_budget');
-    assert.equal(stopped.error.message, budgetMessage(2000, 2000, 2003));
+    assert.equal(stopped.error.message, budgetMessage(2000, 2000, 2003, { frozen: true, value: { tokens_per_block: 1000, changed_lines_per_block: 2000 } }));
     assert.equal((await codexLog(env)).length, 2);
     assert.deepEqual((await taskFile(repo, 'B-4')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2']);
   } finally {
@@ -261,6 +264,7 @@ test('a failed gate (a non-zero exit, no output, an invalid output, an invalid v
     { run: { delayMs: 10_000 }, message: /^Codex timed out after 2000 ms and was stopped \(SIGTERM\)\.$/ },
   ];
   await script(env, cases.map((_, index) => ({ write: { [`f${index}.txt`]: 'f\n' } })));
+  await reviewScript(env, []);
   await codexScript(env, cases.map((entry) => entry.run));
   const served = await serve(env);
   try {
@@ -290,6 +294,7 @@ test('abort during a gate run kills Codex; its outcome is never applied', async 
   const repo = await newRepo(env, 'gate-abort-repo', false);
   await putTask(env, repo, 'A-1', 'Abort');
   await script(env, [{ write: { 'a.txt': 'a\n' } }]);
+  await reviewScript(env, []);
   await codexScript(env, [{ delayMs: 4000, output: GATE_FIX }]);
   const served = await serve(env);
   try {
@@ -308,6 +313,7 @@ test('abort during a gate run kills Codex; its outcome is never applied', async 
     const checked = await call(served, 'check', { workspace: 'app', ticket: 'A-1' });
     assert.equal(checked.state, 'aborted');
     assert.equal(await new JobStore(env.state).readGate('app', 'A-1', 1), undefined);
+    assert.equal(await exists(option(run!.argv, 'output-last-message')!), false);
     assert.equal(await exists(join(iterationDir(env, 'A-1', 1), 'gate-output.json')), false);
     assert.equal((await eventsOf(env, 'A-1')).filter((record) => record.reviewer === 'codex').length, 0);
   } finally {
@@ -326,6 +332,7 @@ test('sf serve stopped during a gate run leaves the runner and Codex to finish, 
     { write: { 'b.txt': 'b\n' } },
     { write: { '.software-factory/R-2.mr.md': mrText('feat(R-2): Killed') }, text: 'prepared' },
   ]);
+  await reviewScript(env, []);
   await codexScript(env, [{ delayMs: 5_000, output: GATE_CLEAN }, { delayMs: 30_000 }, { output: GATE_CLEAN }]);
   const jobs = new JobStore(env.state);
   const lock = (ticket: string): string => join(env.state, 'jobs', 'app', ticket, 'runner.pid');
@@ -392,6 +399,7 @@ test('gate off: SF_GATE=off, and SF_CODEX pointing at nothing (one line at sf se
     const repo = await newRepo(env, `${name}-repo`, false);
     await putTask(env, repo, 'O-1', 'Off');
     await script(env, [{ write: { 'o.txt': 'o\n' } }, { write: { '.software-factory/O-1.mr.md': mrText('feat(O-1): Off') }, text: 'prepared' }]);
+    await reviewScript(env, []);
     const served = await serve(env);
     try {
       if (line === undefined) {
@@ -459,14 +467,16 @@ test('sf accept (SF-047): after gate_rounds with a clean Claude review the job g
 
     const override = JSON.parse(await readFile(join(iterationDir(env, 'G-8', 2), 'gate-override.json'), 'utf8'));
     assert.match(override.at, /^\d{4}-\d\d-\d\dT/);
+    // The command of the user's that made it.
+    assert.match(override.continuation, /^command:accept:\d{8}T\d{9}Z-[0-9a-f]{8}$/);
     // The gate's items as written, each with the ledger entry its finding of the verdict's result reopens.
-    assert.deepEqual({ ...override, at: undefined }, { at: undefined, code: 'gate_rounds', unapplied: stillWrong.items.map((item, at) => ({ ...item, ledger_id: at === 0 ? 'R1' : null })) });
+    assert.deepEqual({ ...override, at: undefined, continuation: undefined }, { at: undefined, continuation: undefined, code: 'gate_rounds', unapplied: stillWrong.items.map((item, at) => ({ ...item, ledger_id: at === 0 ? 'R1' : null })) });
     const linked = JSON.parse(await readFile(join(iterationDir(env, 'G-8', 2), 'gate.json'), 'utf8')) as { result_attempt: { id: string } };
     const result = JSON.parse(await readFile(join(iterationDir(env, 'G-8', 2), `gate.result-${linked.result_attempt.id}.json`), 'utf8')) as { findings: Array<Record<string, unknown>> };
     assert.deepEqual(result.findings.map((finding) => [finding.path, 'ledger_id' in finding, finding.ledger_id]), [['a.txt', true, 'R1'], ['a.txt', false, undefined]]);
     const events = await eventsOf(env, 'G-8');
     const index = events.findIndex((record) => record.type === 'gate_overridden');
-    assert.deepEqual({ ...events[index], ts: undefined }, { ts: undefined, iteration: 2, type: 'gate_overridden', code: 'gate_rounds', unapplied: 2 });
+    assert.deepEqual({ ...events[index], ts: undefined }, { ts: undefined, iteration: 2, type: 'gate_overridden', code: 'gate_rounds', unapplied: 2, continuation: override.continuation, effect: 'event:gate_overridden' });
     // Recorded before the job moved on to MR preparation.
     assert.deepEqual((events[index + 1]!.state as { from: string; to: string }), { from: 'needs_human', to: 'preparing_mr' });
     assert.match((await runCli(env, ['watch', 'app', 'G-8', '--once'])).stdout, /^\d\d:\d\d:\d\d \[2\] gate overridden by the user \(gate_rounds\): 2 Codex items not applied$/m);
@@ -508,7 +518,7 @@ test('sf accept (SF-115, SF-131): at iteration_limit the job goes on to MR prepa
     const limited = await waitFor(served, 'G-15', 'needs_human', 2);
     assert.deepEqual(limited.error, {
       code: 'iteration_limit',
-      message: iterationLimitMessage(1, 1, { open: 1, raised: 1, reopened: 0, progress: false, least: 1 }, 2),
+      message: iterationLimitMessage(1, 1, { open: 1, raised: 1, reopened: 0, progress: false, least: 1 }, 2, true),
     });
     // The refused verdict's item is an open ledger entry with its id.
     const ledger = JSON.parse(await readFile(join(env.state, 'jobs', 'app', 'G-15', 'ledger.json'), 'utf8')) as Array<{ id: string; status: string; problem: string }>;
@@ -526,10 +536,11 @@ test('sf accept (SF-115, SF-131): at iteration_limit the job goes on to MR prepa
 
     const override = JSON.parse(await readFile(join(iterationDir(env, 'G-15', 2), 'gate-override.json'), 'utf8'));
     assert.match(override.at, /^\d{4}-\d\d-\d\dT/);
-    assert.deepEqual({ ...override, at: undefined }, { at: undefined, code: 'iteration_limit', unapplied: another.items.map((item) => ({ id: 'R2', path: item.path, problem: item.problem, expected: item.expected, severity: item.severity, ledger_id: 'R2' })) });
+    assert.match(override.continuation, /^command:accept:\d{8}T\d{9}Z-[0-9a-f]{8}$/);
+    assert.deepEqual({ ...override, at: undefined, continuation: undefined }, { at: undefined, continuation: undefined, code: 'iteration_limit', unapplied: another.items.map((item) => ({ id: 'R2', path: item.path, problem: item.problem, expected: item.expected, severity: item.severity, ledger_id: 'R2' })) });
     const events = await eventsOf(env, 'G-15');
     const index = events.findIndex((record) => record.type === 'gate_overridden');
-    assert.deepEqual({ ...events[index], ts: undefined }, { ts: undefined, iteration: 2, type: 'gate_overridden', code: 'iteration_limit', unapplied: 1 });
+    assert.deepEqual({ ...events[index], ts: undefined }, { ts: undefined, iteration: 2, type: 'gate_overridden', code: 'iteration_limit', unapplied: 1, continuation: override.continuation, effect: 'event:gate_overridden' });
     const mr = await readFile(join(env.state, 'jobs', 'app', 'G-15', 'mr.md'), 'utf8');
     assert.ok(!mr.includes('### Accepted over a stop') && !mr.includes('The user accepted'), mr);
     const jobs = new JobStore(env.state);

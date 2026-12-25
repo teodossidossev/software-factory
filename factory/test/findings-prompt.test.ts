@@ -11,9 +11,11 @@ import { test } from 'node:test';
 import { findingsBlock, firstPrompt } from '../src/execution/prompts.js';
 import { type Check, checklistText } from '../src/findings-checklist.js';
 import { JobStore } from '../src/jobs.js';
-import { assertRules, codexLog, codexScript, type Env, fakeLog, jobPrompt, newEnv, newRepo, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor, call } from './support/harness.js';
-import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv, mrText } from './support/gate.js';
+import { assertRules, codexLog, codexScript, type Env, fakeLog, newEnv, newRepo, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor, call, wholeFlow } from './support/harness.js';
+import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv, mrText, testedPrompt } from './support/gate.js';
 import { eventsOf, LONG } from './support/pause.js';
+
+wholeFlow();
 
 const checks = (...texts: string[]): Check[] => texts.map((text, index) => ({ text, findings: 5 - index, jobs: 2 }));
 const CHECKLIST = checklistText('2026-11-24', 14, 5, checks('Name each changed setting in the summary', 'Keep error messages specific'));
@@ -49,7 +51,7 @@ test('the findings checklist (SF-318-2): the first prompt carries the block afte
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'F-1' });
     await waitFor(served, 'F-1', 'awaiting_review', 1);
-    assert.equal((await fakeLog(env))[0]!.prompt, await jobPrompt(env, `/implement .software-factory/F-1.md\n\n${BLOCK.trimEnd()}`, 'F-1', 1));
+    assert.equal((await fakeLog(env))[0]!.prompt, await testedPrompt(env, `/implement .software-factory/F-1.md\n\n${BLOCK.trimEnd()}`, 'F-1', 1));
     assert.equal(await readFile(findingsFile(env, 'F-1'), 'utf8'), BLOCK);
     assert.equal((await jobs.read('app', 'F-1'))!.findings_checklist, sha(BLOCK));
 
@@ -73,11 +75,11 @@ test('the findings checklist (SF-318-2): the first prompt carries the block afte
     assert.equal((await runCli(env, ['pause', 'app', 'P-1'])).code, 0);
     assert.equal((await runCli(env, ['resume', 'app', 'P-1', 'go', 'on'])).code, 0);
     await waitFor(served, 'P-1', 'awaiting_review', 1);
-    assert.equal((await fakeLog(env)).at(-1)!.prompt, await jobPrompt(env, `${later.trimEnd()}\n\ngo on`, 'P-1', 1));
+    assert.equal((await fakeLog(env)).at(-1)!.prompt, await testedPrompt(env, `${later.trimEnd()}\n\ngo on`, 'P-1', 1));
     assert.equal((await runCli(env, ['pause', 'app', 'P-2'])).code, 0);
     assert.equal((await runCli(env, ['resume', 'app', 'P-2'])).code, 0);
     await waitFor(served, 'P-2', 'awaiting_review', 1);
-    assert.equal((await fakeLog(env)).at(-1)!.prompt, await jobPrompt(env, firstPrompt('P-2', [], ['implement'], later), 'P-2', 1));
+    assert.equal((await fakeLog(env)).at(-1)!.prompt, await testedPrompt(env, firstPrompt('P-2', [], ['implement'], later), 'P-2', 1));
     assert.equal((await jobs.read('app', 'P-2'))!.findings_checklist, sha(later));
     // The checklist stays in the messages: the system prompt of each session is the rules block alone.
     (await fakeLog(env)).forEach((run) => assertRules(run, rules));
@@ -101,13 +103,13 @@ test('the findings checklist (SF-318-2): no file, a file without checks or SF_FI
     await waitFor(served, ticket, 'awaiting_review', 1);
     return (await fakeLog(env)).at(-1)!.prompt;
   };
-  const plain = (ticket: string): Promise<string> => jobPrompt(env, `/implement .software-factory/${ticket}.md`, ticket, 1);
+  const plain = (ticket: string): Promise<string> => testedPrompt(env, `/implement .software-factory/${ticket}.md`, ticket, 1);
   try {
     assert.equal(await start('N-1'), await plain('N-1'));
     await putChecklist(env, '<!-- generated 2026-11-24 from 3 findings in 1 jobs -->\n');
     assert.equal(await start('N-2'), await plain('N-2'));
     await putChecklist(env, CHECKLIST);
-    assert.equal(await start('N-3'), await jobPrompt(env, `/implement .software-factory/N-3.md\n\n${BLOCK.trimEnd()}`, 'N-3', 1));
+    assert.equal(await start('N-3'), await testedPrompt(env, `/implement .software-factory/N-3.md\n\n${BLOCK.trimEnd()}`, 'N-3', 1));
     assert.equal((await jobs.read('app', 'N-3'))!.findings_checklist, sha(BLOCK));
     // A checklist that cannot be read (a directory in its place): the job starts without it.
     await rm(checklistFile(env));
@@ -136,7 +138,7 @@ test('the findings checklist (SF-318-2): no file, a file without checks or SF_FI
   try {
     await call(offServed, 'start', { workspace: 'app', ticket: 'O-1' });
     await waitFor(offServed, 'O-1', 'awaiting_review', 1);
-    assert.equal((await fakeLog(off))[0]!.prompt, await jobPrompt(off, '/implement .software-factory/O-1.md', 'O-1', 1));
+    assert.equal((await fakeLog(off))[0]!.prompt, await testedPrompt(off, '/implement .software-factory/O-1.md', 'O-1', 1));
     assert.equal((await new JobStore(off.state).read('app', 'O-1'))!.findings_checklist, null);
     assert.ok(await missing(findingsFile(off, 'O-1')));
   } finally {

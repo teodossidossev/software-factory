@@ -3,7 +3,8 @@
 // waiting merge check that goes before a waiting test step, a mark held outside that holds test
 // steps back, an abort, a waiting merge check killed with SIGKILL (the mark is freed), two merge
 // checks before one test step, flock missing or failing (no host path in the message), a
-// rejecting onWait and the mark held on its own (holdMergeCheckMark). Each test has its state directory in a fresh temporary folder; they skip where
+// rejecting onWait, the mark held on its own (holdMergeCheckMark), and the lane for GitHub's machines,
+// which neither the test lane nor the mark holds back. Each test has its state directory in a fresh temporary folder; they skip where
 // flock --no-fork is not supported (util-linux before 2.38).
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
@@ -13,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { holdMergeCheckMark, TEST_LANE_FAILED, TEST_LANE_FILE, TEST_LANE_MERGE_CHECK_FILE, type TestLane, type TestLaneOptions, takeTestLane } from '../src/test-lane.js';
+import { holdMergeCheckMark, TEST_LANE_FAILED, TEST_LANE_FILE, TEST_LANE_GITHUB_FILE, TEST_LANE_MERGE_CHECK_FILE, type TestLane, type TestLaneOptions, takeTestLane } from '../src/test-lane.js';
 
 const SELF = fileURLToPath(import.meta.url);
 // The child mode of the SIGKILL test: this file takes the lane as a merge check in a process of
@@ -520,6 +521,76 @@ if (process.env[CHILD] !== undefined) {
     } finally {
       await outside.release();
       await held?.release();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  laneTest('TL-13: with one of the two lanes held, a taker of the other gets it at once', async () => {
+    const dir = await folder();
+    const github = join(dir, TEST_LANE_GITHUB_FILE);
+    const { lane } = files(dir);
+    try {
+      for (const [first, second, file, other] of [['tests', 'github', lane, github], ['github', 'tests', github, lane], ['github', 'merge_check', github, lane]] as const) {
+        const held = await take(dir, first);
+        assert.deepEqual([isFree(file), isFree(other)], [false, true]);
+        const { taking, told } = waiter(dir, second);
+        const beside = await taking;
+        assert.ok(held !== undefined && beside !== undefined);
+        assert.deepEqual([told, isFree(file), isFree(other)], [[], false, false]);
+        assert.match(await readFile(other, 'utf8'), new RegExp(`^${second} \\(pid ${process.pid}\\) since `));
+        await Promise.all([held.release(), beside.release()]);
+        assert.deepEqual([isFree(file), isFree(other), await readFile(github, 'utf8')], [true, true, '']);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  laneTest('TL-14: of two takers of GitHub\'s lane the second is told the holder and gets the lane after the release; its failure names that lane and its file', async () => {
+    const dir = await folder();
+    let held: TestLane | undefined;
+    try {
+      const first = await take(dir, 'github', { holder: 'app/T-1 tests of iteration 1', now: () => Date.parse('2026-12-25T10:00:00.000Z') });
+      const { taking, told } = waiter(dir, 'github');
+      await until(() => told.length > 0, 'the second taker to be told');
+      assert.deepEqual(told, [`app/T-1 tests of iteration 1 (pid ${process.pid}) since 2026-12-25T10:00:00.000Z`]);
+      assert.equal(await pendingAfter(taking, 6 * POLL_MS), true);
+      await first!.release();
+      held = await taking;
+      assert.ok(held !== undefined);
+      assert.equal(told.length, 1);
+      const empty = join(dir, 'empty');
+      await mkdir(empty);
+      await assert.rejects(take(dir, 'github', { env: { PATH: empty } }), { code: TEST_LANE_FAILED, message: 'the lane for GitHub\'s machines could not be taken: flock (util-linux) is not installed' });
+    } finally {
+      await held?.release();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  laneTest('TL-15: a merge check that waits, or a merge that is not done, does not hold GitHub\'s lane back', async () => {
+    const dir = await folder();
+    const { lane, mark } = files(dir);
+    const outside = await holdOutside(lane);
+    const lanes: Array<TestLane | undefined> = [];
+    try {
+      const check = waiter(dir, 'merge_check');
+      await until(() => check.told.length > 0, 'the merge check to wait');
+      assert.equal(flockStatus(mark), 1);
+      const waiting = waiter(dir, 'github');
+      lanes.push(await waiting.taking);
+      assert.ok(lanes[0] !== undefined);
+      await lanes[0].release();
+      await outside.release();
+      lanes.push(await check.taking, await hold(dir));
+      assert.equal(flockStatus(mark), 1);
+      const merging = waiter(dir, 'github');
+      lanes.push(await merging.taking);
+      assert.ok(lanes.every((each) => each !== undefined));
+      assert.deepEqual([waiting.told, merging.told], [[], []]);
+    } finally {
+      await outside.release();
+      await Promise.all(lanes.map((each) => each?.release()));
       await rm(dir, { recursive: true, force: true });
     }
   });

@@ -8,6 +8,7 @@ import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import { localTime } from './local-time.js';
 import { sandboxRestartLine } from './sandbox-restart.js';
 import { durationText, failureText } from './test-command.js';
+import { TEST_LANE_NAMES } from './test-lane.js';
 
 const INPUT_CHARS = 120;
 const LINE_CHARS = 200;
@@ -139,15 +140,15 @@ function e2eText(record: Record<string, unknown>): string | undefined {
 }
 
 // The line of a test step's event about a run on GitHub's machines (src/execution/github-tests.ts), or
-// about a wait that is not for the test lane: it waits for GitHub or for a job that lands first, runs
-// on this machine after all (why), runs there, or ended there. Undefined for any other record, the
-// tests_started and tests of a run on this machine among them. No line is cut: each ends with an
-// address or a reason the user may need whole.
+// about a wait that is not for the test lane: it waits for GitHub, for a job that lands first or for one
+// that tests on GitHub first, runs on this machine after all (why), runs there, or ended there. Undefined
+// for any other record, the tests_started and tests of a run on this machine among them. No line is cut:
+// each ends with an address, a reason or a holder the user may need whole.
 function githubTestsText(record: Record<string, unknown>): string | undefined {
   const whole = (value: unknown): string => oneLine(String(value), Infinity);
   if (record.type === 'tests_waiting') {
     const holder = whole(record.holder);
-    return holder === 'GitHub' ? 'tests: waits for GitHub to start them' : holder.endsWith(', which lands first') ? `tests: waits for ${holder}` : undefined;
+    return holder === 'GitHub' ? 'tests: waits for GitHub to start them' : /, which (?:lands|tests on GitHub) first$/u.test(holder) ? `tests: waits for ${holder}` : undefined;
   }
   if (record.type === 'tests_github_skipped') {
     return `tests: run on this machine, not on GitHub: ${whole(record.reason)}`;
@@ -173,11 +174,15 @@ function githubTestsText(record: Record<string, unknown>): string | undefined {
   }
 }
 
-// The line of a test step's or a merge check's event about the test lane (src/test-lane.ts): it
-// waits for the lane (its holder), or runs without it (why); undefined for any other record.
+// The line of a test step's or a merge check's event about a lane (src/test-lane.ts): it waits for the
+// test lane (its holder), or runs without a lane (why): the one whose name the reason begins with, else
+// the test lane; undefined for any other record.
 function laneText(record: Record<string, unknown>): string | undefined {
   const waits = (who: string): string => `${who}: waits for the test lane, held by ${oneLine(String(record.holder))}`;
-  const skips = (who: string): string => `${who}: runs without the test lane: ${oneLine(String(record.reason))}`;
+  const skips = (who: string): string => {
+    const reason = oneLine(String(record.reason));
+    return `${who}: runs without ${reason.startsWith(`${TEST_LANE_NAMES.github} `) ? TEST_LANE_NAMES.github : TEST_LANE_NAMES.tests}: ${reason}`;
+  };
   switch (record.type) {
     case 'tests_waiting': return waits('tests');
     case 'merge_check_waiting': return waits('merge check');

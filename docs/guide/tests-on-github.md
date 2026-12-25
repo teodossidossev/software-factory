@@ -28,10 +28,17 @@ bindings:
 
 ## What happens then
 
+The jobs take turns on GitHub's machines: a job sends its tests only when no other job of the factory
+tests there, whatever its workspace. The waiting job's Stream says `tests: waits for <job>, which tests
+on GitHub first`. The jobs that wait have no order among themselves.
+[`SF_TEST_LANE=off`](configuration.md#limits) turns the turns off.
+
 At MR preparation the factory makes the change a commit, on the merge with the target where the
 workspace has [`test_merged`](configuration.md#the-workspace-registry-workspacesjson). It pushes the
 commit to a branch `sf-tests/<ticket>-<12 digits>`, waits for the run `Whole test`, takes its result
-and deletes the branch. Meanwhile the test lane of this machine stays free. A failure goes back to the
+and deletes the branch. Meanwhile the test lane of this machine stays free. Then the next job has its
+turn. In a workspace that lands its jobs by itself and tests on the merge, that job first waits for the
+landing of the one before it, and then tests on a target that has its change. A failure goes back to the
 Implementer as any test failure does, with the end of the failed step's log and the run's address.
 The job's Stream links to the run, and `sf watch` shows its address.
 
@@ -84,11 +91,13 @@ files go along as at every push; a guarded workspace refuses them, and the tests
 ## How long it takes
 
 With twenty machines per run, one run takes all of GitHub's free machines, and a whole run ends after
-about seven minutes. The parts of a second run wait and take each machine that gets free.
-The wait counts toward [`SF_TEST_TIMEOUT_MS`](configuration.md#limits), which begins when the run
-appears on GitHub. A run that has no machine at all 20 minutes after the push is given up, and the tests
-run on this machine, with their full time limit. The factory cancels no run on GitHub: one that it gave
-up ends by itself.
+about seven minutes. That is why the jobs take turns. A job's wait for its turn does not count toward
+[`SF_TEST_TIMEOUT_MS`](configuration.md#limits), which begins when the run appears on GitHub. From then
+on a wait for a machine counts: when another run has the machines, one you started
+by hand or one of a job that was paused, aborted or gave it up, the parts of this one wait and take each
+machine that gets free. A run that has no machine at all 20 minutes after the push is given up, and the
+tests run on this machine, with their full time limit. The factory cancels no run on GitHub: one that it
+gave up ends by itself.
 
 ## A branch that stayed behind
 
@@ -112,7 +121,8 @@ sf guard <workspace> <base>..<commit>            # for example origin/main..HEAD
 git push origin <commit>:refs/heads/sf-tests/<a name>
 ```
 
-Look at the run `Whole test` under **Actions** on GitHub. When it has ended, delete the branch:
+A push of your own takes no turn: it starts at once, and shares the machines with the job that tests there
+meanwhile. Look at the run `Whole test` under **Actions** on GitHub. When it has ended, delete the branch:
 
 ```bash
 git push origin --delete sf-tests/<a name>

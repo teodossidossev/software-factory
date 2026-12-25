@@ -532,6 +532,7 @@ test('lineEntries (SF-542): the wait for GitHub and the tests that stay on this 
   const note = { t: 'note', who: 'factory', k: '7', ts: TS, it: 2 };
   assert.deepEqual(await one({ type: 'tests_waiting', run: TS, holder: 'GitHub' }), { ...note, text: 'Waiting for GitHub to start the tests' });
   assert.deepEqual(await one({ type: 'tests_waiting', run: TS, holder: 'app/T-9, which lands first' }), { ...note, text: 'tests: waits for app/T-9, which lands first' });
+  assert.deepEqual(await one({ type: 'tests_waiting', run: TS, holder: 'app/T-9, which tests on GitHub first' }), { ...note, text: 'tests: waits for app/T-9, which tests on GitHub first' });
   assert.deepEqual(await one({ type: 'tests_waiting', run: TS, holder: 'app/T-9 tests of iteration 1' }), { ...note, text: 'tests: waits for the test lane, held by app/T-9 tests of iteration 1' });
   assert.deepEqual(await one({ type: 'tests_github_skipped', run: TS, reason: 'the change touches .github' }), { ...note, text: 'The tests run on the factory machine, not on GitHub: the change touches .github' });
 });

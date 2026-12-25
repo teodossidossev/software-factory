@@ -111,13 +111,15 @@ export interface Config {
   gateMaxTokens: number;
   // How long one gate run may take (SF_GATE_TIMEOUT_MS).
   gateTimeoutMs: number;
-  // How long one run of a workspace's test command may take from the test lane's grant on (the
-  // wait for it does not count) (SF_TEST_TIMEOUT_MS); loadConfig always sets it, a Config made by
-  // hand may leave it to DEFAULT_TEST_TIMEOUT_MS.
+  // How long one run of a workspace's test command may take from the test lane's grant on, and one on
+  // GitHub's machines from the moment it is seen there (the wait for either lane does not count)
+  // (SF_TEST_TIMEOUT_MS); loadConfig always sets it, a Config made by hand may leave it to
+  // DEFAULT_TEST_TIMEOUT_MS.
   testTimeoutMs?: number;
-  // The machine-wide test lane (SF_TEST_LANE, src/test-lane.ts): MR preparation's test runs and the
-  // merge checks take turns, a waiting merge check first. loadConfig always sets it; a Config
-  // without it (the tests' literals) runs without the lane.
+  // The test lanes (SF_TEST_LANE, src/test-lane.ts): on this machine MR preparation's test runs and the
+  // merge checks take turns, a waiting merge check first, and the test runs that go to GitHub's machines
+  // take turns there. loadConfig always sets it; a Config without it (the tests' literals) runs without
+  // either lane.
   testLane?: boolean;
   // How long one run of a workspace's e2e command may take from the e2e lock's grant on
   // (SF_E2E_TIMEOUT_MS); loadConfig always sets it, a Config made by hand may leave it to

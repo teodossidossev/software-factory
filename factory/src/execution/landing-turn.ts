@@ -2,9 +2,10 @@
 // job's landing only while the target branch has not moved since the run's merge was made, so in a
 // workspace that lands its jobs by itself the test step (src/execution/test-step.ts) waits for a job
 // that is about to land, and then tests on the target with that job's change
-// (landsNext: which runs; awaitLandings: the wait; targetNow: the target). RunLane is the test lane as a
-// run holds it; gitLockWithin bounds what a run and the merge check (src/merge-check.ts) wait for the
-// workspace's Git lock while they hold the lane or its mark.
+// (landsNext: which runs; awaitLandings: the wait; targetNow: the target). RunLane is the test lane or the
+// lane for GitHub's machines as a run holds it, one of them at a time, and ToldWaits says which of its
+// waits a run tells; gitLockWithin bounds what a run and the merge check (src/merge-check.ts) wait for the
+// workspace's Git lock while they hold a lane or the mark.
 // About to land: another job of the workspace on its way from its pass to its merge (LANDING_STATES),
 // without a conflict turn (its change goes back to review), of which one of these holds.
 // - The test record of its current iteration passed at most LANDING_TURN_MS ago. Past that limit a job
@@ -24,7 +25,7 @@ import type { Job, JobState, JobStore } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
 import type { CheckWorktreeOptions } from '../merge-check.js';
 import { durationText } from '../test-command.js';
-import { type TestLane, type TestLaneOptions, takeTestLane } from '../test-lane.js';
+import { TEST_LANE_NAMES, type TestLane, type TestLaneOptions, takeTestLane } from '../test-lane.js';
 import { type LandingRecord, listLandings } from './auto-land.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 import type { RunningReview } from './shared.js';
@@ -36,7 +37,7 @@ export const LANDING_TURN_MS = 10 * 60_000;
 export const LANDING_UNDER_WAY_MS = 60 * 60_000;
 // How long a run waits between two looks.
 export const LANDING_POLL_MS = 5000;
-// How long the holder of the test lane or of its mark waits for the workspace's Git lock (gitLockWithin):
+// How long the holder of a lane or of the mark waits for the workspace's Git lock (gitLockWithin):
 // longer than any one turn that holds it (a push with its LFS objects, 12 minutes by src/mr.ts's limits).
 // The save of a moved target (targetNow) waits for the job's operation lock as long.
 export const GIT_LOCK_WAIT_MS = 15 * 60_000;
@@ -100,7 +101,7 @@ export async function awaitLandings(jobs: LandingJobs, job: Pick<Job, 'workspace
 }
 
 // Whether a run with these settings waits for the landings before it and reads the target itself: one
-// in the test lane and on the merge (the launch's own choice, else the registry's test_merged), in a
+// in a lane and on the merge (the launch's own choice, else the registry's test_merged), in a
 // workspace that lands its jobs by itself and has no e2e command (the registry as it is now; one that
 // cannot be read counts as without), of a job that builds on no other ticket and is not a recovered
 // landing, whose iteration has a commit_tree. A target still at the job's base counts too: the job
@@ -174,7 +175,7 @@ function lockWithin(what: string, { waitMs, signal }: WaitLimit): <T>(take: (tur
 }
 
 // The workspace's Git lock with a limited wait (lockWithin): a process that never lets it go must not
-// keep a run or a merge check, and with them the machine's test lane or its mark.
+// keep a run or a merge check, and with them a lane or the mark.
 export function gitLockWithin(locks: Pick<LockPort, 'gitLocked'>, limit: WaitLimit): Pick<LockPort, 'gitLocked'> {
   const within = lockWithin('the workspace\'s Git lock', limit);
   return { gitLocked: <T>(workspace: string, work: () => Promise<T>) => within<T>((turn) => locks.gitLocked(workspace, turn), work) };
@@ -189,18 +190,55 @@ export function worktreeLocks(locks: Pick<LockPort, 'gitLocked'>, workspace: str
   return { gitLocked: (work) => git.gitLocked(workspace, work), cleanupLocked: (work) => cleanup.gitLocked(workspace, work) };
 }
 
-// What a run's lane needs: where it is, the run's signal, and who is told of a wait and of a skip.
-export type RunLaneOptions = Pick<TestLaneOptions, 'stateDir' | 'signal' | 'onWait'> & { onSkip: (reason: string) => Promise<void> };
+// What a run waits for: a job that lands first, the test lane, its turn on GitHub's machines, and GitHub
+// itself, which starts the run there.
+export type RunWait = 'landing' | 'lane' | 'turn' | 'github';
 
-// The machine-wide test lane (src/test-lane.ts) as one test run holds it, from take to letGo. An abort
-// lets it go at once, however long the run's clean-up then waits for the Git lock, except while it is
-// busy: the run's command runs, or its record and its event are written, which the next job must find.
+// The waits a run has told. It tells its first wait and no later one, unless it waited for its turn on
+// GitHub's machines: that wait is told in any case, and so is every wait after it. None is told twice: a
+// wait is the same when its holder's words are.
+export class ToldWaits {
+  readonly #told = new Set<string>();
+  #turn = false;
+
+  // Whether the run tells this wait for holder; it has told it then.
+  tells(wait: RunWait, holder: string): boolean {
+    if (this.#told.has(holder) || (this.#told.size > 0 && wait !== 'turn' && !this.#turn)) {
+      return false;
+    }
+    this.#told.add(holder);
+    this.#turn ||= wait === 'turn';
+    return true;
+  }
+
+  // The run's next waits are told as those of a new run.
+  clear(): void {
+    this.#told.clear();
+    this.#turn = false;
+  }
+}
+
+// The two lanes a run takes: the test lane of this machine, or the one for GitHub's machines.
+type LaneKind = keyof typeof TEST_LANE_NAMES;
+
+// What a run's lanes need: where they are, the run's signal, and who is told of a wait (for the lane's
+// holder in words) and of a skip.
+export type RunLaneOptions = Pick<TestLaneOptions, 'stateDir' | 'signal'> & { onWait: (wait: RunWait, holder: string) => Promise<void>; onSkip: (reason: string) => Promise<void> };
+
+// The holder line of GitHub's lane as its waiter tells it: a run's line is cut to its job.
+const firstOnGithub = (line: string): string => `${line.replace(/(?: tests of iteration \d+)? \(pid \d+\) since \S+$/u, '')}, which tests on GitHub first`;
+
+// The lane (src/test-lane.ts) one test run holds, from take to giveUp or letGo: the test lane or the one
+// for GitHub's machines, never both. An abort lets it go at once, however long the run's clean-up then
+// takes (the deletion of the branch on GitHub, the wait for the Git lock), except while it is busy: the
+// run's command runs here, or its record and its event are written, which the next job must find.
 export class RunLane {
   busy = false;
   readonly #job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>;
   readonly #options: RunLaneOptions;
   #held: TestLane | undefined;
-  #skipped = false;
+  #kind: LaneKind = 'tests'; // The lane last taken.
+  readonly #skipped = new Set<LaneKind>();
 
   constructor(job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, options: RunLaneOptions) {
     this.#job = job;
@@ -208,27 +246,32 @@ export class RunLane {
     options.signal.addEventListener('abort', () => void this.letGoAborted(), { once: true });
   }
 
-  // Whether the run goes on: false when an abort ended the wait. onWait is told who holds the lane, and
-  // its failure rejects. The lane is a speed measure: one that cannot be taken (no usable flock) is told
-  // to onSkip, once, and the run goes on without it.
-  async take(): Promise<boolean> {
+  // Takes the kind's lane, once the one the run still holds is given up. Whether the run goes on: false
+  // when an abort ended the wait. onWait is told who holds the lane, and its failure rejects. A lane is a
+  // speed measure: one that cannot be taken (no usable flock) is told to onSkip, once for each lane, and
+  // the run goes on without it.
+  async take(kind: LaneKind): Promise<boolean> {
     const { onWait, onSkip, ...options } = this.#options;
-    if (this.#skipped) {
+    await this.giveUp();
+    if (this.#skipped.has(kind)) {
       return true;
     }
+    this.#kind = kind;
     let waitFailed = false;
     try {
       this.#held = await takeTestLane({
-        ...options, kind: 'tests', holder: `${this.#job.workspace}/${this.#job.ticket} tests of iteration ${this.#job.iteration}`, onWait: async (holder) => {
+        ...options, kind, holder: `${this.#job.workspace}/${this.#job.ticket} tests of iteration ${this.#job.iteration}`, onWait: async (holder) => {
           try {
-            await onWait(holder);
+            await (kind === 'github' ? onWait('turn', firstOnGithub(holder)) : onWait('lane', holder));
           } catch (error) {
             waitFailed = true;
             throw error;
           }
         },
       });
-      return this.#held !== undefined;
+      // An abort just before found no lane to let go.
+      await this.letGoAborted();
+      return this.#held !== undefined && !options.signal.aborted;
     } catch (error) {
       if (options.signal.aborted) {
         return false;
@@ -236,13 +279,14 @@ export class RunLane {
       if (waitFailed) {
         throw error;
       }
-      this.#skipped = true;
+      this.#skipped.add(kind);
       await onSkip(messageOf(error));
       return true;
     }
   }
 
-  // The lane given up by a run that begins again; a release that fails rejects.
+  // The lane, when one is held, given up by a run that begins again or goes on without it; a release that
+  // fails rejects.
   async giveUp(): Promise<void> {
     await this.#held?.release();
     this.#held = undefined;
@@ -252,7 +296,7 @@ export class RunLane {
   // failure is logged.
   async letGo(): Promise<void> {
     const { workspace, ticket, iteration } = this.#job;
-    await this.#held?.release().catch((error: unknown) => console.error(`${workspace}/${ticket}: the test lane could not be released after the run of iteration ${iteration}; its result stands: ${messageOf(error)}`));
+    await this.#held?.release().catch((error: unknown) => console.error(`${workspace}/${ticket}: ${TEST_LANE_NAMES[this.#kind]} could not be released after the run of iteration ${iteration}; its result stands: ${messageOf(error)}`));
   }
 
   // The same for an aborted run that is not busy.

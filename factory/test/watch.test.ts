@@ -261,6 +261,9 @@ test('the test lane\'s events (SF-348): a test step\'s and a merge check\'s wait
   assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'merge_check_waiting', holder: 'coordinator script' })), ['10:11:12 [3] merge check: waits for the test lane, held by coordinator script']);
   assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'tests_lane_skipped', run, reason })), [`10:11:12 [2] tests: runs without the test lane: ${reason}`]);
   assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'merge_check_lane_skipped', reason })), [`10:11:12 [3] merge check: runs without the test lane: ${reason}`]);
+  // The lane for GitHub's machines, by the name its reason begins with.
+  const github = 'the lane for GitHub\'s machines could not be taken: flock (util-linux) is not installed';
+  assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'tests_lane_skipped', run, reason: github })), [`10:11:12 [2] tests: runs without the lane for GitHub's machines: ${github}`]);
   // A holder or a reason with a line break prints on one line.
   const [waits] = formatEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'tests_waiting', run, holder: 'a script\nwith two lines' }));
   const [skips] = formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'merge_check_lane_skipped', reason: 'flock failed:\nno such file' }));
@@ -280,6 +283,7 @@ test('the events of a run on GitHub (SF-541), each on one line that is never cut
   const failed = { ...github, failed: 'Part 3 and Part 7' };
   says('tests_waiting', { holder: 'GitHub' }, 'tests: waits for GitHub to start them');
   says('tests_waiting', { holder: 'app/T-2, which lands first' }, 'tests: waits for app/T-2, which lands first');
+  says('tests_waiting', { holder: 'app/T-2, which tests on GitHub first' }, 'tests: waits for app/T-2, which tests on GitHub first');
   const reason = `the guard refuses the push: ${'x'.repeat(260)}`;
   says('tests_github_skipped', { reason }, `tests: run on this machine, not on GitHub: ${reason}`);
   says('tests_started', { command: 'npm test', github }, `tests: run on GitHub: ${url}`);

@@ -78,8 +78,8 @@ files go along as at every push; a guarded workspace refuses them, and the tests
   the word `Post`, and call none `Complete job`: GitHub names its own steps so, and the factory passes
   over them.
 - It has at most 100 jobs.
-- Its first step ends a part whose branch is gone. So the parts of a run that the factory gave up do not
-  keep the next run waiting.
+- Its first step ends a part whose branch is gone, and a branch that is pushed again ends its older run
+  (`concurrency`). So a run that the factory gave up does not keep the next one waiting.
 
 ## How long it takes
 

@@ -1,15 +1,23 @@
 // Whose landing a test run waits for, and the target it reads after it. A whole test run counts at its
 // job's landing only while the target branch has not moved since the run's merge was made, so in a
 // workspace that lands its jobs by itself the test step (src/execution/test-step.ts) waits for a job
-// that has passed its tests and is about to land, and then tests on the target with that job's change
+// that is about to land, and then tests on the target with that job's change
 // (landsNext: which runs; awaitLandings: the wait; targetNow: the target). RunLane is the test lane as a
 // run holds it; gitLockWithin bounds what a run and the merge check (src/merge-check.ts) wait for the
 // workspace's Git lock while they hold the lane or its mark.
 // About to land: another job of the workspace on its way from its pass to its merge (LANDING_STATES),
-// without a conflict turn (its change goes back to review), whose test record of its current iteration
-// passed at most LANDING_TURN_MS ago. Past that limit a job holds nobody back: one that stopped on its
-// way cannot block the others, and two jobs that both test a passed iteration again wait for each other
-// no longer than that.
+// without a conflict turn (its change goes back to review), of which one of these holds.
+// - The test record of its current iteration passed at most LANDING_TURN_MS ago. Past that limit a job
+//   whose landing has not begun holds nobody back: one that stopped on its way cannot block the others,
+//   and two jobs that both test a passed iteration again wait for each other no longer than that.
+// - Its automatic landing is under way, whatever its test record says: the landing record of its current
+//   iteration (src/execution/auto-land.ts) is pending, which covers the push, the merge request, each
+//   merge check and the merge. A record in another status holds nobody back: the wait for a second check,
+//   a recovery, and all that follows the merge. A pending one counts for LANDING_UNDER_WAY_MS from its
+//   ready_at, the job's readiness and not the claim (the record has no time of it), so a landing that
+//   hangs does not block the others for ever. The job of a pending landing runs no tests, so it waits for
+//   nobody here. A merge by hand has no such record.
+import { dirname } from 'node:path';
 import { targetBranch } from '../continues.js';
 import { pause } from '../host-lock.js';
 import type { Job, JobState, JobStore } from '../jobs.js';
@@ -17,12 +25,15 @@ import { resolveTarget } from '../mr.js';
 import type { CheckWorktreeOptions } from '../merge-check.js';
 import { durationText } from '../test-command.js';
 import { type TestLane, type TestLaneOptions, takeTestLane } from '../test-lane.js';
+import { type LandingRecord, listLandings } from './auto-land.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 import type { RunningReview } from './shared.js';
 import type { TestLaunchSettings } from './workflow-command-settings.js';
 
-// How long after its pass a job may hold the others back.
+// How long after its pass a job whose landing is not under way may hold the others back.
 export const LANDING_TURN_MS = 10 * 60_000;
+// How long after its job's readiness a landing under way may hold the others back.
+export const LANDING_UNDER_WAY_MS = 60 * 60_000;
 // How long a run waits between two looks.
 export const LANDING_POLL_MS = 5000;
 // How long the holder of the test lane or of its mark waits for the workspace's Git lock (gitLockWithin):
@@ -34,23 +45,39 @@ const GIT_LOCK_LOOK_MS = 1000;
 
 const LANDING_STATES: readonly JobState[] = ['preparing_mr', 'ready_for_human_review', 'pushed'];
 
-// Whether a job whose tests ended at ended is within its turn at now. A time that cannot be read, or
-// one after now (a clock set back), is not.
-function inTurn(ended: string, now: number): boolean {
-  const age = now - Date.parse(ended);
-  return age >= 0 && age <= LANDING_TURN_MS;
+// Whether at is at most limitMs before now. A time that cannot be read, or one after now (a clock set
+// back), is not.
+function inTurn(at: string, now: number, limitMs: number): boolean {
+  const age = now - Date.parse(at);
+  return age >= 0 && age <= limitMs;
 }
 
-// "<workspace>/<ticket>" of a job that lands before job, or undefined. A job list or a record that
-// cannot be read is logged and counts as none.
-export async function landingBefore(jobs: Pick<JobStore, 'list' | 'readTests'>, job: Pick<Job, 'workspace' | 'ticket'>, now: number = Date.now()): Promise<string | undefined> {
+// Whether record is the landing under way of the job's current iteration.
+function underWay({ key, status, ready_at }: LandingRecord, job: Job, now: number): boolean {
+  return status === 'pending' && key.workspace === job.workspace && key.ticket === job.ticket && key.created_at === job.created_at && key.iteration === job.iteration
+    && inTurn(ready_at, now, LANDING_UNDER_WAY_MS);
+}
+
+// What landingBefore reads of the job store; the landing records lie beside its root, in the state directory.
+type LandingJobs = Pick<JobStore, 'list' | 'readTests' | 'root'>;
+
+// "<workspace>/<ticket>" of a job that lands before job, or undefined. A job list or a test record that
+// cannot be read is logged and counts as none. A landing record that cannot be read counts as none too,
+// and is not logged here: the pass of the automatic landing logs it. The landing records are read once at
+// most, for the first job that its pass does not name.
+export async function landingBefore(jobs: LandingJobs, job: Pick<Job, 'workspace' | 'ticket'>, now: number = Date.now()): Promise<string | undefined> {
   const all = await jobs.list().catch((error: unknown) => (console.error(error), [] as Job[]));
+  let landings: Awaited<ReturnType<typeof listLandings>> | undefined;
   for (const other of all) {
     if (other.workspace !== job.workspace || other.ticket === job.ticket || other.mr_conflict_turn || !LANDING_STATES.includes(other.state)) {
       continue;
     }
     const record = await jobs.readTests(other.workspace, other.ticket, other.iteration).catch((error: unknown) => (console.error(error), undefined));
-    if (record?.outcome === 'passed' && inTurn(record.ended_at, now)) {
+    if (record?.outcome === 'passed' && inTurn(record.ended_at, now, LANDING_TURN_MS)) {
+      return `${other.workspace}/${other.ticket}`;
+    }
+    landings ??= await listLandings(dirname(jobs.root));
+    if (landings.records.some((landing) => underWay(landing.record, other, now))) {
       return `${other.workspace}/${other.ticket}`;
     }
   }
@@ -60,7 +87,7 @@ export async function landingBefore(jobs: Pick<JobStore, 'list' | 'readTests'>, 
 // Waits until no other job of the workspace is about to land, looking again every LANDING_POLL_MS:
 // true then, false when the signal ends the wait. onWait is told the job at every look that finds one;
 // its rejection ends the wait with its error.
-export async function awaitLandings(jobs: Pick<JobStore, 'list' | 'readTests'>, job: Pick<Job, 'workspace' | 'ticket'>, signal: AbortSignal, onWait: (first: string) => Promise<void>): Promise<boolean> {
+export async function awaitLandings(jobs: LandingJobs, job: Pick<Job, 'workspace' | 'ticket'>, signal: AbortSignal, onWait: (first: string) => Promise<void>): Promise<boolean> {
   while (!signal.aborted) {
     const first = await landingBefore(jobs, job);
     if (first === undefined) {

@@ -76,7 +76,10 @@ required tests check unavailable, never met (SF-371). An e2e run passes with its
 and kept (SF-362). The user's Accept qualifies only over a proved failure: over a run that could not
 happen, the check stays unavailable and earns credit only from a new run, and so does a timeout that
 the e2e runner's `classicEnd` (`e2e-command.ts`) reclassified as unavailable (decided 2026-12-12 at
-11:00, confirmed at 16:25).
+11:00, confirmed at 16:25). Beside the floor, on the workflow engine with the reviews on, a claim whose
+review round has no reviewer is refused, also when a last review is configured, and a gate that the
+workflow turns off makes Claude review the job, as a gate that a setting turns off does (2026-12-25,
+SF-553).
 
 **Snapshot and restart.** Start freezes the effective workflow (template, workspace file, Task)
 with its schema version and digest in the job folder; later edits do not touch a running job, and

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, imageRefs } from '../attachments.js';
+import { OFF_BY_WORKFLOW } from '../config.js';
 import { FactoryError } from '../errors.js';
 import { changedLines, type GateDecision } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
@@ -59,7 +60,7 @@ import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { reviewAttemptInput } from './review-attempt-input.js';
 import { denialScope, reviewRedactor, sessionDenials } from './review-denials.js';
-import { launchModel } from './workflow-step-model.js';
+import { launchModel, stepOff } from './workflow-step-model.js';
 import {
   type ClaudeSettings, hasEvent, publishGateEnd, publishReviewEnd, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip,
 } from './review-result-hooks.js';
@@ -605,13 +606,19 @@ export class ReviewsPart {
   // gate-level.json (the job picked up again after a pause, a park or a restart of sf serve) is used as it is, and its event appended when a runner killed
   // between the two left it out of the log (#recordLevel); otherwise the level is decided from the job's change at the iteration (its meta.json files), or
   // in a delta round from its delta (skipped first if it can no longer be rebuilt, checkedMeta), and the Task's may_touch (roundGateDecision), and
-  // recorded with its gate_level event. record false: decided so, and nothing written (a skipped delta neither). Only under the lock.
+  // recorded with its gate_level event. A gate that the job's frozen workflow turns off (stepOff), beside the Claude review, is at level none instead.
+  // record false: decided so, and nothing written (a skipped delta neither). Only under the lock.
   async #gateRuns(job: Job, record: boolean): Promise<GateDecision> {
     const { workspace, ticket, iteration } = job;
     const recorded = await this.#store.jobs.readGateLevel(workspace, ticket, iteration);
     if (recorded !== undefined) {
       await (record ? this.#recordLevel(job, recorded) : undefined);
       return recorded;
+    }
+    if (claudeReviews(job) && (await stepOff(this.#holdPorts, job, 'codex_gate'))) {
+      const off: GateDecision = { level: 'none', ran: false, reasons: [OFF_BY_WORKFLOW], files: null, lines: null };
+      await (record ? this.#recordLevel(job, off) : undefined);
+      return off;
     }
     let meta: IterationMeta | undefined;
     try {
@@ -781,7 +788,7 @@ export class ReviewsPart {
       const { literal, model } = await launchModel(this.#holdPorts, job, 'simplify');
       await recordSimplifyInterrupted(this.#store.jobs, job, iteration, at, { reviewModel: literal ? model : undefined, reviewEffort: this.#settings.config.reviewEffort });
       await this.#prepare(job, sensitive, { note });
-    } else if (this.#simplifyDue(job)) {
+    } else if (await this.#simplifyDue(job)) {
       await this.#startSimplify(job, sensitive);
     } else {
       await this.#prepare(job, sensitive, { note });
@@ -817,9 +824,10 @@ export class ReviewsPart {
   // Whether the simplification pass runs on the job: SF_SIMPLIFY on, at least one Fix
   // section written (at SF_MAX_ITERATIONS too: Simplify may go over it), and never before: the job's
   // simplify_iteration, written before a pass starts, is still absent. So it runs at most once per job,
-  // whether that run ended, failed, was interrupted or the job moved on.
-  #simplifyDue(job: Job): boolean {
-    return this.#settings.config.simplify && job.fixes >= 1 && job.simplify_iteration === undefined;
+  // whether that run ended, failed, was interrupted or the job moved on; and never where the job's
+  // frozen workflow turns it off (stepOff).
+  async #simplifyDue(job: Job): Promise<boolean> {
+    return this.#settings.config.simplify && job.fixes >= 1 && job.simplify_iteration === undefined && !(await stepOff(this.#holdPorts, job, 'simplify'));
   }
 
   // Starts the simplification pass after the deciding clean verdict: the job's simplify_iteration is

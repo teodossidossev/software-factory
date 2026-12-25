@@ -14,7 +14,8 @@
 // modelProblems), which only a snapshot frozen before that check can, leaves the model's.
 //
 // The read of the frozen run (frozenRun, stepOf) is shared with the command launches' settings
-// (workflow-command-settings.ts), which log an unreadable run in their own words.
+// (workflow-command-settings.ts), which log an unreadable run in their own words, and with stepOff:
+// whether the run has the Codex gate, Simplify or the hand-over off, which the code that starts them asks.
 import type { ReviewEffort } from '../config.js';
 import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWorkflowEffort, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
 import type { Job } from '../jobs.js';
@@ -177,6 +178,18 @@ function lastRan(run: FrozenRun): FrozenStep | undefined {
   const last = Object.entries(attempts).filter(([id, record]) => !skipped.has(id) && TURN_HANDLERS.includes(stepOf(run, record.stepId)?.handler ?? ''))
     .sort(([, a], [, b]) => Date.parse(a.startedAt) - Date.parse(b.startedAt)).at(-1);
   return last === undefined ? undefined : stepOf(run, last[1].stepId);
+}
+
+// Whether the job's frozen run has the step of this handler off: it has one, and every one of them
+// enabled: false. The gate counts as off only beside a Claude review that is on: a run without one
+// was claimed with SF_REVIEW=off, which writes both reviews as off whatever the workflow says, or has
+// the gate as its only reviewer. False without a run on the workflow engine (frozenRun): the settings
+// alone decide then, as they do for a run that cannot be read, which is logged.
+export async function stepOff(ports: StepModelPorts, job: Job, handler: 'codex_gate' | 'simplify' | 'handover'): Promise<boolean> {
+  const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the step runs as the settings say:`, error));
+  const enabled = (of: string): boolean[] => (run?.steps ?? []).filter((each) => each.handler === of).map(({ step }) => step.enabled !== false);
+  const own = enabled(handler);
+  return own.length > 0 && !own.includes(true) && (handler !== 'codex_gate' || enabled('claude_review').includes(true));
 }
 
 // The model and turn cap of a reviewer's launch, read once as it starts: the model of the step it runs for.

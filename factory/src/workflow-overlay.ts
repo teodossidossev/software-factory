@@ -14,7 +14,8 @@
 //
 // Preview and Save check the draft as a job's claim would (src/workflow-snapshot.ts
 // validateWorkflowLayers: every layer settled under the service's Config, an empty Task without a
-// review key, the quality floor at each layer, the registry's commands for the floor's facts), with
+// review key, for the workspace's engine (readWorkspaceEngine: on the workflow engine a draft that leaves
+// the review round without a reviewer is refused), the quality floor at each layer, the registry's commands for the floor's facts), with
 // the plan revision's cap checked against the registered entry (loadWorkflow's caps) and each
 // layer's skills against the installed ones (its members), and answer the declared effective
 // workflow's projection (src/dashboard-workflow.ts projectWorkflowView, with the workspace's registry
@@ -44,6 +45,7 @@ import { skillMembers } from './skills.js';
 import { WorkflowError } from './workflow.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
+import { readWorkspaceEngine } from './workspace-engine.js';
 
 // The largest overlay source the editor reads, checks or writes, in UTF-8 bytes.
 export const MAX_OVERLAY_BYTES = 65_536;
@@ -238,7 +240,7 @@ async function checkDraft(workspace: string, content: string, { config, configRo
     throw refusal('workspace_invalid');
   }
   const entry = workspaces[workspace]!;
-  const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content }, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers() });
+  const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content }, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers(), workflow: (await readWorkspaceEngine(workspace, config.stateDir)) === 'workflow' });
   return projectWorkflowView(workspace, loaded, entry, config, await readRoles(config.stateDir));
 }
 

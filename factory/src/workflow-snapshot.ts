@@ -8,8 +8,11 @@
 //
 // The classic reviewers, by step ID: claude_review is on when the review is on (Config.review), its
 // step is enabled in the layer's merged workflow and claudeReviewDecision says so for the Task's
-// review key; codex_gate when the review is on, its step enabled and the gate on (Config.gate). Both
-// flags are written into a classic workflow as explicit enabled booleans. The floor's facts follow: review_enabled from Config.review, claude_review_eligible from Claude's
+// review key (for the workflow engine also from what that workflow turns off, reviewsOff); codex_gate
+// when the review is on, its step enabled and the gate on (Config.gate). Both flags are written into a
+// classic workflow as explicit enabled booleans, but for the gate of a workflow claim with the review
+// on: its step holds the merged workflow's word alone, never Config.gate, which every round reads, so
+// a gate that is on again after the claim joins the next one. The floor's facts follow the flags: review_enabled from Config.review, claude_review_eligible from Claude's
 // flag, gate_eligible false with the gate's step off, true when the gate reviews alone and left
 // open in a joint round (where the gate's level and the round decide, ReviewsPart.startReview and
 // roundGateDecision); last_review_configured from the layer's skills list at last_review, else from
@@ -19,6 +22,10 @@
 // recorded in floor_gaps, only when every other category holds with the review off and the same
 // inputs with the review on (the gate, the Task's review key and every patch kept) close it at
 // every layer; otherwise it is cited at the first layer the review on does not close.
+//
+// For the workflow engine, with the review on, two merged workflows are refused before the floor
+// (checkReviewers): one that turns off the review the Task asks for by name, and one whose review round
+// has no reviewer, which a last review does not replace.
 //
 // The file: {"digest", "payload"} as UTF-8 JSON, two-space indents and one final LF. The payload's
 // keys are schema_version, template_id, workflow, required_check_ids, floor_gaps and
@@ -48,13 +55,14 @@ import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
-import { claudeReviewDecision, type Config } from './config.js';
+import { claudeReviewDecision, type Config, type ReviewsOff } from './config.js';
 import { FactoryError } from './errors.js';
 import { configDir, type Workspace } from './registry.js';
 import { stepLists } from './skills.js';
 import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { type TaskWorkflow, taskWorkflow } from './task-workflow.js';
 import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
+import { place } from './workflow-graph.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, type Step, type Template } from './workflow-schema.js';
 import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
@@ -411,6 +419,32 @@ function pruneE2e(workflow: Template): void {
   }
 }
 
+// Which of the two classic reviews a workflow turns off, by its steps' IDs.
+export function reviewsOff(workflow: Template): ReviewsOff {
+  return { claude: stepById(workflow, 'claude_review')?.enabled === false, codex: stepById(workflow, 'codex_gate')?.enabled === false };
+}
+
+// The merged workflow's reviewers refused for the workflow engine: a review that the Task asks for by
+// name (review) and the workflow turns off, else a review round without a reviewer, its Claude review off
+// and its gate off by the workflow or by a setting. Each is cited, without coordinates, where the field
+// was set last: a file and the field, or the Task and its entry.
+function checkReviewers(loaded: BuiltWorkflow, task: TaskWorkflow, config: Config, review: TaskReview | undefined): void {
+  const off = reviewsOff(loaded.workflow);
+  const setAt = (id: 'claude_review' | 'codex_gate'): Pick<Diagnostic, 'file' | 'path'> => {
+    const label = loaded.setIn([...place(loaded.workflow.flow).find(({ node }) => node.id === id)!.path, 'enabled'])!;
+    const own = label === loaded.task ? task.overrides.findLast(({ step, field }) => step === id && field === 'enabled') : undefined;
+    return { file: label, path: own === undefined ? `steps.${id}.enabled` : `overrides entry ${own.entry}` };
+  };
+  if (review !== undefined && off[review]) {
+    throw new WorkflowError([{ ...setAt(review === 'claude' ? 'claude_review' : 'codex_gate'), message: `The Task asks for this review (review: ${review}), but the job's workflow turns it off. Change one of the two.` }]);
+  }
+  if (off.claude && (off.codex || !config.gate.on)) {
+    const gate = setAt('codex_gate');
+    const by = off.codex || config.gate.on ? `${gate.file}: ${gate.path}` : config.gate.reason;
+    throw new WorkflowError([{ ...setAt('claude_review'), message: `No review is left: the Claude review is off here, and the Codex gate is off too (${by}). The last review does not replace them.` }]);
+  }
+}
+
 // The classic reviewers' availability in one layer's merged workflow.
 type Reviewers = { claude: boolean; codex: boolean };
 
@@ -435,13 +469,18 @@ export type Settled = { layers: CheckedLayer[]; reports: FloorReport[] };
 
 // Every layer settled under config: the classic reviewers' flags (written into a classic
 // workflow), the e2e steps pruned without an e2e command, each layer checked again and its floor
-// validated.
-function settle(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined): Settled {
-  const claudeOn = config.review && claudeReviewDecision(config, review).claude_review;
+// validated. onWorkflow: for the workflow engine, whose Claude review is decided with what the layer
+// turns off, and whose gate ends up, once the floor is validated, with the layer's word alone (the
+// file's header).
+function settle(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined, onWorkflow: boolean): Settled {
   const flags = new Map<Layer, Reviewers>();
+  const gateOff = new Map<Layer, boolean>();
   const settledLayers = layers((workflow, layer) => {
     const claude = stepById(workflow, 'claude_review');
     const codex = stepById(workflow, 'codex_gate');
+    const off = reviewsOff(workflow);
+    gateOff.set(layer, off.codex);
+    const claudeOn = config.review && claudeReviewDecision(config, review, onWorkflow ? off : undefined).claude_review;
     const found = { claude: claude !== undefined && claudeOn && claude.enabled !== false, codex: codex !== undefined && config.review && config.gate.on && codex.enabled !== false };
     flags.set(layer, found);
     if (workflow.id === CLASSIC) {
@@ -457,14 +496,20 @@ function settle(layers: Layers, workspace: Workspace, config: Config, review: Ta
     }
   });
   const reports = settledLayers.map(({ workflow, layer }) => validateQualityFloor(workflow, floorFacts(workflow, flags.get(layer)!, config, workspace), workspace.e2eCommand !== undefined));
+  for (const { workflow, layer } of onWorkflow && config.review ? settledLayers : []) {
+    const codex = workflow.id === CLASSIC ? stepById(workflow, 'codex_gate') : undefined;
+    if (codex !== undefined) {
+      codex.enabled = !gateOff.get(layer)!;
+    }
+  }
   return { layers: settledLayers, reports };
 }
 
 // The first layer at which the same inputs with the review on still miss a check (0 when the
 // review's flags make a layer invalid); -1 when they hold the whole floor at every layer.
-function missedWithReview(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined): number {
+function missedWithReview(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined, onWorkflow: boolean): number {
   try {
-    return settle(layers, workspace, { ...config, review: true }, review).reports.findIndex((report) => report.gaps.length > 0);
+    return settle(layers, workspace, { ...config, review: true }, review, onWorkflow).reports.findIndex((report) => report.gaps.length > 0);
   } catch (error) {
     if (error instanceof WorkflowError) {
       return 0;
@@ -514,21 +559,27 @@ export function taskLabel(content: string): string {
 // layers with their floor reports, and the floor gaps allowed. source: the settings folder
 // (configDir() by default), the overlay's text to check instead of its file's (loadWorkflow's
 // supplied), the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
-// passes none), the installed skills' names (loadWorkflow's members: a claim's, the editor's) and what
-// the Task asks, to take instead of its text's (a claim's, validateClaim). A
+// passes none), the installed skills' names (loadWorkflow's members: a claim's, the editor's), what
+// the Task asks, to take instead of its text's (a claim's, validateClaim), and whether it is checked for
+// the workflow engine (workflow: a claim's engine, the workspace's in the editor), which also has its
+// reviewers checked first, with the review on (checkReviewers). A
 // WorkflowError carries the diagnostics (the file, the field or the Task's entry, the reason), never
 // a supplied value.
 export async function validateWorkflowLayers(
-  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow },
+  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow; workflow?: boolean },
 ): Promise<{ loaded: BuiltWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
   const task = source?.task ?? taskWorkflow(content, taskLabel(content));
   const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps, source?.members);
-  const settled = settle(loaded.layers, workspace, config, review);
+  const onWorkflow = source?.workflow === true;
+  if (onWorkflow && config.review) {
+    checkReviewers(loaded, task, config, review);
+  }
+  const settled = settle(loaded.layers, workspace, config, review, onWorkflow);
   const reviewGap = settled.reports.some((report) => report.gaps.some((gap) => gap.floor === 'review'));
   const othersHold = settled.reports.every((report) => report.gaps.every((gap) => gap.floor === 'review'));
   // With SF_REVIEW=off every classic layer misses the review; the gap is allowed when the review on
   // closes it, and otherwise cited at the first layer the review on does not close.
-  const missed = reviewGap && othersHold && !config.review && loaded.workflow.id === CLASSIC ? missedWithReview(loaded.layers, workspace, config, review) : 0;
+  const missed = reviewGap && othersHold && !config.review && loaded.workflow.id === CLASSIC ? missedWithReview(loaded.layers, workspace, config, review, onWorkflow) : 0;
   const allowed = reviewGap && missed < 0;
   const reviewFrom = allowed ? settled.layers.length : settled.reports.slice(missed).some((report) => report.gaps.some((gap) => gap.floor === 'review')) ? missed : 0;
   // Each category missed and not allowed is cited at the first layer that misses it: the
@@ -561,7 +612,7 @@ export async function validateWorkflowLayers(
 async function validateClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim: SnapshotClaim): ReturnType<typeof validateWorkflowLayers> {
   const task = taskWorkflow(content, taskLabel(content));
   const judged = async (overrides: TaskWorkflow['overrides']): ReturnType<typeof validateWorkflowLayers> => {
-    const found = await validateWorkflowLayers(workspace, config, content, review, { configRoot, members: claim.members, task: { ...task, overrides } });
+    const found = await validateWorkflowLayers(workspace, config, content, review, { configRoot, members: claim.members, task: { ...task, overrides }, workflow: claim.workflow });
     const files = found.loaded.layers().findLast(({ layer }) => layer !== 'task')!.workflow;
     checkTaskOverrides(claim.workflow ? 'workflow' : 'classic', task, files);
     return found;

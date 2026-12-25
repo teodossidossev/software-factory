@@ -159,19 +159,26 @@ rule changes, change it here, through a pull request like any other change.
   3. Only after the merge succeeded: `sf handed-done software-factory <ticket> --merged`. It closes
      the job and moves its Task file to `.software-factory/archive/`; the merge already deleted the
      remote branch.
-- `sf update` puts what landed into force: it drains the running jobs, pulls, builds, typechecks,
-  restarts the service and runs `sf smoke` (it must say `smoke: PASS`); a failed build rolls back by
-  itself and says `update_failed`. It throws away a whole test run that is under way, so start it
-  between two runs, and not while a plan check runs. Rebuild your checkout afterwards
-  (`node scripts/build.mjs` in `factory/`).
+- The factory installs what it has landed by itself (`auto_land_update`, on for this workspace since
+  2026-12-25): at once while no job is at work, else from an hour after the oldest landing that is
+  not installed ([the rule](../guide/configuration.md#the-workspace-registry-workspacesjson)). It
+  pauses the jobs for it and resumes them, and it runs `sf smoke`. `sf queue list` says what is not
+  installed yet and why; the output is in `update-auto.log` in the state directory. A failed
+  installation or a smoke that failed twice holds the run queue: read the log, mend the cause, then
+  `sf queue release`. A pull request that you merged yourself comes with the next landing. Rebuild
+  your checkout after each installation (`node scripts/build.mjs` in `factory/`).
+- `sf update` by hand is for a fix that cannot wait, and for what you merged yourself: it drains the
+  running jobs, pulls, builds, typechecks, restarts the service and runs `sf smoke` (it must say
+  `smoke: PASS`); a failed build rolls back by itself and says `update_failed`. It throws away a
+  whole test run that is under way, so start it between two runs, and not while a plan check runs.
 - Add a new key to `workspaces.json` or `auth.env` only when no job that started before the install
   update is still running: a runner keeps the code it started with, and an unknown key stops it.
   Check it before the edit: every `cli.js run` process in `ps -eo pid,lstart,args` started after
   the update. `sf update` drains by pausing and resuming the jobs, those of the workflow engine in
   MR preparation included (since SF-520). It does not wait for a landing's own check: the restart
   cuts that off, and the landing begins it again.
-- **A landed fix is not in force until `sf update`** (`auto_land_update` is off). Before you answer a
-  decision, send a message or press Go on, read what the installed version does
+- **A landed fix is not in force until it is installed.** Before you answer a decision, send a
+  message or press Go on, read what the installed version does
   (`git -C ~/.local/lib/software-factory log -1`): on 2026-12-23 an answer moved a job to the classic
   engine although the repair was already on main. Install a fix for lost time at once.
 - A merge check that fails on main (a conflict, or the test command on the merge, twice) goes back to

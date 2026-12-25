@@ -31,7 +31,9 @@ import { evidenceBytes, evidenceLimit, lastBytes, logText, MAX_EVIDENCE_BYTES, O
 import { commandClassic, jobCommandResult, jobReviewResults, readCommandAttempt, resultGapLine, resultPath, writeResultAt } from '../src/review-result-store.js';
 import { type CommandOutcome, type CommandProof, commandResult, parseResult, type ReviewResult, safeReason } from '../src/review-results.js';
 import type { TestsRecord } from '../src/test-command.js';
-import { call, type Env, git, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, type Env, git, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const SECRET = 'fake-secret-value-0123456789';
 const HOME = '/home/someone';

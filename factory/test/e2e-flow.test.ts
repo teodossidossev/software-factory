@@ -2,15 +2,15 @@
 // Claude and the fake bubblewrap the harness puts first on PATH (test/support/fake-bwrap.ts), as
 // test/tests-flow.test.ts drives the test step: the test command, then the e2e command, both lines
 // under ### Checks; a failure is an E2E Fix, the third e2e_failed, and Accept prepares the MR; exit
-// 127 is e2e_unavailable and Retry runs only the e2e command again; a listed port that does not
-// answer is e2e_unavailable; a job waits for the host-wide e2e lock another holds, and Abort ends
+// 127 is command_unavailable and Retry runs only the e2e command again; a listed port that does not
+// answer before the start is e2e_unavailable; a job waits for the host-wide e2e lock another holds, and Abort ends
 // the wait; SF_E2E_TIMEOUT_MS; a workspace without e2e_command prepares the MR as before; each run
 // of one iteration keeps its own unified result and output log; the runner's report (summary,
 // failed-spec screenshots, exclusions) is kept as evidence of its attempt only. Each run's result
 // proves its command and is attached to its record, as the workflow readers
 // (src/execution/workflow-command-adapters.ts) check: a workspace without e2e_command has no e2e
 // step, a pass with exclusions is a pass, a same-iteration bypass is a reused pass, an Accept over a
-// failure qualifies, and one over a timeout the port probe reclassified (real bubblewrap) does not.
+// failure qualifies, and one over a timeout the port probe reclassified (real bubblewrap) is refused.
 // What the command remembers (e2e-state): replaced, kept, private, the job's own across a Restart,
 // in the new worktree after a hand-over and Ask for changes, and left alone by a run that lost the job.
 import assert from 'node:assert/strict';
@@ -28,7 +28,9 @@ import { type Job, JobStore } from '../src/jobs.js';
 import { loadRegistry, saveRegistry } from '../src/registry.js';
 import { jobReviewResults } from '../src/review-result-store.js';
 import type { ReviewResult } from '../src/review-results.js';
-import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const TITLE = 'feat(T-1): Change the README';
 
@@ -47,7 +49,13 @@ interface Commands {
   ports?: number[];
 }
 
-// Workspace app with an origin and the commands given.
+// An e2e command that passes and prints a line: the quality floor asks an e2e pass for evidence that
+// is not empty, and a run that printed nothing and reported nothing has none.
+const PASSES = 'echo passed';
+
+const CLEAN = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
+
+// Workspace app with an origin and the commands given; the test command passes when none is given.
 async function e2eEnv(name: string, commands: Commands, extra: Record<string, string> = {}, options: { realBwrap?: boolean } = {}): Promise<{ env: Env; repo: string }> {
   const env = await newEnv(name, extra, options);
   const repo = await newRepo(env, `${name}-repo`, true);
@@ -57,7 +65,7 @@ async function e2eEnv(name: string, commands: Commands, extra: Record<string, st
 }
 
 const setCommands = (env: Env, repo: string, commands: Commands): Promise<void> => saveRegistry({ workspaces: { app: {
-  read_checkout: repo, ...(commands.test !== undefined ? { test_command: commands.test } : {}), ...(commands.e2e !== undefined ? { e2e_command: commands.e2e } : {}),
+  read_checkout: repo, test_command: commands.test ?? 'exit 0', ...(commands.e2e !== undefined ? { e2e_command: commands.e2e } : {}),
   ...(commands.ports !== undefined ? { e2e_ports: commands.ports } : {}),
 } } }, env.config);
 
@@ -220,8 +228,8 @@ test('E2E-2: a failure is an E2E Fix with the failing tests; the third is e2e_fa
   const { env, repo } = await e2eEnv('e2e-fail', { test: 'exit 0', e2e: command }, { SF_REVIEW: 'on', SF_MAX_ITERATIONS: '1' });
   await script(env, [
     { write: { 'README.md': 'one\n' }, text: 'iteration 1' },
-    { write: { 'README.md': 'two\n' }, text: 'iteration 2' },
-    { write: { 'README.md': 'three\n' }, text: 'iteration 3' },
+    { write: { 'README.md': 'two\n' }, run: [['cp', join(jobDir(env), 'job.json'), join(env.home, 'job-2.json')]], text: 'iteration 2' },
+    { write: { 'README.md': 'three\n' }, run: [['cp', join(jobDir(env), 'job.json'), join(env.home, 'job-3.json')]], text: 'iteration 3' },
     { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' },
   ]);
   const clean = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
@@ -241,9 +249,12 @@ test('E2E-2: a failure is an E2E Fix with the failing tests; the third is e2e_fa
       assert.ok(section.startsWith(`## Fix ${n}: E2E\n`) && section.includes(['The failing tests it listed:', '', '```text', 'login.cy.ts › shows an error', '```'].join('\n')), section);
     }
     assert.ok(task.endsWith(await readFile(join(env.state, 'jobs', 'app', 'T-1', 'iterations', '002', 'fix.md'), 'utf8')), task);
-    // An E2E Fix uses up neither SF_MAX_ITERATIONS (1 here) nor an MR attempt.
-    const job = await jobJson(env);
-    assert.deepEqual([job.fixes, job.mr_attempts], [0, 0]);
+    // An E2E Fix uses up neither SF_MAX_ITERATIONS (1 here) nor an MR attempt: the job as each one's turn found it.
+    assert.equal((await jobJson(env)).fixes, 0);
+    for (const turn of ['job-2.json', 'job-3.json']) {
+      const job = JSON.parse(await readFile(join(env.home, turn), 'utf8')) as Job;
+      assert.deepEqual([job.state, job.fixes, job.mr_attempts], ['working', 0, 0], turn);
+    }
     assert.deepEqual(await Promise.all([1, 2, 3].map(async (n) => (await record(env, 'e2e', n)).outcome)), ['failed', 'failed', 'failed']);
 
     const accepted = await runCli(env, ['accept', 'app', 'T-1']);
@@ -277,7 +288,21 @@ test('E2E-2: a failure is an E2E Fix with the failing tests; the third is e2e_fa
   }
 });
 
-test('E2E-3: exit 127 is e2e_unavailable; Retry runs the e2e command again, not the tests', async () => {
+test('E2E-2: the stop at the third failure puts the MR attempts back to their value before the preparation', { todo: 'the stop of a check\'s gate keeps the MR attempt that the stopped preparation counted' }, async () => {
+  const { env } = await e2eEnv('e2e-fail-attempts', { e2e: 'exit 1' });
+  await script(env, [1, 2, 3].map((n) => ({ write: { 'README.md': `${n}\n` }, text: `iteration ${n}` })));
+  await reviewScript(env, [CLEAN, CLEAN, CLEAN]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 3)).error.code, 'e2e_failed');
+    assert.equal((await jobJson(env)).mr_attempts, 0);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('E2E-3: exit 127 is command_unavailable; Retry runs the e2e command again, not the tests', async () => {
   // Retry needs a clean Claude review of the iteration.
   const { env, repo } = await e2eEnv('e2e-retry', { test: 'exit 0', e2e: 'exit 127' }, { SF_REVIEW: 'on' });
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
@@ -286,20 +311,21 @@ test('E2E-3: exit 127 is e2e_unavailable; Retry runs the e2e command again, not 
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
-    assert.equal(stopped.error.code, 'e2e_unavailable');
+    // The message offers no Accept, which this engine refuses here.
+    assert.equal(stopped.error.code, 'command_unavailable');
     assert.deepEqual(stopped.error.message.split('\n'), [
       'the command was not found (exit 127).',
-      "The workspace's e2e command `exit 127` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry, or accept the iteration without e2e specs (sf accept).",
+      "The workspace's e2e command `exit 127` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.",
     ]);
     assert.equal((await jobJson(env)).mr_attempts, 0);
 
     const again = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(again.code, 0, again.stdout + again.stderr);
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'e2e_unavailable');
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'command_unavailable');
     assert.equal((await ofType(env, 'e2e_started')).length, 2);
     assert.equal((await ofType(env, 'tests_started')).length, 1);
 
-    await setCommands(env, repo, { test: 'exit 0', e2e: 'exit 0' });
+    await setCommands(env, repo, { test: 'exit 0', e2e: PASSES });
     const fixed = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(fixed.code, 0, fixed.stdout + fixed.stderr);
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
@@ -315,7 +341,7 @@ test('E2E-3: exit 127 is e2e_unavailable; Retry runs the e2e command again, not 
     const runs = await e2eResults(env);
     assert.deepEqual(runs.map((result) => [result.status, result.command_proof?.outcome]), [['needs_human', 'unavailable'], ['needs_human', 'unavailable'], ['pass', 'passed']]);
     assert.equal((await record(env, 'e2e', 1)).workflow_result.attempt, runs[2]!.attempt);
-    assert.equal((await readCommandCheck(jobs, job, 'e2e', tree, 'exit 0', 'completion', runs[2]!.attempt)).disposition, 'fresh_pass');
+    assert.equal((await readCommandCheck(jobs, job, 'e2e', tree, PASSES, 'completion', runs[2]!.attempt)).disposition, 'fresh_pass');
     assert.equal((await readCommandCheck(jobs, job, 'e2e', tree, 'exit 127', 'completion', runs[0]!.attempt)).reason, 'proof_gap');
   } finally {
     await stop(served);
@@ -332,8 +358,8 @@ test('E2E-3: a command that says why it cannot run (E2E-CANNOT-RUN: and exit 126
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
     assert.deepEqual(stopped.error, {
-      code: 'e2e_unavailable',
-      message: `the dependencies are not installed (exit 126).\nThe workspace's e2e command \`${says}; exit 126\` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry, or accept the iteration without e2e specs (sf accept).`,
+      code: 'command_unavailable',
+      message: `the dependencies are not installed (exit 126).\nThe workspace's e2e command \`${says}; exit 126\` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.`,
     });
     await setCommands(env, repo, { e2e: `${says}; if grep -q again README.md; then exit 127; fi; exit 1` });
     const again = await runCli(env, ['retry', 'app', 'T-1']);
@@ -363,8 +389,8 @@ test('E2E-4: a listed port that does not answer is e2e_unavailable and the comma
     const e2e = await record(env, 'e2e', 1);
     assert.deepEqual([e2e.outcome, e2e.reason, e2e.ports, e2e.output], ['unavailable', `nothing answers on 127.0.0.1:${port}`, [port], '']);
     assert.deepEqual((await ofType(env, 'e2e_started')).map((event) => event.ports), [[port]]);
-    // Nothing ran in the sandbox.
-    assert.deepEqual(await bwrapLog(env), []);
+    // Nothing but the test command ran in the sandbox.
+    assert.deepEqual((await bwrapLog(env)).map((run) => run.argv.at(-1)), ['exit 0']);
     assert.equal((await jobJson(env)).fixes, 0);
   } finally {
     await stop(served);
@@ -373,7 +399,7 @@ test('E2E-4: a listed port that does not answer is e2e_unavailable and the comma
 
 test('E2E-5: a job waits for the e2e lock held outside the factory, says so with the holder, then runs', async () => {
   // SF_E2E_TIMEOUT_MS runs from the lock's grant: a wait longer than it does not time the run out.
-  const { env } = await e2eEnv('e2e-wait', { e2e: 'exit 0' }, { SF_E2E_TIMEOUT_MS: '2000' });
+  const { env } = await e2eEnv('e2e-wait', { e2e: PASSES }, { SF_E2E_TIMEOUT_MS: '2000' });
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
   await mkdir(env.state, { recursive: true });
   const held = await holdLock(lockFile(env));
@@ -479,7 +505,7 @@ test('E2E-12: the Cypress spec headers of a run are e2e_progress events in order
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
-    assert.equal(stopped.error.code, 'e2e_unavailable');
+    assert.equal(stopped.error.code, 'command_unavailable');
     assert.equal(stopped.error.message.split('\n')[0], 'the command was not found (exit 127).');
     await setCommands(env, repo, { test: 'exit 0', e2e: `${headers}; exit 0` });
     const again = await runCli(env, ['retry', 'app', 'T-1']);
@@ -508,7 +534,7 @@ test('E2E-12: the Cypress spec headers of a run are e2e_progress events in order
   }
 });
 
-test('E2E-9: each run of one iteration (unavailable, Retry, Retry) keeps its own unified result and log; the classic stops, records and MR text are as without them', async () => {
+test('E2E-9: each run of one iteration (unavailable, Retry, Retry) keeps its own unified result and log; the record is the last run\'s, and the stops and the MR text name none of them', async () => {
   const command = 'echo "e2e run $(date +%s%N)"; exit 127';
   const { env, repo } = await e2eEnv('e2e-results', { test: 'exit 0', e2e: command }, { SF_REVIEW: 'on' });
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
@@ -517,10 +543,10 @@ test('E2E-9: each run of one iteration (unavailable, Retry, Retry) keeps its own
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
-    assert.deepEqual([stopped.error.code, stopped.error.message.split('\n')[0]], ['e2e_unavailable', 'the command was not found (exit 127).']);
+    assert.deepEqual([stopped.error.code, stopped.error.message.split('\n')[0]], ['command_unavailable', 'the command was not found (exit 127).']);
     const again = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(again.code, 0, again.stdout + again.stderr);
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'e2e_unavailable');
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'command_unavailable');
     await setCommands(env, repo, { test: 'exit 0', e2e: 'echo e2e passed' });
     const fixed = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(fixed.code, 0, fixed.stdout + fixed.stderr);
@@ -537,7 +563,7 @@ test('E2E-9: each run of one iteration (unavailable, Retry, Retry) keeps its own
     assert.match(logs[1]!, /^e2e run \d+\n$/u);
     assert.notEqual(logs[0], logs[1]);
     assert.equal(logs[2], 'e2e passed\n');
-    // The classic record is the last run's, and the MR text names neither results nor evidence.
+    // The record is the last run's, and the MR text names neither results nor evidence.
     assert.deepEqual([(await record(env, 'e2e', 1)).outcome, (await record(env, 'e2e', 1)).output], ['passed', 'e2e passed\n']);
     const text = await readFile(join(jobDir(env), 'mr.md'), 'utf8');
     assert.ok(text.includes('\n- End-to-end tests: passed in '), text);
@@ -626,7 +652,6 @@ async function stateEnv(name: string, extra: Record<string, string> = {}): Promi
   };
 }
 
-const CLEAN = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
 const stateFile = (env: Env, name = 'T-1'): string => join(env.state, 'jobs', 'app', name, 'e2e-state');
 
 // The files under dir that hold text, relative to it (one gone since it was listed, such as the ended
@@ -652,7 +677,7 @@ test('E2E-13: the state: each run finds what the last one that may leave it left
   // The guard's list broken during the pass: the MR text's check stops the preparation, and the Retry goes on over the passed e2e record.
   const terms = join(env.config, 'guard-terms.txt');
   await saveRegistry({ workspaces: { app: { ...(await loadRegistry(env.config)).workspaces.app!, guard: true } } }, env.config);
-  await step(5, `printf '${last}' > "$s"; echo 're:(unclosed' > '${terms}'; exit 0`);
+  await step(5, `printf '${last}' > "$s"; echo 're:(unclosed' > '${terms}'; ${PASSES}`);
   const prepared = { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' };
   await script(env, [...['one', 'two', 'three', 'four'].map((text) => ({ write: { 'README.md': `${text}\n` }, text })), prepared, prepared]);
   await reviewScript(env, [CLEAN, CLEAN, CLEAN, CLEAN]);
@@ -665,7 +690,7 @@ test('E2E-13: the state: each run finds what the last one that may leave it left
     assert.equal((await stat(stateFile(env))).mode & 0o777, 0o600);
     assert.equal((await runCli(env, ['say', 'app', 'T-1', 'Go', 'on'])).code, 0);
     // A run that could not run leaves no state, and what it left is not even read: no omission.
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 4)).error.code, 'e2e_unavailable');
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 4)).error.code, 'command_unavailable');
     assert.deepEqual([await seen(4), await readFile(stateFile(env), 'utf8')], [first, first]);
     assert.equal((await runCli(env, ['retry', 'app', 'T-1'])).code, 0);
     await until(async () => (await ofType(env, 'e2e')).length === 5, 'the fifth run');
@@ -735,8 +760,8 @@ test('E2E-14: the state is the job\'s: another job of the workspace finds none; 
 
 test('E2E-15: after the hand-over took the worktree away, Ask for changes makes a new one, and the next run finds the state there', async () => {
   const { env, repo, step, seen } = await stateEnv('e2e-state-handover', { SF_HANDOFF: 'checkout' });
-  await step(1, 'printf "a.cy.ts passed" > "$s"; exit 0');
-  await step(2, 'printf "b.cy.ts passed" >> "$s"; exit 0');
+  await step(1, `printf "a.cy.ts passed" > "$s"; ${PASSES}`);
+  await step(2, `printf "b.cy.ts passed" >> "$s"; ${PASSES}`);
   await script(env, [1, 2].flatMap((n) => [{ write: { 'README.md': `${n}\n` }, text: `iteration ${n}` }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]));
   const served = await serve(env);
   try {
@@ -794,7 +819,7 @@ test('E2E-16: a run that no longer owns the job when it ends leaves the job\'s s
   }
 });
 
-test('E2E-17: a runner killed between the state and the run\'s record: the run is not the iteration\'s, the Retry runs the command again and it finds what the cut run left', async () => {
+test('E2E-17: a runner killed between the state and the run\'s record: the run is not the iteration\'s, the restarted sf serve\'s pickup runs the command again and it finds what the cut run left', async () => {
   const { env, step, seen, runs } = await stateEnv('e2e-state-cut', { SF_REVIEW: 'on' });
   const [preload, mark] = [join(env.home, 'cut.mjs'), join(env.home, 'cut')];
   // Loaded into every sf process: the first e2e record about to be written kills its process.
@@ -806,8 +831,9 @@ test('E2E-17: a runner killed between the state and the run\'s record: the run i
     '  return write.apply(this, args);', '};', '',
   ].join('\n'));
   env.extra = { ...env.extra, NODE_OPTIONS: `--import=${preload}` };
-  await step(1, 'printf "left before the cut" > "$s"; exit 0');
-  await step(2, 'printf "left after it" > "$s"; exit 0');
+  await step(1, `printf "left before the cut" > "$s"; ${PASSES}`);
+  // The second run keeps what the job's directory holds as it runs: the cut run left no record.
+  await step(2, `ls '${jobDir(env)}' > '${join(env.home, 'found')}'; printf "left after it" > "$s"; ${PASSES}`);
   const prepared = { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' };
   await script(env, [{ write: { 'README.md': 'one\n' }, text: 'one' }, prepared]);
   await reviewScript(env, [CLEAN]);
@@ -815,15 +841,15 @@ test('E2E-17: a runner killed between the state and the run\'s record: the run i
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     await until(async () => (await stat(mark).catch(() => undefined)) !== undefined, 'the cut');
-    // sf serve started again picks the job up without its runner.
+    // sf serve started again picks the job up without its runner: a new one goes on with the check
+    // the cut one held, with no stop and no Retry.
     await stop(served);
     served = await serve(env);
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'mr_serve_restarted');
-    assert.equal(await readFile(stateFile(env), 'utf8'), 'left before the cut');
-    await assert.rejects(readFile(join(jobDir(env), 'e2e-1.json')), { code: 'ENOENT' });
-    const again = await runCli(env, ['retry', 'app', 'T-1']);
-    assert.equal(again.code, 0, again.stdout + again.stderr);
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const found = (await readFile(join(env.home, 'found'), 'utf8')).split('\n');
+    assert.deepEqual([found.includes('job.json'), found.includes('e2e-1.json')], [true, false]);
+    const states = (await events(env)).flatMap((event) => (event.state === undefined ? [] : [event.state.to]));
+    assert.deepEqual([states.includes('ready_for_human_review'), states.includes('needs_human')], [true, false], states.join(' '));
     assert.deepEqual([await runs(), await seen(2), await readFile(stateFile(env), 'utf8'), (await e2eResults(env)).length], [2, 'left before the cut', 'left after it', 1]);
   } finally {
     await stop(served);
@@ -832,7 +858,7 @@ test('E2E-17: a runner killed between the state and the run\'s record: the run i
 
 test('E2E-18: a state that can neither be read nor replaced (a folder in its place) leaves the run\'s outcome alone: the command starts without one, and its pass prepares the MR', async () => {
   const { env, step, seen } = await stateEnv('e2e-state-broken');
-  await step(1, 'printf lost > "$s"; exit 0');
+  await step(1, `printf lost > "$s"; ${PASSES}`);
   await script(env, [{ write: { 'README.md': 'one\n' }, text: 'one' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
   const served = await serve(env);
   try {
@@ -850,10 +876,10 @@ test('E2E-18: a state that can neither be read nor replaced (a folder in its pla
 });
 
 // In the real bubblewrap (the fake has no network namespace for the forwarder): a run that times out
-// after its listed port stopped answering is e2e_unavailable for the classic step. Its result keeps
-// fail (a timeout) and its proof the classic unavailable; for the workflow it is unavailable, and an
-// Accept over it still needs a human: only a new run earns credit.
-test('E2E-11: a timeout the port probe reclassified as unavailable: the result fails, the proof says unavailable, the check is unavailable, and Accept leaves it needing a human', { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+// after its listed port stopped answering could not run: the job stops with command_unavailable. Its
+// result keeps fail (a timeout) and its proof the record's unavailable; for the workflow it is
+// unavailable, and an Accept over it is refused: only a new run earns credit.
+test('E2E-11: a timeout the port probe reclassified as unavailable: the result fails, the proof says unavailable, the check is unavailable, and Accept is refused and leaves it needing a human', { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
   const sleep = slowSleep();
   const host = createServer((socket) => socket.end('up\n'));
   await new Promise<void>((resolve) => host.listen(0, '127.0.0.1', resolve));
@@ -866,9 +892,7 @@ test('E2E-11: a timeout the port probe reclassified as unavailable: the result f
       host.close();
     }
   };
-  // SF_SANDBOX=off: the fake Claude Code runs without the Implementer's real wrapper; the e2e
-  // command's sandbox does not depend on it.
-  const { env } = await e2eEnv('e2e-reclassified', { e2e: sleep.join(' '), ports: [port] }, { SF_E2E_TIMEOUT_MS: '4000', SF_SANDBOX: 'off', SF_REVIEW: 'on' }, { realBwrap: true });
+  const { env } = await e2eEnv('e2e-reclassified', { e2e: sleep.join(' '), ports: [port] }, { SF_E2E_TIMEOUT_MS: '4000', SF_REVIEW: 'on' }, { realBwrap: true });
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
   await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
   const served = await serve(env);
@@ -878,21 +902,31 @@ test('E2E-11: a timeout the port probe reclassified as unavailable: the result f
     await until(async () => (await processesOf(sleep)).length > 0, 'the e2e command to start');
     close();
     const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
-    assert.equal(stopped.error.code, 'e2e_unavailable');
     const e2e = await record(env, 'e2e', 1);
-    const reason = `127.0.0.1:${port} stopped answering during the run`;
+    // The guarded run names no port (E2E_PORT_LOST in src/e2e-command.ts).
+    const reason = 'an E2E port stopped answering during the run';
+    assert.deepEqual(stopped.error, {
+      code: 'command_unavailable', message: `${reason}.\nThe workspace's e2e command \`${sleep.join(' ')}\` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.`,
+    });
     assert.deepEqual([e2e.outcome, e2e.timed_out, e2e.reason], ['unavailable', true, reason]);
     const [result] = await e2eResults(env);
     assert.deepEqual([result!.status, result!.reason, result!.command_proof?.outcome, e2e.workflow_result.attempt], ['fail', 'timed out after 4 s', 'unavailable', result!.attempt]);
     const tree = await commitTree(env, 1);
     const unavailable = await readCommandCheck((await storedJob(env)).jobs, (await storedJob(env)).job, 'e2e', tree, sleep.join(' '), 'completion', result!.attempt);
-    assert.deepEqual([unavailable.disposition, unavailable.result?.status, unavailable.reason, unavailable.floorEligible], ['unavailable', 'needs_human', result!.classic_reason, false]);
+    // The guarded run's stop code is the check's reason (readCommandCheck); its result keeps the run's own.
+    assert.equal(result!.classic_reason, reason);
+    assert.deepEqual([unavailable.disposition, unavailable.result?.status, unavailable.reason, unavailable.floorEligible], ['unavailable', 'needs_human', 'command_unavailable', false]);
     const accepted = await runCli(env, ['accept', 'app', 'T-1']);
-    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
-    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.equal(accepted.code, 1, accepted.stdout + accepted.stderr);
+    // This stop takes no Accept at all.
+    assert.match(accepted.stderr, /^sf: sf accept needs needs_human after .*; the job is needs_human \(command_unavailable\)\.$/mu);
+    // The refused Accept changed nothing: the stop, the record and the check are as they were.
+    assert.deepEqual([(await jobJson(env)).state, (await jobJson(env)).error, await record(env, 'e2e', 1)], ['needs_human', stopped.error, e2e]);
     const { jobs, job } = await storedJob(env);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'e2e', tree, sleep.join(' '), 'completion', result!.attempt), unavailable);
+    // Nor is there a pass, or an Accept, that a later preparation could take over.
     const check = await readCommandCheck(jobs, job, 'e2e', tree, sleep.join(' '), 'bypass');
-    assert.deepEqual([check.disposition, check.result?.status, check.reason, check.floorEligible], ['accepted_unavailable', 'needs_human', result!.classic_reason, false]);
+    assert.deepEqual([check.disposition, check.reason, check.floorEligible], ['skip', 'no_reusable_pass', false]);
   } finally {
     close();
     await stop(served);

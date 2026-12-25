@@ -24,29 +24,30 @@ export async function killedAfter(writer: string, skip = 0): Promise<{ extra: Re
 }
 
 // A workflow job of the real flow (sf serve, the fake Claude) stopped at the code: the workspace's
-// settings, the Implementer's turns and the reviews given, the fault preload set.
-export async function stoppedAt(name: string, writer: string, workspace: Record<string, unknown>, turns: unknown[], reviews: unknown[], code: string, extraEnv: Record<string, string> = {}, skip = 0, task?: (repo: string, env: Env) => Promise<void>, canary = false):
+// settings, the Implementer's turns (or what makes them of the repository) and the reviews given, the
+// fault preload set.
+export async function stoppedAt(name: string, writer: string, workspace: Record<string, unknown>, turns: Turns, reviews: unknown[], code: string, extraEnv: Record<string, string> = {}, skip = 0, task?: (repo: string, env: Env) => Promise<void>):
   Promise<Started> {
-  const started = await startedWith(name, writer, workspace, turns, reviews, extraEnv, skip, task, canary);
+  const started = await startedWith(name, writer, workspace, turns, reviews, extraEnv, skip, task);
   await settled(started.jobs, (job) => job.state === 'needs_human' && job.error?.code === code);
   return started;
 }
 
+type Turns = unknown[] | ((repo: string) => unknown[]);
 interface Started { env: Env; jobs: JobStore; repo: string; mark: string; served: Awaited<ReturnType<typeof serve>> }
 // stoppedAt's job, just started.
-export async function startedWith(name: string, writer: string, workspace: Record<string, unknown>, turns: unknown[], reviews: unknown[], extraEnv: Record<string, string> = {}, skip = 0, task?: (repo: string, env: Env) => Promise<void>, canary = false): Promise<Started> {
+export async function startedWith(name: string, writer: string, workspace: Record<string, unknown>, turns: Turns, reviews: unknown[], extraEnv: Record<string, string> = {}, skip = 0, task?: (repo: string, env: Env) => Promise<void>): Promise<Started> {
   const { extra, mark } = await killedAfter(writer, skip);
-  // canary: a recorded workflow claim (the production selector), which the guarded builtins and stops need.
-  const env = await newEnv(name, { ...(canary ? {} : { SF_TEST_ENGINE: 'workflow' }), SF_REVIEW: 'on', ...extraEnv, ...extra });
+  const env = await newEnv(name, { SF_REVIEW: 'on', ...extraEnv, ...extra });
   const repo = await newRepo(env, `${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, ...workspace } } }, env.config);
   await putTask(env, repo, 'K-1', 'Greet the reader');
   await task?.(repo, env);
-  await script(env, turns);
+  await script(env, typeof turns === 'function' ? turns(repo) : turns);
   await reviewScript(env, reviews);
   const jobs = new JobStore(env.state);
   const served = await serve(env);
-  await (canary ? runCli(env, ['start', 'app', 'K-1', '--workflow-canary']) : call(served, 'start', { workspace: 'app', ticket: 'K-1' }));
+  await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
   return { env, jobs, repo, mark, served };
 }
 

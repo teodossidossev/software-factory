@@ -10,7 +10,7 @@
 // workspace without an engine file, in this process and in every sf process of processEnv, except in
 // the files of test/support/classic-files.ts; a file whose jobs go the whole way calls wholeFlow().
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -32,6 +32,7 @@ import { RULES_SENTENCE, rulesBlock } from '../../src/rules-docs.js';
 import { CheckStore, taskSha256 } from '../../src/task-check.js';
 import { writeTask } from '../../src/task-file.js';
 import { testHooks } from '../../src/test-hooks.js';
+import { START_SCRIPT } from '../../src/test-sandbox-args.js';
 import { checkChildren, isServe, killGroup, REFUSAL_MS, removeOnExit, stopChild, trackChild } from './children.js';
 import { classicFiles } from './classic-files.js';
 
@@ -78,8 +79,11 @@ export let fakeCodex: string;
 // The folder of the fake bwrap (SF-125: test/support/fake-bwrap.ts, then an exec of the command
 // after "--" from the folder of --chdir, when given), first on every sf process's PATH: a nested real
 // bubblewrap may not run where the tests do, and the gate and the workspace's test command
-// (SF-128) run inside one. An Env with realBwrap leaves it off (SF-152).
+// (SF-128) run inside one. An Env with realBwrap has realCommandsBin there instead (SF-152).
 export let fakeBwrapBin: string;
+// The folder of the bwrap that runs a workspace's command in the real bubblewrap (START_SCRIPT among
+// its arguments) and everything else, the agents, in the fake one.
+let realCommandsBin: string;
 // Everything the sf processes of this test file wrote to stdout and stderr (SF-088): the after hook
 // fails on a refused state change in it.
 const outputs: Array<{ command: string; text: string }> = [];
@@ -101,8 +105,10 @@ export interface Env {
   // newEnv always makes one; only an Env never given to an sf process goes without.
   proc?: string;
   extra?: Record<string, string>;
-  // The real bubblewrap (SF-152): the fake bwrap stays off the PATH of the sf processes. Only for a
-  // test that skips where bubblewrap cannot start (bubblewrapStarts).
+  // The real bubblewrap for the workspace's commands (SF-152). The agents keep the fake one: the
+  // workflow engine starts none without a sandbox, and the fake Claude Code has its scripts and logs in
+  // $HOME, which the real wrapper hides. Only for a test that skips where bubblewrap cannot start
+  // (bubblewrapStarts).
   realBwrap?: boolean;
 }
 
@@ -147,7 +153,7 @@ export function git(cwd: string, ...args: string[]): string {
 
 export function processEnv(env: Env): NodeJS.ProcessEnv {
   return {
-    PATH: env.realBwrap === true ? process.env.PATH ?? '' : `${fakeBwrapBin}${delimiter}${process.env.PATH ?? ''}`,
+    PATH: `${env.realBwrap === true ? realCommandsBin : fakeBwrapBin}${delimiter}${process.env.PATH ?? ''}`,
     HOME: env.home,
     SF_CONFIG_DIR: env.config,
     SF_STATE_DIR: env.state,
@@ -382,6 +388,20 @@ export async function newRepo(env: Env, name: string, withOrigin: boolean, testC
   }
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, ...(testCommand === null ? {} : { test_command: testCommand }) } } }, env.config);
   return repo;
+}
+
+// The end of a test command that runs on the change merged into the target (test_merged) and leaves a
+// folder the merge's worktree cannot be removed with, so the run counts for nothing whatever its exit:
+// the job stops with tests_unavailable. A folder with a file, made read-only: neither rm nor git
+// worktree remove can delete the file. Root ignores the permissions: such a test skips with STUCK_SKIP.
+export const STUCK = 'mkdir -p stuck/in && touch stuck/in/file && chmod 555 stuck/in';
+export const STUCK_SKIP = process.getuid?.() === 0 ? 'root ignores the folder permissions' : false;
+
+// Makes everything under the worktree root writable again: the next run can remove what STUCK left, and
+// the test run's directory can go. Its own failure is not told: a folder still stuck fails that run, and
+// a test calls it at its end, where an error would hide the test's own and leave sf serve running.
+export function unstick(env: Env): void {
+  spawnSync('chmod', ['-R', 'u+w', join(env.state, 'worktrees')]);
 }
 
 // SF-059: coding rules for the workspace "app": AGENTS.md linking docs/style.md, committed on main
@@ -719,6 +739,20 @@ before(async () => {
     '',
   ].join('\n'));
   await chmod(join(fakeBwrapBin, 'bwrap'), 0o755);
+  // The first bwrap of this process's own PATH; without one the tests that would use it skip, and a
+  // command fails (/bwrap is not there) rather than find this same script again.
+  const realBwrap = (process.env.PATH ?? '').split(delimiter).map((folder) => join(folder, 'bwrap')).find((path) => existsSync(path)) ?? '/bwrap';
+  realCommandsBin = join(temp, 'real-commands-bin');
+  await mkdir(realCommandsBin);
+  await writeFile(join(realCommandsBin, 'bwrap'), [
+    '#!/bin/sh',
+    'for argument in "$@"; do',
+    `  if [ "$argument" = '${START_SCRIPT}' ]; then exec '${realBwrap}' "$@"; fi`,
+    'done',
+    `exec '${join(fakeBwrapBin, 'bwrap')}' "$@"`,
+    '',
+  ].join('\n'));
+  await chmod(join(realCommandsBin, 'bwrap'), 0o755);
 });
 
 // The pids of the job runners (SF-042) whose lock is under dir: they outlive sf serve by design.

@@ -22,7 +22,9 @@ import {
 import { taskSha256 } from '../src/task-file.js';
 import type { TestsRecord } from '../src/test-command.js';
 import { type HistoryEvent, TicketHistory } from '../src/ticket-history.js';
-import { call, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, newEnv, newRepo, putTask, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const START = '2026-12-11T10:15:00.123Z';
 const END = '2026-12-11T10:16:30.623Z';
@@ -449,8 +451,7 @@ test('the claim freezes the snapshot of the exact Task text it started from; an 
     const parsed = JSON.parse(frozen) as ApprovedAcceptance;
     assert.deepEqual([parsed.sha256, parsed.criteria, parsed.gap, parsed.run], [taskSha256(text), ['The README changes.'], null, (await jobs.read('app', 'C-1'))!.created_at]);
     await writeFile(taskPath, text.replace('The README changes.', 'Something else.'));
-    const said = await runCli(env, ['say', 'app', 'C-1', 'once', 'more']);
-    assert.equal(said.code, 0, said.stdout + said.stderr);
+    await call(served, 'request_fix', { workspace: 'app', ticket: 'C-1', content: 'Once more.' });
     await waitFor(served, 'C-1', 'awaiting_review', 2);
     assert.equal(await readFile(path, 'utf8'), frozen);
   } finally {

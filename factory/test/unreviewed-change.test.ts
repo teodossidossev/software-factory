@@ -14,7 +14,9 @@ import { worktreeTree } from '../src/guard.js';
 import { commitAndRebase, isUnreviewedReport, unreviewedAgainMessage, unreviewedNote } from '../src/mr.js';
 import { saveRegistry } from '../src/registry.js';
 import { describeEvent, formatEvent } from '../src/watch.js';
-import { call, type Env, git, newEnv, newRepo, putTask, script, serve, stop, waitFor } from './support/harness.js';
+import { call, type Env, git, newEnv, newRepo, putTask, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 // The lines print local time; UTC keeps the stored and the printed time alike.
 process.env.TZ = 'UTC';

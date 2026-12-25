@@ -70,6 +70,7 @@ if (process.env[CHILD] !== undefined) {
   // (a plain node run killed with SIGKILL) must not run.
   const harness = await import('./support/harness.js');
   const { BWRAP_CANNOT_START, bubblewrapStarts } = harness;
+  harness.wholeFlow();
   // The tests that run the command in the real bubblewrap: skipped where it cannot start (inside
   // another sandbox).
   const sandboxTest = (name: string, body: () => Promise<void>): void => {
@@ -560,7 +561,7 @@ if (process.env[CHILD] !== undefined) {
   const jobDirOf = (env: { state: string }): string => join(env.state, 'jobs', 'app', 'T-1');
   const jobJsonOf = async (env: { state: string }): Promise<Record<string, any>> => JSON.parse(await readFile(join(jobDirOf(env), 'job.json'), 'utf8'));
 
-  test('a run that changes .claude and is then stopped with its runner stops the job: needs_human, "an aborted test run changed .claude", no new turn (SF-159)', async () => {
+  test('a run that changes .claude and is then stopped with its runner stops the job: needs_human, sandbox_integrity_changed, no new turn (SF-159)', async () => {
     const sleep = uniqueSleep();
     const env = await harness.newEnv('tests-aborted-change');
     const repo = await harness.newRepo(env, 'tests-aborted-change-repo', true);
@@ -578,7 +579,8 @@ if (process.env[CHILD] !== undefined) {
         process.kill(pid, 'SIGTERM');
       }
       await until(async () => (await jobJsonOf(env)).state === 'needs_human', 'the job to stop', 20_000);
-      assert.deepEqual((await jobJsonOf(env)).error, { code: 'tests_failed', message: 'an aborted test run changed .claude' });
+      assert.deepEqual((await jobJsonOf(env)).error, { code: 'sandbox_integrity_changed', message: 'A workflow command changed a protected file (.git, the agent configuration, a workflow or skill file).' });
+      assert.equal(await readFile(join(env.state, 'worktrees', 'app', 'T-1', '.claude', 'settings.json'), 'utf8'), '{"hooks":{}}\n');
       await until(async () => (await processesOf(sleep)).length === 0, 'the run to end', 20_000);
       assert.equal((await harness.fakeLog(env)).length, 1);
       await assert.rejects(readFile(join(jobDirOf(env), 'tests-1.json')), { code: 'ENOENT' });

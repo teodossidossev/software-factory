@@ -9,7 +9,7 @@
 // (test/support/fault.ts's kill mode) at each cut of the message's delivery, which sf serve's start
 // picks up alone. A failed first turn and a failed Fix turn are in budget-failure-stops.test.ts.
 import assert from 'node:assert/strict';
-import { appendFile, link, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, link, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -33,7 +33,9 @@ import { place } from '../src/workflow-graph.js';
 import { isGroup, type Step } from '../src/workflow-schema.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { eventsOf, exists, gateEnv, iterationDir, mrText, until } from './support/gate.js';
-import { call, codexLog, codexScript, type Env, FAKE, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, FAKE, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop, temp, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const TIMEOUT = { timeout: 180_000 };
 // Cases that share nothing (each its own environment and repository), some at a time.
@@ -57,7 +59,7 @@ const PREPARED = { write: { [`.software-factory/${T}.mr.md`]: mrText(`feat(${T})
 const held = (name: string): Record<string, unknown> => ({ write: { 'README.md': `hello ${name}\n` }, text: `Report of ${name}`, startFile: `${name}.started`, waitFile: `${name}.go` });
 
 interface World { env: Env; jobs: JobStore; dir: string; served: Served; repo: string }
-interface Options { turns: unknown[]; reviews?: unknown[]; gates?: unknown[]; extra?: Record<string, string>; testEngine?: boolean; origin?: boolean }
+interface Options { turns: unknown[]; reviews?: unknown[]; gates?: unknown[]; extra?: Record<string, string>; origin?: boolean }
 
 // A job of workspace app started and stopped at the code.
 async function stoppedAt(name: string, code: string, options: Options): Promise<World> {
@@ -95,18 +97,10 @@ async function assertFixPublished(w: World): Promise<void> {
 }
 
 // A job of workspace app started, up to what reached waits for. Its claim is on the workflow engine
-// (job.engine, whose agent turns are guarded launches), or, with testEngine, SF_TEST_ENGINE selects the
-// engine of a job claimed on classic. gates: the Codex gate on, with its runs. origin: the repository has one.
+// (job.engine, whose agent turns are guarded launches). gates: the Codex gate on, with its runs. origin:
+// the repository has one.
 async function startedJob(name: string, options: Options, reached: (world: World) => Promise<void>): Promise<World> {
-  const env = await newEnv(name, {
-    SF_REVIEW: 'on', ...(options.gates === undefined ? {} : gateEnv()), SF_CLAUDE: await signInClaude(name), ...(options.testEngine === true ? { SF_TEST_ENGINE: 'workflow' } : {}), ...options.extra,
-  });
-  if (options.testEngine !== true) {
-    const engines = join(env.state, 'workspace-engines');
-    await mkdir(engines, { recursive: true, mode: 0o700 });
-    const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-    await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
-  }
+  const env = await newEnv(name, { SF_REVIEW: 'on', ...(options.gates === undefined ? {} : gateEnv()), SF_CLAUDE: await signInClaude(name), ...options.extra });
   const repo = await newRepo(env, `${name}-repo`, options.origin === true);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, T, TITLE);
@@ -118,7 +112,7 @@ async function startedJob(name: string, options: Options, reached: (world: World
   try {
     await call(world.served, 'start', { workspace: 'app', ticket: T });
     await reached(world);
-    assert.equal((await jobOf(world)).engine, options.testEngine === true ? 'classic' : 'workflow');
+    assert.equal((await jobOf(world)).engine, 'workflow');
   } catch (error) {
     await stop(world.served);
     throw error;
@@ -879,7 +873,7 @@ describe('a message\'s entry whose runner is killed', PARALLEL, () => {
   cuts.forEach(({ what, writer, skip, state, applied, recorded }, index) => {
     test(`right after ${what}: sf serve's start carries it out with no other command, once; a second start adds nothing`, TIMEOUT, async () => {
       const { extra, mark } = await killedAfter(writer, skip);
-      const w = await stoppedAt(`entry-kill-${index}`, 'turn_failed', { turns: [FAILED, FIRST, PREPARED], reviews: [CLEAN], extra, testEngine: true });
+      const w = await stoppedAt(`entry-kill-${index}`, 'turn_failed', { turns: [FAILED, FIRST, PREPARED], reviews: [CLEAN], extra });
       const at = await stopOf(w);
       await pickedUp(w, mark, 'Go on.', 1, async (cut) => {
         const key = `command:say:${at.checkpoint.position.attempt}`;
@@ -918,7 +912,7 @@ describe('a message\'s entry whose runner is killed', PARALLEL, () => {
 
   test('right after it was staged, its held request then changed: no pickup launches the changed message or binds it to the entry, and the message given next takes the entry with its own request', TIMEOUT, async () => {
     const { extra, mark } = await killedAfter('intent:say');
-    const w = await stoppedAt('entry-kill-changed', 'turn_failed', { turns: [FAILED, FIRST, PREPARED], reviews: [CLEAN], extra, testEngine: true });
+    const w = await stoppedAt('entry-kill-changed', 'turn_failed', { turns: [FAILED, FIRST, PREPARED], reviews: [CLEAN], extra });
     const at = await stopOf(w);
     const { key, record, request } = await stagedCut(w, mark, 'Go on.');
     const changed = JSON.stringify({ kind: 'say', message: 'Something else.' });
@@ -981,7 +975,7 @@ describe('a message\'s entry whose runner is killed', PARALLEL, () => {
   });
 
   const published: Array<{ what: string; rule: string; code: string; options: Options }> = [
-    { what: 'an entry\'s', rule: 'entry', code: 'turn_failed', options: { turns: [FAILED, FIRST, PREPARED], reviews: [CLEAN], testEngine: true } },
+    { what: 'an entry\'s', rule: 'entry', code: 'turn_failed', options: { turns: [FAILED, FIRST, PREPARED], reviews: [CLEAN] } },
     { what: 'a declared edge\'s', rule: 'edge', code: 'gate_failed', options: { turns: [FIRST, FIRST, PREPARED], reviews: [CLEAN, CLEAN], gates: [{ exitCode: 1 }, CLEAN] } },
   ];
   for (const { what, rule, code, options } of published) {
@@ -1046,7 +1040,7 @@ describe('a message\'s entry whose runner is killed', PARALLEL, () => {
   test('its held request changed or gone between the staging and the first change, at the pickup and at a new message: refused with no attempt closed, no decision applied and no turn, and never taken again', TIMEOUT, async () => {
     const { extra, mark } = await killedAfter('intent:say');
     const swap = await swappedRequest('entry-swapped');
-    const w = await stoppedAt('entry-swapped', 'turn_failed', { turns: [FAILED, FIRST, PREPARED], reviews: [CLEAN], extra: { ...extra, NODE_OPTIONS: `${extra.NODE_OPTIONS} --import=${swap.preload}` }, testEngine: true });
+    const w = await stoppedAt('entry-swapped', 'turn_failed', { turns: [FAILED, FIRST, PREPARED], reviews: [CLEAN], extra: { ...extra, NODE_OPTIONS: `${extra.NODE_OPTIONS} --import=${swap.preload}` } });
     const at = await stopOf(w);
     assert.equal(at.checkpoint.attempts[at.checkpoint.position.attempt!]!.disposition, 'active');
     const changed = JSON.stringify({ kind: 'say', message: 'Something else.' });

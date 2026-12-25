@@ -592,7 +592,8 @@ interface CheckView {
   running: boolean;
   check_reason: string | null;
   points_proposal?: PointsProposal;
-  step_lines?: Array<{ text: string; failed: boolean }>;
+  // run: what the step's session took, a part null when it is not known; absent without a session.
+  step_lines?: Array<{ text: string; failed: boolean; run?: { model: string | null; cost_usd: number | null; ms: number | null } }>;
   // The steps in the record of the plan as it is now, when check is of another version.
   own_steps?: NonNullable<CheckView['check']>['own_steps'];
 }

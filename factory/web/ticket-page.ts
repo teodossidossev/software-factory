@@ -871,9 +871,23 @@ function tkCodexText(record: CheckRecordView): string | null {
   return `Codex (${codex.model ?? 'Codex\'s configured model'}): ${verdict}`;
 }
 
+// What the session of a step that read the plan took: "Opus 5.5 · $0.31 · 2 min". A part that is not known
+// is left out; empty when none is, or without a session.
+function tkStepTook(run: NonNullable<CheckView['step_lines']>[number]['run']): string {
+  if (run === undefined) {
+    return '';
+  }
+  const { model, cost_usd: cost, ms } = run;
+  return [
+    ...(model === null ? [] : [wpModelName(model)]),
+    ...(cost === null ? [] : [money(cost)]),
+    ...(ms === null ? [] : [ms < 60_000 ? 'under 1 min' : dur(ms)]),
+  ].join(' · ');
+}
+
 // The Plan check card: the combined verdict of both checks (a not-ready Codex part makes it not
 // ready), their count to fix and notes, who checked and when (the Codex part's verdict beside), whether each
-// step of the workspace has read this plan, the start guidance and Check again (unchecked too); both checks'
+// step of the workspace has read this plan and what its session took, the start guidance and Check again (unchecked too); both checks'
 // blockers and majors numbered, each with its kind, location, problem and expected result; what the check
 // understood, the notes and what a step found apart from them folded. Checking,
 // stale, failed and not needed say so; the current revision's points proposal or split advice
@@ -914,7 +928,10 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
   }
   card.append(line);
   if (phase !== 'checking') {
-    card.append(...(view.step_lines ?? []).map((step) => el('p', step.failed ? 'fs13 err-text' : 'fs13', step.text)));
+    card.append(...(view.step_lines ?? []).flatMap((step) => {
+      const took = tkStepTook(step.run);
+      return [el('p', step.failed ? 'fs13 err-text' : 'fs13', step.text), ...(took === '' ? [] : [el('p', 'muted fs12', took)])];
+    }));
   }
   if (phase === 'checking') {
     card.append(el('p', 'fs13', 'Checking… a read-only session reads the plan and the code.'));

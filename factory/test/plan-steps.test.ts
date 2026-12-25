@@ -11,7 +11,7 @@ import { test, type TestContext } from 'node:test';
 import { parse as parseYaml } from 'yaml';
 import { loadConfig } from '../src/config.js';
 import { JobStore } from '../src/jobs.js';
-import { MAX_STEP_FINDINGS, MAX_STEP_SUMMARY_CHARS, PLAN_STEP_TIMEOUT_MS, type PlanStepLine, type PlanStepRecord, stepName, stepReading } from '../src/plan-steps.js';
+import { MAX_STEP_FINDINGS, MAX_STEP_SUMMARY_CHARS, PLAN_STEP_TIMEOUT_MS, type PlanStepLine, planStepLines, type PlanStepRecord, stepName, stepReading } from '../src/plan-steps.js';
 import { checkPrompt } from '../src/prompts.js';
 import { WITHHELD } from '../src/redact.js';
 import { REVIEW_DENIED_TOOLS, SEVERITY_DEFINITIONS } from '../src/review.js';
@@ -492,6 +492,8 @@ test('a skill of a step that is not installed fails the check before any session
   assert.deepEqual([failed.status, failed.error], ['failed', `Plan security failed: ${sent} The plan check itself found the plan ready.`]);
   assert.deepEqual([failed.own_steps![0]!.error, failed.own_steps![0]!.cost_usd, failed.own_steps![0]!.model, failed.cost_usd], [sent, 0, SECURITY, 0.0456]);
   assert.equal((await reviewLog(env)).length, 1);
+  // No session: the line says nothing of what it took.
+  assert.deepEqual(await linesNow(), [{ text: `Plan security did not finish reading this plan: ${sent}`, failed: true }]);
 });
 
 test('a secret and the checkout\'s path are redacted in an answer, whole and before the summary is cut, and in an error', async (t) => {
@@ -578,6 +580,9 @@ test('the cost is the check\'s and its steps\' together, unknown when a part is;
   await putFile(env, planStep({ model: SECURITY, findings: 'comments', timeout_ms: '300' }));
   const unknown = await run([{ model: SECURITY, waitFile: 'never' }, checked({}, { costTotal: 1, ...usage(5, 1) })]);
   assert.deepEqual([costs(unknown), unknown.record.own_steps![0]!.error, unknown.usage], [[null, [null]], 'It reached its time limit of 0.3 seconds.', null]);
+  // Its line still says what is known of that session.
+  const [ended] = unknown.record.own_steps!;
+  assert.deepEqual(planStepLines(unknown.record).map((line) => line.run), [{ model: ended!.model, cost_usd: null, ms: Date.parse(ended!.ended_at) - Date.parse(ended!.started_at) }]);
   // The record of a check that failed itself gives no cost, whatever its steps'; its usage has all of them.
   await putFile(env, TWO('fix', 'comments'));
   const failed = await run([...own, checked({}, { subtype: 'error_max_turns', errors: ['x'], costTotal: 1 })]);
@@ -610,7 +615,35 @@ test('the proposal of points of a ready check still counts beside a step, its ti
   assert.deepEqual([failed.status, failed.points_proposal, (await checks.view('app', 'C-1')).points_proposal], ['failed', undefined, undefined]);
 });
 
-test('the lines of the ticket\'s page: what a step found, by its way, that it failed, and that it has not read this plan; none without asking, during a check, for another version\'s record and from settings that cannot be read', async (t) => {
+// What a step's session took, by the record its check returned: the times are the clock's.
+const took = ({ model, cost_usd, started_at, ended_at }: PlanStepRecord): PlanStepLine['run'] => ({ model, cost_usd, ms: Date.parse(ended_at) - Date.parse(started_at) });
+
+test('what a step took, by its record: the model, the cost and the time from its start to its end, also of a session that failed; a cost that is not known and a time that cannot be read are null; none without a session and for a step that has not read the plan', () => {
+  const record = (changes: Partial<PlanStepRecord> = {}): PlanStepRecord => ({
+    id: 'plan_security', findings: 'fix', output: { summary: SUMMARY, findings: [] }, error: null, model: 'claude-opus-5-5', effort: 'high', skills: ['grilling'], cost_usd: 0.31,
+    started_at: '2026-12-25T10:00:00.000Z', ended_at: '2026-12-25T10:02:05.250Z', ...changes,
+  });
+  const run = { model: 'claude-opus-5-5', cost_usd: 0.31, ms: 125_250 };
+  const failed = { output: null, error: 'It reached its time limit of 10 minutes.' };
+  const cases: Array<[Partial<PlanStepRecord>, PlanStepLine['run']]> = [
+    [{}, run],
+    [failed, run],
+    [{ ...failed, cost_usd: null }, { ...run, cost_usd: null }],
+    [{ model: null }, { ...run, model: null }],
+    [{ cost_usd: 0.0001 }, { ...run, cost_usd: 0.0001 }],
+    [{ ended_at: '2026-12-25T10:00:00.000Z' }, { ...run, ms: 0 }],
+    [{ ended_at: '2026-12-25T09:59:59.999Z' }, { ...run, ms: null }],
+    [{ started_at: '' }, { ...run, ms: null }],
+    [{ ended_at: 'soon' }, { ...run, ms: null }],
+  ];
+  for (const [changes, expected] of cases) {
+    assert.deepEqual(planStepLines({ own_steps: [record(changes)] }).map((line) => line.run), [expected], JSON.stringify(changes));
+  }
+  const without = planStepLines({ own_steps: [record({ output: null, error: 'The skill could not be sent.', cost_usd: 0 })] }, [{ id: 'plan_security' }, { id: 'plan_costs' }]);
+  assert.deepEqual(without.map((line) => [line.text.split(' ').slice(0, 4).join(' '), Object.hasOwn(line, 'run')]), [['Plan security did not', false], ['Plan costs has not', false]]);
+});
+
+test('the lines of the ticket\'s page: what a step found, by its way, with what its session took, that it failed, and that it has not read this plan; none without asking, during a check, for another version\'s record and from settings that cannot be read', async (t) => {
   const { env, checks, check, start, put, lines: linesNow } = await bench(t, TWO('fix', 'comments'));
   const unread = (name: string): PlanStepLine => ({ text: `${name} has not read this plan. It reads only with the plan check: Check again runs both.`, failed: false });
   const line = (text: string, failed = false): PlanStepLine => ({ text, failed });
@@ -618,10 +651,12 @@ test('the lines of the ticket\'s page: what a step found, by its way, that it fa
   assert.deepEqual(await linesNow(), [unread('Plan security'), unread('Plan wording')]);
   assert.equal(Object.hasOwn(await checks.view('app', 'C-1'), 'step_lines'), false);
   let version = 0;
+  // Every step of these checks had a session, the failed one too: each line says what its own took.
   const shows = async (reviews: unknown[], expected: PlanStepLine[]): Promise<void> => {
     await put(taskText([version++]));
-    await check(reviews);
-    assert.deepEqual(await linesNow(), expected);
+    const record = await check(reviews);
+    assert.deepEqual(record.own_steps!.map(({ cost_usd }) => cost_usd), [0.0456, 0.0456]);
+    assert.deepEqual(await linesNow(), expected.map((each, index) => ({ ...each, run: took(record.own_steps![index]!) })));
   };
   const [major, nit] = [finding('major'), finding('nit')];
   await shows([says([finding('blocker'), major, nit]), says([major, nit, nit], {}, WORDING), checked()], [line(`Plan security read this plan: 2 to fix, 1 note. ${SUMMARY}`), line(`Plan wording read this plan: 3 comments. ${SUMMARY}`)]);
@@ -659,16 +694,18 @@ test('a plan put back as it was before the last check: the lines and the steps\'
   const { env, checks, check, put } = await bench(t, COMMENTS);
   const view = async () => checks.view('app', 'C-1', undefined, { steps: true });
   const [first, second] = [finding('major', 'A comment on A.'), finding('nit', 'A comment on B.')];
-  const a = await check([says([first, first]), checked()]);
+  const a = await check([says([first, first], { costTotal: 0.25 }), checked()]);
   assert.deepEqual([(await view()).stale, Object.hasOwn(await view(), 'own_steps')], [false, false]);
   await put(taskText([1]));
   // B has no record yet: the last check is A's, and nothing says that a step read B.
   assert.deepEqual([(await view()).stale, Object.hasOwn(await view(), 'own_steps'), (await view()).step_lines!.map(({ text }) => text)], [true, false, ['Plan security has not read this plan. It reads only with the plan check: Check again runs both.']]);
-  const b = await check([says([second]), checked()]);
+  const b = await check([says([second], { costTotal: 0.5 }), checked()]);
   await put(taskText());
   const back = await view();
   assert.deepEqual([back.stale, back.check!.sha256, back.current_sha256], [true, b.sha256, a.sha256]);
-  assert.deepEqual(back.step_lines, [{ text: `Plan security read this plan: 2 comments. ${SUMMARY}`, failed: false }]);
+  // What it took is A's too, not what the same step took on B.
+  assert.deepEqual([a.own_steps![0]!.cost_usd, b.own_steps![0]!.cost_usd], [0.25, 0.5]);
+  assert.deepEqual(back.step_lines, [{ text: `Plan security read this plan: 2 comments. ${SUMMARY}`, failed: false, run: took(a.own_steps![0]!) }]);
   assert.deepEqual(back.own_steps, a.own_steps);
   assert.equal(Object.hasOwn(await checks.view('app', 'C-1'), 'own_steps'), false);
   // B checked again by other steps, none of them A's.

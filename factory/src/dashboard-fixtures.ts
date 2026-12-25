@@ -52,7 +52,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
 // worklog's list read after the digest), the Stats tiles,
-// Settings with the workspace's row and its Edit, its Skills with the steps that use two of them, the worklog's day, the planned ticket's Task, New ticket's plan
+// Settings with the workspace's row and its Edit, its Skills with the steps that use two of them, the worklog's day, what Plan security took on the planned ticket's plan, New ticket's plan
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
 // last review's comments and its design rationales, its MR title and added line, the stopped job's stop card, the e2e job's
 // strip with its whole Cypress note, and the landing rails of the factory's own job and of its
@@ -87,7 +87,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/skills', { selector: '#set-skills .sk-use', text: WS, min: 2 }],
   ['#worklog', { selector: '.wl-dayitem' }],
-  [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
+  [`#${WS}/SF-4/ticket`, { selector: '#tk-check p.muted', text: 'Opus 5.5 · $0.31 · 2 min' }],
   ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],
   // The Stream drawn with the last review's two comments above it (one list per kind), and the Design
   // review's two rationales in Review results, which the screenshots still to confirm open (the text
@@ -133,7 +133,7 @@ export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#sta
 const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
-  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml'], 'workflow-step.ts': ['#workflow'],
+  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml'], 'workflow-step.ts': ['#workflow'],
   'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check'], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate'],
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
@@ -487,7 +487,9 @@ const FILE_AFTER: FileVersion = { kind: 'text', text: '// The greeting.\nexport 
 const TICKET_PAGE: TicketPage = {
   ticket: PLANNED, task: { text: TASK_TEXT, sha256: 'f'.repeat(64), mtime: at('08:00'), jira_source: null }, check_automatic: true,
   plan: { starts_from: 'main', files: [{ path: 'src/greeting.ts', sensitive: false }], scoped: true, waits_for: [], size: 'small', kind: 'change', points: 2 },
-  check: { check: { status: 'checked', output: { paraphrase: 'The planned ticket of the fixture.', findings: [], files: [{ path: 'src/greeting.ts', action: 'modify' }], verdict: 'ready' }, error: null, model: null, cost_usd: 0.4, ended_at: at('08:30') }, stale: false, running: false, check_reason: null },
+  check: { check: { status: 'checked', output: { paraphrase: 'The planned ticket of the fixture.', findings: [], files: [{ path: 'src/greeting.ts', action: 'modify' }], verdict: 'ready' }, error: null, model: null, cost_usd: 0.4, ended_at: at('08:30'),
+    own_steps: [{ id: 'plan_security', findings: 'fix', output: { summary: 'Read the plan and the greeting it changes.', findings: [] } }] }, stale: false, running: false, check_reason: null,
+    step_lines: [{ text: 'Plan security read this plan and found nothing. Read the plan and the greeting it changes.', failed: false, run: { model: 'claude-opus-5-5', cost_usd: 0.31, ms: 125_000 } }] },
   check_rounds: 1, check_usd: 0.4, check_usd_complete: true, check_round_list: [{ ended_at: at('08:30'), mode: 'full', verdict: 'ready', cost_usd: 0.4 }],
   history: [{ ts: at('08:30'), kind: 'checked', by: 'factory', text: 'Checked: ready' }, { ts: at('08:00'), kind: 'created', by: 'context_owner', text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
 };

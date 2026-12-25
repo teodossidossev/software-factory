@@ -149,12 +149,13 @@ export interface Config {
 }
 
 // The settings whose source Config.sources records: those the Workflow page resolves for a
-// workflow's planning stages, action bindings and caps (src/dashboard-workflow.ts).
+// workflow's planning stages, action bindings and caps, and for the switch of a Simplify step
+// (src/dashboard-workflow.ts).
 export const SOURCED_SETTINGS = [
   'SF_MODEL', 'SF_MAX_TURNS', 'SF_TURN_LIMIT_CONTINUES', 'SF_FIX_SESSION', 'SF_MAX_ITERATIONS', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_REVIEW_MAX_TURNS',
   'SF_CODEX_MODEL', 'SF_CODEX_EFFORT', 'SF_GATE_TIMEOUT_MS', 'SF_GATE_MAX_TOKENS', 'SF_GATE_MAX_ROUNDS', 'SF_TEST_TIMEOUT_MS', 'SF_TEST_LANE', 'SF_E2E_TIMEOUT_MS',
   'SF_HANDOFF', 'SF_TASK_CHECK_AUTO', 'SF_TASK_CHECK_MAX_TURNS', 'SF_TASK_CHECK_CODEX', 'SF_RULES_MAX_BYTES', 'SF_PLANNING_DIR', 'SF_MAX_JOBS', 'SF_QUEUE_MAX_LOAD', 'SF_QUEUE_MIN_MEMORY_GB',
-  'SF_QUEUE_MIN_DISK_GB', 'SF_DASHBOARD_CHROME',
+  'SF_QUEUE_MIN_DISK_GB', 'SF_DASHBOARD_CHROME', 'SF_SIMPLIFY',
 ] as const;
 export type SourcedSetting = (typeof SOURCED_SETTINGS)[number];
 

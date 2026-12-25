@@ -60,7 +60,7 @@ import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { reviewAttemptInput } from './review-attempt-input.js';
 import { denialScope, reviewRedactor, sessionDenials } from './review-denials.js';
-import { launchModel, reviewRules, stepOff } from './workflow-step-model.js';
+import { launchModel, reviewRules, simplifyOn, stepOff } from './workflow-step-model.js';
 import {
   type ClaudeSettings, hasEvent, publishGateEnd, publishReviewEnd, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip,
 } from './review-result-hooks.js';
@@ -803,13 +803,13 @@ export class ReviewsPart {
     await Promise.all([this.#lastReview.stopAll(), this.#ownStep.stopAll()]);
   }
 
-  // Whether the simplification pass runs on the job: SF_SIMPLIFY on, at least one Fix
+  // Whether the simplification pass runs on the job: at least one Fix
   // section written (at the Fix round limit too: Simplify may go over it), and never before: the job's
   // simplify_iteration, written before a pass starts, is still absent. So it runs at most once per job,
-  // whether that run ended, failed, was interrupted or the job moved on; and never where the job's
-  // frozen workflow turns it off (stepOff).
+  // whether that run ended, failed, was interrupted or the job moved on. And its frozen workflow or, where
+  // that leaves it open, SF_SIMPLIFY turns it on (simplifyOn): read last, only while a pass is possible.
   async #simplifyDue(job: Job): Promise<boolean> {
-    return this.#settings.config.simplify && job.fixes >= 1 && job.simplify_iteration === undefined && !(await stepOff(this.#holdPorts, job, 'simplify'));
+    return job.fixes >= 1 && job.simplify_iteration === undefined && (await simplifyOn(this.#holdPorts, job));
   }
 
   // Starts the simplification pass after the deciding clean verdict: the job's simplify_iteration is

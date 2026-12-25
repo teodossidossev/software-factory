@@ -408,6 +408,11 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Sensitive paths.** The factory's own sensitive paths always count, whatever a file says.
 > - **What has no place there.** `SF_REVIEW=off`, because the quality floor asks for a review.
 
+> Amendment 2026-12-25: A settings file turns Simplify on too (SF-569-1).
+>
+> - **What it extends.** ADR 0005's amendment SF-424 runs the simplification pass only with `SF_SIMPLIFY=on`. On the workflow engine the job's frozen workflow comes first: `enabled` of the step in the workspace's file, in the shared file or in the Task's `overrides:`. `true` runs the pass, `false` at every Simplify step leaves it out, and without a word the setting decides. The classic engine goes by the setting alone.
+> - **What stays.** The pass is off where nobody says anything. It runs at most once in a job, after a clean round of a job that had a Fix.
+
 > Amendment 2026-12-25: A conflict met at the commit is a Fix on the target too (SF-472-2).
 >
 > - **One way for a conflict.** When the rebase at Commit conflicts on the workflow engine, the factory aborts it, puts the reviewed change back on its base and gives the conflict to the Implementer as the Fix `Conflict`, in a worktree that stands on the target. This holds with `test_merged` and without, and for a part that is built on another ticket. It replaces the turn inside the rebase, in the delivery exception of "Snapshot and restart" above and where SF-538's amendment leaves a conflict to Commit's conflict turn.

@@ -1544,12 +1544,13 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // and effort_in: the settings file that set the step's own value, null for the template's or none;
 // skills_from: step when it has a list of skills, null when it has none or its launch uses none;
 // skills_in: as model_in, for that list; enabled_in: the settings file that set enabled, null for
-// the template's or none; added_in: the one that adds the step, null for the template's;
+// the template's or none; enabled_setting: at a Simplify step the setting that decides while no file
+// says enabled, null at every other; added_in: the one that adds the step, null for the template's;
 // overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
 // with the setting it reads, its value in the selection's settings; launch_settings: the settings an
 // agent step's launch takes its model and effort from on each engine where no file states them, null
-// for the agent's own default and for any other step. skills_from, skills_in, enabled_in, added_in,
-// action_settings and launch_settings are absent in an older projection, one of a server from before
+// for the agent's own default and for any other step. skills_from, skills_in, enabled_in,
+// enabled_setting, added_in, action_settings and launch_settings are absent in an older projection, one of a server from before
 // they were sent).
 interface WorkflowViewStep {
   type: 'step';
@@ -1584,6 +1585,7 @@ interface WorkflowViewStep {
   optional: boolean;
   enabled: boolean;
   enabled_in?: 'shared' | 'overlay' | null;
+  enabled_setting?: WorkflowViewSetting | null;
   floor: 'tests' | 'e2e' | 'review' | 'evidence' | null;
   command: string | null;
   lock: string | null;

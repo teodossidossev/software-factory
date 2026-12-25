@@ -64,9 +64,10 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 // without a list and for one whose launch uses none (takesSkills); an effort or a lock
 // that is not a plain name (PLAIN_NAME: a path, say)
 // and a model without a model ID's shape (MODEL_ID) are NOT_SHOWN instead; executor_kind: the executor binding's kind; when: the condition in words
-// (conditionText); escalate as the step declares it; optional and enabled with their defaults
-// (false, true); enabled_in: the settings file that set enabled, null for the template's and the
-// default. origin: template for a step of the template, inserted for one an overlay's
+// (conditionText); escalate as the step declares it; optional with its default (false); enabled: what
+// the workflow says, else at a Simplify step what its setting says, else true; enabled_in: the settings
+// file that set enabled, null without one; enabled_setting: at a Simplify step that setting
+// (SF_SIMPLIFY), whatever the files say, null at every other. origin: template for a step of the template, inserted for one an overlay's
 // insert_after added; added_in: the settings file that adds it, null for the template's;
 // template_when: the template's condition of the step in words (null for an inserted step or one the
 // template runs always), so a changed condition shows; overlay_paths: what a workspace overlay may
@@ -109,6 +110,7 @@ export type WorkflowViewStep = {
   optional: boolean;
   enabled: boolean;
   enabled_in: WorkflowViewFile | null;
+  enabled_setting: WorkflowViewSetting | null;
   floor: (typeof FLOORS)[number] | null;
   command: string | null;
   lock: string | null;
@@ -234,7 +236,7 @@ export type WorkflowCheckSettings = {
 export type WorkflowViewConfig = Pick<Config,
   | 'model' | 'maxTurns' | 'turnLimitContinues' | 'fixSession' | 'maxIterations' | 'reviewModel' | 'reviewEffort' | 'reviewMaxTurns' | 'codexModel' | 'codexEffort'
   | 'gateTimeoutMs' | 'gateMaxTokens' | 'gateMaxRounds' | 'testTimeoutMs' | 'testLane' | 'e2eTimeoutMs' | 'handoff' | 'taskCheckAuto' | 'taskCheckMaxTurns'
-  | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'sources'> & Partial<Pick<Config, 'stateDir'>>;
+  | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'sources'> & Partial<Pick<Config, 'stateDir' | 'simplify'>>;
 
 // The plan check's inherited settings of sf serve's Config, with Config.sources telling a value the
 // environment sets from a default one (without sources, each counts as a default).
@@ -390,9 +392,9 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
 }
 
 // The workflow projected, the template's own steps (undefined when the loaded workflow has no
-// template layer: every step then counts as the template's, with its own condition) and the settings
-// file that set a value of it.
-type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null };
+// template layer: every step then counts as the template's, with its own condition), the settings
+// file that set a value of it, and the setting that decides on a Simplify step without a word.
+type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null; simplify: WorkflowViewSetting };
 
 // A step's skills (WorkflowViewStep): its list, where its launch takes skills.
 const skillsOf = (value: Step, path: Path, { workflow, fileOf }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> => (
@@ -407,6 +409,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   const templateStep = template === undefined ? value : template.get(value.id);
   // A last review with a list never reads the workspace's last_review_skill.
   const listedReview = action?.handler === 'last_review' && value.skills !== undefined;
+  const setting = action?.handler === 'simplify' ? projected.simplify : null;
   return {
     type: 'step', id: value.id, parent, origin, added_in: fileOf(path), overlay_paths: overlayPaths(value, kind, origin, modelled),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
@@ -418,8 +421,8 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
     session: value.session === undefined ? null : sessionCopy(value.session), escalate: value.escalate ?? null,
     ...skillsOf(value, path, projected), principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
     budget: value.budget === undefined ? null : budgetCopy(value.budget),
-    optional: value.optional ?? false, enabled: value.enabled ?? true, enabled_in: fileOf([...path, 'enabled']), floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null,
-    ports: [...(value.ports ?? [])],
+    optional: value.optional ?? false, enabled: value.enabled ?? (setting === null || setting.value === 'on'), enabled_in: fileOf([...path, 'enabled']), enabled_setting: setting,
+    floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null, ports: [...(value.ports ?? [])],
   };
 }
 
@@ -515,6 +518,7 @@ const CONFIG_VALUES: Readonly<Record<SourcedSetting, ((config: WorkflowViewConfi
   SF_QUEUE_MIN_MEMORY_GB: (config) => config.queueMinMemoryGb ?? DEFAULT_QUEUE_MIN_MEMORY_GB,
   SF_QUEUE_MIN_DISK_GB: (config) => config.queueMinDiskGb ?? DEFAULT_QUEUE_MIN_DISK_GB,
   SF_DASHBOARD_CHROME: PRESENCE,
+  SF_SIMPLIFY: (config) => (config.simplify === true ? 'on' : 'off'),
 };
 
 // A registry-backed setting, by its key in the workspace's entry: the entry's value (workspaces.json)
@@ -708,7 +712,7 @@ export function projectWorkflowView(
   const edges = transitionsOf(workflow, jobLimits);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(drawn, edges, shownLimits), { indent: 2, lineWidth: 0 });
-  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded) };
+  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), simplify: settingOf('SF_SIMPLIFY', entry, config)! };
   const valuesOf = (of: Projected): Pick<WorkflowViewProjection, 'nodes' | 'planning'> => ({
     planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, chatGpt),
     nodes: nodesOf(of.workflow.flow, ['flow'], null, of).filter((node) => captures || !isCapture(node)),

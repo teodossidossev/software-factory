@@ -176,8 +176,11 @@ function wpStepValue(shown: WfShown, step: WorkflowViewStep, field: WpField, old
 
 const wpChosen = (label: string, field: WpChosen, value: WpItem['value'], from: WpItem['from']): WpValue => ({ label, field, codex: false, item: { value, from, setting: null } });
 
-// Whether a step runs, by its file's word on either engine.
-const wpStepSwitch = (step: WorkflowViewStep): WpValue => wpChosen('Enabled', 'enabled', step.enabled, step.enabled_in ?? 'default');
+// Whether a step runs, by its file's word on either engine, else at a Simplify step by its setting's.
+function wpStepSwitch({ enabled, enabled_in: file, enabled_setting: setting }: WorkflowViewStep): WpValue {
+  const chosen = wpChosen('Enabled', 'enabled', enabled, file ?? 'default');
+  return file != null || setting == null ? chosen : { ...chosen, item: { value: enabled, from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name } };
+}
 
 // Where a value of the plan revision comes from; its policy says a setting by its name.
 const wpRevisionFrom = (source: WorkflowViewRevisionSource): WpItem['from'] => (source === 'SF_CODEX_MODEL' || source === 'SF_CODEX_EFFORT' ? 'setting' : source);
@@ -332,10 +335,19 @@ const wfFileWords = (file: 'shared' | 'overlay'): string => (wpAll() ? 'set for 
 const WF_FACTORY_SET = 'set for the whole factory';
 const WF_FACTORY_OWN = 'the factory\'s own';
 
-// Whether a step runs, with who set it; an older projection does not say who.
-function wfEnabledText(step: WorkflowViewStep): string {
-  const words = step.enabled ? 'on' : 'off';
-  return step.enabled_in === undefined ? words : `${words} · ${step.enabled_in === null ? WF_FACTORY_OWN : wfFileWords(step.enabled_in)}`;
+// A setting's value, in the words given, with who set it: the factory's environment or nobody, by the
+// setting's name; the setting alone where its source is not known.
+const wfTakenText = (setting: WorkflowViewSetting, words: string): string => (setting.source === 'environment' ? `${words} · ${WF_FACTORY_SET} (${setting.name})`
+  : setting.source === 'default' ? `${words} · ${WF_FACTORY_OWN} (${setting.name} is not set)` : wfSettingText(setting, '', () => words));
+
+// Whether a step runs, with who set it: a settings file, else at a Simplify step its setting, else the
+// factory; an older projection does not say who, or knows no setting.
+function wfEnabledText({ enabled, enabled_in: file, enabled_setting: setting }: WorkflowViewStep): string {
+  const words = enabled ? 'on' : 'off';
+  if (file === undefined) {
+    return words;
+  }
+  return file === null && setting != null ? wfTakenText(setting, words) : `${words} · ${file === null ? WF_FACTORY_OWN : wfFileWords(file)}`;
 }
 
 // What a template step that is off no longer does for a change, by its action's handler.
@@ -402,9 +414,7 @@ function wfAgentText(shown: WfShown, step: WorkflowViewStep, field: WpField): st
   if (setting === undefined || setting.value === null) {
     return wpUnsetText(step.executor_handler === 'codex', field, setting?.name ?? null);
   }
-  const words = wpFieldWords(field, String(setting.value));
-  return setting.source === 'environment' ? `${words} · ${WF_FACTORY_SET} (${setting.name})` : setting.source === 'default' ? `${words} · ${WF_FACTORY_OWN} (${setting.name} is not set)`
-    : wfSettingText(setting, '', () => words);
+  return wfTakenText(setting, wpFieldWords(field, String(setting.value)));
 }
 
 // The skills of a step or of an agent of a planning stage with who set the list, as a model's; null for

@@ -106,9 +106,13 @@ function revisionBelow({ value, source }: WorkflowViewRevisionPolicy['model'], s
   return source === 'shared' ? { value, from: 'shared', setting: null } : { value, from: source === setting ? 'setting' : 'default', setting };
 }
 
-// A step's switch in the layer under the changed file: on unless a file under it says otherwise, a step
-// that only the changed file adds too.
-const switchBelow = (under: WorkflowViewStep | undefined): WorkflowViewBelow => ({ value: under?.enabled ?? true, from: under?.enabled_in ?? 'default', setting: null });
+// A step's switch without the changed file: the word of a file under it, else at a Simplify step its
+// setting's (a step that only the changed file adds too), else the template's, on without one.
+function switchBelow({ enabled_setting: setting }: WorkflowViewStep, under: WorkflowViewStep | undefined): WorkflowViewBelow {
+  const file = under?.enabled_in ?? null;
+  return file !== null || setting === null ? { value: under?.enabled ?? true, from: file ?? 'default', setting: null }
+    : { value: setting.value === 'on', from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name };
+}
 
 // The plan check's switch and who checks in that layer; the default rule is no value of the file's.
 const checksBelow = ({ enabled, executor }: WorkflowViewCheckPolicy): Record<'enabled' | 'executor', WorkflowViewBelow> => ({
@@ -171,7 +175,7 @@ export function choicesOf(
       rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({ at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting), action })));
     }
     if (step.optional) {
-      chosen(`steps.${step.id}`, 'enabled', switchBelow(steps.get(step.id)));
+      chosen(`steps.${step.id}`, 'enabled', switchBelow(step, steps.get(step.id)));
     }
   }
   const stages = new Map((under.planning?.stages ?? []).map((stage) => [stage.id, stage]));

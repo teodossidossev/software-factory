@@ -1,8 +1,10 @@
 // How an Implementer turn failed (src/session.ts): the session's own refusals (TurnError, StallError
 // for a hung Bash call), and the code, message and diagnostics of any failure as the idle outcome and
 // the turn's settlement give them (failureOf, resultFailure).
+import { FactoryError } from './errors.js';
 import type { AgentHold } from './execution/workflow-agent-launch.js';
 import { scrubCredentials } from './redact.js';
+import { USER_SETTINGS_WEAKEN_SANDBOX } from './sandbox-denials.js';
 import { SANDBOX_UNAVAILABLE } from './session-wrapper.js';
 import { type Stall, stallStopMessage } from './tool-stall.js';
 
@@ -55,8 +57,10 @@ export class StallError extends TurnError {
 }
 
 // A failed turn's code and message, as its idle outcome gives them, and its diagnostics: a TurnError's
-// own, else a thrown error's message and its structured status when it has one. Every text is scrubbed
-// of the login's secrets before it is cut or goes anywhere.
+// own, else a thrown error's message and its structured status when it has one. A thrown refusal of the
+// user settings guard (checkUserSettings) keeps its code: its message speaks of the sandbox, but the
+// settings file is at fault, not the machine's sandbox. Any other error that speaks of the sandbox is
+// sandbox_unavailable. Every text is scrubbed of the login's secrets before it is cut or goes anywhere.
 export function failureOf(error: unknown): { code: string; message: string } & Diagnostics {
   const raw = scrubCredentials(error instanceof Error ? error.message : String(error));
   const message = raw.slice(0, 1000);
@@ -64,8 +68,9 @@ export function failureOf(error: unknown): { code: string; message: string } & D
     return { code: error.code, message, ...error.diagnostics };
   }
   const status = (error as { status?: unknown } | null)?.status;
+  const weakened = error instanceof FactoryError && error.code === USER_SETTINGS_WEAKEN_SANDBOX;
   return {
-    code: /sandbox/i.test(message) ? SANDBOX_UNAVAILABLE : 'session_failed', message, diagnostics: [raw],
+    code: weakened ? error.code : /sandbox/i.test(message) ? SANDBOX_UNAVAILABLE : 'session_failed', message, diagnostics: [raw],
     ...(typeof status === 'number' ? { status } : {}),
   };
 }

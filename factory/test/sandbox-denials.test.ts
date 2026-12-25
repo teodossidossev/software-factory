@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { sandboxAllowRead, sandboxSettings } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { findBwrap, gateEnvironment } from '../src/gate.js';
+import { JobStore } from '../src/jobs.js';
 import { childEnv, smokePaths } from '../src/live-smoke.js';
 import { saveRegistry } from '../src/registry.js';
 import { DENIED_TOOLS } from '../src/rules.js';
@@ -28,7 +29,9 @@ import { spawnSeccomped } from '../src/seccomp.js';
 import { type IdleOutcome, ImplementerSession, sessionEnvironment, withSandboxEnvDenials } from '../src/session.js';
 import { implementerWrapper, prepareClaudeState, type WrapperPaths } from '../src/session-wrapper.js';
 import { bwrapArgs, hiddenMounts, runTestCommand, type TestsRecord, within } from '../src/test-command.js';
-import { BWRAP_CANNOT_START, bubblewrapStarts, call, FAKE, fakeLog, newEnv, newRepo, putTask, reviewScript, script, serve, stop, temp, useFakeBwrap, waitFor } from './support/harness.js';
+import { failureOf } from '../src/turn-failure.js';
+import { mrText } from './support/gate.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, call, type Env, FAKE, fakeLog, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, type Served, stop, temp, useFakeBwrap, waitFor } from './support/harness.js';
 
 // The real bwrap, found when this file loads: layout() puts the fake one first on this process's PATH.
 const REAL_BWRAP = findBwrap();
@@ -1024,6 +1027,68 @@ test('a user allowRead of ~/.ssh (R1): the Implementer never starts a query, so 
   } finally {
     await stop(running);
   }
+});
+
+test('failureOf keeps the code of a refusal by the user settings guard alone: any other error whose message speaks of the sandbox is sandbox_unavailable', () => {
+  const refusal = '/home/x/.claude/settings.json sets sandbox.enabled false; the session does not start';
+  const other = 'The scratch of the sandbox cannot be made.';
+  assert.deepEqual(failureOf(new FactoryError(USER_SETTINGS_WEAKEN_SANDBOX, refusal)), { code: USER_SETTINGS_WEAKEN_SANDBOX, message: refusal, diagnostics: [refusal] });
+  assert.deepEqual(failureOf(new FactoryError('mount_unsafe', other)), { code: 'sandbox_unavailable', message: other, diagnostics: [other] });
+  assert.deepEqual(failureOf(new Error(other)), { code: 'sandbox_unavailable', message: other, diagnostics: [other] });
+  // The code on an error that is no refusal of the factory's own does not count.
+  assert.equal(failureOf(Object.assign(new Error(other), { code: USER_SETTINGS_WEAKEN_SANDBOX })).code, 'sandbox_unavailable');
+  // The kept code's message is cut and its status kept as any thrown error's.
+  const long = `sandbox ${'x'.repeat(2000)}`;
+  assert.deepEqual(failureOf(Object.assign(new FactoryError(USER_SETTINGS_WEAKEN_SANDBOX, long), { status: 403 })), { code: USER_SETTINGS_WEAKEN_SANDBOX, message: long.slice(0, 1000), diagnostics: [long], status: 403 });
+});
+
+// A job on the workflow engine whose Implementer the user settings guard refuses, through sf serve: it
+// stops before Claude Code starts, with the guard's own code and whole message. then: what follows the stop.
+async function refusedOnWorkflow(name: string, settings: unknown, weakening: (env: Env) => string, then?: (env: Env, served: Served, settingsFile: string) => Promise<void>): Promise<void> {
+  const env = await newEnv(name, { SF_REVIEW: 'on' });
+  // Named outright, so the guard and Claude Code read the settings of this folder alone.
+  const claudeDir = join(env.home, '.claude');
+  env.extra = { ...env.extra, CLAUDE_CONFIG_DIR: claudeDir };
+  const engines = join(env.state, 'workspace-engines');
+  await mkdir(engines, { recursive: true, mode: 0o700 });
+  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+  await putTask(env, repo, 'G-4', 'Guarded workflow', 'main\nscope: [README.md]');
+  await script(env, [{ write: { 'README.md': 'hello reader\n' }, text: 'Report' }, { write: { '.software-factory/G-4.mr.md': mrText('feat(G-4): Guarded workflow') }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'ok', items: [], accepted_sensitive: [] } }]);
+  await mkdir(join(env.home, '.ssh'), { recursive: true });
+  await writeFile(join(env.home, '.ssh', 'id_test'), 'key');
+  await mkdir(claudeDir, { recursive: true });
+  const settingsFile = join(claudeDir, 'settings.json');
+  await writeFile(settingsFile, JSON.stringify(settings));
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'G-4' });
+    await waitFor(served, 'G-4', 'needs_human');
+    const job = (await new JobStore(env.state).read('app', 'G-4'))!;
+    assert.equal(job.engine, 'workflow');
+    assert.deepEqual(job.error, { code: USER_SETTINGS_WEAKEN_SANDBOX, message: `${settingsFile} sets ${weakening(env)}; the session does not start (${USER_SETTINGS_WEAKEN_SANDBOX}). Fix the file, then tell the job to go on.` });
+    assert.equal(existsSync(join(env.home, 'fake-claude.log')), false);
+    await then?.(env, served, settingsFile);
+  } finally {
+    await stop(served);
+  }
+}
+
+test('on the workflow engine, through sf serve: sandbox.enabled false in the user settings stops the Implementer with user_settings_weaken_sandbox and the guard\'s message; with the file corrected, sf say starts the turn', async () => {
+  await refusedOnWorkflow('guard-workflow-enabled', { sandbox: { enabled: false } }, () => 'sandbox.enabled false', async (env, served, settingsFile) => {
+    await writeFile(settingsFile, JSON.stringify({ sandbox: { enabled: true } }));
+    const said = await runCli(env, ['say', 'app', 'G-4', 'Go on.']);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    await waitFor(served, 'G-4', 'ready_for_human_review', 1);
+    assert.ok((await fakeLog(env)).length > 0);
+  });
+});
+
+test('on the workflow engine, through sf serve: a user allowRead of the denied ~/.ssh stops the Implementer with user_settings_weaken_sandbox and the message that names the entry', async () => {
+  await refusedOnWorkflow('guard-workflow-ssh', { sandbox: { filesystem: { allowRead: ['~/.ssh'] } } }, (env) => `sandbox.filesystem.allowRead "~/.ssh", which covers the denied ${join(env.home, '.ssh')}`);
 });
 
 // SF-123: a layout whose checkout is in the home directory (~/code/app, a Git repository with an

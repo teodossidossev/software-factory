@@ -3,7 +3,7 @@
 // built by hand on Core's real job store and locks (one Core per job, as each job has its runner), with
 // a real checkout and its bare origin, a test lane in the test's own state directory, and a fake
 // bubblewrap that runs the command in its folder. The other job is written into the store; its landing
-// is a push to origin's main and its folder gone. The runs that take the lane skip where flock
+// is a push to origin's main and its folder gone, or its landing record past the merge. The runs that take the lane skip where flock
 // --no-fork is not supported (util-linux before 2.38).
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { after, before, mock, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
+import { AUTO_LAND_DIR, landingId, type LandingKey, landingPath, type LandingRecord, writeLanding } from '../src/execution/auto-land.js';
 import { LANDING_TURN_MS, landingBefore } from '../src/execution/landing-turn.js';
 import { type TestsContext, TestStep, type TestStepPorts } from '../src/execution/test-step.js';
 import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
@@ -110,6 +111,64 @@ test('landingBefore names the other job in each landing state with a pass within
     await writeFile(join(jobs.dir('app', 'T-3'), 'job.json'), '{ not json');
     assert.equal(await landingBefore(jobs, job, now), undefined);
     assert.equal(logged.mock.callCount(), 2);
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+// The record of job's automatic landing, pending, the job ready at ready (ms).
+const landingOf = (job: Job, ready: number, extra: Partial<LandingRecord> = {}, key: Partial<LandingKey> = {}): LandingRecord => ({
+  key: { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, iteration: job.iteration, sha: 'a'.repeat(40), ...key }, status: 'pending', ready_at: new Date(ready).toISOString(),
+  retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null, merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null, ...extra,
+});
+
+test('landingBefore names the job whose automatic landing is under way, whatever its test record says; nobody for a landing in another status, of another run, iteration, workspace or ticket, ready more than an hour ago or after now, for a conflict turn, another state, the job itself and a landing record that cannot be read', async () => {
+  const stateDir = join(temp, 'under-way');
+  const jobs = new JobStore(stateDir);
+  const now = Date.parse('2026-12-23T12:00:00.000Z');
+  const old = recordOf(now - 11 * MINUTE);
+  const look = async (other: Job, landing: LandingRecord | string, record: TestsRecord | undefined = old): Promise<string | undefined> => {
+    await rm(stateDir, { recursive: true, force: true });
+    await jobs.write(other);
+    if (record !== undefined) {
+      await jobs.writeTests(other.workspace, other.ticket, other.iteration, record);
+    }
+    if (typeof landing === 'string') {
+      await mkdir(join(stateDir, AUTO_LAND_DIR), { recursive: true });
+      await writeFile(landingPath(stateDir, 'c'.repeat(64)), landing);
+    } else {
+      await writeLanding(stateDir, landingId(landing.key), landing);
+    }
+    return landingBefore(jobs, { workspace: 'app', ticket: 'T-1' }, now);
+  };
+  const other = jobOf('T-2', { state: 'pushed' });
+  const ready = now - 10 * MINUTE;
+  assert.equal(await look(other, landingOf(other, ready)), 'app/T-2', 'a pass of eleven minutes ago');
+  assert.equal(await look(other, landingOf(other, ready), { ...old, outcome: 'accepted_failing' }), 'app/T-2', 'an accepted failure');
+  assert.equal(await look(other, landingOf(other, now - 60 * MINUTE)), 'app/T-2', 'ready an hour ago');
+  assert.equal(await look(other, landingOf(other, now)), 'app/T-2', 'ready now');
+  assert.equal(await look(other, landingOf(other, ready, { retries: 1 })), 'app/T-2', 'its second merge check');
+  for (const status of ['retry_wait', 'recovering', 'archiving', 'planner_wait', 'updating', 'finished'] as const) {
+    assert.equal(await look(other, landingOf(other, ready, { status })), undefined, status);
+  }
+  for (const key of [{ created_at: '2026-12-19T09:00:00.000Z' }, { iteration: 2 }, { workspace: 'other' }, { ticket: 'T-3' }]) {
+    assert.equal(await look(other, landingOf(other, ready, {}, key)), undefined, JSON.stringify(key));
+  }
+  assert.equal(await look(other, landingOf(other, now - 61 * MINUTE)), undefined, 'ready 61 minutes ago');
+  assert.equal(await look(other, landingOf(other, now + MINUTE)), undefined, 'ready after now');
+  for (const [what, job] of [['a conflict turn', jobOf('T-2', { state: 'pushed', mr_conflict_turn: true })], ['another state', jobOf('T-2', { state: 'needs_human' })], ['another workspace', jobOf('T-2', { state: 'pushed', workspace: 'other' })], ['the job itself', jobOf('T-1', { state: 'pushed' })]] as const) {
+    assert.equal(await look(job, landingOf(job, ready)), undefined, what);
+  }
+  assert.equal(await look(other, '{ not json'), undefined, 'a landing record that cannot be read');
+  // No test record at all, and one that cannot be read.
+  await look(other, landingOf(other, ready));
+  const tests = join(jobs.dir('app', 'T-2'), 'tests-1.json');
+  await rm(tests);
+  assert.equal(await landingBefore(jobs, { workspace: 'app', ticket: 'T-1' }, now), 'app/T-2', 'no test record');
+  await writeFile(tests, '{ not json');
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    assert.equal(await landingBefore(jobs, { workspace: 'app', ticket: 'T-1' }, now), 'app/T-2', 'a test record that cannot be read');
   } finally {
     logged.mock.restore();
   }
@@ -249,6 +308,26 @@ for (const moved of [true, false]) {
     await assertOn(w, main);
   });
 }
+
+test('a run waits for a landing under way although the other job passed eleven minutes ago, without the lane, and goes on the merge with the new main once the landing is over', { skip: LANE_SKIP }, async () => {
+  const w = await world('under-way-run');
+  const job = await prepared(w, 'T-1');
+  await aboutToLand(w, 11 * MINUTE);
+  const landing = landingOf((await w.jobs.read('app', 'T-2'))!, Date.now() - 10 * MINUTE);
+  const id = landingId(landing.key);
+  await writeLanding(w.stateDir, id, landing);
+  const run = start(w, job, 'test -f T-1.txt && test -f T-2.txt');
+  await until(async () => (await events(w, 'tests_waiting')).length > 0, 'the wait');
+  await sleep(1000);
+  assert.deepEqual([await events(w, 'tests_started'), await events(w, 'tests_merge'), run.ended(), laneHeld(w)], [[], [], undefined, false]);
+  // The merge, then the record's next step; the job's folder is still there.
+  const main = w.moveMain('T-2.txt');
+  await writeLanding(w.stateDir, id, { ...landing, status: 'archiving' });
+  await until(() => run.ended() !== undefined, 'the end of the run');
+  assert.equal(run.ended(), 'passed');
+  assert.deepEqual((await events(w, 'tests_waiting')).map((event) => event.holder), ['app/T-2, which lands first']);
+  await assertOn(w, main);
+});
 
 test('main moves while the run waits for the lane: after the release it lets its first merge go and runs on the new main', { skip: LANE_SKIP }, async () => {
   const w = await world('lane-moved');

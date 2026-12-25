@@ -1,4 +1,4 @@
-// workflow-settings.js, the dashboard's script right before workflow-view.js (DASHBOARD_SCRIPTS in
+// workflow-settings.js, the dashboard's script right before workflow-details.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-settings.ts into dist/web/: the settings of the Workflow
 // page's steps in words. First the rail's settings line: the model and the effort of an enabled
 // agent step, of each agent of the plan check and of the plan revision, each as a button that leads

@@ -1,6 +1,6 @@
 // workflow-stops.js, the dashboard's script right after goals.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-stops.ts into dist/web/: the job's routes and stops on
-// the Workflow page's rail (workflow-planning.js) and in a step's details (workflow-view.js), for
+// the Workflow page's rail (workflow-planning.js) and in a step's details (workflow-details.js), for
 // the selection read and the editor's validated preview alike.
 //
 // The rail draws only what the flow does by itself: each automatic return (a transition that is no

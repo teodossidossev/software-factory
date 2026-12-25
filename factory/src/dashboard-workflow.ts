@@ -26,20 +26,20 @@
 // with its parent's ID, and a condition as words, so the page's types (web/types.d.ts) stay
 // finite for their check against these. The capture of the factory's own dashboard is left out where
 // it cannot run (withoutCapture).
-import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
+import { stringify } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting, stateDir } from './config.js';
 import { choicesOf, engineOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
 import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
-import { declaredPlanner, declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
-import { jobReviewsOf, reviewsDefinition, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
+import { planningOf } from './dashboard-workflow-planning.js';
+import { jobReviewsOf, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
+import { definition, stepLines } from './dashboard-workflow-yaml.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { shownChatGptList, type SkillList } from './planning-skills.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
-  APPROVAL_STAGE, type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, type Status, type Step, TASK_CHECK_STAGE,
-  type Template,
+  type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
 import { settingsLabel, SHARED_FILE } from './workflow-source.js';
@@ -348,7 +348,7 @@ export function conditionText(predicate: Predicate): string {
 }
 
 // A condition copied field by field, for the YAML.
-function predicateCopy(value: Predicate): Predicate {
+export function predicateCopy(value: Predicate): Predicate {
   if ('fact' in value) {
     return { fact: value.fact, equals: value.equals };
   }
@@ -364,8 +364,8 @@ function predicateCopy(value: Predicate): Predicate {
   return { not: predicateCopy(value.not) };
 }
 
-const sessionCopy = (value: NonNullable<Step['session']>): 'fresh' | { resume: string } => (value === 'fresh' ? 'fresh' : { resume: value.resume });
-const budgetCopy = (value: NonNullable<Step['budget']>): { cost_usd: number | null; codex_tokens: number | null } => ({ cost_usd: value.cost_usd ?? null, codex_tokens: value.codex_tokens ?? null });
+export const sessionCopy = (value: NonNullable<Step['session']>): 'fresh' | { resume: string } => (value === 'fresh' ? 'fresh' : { resume: value.resume });
+export const budgetCopy = (value: NonNullable<Step['budget']>): { cost_usd: number | null; codex_tokens: number | null } => ({ cost_usd: value.cost_usd ?? null, codex_tokens: value.codex_tokens ?? null });
 
 // What a workspace overlay may set on a step: an inserted step is its insert_after entry's step
 // whole; a template step's patch fields (PATCH_FIELDS, as steps.<id>.<field>) its executor's kind
@@ -576,96 +576,6 @@ function settingsOf(workflow: Template, nodes: readonly WorkflowViewNode[], entr
     ...nodes.flatMap((node) => (node.type === 'step' && node.launch_settings !== null ? Object.values(node.launch_settings).flatMap(({ model, effort }) => [model, effort]) : [])).filter((name) => name !== null),
   ];
   return [...new Set(names)].map((name) => settingOf(name, entry, config)).filter((row): row is WorkflowViewSetting => row !== undefined);
-}
-
-type Definition = Record<string, unknown>;
-
-// A step's fields in the definition's order, each only when the step declares it, copied by name.
-function stepDefinition(value: Step): Definition {
-  const fields: Array<[string, unknown]> = [
-    ['id', value.id], ['executor', value.executor], ['action', value.action], ['model', modelOrNull(value.model)], ['effort', plainOrNull(value.effort)],
-    ['when', value.when === undefined ? undefined : predicateCopy(value.when)], ['session', value.session === undefined ? undefined : sessionCopy(value.session)],
-    ['escalate', value.escalate], ['skills', value.skills === undefined ? undefined : [...value.skills]], ['principles', value.principles === undefined ? undefined : [...value.principles]],
-    ['timeout_ms', value.timeout_ms],
-    ['budget', value.budget === undefined ? undefined : Object.fromEntries(Object.entries(budgetCopy(value.budget)).filter(([, amount]) => amount !== null))],
-    ['optional', value.optional], ['enabled', value.enabled], ['floor', value.floor], ['command', value.command], ['lock', plainOrNull(value.lock)],
-    ['ports', value.ports === undefined ? undefined : [...value.ports]], ['findings', value.findings],
-    ['title', value.title], ['template', value.template],
-  ];
-  return Object.fromEntries(fields.filter(([, field]) => field !== undefined));
-}
-
-function nodeDefinition(value: Node): Definition {
-  if (!isGroup(value)) {
-    return stepDefinition(value);
-  }
-  return { id: value.id, kind: value.kind, ...(value.kind === 'parallel' ? { join: value.join } : {}), children: value.children.map(nodeDefinition) };
-}
-
-// The Definition pane's document: the limits, the settings files' reviews (reviewsDefinition), the declared budget of rule files (planning.rules_max_bytes), the plan check's declared policy, the plan
-// revision's declared patch, the plan approval's declared mode, the plan source and the planner's declared skills (declaredPolicy, declaredRevision, declaredPlanner,
-// as planning.task_check, planning.plan_revision, planning.approval, planning.request and planning.planner_session, when a settings file or, for skills, the template sets them), the flow (stepDefinition), the transitions, and
-// the bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
-function definition(workflow: Template, edges: WorkflowViewTransition[], shownLimits: WorkflowViewLimits): Definition {
-  const { executors = {}, actions = {}, commands = {} } = workflow.bindings;
-  const approvalMode = workflow.planning?.stages.find((stage) => stage.id === APPROVAL_STAGE)?.mode;
-  const source = workflow.planning?.stages.find((stage) => stage.id === REQUEST_STAGE)?.planning_source;
-  const declared = Object.entries({
-    rules_max_bytes: workflow.planning?.rules_max_bytes, [TASK_CHECK_STAGE]: declaredPolicy(workflow.planning), [PLAN_REVISION_STAGE]: declaredRevision(workflow.planning), [APPROVAL_STAGE]: approvalMode === undefined ? undefined : { mode: approvalMode },
-    [REQUEST_STAGE]: source === undefined ? undefined : { planning_source: source }, [PLANNER_SESSION_STAGE]: declaredPlanner(workflow.planning),
-  }).filter(([, value]) => value !== undefined);
-  const reviews = reviewsDefinition(workflow);
-  return {
-    schema_version: workflow.schema_version,
-    id: workflow.id,
-    limits: Object.fromEntries(Object.entries(shownLimits).filter(([key, value]) => value !== null || key === 'iterations' || key === 'cost_usd' || key === 'codex_tokens')),
-    ...(reviews === undefined ? {} : { reviews }), ...(declared.length > 0 ? { planning: Object.fromEntries(declared) } : {}),
-    flow: nodeDefinition(workflow.flow),
-    transitions: (workflow.transitions ?? []).map((edge, index) => ({
-      id: edge.id, from: { node: edge.from.node, status: edge.from.status }, to: edge.to,
-      ...(edge.when !== undefined ? { when: predicateCopy(edge.when) } : {}), ...(edge.cap !== undefined ? { cap: edges[index]!.cap } : {}),
-    })),
-    bindings: {
-      executors: Object.fromEntries(Object.entries(executors).map(([name, entry]) => [name, { kind: entry.kind, handler: entry.handler }])),
-      actions: Object.fromEntries(Object.entries(actions).map(([name, entry]) => [name, { executor: entry.executor, handler: entry.handler }])),
-      commands: Object.keys(commands),
-    },
-  };
-}
-
-// Each step's first and last line in the YAML text, found by walking the flow of the text read back.
-function stepLines(text: string): Record<string, { start: number; end: number }> {
-  const counter = new LineCounter();
-  const doc = parseDocument(text, { lineCounter: counter });
-  const lines: Record<string, { start: number; end: number }> = {};
-  const lastLine = (start: number, end: number): number => {
-    let at = end;
-    while (at > start && /\s/.test(text[at - 1]!)) {
-      at -= 1;
-    }
-    return counter.linePos(Math.max(start, at - 1)).line;
-  };
-  const visit = (map: YAMLMap): void => {
-    const children = map.get('children');
-    if (isSeq(children)) {
-      for (const item of children.items) {
-        if (isMap(item)) {
-          visit(item);
-        }
-      }
-      return;
-    }
-    const id = map.get('id');
-    const range = map.range;
-    if (typeof id === 'string' && range !== null && range !== undefined) {
-      lines[id] = { start: counter.linePos(range[0]).line, end: lastLine(range[0], range[1]) };
-    }
-  };
-  const flow = isMap(doc.contents) ? doc.contents.get('flow') : undefined;
-  if (isMap(flow)) {
-    visit(flow);
-  }
-  return lines;
 }
 
 function diagnosticOf(error: unknown, workspace: string): WorkflowViewDiagnostic {

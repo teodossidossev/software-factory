@@ -235,7 +235,7 @@ function ntDiscard(): void {
   ask.go();
 }
 
-// A discarded draft's images (ticket-page.js): every preview released, the refusals dropped, and the
+// A discarded draft's images (ticket-images.js): every preview released, the refusals dropped, and the
 // reads still under way detached: the next draft counts none of them and queues behind none, and a
 // Create waiting for them stops (newImagesDropped).
 function discardNewImages(): void {
@@ -636,7 +636,7 @@ function finishCreate(submission: number, done: CreatedDraft, created: string, n
   finishTicketForm(submission, planned ? done.key : null);
 }
 
-// Choose files: the files picked, as a paste of them (ticket-page.js addNewImages); the picker
+// Choose files: the files picked, as a paste of them (ticket-images.js addNewImages); the picker
 // empties, so the same file can be picked again.
 function onChosenFiles(event: Event): void {
   const input = targetOf(event.target);

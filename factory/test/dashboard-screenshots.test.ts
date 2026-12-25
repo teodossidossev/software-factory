@@ -81,7 +81,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflow-step.ts', ['#workflow']],
     // The rows of the form's values and their controls: the pages of one step, of the plan check and of
     // that step's values for all workspaces; the rows alone also of the Codex gate, whose lists have no control.
-    ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
+    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check']], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
@@ -89,7 +89,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // Settings: its own script, the engine's and the skills'; setup.ts and worklog.ts keep New ticket
     // and Worklog; worklog.ts draws the Digest's Worklog row too.
     ['settings.ts', ['#settings']], ['engine.ts', ['#settings']], ['skills.ts', ['#settings']],
-    ['worklog.ts', ['#digest', '#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
+    ['worklog.ts', ['#digest', '#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['ticket-images.ts', ['#fixture/SF-4/ticket', '#new-ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
     // the job's screens also the workflow agents' two stops (SF-9, SF-10), a pinned skill's stop (SF-15),
     // a failed hook's (SF-16) and the board; the Merge request screen's files every Merge request

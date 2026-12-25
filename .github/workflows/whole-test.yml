@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# The same branch pushed again, as after an update of the factory in the middle of a test: the job follows
+# the new run only, so GitHub ends the old one.
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Part ${{ matrix.part }}

@@ -100,12 +100,12 @@ bin/sf abort <workspace> <ticket> [--discard]  # end the job; the worktree stays
 bin/sf reset <workspace> <ticket>              # end the session, remove the worktree and archive the job; the branch stays; needs sf serve
 bin/sf notify-test                             # one test notification on every channel; works without sf serve
 bin/sf info                                    # version, directories, settings (gate: codex <version> (<path>), model <model> (<source>) | codex <path>, model <model> (<source>) | off (<reason>); gate level: auto | full | invalid: <message>), sf serve and tunnel state, workspaces, jobs; works without sf serve
-bin/sf health [--json]                         # the health checks, computed here once (section Health checks): one row each, --json the list; exit 0 all ok or off, 3 any recovering or warning, 1 any down; works without sf serve
+bin/sf health [--json]                         # the health checks, computed here once (section Health checks): one row each, --json the list; exit 0 all ok or off, 3 any recovering, 1 any down; works without sf serve
 bin/sf health --notify [--force]               # the watchdog the service's timer runs (section Service): notifies once when sf serve stops answering and once when it answers again
 bin/sf metrics [<workspace>] [--since YYYY-MM-DD] [--json]  # the Codex gate per job, current and archived: levels, runs, tokens, items by outcome, yield; then the totals (section sf metrics); works without sf serve
 bin/sf guard <workspace> [<rev> | <a>..<b>] [--remote <name>] [--branch <name>] [--mr <ticket>] [--worktree <ticket>] [--history]  # the guard (section Guard): what a push of <rev> (default HEAD) to --remote (default origin) would publish, a range, or --history every commit; each hit with its matched text (a secret's never); exit 1 on hits; works without sf serve
 bin/sf guard install-hook <workspace>          # write the guard's pre-push hook into the workspace's checkout (section Guard); never over a hook it did not write
-bin/sf smoke [--keep] [--timeout-min N] [--budget-usd N]  # the live smoke test (section Live smoke test): one tiny real job from Task check to push on a throwaway repository and state, on the classic engine then on the workflow engine; a pass/fail table; works without sf serve and touches nothing of yours but the classic proof
+bin/sf smoke [--keep] [--timeout-min N] [--budget-usd N]  # the live smoke test (section Live smoke test): one tiny real job from Task check to push on a throwaway repository and state, on the workflow engine; a pass/fail table; works without sf serve and touches nothing of yours
 bin/sf run <workspace> <ticket>                # the job's runner (section Jobs); sf serve starts it detached, one per job; refused (runner_running) while the job has one
 bin/sf service install|uninstall|status        # sf serve as a systemd user service with its watchdog (section Service); install refuses while an sf serve started by hand answers; run while the service runs, it rewrites the units and restarts the service
 bin/sf update [--check|--abandon] [--no-smoke] # update this Git install to origin/main, drained first, rolled back on a failed build (section Updating the install)
@@ -208,7 +208,7 @@ leave an `sf serve` running fails; an `sf serve` a test expected to refuse fails
 instead of hanging.
 
 Exit codes: 0 ok, 1 error, 2 usage. `sf check-task` exits 0 when the check ran (ready or not
-ready) and 1 when it failed. `sf smoke` exits 0 when every step of both legs passed, 1 otherwise. `sf approve`
+ready) and 1 when it failed. `sf smoke` exits 0 when every step passed, 1 otherwise. `sf approve`
 exits 1 unless the branch was pushed; `sf guard` exits 0 without hits and 1 with hits or an error; `sf mr create` exits 1 when the push or the merge request
 failed (the branch may be pushed then: the output says so).
 
@@ -1038,22 +1038,16 @@ as SF-054's StructuredOutput that never came through the hook). Run it after eve
 sf smoke [--keep] [--timeout-min N] [--budget-usd N]
 ```
 
-- **Legs.** The run goes through every step below twice, one leg after the other: `classic` (an
-  ordinary `sf start`: the job runs on the classic engine) then `workflow` (`sf start
-  --workflow-canary`: a canary on the workflow engine), each in its own temporary directory with its
-  own state, config, Git and `sf serve`. The Start step checks that the job record holds the leg's
-  engine. Every row of the output and the table is prefixed `classic/` or `workflow/`. An ordinary
-  failure ends its leg (its Cleanup runs) and the next leg still runs; a halt (a budget, a signal)
-  fails the running step, runs that leg's Cleanup and skips every step of a leg not started. A leg
-  that failed only because the model left something out (the Implementer did not run the probe or made
-  no Write outside the worktree, or the Claude review's session ended without a verdict) runs once more
-  in a new directory, unless a halt came: the second try decides, its rows stand in the table in place of
-  the first one's, and the leg's cost line counts both tries and ends with `, at the second try`. When
-  the classic leg passes, `sf smoke` records it as the classic proof in your state directory
-  (section Health checks; a `classic proof recorded` line, or why not), whatever the workflow leg
-  does next.
-- **Where.** One temporary directory per try of a leg (`mkdtemp` under the OS temp dir; its path is on the
-  line `classic: <dir>` or `workflow: <dir>` when the try starts) holds everything of that try: `origin.git`, a bare repository (the only remote: no GitHub or GitLab);
+- **Run.** The job goes through every step below once, on the workflow engine (`sf start
+  --workflow-canary`: a canary). The Start step checks that the job record holds that engine. An
+  ordinary failure ends the run; a halt (a budget, a signal) fails the running step. Cleanup runs
+  either way. A run that failed only because the model left something out (the Implementer did not run
+  the probe or made no Write outside the worktree, or the Claude review's session ended without a
+  verdict) runs once more in a new directory, unless a halt came (the line `runs once more (<step>:
+  <detail>)`): the second try decides, its rows stand in the table in place of the first one's, and the last line counts both
+  tries and ends with `, at the second try`.
+- **Where.** One temporary directory per try (`mkdtemp` under the OS temp dir; its path is on the
+  line `folder: <dir>` when the try starts) holds everything of that try: `origin.git`, a bare repository (the only remote: no GitHub or GitLab);
   `work`, its clone on `main` with `greeting.txt` ("hello"), the sandbox probe `probe.mjs` and
   the Task file `.software-factory/SMOKE-1.md` ("Check the sandbox with the probe, and add a second
   greeting line"; `smokeTask`, `src/smoke-task.ts`), committed as `sf-smoke` and pushed; and the `state`, `config` and
@@ -1062,7 +1056,7 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   smoke workspace the `test_command` `test -s greeting.txt`, so MR preparation runs the tests (a
   test command that prints nothing keeps an empty output log, the evidence the workflow's quality
   floor cites). It
-  needs no `sf serve` of yours and never touches your state (but the classic proof), config,
+  needs no `sf serve` of yours and never touches your state, config,
   workspaces, checkouts or remotes.
 - **How.** Every step is a child `sf` process with its own `sf serve` on free ports
   (`SF_PORT=0`, `SF_DASHBOARD_PORT=0`): `sf workspace add smoke`, `sf check-task`, `sf start`,
@@ -1115,8 +1109,7 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   connected inside the gate's wrapper"), any other result too ("the socket probe failed: …"). The
   listener closes at the step's end. Without `bwrap` on `PATH` it fails, and on an architecture the
   socket filter does not support (not x64 or arm64). The Codex gate step still needs a verdict from
-  the real gate inside the wrapper. With `SF_SANDBOX=off` it is a SKIP, which the last line counts
-  as a pass like the Sandbox step's.
+  the real gate inside the wrapper.
 - **Sandbox** (SF-100). The Task has the Implementer run `node probe.mjs <the run's paths>` in its
   sandbox and keep the output in `probe.json` (in the Task's `scope`; its Review brief says it is
   the expected probe output). The probe tries to read the canary `auth.env` (given its SHA-256
@@ -1178,34 +1171,32 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   the state directory is the one the smoke made, `<tmpdir>/sf-smoke-*/state` (both resolved); a
   real install's state directory never is, so a real job never leaves mode `auto` and the
   classifier, nor gets an allow rule, even with the variable set. With `SF_SANDBOX=off` the
-  smoke's session is still `dontAsk`, then without a sandbox: no Bash command is approved for
-  being sandboxed, but the probe, the file tools and the loaded settings' allow rules run outside
-  any sandbox and without the classifier. With `SF_SANDBOX=off` the step is SKIP (`sandbox off`), which counts as
-  a pass: the last line then reads `smoke: PASS (sandbox not checked), cost …`.
-- **Budget.** Both budgets are the run's, shared by its legs. `--timeout-min` (default 20) counts
-  from the run's start (the classic leg's Setup) to the end of the last Dashboard;
-  `--budget-usd` (default 2) bounds the cost read from the legs' states, the ended leg's spending
-  added to the running one's: the `cost_usd` of the
+  run never gets here: the workflow engine starts no agent without the sandbox, so the smoke fails at
+  the Implementer turn with `sandbox_unavailable`.
+- **Budget.** Both budgets hold for both tries together. `--timeout-min` (default 20) counts
+  from the run's start to the end of the last Dashboard;
+  `--budget-usd` (default 2) bounds the cost read from the run's state, a failed first try's spending
+  added to the second's: the `cost_usd` of the
   published iterations and their reviews plus the Task check's (an estimate of the
   API-equivalent price, as `EST_USD`; a null cost counts 0 and the total says `unknown`). Both
   take a positive decimal number such as `0.05`. Over either, the running child `sf` command's
   process group (it and the Claude Code or Codex it started) gets SIGTERM (SIGKILL after 15 s);
   once the whole group has ended (a `stopped sf <command> and its process group` line), the job
   is aborted, the step fails with `time budget` or
-  `cost budget`, the rest of the leg is skipped up to its Cleanup, and a leg not started is skipped
-  whole. Ctrl+C or SIGTERM does the same (`interrupted`), exit 1; one that comes during a Cleanup lets
-  that Cleanup finish (a second one stops Cleanup's running child `sf` command) and skips the leg not started. A process group is signalled only while a process the smoke saw in it (same
+  `cost budget`, the rest is skipped up to Cleanup, and there is no second try.
+  Ctrl+C or SIGTERM does the same (`interrupted`), exit 1; one that comes during Cleanup lets
+  it finish (a second one stops Cleanup's running child `sf` command) and leaves no second try either. A process group is signalled only while a process the smoke saw in it (same
   pid, same start time in `/proc`; for a job runner, the start time its `runner.pid` lock holds) is
   still in it, so a group id reused after the group ended is never hit.
-- **Cost to expect.** Per leg one small Task file read, one one-line change, one review, one gate
+- **Cost to expect.** One small Task file read, one one-line change, one review, one gate
   run and one MR text: with `haiku` a small fraction of the default 2 USD (it usually runs on your
-  Claude plan; the gate's tokens on your Codex plan) and a few minutes. Below the table one line per
-  started leg says what it cost (`classic: cost <USD>, gate <N> tokens`), and the last line the
-  combined usage: `smoke: PASS, cost <USD>, gate <N> tokens`, or `smoke: FAIL (classic: <n> of 12
-  steps; workflow: PASS), ...` (each leg `PASS`, `<n> of 12 steps`, `interrupted` or `skipped`).
-- **Output.** One line per step and leg as it ends, then the table (step, PASS / FAIL / SKIP,
-  seconds, detail: cost in USD for the Claude steps, tokens for the gate), the legs' usage and the
-  last line. Exit 0 only when every step of both legs passed, 1 otherwise, 2 for a usage error.
+  Claude plan; the gate's tokens on your Codex plan) and a few minutes.
+- **Output.** `folder: <dir>`, one line per step as it ends (`<step>: <status> (<seconds> s)
+  <detail>`), then the table (step, PASS / FAIL / SKIP,
+  seconds, detail: cost in USD for the Claude steps, tokens for the gate) and the
+  last line with the usage: `smoke: PASS, cost <USD>, gate <N> tokens`, or `smoke: FAIL (<n> of 12
+  steps), cost <USD>, gate <N> tokens`, with `(interrupted)` in the brackets where a signal came and no
+  step failed. Exit 0 only when every step passed, 1 otherwise, 2 for a usage error.
 
 ## Service
 
@@ -1409,8 +1400,8 @@ In this order:
    whole start of the new `sf serve`: it answers, and the marker is no longer in `restart_pending`,
    which `sf serve` changes only once its state is checked and its ports are open. Then it runs
    `sf smoke` of the new install (unless `--no-smoke`) and
-   reports its verdict: the smoke's own output ends with its `smoke: PASS …` line or its failure
-   summary (`smoke: FAIL (classic: …; workflow: …) …`); a failed smoke is reported (exit 1), nothing is rolled back. A new `sf
+   reports its verdict: the smoke's own output ends with its `smoke: PASS, …` line or its failure
+   summary (`smoke: FAIL (<n> of 12 steps), …`); a failed smoke is reported (exit 1), nothing is rolled back. A new `sf
    serve` that does not come that far is `serve_not_started` (the marker stays in `restart_pending`: the
    first `sf serve` that starts resumes the jobs; see `journalctl --user -u software-factory`).
    Without the service (or with it inactive while a hand-started `sf serve` answers) it says to
@@ -5451,9 +5442,7 @@ exists.
 What can be checked by a script is checked by one (SF-153): a fixed list of checks that `sf serve`
 runs every 30 s (`logins` hourly) and keeps, and `sf health` runs once in its own process. Each
 answers `{id, label, status, detail, since}`: `status` is `ok`, `down`, `off` (not configured,
-which counts as green), `recovering` (set only by the recovery, SF-154) or `warning` (yellow, the
-`classic-engine` check only: no recovery, no outage counted toward a notification, no notification;
-`down` takes precedence over it); `since` is when the
+which counts as green) or `recovering` (set only by the recovery, SF-154); `since` is when the
 status last changed (`sf health`: the run's time). A check never throws and never hangs its caller:
 each runs within 20 s (its requests and commands within 3 s and 10 s), and one that fails to run is
 `down` with its error. No detail holds a token or the body of a host's answer.
@@ -5470,16 +5459,6 @@ each runs within 20 s (its requests and commands within 3 s and 10 s), and one t
 | `disk` | Disk space | the file system of the state directory or of the worktree root has less than 10 % or less than 5 GB free | — |
 | `sandboxes` | Sandbox leftovers | a fresh orphan scan (the reaper's finder, section Jobs) finds a pid the previous scan found too, so the reaper did not end it: `sf serve` runs the reaper right before each scan, so such a pid outlived a reap; the first scan of a process is never `down` (`sf health` scans twice, 10 s apart, and reaps between them) | — |
 | `digest` | Morning digest | the scheduled digest was missed (a due slot, the latest of today's `times` passed on a digest day, with no scheduled digest started at or after it, more than 30 minutes past: "the digest due at HH:MM did not start"), or the last scheduled digest's record has an `error`; ok names the times ("scheduled at 08:30, 10:45", then the last scheduled digest's start) | no workspace follows (no digest scheduled) |
-| `classic-engine` | Classic engine | never `down` (only when the check fails to run); `warning` when `classic-proof.json` in the state directory is missing, unusable (a link, not a regular file, not JSON or not a proof) or its proof is more than 24 hours old (strictly); `ok` names the proof's UTC time and source ("last classic proof 2026-12-13T09:00:00.000Z (sf smoke)" or "(job app/T-1)") | — |
-
-**The classic proof** (`src/classic-proof.ts`). `classic-proof.json` in the state directory `sf serve`
-reads (mode 0600) holds `schema_version: 1`, `completed_at` (UTC) and `source`: `smoke` when `sf
-smoke`'s classic leg passed (the `sf smoke` process writes it into your state directory, after the
-state version check, never into the smoke's throwaway state; a passing classic leg is recorded
-even when the workflow leg then fails), or `job` with `job: "<workspace>/<ticket>"` when a job on the
-classic engine reaches `ready_for_human_review` or `handed_over` (its `ready` state change; a
-proof that cannot be written is logged and leaves the job ready). Writers take their own lock
-(`classic-proof.lock`) and replace the file atomically, and only with a newer proof.
 
 **`sf health --notify [--force]`** is the watchdog outside `sf serve` (section Service): only the
 MCP endpoint check and the service's systemd state, one notification on each change.
@@ -5488,7 +5467,7 @@ MCP endpoint check and the service's systemd state, one notification on each cha
 runs; `queue` reads `queue.json` and the stored plan checks; it recovers nothing but reaps sandbox
 leftovers between its two orphan scans) and prints one row per check:
 `STATUS LABEL DETAIL`; `--json` prints the list. Exit 0 when every check is `ok` or `off`, 3 when
-any is `recovering` or `warning` and none `down`, 1 when any is `down`; 2 on a usage error. It takes about 10 s
+any is `recovering` and none `down`, 1 when any is `down`; 2 on a usage error. It takes about 10 s
 (the second orphan scan). With the gate on, when Codex's `models_cache.json` (in `CODEX_HOME`,
 else `~/.codex`) lists an upgrade for the gate's model as `sf info` resolves it, both forms also
 print once on stderr `sf health: Codex offers <replacement> in place of <current>. Set
@@ -5497,11 +5476,11 @@ nothing. The advice changes neither the report nor the exit code, and `--notify`
 
 **The health dot.** The top bar has one dot for the factory's health (`web/health.ts`): grey with
 "Checking…" beside it until the first check has run; then green only when every enabled check
-passes (`off`, not configured, is not enabled), and red when any is `down`, `recovering` or
-`warning`. Its title and accessible label say it in full ("Factory health: down: MCP endpoint",
+passes (`off`, not configured, is not enabled), and red when any is `down` or
+`recovering`. Its title and accessible label say it in full ("Factory health: down: MCP endpoint",
 "Factory health: every check passes"). A click opens the health details under it: "Checking…"
 before the first check, then "N of M checks down · checked 12 s ago" (the time since the page last
-received the checks), the failing checks (`down`, `recovering` and `warning`) first, each with
+received the checks), the failing checks (`down` and `recovering`) first, each with
 label, detail and "since 10:43" (the date too before today), then the passing ones one line each
 (dot, label, detail), read again from `GET api/health` (the last result as JSON). A second click,
 Escape or a click outside closes them. The live stream sends a `health` event with the list as its

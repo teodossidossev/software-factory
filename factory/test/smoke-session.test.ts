@@ -1,16 +1,14 @@
 // The skills checks of `sf smoke` (src/smoke-session.ts): the pure functions over written log lines
 // and stored results, then the smoke itself with the fake agents in a home folder that has the skills
-// installed: both legs pass when their job uses them, and a leg fails when its review runs without
-// the method. The home folders of the other live-smoke tests have no skills, so their runs show that
+// installed: the run passes when its job uses them, and fails when its review runs without the method. The home folders of the other live-smoke tests have no skills, so their runs show that
 // a machine without them passes.
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { LEGS } from '../src/live-smoke.js';
 import { implementerSkillProblem, reviewerSkillProblem } from '../src/smoke-session.js';
 import { codexLog, codexScript, type Env, FAKE_SKILLS, fakeLog, reviewLog, script } from './support/harness.js';
-import { ALL_PASS, CLEAN_TURNS, cleanScripts, onlyChecksDir, smoke, statuses } from './support/live-smoke.js';
+import { ALL_PASS, CLEAN_TURNS, cleanScripts, onlyChecksDir, smoke, statuses, tryDirs } from './support/live-smoke.js';
 
 const TICKET = 'SMOKE-1';
 const COPIES = { implement: 'implement-1', 'code-review': 'code-review-1' };
@@ -94,48 +92,41 @@ async function installSkills(env: Env): Promise<void> {
   await writeFile(join(env.home, '.agents', '.skill-lock.json'), JSON.stringify({ version: 3, skills: Object.fromEntries(names.map((name) => [name, { skillFolderHash: `${name}-hash` }])) }));
 }
 
-test('a run in a home folder with implement and code-review installed: both legs pass, their sessions used both skills', async () => {
+test('a run in a home folder with implement and code-review installed: it passes, its sessions used both skills', async () => {
   const ran = await smoke('smoke-skills', [], async (env) => {
     await installSkills(env);
     await cleanScripts(env);
   });
   assert.equal(ran.code, 0, ran.stdout + ran.stderr);
-  for (const leg of LEGS) {
-    assert.deepEqual(statuses(ran, leg), ALL_PASS, ran.stdout);
-  }
-  // Per leg: the Implementer's turn then the MR text's; the Task check then the Claude review; the gate.
+  assert.deepEqual(statuses(ran), ALL_PASS, ran.stdout);
+  // The Implementer's turn then the MR text's; the Task check then the Claude review; the gate.
   const turns = await fakeLog(ran.env);
   const reviews = await reviewLog(ran.env);
   const gates = await codexLog(ran.env);
-  assert.deepEqual([turns.length, reviews.length, gates.length], [4, 4, 2]);
-  for (const turn of [turns[0]!, turns[2]!]) {
-    assert.ok(turn.prompt.startsWith('/implement .software-factory/SMOKE-1.md\n'), turn.prompt);
-  }
-  for (const review of [reviews[1]!, reviews[3]!, ...gates]) {
+  assert.deepEqual([turns.length, reviews.length, gates.length], [2, 2, 1]);
+  assert.ok(turns[0]!.prompt.startsWith('/implement .software-factory/SMOKE-1.md\n'), turns[0]!.prompt);
+  for (const review of [reviews[1]!, gates[0]!]) {
     assert.ok(review.prompt.includes(`<review_method>\n${FAKE_SKILLS['code-review']}\n</review_method>`), review.prompt);
   }
   await onlyChecksDir(ran.tmp);
 });
 
-test('a copied code-review the review cannot read: the Claude review step of each leg fails naming the skill, its Cleanup runs and the next leg still runs', async () => {
+test('a copied code-review the review cannot read: the Claude review step fails naming the skill, Cleanup runs, no second try', async () => {
   const ran = await smoke('smoke-skills-unused', [], async (env) => {
     await installSkills(env);
     await cleanScripts(env);
     // A folder without SKILL.md is no installed skill and is never copied, so the file goes from the
-    // job's copy, after the start recorded it: the Implementer's turn takes it out of the leg's state,
+    // job's copy, after the start recorded it: the Implementer's turn takes it out of the run's state,
     // from the worktree <dir>/worktrees/smoke/SMOKE-1. Without a copy there rm fails, and so the turn.
-    const turn = { ...CLEAN_TURNS[0]!, run: [['rm', '../../../state/skills/code-review/SKILL.md']] };
-    // The gate of each leg never ends, so no job gets past the reviews before its leg's Cleanup: there
-    // it would take the next leg's turn as its MR text.
-    await script(env, [turn, turn]);
-    await codexScript(env, [{ waitFile: 'never' }, { waitFile: 'never' }]);
+    await script(env, [{ ...CLEAN_TURNS[0]!, run: [['rm', '../../../state/skills/code-review/SKILL.md']] }]);
+    // The gate never ends, so the job does not get past the reviews before Cleanup.
+    await codexScript(env, [{ waitFile: 'never' }]);
   });
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-  for (const leg of LEGS) {
-    const rows = ran.legs[leg];
-    assert.deepEqual([rows.get('Implementer turn')?.status, rows.get('Claude review')?.status, rows.get('Codex gate')?.status, rows.get('Cleanup')?.status], ['PASS', 'FAIL', 'SKIP', 'PASS'], ran.stdout);
-    assert.equal(rows.get('Claude review')!.detail, 'the Claude review did not use its skill code-review');
-  }
-  assert.equal((await fakeLog(ran.env)).length, LEGS.length, 'one turn per leg: no job got to its MR text');
+  const { rows } = ran;
+  assert.deepEqual([rows.get('Implementer turn')?.status, rows.get('Claude review')?.status, rows.get('Codex gate')?.status, rows.get('Cleanup')?.status], ['PASS', 'FAIL', 'SKIP', 'PASS'], ran.stdout);
+  assert.equal(rows.get('Claude review')!.detail, 'the Claude review did not use its skill code-review');
+  assert.equal(tryDirs(ran.stdout).length, 1, ran.stdout);
+  assert.equal((await fakeLog(ran.env)).length, 1, 'one turn: the job did not get to its MR text');
   await onlyChecksDir(ran.tmp);
 });

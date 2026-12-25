@@ -80,7 +80,6 @@ import {
 } from './health.js';
 import { createQueueResourceCheck, freeSpace } from './machine-resources.js';
 import { liveOwner } from './pid-lock.js';
-import { readClassicProof } from './classic-proof.js';
 import { type CheckRecord, checkerWords, CheckStore, checkLines, checkSettings, codexSettings, commitCheck, drainCheckAttempts, gateReader, manualCheckSettings, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { rulesBudget } from './task-check-settings.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
@@ -971,7 +970,6 @@ function healthDeps(config: Config, sources: HealthSources): Omit<HealthDeps, 's
     diskPaths: [config.stateDir, config.worktreeRoot],
     freeSpace,
     configDir: configDir(),
-    classicProof: () => readClassicProof(config.stateDir),
   };
 }
 

@@ -1845,8 +1845,8 @@ interface WorkflowOverlaySaved {
 }
 
 // A health check's status: src/health.ts HEALTH_STATUSES. off is "not configured" and counts as
-// green; warning (the classic engine unproven) is yellow, like recovering.
-type HealthStatus = 'ok' | 'recovering' | 'down' | 'off' | 'warning';
+// green.
+type HealthStatus = 'ok' | 'recovering' | 'down' | 'off';
 
 // One health check of api/health and of the stream's health events: src/health.ts
 // HealthCheck.

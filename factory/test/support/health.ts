@@ -1,4 +1,4 @@
-// The health checks' fakes: every check's dependency answering ok (or off; a fresh classic proof), and an HTTP server on
+// The health checks' fakes: every check's dependency answering ok (or off), and an HTTP server on
 // loopback (a tunnel client's admin endpoint).
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -39,8 +39,6 @@ export function deps(now: () => Date, overrides: Partial<HealthDeps> = {}): Heal
     sandboxes: async () => ({ found: 0, persisting: [] }),
     configDir: '/nonexistent-config',
     digests: { list: async () => [] },
-    // A passing classic smoke at the check's time.
-    classicProof: async () => ({ kind: 'proof', proof: { schema_version: 1, completed_at: now().toISOString(), source: 'smoke' } }),
     ...overrides,
   };
 }

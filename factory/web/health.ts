@@ -1,12 +1,11 @@
 // health.js, the health checks of the top bar's health dot, built from web/health.ts into
 // dist/web/: grey with "Checking…" beside it until the first check has run; then green only when
-// every enabled check passes ("off", not configured, is not enabled), and red when one is down,
-// recovering or warning (no usable classic proof, or one more than 24 hours old), or when the
-// stream stays lost for more than 30 s (sf serve does not answer). Its title and accessible label
-// say the same in words. A click opens the health details under it: "Checking…" before the first
-// check, then "N of M checks down · checked <age>", the failing checks with their detail and since,
-// then the passing ones one line each, read again from api/health. Escape and a click outside close
-// it (routing.js). The stream's health events (main.js) bring the checks. A classic script, loaded
+// every enabled check passes ("off", not configured, is not enabled), and red when one is down or
+// recovering, or when the stream stays lost for more than 30 s (sf serve does not answer). Its
+// title and accessible label say the same in words. A click opens the health details under it:
+// "Checking…" before the first check, then "N of M checks down · checked <age>", the failing checks
+// with their detail and since, then the passing ones one line each, read again from api/health.
+// Escape and a click outside close it (routing.js). The stream's health events (main.js) bring the checks. A classic script, loaded
 // before main.js, sharing the page's globals with the others: no import or export.
 'use strict';
 
@@ -48,9 +47,8 @@ function healthLight(): { colour: 'red' | 'green' | 'unknown'; short: string; wo
   return { colour: 'green', short: '', words: 'Factory health: every check passes' };
 }
 
-// The checks shown with their detail and since: down, recovering and warning (the Classic engine's
-// proof time and source, or why there is none).
-const FAILING: readonly HealthStatus[] = ['down', 'recovering', 'warning'];
+// The checks shown with their detail and since.
+const FAILING: readonly HealthStatus[] = ['down', 'recovering'];
 
 // "since 10:43" today, "since 2026-11-08 10:43" before; the exact moment in its title.
 function sinceEl(ts: unknown): HTMLElement {

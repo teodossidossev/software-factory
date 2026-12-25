@@ -4,20 +4,24 @@
 // or answers. With both reviewers the Claude review runs alone (clean, a Fix again, its usage limit,
 // a decision bound to the cap); with the gate alone the round ends before it starts. A failed gate.json
 // of the held round's iteration does not count either, though a run its attempt made stays charged; a round that was not held and whose gate left no
-// record still counts it as failed. The jobs run four at a time.
+// record still counts it as failed. Then the limits of the reviews from the workspace's own file, each
+// against settings that say otherwise: the budget and its block size, the gate's rounds and the job's
+// rounds without progress, and the reviews' route, whose cap follows. The jobs run four at a time.
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { iterationLimitMessage } from '../src/execution/turns.js';
 import { roundReviewers } from '../src/execution/workflow-dispatch-hooks.js';
 import { changedLines } from '../src/gate-level.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
-import { budgetMessage, gateBudget } from '../src/round.js';
+import { budgetMessage, gateBudget, type ReviewLimits } from '../src/round.js';
 import { lockPath } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
 import { type AttemptRecord, CHECKPOINT_FILE, type JoinRecord, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import type { DecisionCause } from '../src/workflow-decision-records.js';
+import type { DecisionCause, WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
+import type { ReviewRoundInputV1, RoundPolicyV1 } from '../src/workflow-review-input.js';
 import { CLAUDE_CLEAN, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText } from './support/gate.js';
 import { call, codexLog, codexScript, type Env, newEnv, newRepo, reviewLog, reviewScript, runCli, script, serve, type Served, stop, task, temp } from './support/harness.js';
 
@@ -43,17 +47,20 @@ const SWITCHED = {
   schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
   history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
 };
-const CAPS_BOUND = [
-  'schema_version: 1', 'extends: classic', 'bindings:', '  decisions:',
-  '    caps: { category_handler: cap_reached, mode: human, rule_version: v1, actions: { stop: stop, accept: accept } }', '',
+// The workspace's file: with limits of its own (a line of YAML), and with the caps bound to a decision.
+const settingsFile = (limits?: string, bound = false): string => [
+  'schema_version: 1', 'extends: classic', ...(limits === undefined ? [] : [`limits: {${limits}}`]), ...(!bound ? [] : ['bindings:', '  decisions:',
+    '    caps: { category_handler: cap_reached, mode: human, rule_version: v1, actions: { stop: stop, accept: accept } }']), '',
 ].join('\n');
+type Budget = ReviewLimits['gate_token_budget'];
+const budgetOf = (tokens: number, lines: number): Budget => ({ value: { tokens_per_block: tokens, changed_lines_per_block: lines }, frozen: true });
 
 interface World { env: Env; jobs: JobStore; served: Served }
-interface Options { turns: unknown[]; reviews?: unknown[]; codex: unknown[]; budget?: number; overlay?: string }
+interface Options { turns: unknown[]; reviews?: unknown[]; codex: unknown[]; extra?: Record<string, string>; overlay?: string }
 
 // A job of the real flow, started, in a run on the workflow engine; without reviews the gate is its only reviewer.
 async function started(name: string, options: Options, work: (w: World) => Promise<void>): Promise<void> {
-  const env = await newEnv(`held-${name}`, gateEnv({ SF_GATE_MAX_TOKENS: String(options.budget ?? BUDGET) }));
+  const env = await newEnv(`held-${name}`, gateEnv({ SF_GATE_MAX_TOKENS: String(BUDGET), ...options.extra }));
   await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
   await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, `held-${name}-repo`, false);
@@ -115,13 +122,35 @@ async function onWorkflow(w: World): Promise<void> {
   assert.deepEqual([job.engine, job.workflow_superseded, (await checkpointOf(w)).superseded], ['workflow', undefined, undefined]);
 }
 
-// The job stopped on the gate's budget at the iteration, with the budget's message; the gate ran once,
-// and the last round's held gate is completed with no result.
-async function heldStop(w: World, iteration: number, tokens = 1500): Promise<WorkflowCheckpointV1> {
+const linesOf = async (w: World, iteration: number): Promise<number> => changedLines((await w.jobs.readMeta('app', T, iteration)).files!);
+const totalOf = ({ value }: Budget, lines: number): number => gateBudget(value.tokens_per_block, lines, value.changed_lines_per_block);
+
+// The limits the last round's capture of the iteration records, and what the round came to.
+async function capturedRound(w: World, iteration: number): Promise<{ path: string; policy: RoundPolicyV1; code: string | null }> {
+  const name = (await readdir(iterationDir(w.env, T, iteration))).filter((each) => each.startsWith('review-round-')).sort().at(-1)!;
+  const { policy, classic } = JSON.parse(await readFile(join(iterationDir(w.env, T, iteration), name), 'utf8')) as ReviewRoundInputV1;
+  return { path: `iterations/${String(iteration).padStart(3, '0')}/${name}`, policy, code: classic.code };
+}
+
+// The decision request a cap's stop left, alone, and its cause.
+async function capRequest(w: World, iteration: number): Promise<{ request: WorkflowDecisionRequestV1; cause: Extract<DecisionCause, { kind: 'cap' }> }> {
+  assert.equal((await reached(w, 'needs_human', iteration)).error?.code, 'decision_requested');
+  const requests = Object.values((await checkpointOf(w)).decision_requests ?? {}).map((entry) => entry.request);
+  assert.equal(requests.length, 1);
+  const cause = requests[0]!.cause;
+  assert.ok(cause.kind === 'cap');
+  assert.deepEqual([requests[0]!.category, requests[0]!.offers.map((offer) => offer.action).sort()], ['cap_reached', ['accept', 'stop']]);
+  return { request: requests[0]!, cause };
+}
+
+// The job stopped on the gate's budget at the iteration, with the budget's message in the words of the
+// claim, which froze it (the environment's unless given); the gate ran once, and the last round's held
+// gate is completed with no result.
+async function heldStop(w: World, iteration: number, tokens = 1500, budget = budgetOf(BUDGET, 2000)): Promise<WorkflowCheckpointV1> {
   const job = await reached(w, 'needs_human', iteration);
   await ended(w);
-  const lines = changedLines((await w.jobs.readMeta('app', T, iteration)).files!);
-  assert.deepEqual(job.error, { code: 'gate_budget', message: budgetMessage(tokens, gateBudget(BUDGET, lines), lines) });
+  const lines = await linesOf(w, iteration);
+  assert.deepEqual(job.error, { code: 'gate_budget', message: budgetMessage(tokens, totalOf(budget, lines), lines, budget) });
   assert.equal((await codexLog(w.env)).length, 1);
   const checkpoint = await checkpointOf(w);
   const gate = attemptsOf(checkpoint, 'codex_gate').at(-1)!;
@@ -204,19 +233,14 @@ describe('a gate its token budget holds, on the workflow engine', { concurrency:
   }));
 
   test('both reviewers, the caps bound to a decision: the held round\'s clean Claude review leaves the job at decision_requested, a cap_reached request of gate_budget; its accept prepares the MR', TIMEOUT, () => started('decision', {
-    turns: [FIRST, FIXED, PREPARED], reviews: [claudeFix('a.txt'), CLEAN], budget: 5_000_000, overlay: CAPS_BOUND,
-    codex: [{ output: GATE_CLEAN, usage: { input_tokens: 5_000_400, cached_input_tokens: 0, output_tokens: 100 } }],
+    turns: [FIRST, FIXED, PREPARED], reviews: [claudeFix('a.txt'), CLEAN], overlay: settingsFile(undefined, true), codex: [{ output: GATE_CLEAN, usage: OVER }],
   }, async (w) => {
-    assert.equal((await reached(w, 'needs_human', 2)).error?.code, 'decision_requested');
-    const requests = Object.values((await checkpointOf(w)).decision_requests ?? {}).map((entry) => entry.request);
-    assert.equal(requests.length, 1);
-    const [request] = requests;
-    const cause = request!.cause as Extract<DecisionCause, { kind: 'cap' }>;
-    assert.deepEqual([request!.category, request!.stop_code, request!.offers.map((offer) => offer.action).sort()], ['cap_reached', 'gate_budget', ['accept', 'stop']]);
-    assert.deepEqual([cause.kind, cause.code, cause.limit, cause.used, cause.waived_ids], ['cap', 'gate_budget', 5_000_000, 5_000_500, []]);
+    const { request, cause } = await capRequest(w, 2);
+    // The environment's budget, which stopped the job, not the template's.
+    assert.deepEqual([request.stop_code, cause.code, cause.limit, cause.used, cause.waived_ids], ['gate_budget', 'gate_budget', BUDGET, 1500, []]);
     assert.equal((await codexLog(w.env)).length, 1);
     await onWorkflow(w);
-    await sf(w, 'decision', 'resolve', 'app', T, request!.id, 'none', 'accept', 'none', 'As agreed.');
+    await sf(w, 'decision', 'resolve', 'app', T, request.id, 'none', 'accept', 'none', 'As agreed.');
     await reached(w, 'ready_for_human_review', 2);
     assert.deepEqual([(await codexLog(w.env)).length, await reviewsRun(w)], [1, 2]);
     await onWorkflow(w);
@@ -245,6 +269,137 @@ describe('a gate its token budget holds, on the workflow engine', { concurrency:
     const ready = await reached(w, 'ready_for_human_review', 3);
     assert.deepEqual([(await codexLog(w.env)).length, await reviewsRun(w), ready.gate_tokens, ready.gate_budget_from], [2, 0, 1600, 1000]);
     await onWorkflow(w);
+  }));
+});
+
+// Three changed lines, two blocks of two: a budget of 1,400, over 1,300 and under the 1,500 tokens of OVER.
+const THREE = { write: { 'a.txt': '1\n2\n3\n' } };
+const FILE_BUDGET = 'gate_token_budget: {tokens_per_block: 700, changed_lines_per_block: 2}';
+const NEVER = { SF_GATE_MAX_TOKENS: '9000000' };
+const gateFix = (path: string): unknown => ({ output: { ...GATE_FIX, items: [{ ...GATE_FIX.items[0]!, path, problem: `${path} is wrong.` }] } });
+
+describe('the limits of the workspace\'s file, whatever the settings say, on the workflow engine', { concurrency: 3 }, () => {
+  test('the file\'s budget reached: the gate is held at the block size of the file, in the words of the workflow, and the capture records the file\'s number; Accept prepares the MR', TIMEOUT, () => started('file-reached', {
+    turns: [FIRST, { ...THREE, text: '| R1 | fixed | Done. |' }, PREPARED], reviews: [claudeFix('a.txt'), CLEAN], codex: [{ output: GATE_CLEAN, usage: OVER }], extra: NEVER, overlay: settingsFile(FILE_BUDGET),
+  }, async (w) => {
+    await heldStop(w, 2, 1500, budgetOf(700, 2));
+    assert.equal((await w.jobs.read('app', T))!.error!.message, 'The gate\'s tokens counted for this job (1500) reached its budget of 1400 tokens under the workflow\'s gate_token_budget (700 tokens for every started 2 changed lines). The change has 3 lines. The user decides how to go on.');
+    const { policy, code } = await capturedRound(w, 2);
+    assert.deepEqual([code, policy.gate_max_tokens, policy.changed_lines, policy.gate_tokens, policy.gate_max_rounds, policy.max_iterations], ['gate_budget', 700, 3, 1500, 5, 5]);
+    await accepted(w, 2);
+  }));
+
+  test('the file\'s budget gone over by the gate\'s run: its clean verdict is not applied, in the words of the workflow', TIMEOUT, () => started('file-over', {
+    turns: [THREE, PREPARED], reviews: [CLEAN], codex: [{ output: GATE_CLEAN, usage: OVER }], extra: NEVER, overlay: settingsFile(FILE_BUDGET),
+  }, async (w) => {
+    const job = await reached(w, 'needs_human', 1);
+    assert.deepEqual(job.error, {
+      code: 'gate_budget',
+      message: 'The gate\'s tokens counted for this job (1500) went over its budget of 1400 tokens under the workflow\'s gate_token_budget (700 tokens for every started 2 changed lines). The change has 3 lines. The gate\'s verdict (clean) was not applied.',
+    });
+    const { policy, code } = await capturedRound(w, 1);
+    assert.deepEqual([code, policy.gate_max_tokens, policy.changed_lines], ['gate_budget', 700, 3]);
+    await onWorkflow(w);
+    await accepted(w, 1);
+  }));
+
+  test('the file\'s budget over a smaller setting: the gate runs in both rounds and the MR is prepared', TIMEOUT, () => started('file-higher', {
+    turns: [FIRST, FIXED, PREPARED], reviews: [claudeFix('a.txt'), CLEAN], codex: [{ output: GATE_CLEAN, usage: OVER }, { output: GATE_CLEAN, usage: OVER }],
+    overlay: settingsFile('gate_token_budget: {tokens_per_block: 3000, changed_lines_per_block: 2}'),
+  }, async (w) => {
+    await reached(w, 'ready_for_human_review', 2);
+    assert.equal((await codexLog(w.env)).length, 2);
+    await onWorkflow(w);
+  }));
+
+  test('stalled_gate_rounds: 1 in the file: the gate\'s second fix without progress stops the job with gate_rounds, a request whose limit and count are 1; its accept prepares the MR', TIMEOUT, () => started('file-rounds', {
+    turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN, CLEAN], codex: [{ ...(gateFix('a.txt') as object), usage: SMALL }, { ...(gateFix('b.txt') as object), usage: SMALL }], extra: NEVER, overlay: settingsFile('stalled_gate_rounds: 1', true),
+  }, async (w) => {
+    const { request, cause } = await capRequest(w, 2);
+    assert.deepEqual(cause, { kind: 'cap', code: 'gate_rounds', limit: 1, used: 1, waived_ids: cause.waived_ids });
+    assert.equal(cause.waived_ids.length, 1);
+    assert.equal(request.stop_message, 'The gate\'s fix rounds without progress since its first fix reached 1, the workflow\'s limit of 1 stalled gate rounds (stalled_gate_rounds). The fix was not applied. '
+      + 'Open blocker or major findings: 1 (1 raised by the last review, 0 of them reopened; 0 carried from earlier rounds). Claude: Claude found it right. Codex: The greeting is wrong.');
+    const { path, policy, code } = await capturedRound(w, 2);
+    assert.deepEqual([code, policy.gate_max_rounds, policy.gate_stalled, policy.gate_fixes, policy.frozen_limits], ['gate_rounds', 1, 0, 1, ['stalled_review_rounds', 'stalled_gate_rounds', 'gate_token_budget']]);
+    assert.ok(request.evidence.some((each) => each.path === path), 'the round that stopped is among the evidence');
+    await onWorkflow(w);
+    await sf(w, 'decision', 'resolve', 'app', T, request.id, 'none', 'accept', 'none', 'As agreed.');
+    await reached(w, 'ready_for_human_review', 2);
+    assert.deepEqual([(await codexLog(w.env)).length, await reviewsRun(w)], [2, 2]);
+    await onWorkflow(w);
+  }));
+
+  test('stalled_review_rounds: 2 in the file and SF_MAX_ITERATIONS=1: a second Fix runs, then the reviews\' route is at its cap of 2', TIMEOUT, () => started('file-cap', {
+    turns: [FIRST, FIXED, FIXED_AGAIN], reviews: [claudeFix('a.txt'), claudeFix('b.txt'), claudeFix('c.txt')], codex: Array(3).fill({ output: GATE_CLEAN, usage: SMALL }), extra: { ...NEVER, SF_MAX_ITERATIONS: '1' }, overlay: settingsFile('stalled_review_rounds: 2'),
+  }, async (w) => {
+    const job = await reached(w, 'needs_human', 3);
+    assert.deepEqual([job.error?.code, job.error?.message.split('\n')[0], job.fixes], ['iteration_limit', 'The reviews sent this job 2 Fix rounds, the most it gets.', 2]);
+    assert.equal((await checkpointOf(w)).context.edgeCapSettings.SF_MAX_ITERATIONS, 2);
+    assert.equal((await capturedRound(w, 3)).policy.max_iterations, 2);
+    await onWorkflow(w);
+  }));
+
+  // A message starts the counts and the route's uses again but not the fewest open findings, so the round after it can be the first at the limit.
+  test('stalled_review_rounds: 1 in the file: the round after the user\'s message that made no progress stops the job in the words of the workflow', TIMEOUT, () => started('file-stalled', {
+    turns: [FIRST, FIXED, PREPARED, { write: { 'b.txt': '1\n' }, text: 'Went on.' }], reviews: [claudeFix('a.txt'), CLEAN, claudeFix('b.txt')], codex: Array(3).fill({ output: GATE_CLEAN, usage: SMALL }), extra: NEVER, overlay: settingsFile('stalled_review_rounds: 1'),
+  }, async (w) => {
+    await reached(w, 'ready_for_human_review', 2);
+    await sf(w, 'say', 'app', T, 'Add', 'b.txt.');
+    const { error, stalled_fixes: stalled } = await reached(w, 'needs_human', 3);
+    assert.deepEqual([error, stalled], [{ code: 'iteration_limit', message: iterationLimitMessage(1, 1, { open: 1, raised: 1, reopened: 0, progress: false, least: 1 }, 3, true) }, 1]);
+    assert.ok(error!.message.startsWith('1 of the job\'s review rounds made no progress, reaching the workflow\'s limit of 1 stalled review rounds (stalled_review_rounds). Each left no fewer'));
+    await onWorkflow(w);
+  }));
+});
+
+// Preloaded into sf serve and its runners: the job cannot be read where the code named (a function of
+// the stack) takes the review's limits, and can be everywhere else, so the stop reads the run again.
+const unreadableAt = (taker: 'roundBudget' | 'TurnsPart.fix'): Record<string, string> => ({
+  NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(`
+    import { JobStore } from ${JSON.stringify(new URL('../src/jobs.js', import.meta.url).href)};
+    const read = JobStore.prototype.read;
+    JobStore.prototype.read = async function (...args) {
+      // Without the frames of this module, whose address holds its own text.
+      const frames = new Error().stack.split('\\n').filter((line) => !line.includes('data:')).join('\\n');
+      if (frames.includes('reviewLimits') && frames.includes('${taker}')) throw new Error('unreadable for the limits');
+      return read.apply(this, args);
+    };`).replaceAll('\'', '%27')}`,
+});
+// The job stopped with the code in the settings' words, and nothing was requested.
+async function settingsStop(w: World, iteration: number, code: string, words: string): Promise<void> {
+  const { error } = await reached(w, 'needs_human', iteration);
+  assert.equal(error?.code, code, JSON.stringify(error));
+  assert.ok(error!.message.includes(words), error!.message);
+  assert.deepEqual(Object.values((await checkpointOf(w)).decision_requests ?? {}), []);
+  await onWorkflow(w);
+}
+
+describe('a run that cannot be read as its limits are taken and can be at the stop: the stop is the settings\', with no request for the number the claim froze', { concurrency: 3 }, () => {
+  test('the gate\'s rounds: the round went by SF_GATE_MAX_ROUNDS=2, not by the frozen 1', TIMEOUT, () => started('unread-rounds', {
+    turns: [FIRST, FIXED, FIXED_AGAIN], reviews: [CLEAN, CLEAN, CLEAN], codex: ['a.txt', 'b.txt', 'c.txt'].map((path) => ({ ...(gateFix(path) as object), usage: SMALL })),
+    extra: { ...NEVER, SF_GATE_MAX_ROUNDS: '2', ...unreadableAt('roundBudget') }, overlay: settingsFile('stalled_gate_rounds: 1', true),
+  }, async (w) => {
+    await settingsStop(w, 3, 'gate_rounds', 'reached 2, the limit of SF_GATE_MAX_ROUNDS (2)');
+    const { policy, code } = await capturedRound(w, 3);
+    assert.deepEqual([code, policy.gate_max_rounds, policy.frozen_limits], ['gate_rounds', 2, undefined]);
+  }));
+
+  test('the gate\'s budget: the round went by the setting\'s 700 for 2,000 lines, not by the frozen 700 for 2', TIMEOUT, () => started('unread-budget', {
+    turns: [THREE], reviews: [CLEAN], codex: [{ output: GATE_CLEAN, usage: OVER }], extra: { SF_GATE_MAX_TOKENS: '700', ...unreadableAt('roundBudget') }, overlay: settingsFile(FILE_BUDGET, true),
+  }, async (w) => {
+    await settingsStop(w, 1, 'gate_budget', 'went over its budget of 700: SF_GATE_MAX_TOKENS for every started 2000 changed lines');
+    const { policy, code } = await capturedRound(w, 1);
+    assert.deepEqual([code, policy.gate_max_tokens, policy.frozen_limits], ['gate_budget', 700, undefined]);
+  }));
+
+  test('the Fix: it was refused at SF_MAX_ITERATIONS=1, though the frozen limit is 1 too', TIMEOUT, () => started('unread-fix', {
+    turns: [FIRST, FIXED, PREPARED, { write: { 'b.txt': '1\n' }, text: 'Went on.' }], reviews: [claudeFix('a.txt'), CLEAN, claudeFix('b.txt')], codex: Array(3).fill({ output: GATE_CLEAN, usage: SMALL }),
+    extra: { ...NEVER, SF_MAX_ITERATIONS: '1', ...unreadableAt('TurnsPart.fix') }, overlay: settingsFile('stalled_review_rounds: 1', true),
+  }, async (w) => {
+    await reached(w, 'ready_for_human_review', 2);
+    await sf(w, 'say', 'app', T, 'Add', 'b.txt.');
+    await settingsStop(w, 3, 'iteration_limit', '(SF_MAX_ITERATIONS is 1)');
   }));
 });
 

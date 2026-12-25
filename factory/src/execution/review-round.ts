@@ -9,8 +9,11 @@
 // changes the classic outcome: a reviewer's attempt that is not named (missing_attempt) or cannot
 // be read back (unreadable_attempt), and a capture that cannot be written, are logged as the
 // decision records' result gap (gapLine), and the round goes on as it would.
+//
+// The round's limits and its gate budget are taken here too, once as it starts (roundBudget).
 import type { Config } from '../config.js';
 import { type DecisionNote, gapLine, iterationPath } from '../decision-records.js';
+import { changedLines } from '../gate-level.js';
 import { type GateRecord, type Job, type JobStore, now, type ReviewRecord } from '../jobs.js';
 import { entryItem, isFactoryProblem, type LedgerEntry, verdictTarget } from '../ledger.js';
 import { Redactor } from '../redact.js';
@@ -18,9 +21,10 @@ import type { DeltaReads } from '../review-delta.js';
 import { ownIterationDir, publishFresh, readReviewerResult, type ReviewerStep } from '../review-result-store.js';
 import { itemFinding, type ResultFinding, type Scrub } from '../review-results.js';
 import type { ReviewItem } from '../review.js';
-import type { GateBudget, GatePlace, ReviewerEnd, RoundInput, RoundOutcome, SessionEnd } from '../round.js';
+import { type GateBudget, gateBudget, type GatePlace, type ReviewerEnd, type ReviewLimits, type RoundInput, type RoundOutcome, type SessionEnd } from '../round.js';
 import { factoryTokens } from '../secrets.js';
 import type { ReviewRoundInputV1, RoundChildV1, RoundClassicV1, RoundDropped, RoundEligibility, RoundLedgerEntryV1, RoundPolicyV1 } from '../workflow-review-input.js';
+import { reviewLimits, type StepModelPorts } from './workflow-step-model.js';
 
 // A usage limit as a park resolved it (ControlPart.park): its reset parsed, or the fallback (LIMIT_RETRY_MS).
 export type ResolvedLimit = NonNullable<RoundPolicyV1['provider_limit']>;
@@ -50,6 +54,26 @@ export interface PreparedRound {
   budget: GateBudget;
 }
 
+// The job's gate budget (gateBudget) with the round's limits (reviewLimits), taken once as the round
+// starts: the tokens of one block for every started block of changed lines of its change at the
+// reviewed iteration (its meta.json files), for every job, with the Claude review or without. The lines
+// are a lower bound when the Patch was truncated; a meta.json that cannot be read, or holds no file
+// list, leaves them unknown and the budget one block's. An important job's budget is Infinity (its
+// lines as for any job): the gate budget never stops it. It never throws.
+export async function roundBudget(ports: StepModelPorts, job: Job): Promise<GateBudget> {
+  let lines: number | undefined;
+  try {
+    const meta = await ports.store.jobs.readMeta(job.workspace, job.ticket, job.iteration);
+    const sum = Array.isArray(meta.files) ? changedLines(meta.files) : undefined;
+    lines = sum !== undefined && Number.isFinite(sum) ? sum : undefined;
+  } catch (error) {
+    console.error(error);
+  }
+  const limits = await reviewLimits(ports, job);
+  const { tokens_per_block: tokens, changed_lines_per_block: block } = limits.gate_token_budget.value;
+  return { budget: job.important === true ? Infinity : gateBudget(tokens, lines, block), lines, limits };
+}
+
 // The round's input from the reviewers' records of the iteration and how each ended in this round
 // (ends): the Claude review's but where the gate is the only reviewer, the gate's where it is the
 // only one or joint; each verdict without the items its delta round drops, with the factory's
@@ -70,12 +94,13 @@ export async function prepareRound(deps: RoundDeps, job: Job, place: GatePlace, 
 }
 
 // The part of a round's input the job alone gives: the ledger, the iteration and the gate's counts
-// and limits (the gate tokens since gate_budget_from; no round limit for an important job).
+// and limits (the gate tokens since gate_budget_from; the round's limits, else the settings; no round
+// limit for an important job).
 async function jobInput(deps: RoundDeps, job: Job, place: GatePlace, budget: GateBudget): Promise<RoundInput> {
   return {
     place, ledger: await deps.jobs.readLedger(job.workspace, job.ticket), iteration: job.iteration,
     gateFixes: job.gate_fixes, least: job.least_open, gateStalled: job.gate_stalled ?? 0, gateTokens: job.gate_tokens - (job.gate_budget_from ?? 0),
-    maxRounds: job.important === true ? Infinity : deps.config.gateMaxRounds, maxTokens: budget.budget, lines: budget.lines,
+    maxRounds: job.important === true ? Infinity : budget.limits?.stalled_gate_rounds.value ?? deps.config.gateMaxRounds, maxTokens: budget.budget, lines: budget.lines, limits: budget.limits,
   };
 }
 
@@ -194,13 +219,18 @@ async function capture(deps: RoundDeps, job: Job, round: PreparedRound, what: Ca
   const gate = await captureChild(deps.jobs, job, 'codex_gate', sources.codex_gate, input.ledger, scrub, log);
   const attempts = [claude.path, gate.path].filter((path): path is string => path !== undefined);
   const important = job.important === true;
+  // The numbers applied in the round.
+  const { limits } = round.budget;
+  const frozen = limits === undefined ? [] : (Object.keys(limits) as Array<keyof ReviewLimits>).filter((name) => limits[name].frozen);
   const payload = (id: string): ReviewRoundInputV1 => ({
     schema_version: 1, job_created_at: job.created_at, iteration: input.iteration, captured_at: capturedAt, group_attempt: id, place: input.place,
     children: { claude_review: claude.child, codex_gate: gate.child },
     policy: {
       gate_fixes: input.gateFixes, gate_stalled: input.gateStalled, stalled_fixes: job.stalled_fixes ?? 0, gate_budget_from: job.gate_budget_from ?? 0, least_open: input.least ?? null,
-      gate_tokens: input.gateTokens, changed_lines: round.budget.lines ?? null, gate_max_tokens: deps.config.gateMaxTokens,
-      gate_max_rounds: important ? null : deps.config.gateMaxRounds, max_iterations: important ? null : deps.config.maxIterations, provider_limit: what.providerLimit,
+      gate_tokens: input.gateTokens, changed_lines: round.budget.lines ?? null, gate_max_tokens: limits?.gate_token_budget.value.tokens_per_block ?? deps.config.gateMaxTokens,
+      gate_max_rounds: important ? null : limits?.stalled_gate_rounds.value ?? deps.config.gateMaxRounds,
+      max_iterations: important ? null : limits?.stalled_review_rounds.value ?? deps.config.maxIterations, provider_limit: what.providerLimit,
+      ...(frozen.length > 0 ? { frozen_limits: frozen } : {}),
     },
     ledger: { before: input.ledger.map((entry) => ledgerEntry(entry, scrub)), proposed: what.proposed === undefined ? null : what.proposed.map((entry) => ledgerEntry(entry, scrub)) },
     classic: what.classic,

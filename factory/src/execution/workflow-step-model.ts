@@ -1,15 +1,17 @@
 // The model and the turn limits of each agent launch of a job, for the reviewers' launches (launchModel)
-// and each Implementer turn (turnModel), while its run is on the workflow engine. The model: its step's
+// and each Implementer turn (turnModel), and the limits of its reviews (reviewLimits: the rounds without
+// progress and the gate's token budget), while its run is on the workflow engine. The model: its step's
 // in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
 // the setting the action binding names); the factory setting for a launch whose step is not found. An
 // Implementer turn also takes the effort of the step it takes its model from, raised by escalate as a
 // review step's is; none when that step sets none (no setting stands in for it). The limits, which are
-// the job's and not a step's: each the number the claim froze when the snapshot's resolved_limits names
-// it, else the factory setting. Everywhere else the factory settings, and no effort: a classic claim
-// and a run pinned to the classic engine (in job.json or in its checkpoint).
+// the job's and not a step's: each the value the claim froze when the snapshot's resolved_limits names
+// it (frozenLimit, which the code that holds a verified snapshot asks too), else the factory setting.
+// Everywhere else the factory settings, and no effort: a classic claim and a run pinned to the classic
+// engine (in job.json or in its checkpoint).
 //
-// The run is read from the job's folder as the launch starts, never from the caller's copy of the job.
-// A launch never stops over its model or its limits. A file of the run that cannot be read is logged
+// The run is read from the job's folder as the launch or the round starts, or as a Fix is judged, never
+// from the caller's copy of the job. None of them stops because the run cannot be read: that is logged
 // and leaves the settings. A step that holds what the loader refuses (src/workflow-graph.ts's
 // modelProblems), which only a snapshot frozen before that check can, leaves the model's.
 //
@@ -19,6 +21,7 @@
 import type { ReviewEffort } from '../config.js';
 import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWorkflowEffort, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
 import type { Job } from '../jobs.js';
+import type { JobLimit, ReviewLimits } from '../round.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
 import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
@@ -144,10 +147,28 @@ function effortOf(run: FrozenRun | undefined, at: FrozenStep | undefined): Revie
   return resolveWorkflowEffort(at.step, executor, undefined, failed) as ReviewEffort | undefined;
 }
 
+// The part of a snapshot's payload that holds the limits its claim froze.
+export interface FrozenLimits { workflow: Pick<EffectiveWorkflow, 'limits'>; resolved_limits?: readonly LimitName[] | undefined }
+
+// The value of a limit the claim froze: undefined when resolved_limits does not name it, whatever number
+// the workflow holds (the template's alone).
+export function frozenLimit<N extends LimitName>({ workflow, resolved_limits: resolved = [] }: FrozenLimits, name: N): LimitValue<N> | undefined {
+  return resolved.includes(name) ? declaredLimit(name, workflow.limits) : undefined;
+}
+
 // A limit of the job and whether its claim froze it (the file's header).
-function limitOf<N extends LimitName>(ports: StepModelPorts, run: FrozenRun | undefined, name: N): { value: LimitValue<N>; frozen: boolean } {
-  const frozen = run?.resolved.includes(name) === true ? declaredLimit(name, run.workflow.limits) : undefined;
+function limitOf<N extends LimitName>(ports: StepModelPorts, run: FrozenRun | undefined, name: N): JobLimit<N> {
+  const frozen = run === undefined ? undefined : frozenLimit({ workflow: run.workflow, resolved_limits: run.resolved }, name);
   return { value: frozen ?? factoryLimit(name, ports.settings.config), frozen: frozen !== undefined };
+}
+
+// The limits of the job's reviews, from one read of its run: taken once as a round starts
+// (review-round.ts's roundBudget) and once by each Fix that is judged (turns.ts's fix).
+export async function reviewLimits(ports: StepModelPorts, job: Job): Promise<ReviewLimits> {
+  const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the review's limits are the factory's settings:`, error));
+  return {
+    stalled_review_rounds: limitOf(ports, run, 'stalled_review_rounds'), stalled_gate_rounds: limitOf(ports, run, 'stalled_gate_rounds'), gate_token_budget: limitOf(ports, run, 'gate_token_budget'),
+  };
 }
 
 export const stepOf = (run: FrozenRun, stepId: string): FrozenStep | undefined => run.steps.find((each) => each.step.id === stepId);

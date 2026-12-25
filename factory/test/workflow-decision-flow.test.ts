@@ -66,7 +66,7 @@ import type { DeltaReads } from '../src/review-delta.js';
 import { recordPublishedResult } from '../src/review-result-store.js';
 import { BudgetRefusal, budgetOf, settleUsage } from '../src/workflow-checkpoint-budget.js';
 import { offersFor } from '../src/workflow-decision-policy.js';
-import type { DecisionBinding } from '../src/workflow-schema.js';
+import { type DecisionBinding, LIMIT_NAMES } from '../src/workflow-schema.js';
 import {
   batchId, confirmedResolution, type DecisionBatchMember, type DecisionCause, type DecisionRequestEntry, requestId, settleItems, type WorkflowDecisionBatchV1, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution,
 } from '../src/workflow-decision-records.js';
@@ -117,8 +117,9 @@ const PENDING = 'A decision is pending: sf decision list app T-1';
 type World = { core: Core; job: Job; dir: string; root: string; config: Config; ports: WorkflowPorts };
 
 // A workflow job awaiting review on Core's ports (the engine its claim froze), its snapshot frozen
-// with the decision bindings given and its checkpoint at step a.
-async function world(decisions: Record<string, unknown> | null = BINDINGS, extra: Record<string, unknown> = {}, fuse?: FrozenBudgetFuse): Promise<World> {
+// with the decision bindings given and its checkpoint at step a. The snapshot names the limits a claim
+// resolves that its workflow holds; not with named false, as one frozen before they were on that list.
+async function world(decisions: Record<string, unknown> | null = BINDINGS, extra: Record<string, unknown> = {}, fuse?: FrozenBudgetFuse, named = true): Promise<World> {
   const root = await mkdtemp(join(tmpdir(), 'sf-decision-flow-'));
   roots.push(root);
   const config = { stateDir: root, worktreeRoot: join(root, 'worktrees'), checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5 } as Config;
@@ -138,7 +139,9 @@ async function world(decisions: Record<string, unknown> | null = BINDINGS, extra
     bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } }, ...(decisions === null ? {} : { decisions }) },
     flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }] }, ...extra,
   };
-  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow: buildWorkflow('mini', JSON.stringify(template)).workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const { workflow } = buildWorkflow('mini', JSON.stringify(template));
+  const resolved = LIMIT_NAMES.filter((name) => named && workflow.limits[name] !== undefined);
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {}, ...(resolved.length > 0 ? { resolved_limits: resolved } : {}) };
   const raw = Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`);
   // fuse: an opted-in claim's frozen fuse (its template opts in: limits.calibrated_budget).
   await writeWorkflowSnapshot(dir, fuse === undefined ? raw : fuseSnapshotBytes(raw, fuse));
@@ -906,28 +909,43 @@ test('an unfinished record of a classic-route action holds the job at pickup; it
   assert.equal((await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').length, events);
 });
 
-test('a native review cap binds the frozen limit with the counter that reached it; below it, without a frozen limit, or a dispute without its disputed round, the stop stays native', async () => {
-  const limited = { limits: { iterations: null, cost_usd: null, codex_tokens: null, stalled_review_rounds: 3 } };
-  for (const [stalled, staged] of [[2, false], [3, true]] as const) {
-    const current = await world(BINDINGS, limited);
+test('a native review cap binds the frozen limit with the counter that reached it; below it, with a limit the claim did not freeze, a churn whose round took the settings or left no capture, or a dispute without its disputed round, the stop stays native', async () => {
+  // Not the setting's 3 (world's config): the claim froze its own.
+  const limited = { limits: { iterations: null, cost_usd: null, codex_tokens: null, stalled_review_rounds: 4 } };
+  // round: what the stopped round's capture says of the limit (none: no capture); a Fix's stop needs none.
+  const cases = (['iteration_limit', 'review_churn'] as const).flatMap((code) => [
+    { code, stalled: 3, named: true, round: 'frozen', staged: false }, { code, stalled: 4, named: true, round: 'frozen', staged: true },
+    { code, stalled: 5, named: true, round: 'frozen', staged: true }, { code, stalled: 9, named: false, round: 'frozen', staged: false },
+    { code, stalled: 9, named: true, round: 'setting', staged: code === 'iteration_limit' }, { code, stalled: 9, named: true, round: 'none', staged: code === 'iteration_limit' },
+  ]);
+  for (const { code, stalled, named, round, staged } of cases) {
+    const current = await world(BINDINGS, limited, undefined, named);
     await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'open')]);
     await current.core.jobs.write({ ...current.job, stalled_fixes: stalled });
-    await proved(current, 'claude_review');
+    const { source } = await proved(current, 'claude_review');
+    if (round !== 'none') {
+      const { attempt, path } = (await (await checkpointStore(current.ports, current.job)).load())!.attempts[source.attempt!]!.resultRef!;
+      const claude = { eligibility: 'eligible', origin: 'fresh', result_attempt: { id: attempt, path }, status: 'findings', gap: null, findings: [], dropped: [] };
+      await writeFile(join(current.dir, `iterations/001/review-round-${attempt}.json`), JSON.stringify({
+        schema_version: 1, job_created_at: current.job.created_at, iteration: 1, children: { claude_review: claude, codex_gate: { ...claude, eligibility: 'skipped', origin: null, result_attempt: null, status: null } },
+        policy: { stalled_fixes: stalled, max_iterations: round === 'frozen' ? 4 : 3, ...(round === 'frozen' ? { frozen_limits: ['stalled_review_rounds'] } : {}) }, classic: { kind: 'stop', code, step: null },
+      }));
+    }
     const job = { ...current.job, stalled_fixes: stalled };
-    const published = await asRunner(current.dir, () => requestHold(current.ports, job, { code: 'iteration_limit', message: 'The Fix round limit.' }));
-    assert.equal(published.code, staged ? DECISION_REQUESTED : 'iteration_limit', String(stalled));
+    const published = await asRunner(current.dir, () => requestHold(current.ports, job, { code, message: 'The Fix round limit.' }));
+    assert.equal(published.code, staged ? DECISION_REQUESTED : code, `${code} ${stalled} ${named} ${round}`);
     const [request] = await listDecisions(current.ports, job);
     if (staged) {
       const kept = (await (await checkpointStore(current.ports, job)).load())!.decision_requests![request!.id]!.request;
-      assert.deepEqual([kept.cause, kept.stop_message], [{ kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1'] }, 'The Fix round limit.']);
+      assert.deepEqual([kept.cause, kept.stop_message], [{ kind: 'cap', code, limit: 4, used: stalled, waived_ids: ['R1'] }, 'The Fix round limit.']);
     } else {
       assert.equal(request, undefined);
     }
   }
-  // No frozen stalled_review_rounds: native whatever the counter.
+  // No stalled_review_rounds in the workflow at all: native whatever the counter.
   const unlimited = await world();
   await proved(unlimited, 'claude_review');
-  assert.deepEqual(await asRunner(unlimited.dir, () => requestHold(unlimited.ports, { ...unlimited.job, stalled_fixes: 9 }, { code: 'gate_rounds', message: 'm' })), { code: 'gate_rounds', message: 'm' });
+  assert.deepEqual(await asRunner(unlimited.dir, () => requestHold(unlimited.ports, { ...unlimited.job, stalled_fixes: 9 }, { code: 'iteration_limit', message: 'm' })), { code: 'iteration_limit', message: 'm' });
   // Contested entries but no captured round that stopped as review_disputed: native.
   const disputed = await world();
   await disputed.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'contested')]);
@@ -1408,28 +1426,71 @@ test('a stock command\'s continuation not reconciled holds the job-scoped guard 
   await refusePendingDecision(current.ports, job);
 });
 
-test('a gate_budget stop after a review binds cap_reached to the snapshot\'s frozen gate budget (not the setting the round recorded), the round\'s gate tokens that reached it and the fresh reviewer result it cites; a prelaunch hold, a round of another stop, no frozen budget, tokens below it or an eligible reviewer without its result keep the native stop', async () => {
+test('a gate_rounds stop binds cap_reached to the frozen stalled_gate_rounds and the count of the round that stopped, its refused Fix with it, with that round\'s capture and the results it cites; below the limit, one not frozen, or without that round\'s own complete capture the stop stays native', async () => {
+  const idle = { eligibility: 'skipped', origin: null, result_attempt: null, status: null, gap: null, findings: [], dropped: [] };
+  const limits = { limits: { iterations: null, cost_usd: null, codex_tokens: null, stalled_gate_rounds: 3 } };
+  const stopping = { stalled: 2, named: true, applied: true, stopped: 'gate_rounds' as string | null, iteration: 1, gate: 'skipped', staged: false };
+  for (const each of [
+    { ...stopping, name: 'at the limit', staged: true },
+    { ...stopping, name: 'one round fewer', stalled: 1 },
+    { ...stopping, name: 'not frozen', named: false },
+    { ...stopping, name: 'a round that went by the setting', applied: false },
+    { ...stopping, name: 'no capture', stopped: null },
+    { ...stopping, name: 'a capture of another stop', stopped: 'gate_budget' },
+    { ...stopping, name: 'a capture of another iteration', iteration: 2 },
+    { ...stopping, name: 'the gate\'s result missing', gate: 'missing' },
+  ]) {
+    const current = await world(BINDINGS, limits, undefined, each.named);
+    const decision = await proved(current, 'claude_review');
+    const { attempt, path } = (await (await checkpointStore(current.ports, current.job)).load())!.attempts[decision.source.attempt!]!.resultRef!;
+    const claude = { ...idle, eligibility: 'eligible', origin: 'fresh', result_attempt: { id: attempt, path }, status: 'findings' };
+    const gate = each.gate === 'missing' ? { ...idle, eligibility: 'eligible', origin: 'fresh', gap: 'missing_attempt' } : idle;
+    const capture = `iterations/00${each.iteration}/review-round-${attempt}.json`;
+    const policy = { gate_fixes: 3, gate_stalled: each.stalled, stalled_fixes: 2, gate_budget_from: 0, least_open: 1, gate_tokens: 10, changed_lines: 5, gate_max_tokens: 1000, gate_max_rounds: 3, max_iterations: 10, provider_limit: null, ...(each.applied ? { frozen_limits: ['stalled_gate_rounds'] } : {}) };
+    if (each.stopped !== null) {
+      await mkdir(current.core.jobs.iterationDir('app', 'T-1', each.iteration), { recursive: true });
+      await writeFile(join(current.dir, capture), JSON.stringify({ schema_version: 1, job_created_at: current.job.created_at, iteration: each.iteration, children: { claude_review: claude, codex_gate: gate }, policy, classic: { kind: 'stop', code: each.stopped, step: null } }));
+    }
+    // The job's own count is without the refused round, and stays so.
+    const job = { ...current.job, gate_stalled: each.stalled };
+    await current.core.jobs.write(job);
+    const published = await asRunner(current.dir, () => requestHold(current.ports, job, { code: 'gate_rounds', message: 'The gate\'s limit.' }));
+    assert.equal(published.code, each.staged ? DECISION_REQUESTED : 'gate_rounds', each.name);
+    assert.equal((await current.core.jobs.read('app', 'T-1'))!.gate_stalled, each.stalled);
+    const [request] = await listDecisions(current.ports, job);
+    if (!each.staged) {
+      assert.deepEqual([request, published.message], [undefined, 'The gate\'s limit.'], each.name);
+      continue;
+    }
+    const kept = (await (await checkpointStore(current.ports, job)).load())!.decision_requests![request!.id]!.request;
+    assert.deepEqual([kept.category, kept.cause, kept.offers.map((offer) => offer.action), kept.stop_code], ['cap_reached', { kind: 'cap', code: 'gate_rounds', limit: 3, used: 3, waived_ids: [] }, ['stop', 'accept'], 'gate_rounds']);
+    assert.deepEqual(kept.evidence.map((evidence) => evidence.path).sort(), [capture, path].sort());
+  }
+});
+
+test('a gate_budget stop after a review binds cap_reached to the snapshot\'s frozen gate budget, the round\'s gate tokens that reached it and the fresh reviewer result it cites; a prelaunch hold, a round of another stop, no budget or one the claim did not freeze, tokens below it or an eligible reviewer without its result keep the native stop', async () => {
   const idle = { eligibility: 'budget_held', origin: null, result_attempt: null, status: null, gap: null, findings: [], dropped: [] };
-  // The frozen budget: 600 tokens per started 1000 changed lines (1800 for 2001 lines); the round's
-  // policy records SF_GATE_MAX_TOKENS 1000 (gateBudget would make it 2000).
+  // The frozen budget: 600 tokens per started 1000 changed lines (1800 for 2001 lines).
   const frozen = { limits: { iterations: null, cost_usd: null, codex_tokens: null, gate_token_budget: { tokens_per_block: 600, changed_lines_per_block: 1000 } } };
   const cases = [
     { name: 'post-review', claude: 'fresh', gate: 'idle', stopped: 'gate_budget', limits: frozen, tokens: 2500, staged: true },
     { name: 'prelaunch', claude: 'held', gate: 'idle', stopped: 'gate_budget', limits: frozen, tokens: 2500, staged: false },
     { name: 'another stop', claude: 'fresh', gate: 'idle', stopped: 'gate_rounds', limits: frozen, tokens: 2500, staged: false },
     { name: 'no frozen budget', claude: 'fresh', gate: 'idle', stopped: 'gate_budget', limits: {}, tokens: 2500, staged: false },
+    { name: 'the workflow\'s budget not frozen', claude: 'fresh', gate: 'idle', stopped: 'gate_budget', limits: frozen, unnamed: true, tokens: 2500, staged: false },
+    { name: 'a round that went by the setting, of as many tokens', claude: 'fresh', gate: 'idle', stopped: 'gate_budget', limits: frozen, setting: true, tokens: 2500, staged: false },
     { name: 'below the budget', claude: 'fresh', gate: 'idle', stopped: 'gate_budget', limits: frozen, tokens: 1500, staged: false },
     { name: 'gate result missing', claude: 'fresh', gate: 'missing', stopped: 'gate_budget', limits: frozen, tokens: 2500, staged: false },
   ] as const;
   for (const each of cases) {
-    const current = await world(BINDINGS, each.limits);
+    const current = await world(BINDINGS, each.limits, undefined, !('unnamed' in each));
     const decision = await proved(current, 'claude_review');
     const { attempt, path } = (await (await checkpointStore(current.ports, current.job)).load())!.attempts[decision.source.attempt!]!.resultRef!;
     const status = (JSON.parse(await readFile(join(current.dir, path), 'utf8')) as { status: string }).status;
     const claude = each.claude === 'fresh' ? { ...idle, eligibility: 'eligible', origin: 'fresh', result_attempt: { id: attempt, path }, status } : { ...idle, eligibility: 'skipped' };
     const gate = each.gate === 'idle' ? idle : { ...idle, eligibility: 'eligible', origin: 'fresh', gap: 'missing_attempt' };
     const capture = `iterations/001/review-round-${attempt}.json`;
-    const policy = { gate_fixes: 0, gate_stalled: 0, stalled_fixes: 0, gate_budget_from: 0, least_open: null, gate_tokens: each.tokens, changed_lines: 2001, gate_max_tokens: 1000, gate_max_rounds: 3, max_iterations: 10, provider_limit: null };
+    const policy = { gate_fixes: 0, gate_stalled: 0, stalled_fixes: 0, gate_budget_from: 0, least_open: null, gate_tokens: each.tokens, changed_lines: 2001, gate_max_tokens: 600, gate_max_rounds: 3, max_iterations: 10, provider_limit: null, ...('setting' in each ? {} : { frozen_limits: ['gate_token_budget'] }) };
     await writeFile(join(current.dir, capture), JSON.stringify({ schema_version: 1, job_created_at: current.job.created_at, iteration: 1, children: { claude_review: claude, codex_gate: gate }, policy, classic: { kind: 'stop', code: each.stopped, step: null } }));
     const published = await asRunner(current.dir, () => requestHold(current.ports, current.job, { code: 'gate_budget', message: 'Over the budget.' }));
     assert.equal(published.code, each.staged ? DECISION_REQUESTED : 'gate_budget', each.name);
@@ -1442,6 +1503,97 @@ test('a gate_budget stop after a review binds cap_reached to the snapshot\'s fro
     assert.deepEqual([kept.category, kept.cause, kept.offers.map((offer) => offer.action), kept.stop_code], ['cap_reached', { kind: 'cap', code: 'gate_budget', limit: 1800, used: 2500, waived_ids: [] }, ['stop', 'accept'], 'gate_budget']);
     assert.deepEqual([capture, path].map((item) => kept.evidence.some((evidence) => evidence.path === item)), [true, true]);
   }
+});
+
+// A job on frozen limits of 1 review round, 1 gate round and 600 tokens per 1000 changed lines, with the
+// capture of a round that stopped with this code, complete, under this policy (undefined leaves it out),
+// one contested finding in its ledger.
+async function stoppedUnder(code: 'gate_rounds' | 'gate_budget' | 'review_churn' | 'review_disputed', policy: unknown): Promise<{ current: World; capture: string; written: Record<string, unknown> }> {
+  const current = await world(BINDINGS, { limits: { iterations: null, cost_usd: null, codex_tokens: null, stalled_review_rounds: 1, stalled_gate_rounds: 1,gate_token_budget: { tokens_per_block: 600, changed_lines_per_block: 1000 } } });
+  const { source } = await proved(current, 'claude_review');
+  const { attempt, path } = (await (await checkpointStore(current.ports, current.job)).load())!.attempts[source.attempt!]!.resultRef!;
+  const claude = { eligibility: 'eligible', origin: 'fresh', result_attempt: { id: attempt, path }, status: 'findings', gap: null, findings: [], dropped: [] };
+  const written = {
+    schema_version: 1, job_created_at: current.job.created_at, iteration: 1, children: { claude_review: claude, codex_gate: { ...claude, eligibility: 'skipped', origin: null, result_attempt: null, status: null } },
+    policy, ledger: { before: [entry('R1', 'contested')], proposed: null }, classic: { kind: 'stop', code, step: null },
+  };
+  const capture = `iterations/001/review-round-${attempt}.json`;
+  await writeFile(join(current.dir, capture), JSON.stringify(written));
+  return { current, capture, written };
+}
+const provenPolicy = {
+  gate_fixes: 1, gate_stalled: 0, stalled_fixes: 0, gate_budget_from: 0, least_open: 1, gate_tokens: 2500, changed_lines: 2001, gate_max_tokens: 600, gate_max_rounds: 1, max_iterations: 10, provider_limit: null,
+  frozen_limits: ['stalled_gate_rounds', 'gate_token_budget'],
+};
+
+test('a capture whose policy is missing or malformed, or lacks a valid count that its stop\'s request would state, proves no cap: the gate_rounds or gate_budget stop stays native', async () => {
+  const { gate_stalled: _stalled, ...uncounted } = provenPolicy;
+  const { gate_tokens: _tokens, ...unmeasured } = provenPolicy;
+  const { changed_lines: _lines, ...unsized } = provenPolicy;
+  const { gate_max_rounds: _rounds, ...unlimited } = provenPolicy;
+  const broken = [undefined, null, 'policy', [], { ...provenPolicy, frozen_limits: 'stalled_gate_rounds gate_token_budget' }, { ...provenPolicy, frozen_limits: null }];
+  const counts = [null, '2500', -1, 2500.5, true, {}];
+  const cases: Array<{ code: 'gate_rounds' | 'gate_budget'; policy: unknown; staged?: true }> = [
+    { code: 'gate_rounds', policy: provenPolicy, staged: true },
+    ...[...broken, uncounted, ...counts.map((count) => ({ ...provenPolicy, gate_stalled: count }))].map((policy) => ({ code: 'gate_rounds' as const, policy })),
+    { code: 'gate_budget', policy: provenPolicy, staged: true },
+    { code: 'gate_budget', policy: { ...provenPolicy, changed_lines: null }, staged: true }, // not known: one block
+    ...[
+      ...broken, unmeasured, unsized, unlimited, ...counts.map((count) => ({ ...provenPolicy, gate_tokens: count })),
+      ...counts.filter((count) => count !== null).map((count) => ({ ...provenPolicy, changed_lines: count })),
+    ].map((policy) => ({ code: 'gate_budget' as const, policy })),
+  ];
+  for (const { code, policy, staged } of cases) {
+    const { current } = await stoppedUnder(code, policy);
+    const published = await asRunner(current.dir, () => requestHold(current.ports, current.job, { code, message: 'The limit.' }));
+    assert.equal(published.code, staged === true ? DECISION_REQUESTED : code, `${code} ${JSON.stringify(policy)}`);
+    assert.equal((await listDecisions(current.ports, current.job)).length, staged === true ? 1 : 0);
+  }
+});
+
+test('a capture without a readable classic decision or reviewers proves no stop: each of the four stops that would bind it stays native, and none fails', async () => {
+  for (const code of ['gate_rounds', 'gate_budget', 'review_churn', 'review_disputed'] as const) {
+    const { current, capture, written } = await stoppedUnder(code, { ...provenPolicy, frozen_limits: [...provenPolicy.frozen_limits, 'stalled_review_rounds'] });
+    const { classic, ...undecided } = written;
+    const { children, ...unreviewed } = written;
+    const job = { ...current.job, stalled_fixes: 1 };
+    const broken: Array<[string, Record<string, unknown>]> = [
+      ['no classic', undecided],
+      ...[null, code, [], {}, { ...(classic as object), code: null }].map((value): [string, Record<string, unknown>] => [`classic ${JSON.stringify(value)}`, { ...written, classic: value }]),
+      ['no children', unreviewed],
+      ['children null', { ...written, children: null }],
+      ...(code === 'gate_budget' ? [['the gate null', { ...written, children: { ...(children as object), codex_gate: null } }] as [string, Record<string, unknown>]] : []),
+    ];
+    const hold = async (round: Record<string, unknown>): Promise<{ code: string; message: string }> => {
+      await writeFile(join(current.dir, capture), JSON.stringify(round));
+      return asRunner(current.dir, () => requestHold(current.ports, job, { code, message: 'The limit.' }));
+    };
+    for (const [name, round] of broken) {
+      assert.deepEqual(await hold(round), { code, message: 'The limit.' }, `${code}: ${name}`);
+      assert.deepEqual(await listDecisions(current.ports, job), [], `${code}: ${name}`);
+    }
+    assert.equal((await hold(written)).code, DECISION_REQUESTED, `${code}: the whole capture`);
+  }
+});
+
+test('a gate_budget request goes by one capture: when a newer one of another limit appears between the check of its frozen limit and the reading of its budget, the stop stays native', async () => {
+  const { current, capture, written } = await stoppedUnder('gate_budget', provenPolicy);
+  const { frozen_limits: _frozen, ...setting } = provenPolicy;
+  const newer = join(current.dir, 'iterations/001/review-round-20991231T000000000Z-00000000.json');
+  const { jobs } = current.ports.store;
+  const iterationDir = jobs.iterationDir.bind(jobs);
+  let calls = 0;
+  // The first call lists the captures; the newer one is written before the next.
+  jobs.iterationDir = (...args) => {
+    calls += 1;
+    if (calls === 2) {
+      writeFileSync(newer, JSON.stringify({ ...written, policy: setting }));
+    }
+    return iterationDir(...args);
+  };
+  const published = await asRunner(current.dir, () => requestHold(current.ports, current.job, { code: 'gate_budget', message: 'The limit.' }));
+  assert.deepEqual([published.code, existsSync(newer), existsSync(join(current.dir, capture))], ['gate_budget', true, true]);
+  assert.deepEqual(await listDecisions(current.ports, current.job), []);
 });
 
 test('a review_disputed round binds a dispute only when every eligible reviewer\'s result is cited and verified: one whose eligible gate left no result keeps the native stop', async () => {

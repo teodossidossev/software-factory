@@ -11,7 +11,7 @@ import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, imageRefs } from '../attachments.js';
 import { OFF_BY_WORKFLOW } from '../config.js';
 import { FactoryError } from '../errors.js';
-import { changedLines, type GateDecision } from '../gate-level.js';
+import type { GateDecision } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type SimplifyRecord } from '../jobs.js';
@@ -19,7 +19,7 @@ import { acceptUnapplied, checkBatch, overrideUnapplied, settleBatch, type StopB
 import { isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
 import { checkedMeta, type DeltaReads, dropOutside, judgedChange, roundGateDecision, withClean, withinDelta } from '../review-delta.js';
-import { budgetMessage, type GateBudget, gateBudget, type GatePlace, gatePlace, roundOutcome, roundRuns, type SessionEnd } from '../round.js';
+import { budgetMessage, type GateBudget, type GatePlace, gatePlace, roundOutcome, roundRuns, type SessionEnd } from '../round.js';
 import { acceptedBefore, actedVerdict, decide, eachRecord, type Verdict, REVIEWER, type ReviewInput, type ReviewItem, type RecordedSkills, type ReviewOutcome, type ReviewOutput, reviewPrompt, runReview, type StructuredOutcome, unacceptedItems } from '../review.js';
 import { USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { gateSandboxFor, type GateSandbox } from '../sandbox-restart.js';
@@ -66,7 +66,7 @@ import {
 } from './review-result-hooks.js';
 import { journaledEvent, journaledLaunch, journaledLedger, journalOf, planEvent } from './continuation-journal.js';
 import type { EventRecord } from '../job-events.js';
-import { prepareRound, recordBudgetHold, recordReviewRound, type RoundDeps, writeDropped } from './review-round.js';
+import { prepareRound, recordBudgetHold, recordReviewRound, roundBudget, type RoundDeps, writeDropped } from './review-round.js';
 import type { ParkEvidence } from './control.js';
 import type { ResultAttemptRef } from '../review-result-store.js';
 import { recordSettle } from '../user-actions.js';
@@ -179,11 +179,11 @@ export class ReviewsPart {
     }
     const { workspace, ticket, iteration } = job;
     const { place, runs, limit } = await this.#placed(job);
-    const { budget, lines } = limit;
+    const { budget, lines, limits } = limit;
     if (place === 'only' && runs.gate && countedTokens(job) >= budget) {
       // The held round is captured first (no attempt). A workflow job's gate then completes the round and publishes the stop (go false).
       const held = await recordBudgetHold(this.#roundDeps, job, limit);
-      const error = { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) };
+      const error = { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines, limits?.gate_token_budget) };
       if ((await this.#settings.steps?.gate(job, 'review', { status: 'needs_human', gateHeld: true }, { classic: error, note: held }))?.go === false) {
         return;
       }
@@ -203,14 +203,14 @@ export class ReviewsPart {
     await journaledLaunch(job, 'review', iteration, null, () => void this.#round(job, running, runs, place, limit).catch((error: unknown) => console.error(error)));
   }
 
-  // The gate's place in the round of the job's iteration, the reviewers still without a stored verdict, the gate budget and the gate's level (none with the gate off). record: as #gateRuns takes it.
+  // The gate's place in the round of the job's iteration, the reviewers still without a stored verdict, the gate budget with the round's limits (roundBudget: taken here once, for the whole round) and the gate's level (none with the gate off). record: as #gateRuns takes it.
   async #placed(job: Job, record = true): Promise<{ place: GatePlace; runs: { claude: boolean; gate: boolean }; limit: GateBudget; level: GateDecision | undefined }> {
     const review = claudeReviews(job) ? await this.#store.jobs.readReview(job.workspace, job.ticket, job.iteration) : undefined;
     const gate = await this.#store.jobs.readGate(job.workspace, job.ticket, job.iteration);
     const stored = { claude: review !== undefined && 'verdict' in review, gate: gate !== undefined && 'verdict' in gate };
     const kept = stored.gate && job.engine === 'workflow' && job.workflow_superseded === undefined && (await judgedByGate(this.#store.jobs, job, gate)); // the verdict of a gate that judged the saved round on a frozen workflow counts with the gate turned off since
     const level = kept || !claudeReviews(job) || this.#settings.config.gate.on ? await this.#gateRuns(job, record) : undefined;
-    const limit = await this.#gateBudget(job);
+    const limit = await roundBudget(this.#holdPorts, job);
     const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns: level?.ran === true, stored: stored.gate, tokens: countedTokens(job), maxTokens: limit.budget });
     return { place, runs: roundRuns(place, stored), limit, level };
   }
@@ -648,23 +648,6 @@ export class ReviewsPart {
     await (logged ? undefined : jobs.appendEvent(workspace, ticket, event));
   }
 
-  // The job's gate budget (gateBudget) from the changed lines of its change at the reviewed
-  // iteration (its meta.json files), for every job, with the Claude review or without. The lines
-  // are a lower bound when the Patch was truncated; a meta.json that cannot be read, or holds no
-  // file list, leaves them unknown and the budget SF_GATE_MAX_TOKENS once. An important job's budget
-  // is Infinity (its lines as for any job): the gate budget never stops it. It never throws.
-  async #gateBudget(job: Job): Promise<GateBudget> {
-    let lines: number | undefined;
-    try {
-      const meta = await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration);
-      const sum = Array.isArray(meta.files) ? changedLines(meta.files) : undefined;
-      lines = sum !== undefined && Number.isFinite(sum) ? sum : undefined;
-    } catch (error) {
-      console.error(error);
-    }
-    return { budget: job.important === true ? Infinity : gateBudget(this.#settings.config.gateMaxTokens, lines), lines };
-  }
-
   // The may_touch of the Task file in the work checkout, as the marks of the job's files read it
   // (never the worktree's copy, which the Implementer could edit); undefined when it cannot be read (the level is then full).
   async #mayTouch(job: Job): Promise<string[] | undefined> {
@@ -822,7 +805,7 @@ export class ReviewsPart {
   }
 
   // Whether the simplification pass runs on the job: SF_SIMPLIFY on, at least one Fix
-  // section written (at SF_MAX_ITERATIONS too: Simplify may go over it), and never before: the job's
+  // section written (at the Fix round limit too: Simplify may go over it), and never before: the job's
   // simplify_iteration, written before a pass starts, is still absent. So it runs at most once per job,
   // whether that run ended, failed, was interrupted or the job moved on; and never where the job's
   // frozen workflow turns it off (stepOff).

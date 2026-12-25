@@ -362,19 +362,43 @@ test('the order of a claim\'s limits: the workspace\'s file, the shared file, an
   const explicit = { ...CONFIG, sources: { SF_MAX_TURNS: 'environment', SF_TURN_LIMIT_CONTINUES: 'environment', SF_REVIEW_MAX_TURNS: 'environment' } } as unknown as Config;
   const limitsOf = async (shared: string, own?: string, config = explicit): Promise<unknown[]> => {
     const { workflow, resolved_limits: resolved } = parseSnapshot(await prepare(await settings(shared, own), [], config, CLAIM), 'workflow').payload;
-    return [LIMIT_NAMES.map((name) => workflow.limits[name]), resolved];
+    assert.deepEqual(resolved, LIMIT_NAMES);
+    return (['implementer_max_turns', 'implementer_turn_limit_continues', 'review_max_turns'] as const).map((name) => workflow.limits[name]);
   };
   const shared = file('classic', 'limits: {implementer_max_turns: 9, implementer_turn_limit_continues: 0}');
-  assert.deepEqual(await limitsOf(shared), [[9, 0, 30], LIMIT_NAMES]);
-  assert.deepEqual(await limitsOf(shared, file('shared', 'limits: {implementer_max_turns: 5}')), [[5, 0, 30], LIMIT_NAMES]);
-  assert.deepEqual(await limitsOf(shared, file('classic')), [[40, 3, 30], LIMIT_NAMES]);
-  assert.deepEqual(await limitsOf(shared, undefined, CONFIG), [[9, 0, 60], LIMIT_NAMES]);
+  assert.deepEqual(await limitsOf(shared), [9, 0, 30]);
+  assert.deepEqual(await limitsOf(shared, file('shared', 'limits: {implementer_max_turns: 5}')), [5, 0, 30]);
+  assert.deepEqual(await limitsOf(shared, file('classic')), [40, 3, 30]);
+  assert.deepEqual(await limitsOf(shared, undefined, CONFIG), [9, 0, 60]);
   // The template's own number, stated in the shared file, still wins over the setting.
-  assert.deepEqual(await limitsOf(file('classic', 'limits: {implementer_max_turns: 150}')), [[150, 3, 30], LIMIT_NAMES]);
+  assert.deepEqual(await limitsOf(file('classic', 'limits: {implementer_max_turns: 150}')), [150, 3, 30]);
   const { workflow } = await loadWorkflow('app', await settings());
-  const sources = (overlaid: string[], common: string[]) => resolveLimits(workflow.limits, overlaid, { ...explicit, sources: { SF_REVIEW_MAX_TURNS: 'environment' } } as Config, common).map(({ source }) => source);
-  assert.deepEqual(sources(['implementer_max_turns'], ['implementer_max_turns', 'implementer_turn_limit_continues']), ['overlay', 'shared', 'environment']);
-  assert.deepEqual(sources([], []), ['template', 'template', 'environment']);
+  const sources = (overlaid: string[], common: string[]) => Object.fromEntries(resolveLimits(workflow.limits, overlaid, { ...explicit, sources: { SF_REVIEW_MAX_TURNS: 'environment', SF_GATE_MAX_TOKENS: 'environment' } } as Config, common).map(({ field, source }) => [field, source]));
+  assert.deepEqual(sources(['implementer_max_turns', 'stalled_gate_rounds'], ['implementer_max_turns', 'implementer_turn_limit_continues', 'stalled_review_rounds', 'stalled_gate_rounds']), {
+    stalled_review_rounds: 'shared', stalled_gate_rounds: 'overlay', implementer_max_turns: 'overlay', implementer_turn_limit_continues: 'shared', review_max_turns: 'environment', gate_token_budget: 'environment',
+  });
+  assert.deepEqual(sources([], ['gate_token_budget']), {
+    stalled_review_rounds: 'template', stalled_gate_rounds: 'template', implementer_max_turns: 'template', implementer_turn_limit_continues: 'template', review_max_turns: 'environment', gate_token_budget: 'shared',
+  });
+});
+
+test('the shared file\'s limits of the reviews: over an explicit setting and under the workspace\'s own file, whose budget replaces the shared one whole', async () => {
+  const explicit = { ...CONFIG, maxIterations: 8, gateMaxRounds: 7, gateMaxTokens: 9000, sources: { SF_MAX_ITERATIONS: 'environment', SF_GATE_MAX_ROUNDS: 'environment', SF_GATE_MAX_TOKENS: 'environment' } } as unknown as Config;
+  const limitsOf = async (shared: string, own?: string, config = explicit): Promise<unknown[]> => {
+    const { limits } = parseSnapshot(await prepare(await settings(shared, own), [], config, CLAIM), 'workflow').payload.workflow;
+    return [limits.stalled_review_rounds, limits.stalled_gate_rounds, limits.gate_token_budget];
+  };
+  const budget = (tokens: number, lines: number) => ({ tokens_per_block: tokens, changed_lines_per_block: lines });
+  const shared = file('classic', 'limits:', '  stalled_review_rounds: 4', '  stalled_gate_rounds: 2', '  gate_token_budget: {tokens_per_block: 600, changed_lines_per_block: 100}');
+  assert.deepEqual(await limitsOf(shared), [4, 2, budget(600, 100)]);
+  assert.deepEqual(await limitsOf(shared, file('shared', 'limits: {stalled_gate_rounds: 1}')), [4, 1, budget(600, 100)]);
+  assert.deepEqual(await limitsOf(shared, file('shared', 'limits: {gate_token_budget: {tokens_per_block: 50, changed_lines_per_block: 7}}')), [4, 2, budget(50, 7)]);
+  // One number of its own beside the shared file's other is no budget.
+  const half = file('shared', 'limits:', '  gate_token_budget: {tokens_per_block: 50}');
+  assert.deepEqual(await failure(() => limitsOf(shared, half)), [`${at(OWN, half, 'gate_token_budget')}: limits.gate_token_budget.changed_lines_per_block: Required field is missing.`]);
+  // A shared file that names one alone leaves the others their settings; one that extends classic never reads it.
+  assert.deepEqual(await limitsOf(file('classic', 'limits: {stalled_review_rounds: 4}')), [4, 7, budget(9000, 2000)]);
+  assert.deepEqual(await limitsOf(shared, file('classic')), [8, 7, budget(9000, 2000)]);
 });
 
 test('every reader of a workspace without a file goes by the shared one: the plan check, the plan revision, the approval, the plan source, the Workflow page, the editor\'s Preview and sf workflow validate', async () => {
@@ -469,7 +493,7 @@ test('a real claim freezes the shared file\'s limits over the settings and the T
   await put('S-2');
   await mkdir(join(env.config, 'workflows'));
   const save = (name: string, text: string): Promise<void> => writeFile(join(env.config, 'workflows', `${name}.yaml`), text);
-  const common = (turns: number, model: string, ...lines: string[]): string => file('classic', `limits: {implementer_max_turns: ${turns}, implementer_turn_limit_continues: 2}`, 'steps:', `  implement: {model: ${model}}`, ...lines);
+  const common = (turns: number, model: string, ...lines: string[]): string => file('classic', `limits: {implementer_max_turns: ${turns}, implementer_turn_limit_continues: 2, stalled_review_rounds: ${turns}, gate_token_budget: {tokens_per_block: ${turns}, changed_lines_per_block: 7}}`, 'steps:', `  implement: {model: ${model}}`, ...lines);
   const frozen = async (ticket: string): Promise<unknown[]> => {
     const { payload } = JSON.parse(await readFile(join(jobs.dir('app', ticket), SNAPSHOT_FILE), 'utf8')) as { payload: WorkflowSnapshotV1 };
     return [LIMIT_NAMES.map((name) => payload.workflow.limits[name]), payload.resolved_limits, stepOf(payload.workflow, 'implement').model];
@@ -497,7 +521,9 @@ test('a real claim freezes the shared file\'s limits over the settings and the T
     await save('app', file('shared', 'planning: {approval: {mode: advisory}}'));
     await call(served, 'start', { workspace: 'app', ticket: 'S-1' });
     await started('first');
-    const first = [[9, 2, 30], LIMIT_NAMES, 'task-model'];
+    // The gate's rounds, which no file names, are the template's.
+    const limitsOf = (turns: number): unknown[] => [turns, 5, turns, 2, 30, { tokens_per_block: turns, changed_lines_per_block: 7 }];
+    const first = [limitsOf(9), LIMIT_NAMES, 'task-model'];
     assert.deepEqual(await frozen('S-1'), first);
     await save('_shared', common(11, 'later-model'));
     await cli('pause', 'app', 'S-1');
@@ -509,7 +535,7 @@ test('a real claim freezes the shared file\'s limits over the settings and the T
     assert.deepEqual(await frozen('S-1'), first);
     await call(served, 'start', { workspace: 'app', ticket: 'S-2' });
     await started('next');
-    assert.deepEqual(await frozen('S-2'), [[11, 2, 30], LIMIT_NAMES, 'later-model']);
+    assert.deepEqual(await frozen('S-2'), [limitsOf(11), LIMIT_NAMES, 'later-model']);
     await release('again');
     await release('next');
     await until('both turns to end', async () => (await launched()).length >= 2);

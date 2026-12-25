@@ -41,6 +41,7 @@ import { exists, type FixOptions, type Live } from './shared.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { sessionReleased } from './workflow-pin.js';
 import { requestHold } from './workflow-decisions.js';
+import { reviewLimits } from './workflow-step-model.js';
 import { appendKeyedFix } from './continuation-effects.js';
 import { goOnChoice, journaledChoice, journaledLaunch, journaledLedger, journaledReset, launchKey, planLaunch } from './continuation-journal.js';
 import { recordBatchSettles } from '../user-actions.js';
@@ -53,11 +54,17 @@ import { UserTurns } from './user-turns.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
 
-// The stop at the Fix round limit: stalled the job's review rounds without progress, max
-// SF_MAX_ITERATIONS, round the judgement of the refused round (its open blocker and major findings,
-// those it raised and reopened), iteration the one an Accept takes.
-export function iterationLimitMessage(stalled: number, max: number, round: RoundProgress, iteration: number): string {
-  return `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${max}): each left no fewer open blocker and major findings than the fewest before, or reopened a fixed or left one. Open blocker or major findings: ${round.open} (${round.raised} raised by the last review, ${round.reopened} of them reopened; ${round.open - round.raised} carried from earlier rounds). The user decides how to go on: sf accept takes iteration ${iteration} as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.`;
+// How the stop at a limit the job's claim froze begins, and its command's error.
+const stalledRoundsText = (stalled: number, max: number): string => `${stalled} of the job's review rounds made no progress, reaching the workflow's limit of ${max} stalled review rounds (stalled_review_rounds).`;
+
+// The stop at the Fix round limit: stalled the job's review rounds without progress, max the limit,
+// round the judgement of the refused round (its open blocker and major findings, those it raised and
+// reopened), iteration the one an Accept takes; frozen: the job's claim froze the limit
+// (stalled_review_rounds), else it is SF_MAX_ITERATIONS.
+export function iterationLimitMessage(stalled: number, max: number, round: RoundProgress, iteration: number, frozen = false): string {
+  const reached = frozen ? `${stalledRoundsText(stalled, max)} Each left no fewer open blocker or major findings`
+    : `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${max}): each left no fewer open blocker and major findings`;
+  return `${reached} than the fewest before, or reopened a fixed or left one. Open blocker or major findings: ${round.open} (${round.raised} raised by the last review, ${round.reopened} of them reopened; ${round.open - round.raised} carried from earlier rounds). The user decides how to go on: sf accept takes iteration ${iteration} as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.`;
 }
 
 // Whether a Fix of this title enters the frozen workflow's Fix step itself (workflow-guard-fix.ts): no
@@ -430,7 +437,7 @@ export class TurnsPart {
     if (choice === 'fix') {
       // The lead line names the user's decisions only; open entries carried along keep their ids.
       const decided = fix.items.filter((item) => item.userNote !== undefined).map((item) => item.id).join(', ');
-      // The user decided this Fix: SF_MAX_ITERATIONS does not stop it, only the next review's.
+      // The user decided this Fix: the Fix round limit does not stop it, only the next review's.
       await this.fix(job, fixContent(`The user settled the stop (${job.error?.code}): ${decided} to fix.`, fix.items, 'the user'), { ledger: fix.ledger, fromStop: true, byUser: true }, { by: { command: 'settle', actor: 'user' } });
       return 'working';
     }
@@ -496,10 +503,10 @@ export class TurnsPart {
   }
 
   // The work of request_fix, also run for a fix verdict of the review: appends ## Fix N and starts
-  // the next iteration. SF_MAX_ITERATIONS limits the review rounds without progress
-  // (roundProgress): the one that reaches it is refused; an sf say turn does not count, and the
-  // user's turns of sayInRunner start the limits' counts again. An important job's Fix is never
-  // refused at SF_MAX_ITERATIONS.
+  // the next iteration. The job's stalled_review_rounds (reviewLimits: the claim's, else
+  // SF_MAX_ITERATIONS) limits the review rounds without progress (roundProgress): the one that reaches
+  // it is refused; an sf say turn does not count, and the user's turns of sayInRunner start the limits'
+  // counts again. An important job's Fix is never refused at it.
   // counts: what else the Fix counts for (the gate's gate_fixes and gate_stalled). Only under the lock.
   // ledger: the findings ledger with the section's items, written once the section is.
   // fromStop: the Fix of the user's settlement or Simplify, from needs_human.
@@ -541,17 +548,21 @@ export class TurnsPart {
       const before = await this.#store.jobs.readLedger(workspaceName, ticket);
       const round = roundProgress(before, ledger ?? before, job.least_open);
       const stalled = (job.stalled_fixes ?? 0) + (round.progress ? 0 : 1);
-      const { maxIterations } = this.#settings.config;
+      // One read for the choice, the stop and the error.
+      const { value: max, frozen } = (await reviewLimits(this.#holdPorts(), job)).stalled_review_rounds;
       judged = { stalled_fixes: stalled, least_open: round.least };
-      if ((await journaledChoice(job, 'fix', () => (!round.progress && stalled >= maxIterations && job.important !== true ? 'refuse' : 'launch'))) === 'refuse') {
+      if ((await journaledChoice(job, 'fix', () => (!round.progress && stalled >= max && job.important !== true ? 'refuse' : 'launch'))) === 'refuse') {
         // The refused verdict's items become open ledger entries with ids: the stop lists
         // them, and an Accept leaves them unapplied, listed on the Merge request screen.
         if (ledger !== undefined) await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
         // from: awaiting_review, ready_for_human_review (checkFix), needs_human (fromStop)
-        // The error requestHold publishes for the stop: iteration_limit is deferred, so its native error.
-        const limited = { code: 'iteration_limit', message: iterationLimitMessage(stalled, maxIterations, round, job.iteration) };
-        await this.#store.transition({ ...job, ...judged }, 'needs_human', 'fix', await requestHold(this.#holdPorts(), { ...job, ...judged }, limited), undefined, { ...note, by: 'rule' });
-        throw new FactoryError('iteration_limit', `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${maxIterations}); the job needs the user.`);
+        // The error requestHold publishes for the stop: a request only where the cursor's attempt has the review's result,
+        // else the native error (a run already on its Fix step). At the setting's limit always the native error: a run
+        // that could not be read when the limit was taken may be read again there, with another number.
+        const limited = { code: 'iteration_limit', message: iterationLimitMessage(stalled, max, round, job.iteration, frozen) };
+        const error = frozen ? await requestHold(this.#holdPorts(), { ...job, ...judged }, limited) : limited;
+        await this.#store.transition({ ...job, ...judged }, 'needs_human', 'fix', error, undefined, { ...note, by: 'rule' });
+        throw new FactoryError('iteration_limit', frozen ? `${stalledRoundsText(stalled, max)} The job needs the user.` : `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${max}); the job needs the user.`);
       }
     }
     const workspace = await this.#settings.resolve(workspaceName);

@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, afterEach, before, mock, test } from 'node:test';
 import { ownCommits, recordedCommits } from '../src/execution/delivery-effects.js';
-import { abortLeftRebase, backToBase, conflictAt, conflictFixContent, failedRunFix, markersLeft, mergedBaseline, metAtCommit, moveOnto, movesOnto, type OntoPorts, whyItStays } from '../src/execution/onto-target.js';
+import { abortLeftRebase, backToBase, conflictAt, conflictFixContent, failedRunFix, markersLeft, mergedBaseline, mergeTreeAt, metAtCommit, moveOnto, movesOnto, type OntoPorts, submodulesChanged, whyItStays } from '../src/execution/onto-target.js';
 import { restartableBranch } from '../src/execution/shared.js';
 import { needsProof } from '../src/execution/workflow-design-proof.js';
 import type { Onto } from '../src/fix-history.js';
@@ -892,6 +892,57 @@ test('conflictAt with a merge base: a Git that does not know the option throws w
   await fakeGit(w, 'merge-tree', 'printf "error: unknown option \\`merge-base=x\'\\nusage: git merge-tree\\n" >&2; exit 129');
   await assert.rejects(conflictAt(optionsOf(w), w.into, w.change, w.base), { message: 'git merge-tree --merge-base needs Git 2.40 or later: error: unknown option `merge-base=x\'' });
   await assert.rejects(conflictAt(optionsOf(w), w.into, w.change), /^Error: git merge-tree failed: error: unknown option/u);
+});
+
+test('mergeTreeAt: with the commit of the ticket below as merge base, the clean tree of a change on its squash, where Git\'s own base conflicts; a Git that does not know the option throws with the version it needs', async () => {
+  // The target has the ticket below as a squash, with one line changed at its landing.
+  const w = await world({ target: { 'below.txt': 'landed\n', 'new/target.txt': 'target\n' }, change: { 'below.txt': 'below\n', 'change.txt': 'change\n' } });
+  git(w.repo, 'checkout', '-q', '--detach', w.base);
+  await put(w.repo, { 'below.txt': 'below\n' });
+  git(w.repo, 'add', 'below.txt');
+  git(w.repo, 'commit', '-q', '-m', 'below');
+  const below = git(w.repo, 'rev-parse', 'HEAD');
+  const change = git(w.repo, 'commit-tree', '-p', below, '-m', 'change', w.reviewed);
+  const into: MergedInto = { ...w.into, base: below };
+  const held = await stateOf(w);
+  const merged = await mergeTreeAt(optionsOf(w), into, change, below);
+  assert.ok(merged.clean);
+  assert.equal(git(w.repo, 'diff', '--name-status', w.target, merged.tree), 'A\tchange.txt');
+  const own = await mergeTreeAt(optionsOf(w), into, change);
+  assert.ok(!own.clean);
+  assert.deepEqual(own.listed.toString('utf8').split('\0').slice(1), ['below.txt']);
+  assert.deepEqual(await stateOf(w), held);
+  await fakeGit(w, 'merge-tree', 'printf "error: unknown option \\`merge-base=x\'\\nusage: git merge-tree\\n" >&2; exit 129');
+  await assert.rejects(mergeTreeAt(optionsOf(w), into, change, below), { message: 'git merge-tree --merge-base needs Git 2.40 or later: error: unknown option `merge-base=x\'' });
+});
+
+test('submodulesChanged: names the .gitmodules or the submodule that a merge changes against the target, and nothing for the target\'s own', async () => {
+  // The target has a submodule, which the base does not have.
+  const w = await world();
+  const module = (commit: string, path = 'module'): string[] => ['update-index', '--add', '--cacheinfo', `160000,${commit},${path}`];
+  await put(w.repo, { '.gitmodules': '[submodule "module"]\n\tpath = module\n\turl = ./module\n' });
+  git(w.repo, 'add', '.gitmodules');
+  git(w.repo, ...module(w.base));
+  git(w.repo, 'commit', '-q', '-m', 'submodule');
+  const into: MergedInto = { ...w.into, commit: git(w.repo, 'rev-parse', 'HEAD') };
+  const merged = await mergeTreeAt(optionsOf(w), into, w.change, w.base);
+  assert.ok(merged.clean);
+  const changedBy = async (...change: string[]): Promise<string | undefined> => {
+    git(w.repo, 'read-tree', merged.tree);
+    git(w.repo, ...change);
+    return submodulesChanged(optionsOf(w), into, git(w.repo, 'write-tree'));
+  };
+  const blob = git(w.repo, 'rev-parse', 'HEAD:.gitmodules');
+  const other = git(w.repo, 'rev-parse', 'HEAD:a.txt');
+  // No .gitmodules but the one at the top counts to Git.
+  assert.equal(await changedBy('update-index', '--add', '--cacheinfo', `100644,${blob},docs/.gitmodules`), undefined);
+  assert.equal(await changedBy('update-index', '--cacheinfo', `100644,${other},.gitmodules`), '.gitmodules');
+  assert.equal(await changedBy('rm', '-q', '--cached', '.gitmodules'), '.gitmodules');
+  assert.equal(await changedBy(...module(w.target)), 'module');
+  assert.equal(await changedBy(...module(w.base, 'lib')), 'lib');
+  assert.equal(await changedBy('update-index', '--force-remove', 'module'), 'module');
+  await assert.rejects(submodulesChanged(optionsOf(w), into, '0'.repeat(40)), /^Error: git diff failed/u);
+  await assert.rejects(submodulesChanged({ ...optionsOf(w), signal: AbortSignal.abort() }, into, merged.tree), /^Error: /u);
 });
 
 test('conflictAt throws for a file in conflict whose name is not UTF-8: the Fix could not name it', async () => {

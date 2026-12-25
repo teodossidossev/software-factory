@@ -4193,9 +4193,10 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    - **On the merge (`test_merged`)** (SF-349, `src/execution/test-step.ts`). In a workspace
      whose registry entry has `test_merged: true` (read at the run; a registry that cannot be read
      counts as without it), the run is on the reviewed change merged into its target when the
-     job's `target_commit` is set and differs from its `base_commit`, the job builds on no other
-     ticket (`builds_on` null: a part runs on its worktree, also once the ticket it builds on is
-     merged) and the iteration's meta has `commit_tree`. After a move the base is the target, so
+     job's `target_commit` is set and differs from its `base_commit` and the iteration's meta has
+     `commit_tree`. A part (a job with `builds_on`) runs there only on the workflow engine, and only
+     once the ticket it builds on is merged and it targets its base branch (`builds_on_commit` null);
+     otherwise it runs on its worktree. After a move the base is the target, so
      the run stays on the worktree. The merge comes before the path denials and the test lane,
      built as the merge check builds its own (`src/merge-check.ts`, each Git call bounded by its
      Git bound and stopped by the run's cancellation): the leftovers of earlier runs on the merge
@@ -4204,7 +4205,14 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      under the merge check's identity: the tree and the parent of the commit the factory will make,
      no ref pointing to it); a detached worktree at `target_commit` with its submodules,
      `<worktree root>/<workspace>/.tests-merge-<ticket>-<12 hex digits>`; the merge of that commit
-     in it (`git merge --no-ff --no-edit`, unsigned). The command then runs in that worktree, with
+     in it (`git merge --no-ff --no-edit`, unsigned). A part's base is the other ticket's prepared
+     commit, which the target may have only as a squash, so its merge is made with that base given (`git
+     merge-tree --write-tree --merge-base=<base_commit>`, which needs Git 2.40; with an older one the
+     merge fails, as below): what the other ticket changed is neither a change nor a
+     conflict. Its worktree is then at a commit of that merge's tree whose one parent is
+     `target_commit`. A part whose merge changes a submodule or `.gitmodules` against the target gets
+     no such worktree, because its submodules would be fetched from where the change says: the merge
+     fails, as below. Otherwise the command runs in the merge's worktree, with
      the path denials of a job session for it, the lane and the time limit of any run. The worktree
      is removed however the run ends, an abort (during the lane's wait too) included, before the
      run's end applies, so `stop()` and Abort wait for it. When it cannot be removed, or its removal

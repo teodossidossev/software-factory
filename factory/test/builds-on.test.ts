@@ -8,17 +8,22 @@
 // is merged, Merged — archive moves a part waiting for review onto origin/<base> (its test command
 // run again), a conflict of the move taking the conflict turn; a handed-over part is taken back
 // from the checkout, moved and handed over again, unless the checkout changed since the hand-over.
+// With test_merged, where a part's tests run: on the change merged into the target once that ticket is
+// merged, on the workflow engine alone, and on the job's worktree otherwise.
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { appendFile, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { callSocket } from '../src/ipc.js';
 import { type Job, type JobState, JobStore, now } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
+import { jobReviewResults } from '../src/review-result-store.js';
 import { writeTask } from '../src/task-file.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
-import { call, codexScript, type Env, fakeCodex, git, newEnv, newRepo, refused, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
+import { call, codexScript, type Env, fakeCodex, git, newEnv, newRepo, processEnv, refused, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
 import { mrText, remoteTip, rev } from './support/handoff.js';
+import { eventsOf, exists, until } from './support/pause.js';
 
 const PART_ONE = 'T-1-part-one';
 const PART_TWO = 'T-2-part-two';
@@ -349,6 +354,186 @@ test('a part on the workflow engine (SF_TEST_ENGINE): prepared by the workflow, 
   const moved = (await p.jobs.read('app', 'T-2'))!;
   assert.deepEqual([moved.state, moved.builds_on_commit, moved.workflow_superseded], ['ready_for_human_review', null, 'move']);
   assert.equal((await checkpoint()).superseded, 'move');
+});
+
+const RUN = `echo "HEAD $(git rev-list --parents -n 1 HEAD)" && echo "TREE $(git rev-parse 'HEAD^{tree}')" && cat part1.txt README.md && ls`;
+const CLEAN_REVIEW = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+const HELD_TURN = { write: { 'README.md': 'hello part two\n' }, startFile: 'started', waitFile: 'go' };
+const TEXT_TURN = { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } };
+
+interface Tested {
+  p: Parts;
+  served: Served;
+  // What meanwhile returned: the commit the part's preparation is to target.
+  target: string;
+}
+
+// T-2 on the workflow engine with command, by default RUN, whose output says where it ran. Its first turn is
+// held while meanwhile changes part one; then the test's work; sf serve stopped after it.
+async function testedOnWorkflow(name: string, { turns = [HELD_TURN, TEXT_TURN], command = RUN, testMerged = true, beforeStart, meanwhile }: { turns?: unknown[]; command?: string; testMerged?: boolean; beforeStart?: (env: Env) => Promise<void>; meanwhile: (p: Parts) => Promise<string> }, work: (tested: Tested) => Promise<void>): Promise<void> {
+  const p = await parts(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: command, ...(testMerged ? { test_merged: true } : {}) } } }, p.env.config);
+  await script(p.env, turns);
+  await codexScript(p.env, turns.map(() => CLEAN_REVIEW));
+  await beforeStart?.(p.env);
+  const served = await serve(p.env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
+    await until('the first turn', () => exists(join(p.env.home, 'started')));
+    const target = await meanwhile(p);
+    await writeFile(join(p.env.home, 'go'), '');
+    await work({ p, served, target });
+  } finally {
+    await stop(served);
+  }
+}
+
+// Part one squash-merged on origin with files, its merge request merged; returns origin/main.
+const landed = (files: Record<string, string>) => async (p: Parts): Promise<string> => {
+  const merged = await squashOnOrigin(p, files);
+  await setPartOne(p, 'pushed', p.first, { mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged' } });
+  return merged;
+};
+// Part one's line as it was changed at the landing, and a file that only the target has.
+const LANDED = { 'part1.txt': 'part one, as landed\n', 'landed.txt': 'landed\n' };
+
+// What the job's tests_merge events say, once no worktree of a merge is left.
+async function mergesOf({ env, repo }: Parts): Promise<Array<Record<string, any>>> {
+  assert.deepEqual((await readdir(join(env.state, 'worktrees', 'app'))).filter((entry) => entry.startsWith('.tests-merge-')), []);
+  assert.doesNotMatch(git(repo, 'worktree', 'list'), /\.tests-merge-/u);
+  return (await eventsOf(env, 'T-2')).filter((event) => event.type === 'tests_merge').map(({ ref, commit, outcome, reason, files }) => ({ ref, commit, outcome, ...(reason === undefined ? {} : { reason }), ...(files === undefined ? {} : { files }) }));
+}
+
+// The part is ready, and its test run was on the job's worktree, whose base has part one as p.first left it.
+async function testedOnWorktree({ p, served, target }: Tested): Promise<void> {
+  await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+  const [record, meta] = [(await p.jobs.readTests('app', 'T-2', 1))!, await p.jobs.readMeta('app', 'T-2', 1)];
+  assert.deepEqual([record.outcome, record.merged_into, record.tree], ['passed', undefined, meta.commit_tree]);
+  assert.match(record.output, new RegExp(`^HEAD ${p.first} .*\npart one\nhello part two\n`, 'su'));
+  const job = (await p.jobs.read('app', 'T-2'))!;
+  assert.deepEqual([job.target_commit, job.workflow_superseded], [target, undefined]);
+}
+
+test('a part on the workflow engine, with test_merged and part one squash-merged before its MR preparation: its tests run on the change merged into the pinned target, the tree that is then committed', TIMEOUT, async () => {
+  await testedOnWorkflow('builds-on-tested', { meanwhile: landed(LANDED) }, async ({ p, served, target }) => {
+    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+    const job = (await p.jobs.read('app', 'T-2'))!;
+    assert.deepEqual([job.builds_on_commit, job.target_commit, job.workflow_superseded], [null, target, undefined]);
+    assert.deepEqual(await mergesOf(p), [{ ref: 'origin/main', commit: target, outcome: 'merged' }]);
+    const tree = rev(p.repo, `${PART_TWO}^{tree}`);
+    const record = (await p.jobs.readTests('app', 'T-2', 1))!;
+    assert.deepEqual([record.outcome, record.merged_into, record.tree], ['passed', { ref: 'origin/main', commit: target, base: p.first }, tree]);
+    assert.notEqual(tree, (await p.jobs.readMeta('app', 'T-2', 1)).commit_tree);
+    // A commit of that tree with the target as its one parent, and every file as it lands.
+    assert.match(record.output, new RegExp(`^HEAD [0-9a-f]{40} ${target}\nTREE ${tree}\npart one, as landed\nhello part two\nREADME\\.md\nlanded\\.txt\npart1\\.txt\n`, 'u'));
+    const proofs = (await jobReviewResults(p.jobs, job)).filter(({ step }) => step === 'tests').map((result) => [result.command_proof?.outcome, result.command_proof?.tree]);
+    assert.deepEqual(proofs, [['passed', tree]]);
+    assert.equal(git(p.repo, 'diff', '--name-only', target, PART_TWO).trim(), 'README.md');
+  });
+});
+
+test('a part on the workflow engine that still sits on part one, prepared again: its tests run on its worktree, without a tests_merge event', TIMEOUT, async () => {
+  const again = async (p: Parts): Promise<string> => {
+    const second = await p.prepare('part one, changed\n');
+    await setPartOne(p, 'ready_for_human_review', second);
+    return second;
+  };
+  await testedOnWorkflow('builds-on-tested-below', { meanwhile: again }, async (tested) => {
+    await testedOnWorktree(tested);
+    assert.deepEqual(await mergesOf(tested.p), []);
+    assert.equal((await tested.p.jobs.read('app', 'T-2'))!.builds_on_commit, tested.target);
+  });
+});
+
+test('a part on the workflow engine whose part one was merged, in a workspace without test_merged: its tests run on its worktree, without a tests_merge event', TIMEOUT, async () => {
+  await testedOnWorkflow('builds-on-tested-unmerged', { testMerged: false, meanwhile: landed(LANDED) }, async (tested) => {
+    await testedOnWorktree(tested);
+    assert.deepEqual(await mergesOf(tested.p), []);
+  });
+});
+
+test('a part on the workflow engine that conflicts with the target after part one was merged: no test runs, and the Fix Conflict, on the target, names only the part\'s own file', TIMEOUT, async () => {
+  const resolved = { write: { 'README.md': 'hello main and part two\n' }, startFile: 'fix-started', waitFile: 'fix-go' };
+  await testedOnWorkflow('builds-on-tested-conflict', { turns: [HELD_TURN, resolved, TEXT_TURN], meanwhile: landed({ ...LANDED, 'README.md': 'hello main\n' }) }, async ({ p, served, target }) => {
+    await until('the turn of the Fix', () => exists(join(p.env.home, 'fix-started')), 60_000);
+    assert.deepEqual(await mergesOf(p), [{ ref: 'origin/main', commit: target, outcome: 'conflict', files: ['README.md'] }]);
+    assert.equal(await p.jobs.readTests('app', 'T-2', 1), undefined);
+    const job = (await p.jobs.read('app', 'T-2'))!;
+    assert.deepEqual([job.state, job.base_commit, rev(job.worktree!, 'HEAD'), git(job.worktree!, 'status', '--porcelain')], ['working', target, target, ' M README.md\n']);
+    assert.match(await readFile(join(job.worktree!, 'README.md'), 'utf8'), new RegExp(`^<<<<<<< ${target}\nhello main\n=======\nhello part two\n>>>>>>> `, 'u'));
+    const fix = (await readFile(join(p.repo, '.software-factory', 'T-2.md'), 'utf8')).split('## Fix 1: Conflict\n')[1]!;
+    assert.ok(fix.includes(`Your worktree now stands on origin/main (${target.slice(0, 12)}) with your change merged in, uncommitted. Git says:\n\n- CONFLICT (content): Merge conflict in README.md\n\n`), fix);
+    assert.doesNotMatch(fix, /part1\.txt/u);
+    await writeFile(join(p.env.home, 'fix-go'), '');
+    await waitFor(served, 'T-2', 'ready_for_human_review', 2);
+    assert.equal((await p.jobs.readTests('app', 'T-2', 2))?.outcome, 'passed');
+    assert.equal(rev(p.repo, `${PART_TWO}~1`), target);
+    assert.equal(git(p.repo, 'diff', '--name-only', target, PART_TWO).trim(), 'README.md');
+    assert.equal(git(p.repo, 'show', `${PART_TWO}:README.md`), 'hello main and part two\n');
+  });
+});
+
+test('a part on the workflow engine whose tests fail on the merge after part one was merged: the Tests Fix starts on the target with only the part\'s own change in the worktree', TIMEOUT, async () => {
+  const mended = { write: { 'mended.txt': 'mended\n' }, startFile: 'fix-started', waitFile: 'fix-go' };
+  // It fails on what the target brought, until the Fix.
+  const command = 'if [ -e landed.txt ] && [ ! -e mended.txt ]; then echo broken; exit 1; fi; echo passed';
+  await testedOnWorkflow('builds-on-tested-failed', { turns: [HELD_TURN, mended, TEXT_TURN], command, meanwhile: landed(LANDED) }, async ({ p, served, target }) => {
+    await until('the turn of the Fix', () => exists(join(p.env.home, 'fix-started')), 60_000);
+    assert.deepEqual(await mergesOf(p), [{ ref: 'origin/main', commit: target, outcome: 'merged' }]);
+    const failed = (await p.jobs.readTests('app', 'T-2', 1))!;
+    assert.deepEqual([failed.outcome, failed.merged_into], ['failed', { ref: 'origin/main', commit: target, base: p.first }]);
+    const job = (await p.jobs.read('app', 'T-2'))!;
+    assert.deepEqual([job.state, job.base_commit, rev(job.worktree!, 'HEAD'), git(job.worktree!, 'status', '--porcelain')], ['working', target, target, ' M README.md\n']);
+    assert.equal(await readFile(join(job.worktree!, 'part1.txt'), 'utf8'), LANDED['part1.txt']);
+    assert.match(await readFile(join(p.repo, '.software-factory', 'T-2.md'), 'utf8'), /^## Fix 1: Tests$/mu);
+    await writeFile(join(p.env.home, 'fix-go'), '');
+    await waitFor(served, 'T-2', 'ready_for_human_review', 2);
+    assert.equal(rev(p.repo, `${PART_TWO}~1`), target);
+    assert.equal(git(p.repo, 'diff', '--name-only', target, PART_TWO).trim(), 'README.md\nmended.txt');
+  });
+});
+
+test('a part on the workflow engine with a Git that does not know the merge base option: tests_merge says failed with the version it needs, and the tests run on its worktree', TIMEOUT, async () => {
+  // A git in front on the PATH of the sf processes that refuses only a merge-tree with the option, as a Git before 2.40.
+  const oldGit = async (env: Env): Promise<void> => {
+    const bin = join(env.home, 'bin');
+    await mkdir(bin);
+    const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const refusal = 'printf "error: unknown option \\`merge-base\'\\nusage: git merge-tree\\n" >&2; exit 129';
+    await writeFile(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *' merge-tree '*' --merge-base='*) ${refusal};; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    env.extra = { ...env.extra, PATH: `${bin}:${processEnv(env).PATH!}` };
+  };
+  await testedOnWorkflow('builds-on-tested-old-git', { beforeStart: oldGit, meanwhile: landed(LANDED) }, async (tested) => {
+    await testedOnWorktree(tested);
+    assert.deepEqual(await mergesOf(tested.p), [{
+      ref: 'origin/main', commit: tested.target, outcome: 'failed', reason: 'git merge-tree --merge-base needs Git 2.40 or later: error: unknown option `merge-base\'',
+    }]);
+  });
+});
+
+test('a part on the workflow engine whose change names a remote for a submodule: no worktree of the merge is made, so nothing is fetched from that remote and the shared Git config stays, and the tests run on its worktree', TIMEOUT, async () => {
+  const turn = { ...HELD_TURN, write: { ...HELD_TURN.write, '.gitmodules': '[submodule "theirs"]\n\tpath = lib\n\turl = ssh://git@remote.invalid/theirs.git\n' } };
+  // The review accepts the sensitive path. An ssh in front on the PATH of the sf processes notes that it was
+  // asked, and reaches nothing.
+  const acceptedWithFakeSsh = async (env: Env): Promise<void> => {
+    await codexScript(env, [{ output: { ...CLEAN_REVIEW.output, accepted_sensitive: ['.gitmodules'] } }]);
+    const bin = join(env.home, 'bin');
+    await mkdir(bin);
+    await writeFile(join(bin, 'ssh'), '#!/bin/sh\necho "$*" >> "$HOME/ssh-asked"\nexit 255\n', { mode: 0o755 });
+    env.extra = { ...env.extra, PATH: `${bin}:${processEnv(env).PATH!}` };
+  };
+  // The target has the submodule's commit, without a .gitmodules: only the part's change says where it is from.
+  const withModule = async (p: Parts): Promise<string> => {
+    git(p.repo, 'update-index', '--add', '--cacheinfo', `160000,${p.first},lib`);
+    return landed(LANDED)(p);
+  };
+  await testedOnWorkflow('builds-on-tested-module', { turns: [turn, TEXT_TURN], beforeStart: acceptedWithFakeSsh, meanwhile: withModule }, async (tested) => {
+    const { p, target } = tested;
+    await testedOnWorktree(tested);
+    assert.deepEqual([await exists(join(p.env.home, 'ssh-asked')), git(p.repo, 'config', '--local', '--list').match(/^submodule\..*/gmu)], [false, null]);
+    assert.deepEqual(await mergesOf(p), [{ ref: 'origin/main', commit: target, outcome: 'failed', reason: 'the change has other submodules than origin/main (.gitmodules)' }]);
+    assert.equal(git(p.repo, 'ls-tree', target, 'lib').split(' ')[0], '160000');
+  });
 });
 
 test('MERGED-8: with test_merged, a part whose part one was merged before its MR preparation runs its tests on its worktree: no tests_merge event, a record without merged_into', TIMEOUT, async () => {

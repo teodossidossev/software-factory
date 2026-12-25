@@ -7,7 +7,7 @@
 // credentials are test/execution-guards.test.ts's (split so that no file runs near run-tests'
 // per-file limit).
 import assert from 'node:assert/strict';
-import { chmod, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
@@ -341,6 +341,58 @@ test('coding rules: a Start, a Restart and the queue\'s own start are refused wi
     const prompt = (await fakeLog(env))[0]!.prompt;
     assert.ok(!prompt.includes('### repository: docs/style.md'));
     assert.ok(!prompt.includes('Not included'));
+  } finally {
+    await stop(served);
+  }
+});
+
+test('coding rules: the budget in the workspace\'s workflow file wins over a higher setting: Start and the queue\'s own start are refused with the file\'s name, sf rules names it too; raised there, with the same sf serve, Restart starts the job; a file that cannot be read is said by sf rules', async () => {
+  const env = await newEnv('exec-rules-file', { SF_RULES_MAX_BYTES: '200' });
+  const repo = await newRepo(env, 'exec-rules-file-repo', false);
+  // The rule files need 106 bytes.
+  await putRules(env, repo);
+  for (const ticket of ['K-6', 'K-7']) {
+    await putTask(env, repo, ticket, `Rules budget ${ticket}`);
+  }
+  await script(env, [{ write: { 'README.md': 'hello budget\n' }, text: 'Report of iteration 1' }]);
+  const overlay = join(env.config, 'workflows', 'app.yaml');
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  const budget = (bytes: number, more = ''): Promise<void> => writeFile(overlay, `schema_version: 1\nextends: classic\nplanning:\n  rules_max_bytes: ${bytes}\n${more}`);
+  await budget(100);
+  const raise = "Raise planning.rules_max_bytes in workflows/app.yaml to at least 106, or list a repository file in the workspace's rules_skip (workspaces.json)";
+  const message = `The rule files of app need 106 bytes and the budget is 100 (planning.rules_max_bytes in workflows/app.yaml). Over the budget: docs/style.md (30 bytes). ${raise} to leave it out on purpose. Fix it, then sf restart the ticket.`;
+  const served = await serve(env);
+  try {
+    assert.deepEqual(await refused(served, 'start', { workspace: 'app', ticket: 'K-6' }), { code: 'rules_over_budget', message });
+    const restarted = await runCli(env, ['restart', 'app', 'K-6']);
+    assert.deepEqual([restarted.code, restarted.stderr], [1, `sf: ${message}\n`]);
+    // The queue's own start.
+    await readyCheck(env, repo, 'K-7');
+    assert.equal((await runCli(env, ['queue', 'add', 'app', 'K-7'])).code, 0);
+    const queue = new QueueStore(env.state, 3);
+    for (const deadline = Date.now() + 20_000; (await queue.read()).errors.length < 1;) {
+      assert.ok(Date.now() < deadline, 'the queue did not record the refused start');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok((await runCli(env, ['queue', 'list'])).stdout.endsWith(`start failed:\n  app/K-7  rules_over_budget: ${message}\n`));
+    // sf rules: the file's budget and its name.
+    const listed = await runCli(env, ['rules', 'app']);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.match(listed.stdout, /^Rules for app at [0-9a-f]{40} \(budget 100 bytes\):\n/);
+    assert.ok(listed.stdout.endsWith(`A Start would be refused (rules_over_budget): the rule files need 106 bytes. ${raise}.\n`), listed.stdout);
+
+    // A file that cannot be read.
+    await budget(16_777_217);
+    const broken = await runCli(env, ['rules', 'app']);
+    assert.deepEqual([broken.code, broken.stdout, broken.stderr], [1, '', 'sf: The plan check settings of app cannot be read: workflows/app.yaml:4:3: planning.rules_max_bytes: Must be at most 16777216.\n']);
+
+    // Raised in the file, with the same sf serve. The plan revision on without its rounds anywhere stops a plan check, not a Start.
+    await budget(106, '  plan_revision: {enabled: true}\n');
+    const again = await runCli(env, ['restart', 'app', 'K-6']);
+    assert.equal(again.code, 0, again.stderr);
+    await waitFor(served, 'K-6', 'awaiting_review', 1);
+    const list = JSON.parse(await readFile(join(env.state, 'jobs', 'app', 'K-6', 'rules.json'), 'utf8'));
+    assert.deepEqual([Object.keys(list), list.max_bytes, list.left_out], [['commit', 'max_bytes', 'files', 'left_out', 'skipped'], 106, []]);
   } finally {
     await stop(served);
   }

@@ -1010,6 +1010,11 @@
         "planning": {
           "type": "object",
           "properties": {
+            "rules_max_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777216
+            },
             "task_check": {
               "type": "object",
               "properties": {
@@ -1040,6 +1045,11 @@
                         "xhigh",
                         "max"
                       ]
+                    },
+                    "max_turns": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 100000
                     },
                     "skills": {
                       "type": "array",

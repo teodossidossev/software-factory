@@ -153,14 +153,17 @@ function details(page: Page, key: string): Record<string, string> {
 }
 
 // Each planning value a settings file can set: its stage and field, the value of the shared file and
-// the workspace's, and its row in the details with the words of each.
-const VALUES: Array<{ stage: string; field: string[]; shared: unknown; own: unknown; row: string; words: [string, string] }> = [
+// the workspace's, and its row in the details with the words of each. top: the file has it directly
+// under planning, though the answer and the page have it at the stage.
+const VALUES: Array<{ stage: string; field: string[]; shared: unknown; own: unknown; row: string; words: [string, string]; top?: true }> = [
   { stage: 'task_check', field: ['enabled'], shared: false, own: true, row: 'Automatic checks in this workspace', words: ['off', 'on'] },
   { stage: 'task_check', field: ['executor'], shared: 'codex', own: 'claude', row: 'Who checks', words: ['Codex alone', 'Claude alone'] },
   { stage: 'task_check', field: ['claude', 'model'], shared: 'claude-common', own: 'claude-own', row: 'Claude model', words: ['claude-common', 'claude-own'] },
   { stage: 'task_check', field: ['claude', 'effort'], shared: 'medium', own: 'low', row: 'Claude effort', words: ['medium', 'low'] },
   { stage: 'task_check', field: ['codex', 'model'], shared: 'gpt-common', own: 'gpt-own', row: 'Codex model', words: ['gpt-common', 'gpt-own'] },
   { stage: 'task_check', field: ['codex', 'effort'], shared: 'medium', own: 'low', row: 'Codex effort', words: ['medium', 'low'] },
+  { stage: 'task_check', field: ['claude', 'max_turns'], shared: 40, own: 90, row: 'Claude turn limit', words: ['40', '90'] },
+  { stage: 'task_check', field: ['rules_max_bytes'], shared: 200_000, own: 300_000, row: 'Rules budget (plan check and Start)', words: ['200,000 bytes', '300,000 bytes'], top: true },
   { stage: 'plan_revision', field: ['enabled'], shared: true, own: false, row: 'Revision in this workspace', words: ['on', 'off'] },
   { stage: 'plan_revision', field: ['executor'], shared: 'codex', own: 'codex', row: 'Who revises', words: ['codex', 'codex'] },
   { stage: 'plan_revision', field: ['rounds'], shared: 4, own: 2, row: 'Rounds', words: ['4', '2'] },
@@ -175,9 +178,9 @@ const nameOf = ({ stage, field }: (typeof VALUES)[number]): string => [stage, ..
 
 // The planning block of a settings file with these values.
 function planning(values: typeof VALUES, of: 'shared' | 'own'): Body {
-  const block: Record<string, Record<string, unknown>> = {};
+  const block: Record<string, unknown> = {};
   for (const value of values) {
-    const stage = block[value.stage] ??= {};
+    const stage = value.top === true ? block : (block[value.stage] ??= {}) as Record<string, unknown>;
     const [first, second] = value.field as [string, string?];
     if (second === undefined) {
       stage[first] = value[of];
@@ -2246,7 +2249,7 @@ test('the planning\'s skills: a row for each checker, the revision and the plann
     // The rows come after the policy's, before the rules; the setting of the role's file has no row.
     select(plain, 'plan:task_check');
     const names = Object.keys(rows(plain));
-    assert.deepEqual(names.slice(names.indexOf('Codex effort'), names.indexOf('Codex effort') + 3), ['Codex effort', 'Claude skills', 'Codex skills']);
+    assert.deepEqual(names.slice(names.indexOf('Codex effort'), names.indexOf('Codex effort') + 4), ['Codex effort', 'Rules budget (plan check and Start)', 'Claude skills', 'Codex skills']);
     assert.equal(details(plain, 'plan:planner_session')['planner skills (skill-roles.json)'], undefined);
 
     const common = file('classic', skillLists(['tdd'], ['grilling', 'tdd'], ['tdd'], ['prototype']));

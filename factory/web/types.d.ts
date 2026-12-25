@@ -1703,14 +1703,16 @@ interface WorkflowViewPolicyValue {
   setting: string | null;
 }
 
-// The plan check's policy: src/dashboard-workflow.ts WorkflowViewCheckPolicy.
+// The plan check's policy: src/dashboard-workflow.ts WorkflowViewCheckPolicy; an older answer has no
+// Claude turns and no budget of rule files (each a number as its text).
 interface WorkflowViewCheckPolicy {
   enabled: WorkflowViewPolicyValue;
   automatic: WorkflowViewPolicyValue;
   executor: WorkflowViewPolicyValue;
   codex_beside: WorkflowViewPolicyValue | null;
-  claude: { model: WorkflowViewPolicyValue; effort: WorkflowViewPolicyValue };
+  claude: { model: WorkflowViewPolicyValue; effort: WorkflowViewPolicyValue; max_turns?: WorkflowViewPolicyValue };
   codex: { model: WorkflowViewPolicyValue; effort: WorkflowViewPolicyValue };
+  rules_max_bytes?: WorkflowViewPolicyValue;
 }
 
 // The template's planning: src/dashboard-workflow.ts WorkflowViewPlanning.

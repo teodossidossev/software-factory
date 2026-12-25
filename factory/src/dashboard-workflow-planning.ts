@@ -23,8 +23,9 @@ type StatedIn = (...field: string[]) => WorkflowViewFile;
 
 // The plan check's policy of the task_check stage for the workspace: each field a settings file states
 // (from that file; a model through modelOrNull, an effort through plainOrNull), else inherited from its
-// setting when the environment sets it, or its default.
-function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings, statedIn: StatedIn): WorkflowViewCheckPolicy {
+// setting when the environment sets it, or its default. budget: the budget of rule files that the
+// planning states, with its file; undefined when it states none.
+function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings, statedIn: StatedIn, budget: { bytes: number; from: WorkflowViewFile } | undefined): WorkflowViewCheckPolicy {
   const stated = (value: string, ...field: string[]): WorkflowViewPolicyValue => ({ value, from: statedIn(...field), setting: null });
   const inherited = (setting: string, value: string | null | undefined, set: boolean): WorkflowViewPolicyValue => ({ value: value ?? null, from: set ? 'setting' : 'default', setting });
   const switchOf = (setting: string, value: { value: string; set: boolean }): WorkflowViewPolicyValue => inherited(setting, value.value, value.set);
@@ -36,6 +37,7 @@ function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings
     const own = stage[provider]?.effort;
     return own !== undefined ? stated(plainOrNull(own)!, provider, 'effort') : inherited(setting, plainOrNull(value), set);
   };
+  const turns = stage.claude?.max_turns;
   return {
     enabled: stage.enabled !== undefined ? stated(stage.enabled ? 'on' : 'off', 'enabled') : { value: 'on', from: 'default', setting: null },
     automatic: switchOf('SF_TASK_CHECK_AUTO', { value: settings.automatic.value ? 'on' : 'off', set: settings.automatic.set }),
@@ -44,11 +46,13 @@ function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings
     claude: {
       model: model('claude', 'SF_REVIEW_MODEL', settings.reviewModel),
       effort: effort('claude', 'SF_REVIEW_EFFORT', settings.reviewEffort.value, settings.reviewEffort.set),
+      max_turns: turns !== undefined ? stated(String(turns), 'claude', 'max_turns') : inherited('SF_TASK_CHECK_MAX_TURNS', String(settings.maxTurns.value), settings.maxTurns.set),
     },
     codex: {
       model: model('codex', 'SF_CODEX_MODEL', settings.codexModel),
       effort: effort('codex', 'SF_CODEX_EFFORT', settings.codexEffort, settings.codexEffort !== undefined),
     },
+    rules_max_bytes: budget !== undefined ? { value: String(budget.bytes), from: budget.from, setting: null } : inherited('SF_RULES_MAX_BYTES', String(settings.rulesMaxBytes.value), settings.rulesMaxBytes.set),
   };
 }
 
@@ -62,7 +66,7 @@ export function declaredPolicy(planning: Planning | undefined): Definition | und
   }
   const provider = (fields: EffectivePlanningStage['claude']): Definition | undefined => (fields === undefined ? undefined : {
     ...(fields.model !== undefined ? { model: modelOrNull(fields.model) } : {}), ...(fields.effort !== undefined ? { effort: plainOrNull(fields.effort) } : {}),
-    ...(fields.skills !== undefined ? { skills: [...fields.skills] } : {}),
+    ...(fields.max_turns !== undefined ? { max_turns: fields.max_turns } : {}), ...(fields.skills !== undefined ? { skills: [...fields.skills] } : {}),
   });
   const fields: Array<[string, unknown]> = [['enabled', stage.enabled], ['executor', stage.executor], ['claude', provider(stage.claude)], ['codex', provider(stage.codex)]];
   const declared = fields.filter(([, value]) => value !== undefined);
@@ -70,9 +74,13 @@ export function declaredPolicy(planning: Planning | undefined): Definition | und
 }
 
 // The plan check's policy fields a workspace overlay may set (planning.task_check), each provider's
-// model, effort and skills apart.
-const TASK_CHECK_PATHS: readonly string[] = TASK_CHECK_POLICY_FIELDS.flatMap((field) => (field === 'claude' || field === 'codex' ? [`${field}.model`, `${field}.effort`, `${field}.skills`] : [field]))
-  .map((field) => `planning.${TASK_CHECK_STAGE}.${field}`);
+// model, effort and skills and Claude's turns apart, and the budget of rule files, which stands on the
+// planning itself.
+const TASK_CHECK_PATHS: readonly string[] = [
+  ...TASK_CHECK_POLICY_FIELDS.flatMap((field) => (field === 'claude' ? ['claude.model', 'claude.effort', 'claude.max_turns', 'claude.skills'] : field === 'codex' ? ['codex.model', 'codex.effort', 'codex.skills'] : [field]))
+    .map((field) => `planning.${TASK_CHECK_STAGE}.${field}`),
+  'planning.rules_max_bytes',
+];
 const PLAN_REVISION_PATHS = PLAN_REVISION_POLICY_FIELDS.map((field) => `planning.${PLAN_REVISION_STAGE}.${field}`);
 const APPROVAL_PATHS = APPROVAL_POLICY_FIELDS.map((field) => `planning.${APPROVAL_STAGE}.${field}`);
 const REQUEST_PATHS = REQUEST_POLICY_FIELDS.map((field) => `planning.${REQUEST_STAGE}.${field}`);
@@ -151,7 +159,10 @@ function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry, 
 export function planningOf(
   planning: Planning, entry: WorkspaceEntry, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null, roles: RoleSkills, sharedSkills?: readonly string[],
 ): WorkflowViewPlanning {
-  const statedAt = (index: number): StatedIn => (...field) => (fileOf(['planning', 'stages', index, ...field]) === 'shared' ? 'shared' : 'overlay');
+  const statingFile = (...path: Path): WorkflowViewFile => (fileOf(['planning', ...path]) === 'shared' ? 'shared' : 'overlay');
+  const statedAt = (index: number): StatedIn => (...field) => statingFile('stages', index, ...field);
+  const bytes = planning.rules_max_bytes;
+  const budget = bytes === undefined ? undefined : { bytes, from: statingFile('rules_max_bytes') };
   const revisionAt = planning.stages.findIndex((stage) => stage.id === PLAN_REVISION_STAGE);
   const revision = revisionAt < 0 ? undefined : revisionPolicyOf(planning.stages[revisionAt]!, entry, settings, statedAt(revisionAt));
   const loopOf = (loop: NonNullable<EffectivePlanningStage['loop']>): NonNullable<WorkflowViewPlanningStage['loop']> => {
@@ -173,7 +184,7 @@ export function planningOf(
       settings: (stage.settings ?? []).filter(({ name }) => name !== PLANNER_SKILLS_SETTING).map(({ name, readers }) => ({ name, readers: [...readers] })),
       records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
       loop: stage.loop === undefined ? null : loopOf(stage.loop),
-      policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings, statedAt(index)) : null,
+      policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings, statedAt(index), budget) : null,
       overlay_paths: Object.hasOwn(OVERLAY_PATHS, stage.id) ? [...OVERLAY_PATHS[stage.id]!] : [],
       revision_policy: stage.id === PLAN_REVISION_STAGE ? revision! : null,
       approval_mode: stage.id === APPROVAL_STAGE ? choice(index, 'mode', DEFAULT_APPROVAL_MODE) : null,

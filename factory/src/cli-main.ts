@@ -82,6 +82,7 @@ import { createQueueResourceCheck, freeSpace } from './machine-resources.js';
 import { liveOwner } from './pid-lock.js';
 import { readClassicProof } from './classic-proof.js';
 import { type CheckRecord, checkerWords, CheckStore, checkLines, checkSettings, codexSettings, commitCheck, drainCheckAttempts, gateReader, manualCheckSettings, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
+import { rulesBudget } from './task-check-settings.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
 import { readOnlyPlanCheck } from './plan-revision-admission.js';
 import { queuePlanApproval as principlesQueueApproval } from './workflow-principles.js';
@@ -695,7 +696,6 @@ async function rules(args: string[]): Promise<void> {
   }
   const name = checkName(args[0]);
   const ticket = args.length === 2 ? checkJob(args, 'rules')[1] : undefined;
-  const maxBytes = rulesMaxBytes();
   const workspace = await resolveWorkspace(name);
   const checkout = workspace.workCheckout;
   let commit: string;
@@ -725,8 +725,9 @@ async function rules(args: string[]): Promise<void> {
     }
     commit = (await resolveTarget(checkout, base)).commit;
   }
-  const { list } = await collectRules(checkout, commit, { workspace: name, skip: workspace.rulesSkip ?? [], configDir: configDir(), maxBytes });
-  console.log([...rulesLines(name, list), ...overBudgetLines(list)].join('\n'));
+  const budget = await rulesBudget(name, configDir(), rulesMaxBytes());
+  const { list } = await collectRules(checkout, commit, { workspace: name, skip: workspace.rulesSkip ?? [], configDir: configDir(), ...budget });
+  console.log([...rulesLines(name, list), ...overBudgetLines(list, budget.file)].join('\n'));
 }
 
 // sf check-task <workspace> <ticket>: one Task check in this process, without sf serve;

@@ -216,14 +216,16 @@ export type WorkflowViewPolicyValue = { value: string | null; from: WorkflowView
 // The plan check's policy: whether the workspace's automatic checks run (enabled) and the machine's
 // switch (automatic, SF_TASK_CHECK_AUTO); who checks (executor: claude, codex, both, or default for
 // the default rule, with codex_beside, SF_TASK_CHECK_CODEX, which that rule reads); each provider's
-// model and effort.
+// model and effort, and Claude's turns; the budget of rule files, which a Start goes by too. A number
+// goes as its text.
 export type WorkflowViewCheckPolicy = {
   enabled: WorkflowViewPolicyValue;
   automatic: WorkflowViewPolicyValue;
   executor: WorkflowViewPolicyValue;
   codex_beside: WorkflowViewPolicyValue | null;
-  claude: { model: WorkflowViewPolicyValue; effort: WorkflowViewPolicyValue };
+  claude: { model: WorkflowViewPolicyValue; effort: WorkflowViewPolicyValue; max_turns: WorkflowViewPolicyValue };
   codex: { model: WorkflowViewPolicyValue; effort: WorkflowViewPolicyValue };
+  rules_max_bytes: WorkflowViewPolicyValue;
 };
 
 // The settings the plan check inherits, as sf serve loaded them (workflowCheckSettings): each value
@@ -235,21 +237,24 @@ export type WorkflowCheckSettings = {
   reviewEffort: { value: string; set: boolean };
   codexModel: string | undefined;
   codexEffort: string | undefined;
+  maxTurns: { value: number; set: boolean };
+  rulesMaxBytes: { value: number; set: boolean };
 };
 
 // The parts of sf serve's Config the projection reads: the settings' values and their sources.
 export type WorkflowViewConfig = Pick<Config,
   | 'model' | 'maxTurns' | 'turnLimitContinues' | 'fixSession' | 'maxIterations' | 'reviewModel' | 'reviewEffort' | 'reviewMaxTurns' | 'codexModel' | 'codexEffort'
   | 'gateTimeoutMs' | 'gateMaxTokens' | 'gateMaxRounds' | 'testTimeoutMs' | 'testLane' | 'e2eTimeoutMs' | 'handoff' | 'taskCheckAuto' | 'taskCheckMaxTurns'
-  | 'taskCheckCodex' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'sources'> & Partial<Pick<Config, 'stateDir'>>;
+  | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'sources'> & Partial<Pick<Config, 'stateDir'>>;
 
 // The plan check's inherited settings of sf serve's Config, with Config.sources telling a value the
 // environment sets from a default one (without sources, each counts as a default).
-export function workflowCheckSettings(config: Pick<Config, 'taskCheckAuto' | 'taskCheckCodex' | 'reviewModel' | 'reviewEffort' | 'codexModel' | 'codexEffort' | 'sources'>): WorkflowCheckSettings {
+export function workflowCheckSettings(config: Pick<Config, 'taskCheckAuto' | 'taskCheckCodex' | 'reviewModel' | 'reviewEffort' | 'codexModel' | 'codexEffort' | 'taskCheckMaxTurns' | 'rulesMaxBytes' | 'sources'>): WorkflowCheckSettings {
   const set = (name: SourcedSetting): boolean => config.sources?.[name] === 'environment';
   return {
     automatic: { value: config.taskCheckAuto, set: set('SF_TASK_CHECK_AUTO') }, codexBeside: { value: config.taskCheckCodex ?? 'off', set: set('SF_TASK_CHECK_CODEX') },
     reviewModel: config.reviewModel, reviewEffort: { value: config.reviewEffort ?? 'high', set: set('SF_REVIEW_EFFORT') }, codexModel: config.codexModel, codexEffort: config.codexEffort,
+    maxTurns: { value: config.taskCheckMaxTurns, set: set('SF_TASK_CHECK_MAX_TURNS') }, rulesMaxBytes: { value: config.rulesMaxBytes, set: set('SF_RULES_MAX_BYTES') },
   };
 }
 
@@ -529,6 +534,7 @@ const CONFIG_VALUES: Readonly<Record<SourcedSetting, ((config: WorkflowViewConfi
   SF_TASK_CHECK_AUTO: (config) => (config.taskCheckAuto ? 'on' : 'off'),
   SF_TASK_CHECK_MAX_TURNS: (config) => config.taskCheckMaxTurns,
   SF_TASK_CHECK_CODEX: (config) => config.taskCheckCodex ?? 'off',
+  SF_RULES_MAX_BYTES: (config) => config.rulesMaxBytes,
   SF_PLANNING_DIR: PRESENCE,
   SF_MAX_JOBS: (config) => config.maxJobs,
   SF_QUEUE_MAX_LOAD: (config) => config.queueMaxLoad ?? defaultQueueMaxLoad(),
@@ -611,7 +617,7 @@ function nodeDefinition(value: Node): Definition {
   return { id: value.id, kind: value.kind, ...(value.kind === 'parallel' ? { join: value.join } : {}), children: value.children.map(nodeDefinition) };
 }
 
-// The Definition pane's document: the limits, the plan check's declared policy, the plan
+// The Definition pane's document: the limits, the declared budget of rule files (planning.rules_max_bytes), the plan check's declared policy, the plan
 // revision's declared patch, the plan approval's declared mode, the plan source and the planner's declared skills (declaredPolicy, declaredRevision, declaredPlanner,
 // as planning.task_check, planning.plan_revision, planning.approval, planning.request and planning.planner_session, when a settings file sets them), the flow (stepDefinition), the transitions, and
 // the bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
@@ -620,7 +626,7 @@ function definition(workflow: Template, edges: WorkflowViewTransition[], shownLi
   const approvalMode = workflow.planning?.stages.find((stage) => stage.id === APPROVAL_STAGE)?.mode;
   const source = workflow.planning?.stages.find((stage) => stage.id === REQUEST_STAGE)?.planning_source;
   const declared = Object.entries({
-    [TASK_CHECK_STAGE]: declaredPolicy(workflow.planning), [PLAN_REVISION_STAGE]: declaredRevision(workflow.planning), [APPROVAL_STAGE]: approvalMode === undefined ? undefined : { mode: approvalMode },
+    rules_max_bytes: workflow.planning?.rules_max_bytes, [TASK_CHECK_STAGE]: declaredPolicy(workflow.planning), [PLAN_REVISION_STAGE]: declaredRevision(workflow.planning), [APPROVAL_STAGE]: approvalMode === undefined ? undefined : { mode: approvalMode },
     [REQUEST_STAGE]: source === undefined ? undefined : { planning_source: source }, [PLANNER_SESSION_STAGE]: declaredPlanner(workflow.planning),
   }).filter(([, value]) => value !== undefined);
   return {

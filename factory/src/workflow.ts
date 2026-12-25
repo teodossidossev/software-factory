@@ -24,8 +24,10 @@
 // to null), and its preview only on the template's builtin handover step, as the template declares
 // it before the overlay changes anything; each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
-// once by the inserts anchored on it; planning.task_check sets the plan check's policy on the
-// template's task_check planning stage, field by field (a provider's model, effort and skills each),
+// once by the inserts anchored on it; planning.rules_max_bytes sets the budget of rule files on the
+// template's planning; planning.task_check sets the plan check's policy on the
+// template's task_check planning stage, field by field (a provider's model, effort and skills each,
+// and Claude's max_turns),
 // planning.plan_revision the plan revision's patch on its plan_revision stage, field by field,
 // planning.approval the plan approval's mode on its approval stage (required is refused for the
 // factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory), planning.request
@@ -322,9 +324,20 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       record(root.bindings[map]!, name, entry, ['bindings', map, name]);
     }
   }
+  // The budget of rule files onto the template's planning, which no stage of it has.
+  const rulesBytes = value.planning?.rules_max_bytes;
+  if (rulesBytes !== undefined) {
+    const at: Path = ['planning', 'rules_max_bytes'];
+    if (root.planning === undefined) {
+      problems.push(diagnostic({ source: overlay, path: at }, 'The template has no planning section.'));
+    } else {
+      record(root.planning, 'rules_max_bytes', rulesBytes, at);
+    }
+  }
   // The plan check's policy onto the template's task_check stage, by stage ID: enabled and executor
-  // each, a provider's model, effort and skills each on its own (an omitted one stays the template's,
-  // which declares none), each cited at its overlay field; no such stage is refused at planning.task_check.
+  // each, a provider's model, effort and skills and Claude's max_turns each on its own (an omitted one
+  // stays the template's, which declares none), each cited at its overlay field; no such stage is
+  // refused at planning.task_check.
   const policy = value.planning?.task_check;
   if (policy !== undefined) {
     const stage = root.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
@@ -345,10 +358,8 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
         if (stage[name] === undefined) {
           record(stage, name, {}, at(name));
         }
-        for (const key of ['model', 'effort', 'skills'] as const) {
-          if (fields[key] !== undefined) {
-            record(stage[name]!, key, fields[key], at(name, key));
-          }
+        for (const [key, item] of Object.entries(fields)) { // the schema's fields of this provider alone
+          record(stage[name]!, key, item, at(name, key));
         }
       }
     }

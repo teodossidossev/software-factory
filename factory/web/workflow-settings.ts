@@ -408,8 +408,11 @@ function wpPolicyText(item: WorkflowViewPolicyValue, unset: string, words: (valu
 
 // The plan check's settings for the selected workspace, each with its value and where it comes from;
 // "Codex beside Claude" only while the default rule decides who checks; a model and an effort
-// without a value of their own by wpUnsetText.
-function wpPolicyRows(policy: WorkflowViewCheckPolicy): Array<[string, string]> {
+// without a value of their own by wpUnsetText. Claude's turns bring their own place in the workspace's
+// file, as they are none of the values of the rail and the form (wpStageValues, wpStageChosen); the budget
+// of rule files has none, since it counts for a Start whoever checks. An older answer has neither.
+function wpPolicyRows(policy: WorkflowViewCheckPolicy): WfSettingRow[] {
+  const { claude: { max_turns: turns }, rules_max_bytes: budget } = policy;
   const agent = (codex: boolean, field: WpField): string => {
     const item = policy[codex ? 'codex' : 'claude'][field];
     return item.value === null && item.from === 'default' ? wpUnsetText(codex, field, item.setting) : wpPolicyText(item, '', (value) => wpFieldWords(field, value));
@@ -418,11 +421,13 @@ function wpPolicyRows(policy: WorkflowViewCheckPolicy): Array<[string, string]> 
     ['Automatic checks in this workspace', wpPolicyText(policy.enabled, 'on')],
     ['Automatic checks on this machine', wpPolicyText(policy.automatic, 'on')],
     ['Who checks', wpPolicyText(policy.executor, WP_EXECUTORS.default!, (value) => WP_EXECUTORS[value] ?? value)],
-    ...(policy.codex_beside === null ? [] : [['Codex beside Claude', wpPolicyText(policy.codex_beside, 'off')] as [string, string]]),
+    ...(policy.codex_beside === null ? [] : [['Codex beside Claude', wpPolicyText(policy.codex_beside, 'off')] as WfSettingRow]),
     ['Claude model', agent(false, 'model')],
     ['Claude effort', agent(false, 'effort')],
+    ...(turns === undefined ? [] : [['Claude turn limit', wpPolicyText(turns, ''), 'planning.task_check.claude.max_turns'] as WfSettingRow]),
     ['Codex model', agent(true, 'model')],
     ['Codex effort', agent(true, 'effort')],
+    ...(budget === undefined ? [] : [['Rules budget (plan check and Start)', wpPolicyText(budget, '', (value) => `${Number(value).toLocaleString('en-US')} bytes`)] as WfSettingRow]),
   ];
 }
 
@@ -468,9 +473,9 @@ const WF_STAGE_SETTINGS: Readonly<Record<string, string>> = { 'plan_revision.rou
 // reads it; the plan revision's without its policy "off in this workspace"; the plan approval's mode
 // and the plan source, each with its source.
 function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): WfSettingRow[] {
-  // A policy's rows have the names of its values, each once.
+  // A policy's rows have the names of its values, each once; a row may bring its place itself.
   const places = new Map([...wpStageChosen(stage), ...wpStageValues(stage)].map(([at, { label }]) => [label, at]));
-  const placed = (policy: Array<[string, string]>): WfSettingRow[] => policy.map(([name, text]) => [name, text, places.get(name)]);
+  const placed = (policy: readonly WfSettingRow[]): WfSettingRow[] => policy.map(([name, text, at]) => [name, text, at ?? places.get(name)]);
   const rows: WfSettingRow[] = [
     ...(stage.policy === null ? [] : placed(wpPolicyRows(stage.policy))), ...(stage.revision_policy === null ? [] : placed(wpRevisionRows(stage.revision_policy))),
     ...wfStageSkills(stage), ...(stage.policy === null ? [] : wfCheckRules(stage, shown)),
@@ -483,6 +488,10 @@ function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): WfSe
   }
   for (const setting of stage.settings) {
     if (stage.policy !== null && (WF_POLICY_SETTINGS.has(setting.name) || setting.name.startsWith('check:'))) {
+      continue;
+    }
+    // The row of Claude's turns says it, but for an older answer, which has no such row.
+    if (setting.name === 'SF_TASK_CHECK_MAX_TURNS' && stage.policy?.claude.max_turns !== undefined) {
       continue;
     }
     if (stage.revision_policy !== null && Object.hasOwn(WF_STAGE_SETTINGS, setting.name)) {

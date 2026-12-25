@@ -72,6 +72,10 @@ export interface RulesOptions {
   skip: readonly string[];
   configDir: string;
   maxBytes: number;
+  // The workspace's settings file that states maxBytes (planning.rules_max_bytes in
+  // workflows/<workspace>.yaml or workflows/_shared.yaml), which a refused Start names; absent:
+  // SF_RULES_MAX_BYTES gives it.
+  file?: string;
 }
 
 // The link targets of a Markdown text, in order: inline links `[text](target)` and reference links
@@ -355,27 +359,32 @@ function overBudget(list: RulesList): { files: Array<{ path: string; bytes: numb
   return { files, needed };
 }
 
+// Where the budget is set, for the two texts that say to raise it: its field in the settings file
+// that states it (RulesOptions.file), else the setting.
+const budgetPlace = (file: string | undefined): string => (file === undefined ? 'SF_RULES_MAX_BYTES' : `planning.rules_max_bytes in ${file}`);
+
 // The rules for a Start: collectRules' result when every file fits the budget whole; else a
-// rules_over_budget error that names the files over the budget, the budget, the bytes needed and
-// the two ways on. rules_skip leaves a repository file out on purpose, without a refusal.
+// rules_over_budget error that names the files over the budget, the budget with its place, the bytes
+// needed and the two ways on. rules_skip leaves a repository file out on purpose, without a refusal.
 export async function collectStartRules(repo: string, commit: string, options: RulesOptions): Promise<CollectedRules> {
   const collected = await collectRules(repo, commit, options);
   const { files, needed } = overBudget(collected.list);
   if (files.length > 0) {
     const named = files.map((file) => `${file.path} (${file.bytes} bytes)`).join(', ');
-    throw new FactoryError('rules_over_budget', `The rule files of ${options.workspace} need ${needed} bytes and the budget is ${collected.list.max_bytes} (SF_RULES_MAX_BYTES). Over the budget: ${named}. Raise SF_RULES_MAX_BYTES to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json) to leave it out on purpose.`);
+    const place = budgetPlace(options.file);
+    throw new FactoryError('rules_over_budget', `The rule files of ${options.workspace} need ${needed} bytes and the budget is ${collected.list.max_bytes} (${place}). Over the budget: ${named}. Raise ${place} to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json) to leave it out on purpose.`);
   }
   return collected;
 }
 
 // sf rules' last line for a list a Start would refuse (rules_over_budget), with the bytes needed;
-// none when every file fits.
-export function overBudgetLines(list: RulesList): string[] {
+// none when every file fits. file: the settings file that states the budget, as RulesOptions.file.
+export function overBudgetLines(list: RulesList, file?: string): string[] {
   const { files, needed } = overBudget(list);
   if (files.length === 0) {
     return [];
   }
-  return [`A Start would be refused (rules_over_budget): the rule files need ${needed} bytes. Raise SF_RULES_MAX_BYTES to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json).`];
+  return [`A Start would be refused (rules_over_budget): the rule files need ${needed} bytes. Raise ${budgetPlace(file)} to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json).`];
 }
 
 // The job's copies (rules.md, rules.json in its directory), written once at Start.

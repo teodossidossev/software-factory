@@ -4,8 +4,9 @@
 // command runs on the merge, while it waits for the test lane, while the MR text turn runs, while the
 // last review runs and while the evidence check runs: nothing of it runs on, the cut step has no result,
 // and Resume goes on at that step, but is refused while the worktree is on another branch, holds a
-// rebase in progress or unmerged files. The Pause is refused while the commit is made, on the classic engine and for a pinned run; a commit begun as the runner
-// stops hands the job to the user. A Resume whose recovery stops the job answers with that stop.
+// rebase in progress or unmerged files. The Pause is refused while the commit is made; a commit begun
+// as the runner stops hands the job to the user. A Resume whose recovery stops the job answers with that
+// stop.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -44,7 +45,7 @@ interface World {
 // moved after the job started), its job T-1 past the first iteration and into MR preparation. blocked:
 // the command waits for go(). turns: the Claude Code turns after the first. lastReview: the workspace
 // has a last_review_skill.
-async function preparing(name: string, options: { engine?: 'workflow' | 'classic'; blocked?: boolean; lastReview?: boolean;turns?: unknown[]; extra?: Record<string, string>; beforeStart?: (env: Env) => Promise<void> } = {}): Promise<World> {
+async function preparing(name: string, options: { blocked?: boolean; lastReview?: boolean; turns?: unknown[]; extra?: Record<string, string>; beforeStart?: (env: Env) => Promise<void> } = {}): Promise<World> {
   const env = await newEnv(name, { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', ...options.extra });
   const repo = await newRepo(env, `${name}-repo`, true);
   const runs = join(temp, `${name}-runs`);
@@ -59,12 +60,10 @@ async function preparing(name: string, options: { engine?: 'workflow' | 'classic
     await writeFile(join(skill, 'SKILL.md'), '---\nname: last-review\ndescription: Reads a change.\n---\nRead every changed line.\n');
   }
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: command, test_merged: true, ...(options.lastReview === true ? { last_review_skill: skill } : {}) } } }, env.config);
-  if (options.engine !== 'classic') {
-    const engines = join(env.state, 'workspace-engines');
-    await mkdir(engines, { recursive: true, mode: 0o700 });
-    const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-    await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
-  }
+  const engines = join(env.state, 'workspace-engines');
+  await mkdir(engines, { recursive: true, mode: 0o700 });
+  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   await putTask(env, repo, T, 'Prepared');
   await script(env, [{ waitFile: 'moved', write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, ...(options.turns ?? [mrTurn(T)])]);
   await codexScript(env, [{ output: GATE_CLEAN }]);
@@ -82,7 +81,7 @@ async function preparing(name: string, options: { engine?: 'workflow' | 'classic
     git(pusher, 'commit', '-q', '-m', 'chore: moved');
     git(pusher, 'push', '-q', 'origin', 'main');
     await writeFile(join(env.home, 'moved'), '');
-    assert.equal((await jobs.read('app', T))!.engine ?? 'classic', options.engine ?? 'workflow');
+    assert.equal((await jobs.read('app', T))!.engine, 'workflow');
     return { env, repo, jobs, served, runs, go };
   } catch (error) {
     await stop(served);
@@ -444,31 +443,6 @@ test('Pause while the commit is made is refused and changes nothing; a commit th
   const stopped = await job(w);
   assert.deepEqual([stops, stopped.state, stopped.error?.code, stopped.paused], [1, 'needs_human', 'mr_interrupted', undefined]);
   assert.equal(git(w.repo, 'ls-remote', 'origin', `refs/heads/${BRANCH}`), '');
-});
-
-test('Pause of an MR preparation is refused, and the job goes on, on the classic engine and for a workflow run pinned to it', async () => {
-  const w = await preparing('pause-prep-classic', { engine: 'classic', blocked: true });
-  const pinned = await preparing('pause-prep-pinned', { blocked: true });
-  try {
-    for (const each of [w, pinned]) {
-      await until('the test command to run', async () => (await runCount(each)) === 1);
-    }
-    await pinned.jobs.write({ ...(await job(pinned)), workflow_superseded: 'command' });
-    for (const each of [w, pinned]) {
-      const before = await readFile(join(jobDir(each.env, T), 'job.json'), 'utf8');
-      const refusal = await runCli(each.env, ['pause', 'app', T]);
-      assert.deepEqual([refusal.code, refusal.stderr.trim()], [1, REFUSED]);
-      assert.equal(await readFile(join(jobDir(each.env, T), 'job.json'), 'utf8'), before);
-      assert.equal((await naming(each.go)).length > 0, true, 'the test command runs on');
-    }
-    await writeFile(w.go, '');
-    await ready(w);
-  } finally {
-    await writeFile(w.go, '');
-    await writeFile(pinned.go, '');
-    await stop(w.served);
-    await stop(pinned.served);
-  }
 });
 
 test('A Resume whose recovery stops the job answers with that stop', async () => {

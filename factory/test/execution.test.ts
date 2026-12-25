@@ -12,16 +12,19 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { Execution } from '../src/execution.js';
+import { iterationLimitMessage } from '../src/execution/turns.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
 import { QueueStore } from '../src/queue.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
-import { FACTORY_PROMPT_RULES } from '../src/prompts.js';
+import { FACTORY_PROMPT_RULES, factoryPrompt } from '../src/prompts.js';
 import { taskSha256 } from '../src/task-file.js';
 import {
-  assertRules, bwrapLog, call, FAKE, fakeLog, git, implementerRun, newEnv, newRepo, putRules, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted,
-  jobPrompt, waitFor,
+  assertRules, bwrapLog, call, type Env, FAKE, fakeLog, git, implementerRun, type LoggedRun, newEnv, newRepo, putRules, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted,
+  jobPrompt, waitFor, wholeFlow,
 } from './support/harness.js';
 import { LONG } from './support/pause.js';
+
+wholeFlow();
 
 function mrText(header: string): string {
   return [
@@ -30,6 +33,12 @@ function mrText(header: string): string {
     '## Special things to note', '- None.', '## Change outline', '- README.md', '## Testing', 'npm test: passed', '## Screenshots', 'N/A',
     '## Checklist', '- [x] Branch name', '- [x] Target branch', '',
   ].join('\n');
+}
+
+// The Implementer's runs, and the user's messages told inside one, each with its run's session.
+async function toldLog(env: Env): Promise<{ runs: LoggedRun[]; told: Array<{ told: string; sessionId: string }> }> {
+  const log = (await fakeLog(env)) as Array<LoggedRun | { told: string; sessionId: string }>;
+  return { runs: log.filter((entry) => !('told' in entry)) as LoggedRun[], told: log.filter((entry) => 'told' in entry) };
 }
 
 // The checkout's working tree and index as one string, to compare before and after a job.
@@ -49,9 +58,10 @@ test('full cycle in a worktree: start, awaiting_review with Report, Patch and fi
       text: '# Report: DEMO-1, iteration 1\n\n## Done\nChanged the README.',
       write: { 'README.md': 'hello world\n', 'src/new.ts': 'export {};\n', 'debug.log': 'ignored\n' },
     },
-    { costTotal: 0.05, text: '# Report: DEMO-1, iteration 2\n\n## Fix 1 items\n| 1 | x | fixed | |', write: { 'src/new.ts': 'export const x = 1;\n' } },
+    // This turn and the next wait until the test has seen the job's state at their start.
+    { waitFile: 'fix-seen', costTotal: 0.05, text: '# Report: DEMO-1, iteration 2\n\n## Fix 1 items\n| 1 | x | fixed | |', write: { 'src/new.ts': 'export const x = 1;\n' } },
     // The MR text turn at Clean: the factory commits and rebases.
-    { write: { '.software-factory/DEMO-1.mr.md': mrText('feat(DEMO-1): Export as CSV') }, text: '# Report: DEMO-1, MR preparation 1\n\n## Done\nWrote the MR text.' },
+    { waitFile: 'clean-seen', write: { '.software-factory/DEMO-1.mr.md': mrText('feat(DEMO-1): Export as CSV') }, text: '# Report: DEMO-1, MR preparation 1\n\n## Done\nWrote the MR text.' },
   ]);
   const before = treeState(repo);
   const served = await serve(env);
@@ -106,9 +116,10 @@ test('full cycle in a worktree: start, awaiting_review with Report, Patch and fi
   ]);
 
   const fix = await call(served, 'request_fix', { workspace: 'app', ticket: 'DEMO-1', content: '1. src/new.ts: export a value.' });
-  assert.deepEqual(fix, { iteration: 2, check_after_minutes: 5 });
+  assert.deepEqual([fix.state, fix.iteration, fix.check_after_minutes], ['working', 1, 5]);
+  await writeFile(join(env.home, 'fix-seen'), '');
   const taskText = await readFile(join(repo, '.software-factory', 'DEMO-1.md'), 'utf8');
-  assert.equal(taskText, `${task('DEMO-1', 'Export as CSV!')}\n\n## Fix 1\n\n1. src/new.ts: export a value.\n`);
+  assert.equal(taskText, `${task('DEMO-1', 'Export as CSV!')}\n\n## Fix 1\n\nReview by Claude: ${fix.review.summary}\n\n1. [R1, major] \`README.md\`: 1. src/new.ts: export a value. Expected: As asked.\n`);
   // SF-081: the Fix section is recorded in the ticket's history, by the factory, with its number and
   // the sha256 of the text it left.
   const fixRecord = JSON.parse((await readFile(join(env.state, 'tickets', 'app', 'DEMO-1', 'history.jsonl'), 'utf8')).trimEnd().split('\n').at(-1)!);
@@ -122,8 +133,8 @@ test('full cycle in a worktree: start, awaiting_review with Report, Patch and fi
 
   let log = await fakeLog(env);
   assert.deepEqual(log.map((entry) => entry.prompt), [
-    await jobPrompt(env, '/implement .software-factory/DEMO-1.md', 'DEMO-1', 1),
-    await jobPrompt(env, '/implement .software-factory/DEMO-1.md Fix 1', 'DEMO-1', 2),
+    factoryPrompt('/implement .software-factory/DEMO-1.md', 'DEMO-1', 1, undefined, git(repo, 'rev-parse', 'origin/main').trim(), true),
+    factoryPrompt('/implement .software-factory/DEMO-1.md Fix 1', 'DEMO-1', 2, undefined, git(repo, 'rev-parse', 'origin/main').trim(), true),
   ]);
   assert.deepEqual(log.map((entry) => entry.cwd), [worktree, worktree]);
   assert.match(log[0]!.prompt, /^\/implement \.software-factory\/DEMO-1\.md\n\nRules from the Software Factory:\n/);
@@ -158,9 +169,13 @@ test('full cycle in a worktree: start, awaiting_review with Report, Patch and fi
   assert.equal((await runCli(env, ['approve', 'app', 'DEMO-1'])).code, 1);
   // Clean: the MR preparation turn runs in the worktree, then the branch holds one commit on top
   // of origin/main; the worktree stays until the push (SF-073), with the branch checked out.
-  assert.deepEqual(await call(served, 'mark_clean', { workspace: 'app', ticket: 'DEMO-1' }), { state: 'preparing_mr', iteration: 2, branch: 'DEMO-1-export-as-csv' });
+  const preparing = await call(served, 'mark_clean', { workspace: 'app', ticket: 'DEMO-1' });
+  assert.deepEqual([preparing.state, preparing.iteration, preparing.branch], ['preparing_mr', 2, 'DEMO-1-export-as-csv']);
+  await writeFile(join(env.home, 'clean-seen'), '');
   const clean = await waitFor(served, 'DEMO-1', 'ready_for_human_review', 2);
-  assert.deepEqual([clean.report, clean.patch.sha256, clean.mr], [second.report, second.patch.sha256, mrText('feat(DEMO-1): Export as CSV')]);
+  // The factory adds its own test run to the MR text.
+  const checked = mrText('feat(DEMO-1): Export as CSV').replace('npm test: passed\n', 'npm test: passed\n\n### Checks\n- Tests: passed in <n> s.\n\n');
+  assert.deepEqual([clean.report, clean.patch.sha256, clean.mr.replace(/passed in \d+ s\./, 'passed in <n> s.')], [second.report, second.patch.sha256, checked]);
   assert.ok((await stat(worktree)).isDirectory());
   assert.ok(git(repo, 'worktree', 'list').includes(worktree));
   assert.equal(git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), 'DEMO-1-export-as-csv');
@@ -189,15 +204,20 @@ test('full cycle in a worktree: start, awaiting_review with Report, Patch and fi
   assert.match(lines, /\[2\] state awaiting_review -> preparing_mr$/m);
   assert.match(lines, /\[2\] state preparing_mr -> ready_for_human_review$/m);
 
-  // The cost of the MR text's turn is not known: the fake's total is below the one before it.
+  // The Implementer's 0.05 and the two reviews' 0.0456 each. The cost of the MR text's turn is not known: the
+  // fake's total is below the one before it.
   const status = await runCli(env, ['status']);
-  assert.match(status.stdout, /^WORKSPACE\s+TICKET\s+STATE\s+ITER\s+BRANCH\s+SINCE\s+EST_USD\s+ELAPSED\s+ERROR\napp\s+DEMO-1\s+ready_for_human_review\s+2\s+DEMO-1-export-as-csv\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+>=0\.0500\s+\d{2,}:\d\d:\d\d\s*$/m);
+  assert.match(status.stdout, /^WORKSPACE\s+TICKET\s+STATE\s+ITER\s+BRANCH\s+SINCE\s+EST_USD\s+ELAPSED\s+ERROR\napp\s+DEMO-1\s+ready_for_human_review\s+2\s+DEMO-1-export-as-csv\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+>=0\.1412\s+\d{2,}:\d\d:\d\d\s*$/m);
   const one = await runCli(env, ['status', 'app', 'DEMO-1']);
   assert.match(one.stdout, /\nsensitive: none\ndeleted: none\n$/);
   assert.equal((await refused(served, 'write_task', { workspace: 'app', ticket: 'DEMO-1', content: task('DEMO-1', 'Other') })).code, 'job_active');
 
-  // approve: the push, nothing else; the branch lands in origin as prepared.
-  const approved = await runCli(env, ['approve', 'app', 'DEMO-1']);
+  // approve of the prepared commit, which it has to name: the push, nothing else; the branch lands in origin as prepared.
+  const unnamed = await runCli(env, ['approve', 'app', 'DEMO-1']);
+  assert.equal(unnamed.code, 1);
+  assert.match(unnamed.stderr, new RegExp(`^sf: The push of app/DEMO-1 needs your approval of this run and of the commit it sends \\(${job.prepared_commit}\\)`));
+  assert.equal(git(join(temp, 'cycle-repo-origin.git'), 'branch', '--list', 'DEMO-1-export-as-csv'), '');
+  const approved = await runCli(env, ['approve', 'app', 'DEMO-1', '--commit', job.prepared_commit]);
   assert.equal(approved.code, 0, approved.stdout + approved.stderr);
   assert.match(approved.stdout, /^state: pushed\nbranch: DEMO-1-export-as-csv\ntitle: feat\(DEMO-1\): Export as CSV$/m);
   assert.equal(git(join(temp, 'cycle-repo-origin.git'), 'rev-parse', 'DEMO-1-export-as-csv').trim(), job.prepared_commit);
@@ -215,7 +235,7 @@ test('full cycle in a worktree: start, awaiting_review with Report, Patch and fi
 
 test('coding rules (SF-059): every turn gets the stored <rules> block as its recorded system prompt and no message holds it; rules.md and rules.json once at Start, at the base commit, copied into each iteration; none for a job without rules.md', async () => {
   const env = await newEnv('exec-rules');
-  const repo = await newRepo(env, 'exec-rules-repo', true);
+  const repo = await newRepo(env, 'exec-rules-repo', true, null);
   const block = await putRules(env, repo);
   const base = git(repo, 'rev-parse', 'origin/main').trim();
   await putTask(env, repo, 'K-1', 'Follow the rules');
@@ -258,7 +278,7 @@ test('coding rules (SF-059): every turn gets the stored <rules> block as its rec
 
 test('coding rules: a job without rules, its rules.md empty or missing, gets the SDK\'s default system prompt; Restart collects the rules again and gives the new block', async () => {
   const env = await newEnv('exec-rules-none');
-  const repo = await newRepo(env, 'exec-rules-none-repo', false);
+  const repo = await newRepo(env, 'exec-rules-none-repo', false, null);
   await putTask(env, repo, 'K-8', 'No rules yet');
   await putTask(env, repo, 'K-10', 'No rules at all');
   const turn = (text: string): Record<string, unknown> => ({ write: { 'README.md': `${text}\n` }, text: 'Report' });
@@ -290,7 +310,7 @@ test('coding rules: a job without rules, its rules.md empty or missing, gets the
 
 test('coding rules: two jobs with the same 400 KiB of rules get the same system prompt byte for byte through the wrapper; a rules.md that is there and cannot be read fails the turn before any session, and the next turn asks for it again', async (t) => {
   const env = await newEnv('exec-rules-large', { SF_RULES_MAX_BYTES: String(1024 * 1024) });
-  const repo = await newRepo(env, 'exec-rules-large-repo', false);
+  const repo = await newRepo(env, 'exec-rules-large-repo', false, null);
   // Two-byte characters and quotes across the pipe's chunks: the block must come out as the bytes stored.
   const line = 'Überall "gleich": \\n is no newline, ünd … sö on.\n';
   await mkdir(join(env.config, 'rules'), { recursive: true });
@@ -316,7 +336,8 @@ test('coding rules: two jobs with the same 400 KiB of rules get the same system 
       assert.ok(!log[index]!.argv.some((arg) => arg.includes('Überall')), 'never on the command line');
     }
     assert.deepEqual(log[0]!.systemPrompt, log[1]!.systemPrompt);
-    assert.equal((await bwrapLog(env, { implementer: true })).filter(implementerRun).length, 2);
+    // The Implementer's two turns, beside the reviews (Claude Code with a JSON Schema).
+    assert.equal((await bwrapLog(env, { implementer: true })).filter((run) => implementerRun(run) && !run.argv.some((arg) => arg.startsWith('--json-schema'))).length, 2);
 
     if (process.getuid?.() === 0) {
       t.diagnostic('root reads any file: the unreadable rules.md is not tested');
@@ -349,7 +370,7 @@ test('coding rules (SF-059): a Start whose rules cannot be collected fails witho
     return;
   }
   const env = await newEnv('exec-rules-failed');
-  const repo = await newRepo(env, 'exec-rules-failed-repo', false);
+  const repo = await newRepo(env, 'exec-rules-failed-repo', false, null);
   const block = await putRules(env, repo);
   await putTask(env, repo, 'K-2', 'Rules or nothing');
   await script(env, [{ write: { 'README.md': 'hello rules\n' }, text: 'Report of iteration 1' }]);
@@ -499,10 +520,9 @@ test('parallel jobs: three jobs of a workspace run at once in their own worktree
   // Each job's first turn: P-1 is slow, so the others start while it runs.
   await script(env, [
     // Long enough for P-2 and P-3 to start and publish, and the check, say and queue calls, while it runs.
-    { delayMs: 9000, write: { 'one.txt': '1\n' }, text: 'one' },
+    { delayMs: 9000, messagesBeforeResult: 1, write: { 'one.txt': '1\n' }, text: 'one' },
     { write: { 'two.txt': '2\n' }, text: 'two' },
     { write: { 'three.txt': '3\n' }, text: 'three' },
-    { text: 'one after say' },
   ]);
   const before = treeState(repo);
   const served = await serve(env);
@@ -513,11 +533,10 @@ test('parallel jobs: three jobs of a workspace run at once in their own worktree
   await turnsStarted(env, 1);
   await call(served, 'start', { workspace: 'app', ticket: 'P-2' });
   await call(served, 'start', { workspace: 'app', ticket: 'P-3' });
-  // The three first turns have their scripted turn before P-1's say takes the fourth.
   await turnsStarted(env, 3);
-  // While P-1's turn runs: check and say on it answer, the other jobs finish.
+  // While P-1's turn runs: check and say on it answer (the message goes into the turn), the other jobs finish.
   assert.equal((await call(served, 'check', { workspace: 'app', ticket: 'P-1' })).state, 'working');
-  assert.match((await runCli(env, ['say', 'app', 'P-1', 'also', 'this'])).stdout, /^state: working\nqueued: true$/m);
+  assert.match((await runCli(env, ['say', 'app', 'P-1', 'also', 'this'])).stdout, /^state: working\nqueued: false$/m);
   // The run queue's limit (SF-071; SF_MAX_JOBS=3 its default) holds P-4 in the queue.
   await readyCheck(env, repo, 'P-4');
   assert.equal((await runCli(env, ['queue', 'add', 'app', 'P-4'])).stdout, 'position: 1\n');
@@ -526,16 +545,18 @@ test('parallel jobs: three jobs of a workspace run at once in their own worktree
   await waitFor(served, 'P-3', 'awaiting_review', 1);
   assert.equal((await call(served, 'check', { workspace: 'app', ticket: 'P-1' })).state, 'working');
   const one = await waitFor(served, 'P-1', 'awaiting_review', 1);
-  assert.match(one.report, /^one after say\n/);
+  assert.match(one.report, /^also this\none\n/);
   for (const [ticket, file] of [['P-1', 'one.txt'], ['P-2', 'two.txt'], ['P-3', 'three.txt']] as const) {
     assert.ok((await stat(join(worktree(ticket), file))).isFile(), ticket);
     assert.equal(git(worktree(ticket), 'rev-parse', '--abbrev-ref', 'HEAD').trim(), `${ticket}-job-${ticket.toLowerCase()}`);
   }
   assert.equal(treeState(repo), before);
-  const log = await fakeLog(env);
-  assert.deepEqual(new Set(log.map((entry) => entry.cwd)), new Set([worktree('P-1'), worktree('P-2'), worktree('P-3')]));
+  // One run each: the message is told in P-1's.
+  const { runs, told } = await toldLog(env);
+  assert.deepEqual(new Set(runs.map((entry) => entry.cwd)), new Set([worktree('P-1'), worktree('P-2'), worktree('P-3')]));
+  assert.deepEqual(told, [{ told: 'also this', sessionId: runs.find((entry) => entry.cwd === worktree('P-1'))!.sessionId }]);
   // Each job has its own session.
-  assert.equal(new Set(log.map((entry) => entry.sessionId)).size, 3);
+  assert.deepEqual([runs.length, new Set(runs.map((entry) => entry.sessionId)).size], [3, 3]);
   // A job ending frees a slot; an abort without discard leaves its worktree and prints its path.
   const aborted = await runCli(env, ['abort', 'app', 'P-3']);
   assert.equal(aborted.code, 0, aborted.stderr);
@@ -620,36 +641,32 @@ test('usage limit (SF-072): a parked job counts against max_running for the queu
 
 test('queue and limits: say during a turn, iteration_limit, base_not_found, branch_exists, abort --discard removes the worktree and the branch', async () => {
   const env = await newEnv('limits', { SF_MAX_ITERATIONS: '1' });
-  const repo = await newRepo(env, 'limits-repo', false);
+  const repo = await newRepo(env, 'limits-repo', false, null);
   for (const [ticket, title, base] of [['Q-1', 'First'], ['Q-2', 'Second'], ['Q-3', 'Third', 'nope'], ['Q-4', 'Fourth']] as const) {
     await putTask(env, repo, ticket, title, base);
   }
-  await script(env, [{ delayMs: 1500, write: { 'a.txt': '1\n' }, text: 'first turn' }, { text: 'after say' }, { text: 'fixed' }, { text: 'continued' }, { write: { 'q4.txt': 'q\n' } }]);
+  await script(env, [{ messagesBeforeResult: 1, write: { 'a.txt': '1\n' }, text: 'first turn' }, { text: 'fixed' }, { text: 'continued' }, { write: { 'q4.txt': 'q\n' } }]);
   const served = await serve(env);
   const worktree = join(env.state, 'worktrees', 'app', 'Q-1');
 
   await call(served, 'start', { workspace: 'app', ticket: 'Q-1' });
   const said = await runCli(env, ['say', 'app', 'Q-1', 'also', 'do', 'this']);
   assert.equal(said.code, 0, said.stderr);
-  assert.match(said.stdout, /^state: working\nqueued: true$/m);
+  assert.match(said.stdout, /^state: working\nqueued: false$/m);
 
-  // Both turns form one iteration; the second resumed the session.
+  // The message goes into the running turn: one run, one session, one iteration, whose Report is the answer to it.
   const first = await waitFor(served, 'Q-1', 'awaiting_review', 1);
-  assert.match(first.report, /^after say\n/);
-  const log = await fakeLog(env);
-  assert.deepEqual(log.map((entry) => entry.prompt), [await jobPrompt(env, '/implement .software-factory/Q-1.md', 'Q-1', 1), await jobPrompt(env, 'also do this', 'Q-1', 1)]);
-  assert.ok(log[1]!.prompt.startsWith('also do this\n\nRules from the Software Factory:\n'));
-  assert.ok(log[1]!.prompt.includes(FACTORY_PROMPT_RULES.split('\n')[1]!));
-  assert.ok(log[1]!.argv.includes(`--resume=${log[0]!.sessionId}`));
+  assert.match(first.report, /^also do this\nfirst turn\n/);
+  const { runs, told } = await toldLog(env);
+  assert.deepEqual(runs.map((entry) => entry.prompt), [await jobPrompt(env, '/implement .software-factory/Q-1.md', 'Q-1', 1)]);
+  assert.ok(runs[0]!.prompt.includes(FACTORY_PROMPT_RULES.split('\n')[1]!));
+  assert.deepEqual(told, [{ told: 'also do this', sessionId: runs[0]!.sessionId }]);
 
-  // SF_MAX_ITERATIONS=1: the say turn did not count; the second sf fix is a round without progress and is refused.
+  // SF_MAX_ITERATIONS=1: the message did not count; the second Fix is a round without progress and is not made.
   await call(served, 'request_fix', { workspace: 'app', ticket: 'Q-1', content: 'first' });
   const fixed = await waitFor(served, 'Q-1', 'awaiting_review', 2);
-  const limit = await refused(served, 'request_fix', { workspace: 'app', ticket: 'Q-1', content: 'more' });
-  assert.equal(limit.code, 'iteration_limit');
-  assert.equal(limit.message, "1 of the job's review rounds made no progress (SF_MAX_ITERATIONS is 1); the job needs the user.");
-  const human = await call(served, 'check', { workspace: 'app', ticket: 'Q-1' });
-  assert.deepEqual([human.state, human.error?.code], ['needs_human', 'iteration_limit']);
+  const human = await call(served, 'request_fix', { workspace: 'app', ticket: 'Q-1', content: 'more' });
+  assert.deepEqual([human.state, human.error], ['needs_human', { code: 'iteration_limit', message: iterationLimitMessage(1, 1, { open: 2, raised: 1, reopened: 0, progress: false, least: 1 }, 2, true) }]);
   // needs_human still returns the last Report and Patch.
   assert.deepEqual([human.report, human.patch.sha256], [fixed.report, fixed.patch.sha256]);
   assert.equal((await readFile(join(repo, '.software-factory', 'Q-1.md'), 'utf8')).match(/^## Fix /gm)?.length, 1);
@@ -659,6 +676,11 @@ test('queue and limits: say during a turn, iteration_limit, base_not_found, bran
   const continued = await waitFor(served, 'Q-1', 'awaiting_review', 3);
   assert.equal(continued.error, undefined);
   assert.match(continued.report, /^continued\n/);
+  // The message is that turn's own prompt, with the findings of the Fix held back and the rules, and the turn resumes the session.
+  const last = (await toldLog(env)).runs.at(-1)!;
+  const held = "The factory held back Fix 2 at the Fix round limit. Fix these findings unless the message above says otherwise, and answer each in the Report's `## Fix 2 items` table, as for a Fix section:";
+  assert.equal(last.prompt, await jobPrompt(env, `go on\n\n${held}\n- [R1, major] \`README.md\`: first Expected: As asked.\n- [R2, major] \`README.md\`: more Expected: As asked.`, 'Q-1', 3));
+  assert.ok(last.argv.includes(`--resume=${runs[0]!.sessionId}`));
   assert.equal((await refused(served, 'start', { workspace: 'app', ticket: 'Q-1' })).code, 'job_exists');
 
   // abort --discard: the worktree and the branch go; the checkout and its files stay.

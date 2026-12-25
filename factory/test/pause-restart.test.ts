@@ -1545,7 +1545,14 @@ test('Restart and the workflow snapshot: an invalid Task or overlay keeps the jo
     assert.match(badTask.stderr, /^sf: \.software-factory\/R-7\.md: overrides entry 1: Unknown step\.$/m);
     await unchanged();
 
+    // The Task may not change the routing of a workflow claim.
     await put('overrides: simplify:enabled=false');
+    const badRouting = await runCli(env, ['restart', 'app', 'R-7']);
+    assert.equal(badRouting.code, 1);
+    assert.match(badRouting.stderr, /^sf: A workflow claim runs the workspace's routing; the Task changes simplify:enabled \(only model, effort and skills overrides are allowed\)\.$/m);
+    await unchanged();
+
+    await put('overrides: fix:effort=high');
     await overlay('schema_version: 1\nextends: classic\nsteps:\n  tests: {enabled: false}\n');
     const badOverlay = await runCli(env, ['restart', 'app', 'R-7']);
     assert.equal(badOverlay.code, 1);
@@ -1562,8 +1569,8 @@ test('Restart and the workflow snapshot: an invalid Task or overlay keeps the jo
     assert.deepEqual(await readFile(join(env.state, 'jobs', 'app', (await archived())[0]!, SNAPSHOT)), first);
     const second = await readFile(live);
     assert.notDeepEqual(second, first);
-    assert.deepEqual([snapshotStep(second, 'implement').model, snapshotStep(second, 'simplify').enabled], ['claude-opus-4-1', false]);
-    assert.deepEqual([snapshotStep(first, 'implement').model, snapshotStep(first, 'simplify').enabled], [null, undefined]);
+    assert.deepEqual([snapshotStep(second, 'implement').model, snapshotStep(second, 'fix').effort], ['claude-opus-4-1', 'high']);
+    assert.deepEqual([snapshotStep(first, 'implement').model, snapshotStep(first, 'fix').effort], [null, undefined]);
   } finally {
     await stop(served);
   }
@@ -1678,44 +1685,40 @@ test('Restart whose archive fails with a system error: through the socket restar
   }
 });
 
-test('Resume keeps the snapshot frozen at the claim through Task and overlay edits; a legacy job without one resumes without one', async () => {
+test('Resume keeps the snapshot frozen at the claim through Task and overlay edits; without the snapshot it stops the job (workflow_recovery_invalid) and makes none', async () => {
   const env = await newEnv('resume-snapshot');
   const repo = await newRepo(env, 'resume-snapshot-repo', false);
   const jobs = new JobStore(env.state);
   await putTask(env, repo, 'R-9', 'Resume');
   await script(env, [
-    { write: { 'a.txt': 'a\n' } },
     { delayMs: LONG, write: { 'never.txt': 'x\n' } },
     { write: { 'b.txt': 'b\n' } },
-    { delayMs: LONG, write: { 'never2.txt': 'x\n' } },
-    { write: { 'c.txt': 'c\n' } },
   ]);
   const live = join(env.state, 'jobs', 'app', 'R-9', SNAPSHOT);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'R-9' });
-    await waitFor(served, 'R-9', 'awaiting_review', 1);
+    await turnsStarted(env, 1);
     const first = await readFile(live);
     // Paused in a turn, then the Task and the overlay change: Resume keeps the bytes.
-    assert.equal((await runCli(env, ['say', 'app', 'R-9', 'Go', 'on'])).code, 0);
-    await turnsStarted(env, 2);
     assert.equal((await runCli(env, ['pause', 'app', 'R-9'])).code, 0);
     await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'R-9', task('R-9', 'Resume').replace('---\n', '---\noverrides: simplify:enabled=false\n'), jobs);
     // The overlay changed through the dashboard editor's Save.
     await saveWorkflowOverlay('app', 'schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-opus-4-1}\n', null, editorService(env));
     const resumed = await runCli(env, ['resume', 'app', 'R-9']);
     assert.equal(resumed.code, 0, resumed.stderr);
-    await waitFor(served, 'R-9', 'awaiting_review', 2);
+    await waitFor(served, 'R-9', 'awaiting_review', 1);
     assert.deepEqual(await readFile(live), first);
 
-    // A job claimed before snapshots existed: Resume goes on and makes none.
-    await rm(live);
-    assert.equal((await runCli(env, ['say', 'app', 'R-9', 'Again'])).code, 0);
-    await turnsStarted(env, 4);
+    // Paused again and the snapshot gone: nothing proves what the claim runs, so nothing goes on.
     assert.equal((await runCli(env, ['pause', 'app', 'R-9'])).code, 0);
-    const legacy = await runCli(env, ['resume', 'app', 'R-9']);
-    assert.equal(legacy.code, 0, legacy.stderr);
-    await waitFor(served, 'R-9', 'awaiting_review', 3);
+    await rm(live);
+    const without = await runCli(env, ['resume', 'app', 'R-9']);
+    assert.equal(without.code, 1, without.stdout);
+    assert.match(without.stderr, /Workflow recovery data is missing or invalid\./);
+    const held = (await jobs.read('app', 'R-9'))!;
+    assert.deepEqual([held.state, held.error?.code, held.iteration], ['needs_human', 'workflow_recovery_invalid', 1]);
+    assert.equal((await fakeLog(env)).length, 1);
     assert.equal(await exists(live), false);
   } finally {
     await stop(served);

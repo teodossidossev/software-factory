@@ -15,7 +15,9 @@ import { ImplementerSession, type IdleOutcome, type LimitedTurn } from '../src/s
 import { MAX_PATCH_BYTES } from '../src/patch.js';
 import { CONTINUE_PROMPT, limitDecision, repeatedCall, turnLimitLine, worktreeChanged, worktreeState } from '../src/turn-limit.js';
 import { formatEvent } from '../src/watch.js';
-import { call, type Env, FAKE, fakeLog, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { call, type Env, FAKE, fakeLog, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const bash = (command: string): { tool: string; input: Record<string, unknown> } => ({ tool: 'Bash', input: { command } });
 const calls = (count: number, make: (index: number) => { tool: string; input: unknown }) => Array.from({ length: count }, (_, index) => {
@@ -314,14 +316,15 @@ test('two turn limits in a row stop the second time; the user\'s message and a f
   const progress = (file: string) => ({ write: { [file]: `${file}\n` }, maxTurns: true });
   const { env, served } = await started('limit-twice', 'L-4', [
     progress('a.txt'), progress('b.txt'),
-    // sf say: a new chain, with its continuation.
-    progress('c.txt'), { write: { 'd.txt': 'd\n' } },
+    // The user's message: a new chain, with its continuation. Its turn makes a tool call: the agent's
+    // first answer after a message is the proof that the message arrived.
+    { ...progress('c.txt'), tool: true }, { write: { 'd.txt': 'd\n' } },
     // A fix round: a new chain again.
     progress('e.txt'), { write: { 'f.txt': 'f\n' } },
   ]);
   try {
     const stopped = await waitFor(served, 'L-4', 'needs_human');
-    assert.deepEqual(stopped.error, { code: 'max_turns', message: 'The Implementer used all 10 steps of this turn twice in a row; it may need a smaller task or a higher SF_MAX_TURNS.' });
+    assert.deepEqual(stopped.error, { code: 'max_turns', message: 'The Implementer used all 10 steps of this turn twice in a row; it may need a smaller task or a higher implementer_max_turns in the workspace\'s workflow file.' });
     assert.equal((await continuations(env, 'L-4')).length, 1);
     assert.doesNotMatch((await runCli(env, ['status', 'app', 'L-4'])).stdout, /went on by itself/);
     assert.equal((await runCli(env, ['say', 'app', 'L-4', 'Go', 'on.'])).code, 0);
@@ -337,11 +340,11 @@ test('two turn limits in a row stop the second time; the user\'s message and a f
   }
 });
 
-test('SF_TURN_LIMIT_CONTINUES=0: the first turn limit stops in needs_human, as before', async () => {
+test('SF_TURN_LIMIT_CONTINUES=0: the first turn limit stops in needs_human', async () => {
   const { env, served } = await started('limit-off', 'L-5', [{ write: { 'a.txt': 'a\n' }, maxTurns: true }, {}], { SF_TURN_LIMIT_CONTINUES: '0' });
   try {
     const checked = await waitFor(served, 'L-5', 'needs_human');
-    assert.deepEqual(checked.error, { code: 'max_turns', message: 'The Implementer used all 10 steps of this turn; it may need a smaller task or a higher SF_MAX_TURNS.' });
+    assert.deepEqual(checked.error, { code: 'max_turns', message: 'The Implementer used all 10 steps of this turn; it may need a smaller task or a higher implementer_max_turns in the workspace\'s workflow file.' });
     assert.equal((await fakeLog(env)).length, 1);
     assert.deepEqual(await continuations(env, 'L-5'), []);
     assert.equal((await new JobStore(env.state).read('app', 'L-5'))!.turn_limit, undefined);

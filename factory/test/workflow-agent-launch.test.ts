@@ -45,7 +45,9 @@ import type { Group, Step } from '../src/workflow-schema.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/fake-bwrap.js';
-import { assertRules, call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, script, serve, stop, waitFor } from './support/harness.js';
+import { assertRules, call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -903,15 +905,11 @@ test('a writable worktree\'s missing discovery folders are made and masked, thei
   }
 });
 
-test('lastReviewStop: a classic run requires the last review where the workspace has one; a workflow run is never stopped there (dispatch\'s last_review step decides)', async () => {
+test('lastReviewStop: a workflow run is never stopped there (dispatch\'s last_review step decides)', async () => {
   const jobs = new JobStore(await tempDir());
-  const job = { workspace: 'app', ticket: 'T-1', iteration: 2, created_at: '2026-12-14T10:00:00.000Z', mr_conflict_turn: false } as Job;
+  const job = { workspace: 'app', ticket: 'T-1', iteration: 2, created_at: '2026-12-14T10:00:00.000Z', mr_conflict_turn: false, engine: 'workflow' } as Job;
   await mkdir(jobs.iterationDir('app', 'T-1', 2), { recursive: true });
-  const key = { key: '/skills/last' };
-  assert.equal(await lastReviewStop(jobs, job, undefined), undefined);
-  assert.equal(await lastReviewStop(jobs, job, key), 'The last review of iteration 2 did not run. The MR was not prepared. Retry runs it with the MR preparation.');
-  assert.equal(await lastReviewStop(jobs, { ...job, engine: 'workflow' }, key), undefined);
-  assert.notEqual(await lastReviewStop(jobs, { ...job, engine: 'workflow', workflow_superseded: 'delivery' } as Job, key), undefined, 'a run pinned to classic: as classic');
+  assert.equal(await lastReviewStop(jobs, job, { key: '/skills/last' }), undefined);
 });
 
 // A workflow job in MR preparation, its flow text (MR text), last (last review, its when given), commit;
@@ -1130,14 +1128,12 @@ test('the skill hold publishes its native stop (Restart or Abort, ungrouped, no 
   assert.ok(entry !== null, 'web/stop-words.ts has the skill hold\'s words');
   assert.deepEqual(entry.slice(1), [SKILL_UNAVAILABLE_REASON, SKILL_UNAVAILABLE_BUTTON, SKILL_UNAVAILABLE_MESSAGE]);
   assert.deepEqual([SKILL_UNAVAILABLE_REASON, SKILL_UNAVAILABLE_BUTTON], ['Pinned skill unavailable', 'Open the job']);
-  // Every command a runner applies is refused at the hold, on either engine, before the workflow routes it.
-  for (const engine of ['workflow', 'classic'] as const) {
-    const applied: string[] = [];
-    const classic = { apply: async (request: { kind: string }) => applied.push(request.kind), resume: async () => undefined } as never;
-    const dispatch = new WorkflowDispatch(classic, { firstTurn: async () => applied.push('firstTurn'), checkResume: async () => undefined, checkSend: async () => undefined, command: async () => ({ kind: 'fallback' }) } as never, () => engine, async () => ({ ...held, workspace: 'app', ticket: 'T-1', engine }) as Job);
-    for (const request of [{ kind: 'say', message: 'Go on.' }, { kind: 'retry' }, { kind: 'accept' }, { kind: 'resume', message: '' }, { kind: 'turn', prompt: 'x' }] as const) {
-      await assert.rejects(dispatch.apply(request), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /restart the job with the current selection, or abort it/.test(error.message), `${engine} ${request.kind}`);
-    }
-    assert.deepEqual(applied, []);
+  // Every command a runner applies is refused at the hold, before the workflow routes it.
+  const applied: string[] = [];
+  const work = { apply: async (request: { kind: string }) => applied.push(request.kind), resume: async () => undefined } as never;
+  const dispatch = new WorkflowDispatch(work, { firstTurn: async () => applied.push('firstTurn'), checkResume: async () => undefined, checkSend: async () => undefined, command: async () => ({ kind: 'fallback' }) } as never, () => 'workflow', async () => ({ ...held, workspace: 'app', ticket: 'T-1', engine: 'workflow' }) as Job);
+  for (const request of [{ kind: 'say', message: 'Go on.' }, { kind: 'retry' }, { kind: 'accept' }, { kind: 'resume', message: '' }, { kind: 'turn', prompt: 'x' }] as const) {
+    await assert.rejects(dispatch.apply(request), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /restart the job with the current selection, or abort it/.test(error.message), request.kind);
   }
+  assert.deepEqual(applied, []);
 });

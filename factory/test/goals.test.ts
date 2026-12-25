@@ -29,8 +29,10 @@ import type { ReviewResult, ResultStep } from '../src/review-results.js';
 import { writeResult } from '../src/review-result-store.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { recordSay, recordSettle, USER_ACTION_GAP_FILE, userActionGapLine, userActionUnmarkedLine } from '../src/user-actions.js';
-import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor } from './support/harness.js';
+import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 import { LONG } from './support/pause.js';
+
+wholeFlow();
 
 process.env.TZ = 'Europe/Sofia';
 const NOW = new Date('2026-11-12T10:00:00.000Z');
@@ -944,7 +946,12 @@ test('the runner records the user\'s Settle (at the ledger\'s time, with its id 
     assert.equal(settled.code, 0, settled.stderr);
     const ready = await waitFor(served, 'U-1', 'ready_for_human_review', 2);
     const at = (await new JobStore(env.state).readLedger('app', 'U-1'))[0]!.settled!.at;
-    assert.deepEqual((await userActions(env, 'U-1')).map((record) => ({ ...record })), [{ ts: at, iteration: 2, type: 'user_action', action: 'settle', id: 'R1', decision: 'accept' }]);
+    // The Settle is a command of the workflow: its event names the command's continuation and its own effect in it.
+    const settles = await userActions(env, 'U-1');
+    const { continuation, ...settle } = settles[0]!;
+    assert.equal(settles.length, 1);
+    assert.deepEqual(settle, { ts: at, iteration: 2, type: 'user_action', action: 'settle', id: 'R1', decision: 'accept', effect: 'event:user_action/settle/R1' });
+    assert.match(String(continuation), /^command:settle:\d{8}T\d{9}Z-[0-9a-f]+$/);
     assert.equal(ready.iteration, 2);
     assert.equal((await runCli(env, ['say', 'app', 'U-1', 'SECRET-SAY', 'add', 'b'])).code, 0);
     await turnsStarted(env, 4);

@@ -4,7 +4,7 @@
 // look, the view, the locked start, the force and the write), a queued ticket not forced by hand whose
 // current Task file has a not_ready check (automatic or the dashboard's Check) is revised by Codex
 // from both checks' findings (runRevision, src/task-check-codex.ts: the check's commit, the read-only
-// wrapper only, the gate's Codex settings with the policy's model and effort), up to the policy's
+// wrapper only, the gate's Codex settings with the policy's model, effort and skills), up to the policy's
 // rounds, each counted round checked again in full (after_revision) and held until a full check that
 // started after it has a result. A failed or unusable revision is no round: it is tried once more
 // REVISION_RETRY_MS later, then the user is asked; an unchanged text is a round. The queue starts the
@@ -681,7 +681,7 @@ export class PlanRevisions {
     const cancelled = signal.aborted || (!outcome.ok && outcome.kind === 'cancelled');
     const attempt: RevisionAttempt = {
       at, round: target.rounds + 1, findings: target.findings, tokens: outcome.tokens, input_sha256: target.textSha, saved_sha256: null,
-      error: outcome.ok ? (cancelled ? 'The plan revision was cancelled.' : null) : outcome.error,
+      error: outcome.ok ? (cancelled ? 'The plan revision was cancelled.' : null) : outcome.error, ...outcome.names,
     };
     await this.files.writeAttempt(ref, name, attempt);
     if (cancelled || this.#closed) {

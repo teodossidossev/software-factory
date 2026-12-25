@@ -1040,6 +1040,14 @@
                         "xhigh",
                         "max"
                       ]
+                    },
+                    "skills": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_-]*$"
+                      },
+                      "uniqueItems": true
                     }
                   },
                   "additionalProperties": false
@@ -1059,6 +1067,14 @@
                         "high",
                         "xhigh"
                       ]
+                    },
+                    "skills": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_-]*$"
+                      },
+                      "uniqueItems": true
                     }
                   },
                   "additionalProperties": false
@@ -1095,6 +1111,14 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 5
+                },
+                "skills": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$"
+                  },
+                  "uniqueItems": true
                 }
               },
               "additionalProperties": false
@@ -1121,6 +1145,20 @@
                     "planner",
                     "jira"
                   ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "planner_session": {
+              "type": "object",
+              "properties": {
+                "skills": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$"
+                  },
+                  "uniqueItems": true
                 }
               },
               "additionalProperties": false

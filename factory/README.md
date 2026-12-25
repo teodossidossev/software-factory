@@ -433,7 +433,14 @@ started by the run queue as before.
   planning skill at <paths>; the instructions are the Quick start alone` (or `the method is the
   other skills`) once at start; a `planner` role with no skill logs `warning: the planner role has
   no skill (sf skills set planner <skill> on); the instructions are the Quick start alone`; an
-  empty `SF_PLAN_SKILL` logs nothing.
+  empty `SF_PLAN_SKILL` logs nothing. A list for the planner in the shared settings file
+  (`planning.planner_session.skills` in `workflows/_shared.yaml`) wins over `SF_PLAN_SKILL` and the
+  role: the method is then the installed skills' own `SKILL.md` files (`<SF_SKILLS_DIR>/<skill>/SKILL.md`),
+  read at the start and again before a request once the shared settings file changed, appeared or went (`mcp: the
+  planning method was read again (workflows/_shared.yaml changed)`). `[]` gives the Quick start alone,
+  without a warning. A shared file that cannot be read or fails its checks logs `warning: <its first
+  problem>; ChatGPT plans as without a list in the shared settings`. The endpoint knows no workspace, so a
+  workspace's own list never reaches it.
 - **Back to the planner** (SF-208): while a job waits for the user (`needs_human`,
   `ready_for_human_review`, `handed_over`: the `waiting` trait), the user can talk the result over
   with the planner (the job page's and card's Discuss the result) and send the Implementer the
@@ -599,16 +606,22 @@ at any time and refreshes the copy in place. The steps, in order:
    nothing. A role skill the snapshot does not hold is a `warning:` line, and the copy keeps what it
    had at that path; a role skill named `planning-tasks` is the factory's own there; a repository
    that tracks a role skill's folder is refused (`planning_copy_unsafe`), as for the other paths the
-   copy writes. The settings switch every other skill off for the planner: `skillOverrides` sets
+   copy writes. Where the workspace's settings files list the planner's skills
+   (`planning.planner_session.skills`: the workspace's own list, else the shared one), the copy gets
+   those in place of the role's, copied from the installed skills with links followed, and the line that
+   names them ends with the file: `Skills planning-tasks, tdd: installed in .claude/skills (the list in
+   workflows/app.yaml)`. The list is read before the clone or the refresh, and a settings file that fails
+   its checks or a listed skill that is not installed stops the setup there (`planning_copy_failed`);
+   names listed at other places and the plan revision's missing cap do not. The settings switch every other skill off for the planner: `skillOverrides` sets
    `"off"` for each skill folder (a name of a skill folder's form holding a `SKILL.md`, links
    followed) of your Claude Code skills folder (`$CLAUDE_CONFIG_DIR/skills`, else
    `~/.claude/skills`) and of the copy's own `.claude/skills/` that is neither `planning-tasks` nor a
-   `planner` skill, so a skill the role no longer has stays in the copy, switched off, and nothing is
+   planner's skill, so a skill the role or the list no longer has stays in the copy, switched off, and nothing is
    deleted; `syncClaudeAiSkills: false` keeps your claude.ai account's skills out of the copy's
    sessions (in this local file it moves nothing). The factory sets both keys at every run, as it
    sets `permissions` and `sandbox`; your own `skillOverrides` of other names in
    `~/.claude/settings.json` still apply. Claude Code's bundled skills and your plugins' skills
-   stay, and a skill of your Claude Code skills folder with a `planner` skill's name, or named
+   stay, and a skill of your Claude Code skills folder with a planner's skill's name, or named
    `planning-tasks`, is the one Claude Code runs (personal over project). The output names the
    skills installed (`Skills planning-tasks, grilling, prototype: installed in .claude/skills`)
    and how many were switched off. `.claude/planning-copy.md` names, before the prototypes folder,
@@ -780,7 +793,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_DASHBOARD_REMOTE_LOGINS` | none | Comma-separated Tailscale logins (`Tailscale-User-Login`, compared ignoring case) that may use the remote port; required with remote origins (`invalid_config` at start when missing or empty). |
 | `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | Directory of the workspace registry, the default `auth.env` and the `rules/` files. |
 | `SF_HANDBOOK` | `factory/HANDBOOK.md` | Handbook served as instructions (its `## Quick start` section) and by `guide`. |
-| `SF_PLAN_SKILL` | the `planner` role's skills in the skills snapshot (`<state dir>/skills/grilling/SKILL.md`, then `<state dir>/skills/prototype/SKILL.md`, by default) | The planning skill whose body (without front matter) ends the instructions and `guide` as `## Planning method` (section MCP endpoint); set, it wins over the `planner` role's choice; empty: none. A missing file: the Quick start alone, and one warning at start. |
+| `SF_PLAN_SKILL` | the `planner` role's skills in the skills snapshot (`<state dir>/skills/grilling/SKILL.md`, then `<state dir>/skills/prototype/SKILL.md`, by default) | The planning skill whose body (without front matter) ends the instructions and `guide` as `## Planning method` (section MCP endpoint); set, it wins over the `planner` role's choice, and the planner's list in the shared settings file wins over it; empty: none. A missing file: the Quick start alone, and one warning at start. |
 | `SF_STATE_DIR` | `${XDG_STATE_HOME:-~/.local/state}/software-factory` | Job state and the `sf.sock` socket. |
 | `SF_WORKTREE_ROOT` | `${SF_STATE_DIR}/worktrees` | Where every job's worktree is created: `<root>/<workspace>/<ticket>`; absolute. |
 | `SF_PLANNING_DIR` | `~/planning` | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; absolute; `sf serve` reads it too, for the prototypes it serves: set it in `auth.env`, since the service copies none from your shell. |
@@ -805,7 +818,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_REVIEW_SKILL` | `code-review/SKILL.md` of the skills snapshot's folder the job pinned at its start (`<state dir>/skills.d/<id>/`), for a reviewer whose role chose `code-review` | The code-review skill whose method both reviewers follow (the `<review_method>` block of the Claude review's and the Codex gate's prompt, section Jobs); set, it wins over the roles' choice; empty sends none. Read at each review; a missing or unreadable file sends none, and the record says `review_method: "none"`. |
 | `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Skills page's Coordinator column and `sf skills set coordinator` switch through its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read and change. |
 | `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch`, `sf update` and `sf workflow engine` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `auth.env`, which every `sf` command reads. |
-| `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies into its skills snapshot, the skills some agent role chose (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
+| `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies into its skills snapshot, the skills some agent role chose, and reads the skills listed for the plan check, the plan revision and the planner from (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
 | `SF_SIMPLIFY` | off | The simplification pass (SF-055) after the clean round of a job with at least one Fix section, opt-in: only exactly `on` runs it; otherwise the job goes straight to MR preparation. It uses `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS`. |
 | `SF_TASK_CHECK_MAX_TURNS` | `30` | `maxTurns` of the Task check (SF-054); its model is `SF_REVIEW_MODEL`. |
@@ -942,7 +955,9 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   name: `Skill 2 is not installed (sf skills lists the installed ones).`; a list with a skill at
   another agent step is refused too: `This step's launch takes no skills.` The claim freezes the
   lists with the workflow and the job's `skills` event records them, so an edit of a settings file
-  changes only later claims. A Task's overrides hold at most 32 entries and 4,096 UTF-8 bytes after
+  changes only later claims. The plan check's two checkers, the plan revision and the planner take
+  lists too, under `planning` in a settings file (section The agents' skills), their names checked at
+  the same places. A Task's overrides hold at most 32 entries and 4,096 UTF-8 bytes after
   `overrides:` (spaces, quotes and a comment included, the line ending not).
 - **Pinned skills of earlier claims.** No claim pins a skill any more. A job an earlier factory
   claimed with pins (`skill_pins` in `workflow.snapshot.json`: each source's commit, content digest
@@ -3473,8 +3488,8 @@ does not match the rule, so it is a change of the Implementer's or the user's.
 The agents use the user's installed skills, exactly as installed, and the user chooses which ones
 each agent role uses, or a single workflow step in place of its role's. The factory ships no copy,
 never edits one and installs none for the user (`npx skills add` in a terminal does); its one copy of
-them outside its state directory is a planning copy's, which `sf planner setup` gives the `planner`
-role's skills (section MCP endpoint, The planning copy). Where a skill's step conflicts with the
+them outside its state directory is a planning copy's, which `sf planner setup` gives the planner's
+skills (section MCP endpoint, The planning copy). Where a skill's step conflicts with the
 factory (commit, push, ask the user), the factory's prompt rule wins and the sandbox refuses mutating
 Git.
 
@@ -3507,7 +3522,21 @@ skill"). It is no role's skill, and the snapshot does not hold it.
   its role does, below: without `implement` in its list a turn carries no `/implement` command, and
   without `code-review` a reviewer has no method. `simplify` and `last_review` take a list too, but have
   no role: their skills stand whole in their prompts (section Jobs, the simplification pass and The last
-  review). The Task check, the planner and the Design review have no such list.
+  review). The Design review has no such list.
+- **The lists before a job** (`src/planning-skills.ts`): in a settings file, `skills` at
+  `planning.task_check.claude`, `planning.task_check.codex`, `planning.plan_revision` and
+  `planning.planner_session`. The workspace's list replaces the shared one, `[]` is no skill, and a
+  place without a list has its role's skills (`task_check` for both checkers, `planner`), the
+  revision none. A list's skills are read from the installed ones (`SF_SKILLS_DIR`), not from the
+  snapshot. A checker's and the revision's go into its own prompt as `<skill>` blocks, read when its
+  run starts; a run keeps what it read. A listed skill that is not installed then fails the check or
+  the revision before any session, `workflows/_shared.yaml: planning.task_check.claude.skills: Skill 1
+  ("tdd") is not installed (sf skills lists the installed ones). Install it, or take it out of the
+  list.`, and in a check by both, a missing skill of either list fails the whole check. The check's
+  record has the leading checker's `skills` and `skills_omitted`, its `codex` part its own when one
+  of the two has a list, and a revision's attempt has them when it has one, two empty lists for an
+  empty list. The planner's list is its planning copy's (`sf planner setup`); ChatGPT takes the shared
+  file's alone (section MCP endpoint).
 - **What each role gets**: the Implementer's wrapper (section Sandbox) shows exactly its skills
   at `<config dir>/skills`, each skill folder bound read-only from the job's snapshot folder over an
   empty, read-only tmpfs: no other skill is seen and none can be added. Without `implement` the
@@ -3526,15 +3555,15 @@ skill"). It is no role's skill, and the snapshot does not hold it.
   <skill> on); the instructions are the Quick start alone`. A Claude Code planner gets each
   `planner` skill as a folder of its planning copy's `.claude/skills/`, copied from the snapshot by
   `sf planner setup`, and its other skills switched off there (section MCP endpoint, The planning
-  copy). `SF_REVIEW_SKILL` and `SF_PLAN_SKILL`, when set, still win; `SF_PLAN_SKILL` changes the
-  planning method only, not a planning copy's skills.
+  copy). `SF_REVIEW_SKILL` and `SF_PLAN_SKILL`, when set, win over the role; `SF_PLAN_SKILL` changes the
+  planning method only, not a planning copy's skills, and gives way to a list in the shared settings file.
 - **When a change applies**: `sf skills set` and `PUT api/skills/roles/<role>` write the file and
   sync the snapshot at once. A job uses the lists its `skills` event recorded at its start (each
   role's default for a job started before they were recorded): a change applies to jobs started
   after it, as an edit of a step's own list does. A Task check reads the choice and the snapshot's link at its own start. `sf serve`
   reads the planning method at its start and again, before an MCP request, once
-  `skill-roles.json`'s mtime changed since the last read. A planning copy gets the `planner` role's
-  skills, and the switches of the others, at each `sf planner setup`.
+  `skill-roles.json`'s mtime or the shared settings file changed since the last read. A planning copy gets
+  the planner's skills, and the switches of the others, at each `sf planner setup`.
 - **`sf skills`** lists the installed skills (those the lock file lists whose folder has a
   `SKILL.md`): name, source (the lock file's `source`), updated (`updatedAt`, its date), one column
   per role (`on` or `-`), a `coordinator` column (below) and the description of the `SKILL.md`

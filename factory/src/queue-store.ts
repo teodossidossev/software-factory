@@ -11,6 +11,7 @@ import { FactoryError } from './errors.js';
 import { type GateTokens, now } from './jobs.js';
 import { sameTicket } from './queue-by-itself.js';
 import { WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
+import type { SkillNames } from './skills.js';
 import type { RevisionFinding } from './task-check-codex.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef } from './task-file.js';
 
@@ -168,8 +169,9 @@ export type QuestionIntent = z.infer<typeof questionSchema>;
 
 // One revision attempt as it is recorded: round, one-based (the round it would count as);
 // saved_sha256, the text the round saved (the input's when unchanged), null when it saved none; error,
-// redacted.
-export interface RevisionAttempt {
+// redacted; skills and skills_omitted, the skills its session got from the revision's list and those left
+// out (both there, also empty, when a list was in force; neither without one or without a session).
+export interface RevisionAttempt extends SkillNames {
   at: string;
   round: number;
   findings: RevisionFinding[];

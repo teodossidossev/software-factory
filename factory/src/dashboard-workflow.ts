@@ -24,13 +24,14 @@
 import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting, stateDir } from './config.js';
 import { choicesOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings } from './dashboard-workflow-choices.js';
-import { declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
+import { declaredPlanner, declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
+import { shownSharedSkills } from './planning-skills.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place } from './workflow-graph.js';
 import {
-  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, type Predicate, REQUEST_STAGE, SKILL_STEPS, type Status, type Step, TASK_CHECK_STAGE,
+  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, SKILL_STEPS, type Status, type Step, TASK_CHECK_STAGE,
   technicalRetries, type Template,
 } from './workflow-schema.js';
 import { readRoles, type RoleSkills, rolesOf } from './skill-roles.js';
@@ -173,7 +174,7 @@ export type WorkflowViewPlanningStage = {
   loop: { to: string; cap: string; rounds: number | null; enabled: boolean } | null;
   // The plan check's policy for the workspace (the task_check stage only, null elsewhere).
   policy: WorkflowViewCheckPolicy | null;
-  // What a workspace overlay may set on the plan check, plan revision or plan approval stage.
+  // What a workspace overlay may set on the stage.
   overlay_paths: string[];
   // The plan revision's policy for the workspace (the plan_revision stage only, null elsewhere).
   revision_policy: WorkflowViewRevisionPolicy | null;
@@ -183,6 +184,10 @@ export type WorkflowViewPlanningStage = {
   // The plan source for the workspace, planner or jira, from a settings file or the default (the
   // request stage only, null elsewhere; setting always null).
   planning_source: WorkflowViewPolicyValue | null;
+  // The skills of each agent of the plan check, the plan revision and the planner session, the fields as
+  // at a step (WorkflowViewStep); none elsewhere. claude at the planner session is the planning copy's;
+  // chatgpt is there only where ChatGPT's differ from it.
+  skills: Array<{ agent: 'claude' | 'codex' | 'chatgpt' } & Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'>>;
 };
 
 // One value of the plan revision's policy and where it comes from (src/plan-revision-settings.ts's
@@ -607,8 +612,8 @@ function nodeDefinition(value: Node): Definition {
 }
 
 // The Definition pane's document: the limits, the plan check's declared policy, the plan
-// revision's declared patch, the plan approval's declared mode and the plan source (declaredPolicy, declaredRevision,
-// as planning.task_check, planning.plan_revision, planning.approval and planning.request, when the overlay sets them), the flow (stepDefinition), the transitions, and
+// revision's declared patch, the plan approval's declared mode, the plan source and the planner's declared skills (declaredPolicy, declaredRevision, declaredPlanner,
+// as planning.task_check, planning.plan_revision, planning.approval, planning.request and planning.planner_session, when a settings file sets them), the flow (stepDefinition), the transitions, and
 // the bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
 function definition(workflow: Template, edges: WorkflowViewTransition[], shownLimits: WorkflowViewLimits): Definition {
   const { executors = {}, actions = {}, commands = {} } = workflow.bindings;
@@ -616,7 +621,7 @@ function definition(workflow: Template, edges: WorkflowViewTransition[], shownLi
   const source = workflow.planning?.stages.find((stage) => stage.id === REQUEST_STAGE)?.planning_source;
   const declared = Object.entries({
     [TASK_CHECK_STAGE]: declaredPolicy(workflow.planning), [PLAN_REVISION_STAGE]: declaredRevision(workflow.planning), [APPROVAL_STAGE]: approvalMode === undefined ? undefined : { mode: approvalMode },
-    [REQUEST_STAGE]: source === undefined ? undefined : { planning_source: source },
+    [REQUEST_STAGE]: source === undefined ? undefined : { planning_source: source }, [PLANNER_SESSION_STAGE]: declaredPlanner(workflow.planning),
   }).filter(([, value]) => value !== undefined);
   return {
     schema_version: workflow.schema_version,
@@ -702,8 +707,11 @@ const UNDER_CHANGED: readonly Layer[] = ['template', 'shared'];
 // each role's skills, which a step without a list of its own uses. choices (choicesOf) come from the
 // layer under the file the page changes (UNDER_CHANGED), by the same functions; without layers there
 // are none. The Workflow page's read and the editor's Preview and Save (src/workflow-overlay.ts)
-// answer the same projection.
-export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig, roles: RoleSkills = rolesOf(undefined)): WorkflowViewProjection {
+// answer the same projection. sharedSkills: the shared settings file's list for the planner, which is
+// ChatGPT's whether or not that file takes part in the workspace; undefined without one.
+export function projectWorkflowView(
+  workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig, roles: RoleSkills = rolesOf(undefined), sharedSkills?: readonly string[],
+): WorkflowViewProjection {
   const { workflow } = loaded;
   const layers = loaded.layers();
   const templateLayer = layers.find((layer) => layer.layer === 'template');
@@ -712,7 +720,7 @@ export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, e
   const yaml = stringify(definition(workflow, edges, shownLimits), { indent: 2, lineWidth: 0 });
   const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), roles };
   const valuesOf = (of: Projected): Pick<WorkflowViewProjection, 'nodes' | 'planning'> => ({
-    planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf), nodes: nodesOf(of.workflow.flow, ['flow'], null, of),
+    planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, roles, sharedSkills), nodes: nodesOf(of.workflow.flow, ['flow'], null, of),
   });
   const values = valuesOf(projected);
   const under = layers.findLast(({ layer }) => UNDER_CHANGED.includes(layer));
@@ -737,7 +745,7 @@ async function selection(workspace: string, configRoot: string, entry: Workspace
     }
     return { workspace, state: 'invalid', diagnostic: diagnosticOf(error, workspace) };
   }
-  return projectWorkflowView(workspace, loaded, entry, config, await readRoles(config.stateDir ?? stateDir()));
+  return projectWorkflowView(workspace, loaded, entry, config, await readRoles(config.stateDir ?? stateDir()), await shownSharedSkills(configRoot));
 }
 
 // The workspace the page shows when none is named: this one when it is registered, else the first.

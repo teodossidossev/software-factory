@@ -24,6 +24,7 @@ import { FactoryError } from './errors.js';
 import { plural } from './queue-plan.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, type CodexTask, findBwrap, GATE_SANDBOX_UNAVAILABLE, noTokens, redactedGateOutcome, runCodex, strictSchema } from './gate.js';
 import type { GateTokens } from './jobs.js';
+import { listSkills, type SkillBlocks, type SkillList } from './planning-skills.js';
 import { Redactor } from './redact.js';
 import type { Workspace } from './registry.js';
 import { issues, SEVERITIES, type Severity } from './review.js';
@@ -31,6 +32,7 @@ import { gateWrapper, type PathDenials, pathDenials } from './sandbox-denials.js
 import { factoryTokens } from './secrets.js';
 import { requestFile } from './setup.js';
 import { guardJiraWrite } from './jira-plan.js';
+import { SKILL_BLOCKS_LINE, type SkillNames } from './skills.js';
 import { checkTaskContent, TASK_DIR, taskSha256, type TicketRef, withFrontMatterOf } from './task-file.js';
 import type { CheckFinding, CheckOutput, CheckRecord } from './task-check.js';
 import { type RecordedKind, TicketHistory } from './ticket-history.js';
@@ -39,8 +41,9 @@ import { type RecordedKind, TicketHistory } from './ticket-history.js';
 // reasoning effort the run started with and their sources (codexRunSettings, src/gate.ts; overlay:
 // the workspace's plan check policy supplied it); model null: unknown. A part written before the
 // sources has model only: SF_CODEX_MODEL, or null for Codex's default; an older one has no executor
-// (it is codex all the same).
-export interface CodexCheck extends Partial<Omit<CodexRunSettings, 'model'>> {
+// (it is codex all the same). skills and skills_omitted: its own, when it or the Claude check beside it
+// has a list of skills in the workspace's settings; else both got the same, which the record names.
+export interface CodexCheck extends Partial<Omit<CodexRunSettings, 'model'>>, SkillNames {
   executor?: 'codex';
   // Why Codex checked: who wrote the Task file's text (codexCheckDue's reason), or the workspace's
   // choice of both checkers (BOTH_REASON).
@@ -66,6 +69,9 @@ export interface CodexCheckSettings {
   // The fields the workspace's plan check policy supplied (withPolicy, src/task-check-settings.ts):
   // their source is overlay.
   overlay?: { model?: true; effort?: true };
+  // The run's list of skills (planning.task_check.codex.skills, or the plan revision's own); absent
+  // without one: the check has the role task_check's, the revision none.
+  skills?: SkillList;
 }
 
 // One Codex check's run, beside the Claude check's session.
@@ -337,8 +343,9 @@ export function combinedCounts(record: Pick<CheckRecord, 'output' | 'codex'> & P
 const CHECKER_NAMES: Record<Checker, string> = { claude: 'the Claude check', codex: 'the Codex check' };
 export const REVISION_TOOLS_SENTENCE = 'You work read-only: you may run read-only commands inside this directory, the repository at the commit the check read (`rg`, `git log`, `git show`, reading files); do not leave it, and do not read credentials (`.env*` files, keys, `~/.ssh`, `~/.config`).';
 
-// The prompt of a revision: the rules, both checks' findings and the Task text.
-export function revisionPrompt(ticket: string, task: string, findings: readonly RevisionFinding[]): string {
+// The prompt of a revision: the rules, the <skill> blocks of its list (skills; none when empty), both
+// checks' findings and the Task text.
+export function revisionPrompt(ticket: string, task: string, findings: readonly RevisionFinding[], skills = ''): string {
   return [
     `You revise the Task file of ticket ${ticket} so that an Implementer can build it without a design decision of their own: the findings below come from its plan check (the Claude check and the Codex check).`,
     REVISION_TOOLS_SENTENCE,
@@ -351,6 +358,7 @@ export function revisionPrompt(ticket: string, task: string, findings: readonly 
     '- A finding that needs a decision only the user can make stays as it is: do not decide it, and add no requirement of your own.',
     '- Answer with JSON matching the output schema: one string, task, holding the full text of the revised Task file.',
     '',
+    ...(skills === '' ? [] : [SKILL_BLOCKS_LINE, skills, '']),
     'Findings:',
     ...(findings.length === 0 ? ['(none)'] : findings.map((item, index) =>
       `${index + 1}. [${item.severity}] [${item.kind}] ${item.where}: ${item.problem} Expected: ${item.expected} (found by ${item.checkers.map((name) => CHECKER_NAMES[name]).join(' and ')})`)),
@@ -462,10 +470,12 @@ export interface RevisionRun {
 
 // How a revision ended: its text (redacted, the saved front matter kept, valid Task content), or why
 // not: failed (a failure), sandbox (none to run in: never launched, nothing counted) or cancelled
-// (nothing counted); tokens: what Codex used.
-export type RevisionOutcome =
+// (nothing counted); tokens: what Codex used; names: the skills its session got from its list (absent
+// without a list or a session).
+export type RevisionOutcome = { names?: SkillNames } & (
   | { ok: true; task: string; tokens: GateTokens }
-  | { ok: false; kind: 'failed' | 'sandbox' | 'cancelled'; error: string; tokens: GateTokens };
+  | { ok: false; kind: 'failed' | 'sandbox' | 'cancelled'; error: string; tokens: GateTokens }
+);
 
 // The parts runRevision uses, replaceable in the tests.
 export interface RevisionRunDeps {
@@ -476,13 +486,16 @@ export interface RevisionRunDeps {
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 // Runs one revision. Never throws: Codex off, no sandbox (SF_SANDBOX off, no bwrap, a platform bwrap
-// cannot hold: never launched), a checkout or images that cannot be made, a wrapper that cannot be
+// cannot hold: never launched), a listed skill that is not installed (before the checkout is made), a
+// checkout or images that cannot be made, a wrapper that cannot be
 // built, a failed or timed-out run, a run over SF_GATE_MAX_TOKENS and an answer that is not a usable
 // Task file each end it without a text; the error is redacted. The checkout goes on every way out.
 export async function runRevision(run: RevisionRun, settings: CodexCheckSettings, deps: RevisionRunDeps = {}): Promise<RevisionOutcome> {
   // Every error is also cleared of the factory's tokens and the environment's long values (freeText).
   const quiet = new Redactor({ cwd: run.workspace.workCheckout, secrets: await factoryTokens({ stateDir: run.stateDir }).catch(() => []) });
-  const fail = (kind: 'failed' | 'sandbox' | 'cancelled', error: string, tokens: GateTokens = noTokens()): RevisionOutcome => ({ ok: false, kind, error: quiet.freeText(error).slice(0, 1000), tokens });
+  // The names of the skills the session got, once one was started with a list.
+  let sent: { names?: SkillNames } = {};
+  const fail = (kind: 'failed' | 'sandbox' | 'cancelled', error: string, tokens: GateTokens = noTokens()): RevisionOutcome => ({ ok: false, kind, error: quiet.freeText(error).slice(0, 1000), tokens, ...sent });
   const cancelled = (tokens?: GateTokens): RevisionOutcome => fail('cancelled', 'The plan revision was cancelled.', tokens);
   if (run.signal.aborted) {
     return cancelled();
@@ -496,6 +509,14 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
   const bwrapPath = (deps.findBwrap ?? findBwrap)();
   if (bwrapPath === undefined) {
     return fail('sandbox', 'The plan revision runs only inside bubblewrap, and there is no bwrap on PATH.');
+  }
+  let skills: SkillBlocks | undefined;
+  if (settings.skills !== undefined) {
+    const listed = await listSkills(settings.skills).catch((error: unknown) => ({ error: `The plan revision could not read its skills: ${errorText(error)}` }));
+    if ('error' in listed) {
+      return fail('failed', listed.error);
+    }
+    skills = listed;
   }
   let checkout: RevisionCheckout;
   try {
@@ -518,10 +539,13 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     if (run.signal.aborted) {
       return cancelled();
     }
-    const outcome = await (deps.runCodex ?? runCodex)(revisionPrompt(run.ticket, run.task, run.findings), {
+    const outcome = await (deps.runCodex ?? runCodex)(revisionPrompt(run.ticket, run.task, run.findings, skills?.text), {
       codexPath: settings.gate.codexPath, cwd: checkout.root, dir, model: settings.model, effort: settings.effort, timeoutMs: settings.timeoutMs,
       signal: run.signal, images: checkout.images, wrapper, bwrapPath,
     }, REVISION_TASK);
+    if (skills !== undefined && (outcome.ok || outcome.code !== GATE_SANDBOX_UNAVAILABLE)) {
+      sent = { names: skills.names };
+    }
     if (run.signal.aborted) {
       return cancelled(outcome.tokens);
     }
@@ -546,7 +570,7 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     if (dropped.length > 0) {
       return fail('failed', `The revision drops or changes ${plural(dropped.length, 'protected line')} of the Task (a decision, a quotation, an approval, a waiver or a grant); it is not used.`, outcome.tokens);
     }
-    return { ok: true, task: text, tokens: outcome.tokens };
+    return { ok: true, task: text, tokens: outcome.tokens, ...sent };
   } catch (error) {
     return fail('failed', quiet.failure(`The plan revision failed: ${errorText(error)}`));
   } finally {

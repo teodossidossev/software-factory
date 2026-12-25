@@ -214,7 +214,7 @@ function fmControls(shown: WfShown, at: string): HTMLElement[] {
 
 // The rows of what is selected: a value the workspace's file can set in an element of its own, what
 // it means (wpMeaning) and its controls under it, and a name for the rail's click (fmGo); and three
-// sentences where the page's form does not reach: a step's skills, a model its launch does not take,
+// sentences where the page's form does not reach: a step's or a planning stage's skills, a model its launch does not take,
 // and an added step without a switch. All go by the row's place, never by its name.
 function fmRows(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): HTMLElement {
   const step = found.kind === 'step' ? found.step : null;
@@ -239,7 +239,8 @@ function fmRows(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
         row.append(el('p', 'muted fs12', without));
       }
     }
-    if (ofStep('skills') && step!.executor_kind === 'agent' && wf.canEdit && !workflowEditorOpen()) {
+    const skills = step === null ? at?.endsWith('.skills') === true : ofStep('skills') && step.executor_kind === 'agent';
+    if (skills && wf.canEdit && !workflowEditorOpen()) {
       row.append(el('p', 'muted fs12', 'Skills are chosen in the YAML, step by step.'));
     }
     list.append(el('dt', '', name), row);

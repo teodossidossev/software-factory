@@ -396,6 +396,112 @@ test('sf serve without a planning skill gives the Quick start alone; a missing f
   }
 });
 
+test('sf serve takes ChatGPT\'s planning skills from the shared settings\' list, reads a change of the file without a restart and logs it; with a broken file it warns and gives the role\'s skills', async () => {
+  const handbook = await readFile(HANDBOOK, 'utf8');
+  const quickStart = handbookSection(handbook, '## Quick start');
+  const body = { grilling: 'Interview the user relentlessly about every aspect of the plan.', prototype: 'Build a throwaway prototype that answers one question.' };
+  const withSkills = (...bodies: string[]): string => `${quickStart}\n\n## Planning method\n\n${PLANNING}\n\n${bodies.join('\n\n')}`;
+  const config = join(temp, 'shared-list-config');
+  const shared = join(config, 'workflows', '_shared.yaml');
+  const list = (skills: string): Promise<void> => writeFile(shared, `schema_version: 1\nextends: classic\nplanning:\n  planner_session:\n    skills: ${skills}\n`);
+  await mkdir(join(config, 'workflows'), { recursive: true });
+  await list('[prototype]');
+  const served = await serve({ SF_CONFIG_DIR: config, SF_STATE_DIR: join(temp, 'shared-list-state') });
+  const instructions = async (): Promise<string | undefined> => {
+    const client = await connect(served);
+    try {
+      return client.getInstructions();
+    } finally {
+      await client.close();
+    }
+  };
+  // The planning lines of the log, each once.
+  const logged = (): string[] => served.output().split('\n').filter((line) => /planning method|planning skill|ChatGPT plans/.test(line));
+  assert.equal(await instructions(), withSkills(body.prototype));
+  assert.deepEqual(logged(), []);
+
+  const again = 'mcp: the planning method was read again (workflows/_shared.yaml changed)';
+  await list('[grilling, prototype]');
+  assert.equal(await instructions(), withSkills(body.grilling, body.prototype));
+  assert.deepEqual(logged(), [again]);
+  await list('[]');
+  assert.equal(await instructions(), quickStart);
+  assert.deepEqual(logged(), [again, again]);
+
+  // Broken: the role's skills (the default grilling and prototype), and the warning once.
+  const warning = 'warning: workflows/_shared.yaml:5:5: planning.planner_session.skills: Expected array.; ChatGPT plans as without a list in the shared settings';
+  await list('7');
+  assert.equal(await instructions(), withSkills(body.grilling, body.prototype));
+  assert.equal(await instructions(), withSkills(body.grilling, body.prototype));
+  assert.deepEqual(logged(), [again, again, warning]);
+
+  // A line break in a quoted key stays inside the one warning: it makes no log line of its own.
+  await writeFile(shared, `schema_version: 1\nextends: classic\n"x\\n${again}": 1\n`);
+  assert.equal(await instructions(), withSkills(body.grilling, body.prototype));
+  assert.deepEqual(logged(), [again, again, warning, `warning: workflows/_shared.yaml:3:1: x\\n${again}: Unknown field.; ChatGPT plans as without a list in the shared settings`]);
+
+  // A listed skill that is not installed is left out, with its path; then the file goes.
+  await list('[absent, prototype]');
+  assert.equal(await instructions(), withSkills(body.prototype));
+  assert.equal(logged().at(-1), `warning: no planning skill at ${join(temp, 'agents', 'skills', 'absent', 'SKILL.md')}; the method is the other skills`);
+  await rm(shared);
+  assert.equal(await instructions(), withSkills(body.grilling, body.prototype));
+  assert.deepEqual([logged().length, logged().at(-1)], [6, again]);
+  // Both files, and the roles' alone as before.
+  const roles = join(temp, 'shared-list-state', 'skill-roles.json');
+  await writeFile(roles, JSON.stringify({ version: 1, roles: { planner: ['prototype'] } }));
+  await list('[grilling]');
+  assert.equal(await instructions(), withSkills(body.grilling));
+  assert.equal(logged().at(-1), 'mcp: the planning method was read again (skill-roles.json and workflows/_shared.yaml changed)');
+  await rm(roles);
+  assert.equal(await instructions(), withSkills(body.grilling));
+  assert.equal(logged().at(-1), 'mcp: the planning method was read again (skill-roles.json changed)');
+  assert.equal(await stop(served), 0);
+});
+
+test('sf serve starts with the shared settings\' list, an empty one too, when SF_PLAN_SKILL cannot be read, and keeps its method when the list goes; without a list it refuses to start', async () => {
+  const quickStart = handbookSection(await readFile(HANDBOOK, 'utf8'), '## Quick start');
+  const config = join(temp, 'unread-skill-config');
+  const shared = join(config, 'workflows', '_shared.yaml');
+  const unread = join(temp, 'unread-skill'); // a folder: its reading fails, it is not missing
+  const extra = { SF_CONFIG_DIR: config, SF_STATE_DIR: join(temp, 'unread-skill-state'), SF_PLAN_SKILL: unread };
+  await mkdir(join(config, 'workflows'), { recursive: true });
+  await mkdir(unread);
+  for (const [skills, instructions] of [
+    ['[prototype]', `${quickStart}\n\n## Planning method\n\n${PLANNING}\n\nBuild a throwaway prototype that answers one question.`],
+    ['[]', quickStart],
+  ] as const) {
+    await writeFile(shared, `schema_version: 1\nextends: classic\nplanning:\n  planner_session:\n    skills: ${skills}\n`);
+    const served = await serve(extra);
+    const answered = async (): Promise<void> => {
+      const client = await connect(served);
+      assert.equal(client.getInstructions(), instructions, skills);
+      await client.close();
+    };
+    await answered();
+    assert.doesNotMatch(served.output(), /planning (skill|method)|EISDIR/);
+    // The list goes while it runs: ChatGPT is answered on, with the method read before, and one line says so.
+    await rm(shared);
+    await answered();
+    assert.equal(await stop(served), 0);
+    assert.deepEqual(served.output().split('\n').filter((line) => /planning (skill|method)|EISDIR/.test(line)),
+      ['warning: the planning method could not be read again (workflows/_shared.yaml changed): EISDIR: illegal operation on a directory, read; the one read before stays']);
+  }
+  // Refused before anything of the server is made (its token, made before the jobs go on), also with a
+  // broken shared file, whose own warning stands before the error.
+  const state = join(temp, 'unread-skill-refused');
+  for (const broken of [false, true]) {
+    if (broken) {
+      await writeFile(shared, 'schema_version: 1\nextends: classic\nplanning:\n  planner_session:\n    skills: 7\n');
+    }
+    const refused = await runCli(['serve'], { ...extra, SF_STATE_DIR: state });
+    assert.equal(refused.code, 1, refused.stderr);
+    assert.match(refused.stderr, /EISDIR/);
+    assert.equal(refused.stderr.split('ChatGPT plans as without a list').length - 1, broken ? 1 : 0, refused.stderr);
+    await assert.rejects(readFile(join(state, MCP_TOKEN_FILE)), { code: 'ENOENT' });
+  }
+});
+
 test('loadHandbook strips the skill\'s front matter; SF_PLAN_SKILL= or a missing file leaves no skill', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sf-plan-skill-'));
   try {

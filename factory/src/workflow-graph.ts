@@ -265,10 +265,10 @@ class Checker {
     if (step.enabled === false && step.optional !== true) {
       this.#problem(at('enabled'), 'Only an optional step can be disabled.');
     }
-    // Each skill installed (a claim's, Save's or sf workflow validate's check): its one-based place, never its name.
+    // Each skill installed (a claim's, Save's or sf workflow validate's check).
     (step.skills ?? []).forEach((skill, index) => {
       if (this.#registered !== undefined && !this.#registered.has(skill)) {
-        this.#problem(at('skills'), `Skill ${index + 1} is not installed (sf skills lists the installed ones).`);
+        this.#problem(at('skills'), notInstalled(index));
       }
     });
     if (executor === undefined) {
@@ -440,6 +440,19 @@ class Checker {
 // or parallel-skills rule.
 export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true): Problem[] {
   return new Checker(workflow, registered, skillRules).check();
+}
+
+// The refusal of a listed skill that is not installed: its one-based place, never its name.
+const notInstalled = (index: number): string => `Skill ${index + 1} is not installed (sf skills lists the installed ones).`;
+
+// The problems of the planning stages' skills (each checker's of the plan check, the plan revision's
+// and the planner's), as checkWorkflow's of the steps': each must be among registered, the installed
+// skills' names; without it, none is checked.
+export function planningSkillProblems(workflow: Template, registered?: ReadonlySet<string>): Problem[] {
+  return registered === undefined ? [] : (workflow.planning?.stages ?? []).flatMap((stage, at) => {
+    const lists: Array<[Path, readonly string[] | undefined]> = [[['claude', 'skills'], stage.claude?.skills], [['codex', 'skills'], stage.codex?.skills], [['skills'], stage.skills]];
+    return lists.flatMap(([field, names = []]) => names.flatMap((name, index) => (registered.has(name) ? [] : [{ path: ['planning', 'stages', at, ...field], message: notInstalled(index) }])));
+  });
 }
 
 // The problems of the steps' skills that no launch would use, in a loaded layer: a list that names one

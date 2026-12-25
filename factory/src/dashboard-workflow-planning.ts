@@ -1,7 +1,7 @@
 // The planning part of the Workflow page's answer (src/dashboard-workflow.ts projectWorkflowView,
 // which has its types): the template's planning stages with, for the workspace, the plan check's
 // policy, the plan revision's, the plan approval's mode and the plan source, each value with where it
-// comes from; and the values the settings files declare, as the page's YAML shows them. A value a
+// comes from, and each agent's skills (stageSkillsOf); and the values the settings files declare, as the page's YAML shows them. A value a
 // settings file states names that file: the shared settings file (shared) when LoadedWorkflow.setIn
 // says it set the stage's field, else the workspace's own (overlay).
 import {
@@ -10,10 +10,11 @@ import {
 } from './dashboard-workflow.js';
 import { sourcedRevisionPolicy } from './plan-revision-settings.js';
 import type { WorkspaceEntry } from './registry.js';
+import type { RoleSkills } from './skill-roles.js';
 import type { Path } from './workflow-graph.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, type Planning,
-  REQUEST_POLICY_FIELDS, REQUEST_STAGE, TASK_CHECK_POLICY_FIELDS, TASK_CHECK_STAGE,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch,
+  PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, type Planning, REQUEST_POLICY_FIELDS, REQUEST_STAGE, TASK_CHECK_POLICY_FIELDS, TASK_CHECK_STAGE,
 } from './workflow-schema.js';
 
 type Definition = Record<string, unknown>;
@@ -59,8 +60,9 @@ export function declaredPolicy(planning: Planning | undefined): Definition | und
   if (stage === undefined) {
     return undefined;
   }
-  const provider = (fields: { model?: string; effort?: string } | undefined): Definition | undefined => (fields === undefined ? undefined : {
+  const provider = (fields: EffectivePlanningStage['claude']): Definition | undefined => (fields === undefined ? undefined : {
     ...(fields.model !== undefined ? { model: modelOrNull(fields.model) } : {}), ...(fields.effort !== undefined ? { effort: plainOrNull(fields.effort) } : {}),
+    ...(fields.skills !== undefined ? { skills: [...fields.skills] } : {}),
   });
   const fields: Array<[string, unknown]> = [['enabled', stage.enabled], ['executor', stage.executor], ['claude', provider(stage.claude)], ['codex', provider(stage.codex)]];
   const declared = fields.filter(([, value]) => value !== undefined);
@@ -68,22 +70,58 @@ export function declaredPolicy(planning: Planning | undefined): Definition | und
 }
 
 // The plan check's policy fields a workspace overlay may set (planning.task_check), each provider's
-// model and effort apart.
-const TASK_CHECK_PATHS: readonly string[] = TASK_CHECK_POLICY_FIELDS.flatMap((field) => (field === 'claude' || field === 'codex' ? [`${field}.model`, `${field}.effort`] : [field]))
+// model, effort and skills apart.
+const TASK_CHECK_PATHS: readonly string[] = TASK_CHECK_POLICY_FIELDS.flatMap((field) => (field === 'claude' || field === 'codex' ? [`${field}.model`, `${field}.effort`, `${field}.skills`] : [field]))
   .map((field) => `planning.${TASK_CHECK_STAGE}.${field}`);
 const PLAN_REVISION_PATHS = PLAN_REVISION_POLICY_FIELDS.map((field) => `planning.${PLAN_REVISION_STAGE}.${field}`);
 const APPROVAL_PATHS = APPROVAL_POLICY_FIELDS.map((field) => `planning.${APPROVAL_STAGE}.${field}`);
 const REQUEST_PATHS = REQUEST_POLICY_FIELDS.map((field) => `planning.${REQUEST_STAGE}.${field}`);
+const PLANNER_SESSION_PATHS = PLANNER_SESSION_POLICY_FIELDS.map((field) => `planning.${PLANNER_SESSION_STAGE}.${field}`);
 const OVERLAY_PATHS: Readonly<Record<string, readonly string[]>> = {
-  [TASK_CHECK_STAGE]: TASK_CHECK_PATHS, [PLAN_REVISION_STAGE]: PLAN_REVISION_PATHS, [APPROVAL_STAGE]: APPROVAL_PATHS, [REQUEST_STAGE]: REQUEST_PATHS,
+  [TASK_CHECK_STAGE]: TASK_CHECK_PATHS, [PLAN_REVISION_STAGE]: PLAN_REVISION_PATHS, [APPROVAL_STAGE]: APPROVAL_PATHS, [REQUEST_STAGE]: REQUEST_PATHS, [PLANNER_SESSION_STAGE]: PLANNER_SESSION_PATHS,
 };
+
+// The planner stage's setting that the answer leaves out: the stage's skills say what it holds.
+const PLANNER_SKILLS_SETTING = 'planner skills (skill-roles.json)';
+
+type StageSkills = WorkflowViewPlanningStage['skills'];
+type SkillsRow = StageSkills[number];
+
+// The skills of a stage's agents: a settings file's list, else the role's (task_check, planner), and
+// the plan revision's nothing without a list. The planner's are the planning copy's; ChatGPT has an entry
+// of its own only where its names or their order differ from those: it has the shared settings file's
+// list (sharedSkills), else the role's, since it reads no workspace's file. fileOf: the settings file
+// that set a field of the stage.
+function stageSkillsOf(stage: EffectivePlanningStage, roles: RoleSkills, sharedSkills: readonly string[] | undefined, fileOf: (...field: string[]) => WorkflowViewFile | null): StageSkills {
+  const row = (agent: SkillsRow['agent'], list: readonly string[] | undefined, role: readonly string[] | undefined, file: WorkflowViewFile | null): SkillsRow => (
+    list !== undefined ? { agent, skills: [...list], skills_from: 'step', skills_in: file } : { agent, skills: [...(role ?? [])], skills_from: role === undefined ? null : 'role', skills_in: null });
+  if (stage.id === TASK_CHECK_STAGE) {
+    return (['claude', 'codex'] as const).map((agent) => row(agent, stage[agent]?.skills, roles.task_check, fileOf(agent, 'skills')));
+  }
+  if (stage.id === PLAN_REVISION_STAGE) {
+    return [row('codex', stage.skills, undefined, fileOf('skills'))];
+  }
+  if (stage.id !== PLANNER_SESSION_STAGE) {
+    return [];
+  }
+  const [copy, chatgpt] = [row('claude', stage.skills, roles.planner, fileOf('skills')), row('chatgpt', sharedSkills, roles.planner, 'shared')];
+  return JSON.stringify(copy.skills) === JSON.stringify(chatgpt.skills) ? [copy] : [copy, chatgpt];
+}
+
+// The planner's skills the planner_session stage declares, as the Definition pane shows them under
+// planning.planner_session; undefined when it declares none.
+export function declaredPlanner(planning: Planning | undefined): Definition | undefined {
+  const skills = planning?.stages.find((item) => item.id === PLANNER_SESSION_STAGE)?.skills;
+  return skills === undefined ? undefined : { skills: [...skills] };
+}
 
 // The plan revision's patch the plan_revision stage declares (the settings files merged it), as the
 // Definition pane shows it under planning.plan_revision: a model through modelOrNull, an effort
 // through plainOrNull; undefined when it declares none.
 export function declaredRevision(planning: Planning | undefined): Definition | undefined {
   const stage = planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
-  const fields: Array<[string, unknown]> = [['enabled', stage?.enabled], ['executor', stage?.executor], ['model', modelOrNull(stage?.model)], ['effort', plainOrNull(stage?.effort)], ['rounds', stage?.rounds]];
+  const fields: Array<[string, unknown]> = [['enabled', stage?.enabled], ['executor', stage?.executor], ['model', modelOrNull(stage?.model)], ['effort', plainOrNull(stage?.effort)], ['rounds', stage?.rounds],
+    ['skills', stage?.skills === undefined ? undefined : [...stage.skills]]];
   const declared = fields.filter(([, value]) => value !== undefined);
   return declared.length === 0 ? undefined : Object.fromEntries(declared);
 }
@@ -107,9 +145,12 @@ function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry, 
 // cap, or no value, gives null and a loop that is off. The task_check stage carries the plan check's
 // policy for the workspace (policyOf), the plan_revision stage the revision's (revisionPolicyOf), the
 // approval stage the plan approval's mode and the request stage the plan source (each a settings
-// file's, else the default), each with its overlay paths. fileOf: the settings file that set the value
-// at a path of the effective workflow. The planning is described only: nothing here runs it.
-export function planningOf(planning: Planning, entry: WorkspaceEntry, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null): WorkflowViewPlanning {
+// file's, else the default), each with its overlay paths, and each stage its agents' skills (stageSkillsOf,
+// from roles and the shared settings file's list for the planner). fileOf: the settings file that set
+// the value at a path of the effective workflow. The planning is described only: nothing here runs it.
+export function planningOf(
+  planning: Planning, entry: WorkspaceEntry, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null, roles: RoleSkills, sharedSkills?: readonly string[],
+): WorkflowViewPlanning {
   const statedAt = (index: number): StatedIn => (...field) => (fileOf(['planning', 'stages', index, ...field]) === 'shared' ? 'shared' : 'overlay');
   const revisionAt = planning.stages.findIndex((stage) => stage.id === PLAN_REVISION_STAGE);
   const revision = revisionAt < 0 ? undefined : revisionPolicyOf(planning.stages[revisionAt]!, entry, settings, statedAt(revisionAt));
@@ -129,7 +170,7 @@ export function planningOf(planning: Planning, entry: WorkspaceEntry, settings: 
       id: stage.id, label: stage.label, executors: stage.executors.map(({ kind, handler }) => ({ kind, handler })),
       user: stage.executors.some((executor) => executor.kind === 'human'), within: stage.within ?? null, optional: stage.optional ?? false,
       when: stage.when, does: stage.does, facts: (stage.facts ?? []).map(({ label, value }) => ({ label, value })),
-      settings: (stage.settings ?? []).map(({ name, readers }) => ({ name, readers: [...readers] })),
+      settings: (stage.settings ?? []).filter(({ name }) => name !== PLANNER_SKILLS_SETTING).map(({ name, readers }) => ({ name, readers: [...readers] })),
       records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
       loop: stage.loop === undefined ? null : loopOf(stage.loop),
       policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings, statedAt(index)) : null,
@@ -137,6 +178,7 @@ export function planningOf(planning: Planning, entry: WorkspaceEntry, settings: 
       revision_policy: stage.id === PLAN_REVISION_STAGE ? revision! : null,
       approval_mode: stage.id === APPROVAL_STAGE ? choice(index, 'mode', DEFAULT_APPROVAL_MODE) : null,
       planning_source: stage.id === REQUEST_STAGE ? choice(index, 'planning_source', DEFAULT_PLANNING_SOURCE) : null,
+      skills: stageSkillsOf(stage, roles, sharedSkills, (...field) => fileOf(['planning', 'stages', index, ...field])),
     })),
   };
 }

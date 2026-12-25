@@ -15,9 +15,10 @@
 //    .claude itself is refused, a configuration file that stays is a warning;
 // 4. /.claude/ in the copy's .git/info/exclude;
 // 5. .claude and .claude/skills checked without following a link, and the paths written here (the
-//    planner role's skills among them) refused when the repository tracks them;
-// 6. the factory's planning-tasks skill copied into .claude/skills, then the planner role's skills
-//    from the skills snapshot as it is (src/skills.ts; nothing synced);
+//    planner's skills among them) refused when the repository tracks them;
+// 6. the factory's planning-tasks skill copied into .claude/skills, then the planner's skills
+//    (src/planning-skills.ts, read before step 3): the workflow's list for the planner from the
+//    installed skills, else the planner role's from the skills snapshot as it is (nothing synced);
 // 6b. <planning folder>/prototypes/<workspace>, made 0700 when missing, never through a link;
 // 7. .claude/planning-copy.md: where the user's request, rules, the workspace's English vision and
 //    the ticket's prototypes folder are;
@@ -39,7 +40,7 @@
 // its paths shown with the same placeholders.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, cp, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,6 +53,7 @@ import { withoutHostTokens } from './forge.js';
 import { type GitResult, runGit } from './git.js';
 import { PACKAGE_ROOT } from './package-root.js';
 import { callSocket, PLANNER_CHANGED } from './ipc.js';
+import { copyAfresh, installPlannerSkills, plannerSkills } from './planning-skills.js';
 import { acceptTrustDialog, copyTrusted, markWaiting, plannerSessionCommand, recordLink } from './planner-session.js';
 import { plannerWaiting } from './planner-waiting.js';
 import { checkPrototypes, preparePrototypes, PROTOTYPES_DIR, prototypesRoot } from './prototypes.js';
@@ -61,8 +63,7 @@ import { DASHBOARD_TOKEN_FILE, MCP_TOKEN_FILE } from './secrets.js';
 import { mcpBaseUrl, redactMcpToken, requireMcpToken, SERVER_NAME } from './server.js';
 import { COPY_SPARSE_PATTERNS, repositoryConfigIn } from './repository-config.js';
 import { requestFile } from './setup.js';
-import { readRoles, SKILL_NAME } from './skill-roles.js';
-import { skillsSnapshot } from './skills.js';
+import { SKILL_NAME } from './skill-roles.js';
 import { tunnelProfile } from './tunnel.js';
 import { visionIndex, visionRoot } from './vision.js';
 
@@ -312,6 +313,10 @@ interface Planning {
 // Steps 3 to 9.
 async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
   const { name, copy } = planning;
+  // The planner's skills but the factory's own planning-tasks: a settings file that fails its checks and
+  // a listed skill that is not installed stop the setup here.
+  const planner = await plannerSkills(name, SKILL, deps);
+
   // 3. Clone or refresh.
   const { base, notes } = await cloneOrRefresh(planning);
 
@@ -321,29 +326,14 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
   // 4. The exclude.
   await excludeClaude(copy);
 
-  // 5. The .claude folder, never through a link. The planner role's skills other than the
-  // factory's own planning-tasks.
-  const plannerSkills = (await readRoles(deps.stateDir)).planner.filter((skill) => skill !== SKILL);
-  await prepareClaudeFolder(copy, name, plannerSkills);
+  // 5. The .claude folder, never through a link.
+  await prepareClaudeFolder(copy, name, planner.names);
 
-  // 6. The skill.
+  // 6. The skills. The warnings (the role's that the snapshot lacks) wait for step 9, so the trust
+  // dialog is answered before any line is printed; a later step that fails prints them before its error.
   const skills = join(copy, '.claude', 'skills');
   await copyAfresh(SKILL_SOURCE, join(skills, SKILL));
-  // The planner role's skills, copied from the skills snapshot as it is (its link read once); one it
-  // lacks is a warning, and the copy keeps what it has at that path. The warnings wait for step 9,
-  // so the trust dialog is answered before any line is printed; a later step that fails prints
-  // them before its error.
-  const snapshot = await realpath(skillsSnapshot(deps.stateDir)).catch(() => undefined);
-  const installed: string[] = [];
-  const lacking: string[] = [];
-  for (const skill of plannerSkills) {
-    if (snapshot !== undefined && (await stat(join(snapshot, skill)).then((info) => info.isDirectory(), () => false))) {
-      await copyAfresh(join(snapshot, skill), join(skills, skill));
-      installed.push(skill);
-    } else {
-      lacking.push(`warning: the planner's skill ${skill} is not in the factory's skills snapshot; the copy goes without it (sf skills shows what is installed).`);
-    }
-  }
+  const { installed, lacking } = await installPlannerSkills(planner, skills, deps);
   let lines: string[];
   try {
     // 6b. The prototypes folder: the one place the planner writes.
@@ -359,7 +349,7 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
     // keys at every run.
     const settings = plannerSettings(deps.env, deps.stateDir, [...new Set([copy, await realpath(copy)])], prototypes);
     const home = deps.env.HOME || homedir();
-    const off = await skillsOff(join(claudeConfigDir(deps.env, home), 'skills'), skills, [SKILL, ...plannerSkills]);
+    const off = await skillsOff(join(claudeConfigDir(deps.env, home), 'skills'), skills, [SKILL, ...planner.names]);
     await writeSettings(copy, name, settings, { skillOverrides: Object.fromEntries(off.map((skill) => [skill, 'off'])), syncClaudeAiSkills: false });
 
     // 8. The MCP server.
@@ -384,7 +374,7 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
       ...notes,
       `Planning copy of ${name}: ${copy} (${base} at ${short})`,
       `MCP server ${SERVER_NAME}: registered for this folder only (Claude Code local scope)`,
-      `${installed.length > 0 ? 'Skills' : 'Skill'} ${[SKILL, ...installed].join(', ')}: installed in .claude/skills`,
+      `${installed.length > 0 ? 'Skills' : 'Skill'} ${[SKILL, ...installed].join(', ')}: installed in .claude/skills${planner.list === undefined ? '' : ` (the list in ${planner.list.file})`}`,
       `Skills switched off for the planner: ${off.length} of yours (skillOverrides), and your claude.ai skills (syncClaudeAiSkills false)`,
       `Pointers: ${POINTERS}`,
       `Prototypes: ${prototypes}/<ticket>/, the one folder the planner writes`,
@@ -402,13 +392,6 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
   for (const line of [...lacking, ...lines]) {
     deps.print(line);
   }
-}
-
-// The folder source copied to dest, whatever was at dest removed first (rm removes a link there
-// itself, never its target).
-async function copyAfresh(source: string, dest: string): Promise<void> {
-  await rm(dest, { recursive: true, force: true });
-  await cp(source, dest, { recursive: true });
 }
 
 // A missing copy cloned; an existing one checked, fetched and its base branch fast-forwarded. The

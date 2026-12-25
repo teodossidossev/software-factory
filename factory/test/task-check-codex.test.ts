@@ -33,8 +33,10 @@ import {
 } from '../src/task-check-codex.js';
 import { writeTask } from '../src/task-file.js';
 import { within } from '../src/test-command.js';
+import { rolesOf, writeRoles } from '../src/skill-roles.js';
+import { syncSkills } from '../src/skills.js';
 import { TicketHistory } from '../src/ticket-history.js';
-import { bwrapLog, call, codexLog, codexScript, type Env, fakeCodex, newEnv, newRepo, reviewLog, reviewScript, runCli, serve, stop, temp } from './support/harness.js';
+import { bwrapLog, call, codexLog, codexScript, type Env, FAKE_SKILLS, fakeCodex, newEnv, newRepo, reviewLog, reviewScript, runCli, serve, stop, temp } from './support/harness.js';
 
 const OUTSIDE = 'it was written outside the factory\'s tools (an editor or a session\'s file tools)';
 
@@ -700,6 +702,92 @@ test('SF-412: a settings change reaches the next check, the stored results and p
   await assert.rejects(approvePlan(workspace, 'P-7', history, jobs, taskSha256(`${content}x`), second.points_proposal!.proposal_id!), (error: FactoryError) => error.code === 'task_changed');
   const approved = await approvePlan(workspace, 'P-7', history, jobs, taskSha256(content), second.points_proposal!.proposal_id!);
   assert.equal(approved.recorded, true);
+});
+
+// ------------------------------------------------------------------ the checkers' own lists of skills
+
+// The prompt block of one installed fake skill.
+const block = (name: string): string => `<skill name="${name}">\n---\nname: ${name}\ndescription: The fake ${name} skill\n---\n\n${FAKE_SKILLS[name]}\n</skill>`;
+// The names a prompt has blocks of.
+const blocksIn = (prompt: string): string[] => [...prompt.matchAll(/^<skill name="([^"]+)">$/gm)].map((match) => match[1]!);
+const missing = (field: string, place: number, name: string): string =>
+  `workflows/app.yaml: planning.task_check.${field}.skills: Skill ${place} ("${name}") is not installed (sf skills lists the installed ones). Install it, or take it out of the list.`;
+
+test('the checkers\' lists: Claude and Codex each get their own list\'s blocks from the installed skills, and the codex part its own names; Codex alone uses its own list, whatever Claude\'s names; a change reaches the next check', async () => {
+  const { env, content } = await codexEnv('lists-both', 'L-1');
+  // No snapshot of the factory's skills is needed for a list.
+  await policy(env, ['executor: both', 'claude: {skills: [tdd]}', 'codex: {skills: [grilling, prototype]}']);
+  await reviewScript(env, [{ output: CLAUDE }]);
+  await codexScript(env, [{ output: CODEX }, { output: CODEX }]);
+  const run = await runCli(env, ['check-task', 'app', 'L-1']);
+  assert.equal(run.code, 0, run.stderr);
+  const [claude] = await reviewLog(env);
+  const [codex] = await codexLog(env);
+  assert.deepEqual([blocksIn(claude!.prompt), blocksIn(codex!.prompt)], [['tdd'], ['grilling', 'prototype']]);
+  assert.equal(claude!.prompt, checkPrompt('L-1', content, '', block('tdd')));
+  assert.equal(codex!.prompt, codexCheckPrompt(checkPrompt('L-1', content, '', `${block('grilling')}\n${block('prototype')}`)));
+  const record = await stored(env, 'L-1', content);
+  assert.deepEqual([record.skills, record.skills_omitted, record.codex?.skills, record.codex?.skills_omitted], [['tdd'], [], ['grilling', 'prototype'], []]);
+
+  // Codex alone: its list, and the record's names are its own. Claude does not check, so a missing skill in its list says nothing.
+  await policy(env, ['executor: codex', 'claude: {skills: [absent]}', 'codex: {skills: [tdd]}']);
+  const alone = await runCli(env, ['check-task', 'app', 'L-1']);
+  assert.equal(alone.code, 0, alone.stderr);
+  assert.deepEqual([(await reviewLog(env)).length, blocksIn((await codexLog(env))[1]!.prompt)], [1, ['tdd']]);
+  const own = await stored(env, 'L-1', content);
+  assert.deepEqual([own.executor, own.skills, own.skills_omitted, own.codex], ['codex', ['tdd'], [], undefined]);
+});
+
+test('a listed skill that is not installed fails the check before any session, with its place, name and what to do; of two lists Claude\'s is looked at first, and Codex\'s fails Claude\'s check too; the record has no names', async () => {
+  const { env, content } = await codexEnv('lists-missing', 'L-2');
+  await reviewScript(env, [{ output: CLAUDE }]);
+  await codexScript(env, [{ output: CODEX }]);
+  for (const [lines, error] of [
+    [['executor: both', 'claude: {skills: [tdd, absent]}', 'codex: {skills: [gone]}'], missing('claude', 2, 'absent')],
+    [['executor: both', 'claude: {skills: [tdd]}', 'codex: {skills: [gone]}'], missing('codex', 1, 'gone')],
+    [['executor: claude', 'claude: {skills: [absent]}'], missing('claude', 1, 'absent')],
+    [['executor: codex', 'codex: {skills: [grilling, gone]}'], missing('codex', 2, 'gone')],
+  ] as const) {
+    await policy(env, [...lines]);
+    const run = await runCli(env, ['check-task', 'app', 'L-2']);
+    assert.equal(run.code, 1, run.stdout);
+    assert.ok(run.stdout.includes(`Check failed: ${error}`), run.stdout);
+    const record = await stored(env, 'L-2', content);
+    assert.deepEqual([record.status, record.error, record.output, recordVerdict(record)], ['failed', error, null, 'failed']);
+    assert.deepEqual(['skills', 'skills_omitted', 'codex'].filter((key) => key in record), []);
+  }
+  await assert.rejects(reviewLog(env));
+  await assert.rejects(codexLog(env));
+  // Claude alone: Codex's list does not count.
+  await policy(env, ['executor: claude', 'codex: {skills: [gone]}']);
+  assert.equal((await runCli(env, ['check-task', 'app', 'L-2'])).code, 0);
+});
+
+test('an empty list gives no block and writes the empty pair; beside a list the other checker keeps the role\'s skills and the codex part says so, an empty role too; without a list both get the role\'s, and the codex part has no names', async () => {
+  const { env, content } = await codexEnv('lists-empty', 'L-3');
+  await syncSkills(env.state);
+  const check = async (lines: string[], role: string[]): Promise<{ prompts: string[][]; record: CheckRecord }> => {
+    await policy(env, ['executor: both', ...lines]);
+    await writeRoles(env.state, { ...rolesOf(undefined), task_check: role });
+    await reviewScript(env, [{ output: CLAUDE }]);
+    await codexScript(env, [{ output: CODEX }]);
+    const run = await runCli(env, ['check-task', 'app', 'L-3']);
+    assert.equal(run.code, 0, run.stderr);
+    return { prompts: [(await reviewLog(env)).at(-1)!, (await codexLog(env)).at(-1)!].map(({ prompt }) => blocksIn(prompt)), record: await stored(env, 'L-3', content) };
+  };
+  const names = (record: CheckRecord): unknown[] => [record.skills, record.skills_omitted, record.codex?.skills, record.codex?.skills_omitted];
+  const empty = await check(['claude: {skills: []}', 'codex: {skills: []}'], ['tdd']);
+  assert.deepEqual([empty.prompts, names(empty.record)], [[[], []], [[], [], [], []]]);
+  const claudes = await check(['claude: {skills: [grilling]}'], []);
+  assert.deepEqual([claudes.prompts, names(claudes.record)], [[['grilling'], []], [['grilling'], [], [], []]]);
+  const codexs = await check(['codex: {skills: [grilling]}'], ['tdd']);
+  assert.deepEqual([codexs.prompts, names(codexs.record)], [[['tdd'], ['grilling']], [['tdd'], [], ['grilling'], []]]);
+  // No list: today's prompts and record.
+  const none = await check([], ['tdd']);
+  assert.deepEqual([none.prompts, names(none.record), 'skills' in none.record.codex!], [[['tdd'], ['tdd']], [['tdd'], [], undefined, undefined], false]);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, checkPrompt('L-3', content, '', block('tdd')));
+  const plain = await check([], []);
+  assert.deepEqual([plain.prompts, 'skills' in plain.record, 'skills' in plain.record.codex!], [[[], []], false, false]);
 });
 
 test('SF-412: legacy records read as before: a record without an executor is Claude\'s and its nested part Codex\'s; a primary Codex record\'s findings carry its checker into the revision and the counts', () => {

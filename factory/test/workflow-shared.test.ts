@@ -267,6 +267,60 @@ test('the quality floor and the skills are checked with the shared file alone to
   }
 });
 
+const PLANNED: ReadonlyArray<readonly [string, ...string[]]> = [['task_check', 'claude'], ['task_check', 'codex'], ['plan_revision'], ['planner_session']];
+
+test('the planning\'s four skill lists: from the shared file, each replaced whole by the workspace\'s, an empty one too, the other fields of the section untouched; setIn names each one\'s file', async () => {
+  const planning = (workflow: Template, stage: string) => workflow.planning!.stages.find(({ id }) => id === stage)!;
+  const lists = (workflow: Template) => [planning(workflow, 'task_check').claude?.skills, planning(workflow, 'task_check').codex?.skills, planning(workflow, 'plan_revision').skills, planning(workflow, 'planner_session').skills];
+  const files = ({ workflow, setIn }: Awaited<ReturnType<typeof loadWorkflow>>) => PLANNED.map(([stage, ...field]) => setIn(['planning', 'stages', workflow.planning!.stages.findIndex(({ id }) => id === stage), ...field, 'skills']));
+  const shared = file('classic', 'planning:', '  task_check: {executor: both, claude: {model: common, skills: [tdd]}, codex: {effort: low, skills: [tdd, grilling]}}', '  plan_revision: {rounds: 2, skills: [tdd]}', '  planner_session: {skills: [grilling, prototype]}');
+  const inherited = await loadWorkflow('app', await settings(shared));
+  assert.deepEqual(lists(inherited.workflow), [['tdd'], ['tdd', 'grilling'], ['tdd'], ['grilling', 'prototype']]);
+  assert.deepEqual(files(inherited), [SHARED, SHARED, SHARED, SHARED]);
+  const own = file('shared', 'planning:', '  task_check: {claude: {skills: []}}', '  plan_revision: {skills: [prototype, tdd]}', '  planner_session: {skills: []}');
+  const merged = await loadWorkflow('app', await settings(shared, own));
+  assert.deepEqual(lists(merged.workflow), [[], ['tdd', 'grilling'], ['prototype', 'tdd'], []]);
+  assert.deepEqual(files(merged), [OWN, SHARED, OWN, OWN]);
+  const check = planning(merged.workflow, 'task_check');
+  assert.deepEqual([check.executor, check.claude?.model, check.codex?.effort, planning(merged.workflow, 'plan_revision').rounds], ['both', 'common', 'low', 2]);
+  // No list anywhere: no field, no file.
+  const plain = await loadWorkflow('app', await settings());
+  assert.deepEqual([lists(plain.workflow), files(plain)], [PLANNED.map(() => undefined), PLANNED.map(() => undefined)]);
+});
+
+test('the planning\'s skills are among the installed ones: a wrong name is refused by its place at its file and field, in the shared file also where the workspace\'s list replaces it; the plan check\'s policy is read whatever is installed', async () => {
+  const installed = async (): Promise<ReadonlySet<string>> => new Set(['tdd']);
+  const message = (n: number): string => `Skill ${n} is not installed (sf skills lists the installed ones).`;
+  for (const place of PLANNED) {
+    const holding = (base: string, list: string): string => file(base, 'planning:', `  ${place.join(': {')}: {skills: ${list}}${'}'.repeat(place.length - 1)}`);
+    const field = `planning.${place.join('.')}.skills`;
+    const load = async (shared: string, own?: string) => loadWorkflow('app', await settings(shared, own), undefined, undefined, undefined, installed);
+    const wrong = holding('classic', '[tdd, nobody]');
+    assert.deepEqual(await failure(() => load(wrong)), [`${at(SHARED, wrong, 'skills')}: ${field}: ${message(2)}`], field);
+    assert.deepEqual(await failure(() => load(wrong, holding('shared', '[]'))), [`${at(SHARED, wrong, 'skills')}: ${field}: ${message(2)}`], field);
+    const own = holding('shared', '[nobody, tdd]');
+    assert.deepEqual(await failure(() => load(holding('classic', '[tdd]'), own)), [`${at(OWN, own, 'skills')}: ${field}: ${message(1)}`], field);
+    await load(holding('classic', '[tdd]'), holding('shared', '[]'));
+    // At a claim too, and never at a read without the installed names.
+    assert.deepEqual(await failure(async () => prepare(await settings(wrong), [], CONFIG, { members: installed, workflow: true })), [`${at(SHARED, wrong, 'skills')}: ${field}: ${message(2)}`], field);
+    assert.equal((await resolveTaskCheckPolicy('app', await settings(wrong))).enabled, true);
+    // A repeated name is the schema's to refuse, as at a step.
+    const twice = holding('classic', '[tdd, tdd]');
+    assert.deepEqual(await failure(() => load(twice)), [`${at(SHARED, twice, 'skills')}: ${field}: Skills must be distinct.`], field);
+  }
+});
+
+test('without a workspace: the template with the shared settings file, or alone; a broken one is refused, a workspace\'s own file and the revision\'s cap are not asked', async () => {
+  const shared = file('classic', 'planning: {planner_session: {skills: [tdd]}, plan_revision: {enabled: true}}');
+  const loaded = await loadWorkflow(undefined, await settings(shared, 'steps: ['), undefined, undefined, 'registry');
+  assert.deepEqual([loaded.template, loaded.shared, loaded.overlay], [CLASSIC, SHARED, undefined]);
+  assert.deepEqual(loaded.workflow, (await loadWorkflow('app', await settings(shared))).workflow);
+  const alone = await loadWorkflow(undefined, await settings());
+  assert.deepEqual([alone.shared, alone.workflow], [undefined, (await loadWorkflow('app', await settings())).workflow]);
+  const broken = file('nope');
+  assert.deepEqual(await failure(async () => loadWorkflow(undefined, await settings(broken))), [`${at(SHARED, broken, 'extends')}: extends: Unknown template.`]);
+});
+
 test('the factory\'s own workspace refuses required as its effective approval, at the file that set it; a required its own file replaces is no fault', async () => {
   const mode = (base: string, value: string): string => file(base, 'planning:', '  approval:', `    mode: ${value}`);
   const load = async (shared: string, own?: string) => loadWorkflow(FACTORY_WORKSPACE, await settings(shared, own, FACTORY_WORKSPACE));

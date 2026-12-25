@@ -23,7 +23,8 @@ installed `grilling` and `prototype`, in that order), as `sf serve` copied them 
 its skills snapshot (`<state dir>/skills/<skill>/SKILL.md`, each without its front matter;
 an update reaches planning at the next start). `SF_PLAN_SKILL` names another skill
 file, and an empty value turns the section off. A missing file leaves the Quick start alone, and
-`sf serve` logs one warning at start.
+`sf serve` logs one warning at start. A list in the settings all workspaces share wins over both
+([Skills for the plan check, the revision and the planner](#skills-for-the-plan-check-the-revision-and-the-planner)).
 
 | Tool | What it does |
 | --- | --- |
@@ -362,11 +363,44 @@ steps:
 - To **leave the shared file**, write `extends: classic` in the workspace's file: nothing of the
   shared file then reaches that workspace.
 
-A change takes effect without a restart: the planning settings the next time they are read, the
-steps and the limits with the next job started on the workflow engine. A running job keeps the ones
+A change takes effect without a restart: the planning settings the next time they are read (the
+planner's skills in a planning copy at its next `sf planner setup`), the steps and the limits with the next job started on the workflow engine. A running job keeps the ones
 it started with. The Workflow page names the file each value comes from, except for the limits, and
 `sf workflow validate <workspace>` checks the result. A mistake in the shared file stops every
 workspace that uses it, so validate one after each change.
+
+### Skills for the plan check, the revision and the planner
+
+The work before a job takes lists of your installed skills too, in the shared file or in a
+workspace's own:
+
+```yaml
+planning:
+  task_check:
+    claude:
+      skills: [tdd]
+    codex:
+      skills: []               # no skill
+  plan_revision:
+    skills: [tdd]
+  planner_session:
+    skills: [grilling, prototype]
+```
+
+- A place without a list keeps what it has: both checkers and the planner the skills of their role
+  ([The agents' skills](configuration.md#the-agents-skills)), the revision none. A workspace's list
+  replaces the shared one whole.
+- **The planner in Claude Code** gets the workspace's list at the next `sf planner setup <workspace>`.
+  A listed skill that is not installed, or a settings file with a mistake, stops the setup before it
+  changes anything.
+- **ChatGPT** serves every workspace through one endpoint, so it reads the shared file's list only, never a
+  workspace's. A change reaches its next connection without a restart. With a mistake in the shared
+  file it plans as without a list, and `sf serve` logs a warning.
+- **The plan check and the revision** read the list and the skills when they start: one that runs keeps
+  its own, the next one has the new ones. If a listed skill is no longer installed, the check or the
+  revision fails and names it: install it, or take it out of the list.
+
+The Workflow page shows each of these lists and where it comes from.
 
 ### A step of your own
 

@@ -38,7 +38,8 @@ import { runStructuredSession, SEVERITIES } from './review.js';
 import { collectRules } from './rules-docs.js';
 import { pathDenials, prepareTaskChecksDir, TASK_CHECK_DIR_UNSAFE } from './sandbox-denials.js';
 import type { ClaudeAttemptUsage } from './claude-usage.js';
-import { roleSkillBlocks, type SkillNames } from './skills.js';
+import { checkSkills, type SkillList } from './planning-skills.js';
+import type { SkillNames } from './skills.js';
 import { checkAttempt, commitCheck, removedAfter } from './task-check-attempt.js';
 import { checkDeniedRules, cutOutsideLinks, guardHooks } from './task-check-guard.js';
 import { BOTH_REASON, type CodexCheck, codexCheckDue, codexCheckLines, type CodexCheckSettings, runCodexCheck } from './task-check-codex.js';
@@ -96,7 +97,7 @@ export const checkId = (sha256: string): string => sha256.slice(0, 16);
 // A stored check, by the sha256 that folds the Task file's images and builds_on chain in: the primary
 // check's output (null when it failed) or its redacted error, the commit it read: the Task's base, or the
 // prepared commit of the ticket it builds on (null when it failed before), the primary's executor, model and effort, the cost and the times. ok checks
-// have a verdict (its session's skills: SkillNames, the task_check role's); a failed one never counts as ready.
+// have a verdict (its session's skills: SkillNames, the leading checker's own list or the task_check role's); a failed one never counts as ready.
 // builds_on: how the session's prompt used each Task file of the chain, when the Task has one; for a
 // check that read the prepared commit of the ticket its Task builds on, that one entry (prepared,
 // with the commit), on every record of it.
@@ -370,6 +371,8 @@ export interface CheckOptions {
   model: string | undefined;
   // The review's reasoning effort (SF_REVIEW_EFFORT); undefined passes none.
   effort?: ReviewEffort | undefined;
+  // Claude's list of skills (planning.task_check.claude.skills); absent: the role task_check's. Codex's own is in codex.
+  skills?: SkillList;
   // SF_TASK_CHECK_MAX_TURNS.
   maxTurns: number;
   // SF_RULES_MAX_BYTES.
@@ -620,10 +623,19 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
       return failed('The check was cancelled.');
     }
     // The paths off limits to every session, but the Task checks' parent directory the check runs in: on top of checkDeniedRules for the tools, and for the sandbox, with the session's
-    // temporary folder and the check's own folder (not its siblings) kept. The check's own guard (guardHooks) holds the tools, not the job's. Its skills: the choice and the link now;
-    // the workspace's decision documents: listed in the check's checkout, at the Task's base.
+    // temporary folder and the check's own folder (not its siblings) kept. The check's own guard (guardHooks) holds the tools, not the job's.
+    // The workspace's decision documents: listed in the check's checkout, at the Task's base.
     let outcome: Awaited<ReturnType<typeof runStructuredSession<Estimated<CheckOutput> | Estimated<FollowUpOutput>>>>;
-    const skills = await roleSkillBlocks(options.stateDir, 'task_check');
+    // Codex checks beside Claude when the workspace selects both, or by default when it is on
+    // (SF_TASK_CHECK_CODEX=auto) and due.
+    const due = options.executor === 'both' ? { due: true as const, reason: BOTH_REASON }
+      : options.executor !== undefined || options.codex === undefined ? { due: false as const } : await codexCheckDue(options.stateDir, workspace.name, ticket, task);
+    // Each checker's skills, read now: its own list's, else the role's; a listed one that is not installed fails the check.
+    const read = await checkSkills(options.stateDir, primary === 'codex' ? [options.codex?.skills] : [options.skills, ...(due.due ? [options.codex?.skills] : [])]);
+    if ('error' in read) {
+      return failed(read.error);
+    }
+    const [skills, codexSkills] = [read[0]!, read[1]];
     const signal = options.signal ?? new AbortController().signal;
     // norms never throws: a bad or missing norms.json is the defaults.
     const maxFiles = (await norms(workspace.name, options.configDir)).norms.slice.change_max_files;
@@ -646,21 +658,18 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
       const proposal = proposalOf(source, (part.output as Estimated<CheckOutput>).points_estimate, task, { sha256: record.sha256, ended_at: part.ended_at }, redactor);
       return { record: { ...base, status: 'checked', output: settleCheck(task, part.output, maxFiles), error: null, ...(proposal === undefined ? {} : { points_proposal: proposal }) } };
     }
-    // The Codex check beside Claude's, when the workspace selects both, or by default when it is on
-    // (SF_TASK_CHECK_CODEX=auto) and due; it never throws, and every way out of the block below waits
-    // for it, so the checkout outlives it.
+    // The Codex check beside Claude's, when due; it never throws, and every way out of the block below
+    // waits for it, so the checkout outlives it.
     let codex: Promise<CodexCheck> | undefined;
     try {
       const decisions = await workspaceDecisionDocs(workspace.name, cwd, options.configDir);
-      // The full prompt, Codex's always; the follow-up's adds the previous findings and the diff; an
-      // estimating session's ends with POINTS_INSTRUCTION.
-      const fullPrompt = checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared);
-      const chosen = plan === undefined ? fullPrompt : checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared, { findings: plan.findings, diff: plan.diff });
+      // The full prompt, Codex's always, each with its checker's skills; the follow-up's adds the previous
+      // findings and the diff; an estimating session's ends with POINTS_INSTRUCTION.
+      const promptWith = (blocks: string, previous?: Pick<FollowUpPlan, 'findings' | 'diff'>): string => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, previous);
+      const chosen = promptWith(skills.text, plan === undefined ? undefined : { findings: plan.findings, diff: plan.diff });
       const prompt = source === 'claude' ? `${chosen}${POINTS_INSTRUCTION}` : chosen;
-      const due = options.executor === 'both' ? { due: true as const, reason: BOTH_REASON }
-        : options.executor !== undefined || options.codex === undefined ? { due: false as const } : await codexCheckDue(options.stateDir, workspace.name, ticket, task);
       if (due.due) {
-        codex = runCodexCheck(fullPrompt, options.codex ?? NO_CODEX, { ...codexRun, reason: due.reason, schema: CHECK_SCHEMA, output: checkOutput });
+        codex = runCodexCheck(promptWith(codexSkills!.text), options.codex ?? NO_CODEX, { ...codexRun, reason: due.reason, schema: CHECK_SCHEMA, output: checkOutput });
       }
       outcome = await runStructuredSession(prompt, {
         cwd, claudePath: options.claudePath, sandbox: options.sandbox, model: options.model, effort: options.effort, maxTurns: options.maxTurns,
@@ -681,9 +690,9 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
       // Only the path denials throw (runStructuredSession).
       return failed(redactor.failure(`The check could not build its path denials: ${error instanceof Error ? error.message : String(error)}`.slice(0, 1000)));
     }
-    // The Codex part, its output settled by the factory's rules as the Claude check's.
+    // The Codex part, its output settled by the factory's rules as the Claude check's, with its own skills when a list is in force.
     const part = await codex;
-    const codexKey = part === undefined ? {} : { codex: part.output === null ? part : { ...part, output: settleCheck(task, part.output, maxFiles) } };
+    const codexKey = part === undefined ? {} : { codex: { ...part, ...codexSkills!.names, output: part.output === null ? null : settleCheck(task, part.output, maxFiles) } };
     const base = {
       ...record, ...(sent.record.length > 0 ? { builds_on: sent.record } : {}), ...skills.names, commit: checkout.commit, executor: primary, model: outcome.model ?? options.model ?? null, effort: options.effort ?? null,
       started_at: startedAt, ended_at: outcome.endedAt, ...codexKey,

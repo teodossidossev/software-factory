@@ -18,6 +18,7 @@ import { type Config, loadConfig } from '../src/config.js';
 import { ticketsPayload } from '../src/dashboard-payloads.js';
 import { FactoryError } from '../src/errors.js';
 import type { ExclusiveScope, Execution } from '../src/execution.js';
+import type { runCodex } from '../src/gate.js';
 import { type Job, type JobState, JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { type ChannelResult, type Notification, notifyTaskCheck, taskCheckNotification } from '../src/notify.js';
 import { MAX_REVISION_FAILURES, PlanRevisions, REVISION_RETRY_MS, REVISION_WATCH_MS, type RevisionTarget } from '../src/plan-revision.js';
@@ -28,7 +29,7 @@ import { Setup } from '../src/setup.js';
 import { type CheckRecord, CheckStore, TaskChecks, type TaskChecksOptions, taskSha256 } from '../src/task-check.js';
 import { type CheckGate, CHECKS_OFF_REASON, gateReader, manualCheckSettings, POLICY_INVALID, type TaskCheckPolicy } from '../src/task-check-settings.js';
 import { AutoChecks, planCheck, type WatchFolder } from '../src/task-check-auto.js';
-import type { CodexCheckSettings, RevisionOutcome } from '../src/task-check-codex.js';
+import { type CodexCheckSettings, type RevisionOutcome, runRevision } from '../src/task-check-codex.js';
 import type { PlanRevisionPatch } from '../src/workflow-schema.js';
 import { Rechecks, RETRY_AFTER_MS } from '../src/task-check-recheck.js';
 import { appendFix, observedTaskVersion, readTask, taskWriteLockPath, writeTask } from '../src/task-file.js';
@@ -2021,6 +2022,8 @@ interface RevisionRig {
   // The overlay's planning.plan_revision patch the gate carries (TaskCheckPolicy.revisionPatch), read
   // at every use; undefined: none.
   patch: PlanRevisionPatch | undefined;
+  // The revision's list of skills the gate carries (TaskCheckPolicy.revisionSkills), read at every use.
+  skills: TaskCheckPolicy['revisionSkills'];
   // SF_TASK_CHECK_AUTO (options.enabled, default on), read when the service is made (restart).
   machine: boolean;
   // Rewrites the workspace's workspaces.json plan_revision (none when undefined).
@@ -2061,7 +2064,7 @@ async function revisionRig(name: string, planRevision: { rounds: number; force_m
   rig.registry = register;
   const now = (): number => T0 + clock.now;
   rig.now = () => new Date(now()).toISOString();
-  const gate = async (): Promise<CheckGate> => gateOf(rig.gate, rig.patch === undefined ? {} : { revisionPatch: rig.patch });
+  const gate = async (): Promise<CheckGate> => gateOf(rig.gate, { ...(rig.patch === undefined ? {} : { revisionPatch: rig.patch }), ...(rig.skills === undefined ? {} : { revisionSkills: rig.skills }) });
   rig.readGate = gate;
   rig.queue = new RunQueue(store, execution, setup, jobs, { resolve, planCheck: (workspace, ticket, entry) => rig.revisions.planCheck(workspace, ticket, entry), onQueueChanged: () => void rig.revisions.wake() });
   rig.auto = new AutoChecks({
@@ -3688,6 +3691,52 @@ test('plan revision (SF-413): with the checks on and the revision off, a watched
   await rig.settle();
   assert.equal(await rig.row('L-1'), 'plan not ready: 1 blocker, 0 major');
   assert.deepEqual([rig.revises.length, rig.asked.length], [0, 0]);
+});
+
+test('plan revision: the list of skills of a settings file, through the real gate and the real run, is in the prompt of the next revision and its names on the attempt; an empty list writes the empty pair; without a list the attempt has no such key', async () => {
+  const lists: Array<[ticket: string, base: string, skills: string | undefined, names: unknown[]]> = [
+    ['L-1', 'shared', undefined, [['tdd'], []]],
+    ['L-2', 'shared', '[]', [[], []]],
+    ['L-3', 'shared', '[absent]', [undefined, undefined]],
+    ['L-4', 'classic', undefined, [undefined, undefined]],
+  ];
+  const rig = await revisionRig('rev-skills', { rounds: 1 });
+  const read = gateReader(rig.env.config);
+  await mkdir(join(rig.env.config, 'workflows'), { recursive: true });
+  await writeFile(join(rig.env.config, 'workflows', '_shared.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  plan_revision:\n    skills: [tdd]\n');
+  await takeSlot(rig);
+  const prompts: string[] = [];
+  rig.outcome = (target) => runRevision({
+    workspace: target.workspace, ticket: target.ticket, task: target.task, findings: target.findings, stateDir: rig.env.state, worktreeRoot: join(rig.env.state, 'worktrees'), configDir: rig.env.config, sandbox: true, signal: rig.revises.at(-1)!.signal,
+    prepare: async () => {
+      const root = join(rig.env.state, `check-${target.ticket}`, 'repo');
+      await mkdir(root, { recursive: true });
+      return { root, images: [], remove: () => rm(dirname(root), { recursive: true, force: true }) };
+    },
+  }, rig.revises.at(-1)!.settings, {
+    findBwrap: () => '/usr/bin/bwrap',
+    runCodex: (async (prompt: string) => {
+      prompts.push(prompt);
+      return { ok: true, output: { task: target.task }, tokens: REVISION_TOKENS, startedAt: 'a', endedAt: 'b' };
+    }) as unknown as typeof runCodex,
+  });
+  for (const [ticket, base, skills, names] of lists) {
+    await writeFile(join(rig.env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: ${base}\nplanning:\n  plan_revision:\n    enabled: true\n${skills === undefined ? '' : `    skills: ${skills}\n`}`);
+    const gate = await read('app');
+    rig.skills = gate.kind === 'on' ? gate.policy.revisionSkills : undefined;
+    await rig.put(ticket);
+    await rig.queue.add('app', ticket);
+    await rig.check(ticket, ['blocker']);
+    await rig.settle();
+    const [attempt] = await rig.revisions.files.attempts({ workspace: 'app', ticket });
+    assert.deepEqual([attempt?.skills, attempt?.skills_omitted], names, ticket);
+    assert.equal('skills' in attempt!, names[0] !== undefined, ticket);
+    assert.equal(attempt!.error, ticket === 'L-3' ? 'workflows/app.yaml: planning.plan_revision.skills: Skill 1 ("absent") is not installed (sf skills lists the installed ones). Install it, or take it out of the list.' : null);
+    assert.deepEqual(attempt!.tokens, ticket === 'L-3' ? { input: 0, cached_input: 0, output: 0 } : REVISION_TOKENS);
+  }
+  // Three sessions: the one with a missing skill had none.
+  assert.deepEqual(prompts.map((prompt) => prompt.includes('<skill name="tdd">')), [true, false, false]);
+  assert.deepEqual(rig.revises.map(({ settings }) => settings.skills?.file), ['workflows/_shared.yaml', 'workflows/app.yaml', 'workflows/app.yaml', undefined]);
 });
 
 test('plan revision (SF-413): an overlay that turns the revision on without rounds needs workspaces.json\'s cap: with it the gate is on and carries the patch; with it removed, or the registry unreadable, the gate is invalid with the cap\'s diagnostic and automatic and manual checks are refused', async () => {

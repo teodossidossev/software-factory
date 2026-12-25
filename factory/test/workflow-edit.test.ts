@@ -1,12 +1,12 @@
 // One value of a workspace's workflow file changed in its text (src/workflow-edit.ts): a model, an
 // effort, a switch, who checks or the rounds replaced, added at its place or given back, every other
 // byte kept (comments, order, line ends, a missing final newline), and each refusal with its sentence
-// and its line.
+// and its line. And the place each line of such a text belongs to.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { buildWorkflow, type EffectiveWorkflow } from '../src/workflow.js';
-import { changeWorkflowText, WORKFLOW_VALUE_PATTERN, type WorkflowValue } from '../src/workflow-edit.js';
+import { changeWorkflowText, WORKFLOW_VALUE_PATTERN, type WorkflowValue, workflowPlaces } from '../src/workflow-edit.js';
 
 const TEMPLATE = readFileSync(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
 const HEAD = 'schema_version: 1\nextends: classic\n';
@@ -229,6 +229,62 @@ test('a step named as what every object inherits is a step like any other: chang
   }
   assert.deepEqual(Object.getOwnPropertyNames(Object), before);
   assert.deepEqual([Object.hasOwn(Object, 'model'), Object.hasOwn(Object, 'effort'), ({} as { model?: unknown }).model], [false, false, undefined]);
+});
+
+test('each line has the place of the last key at or above it: a step, a planning stage, an added step by its id wherever it stands, comments and empty lines, a value over several lines, a step named constructor', () => {
+  const file = [
+    ['# ours', null],
+    ['schema_version: 1', 'schema_version'],
+    ['extends: classic', 'extends'],
+    ['', 'extends'],
+    ['steps:', 'steps'],
+    ['  # the big one', 'steps'],
+    ['  implement:', 'steps.implement'],
+    ['    effort: high # c', 'steps.implement.effort'],
+    ['', 'steps.implement.effort'],
+    ['    skills:', 'steps.implement.skills'],
+    ['      - tidy', 'steps.implement.skills'],
+    ['      - own', 'steps.implement.skills'],
+    ['  constructor:', 'steps.constructor'],
+    ['    model: opus', 'steps.constructor.model'],
+    ['  e2e:', 'steps.e2e'],
+    ['    title: >', 'steps.e2e.title'],
+    ['      effort: no key', 'steps.e2e.title'],
+    ['      model: none either', 'steps.e2e.title'],
+    ['planning:', 'planning'],
+    ['  task_check:', 'planning.task_check'],
+    ['    executor: claude', 'planning.task_check.executor'],
+    ['    claude:', 'planning.task_check.claude'],
+    ['      model: opus', 'planning.task_check.claude.model'],
+    ['insert_after:', 'insert_after'],
+    ['  - after: implement', 'steps.tidy'],
+    ['    step:', 'steps.tidy'],
+    ['      executor: claude', 'steps.tidy.executor'],
+    ['      id: tidy', 'steps.tidy.id'],
+    ['      effort: low', 'steps.tidy.effort'],
+    ['  - step: { model: opus, id: other }', 'steps.other'],
+    ['    # its place', 'steps.other'],
+    ['    after: fix', 'steps.other'],
+    ['# the end', 'steps.other'],
+    ['', 'steps.other'],
+  ] as const;
+  const text = file.map(([line]) => line).join('\n');
+  const places = file.map(([, place]) => place);
+  assert.deepEqual(workflowPlaces(text), places);
+  assert.deepEqual(workflowPlaces(crlf(text)), places);
+  assert.deepEqual(workflowPlaces(`﻿${text}`), places);
+});
+
+test('several keys on one line are the first one\'s, quoted keys their names, an entry without an id its number; an empty text and one that cannot be read have no places', () => {
+  assert.deepEqual(workflowPlaces('steps:\n  fix: { model: opus, effort: low }\n  simplify: { model: opus,\n    effort: low, enabled: true }\n'),
+    ['steps', 'steps.fix', 'steps.simplify', 'steps.simplify.effort', 'steps.simplify.effort']);
+  assert.deepEqual(workflowPlaces('"steps":\n  \'fix\':\n    "effort": low'), ['steps', 'steps.fix', 'steps.fix.effort']);
+  assert.deepEqual(workflowPlaces('{ steps: { fix: { effort: low } } }'), ['steps']);
+  assert.deepEqual(workflowPlaces('insert_after:\n  - after: fix\ntransitions:\n  - from: fix\n    to: end\n'),
+    ['insert_after', 'insert_after.0.after', 'transitions', 'transitions.0.from', 'transitions.0.to', 'transitions.0.to']);
+  assert.deepEqual(workflowPlaces(''), [null]);
+  assert.deepEqual(workflowPlaces('\n# nothing\n'), [null, null, null]);
+  assert.deepEqual(workflowPlaces('steps: [\n  a: 1\n'), [null, null, null]);
 });
 
 test('the places of the values are one pattern', () => {

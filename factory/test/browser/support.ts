@@ -8,7 +8,8 @@
 // one Chromium. Per test (browserTest): a new state directory with the six jobs, the planned tickets
 // and their history, new fake actions, setup, queue and planner that record each call and answer
 // as the real ones do for the cases tested, the daily worklog's real service over the state
-// directory (its runs fail at once), a new startDashboard and a new page, all closed after the test.
+// directory (its runs fail at once), the Workflow page's editor over that configuration, a new
+// startDashboard and a new page, all closed after the test.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -18,6 +19,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { type Browser, chromium, type Page, type Request } from 'playwright';
+import { loadConfig } from '../../src/config.js';
 import type { TicketOwner } from '../../src/conversation.js';
 import { type DashboardActions, type DashboardDigests, type DashboardPlanner, type DashboardQueue, type DashboardSetup, type RunningDashboard, startDashboard } from '../../src/dashboard.js';
 import { digestCounts, type DigestRecord } from '../../src/digest-run.js';
@@ -818,7 +820,7 @@ export function browserTest(name: string, fn: (fx: Fixture) => Promise<void>, op
     const digests = new FakeDigests();
     const planner = new FakePlanner();
     const worklog = new Worklog({ stateDir: state, run: async () => ({ ok: false, reason: 'No proposal command runs in the browser tests.', log: '' }) });
-    const dashboard = await startDashboard(0, state, jobs, actions.bind(), setup, { queue, digests, planner, worklog });
+    const dashboard = await startDashboard(0, state, jobs, actions.bind(), setup, { queue, digests, planner, worklog, workflowEditor: { config: loadConfig({}), configRoot: process.env.SF_CONFIG_DIR! } });
     const context = await once.browser.newContext({ viewport: { width: 1400, height: 900 } });
     const page = await context.newPage();
     const url = dashboard.url.href;

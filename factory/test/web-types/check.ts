@@ -342,7 +342,7 @@ export interface Checks {
   WorkflowViewDiagnostic: Copy<WorkflowViewDiagnostic, Extract<ServerWorkflowSelection, { state: 'invalid' }>['diagnostic']>;
   WorkflowViewSelection: Copy<WorkflowViewSelection, ServerWorkflowSelection>;
   WorkflowViewPayload: Copy<WorkflowViewPayload, ServerWorkflowView>;
-  WorkflowOverlaySource: Copy<WorkflowOverlaySource, Awaited<ReturnType<typeof WorkflowOverlay.readWorkflowOverlay>>>;
+  WorkflowOverlaySource: Copy<WorkflowOverlaySource, Awaited<ReturnType<typeof WorkflowOverlay.openWorkflowOverlay>>>;
   WorkflowOverlayDiagnostic: Copy<WorkflowOverlayDiagnostic, WorkflowOverlay.OverlayDiagnostic>;
   WorkflowOverlayPreview: Copy<WorkflowOverlayPreview, Awaited<ReturnType<typeof WorkflowOverlay.previewWorkflowOverlay>>>;
   WorkflowOverlaySaved: Copy<WorkflowOverlaySaved, Awaited<ReturnType<typeof WorkflowOverlay.saveWorkflowOverlay>>>;

@@ -6,14 +6,14 @@
 // as the first entry of the workspaces' list, what all of them share (WP_ALL: the template with the
 // shared settings alone, whose file then takes the overlay's place below). Above it "Who does what",
 // whose chips highlight an actor's rows, and Show step IDs; at the top right the
-// workspace, Edit and Show YAML. Beside the rail a sticky panel: "Where you act", links to the
+// workspace and the page's two views, Steps and YAML, which has the file as text in the place of the
+// rail (workflow-yaml.js). Beside the rail a sticky panel: "Where you act", links to the
 // user's own steps, until a step is selected, then that step's details in order: what it does with
 // its actor, when it runs, its settings with their current values and sources, a planning stage's
 // routes in words or a job step's "By itself", "When it stops for you" and "Your answers"
 // (workflow-stops.js), what the workspace overlay may change on it, whether it is the template's or
 // an inserted step, and its ID only with Show step IDs. Close (and Escape, routing.js) goes back to "Where you act" and
-// puts the focus on the step's name. The YAML pane numbers the read-only definition, the selected
-// step's lines marked and, when the selection changes or the pane opens, scrolled into view. The
+// puts the focus on the step's name, Escape in the panel on the value of the rail that led there. The
 // arrows, Home and End move the focus and the selection between the steps' names.
 //
 // The workspace shown is the one chosen on this page, kept in localStorage (WF_WORKSPACE_KEY);
@@ -21,13 +21,15 @@
 // registered, else the first). A kept choice the server no longer knows (an empty 404) is forgotten
 // and the default read at once, without an error. Each open, change of workspace and Retry reads
 // again, clearing the rail and the panel until the answer, and an answer to an older read or to a
-// page left is dropped. Where the answer says can_edit_overlay, Edit opens the workspace's overlay
-// in the editor (workflow-editor.js), which draws its validated draft's rail, panel and YAML with
-// these same functions (wfShown is then the draft's projection), and the rows of a model and an
-// effort have the form's controls (workflow-form.js), whose unsaved draft the steps show the same
-// way, with a bar under them. A click on a value of the rail leads to its row in the details. The
-// address of one step (#workflow/<step>, routing.js) opens the page with its details, and
-// #workflow/_shared[:<step>] on the shared settings, which is not remembered as a choice. Every string
+// page left is dropped. Where the answer says can_edit_overlay, the values can be changed in the
+// details' controls (workflow-form.js) and in the text; both change one unsaved draft
+// (workflow-editor.js), which either view shows, with a bar under it. A click on a value of the rail
+// leads to its row in the details.
+//
+// The address names the entry shown and the view, #workflow?ws=<workspace>&view=yaml (workflowQuery in
+// workflow-yaml.js), and each choice of either is a history entry; an address is not remembered as a choice.
+// #workflow/<step> (routing.js) opens the page with that step's details, and
+// #workflow/_shared[:<step>] on the shared settings; both then take the other form. Every string
 // of the answer is set as text. A classic script, loaded in order with defer, sharing the page's
 // globals with the others. This file has no import or export on purpose: the compiler keeps it a
 // script, so its top-level names stay the page's globals.
@@ -40,14 +42,15 @@ const WF_WORKSPACE_KEY = 'sf-workflow-workspace';
 // shown in its place until another is chosen or the page is opened again (null: none), the workspace
 // shown last while all are (null: none yet), the registered workspaces as last read, the selection read (null while a read runs), a read's error, the read
 // under way, the step selected (its key: a job step's ID, "plan:<id>" for a planning stage),
-// whether its details and the YAML pane are open, Codex's own model and effort of the last answer
+// whether its details are open, the view, Codex's own model and effort of the last answer
 // (nulls without them), what its form offers (null without one) and its engine (null without a
 // workspace and from an older server), with which a draft is drawn too where that answer was about
 // the draft's workspace (known: the one it was about, null before the first), and the step whose
 // details are to open (its key: an address's, or the open one when the page is read with an unsaved
 // draft) until the projection that decides came (wfArrive), whether a Save of another entry changed a
 // file that the one shown goes by since its read began (due: to be read again; reading: that is under
-// way; null: no), and the number of the last read made for that (edFollow).
+// way; null: no), the number of the last read made for that (edFollow), and the control that lost the
+// focus because it is off for now (wfRefocus).
 const wf: {
   workspace: string | null;
   chosen: string | null | undefined;
@@ -60,7 +63,7 @@ const wf: {
   load: number;
   step: string | null;
   inspector: boolean;
-  yaml: boolean;
+  view: 'steps' | 'yaml';
   canEdit: boolean;
   codex: WpCodexDefaults;
   form: NonNullable<WorkflowViewPayload['form']> | null;
@@ -69,9 +72,10 @@ const wf: {
   wanted: string | null;
   stale: 'due' | 'reading' | null;
   follow: number;
+  off: WfFocus | null;
 } = {
-  workspace: null, chosen: undefined, visiting: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, yaml: false, canEdit: false, codex: WP_NO_CODEX,
-  form: null, engine: null, known: null, wanted: null, stale: null, follow: 0,
+  workspace: null, chosen: undefined, visiting: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, view: 'steps', canEdit: false, codex: WP_NO_CODEX,
+  form: null, engine: null, known: null, wanted: null, stale: null, follow: 0, off: null,
 };
 
 type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
@@ -79,9 +83,10 @@ type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
 // The entry the page asks for: an address's, else the one chosen (null: the server's default).
 const wfAsked = (): string | null => wf.visiting ?? wf.chosen ?? null;
 
-// The page opened, with a step of an address (its key) that step's details once it is read; visiting:
-// the entry an address names. Where that changes the entry shown, nothing of the one before stays.
-function openWorkflow(step: string | null = null, visiting: string | null = null): void {
+// The page opened, with a step of an address (its key) that step's details once it is read; visiting
+// and view: the entry and the view an address names, whose history entry this is then (address). Where
+// the entry shown changes, nothing of the one before stays.
+function openWorkflow(step: string | null = null, visiting: string | null = null, view: typeof wf.view = 'steps', address = false): void {
   if (ui.job !== null) {
     leaveJob();
   }
@@ -97,15 +102,18 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
   byId('ticket').hidden = true;
   leavePages();
   byId('workflow').hidden = false;
-  setHash();
   wf.chosen ??= store.get(WF_WORKSPACE_KEY);
   const before = wfAsked();
   wf.visiting = visiting;
+  wf.view = view;
+  setHash(address);
   if (wfAsked() !== before) {
     wf.workspace = wfAsked();
     wf.step = null;
     wf.inspector = false;
   }
+  ed.workspace = wf.workspace;
+  yamlOpening();
   wf.wanted = step;
   void loadWorkflowView();
   byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
@@ -113,31 +121,37 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
 
 // #workflow/<step>, a job step's ID (ID_PATTERN in src/workflow-schema.ts) or plan:<id>: the page
 // with that step's details; #workflow/_shared:<step> with them in what all workspaces share, and
-// #workflow/_shared with nothing selected there. #workflow in the same history entry. Whether the hash
-// is such an address.
+// #workflow/_shared with nothing selected there. The history entry takes the page's other address
+// (workflowQuery). Whether the hash is such an address.
 function routeWorkflowStep(hash: string): boolean {
   const found = /^workflow\/(?:(_shared)(?::|$))?((?:plan:)?[a-z][a-z0-9_-]*)?$/.exec(hash);
   if (found === null || (found[2] === undefined && hash !== `workflow/${WP_ALL}`)) {
     return false;
   }
-  history.replaceState(history.state, '', '#workflow');
-  openWorkflow(found[2] ?? null, found[1] ?? null);
+  openWorkflow(found[2] ?? null, found[1] ?? null, 'steps', true);
   return true;
 }
 
 // Another entry of the list chosen, in the list or by the details' pair, and remembered; step: the key
-// of the step to open there. A choice of the form under way is dropped. An open editor follows: the
-// draft of the entry left stays in memory.
+// of the step to open there.
 function wfChoose(workspace: string, step: string | null = null): void {
+  wfLeaveEntry();
   wf.chosen = workspace;
   wf.visiting = null;
-  wf.workspace = workspace;
   store.set(WF_WORKSPACE_KEY, workspace);
+  setHash();
+  wfTurn(workspace, step);
+}
+
+// The page turned to another entry (null: the server's default), in the view that shows. A choice of
+// the form under way is dropped; the draft of the entry left stays in memory.
+function wfTurn(workspace: string | null, step: string | null = null): void {
+  wf.workspace = workspace;
   wf.step = null;
   wf.inspector = false;
   wf.wanted = step;
-  fmDrop();
-  switchWorkflowEditor(workspace);
+  edLeave(workspace);
+  yamlOpening();
   void loadWorkflowView();
 }
 
@@ -145,7 +159,7 @@ function wfChoose(workspace: string, step: string | null = null): void {
 function leaveWorkflow(): void {
   wf.load += 1;
   wf.loading = false;
-  leaveWorkflowEditor();
+  edLeave(null);
 }
 
 const wfPath = (workspace: string | null): string => `api/workflows${workspace === null ? '' : `?workspace=${encodeURIComponent(workspace)}`}`;
@@ -170,22 +184,19 @@ function wfTake(data: WorkflowViewPayload, drafts: ReadonlySet<EdDraft>): void {
 // only when it is the last read and the page is shown. A read without an answer within ED_WAIT_MS
 // failed as any other: the page says so with Retry, and nothing reads again by itself. A chosen workspace the server does not know
 // is forgotten and the default read instead; an address's that it does not know, and the chosen one
-// read. A choice of the form under way is dropped (fmStop); while
-// the editor is closed the steps then take over the workspace's draft, whose check decides which
-// steps there are (edCheck). quiet: for the choice under way itself, which goes on until the answer;
-// until then the page stays as it is drawn. After it what a Save of another entry changed meanwhile is
-// read (edFollow).
+// read. A choice of the form under way is dropped (fmStop); the page then takes over the workspace's
+// draft, whose check decides which steps there are (edCheck), or in the YAML view without one reads the
+// file (edLoad). quiet: for the choice under way itself, which goes on until the answer, and for the
+// text in its field; until then the page stays as it is drawn. After it what a Save of another entry
+// changed meanwhile is read (edFollow).
 async function loadWorkflowView(quiet = false): Promise<void> {
   wf.load += 1;
   const load = wf.load;
-  let pending = false;
+  let next: ReturnType<typeof edShow> = null;
   const drafts = new Set(ed.drafts.values());
   const { wanted } = wf;
   wf.loading = true;
-  if (!ed.open) {
-    // With the editor open this read is not all: its draft is checked again too (edFollow).
-    wf.stale = null;
-  }
+  wf.stale = null;
   wf.error = null;
   if (!quiet) {
     fmStop();
@@ -199,11 +210,9 @@ async function loadWorkflowView(quiet = false): Promise<void> {
       return;
     }
     wfTake(data, drafts);
-    if (!ed.open) {
-      pending = edShowSteps(wf.workspace);
-    }
-    // The open editor's draft may be under check too: the step that is open waits for that as well.
-    const checking = pending || (ed.open && edDraft()?.check === null);
+    next = edShow(wf.workspace);
+    // The step that is open waits for the text's check, too.
+    const checking = next === 'check' || (next === 'read' && edDraft() === undefined);
     if (checking && wf.inspector) {
       wf.wanted ??= wf.step;
     }
@@ -227,27 +236,33 @@ async function loadWorkflowView(quiet = false): Promise<void> {
       wf.workspace = null;
       wf.step = null;
       wf.inspector = false;
+      setHash(true);
       void loadWorkflowView();
       return;
     }
     wf.selection = null;
     wf.error = message;
+    // A Save that waited is dropped: the text was checked beside files that may have changed.
+    ed.queued = null;
   }
   wf.loading = false;
   if (quiet) {
     fmStop();
-    // Scrolled as it was; the editor, when it was opened meanwhile, draws itself.
-    edRefresh();
+    // Scrolled as it was.
+    fmDraw();
   } else {
     renderWorkflow();
   }
   if (wanted !== null) {
     wfStepButton(wanted)?.scrollIntoView({ block: 'nearest' });
   }
-  fmReturn();
-  if (pending) {
+  if (next === 'read') {
+    void edLoad(quiet && edDraft() !== undefined);
+  } else if (next === 'check') {
     void edCheck();
   }
+  fmReturn();
+  edFlush();
   void edFollow();
 }
 
@@ -269,19 +284,15 @@ function wfArrive(pending = false): string | null {
   return opened ? wanted : null;
 }
 
-// The workflow drawn: the editor's draft's projection while the editor is open (null while its
-// draft is checked or refused, or the page's read of its workspace is still to come); in the steps,
-// none before the page's read, then the unsaved draft's while it passes its checks, else the
-// selection read when it is valid.
+// The workflow drawn: none before the page's read, then the draft's while it passes its checks (in the
+// YAML view also what the last one that did gave, until the text passes again), else the selection
+// read when it is valid.
 function wfShown(): WfShown | null {
-  if (workflowEditorOpen()) {
-    return workflowEditorProjection();
-  }
   if (wf.selection === null) {
     return null;
   }
-  const check = fmDraft()?.check;
-  return check?.valid === true ? check.projection : wf.selection.state === 'ok' ? wf.selection : null;
+  const draft = fmHeld();
+  return draft?.check?.valid === true ? draft.check.projection : (edOpen() ? draft?.seen : null) ?? (wf.selection.state === 'ok' ? wf.selection : null);
 }
 
 // What a key selects: a planning stage, or a job step with the groups around it (outermost first).
@@ -318,6 +329,7 @@ function selectWorkflowStep(key: string, focus = false): void {
   if (key !== wf.step) {
     fm.note = null;
   }
+  fm.from = null;
   wf.wanted = null;
   wf.step = key;
   wf.inspector = true;
@@ -331,7 +343,40 @@ const wfStepButton = (key: string): HTMLElement | undefined =>
   [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wfstep]')].find((node) => node.dataset.wfstep === key);
 
 function workflowInspectorShown(): boolean {
-  return ui.screen === 'workflow' && wf.inspector && wf.step !== null && wfShown() !== null;
+  return ui.screen === 'workflow' && wf.view === 'steps' && wf.inspector && wf.step !== null && wfShown() !== null;
+}
+
+// Escape in the panel, in its fields too: in the steps it closes the details, with the focus on the
+// value of the rail that led there, else on the step's name; beside the text it goes back to the text.
+// Whether it did either.
+function workflowEscape(target: HTMLElement | null): boolean {
+  if (ui.screen !== 'workflow' || target === null || target.closest('.wf-inspector') === null) {
+    return false;
+  }
+  if (edOpen() && yamlMounted()) {
+    yamlFocus();
+    return true;
+  }
+  if (!workflowInspectorShown()) {
+    return false;
+  }
+  const from = fm.from?.key === wf.step ? `rail:${fm.from.at}` : null;
+  closeWorkflowInspector();
+  [...byId('workflow').querySelectorAll<HTMLElement>('.wp-value')].find((node) => node.dataset.wf === from)?.focus();
+  return true;
+}
+
+// Ctrl+S: Save, as the bar's button does it, and nothing where that is off or there is no bar.
+function workflowSave(): void {
+  const bar = byId('workflow').querySelector<HTMLElement>('.fm-bar');
+  if (bar === null) {
+    return;
+  }
+  if (bar.contains(document.activeElement)) {
+    fmSave();
+  } else {
+    void edSave();
+  }
 }
 
 // The details closed: the panel shows "Where you act", the step stays selected and its name has
@@ -394,6 +439,13 @@ function wfList(rows: ReadonlyArray<[string, string]>, className = 'wf-dl'): HTM
   return list;
 }
 
+// The details' heading: the name of the step or the stage.
+function wfHead(found: WfFound): HTMLElement {
+  const head = el('div', 'wf-ihead');
+  head.append(el('h3', '', found.kind === 'stage' ? found.stage.label : wpStepWords(found.step).name));
+  return head;
+}
+
 // The details of what is selected, in order: what it does with its actor, when it runs, its
 // settings, a planning stage's routes or a job step's routes and stops (wfStepStops), what the
 // overlay may change, its origin and, with Show step IDs, its ID.
@@ -416,7 +468,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   const parts: HTMLElement[] = [purpose, el('p', 'wf-when', `Runs ${wfLower(when)}.`)];
   const settings = step === null ? wfStageSettings(shown, stage!) : wfStepSettings(shown, step);
   parts.push(wfPart(
-    'Settings', ...wpPair(shown, found, settings), ...fmNoteApart(shown, wf.step), ...(step === null ? [] : wpEngineNote()),
+    'Settings', ...fmLocked(shown, settings), ...wpPair(shown, found, settings), ...fmNoteApart(shown, wf.step), ...(step === null ? [] : wpEngineNote()),
     settings.length === 0 ? el('p', 'muted fs12', 'It has no settings of its own.') : fmRows(shown, found, settings),
   ));
   const routes = step === null ? wfStageRoutes(shown, stage!) : [];
@@ -483,8 +535,8 @@ function wfWhereYouAct(shown: WfShown): HTMLElement[] {
 }
 
 // The selection drawn where it shows: the names' pressed state, the actor's highlight, the IDs, the
-// panel and the YAML pane's marked lines, with scroll their first one scrolled into view while the
-// pane is open.
+// panel (beside the text yamlPanel's) and the marked lines of the workflow in force, with scroll their
+// first one scrolled into view where it is the page's text.
 function wfSync(scroll = false): void {
   const page = byId('workflow');
   const shown = wfShown();
@@ -502,15 +554,19 @@ function wfSync(scroll = false): void {
   }
   const inspector = page.querySelector<HTMLElement>('.wf-inspector');
   const found = shown === null || wf.step === null ? undefined : wfFind(shown, wf.step);
-  if (inspector !== null && shown !== null) {
+  if (inspector !== null && edOpen()) {
+    inspector.replaceChildren();
+    yamlPanel(inspector, shown, found);
+  } else if (inspector !== null && shown !== null) {
     inspector.replaceChildren();
     if (wf.inspector && found !== undefined) {
-      const head = el('div', 'wf-ihead');
-      head.append(el('h3', '', found.kind === 'stage' ? found.stage.label : wpStepWords(found.step).name));
-      const close = button('btn small', 'Close', { wf: 'close' });
-      close.setAttribute('aria-label', 'Close the details');
-      close.addEventListener('click', closeWorkflowInspector);
-      head.append(close);
+      const head = wfHead(found);
+      if (wf.view === 'steps') {
+        const close = button('btn small', 'Close', { wf: 'close' });
+        close.setAttribute('aria-label', 'Close the details');
+        close.addEventListener('click', closeWorkflowInspector);
+        head.append(close);
+      }
       inspector.setAttribute('aria-label', 'Step details');
       inspector.append(head, ...wfDetails(shown, found));
     } else {
@@ -528,7 +584,7 @@ function wfSync(scroll = false): void {
       first = line;
     }
   }
-  if (scroll && wf.yaml) {
+  if (scroll && wf.view === 'yaml') {
     first?.scrollIntoView({ block: 'nearest' });
   }
 }
@@ -546,36 +602,6 @@ function wfKey(event: KeyboardEvent): void {
   if (next?.dataset.wfstep !== undefined) {
     selectWorkflowStep(next.dataset.wfstep, true);
   }
-}
-
-// A line of the YAML with its key marked: the indent and list dash, the key, the rest.
-function wfYamlLine(text: string): HTMLElement {
-  const code = el('code');
-  const match = /^(\s*(?:- )?)([A-Za-z_][A-Za-z0-9_.-]*)(:)(.*)$/.exec(text);
-  if (match === null) {
-    code.textContent = text;
-    return code;
-  }
-  code.append(document.createTextNode(match[1]!), el('span', 'wf-yk', match[2]), document.createTextNode(`${match[3]}${match[4]}`));
-  return code;
-}
-
-// The YAML pane, headed and labelled "Show YAML" as its toggle is: the definition's lines, numbered.
-function wfYaml(shown: WfShown): HTMLElement {
-  const pane = el('section', 'wf-def');
-  pane.setAttribute('aria-label', 'Show YAML');
-  pane.hidden = !wf.yaml;
-  const files = [...(shown.shared ? ['the shared settings'] : []), ...(shown.overlay ? ['the workspace overlay'] : [])];
-  pane.append(el('h3', '', 'Show YAML'), el('p', 'muted fs12', `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${files.length === 0 ? `no ${wpAll() ? 'shared settings' : 'workspace overlay'}` : `with ${files.join(' and ')}`}; without command bodies, credentials or settings' values.`));
-  const list = el('ol', 'wf-yaml');
-  shown.yaml.replace(/\n$/, '').split('\n').forEach((text, index) => {
-    const line = el('li');
-    line.dataset.line = String(index + 1);
-    line.append(el('span', 'ln', String(index + 1)), wfYamlLine(text));
-    list.append(line);
-  });
-  pane.append(list);
-  return pane;
 }
 
 // "Who does what": a chip per actor, highlighting its rows; Show step IDs at the right.
@@ -615,16 +641,14 @@ function wfRetryCard(...lines: HTMLElement[]): HTMLElement {
 }
 
 // A valid workflow's panes: "Who does what", then the rail (the Planning band and the Start rule
-// when there is planning, the job) with the YAML pane under it, beside the sticky panel.
+// when there is planning, the job) beside the sticky panel.
 function wfPanes(shown: WfShown): HTMLElement[] {
   const main = el('div', 'wf-main');
-  const left = el('div', 'wf-left');
   const rail = wpRail(shown, (key, at) => (at === undefined ? selectWorkflowStep(key) : fmGo(key, at)));
   rail.addEventListener('keydown', wfKey);
-  left.append(rail, wfYaml(shown));
   const inspector = el('aside', 'wf-inspector');
   inspector.setAttribute('aria-label', 'Where you act');
-  main.append(left, inspector);
+  main.append(rail, inspector);
   return [wfWho(shown), main];
 }
 
@@ -632,9 +656,7 @@ function wfBody(): HTMLElement {
   const body = el('div', 'st-body wf-body');
   const selection = wf.selection;
   const shown = wfShown();
-  if (workflowEditorOpen()) {
-    body.append(workflowEditorBody());
-  } else if (wf.loading) {
+  if (wf.loading && selection === null) {
     body.append(el('p', 'muted fs13', 'Loading the workflow…'));
   } else if (wf.error !== null) {
     body.append(wfRetryCard(el('p', 'err-text fs13', `The workflow could not be read (${wf.error}).`)));
@@ -642,22 +664,22 @@ function wfBody(): HTMLElement {
     const card = el('div', 'card2');
     card.append(el('p', 'fs13', 'No workspace is registered: add one under Workspaces.'));
     body.append(card);
+  } else if (edOpen()) {
+    body.append(...yamlBody());
   } else if (shown !== null) {
     // The draft's too, over a file that is not valid.
-    body.append(...wfPanes(shown));
+    body.append(...(wf.view === 'yaml' ? [yamlReadOnly(shown)] : wfPanes(shown)));
   } else if (selection.state === 'invalid') {
-    const { diagnostic } = selection;
-    const at = diagnostic.file === null ? '' : `${diagnostic.file}${diagnostic.line === null ? '' : `:${diagnostic.line}${diagnostic.column === null ? '' : `:${diagnostic.column}`}`}`;
-    body.append(wfRetryCard(
-      el('p', 'err-text fs13', diagnostic.message),
-      el('p', 'muted fs12', `${at === '' ? '' : `First problem at ${at}. `}${diagnostic.problems} problem${diagnostic.problems === 1 ? '' : 's'}.`),
-    ));
+    body.append(wfInvalidCard(selection.diagnostic));
   }
   return body;
 }
 
 // The one-line lede under the title.
 function wfLede(): string {
+  if (wf.view === 'yaml') {
+    return yamlLede();
+  }
   if (wpAll()) {
     return 'The shared settings: these values hold for every workspace that does not set its own.';
   }
@@ -666,27 +688,45 @@ function wfLede(): string {
 }
 
 // The control of the page that has the focus, by what names it: data-wf, a step's name or a link of
-// "Where you act"; null: none of them.
-type WfFocus = { by: 'wf' | 'wfstep' | 'wfact'; name: string };
+// "Where you act", with a field's selection; where nothing has the focus the one that lost it by being
+// off (wf.off); null: none of them.
+type WfFocus = { by: 'wf' | 'wfstep' | 'wfact'; name: string; caret: Parameters<HTMLInputElement['setSelectionRange']> | null };
 function wfFocus(): WfFocus | null {
   const active = document.activeElement;
-  if (active === null || !byId('workflow').contains(active) || !hasDataset(active)) {
+  if (active === null || active === document.body || !document.body.contains(active)) {
+    return wf.off;
+  }
+  if (!byId('workflow').contains(active) || !hasDataset(active)) {
     return null;
   }
   for (const by of ['wf', 'wfstep', 'wfact'] as const) {
     const name = active.dataset?.[by];
     if (name !== undefined) {
-      return { by, name };
+      // A checkbox has no selection (null).
+      const caret = fmIsField(active) && active.selectionStart !== null ? [active.selectionStart, active.selectionEnd, active.selectionDirection ?? undefined] as WfFocus['caret'] : null;
+      return { by, name, caret };
     }
   }
   return null;
 }
 
-// The focus on that control again, once the page was drawn anew; none where it is gone.
-function wfRefocus({ by, name }: WfFocus): void {
-  [...byId('workflow').querySelectorAll<HTMLElement>(`[data-${by}]`)].find((node) => node.dataset[by] === name)?.focus();
+// The focus on that control again, once the page was drawn anew; none where it is gone. One that is off
+// takes none: it gets it in the drawing that turns it on, unless the person moved it meanwhile.
+function wfRefocus(focused: WfFocus): void {
+  const { by, name, caret } = focused;
+  const node = [...byId('workflow').querySelectorAll<HTMLElement>(`[data-${by}]`)].find((item) => item.dataset[by] === name);
+  if (node !== undefined && 'disabled' in node && node.disabled === true) {
+    wf.off = focused;
+    return;
+  }
+  node?.focus();
+  if (caret !== null && node !== undefined && fmIsField(node)) {
+    node.setSelectionRange(...caret);
+  }
 }
 
+// The page drawn as it is now. The YAML view's text stays where it is while it shows, with what the
+// person has in it: only what is around it is drawn anew.
 function renderWorkflow(): void {
   if (ui.screen !== 'workflow') {
     return;
@@ -711,41 +751,38 @@ function renderWorkflow(): void {
   pick.addEventListener('change', () => wfChoose(pick.value));
   const tools = el('div', 'tools');
   tools.append(pick);
-  const shown = wfShown();
-  const editing = workflowEditorOpen();
-  // Edit: the editor's routes answer here and a registered workspace is chosen, its workflow valid
-  // or not.
-  if (!editing && wf.canEdit && !wf.loading && wf.error === null && wf.selection !== null) {
-    const edit = button('btn', 'Edit', { wf: 'edit' });
-    edit.setAttribute('title', `Edit ${ED_TARGET.file(wf.selection.workspace)}, ${wpAll() ? 'the settings of all workspaces' : 'the workspace\'s overlay'}`);
-    const name = wf.selection.workspace;
-    edit.addEventListener('click', () => openWorkflowEditor(name));
-    tools.append(edit);
-  }
-  if (shown !== null || editing) {
-    const toggle = button('btn', 'Show YAML', { wf: 'yaml' });
-    toggle.setAttribute('aria-pressed', String(wf.yaml));
-    toggle.addEventListener('click', () => {
-      wf.yaml = !wf.yaml;
-      toggle.setAttribute('aria-pressed', String(wf.yaml));
-      const pane = page.querySelector<HTMLElement>('.wf-def');
-      if (pane !== null) {
-        pane.hidden = !wf.yaml;
-      }
-      wfSync(wf.yaml);
-    });
-    tools.append(toggle);
+  if (wf.workspace !== null) {
+    const views = el('div', 'seg2');
+    views.setAttribute('role', 'group');
+    views.setAttribute('aria-label', 'View');
+    for (const [view, text] of [['steps', 'Steps'], ['yaml', 'YAML']] as const) {
+      const turn = button(wf.view === view ? 'on' : '', text, { wf: view });
+      turn.setAttribute('aria-pressed', String(wf.view === view));
+      turn.addEventListener('click', () => wfShow(view));
+      views.append(turn);
+    }
+    tools.append(views);
   }
   const t2 = el('div', 't2');
-  t2.append(el('span', '', editing ? workflowEditorTitle() : wfLede()));
+  t2.append(el('span', '', wfLede()));
   const head = el('header', 'jhead');
   head.append(backButton, t1, tools, t2);
   // The focus stays on the control it was on.
   const focused = wfFocus();
-  const wrap = el('div', 'form2');
-  wrap.append(wfBody());
-  page.replaceChildren(head, wrap, ...fmBar());
+  if (edOpen() && yamlMounted() && edDraft() !== undefined && wf.selection !== null) {
+    page.querySelector('.jhead')?.replaceWith(head);
+    page.querySelector('.fm-bar')?.remove();
+    page.append(...fmBar());
+  } else {
+    const wrap = el('div', 'form2');
+    wrap.append(wfBody());
+    page.replaceChildren(head, wrap, ...fmBar());
+  }
+  if (edOpen()) {
+    yamlFill();
+  }
   wfSync();
+  wf.off = null;
   if (focused !== null) {
     wfRefocus(focused);
   }

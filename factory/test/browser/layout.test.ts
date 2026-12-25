@@ -1,7 +1,9 @@
 // The dashboard's layout in a real browser (SF-091): the light and dark colour schemes with their
-// contrast (WCAG relative luminance), a narrow phone-sized window, and the job page's Stream at
-// 600, 1200 and 2000 px (SF-113).
+// contrast (WCAG relative luminance), a narrow phone-sized window, the Workflow page's settings file
+// as text at 1280 and 375 px, and the job page's Stream at 600, 1200 and 2000 px (SF-113).
 import assert from 'node:assert/strict';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { Page } from 'playwright';
 import type { DigestRecord } from '../../src/digest-run.js';
 import type { EventRecord } from '../../src/jobs.js';
@@ -159,6 +161,65 @@ browserTest('page heads: on Digest, Worklog and Workflow at 320, 375, 767, 1440 
     }
   }
 });
+
+// The workspace's settings file in the Workflow page's YAML view, with two lines of 300 characters,
+// one of words and one without a space: the text wraps instead of scrolling, the field is as high as
+// its text and as the layer behind it, and each of the layer's lines has the height its text takes in
+// the field (a field of that line alone, measured in the page).
+const WORDS = `# ${'what this workspace sets apart and why '.repeat(8)}`.slice(0, 299) + '.';
+const UNBROKEN = `# ${'x'.repeat(298)}`;
+const SETTINGS = `${WORDS}\nschema_version: 1\nextends: classic\nsteps:\n  implement:\n    effort: medium\n${UNBROKEN}\n`;
+
+for (const width of [1280, 375] as const) {
+  browserTest(`the settings file as text: at ${width} px a line of 300 characters wraps, neither the page nor the field scrolls sideways, and the field is as high as its text and the layer behind it`, async (fx) => {
+    const folder = join(process.env.SF_CONFIG_DIR!, 'workflows');
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, `${WS}.yaml`), SETTINGS);
+    try {
+      await fx.page.setViewportSize({ width, height: 900 });
+      await fx.open('workflow?view=yaml');
+      const field = fx.page.locator('#workflow .wy-field');
+      await field.waitFor();
+      assert.equal(await field.inputValue(), SETTINGS);
+      const measured = await fx.page.evaluate(() => {
+        const text = document.querySelector<HTMLTextAreaElement>('#workflow .wy-field')!;
+        const layer = document.querySelector<HTMLElement>('#workflow .wy-layer')!;
+        const copy = text.cloneNode() as HTMLTextAreaElement;
+        copy.style.height = '0';
+        text.after(copy);
+        const linesAlone = text.value.split('\n').map((line) => {
+          copy.value = line;
+          return copy.scrollHeight;
+        });
+        copy.remove();
+        return {
+          innerWidth, page: document.documentElement.scrollWidth,
+          sideways: [text, layer, document.querySelector<HTMLElement>('#workflow .wy-file')!, document.getElementById('workflow')!]
+            .filter((node) => node.scrollWidth > node.clientWidth).map((node) => `${node.className || node.id}: ${node.scrollWidth} > ${node.clientWidth}`),
+          field: { height: text.clientHeight, text: text.scrollHeight }, layer: layer.getBoundingClientRect().height,
+          linesAlone, lines: [...layer.children].map((line) => line.getBoundingClientRect().height),
+        };
+      });
+      assert.ok(measured.page <= measured.innerWidth, `the page is ${measured.page} px wide, the window ${measured.innerWidth}`);
+      assert.deepEqual(measured.sideways, []);
+      assert.equal(measured.field.height, measured.field.text);
+      assert.ok(Math.abs(measured.layer - measured.field.height) <= 1, `the layer is ${measured.layer} px high, the field ${measured.field.height}`);
+      assert.ok(measured.lines[0]! > 1.5 * measured.lines[1]! && measured.lines[6]! > 1.5 * measured.lines[1]!, `both long lines wrap: ${measured.lines.join(', ')}`);
+      for (const [index, line] of measured.lines.entries()) {
+        assert.ok(Math.abs(line - measured.linesAlone[index]!) <= 1, `line ${index + 1} is ${line} px high behind the field, ${measured.linesAlone[index]} px in it`);
+      }
+      // A click on the letters of a line puts the cursor there, and its line is marked.
+      for (const line of [2, 7]) {
+        const box = (await fx.page.locator(`#workflow .wy-layer li[data-line="${line}"] code`).boundingBox())!;
+        await fx.page.mouse.click(box.x + 20, box.y + 5);
+        await fx.page.locator(`#workflow .wy-layer li.cur[data-line="${line}"]`).waitFor();
+        assert.deepEqual(await field.evaluate((node: HTMLTextAreaElement) => [document.activeElement === node, node.value.slice(0, node.selectionStart).split('\n').length]), [true, line]);
+      }
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
+}
 
 // SF-113: the job page's Stream at three widths, with an Implementer call whose failed result makes
 // its line about 250 characters long and a Codex gate command of about 130. The Stream spans its

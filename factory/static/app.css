@@ -1080,13 +1080,12 @@ pre.raw.doc .heading { font-weight: 700; }
 .gl-ticket dl { margin: 0; display: grid; grid-template-columns: minmax(120px, 40%) minmax(0, 1fr); gap: 4px 12px; font-size: 13px; }
 .gl-ticket dt { color: var(--muted); }
 .gl-ticket dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-/* Workflow: "Who does what", then the rail with the YAML pane under it and the sticky details panel
-   beside it from 980 px; on a narrow screen the panel follows the rail. */
+/* Workflow: in Steps "Who does what", then the rail, in YAML the file's text, with the sticky details
+   panel beside it from 980 px; on a narrow screen the panel follows the rail or the text. */
 .wf-who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
 .wf-wholabel { color: var(--muted); font-size: 13px; margin-right: 2px; }
 .wf-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 16px; align-items: start; min-width: 0; }
 @media (max-width: 980px) { .wf-main { grid-template-columns: minmax(0, 1fr); } }
-.wf-left { display: grid; gap: 12px; min-width: 0; }
 /* The sticky panel is never higher than what scrolls beside it, also while the bar takes a part of
    the page (cqh leaves out that part's padding of 40px). */
 #workflow .form2 { container-type: size; }
@@ -1108,9 +1107,10 @@ pre.raw.doc .heading { font-weight: 700; }
 .wf-inspector .wf-dl dt { max-width: none; font-size: 12px; }
 .wf-inspector .wf-dl dd { margin-bottom: 8px; }
 .wf-def { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
-.wf-def h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-.wf-yaml { list-style: none; margin: 6px 0 0; padding: 0; max-height: 60vh; overflow: auto; font: 12px/1.5 var(--mono); }
-.wf-yaml li { display: flex; gap: 10px; white-space: pre; }
+.wf-def > p { margin: 0; }
+.wf-yaml { list-style: none; margin: 6px 0 0; padding: 0; max-height: 60vh; overflow: hidden auto; font: 12px/1.5 var(--mono); }
+.wf-yaml li { display: flex; gap: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wf-yaml code { min-width: 0; font: inherit; }
 .wf-yaml li.hl { background: var(--selected); }
 .wf-yaml .ln { flex: none; width: 3.5em; text-align: right; color: var(--muted); user-select: none; }
 .wf-yk { color: var(--accent); }
@@ -1195,21 +1195,40 @@ pre.raw.doc .heading { font-weight: 700; }
 .wp-gate::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 2px solid var(--fg); }
 .wp-pill { position: relative; background: var(--bar); color: var(--bar-fg); border-radius: 999px; padding: 2px 12px; font: 600 12.5px var(--sans); }
 .wp-gatenote { position: relative; background: var(--panel); color: var(--muted); font-size: 12.5px; padding: 0 8px; }
-/* The overlay's editor (workflow-editor.js): the source and its diff side by side, the status with
-   its buttons, then the draft's panes as the page draws them. */
-.we { display: grid; gap: 12px; min-width: 0; }
-.we-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; min-width: 0; }
-@media (max-width: 980px) { .we-top { grid-template-columns: minmax(0, 1fr); } }
-.we-src, .we-diffpane { display: flex; flex-direction: column; gap: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
-.we-label, .we-diffpane h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-.we-source { width: 100%; min-height: 18em; resize: vertical; font: 12px/1.5 var(--mono); tab-size: 2; white-space: pre; overflow: auto; color: var(--fg); background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; box-sizing: border-box; }
-.we-diff { max-height: 60vh; overflow: auto; }
-.we-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }
-.we-status { margin: 0; flex: 1 1 20em; overflow-wrap: anywhere; }
-.we-status.we-ok { color: var(--add); }
-.we-status.we-warn { color: var(--warn); }
-.we-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.we-runs { margin: 0; flex-basis: 100%; }
+/* The YAML view (workflow-yaml.js): the file's text in one field over a layer that draws the same
+   letters in the same places. Both stand in one grid cell, so the field is as high as the layer, which
+   grows with the text; the letters, the space for the numbers (--wy-gutter) and how a line wraps are
+   said once for both. The field's own letters are transparent, its cursor and its selection are not. */
+.wy-file { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 0 8px; min-width: 0; }
+.wy-file > :is(h3, p) { margin: 0; padding: 0 12px; }
+.wy-file h3 { font: 600 13.5px var(--mono); overflow-wrap: anywhere; }
+.wy-file > p { margin-top: 4px; }
+.wy-again { margin-top: 6px; padding: 0 12px; }
+.wy-text { --wy-gutter: 4.5em; display: grid; margin-top: 8px; border-block: 1px solid var(--border); background: var(--panel-2); font: 12px/1.5 var(--mono); min-width: 0; }
+.wy-field:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* No line above the two in this view: the panel begins where the text's card does. */
+:is(.wy-file, .wf-def) + .wf-inspector { top: 0; }
+.wy-behind, .wy-field { grid-area: 1 / 1; min-width: 0; }
+.wy-layer { list-style: none; margin: 0; padding: 0; }
+.wy-layer li, .wy-field { box-sizing: border-box; padding: 0 12px 0 var(--wy-gutter); font: inherit; font-variant-ligatures: none; letter-spacing: normal; tab-size: 2; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; }
+.wy-layer li { position: relative; min-height: 1.5em; overflow: hidden; }
+.wy-layer code { font: inherit; }
+.wy-layer .ln { position: absolute; left: 0; width: calc(var(--wy-gutter) - 1.2em); text-align: right; color: var(--muted); user-select: none; }
+.wy-layer li.cur { background: var(--selected); box-shadow: inset 3px 0 var(--accent); }
+.wy-layer li.err { background: var(--del-bg); box-shadow: inset 3px 0 var(--del); }
+.wy-layer li.err .ln { color: var(--del); }
+/* After the last letter of the line, out of the flow: it gets the room that is left there. */
+.wy-message { position: absolute; padding-left: 2em; color: var(--del); white-space: nowrap; }
+/* Over the layer's lines, which are positioned too: a click goes to the field. */
+.wy-field { position: relative; display: block; width: 100%; height: 100%; margin: 0; border: 0; border-radius: 0; background: transparent; color: transparent; caret-color: var(--fg); resize: none; overflow: hidden; outline: none; }
+.wy-field::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); color: transparent; }
+.wf-inspector .wy-row { background: var(--selected); box-shadow: -6px 0 var(--selected), 6px 0 var(--selected), -9px 0 var(--accent); }
+.wy-fold { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); min-width: 0; }
+.wy-fold > summary { padding: 8px 12px; font-size: 13.5px; font-weight: 600; cursor: pointer; }
+.wy-foldbody { padding: 0 12px 12px; }
+.wy-foldbody:empty { display: none; }
+.wy-fold .wf-def { border: 0; padding: 0; }
+.wy-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 /* The form (workflow-form.js): the controls under a value's row, a line kept free for what became of
    the last choice, and the bar under the part that scrolls. */
 .fm { display: grid; justify-items: start; gap: 6px; margin-top: 4px; min-width: 0; }
@@ -1553,6 +1572,9 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }
   /* iOS zooms into a field whose text is smaller than 16 px. */
   :is(input, select, textarea) { font-size: 16px !important; }
+  /* The layer behind such a field has the same letters. */
+  .wy-text { font-size: 16px; }
+  .wy-fold > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
 }
 
 /* The board's top bar (web/header.ts): the name, Home with its count, Board, Settings, More and its

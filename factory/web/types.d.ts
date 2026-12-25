@@ -1787,13 +1787,14 @@ interface WorkflowViewPayload {
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 }
 
-// The editor's read of a workspace's overlay, GET api/workspaces/<ws>/workflow-overlay:
-// src/workflow-overlay.ts OverlaySource (both null without a file; starter: then the text to start
-// from, absent where the editor starts from its own).
+// The page's read of a workspace's overlay, GET api/workspaces/<ws>/workflow-overlay:
+// src/workflow-overlay.ts OpenedOverlay (both null without a file; starter: then the text to start
+// from; check: Preview's answer about the text or the starter, null where there was none).
 interface WorkflowOverlaySource {
   content: string | null;
   sha256: string | null;
   starter?: string;
+  check: WorkflowOverlayPreview | null;
 }
 
 // A draft refused by its checks: src/workflow-overlay.ts OverlayDiagnostic (line and column only
@@ -1806,9 +1807,10 @@ interface WorkflowOverlayDiagnostic {
 }
 
 // Preview's result, POST .../workflow-overlay/validate: src/workflow-overlay.ts OverlayPreview
-// (content: the changed text, for a draft sent with a change).
+// (places: the place each line of the text belongs to; content: the changed text, for a draft sent with
+// a change).
 type WorkflowOverlayPreview =
-  | { valid: true; projection: Extract<WorkflowViewSelection, { state: 'ok' }>; content?: string }
+  | { valid: true; projection: Extract<WorkflowViewSelection, { state: 'ok' }>; places: Array<string | null>; content?: string }
   | { valid: false; diagnostic: WorkflowOverlayDiagnostic };
 
 // Save's result, POST .../workflow-overlay: src/workflow-overlay.ts OverlaySaved.

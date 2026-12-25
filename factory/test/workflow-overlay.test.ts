@@ -173,7 +173,7 @@ test('SF-416: GET, Preview and Save answer the same projection: the policy, a no
   const service: OverlayService = { config, configRoot: root };
   const draft = [
     STARTER.trimEnd(), 'planning:', '  task_check:', '    executor: both', 'steps:', '  implement:', '    model: claude-opus-4-1', '  simplify:', '    enabled: false',
-    'insert_after:', '  - after: clean', '    step: {id: lint_check, executor: command, action: tests, command: tests, lock: null, ports: []}', '',
+    'insert_after:', '  - after: implement', '    step: {id: own_reading, executor: claude, action: skill, skills: [tdd]}', '',
   ].join('\n');
   for (const workspace of ['app', 'web']) {
     const preview = await previewWorkflowOverlay(workspace, draft, service);
@@ -190,7 +190,7 @@ test('SF-416: GET, Preview and Save answer the same projection: the policy, a no
     // The nondefault cap, resolved and with its source; the model setting with its own.
     assert.deepEqual([selection.transitions[0]!.resolved_cap, rows.SF_MAX_ITERATIONS, rows.SF_MODEL], [7, [7, 'environment'], ['claude-opus-5-5', 'environment']]);
     const step = (id: string) => selection.nodes.find((node): node is Extract<typeof node, { type: 'step' }> => node.type === 'step' && node.id === id)!;
-    assert.deepEqual([step('implement').model, step('implement').model_from, step('simplify').enabled, step('lint_check').origin], ['claude-opus-4-1', 'step', false, 'inserted']);
+    assert.deepEqual([step('implement').model, step('implement').model_from, step('simplify').enabled, step('own_reading').origin], ['claude-opus-4-1', 'step', false, 'inserted']);
     assert.equal(selection.planning!.stages.find((stage) => stage.id === 'task_check')!.policy!.executor.value, 'both');
   }
 });
@@ -320,7 +320,7 @@ test('Save: refused drafts are overlay_invalid with the message only and keep th
   }
 });
 
-test('Preview and Save check the reviews a draft turns off as a claim on the workspace\'s engine would: on the workflow engine the gate off is taken and both off are refused, also beside a last review; on the classic engine both get the quality floor\'s answer', async () => {
+test('Preview and Save check the reviews a draft turns off as a claim would: the gate off is taken and both off are refused, also beside a last review', async () => {
   const { root, service, repo } = await settings('ov-reviews');
   // Claude reviews only where the gate is off or a Task asks for it, so that the gate counts.
   const config: Config = { ...service.config, stateDir: join(root, 'state'), gate: { on: true, codexPath: 'codex' }, claudeReview: 'ticket' };
@@ -328,22 +328,13 @@ test('Preview and Save check the reviews a draft turns off as a claim on the wor
   const gateOff = `${STARTER}steps:\n  codex_gate: {enabled: false}\n`;
   const bothOff = `${gateOff}  claude_review: {enabled: false}\n`;
   const invalid = (message: string) => ({ valid: false, diagnostic: { code: 'overlay_invalid', message } });
-  const FLOOR = 'Every route to a delivery step must run a review; one does not.';
   const NONE = 'No review is left: the Claude review is off here, and the Codex gate is off too (workflows/app.yaml: steps.codex_gate.enabled). The last review does not replace them.';
   const skill = join(root, 'team-review');
   await mkdir(skill);
   await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\nRead every changed line.\n');
   const lastReview = (on: boolean): Promise<void> => saveRegistry({ workspaces: { app: { read_checkout: repo, ...(on ? { last_review_skill: skill } : {}) } } }, root);
 
-  // No settings of its own: the classic engine.
-  assert.deepEqual(await previewWorkflowOverlay('app', gateOff, at), invalid(FLOOR));
-  assert.deepEqual(await previewWorkflowOverlay('app', bothOff, at), invalid(FLOOR));
   await lastReview(true);
-  assert.equal((await previewWorkflowOverlay('app', bothOff, at)).valid, true);
-
-  await mkdir(join(config.stateDir, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(config.stateDir, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   assert.deepEqual(await previewWorkflowOverlay('app', bothOff, at), invalid(NONE), 'beside a last review');
   await lastReview(false);
   assert.deepEqual(await previewWorkflowOverlay('app', bothOff, at), invalid(NONE));
@@ -353,14 +344,14 @@ test('Preview and Save check the reviews a draft turns off as a claim on the wor
   assert.equal(await readFile(overlay(root), 'utf8'), gateOff);
 });
 
-test('a draft whose steps stand where no job can go on: on the workflow engine Preview answers with the sentence and its place in the draft and Save refuses it and keeps the file; on the classic engine both take it; a shared draft is refused by the name of the workspace it would stop', async () => {
+test('a draft whose steps stand where no job can go on: Preview answers with the sentence and its place in the draft and Save refuses it and keeps the file; a shared draft is refused by the name of the workspace it would stop', async () => {
   const reading = '  - after: clean\n    step:\n      id: proofread\n      executor: claude\n      action: claude_review\n';
   const draft = `${STARTER}insert_after:\n${reading}`;
   const message = 'No job can run the step proofread here: to have the finished change read once more, name the skill at steps.last_review.skills.';
   const [line, column] = [8, 7];
   assert.equal(draft.split('\n')[line - 1]!.slice(column - 1), 'action: claude_review');
 
-  const site = await sharing('ov-order', { app: {}, web: {} }, { on: ['app'], files: { app: STARTER } });
+  const site = await sharing('ov-order', { app: {}, web: {} }, { app: STARTER });
   const { root, service } = site;
   assert.deepEqual(await previewWorkflowOverlay('app', draft, service), refused(message, line, column));
   await assert.rejects(saveWorkflowOverlay('app', draft, sha(STARTER), service), refusal('overlay_invalid', message));
@@ -369,11 +360,6 @@ test('a draft whose steps stand where no job can go on: on the workflow engine P
   await writeFile(overlay(root, '_shared'), draft);
   const own = `${EXTENDS_SHARED}steps:\n  implement: {effort: low}\n`;
   assert.deepEqual(await previewWorkflowOverlay('app', own, service), refused(`workflows/_shared.yaml: ${message}`));
-
-  // web is on the classic engine, which runs no added step.
-  assert.equal((await previewWorkflowOverlay('web', draft, service)).valid, true);
-  await saveWorkflowOverlay('web', draft, null, service);
-  assert.equal(await textOf(root, 'web'), draft);
 
   // The shared draft: app reads the shared settings once it has no file of its own; the saved ones pass.
   await rm(overlay(root));
@@ -526,15 +512,14 @@ test('a replacement that fails before its rename keeps the previous file, leaves
 // ---------- The settings all workspaces share ----------
 
 const EXTENDS_SHARED = 'schema_version: 1\nextends: shared\n';
-const FLOOR = 'Every route to a delivery step must run a review; one does not.';
+const NO_REVIEW = 'No review is left: the Claude review is off here, and the Codex gate is off too (workflows/_shared.yaml: steps.codex_gate.enabled). The last review does not replace them.';
 const CLAUDE_OFF = 'steps:\n  claude_review: {enabled: false}\n';
 const GATE_OFF = 'steps:\n  codex_gate: {enabled: false}\n';
 const BOTH_OFF = `${GATE_OFF}  claude_review: {enabled: false}\n`;
-const CANARIES = ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'];
 
-// A settings folder with these workspaces (more of each one's entry; on: those on the workflow engine)
-// and these files. The Codex gate is on here and Claude reviews where a Task asks for it.
-async function sharing(name: string, entries: Record<string, Partial<WorkspaceEntry>>, { on = [], files = {} }: { on?: string[]; files?: Record<string, string> } = {}): Promise<{ root: string; service: OverlayService }> {
+// A settings folder with these workspaces (more of each one's entry) and these files. The Codex gate is
+// on here and Claude reviews where a Task asks for it.
+async function sharing(name: string, entries: Record<string, Partial<WorkspaceEntry>>, files: Record<string, string> = {}): Promise<{ root: string; service: OverlayService }> {
   const env = await newEnv(name);
   const root = env.config;
   const repo = await newRepo(env, `${name}-repo`, false);
@@ -543,13 +528,7 @@ async function sharing(name: string, entries: Record<string, Partial<WorkspaceEn
   for (const [workspace, text] of Object.entries(files)) {
     await writeFile(overlay(root, workspace), text);
   }
-  const stateDir = join(root, 'state');
-  await mkdir(join(stateDir, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  for (const workspace of on) {
-    const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: CANARIES }];
-    await writeFile(join(stateDir, 'workspace-engines', `${workspace}.json`), JSON.stringify({ schema_version: 1, workspace, mode: 'workflow', revision: 1, history }), { mode: 0o600 });
-  }
-  return { root, service: { configRoot: root, config: { ...CONFIG, stateDir, gate: { on: true, codexPath: 'codex' }, claudeReview: 'ticket' } } };
+  return { root, service: { configRoot: root, config: { ...CONFIG, stateDir: join(root, 'state'), gate: { on: true, codexPath: 'codex' }, claudeReview: 'ticket' } } };
 }
 const textOf = (root: string, workspace: string): Promise<string | null> => readFile(overlay(root, workspace), 'utf8').catch(() => null);
 const digestOf = async (root: string, workspace: string): Promise<string | null> => {
@@ -630,7 +609,7 @@ async function selected(site: { root: string; service: OverlayService }, workspa
 }
 
 test('the reviews of the next job: GET, Preview and Save answer the same job_reviews and the same YAML for a draft with the section: its values over the settings\' on the new engine, the settings\' alone on the old one', async () => {
-  const site = await sharing('ov-job-reviews', { app: {} }, { on: ['app'] });
+  const site = await sharing('ov-job-reviews', { app: {} });
   Object.assign(site.service.config, REVIEW_ENV);
   const draft = `${STARTER}reviews:\n  sensitive_paths: [src/keys/**, "*.pem"]\n  claude_review: ticket\n  gate_full_paths: [migrations/**]\n  gate_level: auto\n`;
   const preview = await previewWorkflowOverlay('app', draft, site.service);
@@ -654,7 +633,7 @@ test('the reviews of the next job: GET, Preview and Save answer the same job_rev
 test('who set each of the four, by itself: the workspace\'s file, the shared one, the environment, nobody; an empty list of a file is a value over a setting\'s; the shared settings alone, and a workspace that does not take them', async () => {
   const shared = `${STARTER}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths: [shared/**]\n`;
   const own = `${EXTENDS_SHARED}reviews:\n  gate_level: auto\n  gate_full_paths: []\n`;
-  const site = await sharing('ov-job-reviews-origin', { app: {}, web: {}, docs: {} }, { files: { _shared: shared, app: own, web: STARTER } });
+  const site = await sharing('ov-job-reviews-origin', { app: {}, web: {}, docs: {} }, { _shared: shared, app: own, web: STARTER });
   // Nobody sets the setting of the sensitive paths.
   Object.assign(site.service.config, REVIEW_ENV, { sensitivePaths: [], sources: { ...REVIEW_ENV.sources, SF_SENSITIVE_PATHS: 'default' } });
   const classic = reviewsAs(['always', 'setting'], ['full', 'setting'], [['env/full/**'], 'setting'], [[], 'default']);
@@ -680,7 +659,7 @@ test('who set each of the four, by itself: the workspace\'s file, the shared one
 });
 
 test('every: a gate that a draft turns off leaves Claude every Task on the new engine alone, with the setting\'s word on the old one; a gate that is off in the configuration, also because Codex is not there, on both; who set the word stays', async () => {
-  const site = await sharing('ov-job-reviews-every', { app: {} }, { on: ['app'] });
+  const site = await sharing('ov-job-reviews-every', { app: {} });
   const word = (value: string, from: string): unknown => ({ value, from, setting: 'SF_CLAUDE_REVIEW' });
   const words = ({ classic, workflow }: { classic: Reviews; workflow: Reviews }): unknown[] => [classic.claude_review, workflow.claude_review];
   const preview = async (text: string): Promise<unknown[]> => {
@@ -700,7 +679,7 @@ test('every: a gate that a draft turns off leaves Claude every Task on the new e
 });
 
 test('a pattern that may be a path of the machine is not shown, of a file and of a setting, in job_reviews and in the YAML; the others, their order and their number stay', async () => {
-  const site = await sharing('ov-job-reviews-paths', { app: {} }, { on: ['app'] });
+  const site = await sharing('ov-job-reviews-paths', { app: {} });
   const hidden = ['/srv/SENTINEL/**', '~/SENTINEL', '~', 'src/../SENTINEL', 'SENTINEL..x', 'SENTINEL\\x', 'SENTINEL\tx', 'SENTINEL\u0085x', 'C:/SENTINEL', 'c:SENTINEL'];
   const kept = ['src/**', '**/*.{ts,tsx}', '.github/**', 'a.b/~c', 'docs/a:b/**', 'über/**', 'with space/*'];
   const list = [...kept.slice(0, 3), ...hidden, ...kept.slice(3)];
@@ -719,12 +698,12 @@ test('a pattern that may be a path of the machine is not shown, of a file and of
 test('a shared draft that breaks a workspace is refused by its name: the first one in the list\'s order, with the draft\'s place where the fault is there, else with the workspace\'s file and line in the sentence', async () => {
   const inserting = `${STARTER}insert_after:\n  - {after: clean, step: {id: polish, executor: claude, action: simplify}}\n`;
   // web is registered first; the list is sorted.
-  const site = await sharing('ov-shared-names', { web: {}, app: { plan_revision: { rounds: 2 } } }, { files: { _shared: inserting } });
+  const site = await sharing('ov-shared-names', { web: {}, app: { plan_revision: { rounds: 2 } } }, { _shared: inserting });
   const { root } = site;
   await refusedBoth(site, `${STARTER}steps:\n  implement:\n    escalate: SENTINEL\n`, 'Expected boolean.', 5, 5);
-  await refusedBoth(site, STARTER + BOTH_OFF, `app would not pass its checks: ${FLOOR}`);
+  await refusedBoth(site, STARTER + BOTH_OFF, `app would not pass its checks: ${NO_REVIEW}`);
   await writeFile(overlay(root), STARTER);
-  await refusedBoth(site, STARTER + BOTH_OFF, `web would not pass its checks: ${FLOOR}`);
+  await refusedBoth(site, STARTER + BOTH_OFF, `web would not pass its checks: ${NO_REVIEW}`);
   await rm(overlay(root));
   // The rounds of app are in workspaces.json, those of web nowhere: it is named, at the draft's own line.
   const on = `${STARTER}planning:\n  plan_revision:\n    enabled: true\n`;
@@ -745,7 +724,7 @@ const passed = (preview: OverlayPreview): Passed => {
 const stepOf = ({ projection }: Passed, id: string) => projection.nodes.find((node) => node.type === 'step' && node.id === id) as WorkflowViewStep | undefined;
 
 test('a step added to a draft and removed again: the text that was checked with its places, the step right after Implement in the projection with what becomes of its findings; nothing is written', async () => {
-  const { root, service } = await sharing('ov-step', { app: {}, web: {} }, { on: ['app', 'web'], files: { _shared: STARTER } });
+  const { root, service } = await sharing('ov-step', { app: {}, web: {} }, { _shared: STARTER });
   const add = { after: 'implement', id: 'tdd', skill: 'tdd' };
   for (const [workspace, starter] of [['app', STARTER], ['_shared', STARTER], ['app', EXTENDS_SHARED]] as const) {
     const draft = `${starter}# mine\n`;
@@ -770,7 +749,7 @@ test('a step added to a draft and removed again: the text that was checked with 
 });
 
 test('an addition and a removal that the checks refuse, each with the message: a second step that reads the change, a skill that is not installed, an ID that is there, a step that another one needs, brackets', async () => {
-  const { service, root } = await sharing('ov-step-refused', { app: {}, web: {} }, { on: ['app'] });
+  const { service, root } = await sharing('ov-step-refused', { app: {}, web: {} });
   const draft = `${STARTER}insert_after:\n${readsBy()}`;
   const add = { after: 'implement', id: 'grilling', skill: 'grilling' };
   const second = await previewWorkflowOverlay('app', draft, service, { add });
@@ -779,7 +758,8 @@ test('an addition and a removal that the checks refuse, each with the message: a
   assert.deepEqual([absent.valid, !absent.valid && absent.diagnostic.message], [false, 'Skill 1 is not installed (sf skills lists the installed ones).']);
   const taken = await previewWorkflowOverlay('app', STARTER, service, { add: { ...add, id: 'clean' } });
   assert.equal(taken.valid, false);
-  const needed = `${draft}  - after: tdd\n    step: { id: polish, executor: claude, action: simplify }\n`;
+  // Between that step and the reviews no job runs another one: this one is off, and needs its place all the same.
+  const needed = `${draft}  - after: tdd\n    step: { id: polish, executor: claude, action: simplify, optional: true, enabled: false }\n`;
   passed(await previewWorkflowOverlay('web', needed, service));
   assert.deepEqual(await previewWorkflowOverlay('web', needed, service, { remove: 'tdd' }), refused('Unknown step.', 4, 5));
   const alone = refused('Change it in the YAML: this step cannot be changed alone here.');
@@ -803,35 +783,32 @@ test('an addition and a removal that the checks refuse, each with the message: a
   assert.match(both.valid ? '' : both.diagnostic.message, /^web would not pass its checks.*: Only one step with the action skill can stand after implement/);
 });
 
-test('a step is not added where the settings bind the action skill to something else than reading the change: in the draft, in the shared file under it, and in the file of a workspace that reads the shared draft, by its name; on both engines', async () => {
+test('a step is not added where the settings bind the action skill to something else than reading the change: in the draft, in the shared file under it, and in the file of a workspace that reads the shared draft, by its name', async () => {
   const add = { after: 'implement', id: 'tdd', skill: 'tdd' };
   const binds = (handler: string): string => `bindings:\n  actions:\n    skill: {executor: claude, handler: ${handler}}\n`;
   const OTHER = 'A step with the action skill would not read the change here: the settings bind that action to something else (bindings.actions.skill).';
-  for (const on of [[], ['app', 'web']]) {
-    const { root, service } = await sharing(`ov-step-bound-${on.length}`, { app: {}, web: {} }, { on, files: { _shared: STARTER } });
-    for (const [workspace, starter] of [['app', STARTER], ['app', EXTENDS_SHARED], ['_shared', STARTER]] as const) {
-      const draft = `${starter}${binds('simplify')}`;
-      assert.deepEqual(await previewWorkflowOverlay(workspace, draft, service, { add }), refused(OTHER), `${workspace} ${starter}`);
-      // Typed by hand, the same text passes on the classic engine: only an addition says what its step does.
-      if (on.length === 0) {
-        assert.equal(stepOf(passed(await previewWorkflowOverlay(workspace, `${draft}insert_after:\n${readsBy()}`, service)), 'tdd')!.action_handler, 'simplify');
-      }
-      // Bound anew to its own handler, the action reads the change.
-      assert.equal(stepOf(passed(await previewWorkflowOverlay(workspace, `${starter}${binds('skill')}`, service, { add })), 'tdd')!.action_handler, 'skill');
-    }
-    await writeFile(overlay(root, '_shared'), `${STARTER}${binds('simplify')}`);
-    assert.deepEqual(await previewWorkflowOverlay('app', EXTENDS_SHARED, service, { add }), refused(OTHER));
-    // A workspace's own binding over a shared draft that has none; one that starts from the template does not hold it up.
-    await writeFile(overlay(root, '_shared'), STARTER);
-    await writeFile(overlay(root, 'web'), `${EXTENDS_SHARED}${binds('simplify')}`);
-    assert.deepEqual(await previewWorkflowOverlay('_shared', STARTER, service, { add }), refused(`web would not pass its checks (workflows/web.yaml): ${OTHER}`));
-    await writeFile(overlay(root, 'web'), `${STARTER}${binds('simplify')}`);
-    passed(await previewWorkflowOverlay('_shared', STARTER, service, { add }));
+  const { root, service } = await sharing('ov-step-bound', { app: {}, web: {} }, { _shared: STARTER });
+  for (const [workspace, starter] of [['app', STARTER], ['app', EXTENDS_SHARED], ['_shared', STARTER]] as const) {
+    const draft = `${starter}${binds('simplify')}`;
+    assert.deepEqual(await previewWorkflowOverlay(workspace, draft, service, { add }), refused(OTHER), `${workspace} ${starter}`);
+    // Typed by hand, the same text is refused for the step's place, at its action: only an addition says what its step does.
+    assert.deepEqual(await previewWorkflowOverlay(workspace, `${draft}insert_after:\n${readsBy()}`, service),
+      refused(`${workspace === '_shared' ? 'app would not pass its checks: ' : ''}No job can run the step tdd here: to change how a job simplifies, set the fields of steps.simplify.`, 11, 7), `${workspace} ${starter}`);
+    // Bound anew to its own handler, the action reads the change.
+    assert.equal(stepOf(passed(await previewWorkflowOverlay(workspace, `${starter}${binds('skill')}`, service, { add })), 'tdd')!.action_handler, 'skill');
   }
+  await writeFile(overlay(root, '_shared'), `${STARTER}${binds('simplify')}`);
+  assert.deepEqual(await previewWorkflowOverlay('app', EXTENDS_SHARED, service, { add }), refused(OTHER));
+  // A workspace's own binding over a shared draft that has none; one that starts from the template does not hold it up.
+  await writeFile(overlay(root, '_shared'), STARTER);
+  await writeFile(overlay(root, 'web'), `${EXTENDS_SHARED}${binds('simplify')}`);
+  assert.deepEqual(await previewWorkflowOverlay('_shared', STARTER, service, { add }), refused(`web would not pass its checks (workflows/web.yaml): ${OTHER}`));
+  await writeFile(overlay(root, 'web'), `${STARTER}${binds('simplify')}`);
+  passed(await previewWorkflowOverlay('_shared', STARTER, service, { add }));
 });
 
 test('a message after the merge is not removed as a step, alone in the file or beside one; the step beside it is, and the message stays as it was', async () => {
-  const { service } = await sharing('ov-step-message', { app: {} }, { on: ['app'] });
+  const { service } = await sharing('ov-step-message', { app: {} });
   const message = '  # to the team\n  - after: merge\n    step:\n      id: tell_team\n      executor: builtin\n      action: message\n      to: SF_TEAM_SECRET\n      text: "{ticket} is merged"\n';
   const alone = `${STARTER}insert_after:\n${message}`;
   const notHere = refused('Change it in the YAML: this message goes out after the merge, so it is no step of the job.');
@@ -844,7 +821,7 @@ test('a message after the merge is not removed as a step, alone in the file or b
 });
 
 test('a step that reads the plan with the plan check is not removed as a step of the job, in a workspace\'s file and in the shared one; it leaves the place after Implement free, and stays as it was when a step is added there and removed', async () => {
-  const { service } = await sharing('ov-step-plan', { app: {} }, { on: ['app'], files: { _shared: STARTER } });
+  const { service } = await sharing('ov-step-plan', { app: {} }, { _shared: STARTER });
   const reads = '  # reads the plan\n  - after: task_check\n    step:\n      id: plan_security\n      executor: claude\n      action: skill\n      skills: [grilling]\n';
   const alone = `${STARTER}insert_after:\n${reads}`;
   const notHere = refused('Change it in the YAML: this step reads the plan with the plan check, so it is no step of the job.');
@@ -864,7 +841,7 @@ test('a step that reads the plan with the plan check is not removed as a step of
 });
 
 test('a step that reads the plan is told from a step of the job by the entries before it: with a step named task_check below it in the file it is not removed, and that step is; one after a step named task_check above it, or in the shared file, is a step of the job', async () => {
-  const { root, service } = await sharing('ov-step-plan-order', { app: {} }, { files: { _shared: STARTER } });
+  const { root, service } = await sharing('ov-step-plan-order', { app: {} }, { _shared: STARTER });
   const entry = (after: string, id: string, ...fields: string[]): string => [`  - after: ${after}`, '    step:', ...[`id: ${id}`, 'executor: claude', ...fields].map((field) => `      ${field}`), ''].join('\n');
   const notHere = refused('Change it in the YAML: this step reads the plan with the plan check, so it is no step of the job.');
   const plan = `${STARTER}insert_after:\n${entry('task_check', 'plan_security', 'action: skill', 'skills: [grilling]')}`;
@@ -888,7 +865,7 @@ test('a step that reads the plan is told from a step of the job by the entries b
 });
 
 test('a message is told from a step by the workflow that the files make: with a step named merge below it in the file, and with its action named in the shared file, it is not removed; a step after the shared file\'s step named merge, or after the draft\'s own, is', async () => {
-  const { root, service } = await sharing('ov-step-merge', { app: {} }, { files: { _shared: STARTER } });
+  const { root, service } = await sharing('ov-step-merge', { app: {} }, { _shared: STARTER });
   const entry = (after: string, id: string, fields = ['executor: claude', 'action: simplify']): string => [`  - after: ${after}`, '    step:', ...[`id: ${id}`, ...fields].map((field) => `      ${field}`), ''].join('\n');
   const message = (action: string): string => entry('merge', 'tell_team', ['executor: builtin', `action: ${action}`, 'to: SF_TEAM_SECRET', 'text: done']);
   const notHere = refused('Change it in the YAML: this message goes out after the merge, so it is no step of the job.');
@@ -911,7 +888,7 @@ test('a message is told from a step by the workflow that the files make: with a 
 });
 
 test('what becomes of a step\'s findings, with the value below: the factory\'s own under the file that adds the step, the shared file\'s under a workspace that sets its own', async () => {
-  const { root, service } = await sharing('ov-findings', { app: {} }, { on: ['app'] });
+  const { root, service } = await sharing('ov-findings', { app: {} });
   const AT = 'steps.tdd.findings';
   const shown = (preview: OverlayPreview): unknown[] => {
     const step = stepOf(passed(preview), 'tdd')!;
@@ -953,16 +930,12 @@ test('_shared opened: without a file the text that extends the template, else it
   assert.deepEqual(await previewWorkflowOverlay('_shared', STARTER, site.service), refused('app would not pass its checks (workflows/app.yaml, line 4): Unknown template step.'));
 });
 
-test('each workspace is checked by the rules of its own engine: the Codex gate off for all is taken where the new engine runs, and refused by the name of the one on the old', async () => {
-  const both = { app: {}, web: {} };
-  await refusedBoth(await sharing('ov-shared-engine-app', both, { on: ['app'] }), STARTER + GATE_OFF, `web would not pass its checks: ${FLOOR}`);
-  await refusedBoth(await sharing('ov-shared-engine-web', both, { on: ['web'] }), STARTER + GATE_OFF, `app would not pass its checks: ${FLOOR}`);
-  const site = await sharing('ov-shared-engine-both', both, { on: ['app', 'web'] });
-  const none = 'No review is left: the Claude review is off here, and the Codex gate is off too (workflows/_shared.yaml: steps.codex_gate.enabled). The last review does not replace them.';
-  await refusedBoth(site, STARTER + BOTH_OFF, `app would not pass its checks: ${none}`);
+test('the reviews that a shared draft turns off are checked with each workspace\'s own file: both off for all are refused, and so is the Codex gate off where a workspace\'s own file turns the Claude review off; without such a file it is taken', async () => {
+  const site = await sharing('ov-shared-reviews', { app: {}, web: {} });
+  await refusedBoth(site, STARTER + BOTH_OFF, `app would not pass its checks: ${NO_REVIEW}`);
   // web's own file turns the Claude review off: the fault stands there, without a line.
   await writeFile(overlay(site.root, 'web'), EXTENDS_SHARED + CLAUDE_OFF);
-  await refusedBoth(site, STARTER + GATE_OFF, `web would not pass its checks (workflows/web.yaml): ${none}`);
+  await refusedBoth(site, STARTER + GATE_OFF, `web would not pass its checks (workflows/web.yaml): ${NO_REVIEW}`);
   await rm(overlay(site.root, 'web'));
   await saveWorkflowOverlay('_shared', STARTER + GATE_OFF, null, site.service);
   assert.equal(await textOf(site.root, '_shared'), STARTER + GATE_OFF);
@@ -970,7 +943,7 @@ test('each workspace is checked by the rules of its own engine: the Codex gate o
 
 test('a workspace that extends a template, one with a fault of its own and one whose checkout is gone do not hold a shared draft back; a sound one that reads it does', async () => {
   const files = { app: STARTER, broken: 'steps: [', faulty: `${EXTENDS_SHARED}steps:\n  nowhere: {model: m}\n`, nothing: 'schema_version: 1\n' };
-  const site = await sharing('ov-shared-free', { app: {}, broken: {}, faulty: {}, gone: { read_checkout: '/nonexistent' }, nothing: {} }, { files });
+  const site = await sharing('ov-shared-free', { app: {}, broken: {}, faulty: {}, gone: { read_checkout: '/nonexistent' }, nothing: {} }, files);
   await saveWorkflowOverlay('_shared', STARTER + BOTH_OFF, null, site.service);
   assert.equal(await textOf(site.root, '_shared'), STARTER + BOTH_OFF);
   for (const [workspace, text] of Object.entries(files)) {
@@ -979,7 +952,7 @@ test('a workspace that extends a template, one with a fault of its own and one w
   // The fault of faulty mended: it passed before, over the saved file from before.
   await writeFile(overlay(site.root, '_shared'), STARTER);
   await writeFile(overlay(site.root, 'faulty'), EXTENDS_SHARED);
-  await refusedBoth(site, STARTER + BOTH_OFF, `faulty would not pass its checks: ${FLOOR}`);
+  await refusedBoth(site, STARTER + BOTH_OFF, `faulty would not pass its checks: ${NO_REVIEW}`);
 });
 
 test('a shared file that cannot be parsed, one that names no template and a missing one are mended or made here; a draft that turns both reviews off is refused all the same, by the name of the workspace, with a file that extends the shared one and without', async () => {
@@ -987,8 +960,8 @@ test('a shared file that cannot be parsed, one that names no template and a miss
   for (const saved of ['steps: [', 'schema_version: 1\nextends: nope\n', undefined]) {
     for (const own of [undefined, EXTENDS_SHARED]) {
       const files = { ...(saved === undefined ? {} : { _shared: saved }), ...(own === undefined ? {} : { app: own }) };
-      const { root, service } = await sharing(`ov-shared-mend-${site++}`, { app: {} }, { files });
-      await refusedBoth({ root, service }, STARTER + BOTH_OFF, `app would not pass its checks: ${FLOOR}`);
+      const { root, service } = await sharing(`ov-shared-mend-${site++}`, { app: {} }, files);
+      await refusedBoth({ root, service }, STARTER + BOTH_OFF, `app would not pass its checks: ${NO_REVIEW}`);
       const draft = `${STARTER}steps:\n  implement: {effort: low}\n`;
       assert.equal((await previewWorkflowOverlay('_shared', draft, service)).valid, true);
       await saveWorkflowOverlay('_shared', draft, await digestOf(root, '_shared'), service);
@@ -999,7 +972,7 @@ test('a shared file that cannot be parsed, one that names no template and a miss
 });
 
 test('where no workspace reads the shared file its draft is checked alone: a fault of its form, a skill that is not installed and a step\'s preview are refused without the file\'s name, a review turned off is not', async () => {
-  const site = await sharing('ov-shared-alone', { app: {} }, { files: { app: STARTER } });
+  const site = await sharing('ov-shared-alone', { app: {} }, { app: STARTER });
   await refusedBoth(site, 'a: [1\n', 'Invalid YAML (BAD_INDENT).', 2, 1);
   await refusedBoth(site, 'schema_version: 1\nextends: nope\n', 'Unknown template.', 2, 1);
   await refusedBoth(site, `${STARTER}nope: 1\n`, 'Unknown field.', 3, 1);
@@ -1012,7 +985,7 @@ test('where no workspace reads the shared file its draft is checked alone: a fau
 });
 
 test('a workspace\'s Save waits while the shared file\'s lock is held and is then checked over what was written meanwhile; of two Saves at once, one of each file, that only together leave no review, one is refused', async () => {
-  const { root, service } = await sharing('ov-shared-locks', { app: {} }, { on: ['app'], files: { _shared: STARTER } });
+  const { root, service } = await sharing('ov-shared-locks', { app: {} }, { _shared: STARTER });
   const none = (by: string): string => `No review is left: the Claude review is off here, and the Codex gate is off too (${by}: steps.codex_gate.enabled). The last review does not replace them.`;
   const lock = await tryLock(`${overlay(root, '_shared')}.lock`);
   assert.ok('held' in lock);

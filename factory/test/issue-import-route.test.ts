@@ -3,12 +3,12 @@
 // method, each refusal's status, none without the issue read), then end to end through sf serve
 // with the fake Claude and real hook scripts (the session's options on its argv, the user's hook run
 // for the allowed Atlassian call only, the hook's refusal, the server's sign-in, the checks before
-// any session). Then the Jira points of a workspace on the workflow engine: the engine's state
-// file, the points_field setting, the estimate's field and value from the approved reads' results
-// only, the read end to end, and the estimate through Create, write_task and the page's Save.
+// any session). Then the Jira points: the points_field setting, the estimate's field and value from
+// the approved reads' results only, the read end to end, and the estimate through Create, write_task
+// and the page's Save.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -25,7 +25,6 @@ import { editedEntry, parseRegistry, resolveWorkspace, saveRegistry, workspaceIs
 import { requestFile, Setup } from '../src/setup.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { DRAFT_MARKER, DRAFT_NOTE, draftContent, jiraTaskPoints, MAX_TASK_BYTES, readJiraEstimate, taskSha256, writeTask, writeTaskWithText } from '../src/task-file.js';
-import { readWorkspaceEngine } from '../src/workspace-engine.js';
 import { act, fakeActions, fakeSetup, fetchRaw, openStream, type Reply } from './support/dashboard-client.js';
 import { call, type Env, newEnv, newRepo, probeLog, readyCheck, serve, stop } from './support/harness.js';
 
@@ -196,7 +195,7 @@ test('end to end through sf serve: the read with the real session options and th
 
     // II2-3: the session's options on the fake's argv, and its folder removed after the answer.
     const [read] = await issueLog(env);
-    assert.equal(read!.prompt, issuePrompt('ABC-123', SITE));
+    assert.equal(read!.prompt, issuePrompt('ABC-123', SITE, true));
     const { argv } = read!;
     assert.equal(optionOf(argv, 'permission-mode'), 'dontAsk');
     assert.equal(optionOf(argv, 'allowedTools'), ISSUE_ALLOWED_TOOLS.join(','));
@@ -244,63 +243,6 @@ const EFFORT = 'customfield_10050';
 const NAMES = { summary: 'Summary', [SP]: 'Story Points', [SPE]: 'Story point estimate', [EFFORT]: 'Effort' };
 // An issue as getJiraIssue gives it with fields ["*all"] and expand "names".
 const jiraIssue = (fields: Record<string, unknown>, names: Record<string, unknown> = NAMES, key = KEY): Record<string, unknown> => ({ key, fields: { summary: 'Export', ...fields }, names });
-
-// The engine state file of a workspace under a state directory, as written (putEngineText) or in
-// the strict schema src/workspace-engine.ts writes (putEngine).
-async function putEngineText(root: string, workspace: string, text: string): Promise<void> {
-  await mkdir(join(root, 'workspace-engines'), { recursive: true });
-  await writeFile(join(root, 'workspace-engines', `${workspace}.json`), text);
-}
-const engineText = (workspace: string, mode: 'classic' | 'workflow'): string => {
-  const at = '2026-12-12T10:00:00.000Z';
-  return JSON.stringify(mode === 'classic'
-    ? { schema_version: 1, workspace, mode, revision: 0, history: [] }
-    : { schema_version: 1, workspace, mode, revision: 1, history: [{ mode, revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }] });
-};
-const putEngine = (root: string, workspace: string, mode: 'classic' | 'workflow'): Promise<void> => putEngineText(root, workspace, engineText(workspace, mode));
-
-test('readWorkspaceEngine: classic without a usable state file, for settings outside the strict schema (the old {"mode"} shape included) or for an invalid name; workflow from strict settings alone, each workspace its own', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'sf-engine-'));
-  try {
-    assert.equal(await readWorkspaceEngine('app', root), 'classic');
-    await mkdir(join(root, 'workspace-engines'));
-    assert.equal(await readWorkspaceEngine('app', root), 'classic');
-    for (const text of ['', 'not json', '[]', 'null', '"workflow"', '{}', '{"mode":"Workflow"}', '{"mode":1}', '{"mode":["workflow"]}', '{"engine":"workflow"}',
-      '{"mode":"workflow"}', '{"mode":"workflow","since":"2026-12-12","approved_by":"user","comparisons":20}', JSON.stringify({ ...JSON.parse(engineText('app', 'workflow')), extra: true }),
-      engineText('web', 'workflow')]) {
-      await putEngineText(root, 'app', text);
-      assert.equal(await readWorkspaceEngine('app', root), 'classic', text);
-    }
-    await putEngine(root, 'app', 'workflow');
-    assert.equal(await readWorkspaceEngine('app', root), 'workflow');
-    await putEngine(root, 'web', 'classic');
-    assert.deepEqual([await readWorkspaceEngine('web', root), await readWorkspaceEngine('other', root), await readWorkspaceEngine('constructor', root)], ['classic', 'classic', 'classic']);
-    // A name that is not a workspace name is classic before any file is read, its file there or not.
-    await putEngineText(root, 'App', engineText('App', 'workflow'));
-    for (const name of ['App', '', '../workspace-engines/app', 'app/..', '-app']) {
-      assert.equal(await readWorkspaceEngine(name, root), 'classic', name);
-    }
-    // A link (to a workflow file), a folder and a FIFO in place of the file; a link in place of the folder.
-    await symlink(join(root, 'workspace-engines', 'app.json'), join(root, 'workspace-engines', 'linked.json'));
-    await mkdir(join(root, 'workspace-engines', 'folder.json'));
-    const other = await mkdtemp(join(tmpdir(), 'sf-engine-link-'));
-    try {
-      await symlink(join(root, 'workspace-engines'), join(other, 'workspace-engines'));
-      assert.deepEqual([await readWorkspaceEngine('linked', root), await readWorkspaceEngine('folder', root), await readWorkspaceEngine('app', other)], ['classic', 'classic', 'classic']);
-    } finally {
-      await rm(other, { recursive: true, force: true });
-    }
-    // Unreadable (not for root, who reads it all the same).
-    if (process.getuid?.() !== 0) {
-      await chmod(join(root, 'workspace-engines', 'app.json'), 0o000);
-      assert.equal(await readWorkspaceEngine('app', root), 'classic');
-      await chmod(join(root, 'workspace-engines', 'app.json'), 0o600);
-    }
-    assert.equal(await readWorkspaceEngine('app', root), 'workflow');
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
 
 test('issue_import.points_field: trimmed, one line of 1 to 200 characters, optional; workspaceIssueImport gives it and the Workspace Edit keeps it', () => {
   const registry = (extra: Record<string, unknown>): string => JSON.stringify({
@@ -390,25 +332,20 @@ test('readResults: approved results without is_error, string content or each tex
   assert.deepEqual(readResults({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: json }] } } as unknown as SDKMessage, approved), []);
 });
 
-test('end to end through sf serve: a workflow workspace reads the estimate from the approved reads only; a classic workspace keeps its prompt and answer', async () => {
+test('end to end through sf serve: a workspace reads the estimate from the approved reads only', async () => {
   const env = await newEnv('issue-import-points');
   const allow = await hookScript(env, 'allow.sh', 'cat > /dev/null');
   const deny = await hookScript(env, 'deny.sh', `cat <<'EOF'\n${DENIAL}\nEOF`);
   const settings = (hook: string, extra: Record<string, unknown> = {}) => ({ on: true, prefixes: ['ABC'], site: SITE, hook, ...extra });
-  const names = ['app', 'named', 'classic', 'denied'] as const;
+  const names = ['app', 'named', 'denied'] as const;
   const repos = await Promise.all(names.map((name) => newRepo(env, `points-${name}`, false)));
   await saveRegistry({
     workspaces: {
       app: { read_checkout: repos[0]!, issue_import: settings(allow) },
       named: { read_checkout: repos[1]!, issue_import: settings(allow, { points_field: 'effort' }) },
-      classic: { read_checkout: repos[2]!, issue_import: settings(allow) },
-      denied: { read_checkout: repos[3]!, issue_import: settings(deny) },
+      denied: { read_checkout: repos[2]!, issue_import: settings(deny) },
     },
   }, env.config);
-  for (const name of ['app', 'named', 'denied']) {
-    await putEngine(env.state, name, 'workflow');
-  }
-  await putEngine(env.state, 'classic', 'classic');
   const get = (key: string) => ({ tool: 'mcp__atlassian__getJiraIssue', input: { cloudId: SITE, issueIdOrKey: key, fields: ['*all'], expand: 'names' } });
   const read = (key: string) => ({ tool: 'mcp__atlassian__executeRead', input: { cloudId: SITE, name: 'getJiraIssue', inputs: { issueIdOrKey: key, fields: ['*all'], expand: 'names' } } });
   const comments = (key: string) => ({ tool: 'mcp__atlassian__listJiraIssueComments', input: { cloudId: SITE, issueIdOrKey: key } });
@@ -437,11 +374,9 @@ test('end to end through sf serve: a workflow workspace reads the estimate from 
       { probes: [{ ...get('ABC-7'), result: text('ABC-7', { [SP]: 5, [SPE]: 5 }) }] },
       // 8: points_field "effort" by name, the Story Points field not used; a string value elsewhere.
       { probes: [{ ...get('ABC-8'), result: text('ABC-8', { [SP]: 3, [EFFORT]: 8, customfield_1: '13' }) }] },
-      // 9: a classic workspace: its classic prompt, an estimate in its result not read.
-      { probes: [{ tool: 'mcp__atlassian__getJiraIssue', input: { cloudId: SITE, issueIdOrKey: 'ABC-9' }, result: text('ABC-9', { [SP]: 4 }) }] },
-      // 10: zero and a negative value.
+      // 9: zero and a negative value.
       { probes: [{ ...get('ABC-10'), result: text('ABC-10', { [SP]: 0, [SPE]: -2 }) }] },
-      // 11: the hook refuses the read in a workflow workspace (no session entry needed beyond its probe).
+      // 10: the hook refuses the read (no session entry needed beyond its probe).
       { probes: [get('ABC-11')] },
     ],
   }));
@@ -461,19 +396,16 @@ test('end to end through sf serve: a workflow workspace reads the estimate from 
     assert.equal((await imported('app', 'ABC-6')).jira_points, null);
     assert.equal((await imported('app', 'ABC-7')).jira_points, null);
     assert.deepEqual((await imported('named', 'ABC-8')).jira_points, { issue: 'ABC-8', raw: 8, points: 8 });
-    const classic = await imported('classic', 'ABC-9');
-    assert.deepEqual(Object.keys(classic).sort(), ['images', 'request', 'ticket', 'title']);
-    assert.equal((await imported('app', 'ABC-10')).jira_points, null);
+    const none = await imported('app', 'ABC-10');
+    assert.deepEqual([Object.keys(none).sort(), none.jira_points], [['images', 'jira_points', 'request', 'ticket', 'title'], null]);
     const refused = await act(base, 'api/tickets/denied/ABC-11/import', {});
     assert.deepEqual([refused.status, parsed(refused).error.code], [403, 'issue_import_refused']);
-    // The prompts: workflow asks for every field and the names; classic as before.
+    // The prompts ask for every field and the names.
     const reads = await issueLog(env);
-    assert.equal(reads.length, 11);
+    assert.equal(reads.length, 10);
     assert.equal(reads[0]!.prompt, issuePrompt('ABC-1', SITE, true));
     assert.ok(reads[0]!.prompt.includes('fields ["*all"] and expand "names"'), reads[0]!.prompt);
     assert.ok(reads[0]!.prompt.includes(`inputs {"issueIdOrKey": "ABC-1", "fields": ["*all"], "expand": "names"}`), reads[0]!.prompt);
-    assert.equal(reads[8]!.prompt, issuePrompt('ABC-9', SITE));
-    assert.equal(issuePrompt('ABC-9', SITE), issuePrompt('ABC-9', SITE, false));
     // The call for another key was denied without the hook; every other call passed it.
     const probes = await probeLog(env);
     assert.deepEqual(probes.filter((entry) => entry.decision === 'deny').map((entry) => [entry.tool, (entry.input as { issueIdOrKey?: string }).issueIdOrKey]), [
@@ -489,12 +421,11 @@ const ticketBody = (workspace: string, ticket: string, extra: Record<string, unk
 const skeleton = (ticket: string, frontMatter: string, tail = ''): string => `---\nticket: ${ticket}\ntitle: Export\nbase: main\n${frontMatter}---\n\n# ${ticket}: Export\n\n${DRAFT_MARKER}\n\n${DRAFT_NOTE}\n${tail}`;
 const plan = (ticket: string, frontMatter = ''): string => `---\nticket: ${ticket}\ntitle: Plan\nbase: main\n${frontMatter}---\n\n# ${ticket}: Plan\n\nThe plan.\n`;
 
-test('sf serve: Create writes the estimate into a workflow skeleton; write_task and Save keep it across plan rewrites; classic and manual tickets as before', async () => {
+test('sf serve: Create writes the estimate into the skeleton; write_task and Save keep it across plan rewrites; manual tickets have none', async () => {
   // The automatic checks on (their 60 s never pass here): write_task says what happens to the text written.
   const env = await newEnv('jira-points-writes', { SF_TASK_CHECK_AUTO: 'on' });
-  const [app, plain] = [await newRepo(env, 'points-writes-app', false), await newRepo(env, 'points-writes-plain', false)];
-  await saveRegistry({ workspaces: { app: { read_checkout: app }, plain: { read_checkout: plain } } }, env.config);
-  await putEngine(env.state, 'app', 'workflow');
+  const app = await newRepo(env, 'points-writes-app', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: app } } }, env.config);
   const file = (repo: string, ticket: string): string => join(repo, '.software-factory', `${ticket}.md`);
   const saved = (repo: string, ticket: string): Promise<string> => readFile(file(repo, ticket), 'utf8');
   const served = await serve(env);
@@ -512,9 +443,7 @@ test('sf serve: Create writes the estimate into a workflow skeleton; write_task 
     assert.equal(await saved(app, 'ABC-2'), skeleton('ABC-2', '# Jira estimate ABC-2: 21\n', '\nSplit this ticket because its Jira estimate of 21 points exceeds 13.\n'));
     assert.equal((await create(ticketBody('app', 'ABC-3', { jira_points: { issue: 'ABC-3', raw: 0.25 } }))).status, 200);
     assert.equal(await saved(app, 'ABC-3'), skeleton('ABC-3', '# Jira estimate ABC-3: 0.25\npoints: 1\n'));
-    // Refused before anything is written: a classic workspace, another issue; a body with another key or a raw that is not a finite positive number.
-    const classic = await create(ticketBody('plain', 'ABC-4', { jira_points: { issue: 'ABC-4', raw: 4 } }));
-    assert.deepEqual([classic.status, parsed(classic).error], [400, { code: 'invalid_content', message: 'Workspace "plain" runs the classic engine, which takes no Jira estimate.' }]);
+    // Refused before anything is written: another issue; a body with another key or a raw that is not a finite positive number.
     const other = await create(ticketBody('app', 'ABC-5', { jira_points: { issue: 'ABC-6', raw: 4 } }));
     assert.deepEqual([other.status, parsed(other).error], [400, { code: 'invalid_content', message: 'The Jira estimate must be a positive number read from ABC-5 itself.' }]);
     const shape = 'ticket-new expects {"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira"}; no other keys, no null.';
@@ -529,8 +458,8 @@ test('sf serve: Create writes the estimate into a workflow skeleton; write_task 
       const reply = await create(body, raw);
       assert.deepEqual([reply.status, parsed(reply).error], [400, { code: 'invalid_body', message: shape }], raw ?? JSON.stringify(body));
     }
-    for (const [repo, ticket] of [[plain, 'ABC-4'], [app, 'ABC-5'], [app, 'ABC-7']] as const) {
-      assert.equal(existsSync(file(repo, ticket)), false, ticket);
+    for (const ticket of ['ABC-5', 'ABC-7']) {
+      assert.equal(existsSync(file(app, ticket)), false, ticket);
     }
 
     // write_task over the imported skeleton: the stale comment of the plan goes, the saved one and its points close the front matter.
@@ -559,12 +488,9 @@ test('sf serve: Create writes the estimate into a workflow skeleton; write_task 
     assert.equal(await saved(app, 'ABC-2'), plan('ABC-2', '# Jira estimate ABC-2: 21\n'));
     await write('app', 'ABC-3', skeleton('ABC-3', ''));
     assert.equal(await saved(app, 'ABC-3'), skeleton('ABC-3', ''));
-    // Without provenance: as given, in a workflow workspace and in a classic one even over a Jira comment.
+    // Without provenance: as given.
     await write('app', 'M-1', plan('M-1'));
     assert.equal(await saved(app, 'M-1'), plan('M-1'));
-    await write('plain', 'ABC-8', plan('ABC-8', '# Jira estimate ABC-8: 4\npoints: 5\n'));
-    await write('plain', 'ABC-8', plan('ABC-8'));
-    assert.equal(await saved(plain, 'ABC-8'), plan('ABC-8'));
     // A new file through write_task: created as given.
     const created = await write('app', 'ABC-9', plan('ABC-9', '# Jira estimate ABC-9: 2\n'));
     assert.deepEqual([created.status, await saved(app, 'ABC-9')], ['created', plan('ABC-9', '# Jira estimate ABC-9: 2\n')]);
@@ -588,48 +514,10 @@ test('sf serve: Create writes the estimate into a workflow skeleton; write_task 
 // These tests retire no job: a call would be a bug.
 const NO_RETIREMENT: ExclusiveScope = { retireFinished: async () => assert.fail('no job is retired here') };
 
-test('Create and the writer read the engine under their JobStore\'s state directory, not the environment\'s', async () => {
-  const env = await newEnv('jira-points-roots');
-  const repo = await newRepo(env, 'points-roots-app', false);
-  await saveRegistry({ workspaces: { app: { read_checkout: repo } } }, env.config);
-  const [workflowRoot, classicRoot] = [join(env.home, 'workflow-state'), join(env.home, 'classic-state')];
-  await putEngine(workflowRoot, 'app', 'workflow');
-  await putEngine(classicRoot, 'app', 'classic');
-  const saved = process.env.SF_STATE_DIR;
-  // The environment's state directory says classic; the JobStore's says workflow.
-  process.env.SF_STATE_DIR = classicRoot;
-  try {
-    const jobs = new JobStore(workflowRoot);
-    const setup = new Setup({ configDir: env.config, jobs, exclusive: (work) => work(NO_RETIREMENT) });
-    await setup.createTicket({ ...ticketBody('app', 'ABC-1'), jira_points: { issue: 'ABC-1', raw: 6 } });
-    const path = join(repo, '.software-factory', 'ABC-1.md');
-    assert.equal(await readFile(path, 'utf8'), skeleton('ABC-1', '# Jira estimate ABC-1: 6\npoints: 8\n'));
-    const workspace = await resolveWorkspace('app', env.config);
-    const { result, text } = await writeTaskWithText(workspace, 'ABC-1', plan('ABC-1'), jobs);
-    assert.equal(text, plan('ABC-1', '# Jira estimate ABC-1: 6\npoints: 8\n'));
-    assert.deepEqual([await readFile(path, 'utf8'), result.sha256], [text, taskSha256(text)]);
-    // The other way round: the JobStore's says classic, the environment's workflow.
-    process.env.SF_STATE_DIR = workflowRoot;
-    const classicJobs = new JobStore(classicRoot);
-    const classic = new Setup({ configDir: env.config, jobs: classicJobs, exclusive: (work) => work(NO_RETIREMENT) });
-    await assert.rejects(classic.createTicket({ ...ticketBody('app', 'ABC-2'), jira_points: { issue: 'ABC-2', raw: 6 } }), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_content');
-    assert.equal(existsSync(join(repo, '.software-factory', 'ABC-2.md')), false);
-    assert.deepEqual(await writeTask(workspace, 'ABC-1', plan('ABC-1'), classicJobs), { path: '.software-factory/ABC-1.md', status: 'replaced', bytes: Buffer.byteLength(plan('ABC-1')), sha256: taskSha256(plan('ABC-1')) });
-    assert.equal(await readFile(path, 'utf8'), plan('ABC-1'));
-  } finally {
-    if (saved === undefined) {
-      delete process.env.SF_STATE_DIR;
-    } else {
-      process.env.SF_STATE_DIR = saved;
-    }
-  }
-});
-
 test('the writer: concurrent plan writes over an estimate are serialized, each carrying the estimate of the file it replaces', async () => {
   const env = await newEnv('jira-points-concurrent');
   const repo = await newRepo(env, 'points-concurrent-app', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo } } }, env.config);
-  await putEngine(env.state, 'app', 'workflow');
   const jobs = new JobStore(env.state);
   const workspace = await resolveWorkspace('app', env.config);
   await writeTask(workspace, 'ABC-1', skeleton('ABC-1', '# Jira estimate ABC-1: 4\npoints: 5\n'), jobs);
@@ -647,29 +535,24 @@ test('the writer: concurrent plan writes over an estimate are serialized, each c
   assert.equal(await readFile(join(repo, '.software-factory', 'ABC-1.md'), 'utf8'), plan('ABC-1', '# Jira estimate ABC-1: 4\npoints: 8\n'));
 });
 
-test('the writer checks the text it writes: a plan over MAX_TASK_BYTES only through the Jira comments the rewrite removes is written; classic, the same plan is refused', async () => {
+test('the writer checks the text it writes: a plan over MAX_TASK_BYTES only through the Jira comments the rewrite removes is written; one still over it is refused and the file stays', async () => {
   const env = await newEnv('jira-points-final-text');
-  const [app, plain] = [await newRepo(env, 'points-final-app', false), await newRepo(env, 'points-final-plain', false)];
-  await saveRegistry({ workspaces: { app: { read_checkout: app }, plain: { read_checkout: plain } } }, env.config);
-  await putEngine(env.state, 'app', 'workflow');
+  const app = await newRepo(env, 'points-final-app', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: app } } }, env.config);
   const jobs = new JobStore(env.state);
   const estimate = '# Jira estimate ABC-1: 4\npoints: 5\n';
   // Stale comments of the ticket, more than MAX_TASK_BYTES of them in all.
   const stale = '# Jira estimate ABC-1: 99\n'.repeat(Math.ceil((MAX_TASK_BYTES + 1) / 26));
   const incoming = plan('ABC-1', stale);
   assert.ok(Buffer.byteLength(incoming) > MAX_TASK_BYTES);
-  for (const name of ['app', 'plain']) {
-    const workspace = await resolveWorkspace(name, env.config);
-    await writeTask(workspace, 'ABC-1', skeleton('ABC-1', estimate), jobs);
-    if (name === 'app') {
-      const { result, text } = await writeTaskWithText(workspace, 'ABC-1', incoming, jobs);
-      assert.equal(text, plan('ABC-1', estimate));
-      assert.deepEqual([await readFile(join(app, '.software-factory', 'ABC-1.md'), 'utf8'), result.bytes], [text, Buffer.byteLength(text)]);
-    } else {
-      await assert.rejects(writeTask(workspace, 'ABC-1', incoming, jobs), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_content');
-      assert.equal(await readFile(join(plain, '.software-factory', 'ABC-1.md'), 'utf8'), skeleton('ABC-1', estimate));
-    }
-  }
+  const workspace = await resolveWorkspace('app', env.config);
+  await writeTask(workspace, 'ABC-1', skeleton('ABC-1', estimate), jobs);
+  const { result, text } = await writeTaskWithText(workspace, 'ABC-1', incoming, jobs);
+  assert.equal(text, plan('ABC-1', estimate));
+  assert.deepEqual([await readFile(join(app, '.software-factory', 'ABC-1.md'), 'utf8'), result.bytes], [text, Buffer.byteLength(text)]);
+  // The same size of another ticket's comments, which the rewrite keeps.
+  await assert.rejects(writeTask(workspace, 'ABC-1', plan('ABC-1', stale.replaceAll('ABC-1:', 'ABC-2:')), jobs), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_content');
+  assert.equal(await readFile(join(app, '.software-factory', 'ABC-1.md'), 'utf8'), text);
 });
 
 test('readJiraEstimate: one comment of the ticket in the leading front matter with a finite positive decimal, exponent notation included', () => {
@@ -692,9 +575,9 @@ test('readJiraEstimate: one comment of the ticket in the leading front matter wi
   }
 });
 
-test('the plan read (issueImporter.plan): the estimate on the classic engine too, from the approved reads; a saved site that differs, or settings other than the caller read, are refused before any session; Fill on the classic engine reads none', async () => {
-  const env = await newEnv('plan-read-classic');
-  const repo = await newRepo(env, 'plan-read-classic-app', false);
+test('the plan read (issueImporter.plan): the estimate from the approved reads, as Fill has it; a saved site that differs, or settings other than the caller read, are refused before any session', async () => {
+  const env = await newEnv('plan-read');
+  const repo = await newRepo(env, 'plan-read-app', false);
   const allow = await hookScript(env, 'allow.sh', 'cat > /dev/null');
   await saveRegistry({ workspaces: { app: { read_checkout: repo, issue_import: { on: true, prefixes: ['ABC'], site: SITE, hook: allow } } } }, env.config);
   const prompts: string[] = [];
@@ -713,8 +596,8 @@ test('the plan read (issueImporter.plan): the estimate on the classic engine too
     assert.deepEqual((await importer.plan('app', KEY)).jira_points, { issue: KEY, raw: 4, points: 5 });
     const settings = { prefixes: ['ABC'], site: SITE, hook: allow };
     assert.deepEqual((await importer.plan('app', KEY, { site: SITE, settings })).jira_points, { issue: KEY, raw: 4, points: 5 });
-    assert.equal(Object.hasOwn(await importer.import('app', KEY), 'jira_points'), false);
-    assert.deepEqual(prompts, [issuePrompt(KEY, SITE, true), issuePrompt(KEY, SITE, true), issuePrompt(KEY, SITE, false)]);
+    assert.deepEqual((await importer.import('app', KEY)).jira_points, { issue: KEY, raw: 4, points: 5 });
+    assert.deepEqual(prompts, Array(3).fill(issuePrompt(KEY, SITE, true)));
     await assert.rejects(importer.plan('app', KEY, { site: 'other.atlassian.net' }), (error: unknown) => error instanceof FactoryError && error.code === 'issue_import_refused' && error.message === 'The configured Jira site differs from the saved source.');
     // Settings other than the ones the caller read (each of prefixes, site, hook and points_field): refused before any session.
     for (const other of [{ ...settings, prefixes: ['ABC', 'XYZ'] }, { ...settings, site: 'other.atlassian.net' }, { ...settings, hook: '/srv/other-hook' }, { ...settings, points_field: 'customfield_1' }]) {
@@ -767,8 +650,8 @@ const jiraJob = (workspace: string, ticket: string, state: Job['state']): Job =>
   mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state, iteration: 0, session_id: null, mr: null, created_at: '2026-12-14T10:00:00.000Z', updated_at: '2026-12-14T10:00:00.000Z',
 });
 
-// Two workspaces whose plans come from Jira, app on the classic engine and flow on the workflow
-// engine, through one real Setup with the fake plan importer, the history and a counted queue lock.
+// Two workspaces whose plans come from Jira, app and flow, through one real Setup with the fake plan
+// importer, the history and a counted queue lock.
 async function jiraRig(name: string) {
   const env = await newEnv(name);
   const repos = { app: await newRepo(env, `${name}-app`, false), flow: await newRepo(env, `${name}-flow`, false) };
@@ -781,7 +664,6 @@ async function jiraRig(name: string) {
   const source = async (workspace: string, value: string): Promise<void> => writeFile(join(env.config, 'workflows', `${workspace}.yaml`), `schema_version: 1\nextends: classic\nplanning:\n  request:\n    planning_source: ${value}\n`);
   await source('app', 'jira');
   await source('flow', 'jira');
-  await putEngine(env.state, 'flow', 'workflow');
   const jobs = new JobStore(env.state);
   const history = new TicketHistory(env.state);
   const importer = fakePlans();
@@ -835,23 +717,21 @@ test('planner Create: a workspace switched to Jira while the Create waits for th
   assert.deepEqual(r.importer.calls, []);
 });
 
-test('Jira Create on both engines: the issue read afresh, the form\'s title, request and estimate ignored, the plan written once with its estimate, the owner kept and no request; key precedence, refusals and an invalid workflow', async () => {
+test('Jira Create: the issue read afresh, the form\'s title, request and estimate ignored, the plan written once with its estimate, the owner kept and no request; key precedence, refusals and an invalid workflow', async () => {
   const r = await jiraRig('jira-create');
-  for (const workspace of ['app', 'flow'] as const) {
-    const created = await r.setup.createTicket({ workspace, ticket: 'ABC-1', title: 'Form title', request: 'Form words.', owner: 'claude_code', jira_points: { issue: 'ABC-1', raw: 99 }, planning_source: 'jira' });
-    assert.deepEqual(created, { workspace, ticket: 'ABC-1', path: '.software-factory/ABC-1.md', base: 'main', planning_source: 'jira' });
-    const text = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
-    const plan = readJiraPlan(text, 'ABC-1')!;
-    assert.deepEqual([plan.source, plan.title, plan.estimate, plan.points], [`https://${SITE}/browse/ABC-1`, 'title: "Export the report"', '# Jira estimate ABC-1: 4', 'points: 5']);
-    assert.ok(text.includes('The issue ABC-1.') && !text.includes('Form'), text);
-    assert.equal(await readFile(requestFile(r.env.state, workspace, 'ABC-1', 'owner'), 'utf8'), 'claude_code');
-    assert.equal(existsSync(requestFile(r.env.state, workspace, 'ABC-1')), false);
-    assert.deepEqual((await r.history.read(workspace, 'ABC-1')).map((event) => [event.kind, event.by, event.sha256]), [['created', 'you', taskSha256(text)]]);
-    // A second Create of the key reads the issue again, then refuses: the file stays.
-    await assert.rejects(r.setup.createTicket({ workspace, ticket: 'ABC-1', title: '', request: '' }), coded('ticket_exists'));
-    assert.equal(await readFile(r.path(workspace, 'ABC-1'), 'utf8'), text);
-  }
-  assert.deepEqual(r.importer.calls, [['app', 'ABC-1', SITE], ['app', 'ABC-1', SITE], ['flow', 'ABC-1', SITE], ['flow', 'ABC-1', SITE]]);
+  const created = await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-1', title: 'Form title', request: 'Form words.', owner: 'claude_code', jira_points: { issue: 'ABC-1', raw: 99 }, planning_source: 'jira' });
+  assert.deepEqual(created, { workspace: 'app', ticket: 'ABC-1', path: '.software-factory/ABC-1.md', base: 'main', planning_source: 'jira' });
+  const text = await readFile(r.path('app', 'ABC-1'), 'utf8');
+  const plan = readJiraPlan(text, 'ABC-1')!;
+  assert.deepEqual([plan.source, plan.title, plan.estimate, plan.points], [`https://${SITE}/browse/ABC-1`, 'title: "Export the report"', '# Jira estimate ABC-1: 4', 'points: 5']);
+  assert.ok(text.includes('The issue ABC-1.') && !text.includes('Form'), text);
+  assert.equal(await readFile(requestFile(r.env.state, 'app', 'ABC-1', 'owner'), 'utf8'), 'claude_code');
+  assert.equal(existsSync(requestFile(r.env.state, 'app', 'ABC-1')), false);
+  assert.deepEqual((await r.history.read('app', 'ABC-1')).map((event) => [event.kind, event.by, event.sha256]), [['created', 'you', taskSha256(text)]]);
+  // A second Create of the key reads the issue again, then refuses: the file stays.
+  await assert.rejects(r.setup.createTicket({ workspace: 'app', ticket: 'ABC-1', title: '', request: '' }), coded('ticket_exists'));
+  assert.equal(await readFile(r.path('app', 'ABC-1'), 'utf8'), text);
+  assert.deepEqual(r.importer.calls, [['app', 'ABC-1', SITE], ['app', 'ABC-1', SITE]]);
   // Without an intent the workspace's source decides; an issue above 13 points gets the split advice, owner chatgpt.
   r.importer.issues.set('ABC-2', { ticket: 'ABC-2', title: 'Big', request: 'Big.\n', images: [], jira_points: { issue: 'ABC-2', raw: 21 } });
   await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-2', title: '', request: '' });
@@ -886,67 +766,64 @@ test('Jira Create on both engines: the issue read afresh, the form\'s title, req
   assert.ok(raced.some((outcome) => outcome.status === 'rejected' && coded('ticket_exists')(outcome.reason)));
 });
 
-test('Jira Refresh on both engines: unchanged keeps the bytes and the History; a change is a new revision with local bytes and images kept, recorded as edited, under the queue lock; stale, overlapping, running and paused jobs; source switches, site and refusals', async () => {
+test('Jira Refresh: unchanged keeps the bytes and the History; a change is a new revision with local bytes and images kept, recorded as edited, under the queue lock; stale, overlapping, running and paused jobs; source switches, site and refusals', async () => {
   const r = await jiraRig('jira-refresh');
-  for (const workspace of ['app', 'flow'] as const) {
-    r.importer.issues.clear();
-    await r.setup.createTicket({ workspace, ticket: 'ABC-1', title: '', request: '' });
-    const created = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
-    r.importer.calls.length = 0;
-    // Unchanged: the same bytes, no record, the read on the saved site.
-    assert.deepEqual(await r.setup.refreshPlan(workspace, 'ABC-1'), { changed: false, sha256: taskSha256(created), jira_points: { issue: 'ABC-1', raw: 4, points: 5 } });
-    assert.equal(await readFile(r.path(workspace, 'ABC-1'), 'utf8'), created);
-    assert.equal((await r.history.read(workspace, 'ABC-1')).length, 1);
-    assert.deepEqual(r.importer.calls, [[workspace, 'ABC-1', SITE]]);
-    // A local note and an image, then a changed issue: a new revision, the note and the image kept.
-    const noted = `${created}\nMy note.\n`;
-    await r.setup.saveTask(workspace, 'ABC-1', noted, taskSha256(created));
-    await mkdir(join(r.repos[workspace], '.software-factory', 'ABC-1'), { recursive: true });
-    await writeFile(join(r.repos[workspace], '.software-factory', 'ABC-1', '1.png'), 'png');
-    r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Export the report', request: 'Changed.\n', images: [], jira_points: { issue: 'ABC-1', raw: 8, points: 8 } });
-    const changed = await r.setup.refreshPlan(workspace, 'ABC-1', taskSha256(noted));
-    const text = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
-    assert.deepEqual(changed, { changed: true, sha256: taskSha256(text), jira_points: { issue: 'ABC-1', raw: 8, points: 8 } });
-    assert.ok(text.endsWith('<!-- sf:jira-snapshot -->\nChanged.\n<!-- /sf:jira-snapshot -->\n\nMy note.\n') && /^points: 8$/m.test(text), text);
-    assert.notEqual(readJiraPlan(text, 'ABC-1')!.revision, readJiraPlan(created, 'ABC-1')!.revision);
-    assert.equal(existsSync(join(r.repos[workspace], '.software-factory', 'ABC-1', '1.png')), true);
-    assert.deepEqual((await r.history.read(workspace, 'ABC-1')).map((event) => event.kind), ['created', 'edited', 'edited']);
-    assert.equal(r.locks.at(-1), `${workspace}/ABC-1`);
-    // A stale sha256 is refused before any read.
-    r.importer.calls.length = 0;
-    await assert.rejects(r.setup.refreshPlan(workspace, 'ABC-1', taskSha256(noted)), coded('task_changed'));
-    assert.deepEqual(r.importer.calls, []);
-    // Two Refreshes of one version at once, the issue changed: one writes, the other is task_changed.
-    r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Export the report', request: 'Again.\n', images: [], jira_points: null });
-    const both = await Promise.allSettled([0, 1].map(() => r.setup.refreshPlan(workspace, 'ABC-1', taskSha256(text))));
-    assert.deepEqual(both.map((outcome) => outcome.status).sort(), ['fulfilled', 'rejected']);
-    assert.ok(both.some((outcome) => outcome.status === 'rejected' && coded('task_changed')(outcome.reason)));
-    // The estimate is gone: its lines go; no points are left.
-    const after = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
-    assert.equal(/^# Jira estimate|^points:/m.test(after), false);
-    // A running job refuses even a Refresh that changes nothing; a paused one takes the change.
-    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'working'));
-    await assert.rejects(r.setup.refreshPlan(workspace, 'ABC-1'), coded('job_active'));
-    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'paused'));
-    r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Paused', request: 'Again.\n', images: [], jira_points: null });
-    assert.equal((await r.setup.refreshPlan(workspace, 'ABC-1')).changed, true);
-    // A Start that claims while the issue is read: the Refresh is refused and the file stays.
-    let release!: () => void;
-    r.importer.gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Late', request: 'Late.\n', images: [], jira_points: null });
-    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'aborted'));
-    const before = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
-    const late = r.setup.refreshPlan(workspace, 'ABC-1');
-    await new Promise((resolve) => setImmediate(resolve));
-    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'starting'));
-    release();
-    await assert.rejects(late, coded('job_active'));
-    r.importer.gate = undefined;
-    assert.equal(await readFile(r.path(workspace, 'ABC-1'), 'utf8'), before);
-    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'aborted'));
-  }
+  await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-1', title: '', request: '' });
+  const created = await readFile(r.path('app', 'ABC-1'), 'utf8');
+  r.importer.calls.length = 0;
+  // Unchanged: the same bytes, no record, the read on the saved site.
+  assert.deepEqual(await r.setup.refreshPlan('app', 'ABC-1'), { changed: false, sha256: taskSha256(created), jira_points: { issue: 'ABC-1', raw: 4, points: 5 } });
+  assert.equal(await readFile(r.path('app', 'ABC-1'), 'utf8'), created);
+  assert.equal((await r.history.read('app', 'ABC-1')).length, 1);
+  assert.deepEqual(r.importer.calls, [['app', 'ABC-1', SITE]]);
+  // A local note and an image, then a changed issue: a new revision, the note and the image kept.
+  const noted = `${created}\nMy note.\n`;
+  await r.setup.saveTask('app', 'ABC-1', noted, taskSha256(created));
+  await mkdir(join(r.repos.app, '.software-factory', 'ABC-1'), { recursive: true });
+  await writeFile(join(r.repos.app, '.software-factory', 'ABC-1', '1.png'), 'png');
+  r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Export the report', request: 'Changed.\n', images: [], jira_points: { issue: 'ABC-1', raw: 8, points: 8 } });
+  const changed = await r.setup.refreshPlan('app', 'ABC-1', taskSha256(noted));
+  const text = await readFile(r.path('app', 'ABC-1'), 'utf8');
+  assert.deepEqual(changed, { changed: true, sha256: taskSha256(text), jira_points: { issue: 'ABC-1', raw: 8, points: 8 } });
+  assert.ok(text.endsWith('<!-- sf:jira-snapshot -->\nChanged.\n<!-- /sf:jira-snapshot -->\n\nMy note.\n') && /^points: 8$/m.test(text), text);
+  assert.notEqual(readJiraPlan(text, 'ABC-1')!.revision, readJiraPlan(created, 'ABC-1')!.revision);
+  assert.equal(existsSync(join(r.repos.app, '.software-factory', 'ABC-1', '1.png')), true);
+  assert.deepEqual((await r.history.read('app', 'ABC-1')).map((event) => event.kind), ['created', 'edited', 'edited']);
+  assert.equal(r.locks.at(-1), 'app/ABC-1');
+  // A stale sha256 is refused before any read.
+  r.importer.calls.length = 0;
+  await assert.rejects(r.setup.refreshPlan('app', 'ABC-1', taskSha256(noted)), coded('task_changed'));
+  assert.deepEqual(r.importer.calls, []);
+  // Two Refreshes of one version at once, the issue changed: one writes, the other is task_changed.
+  r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Export the report', request: 'Again.\n', images: [], jira_points: null });
+  const both = await Promise.allSettled([0, 1].map(() => r.setup.refreshPlan('app', 'ABC-1', taskSha256(text))));
+  assert.deepEqual(both.map((outcome) => outcome.status).sort(), ['fulfilled', 'rejected']);
+  assert.ok(both.some((outcome) => outcome.status === 'rejected' && coded('task_changed')(outcome.reason)));
+  // The estimate is gone: its lines go; no points are left.
+  const after = await readFile(r.path('app', 'ABC-1'), 'utf8');
+  assert.equal(/^# Jira estimate|^points:/m.test(after), false);
+  // A running job refuses even a Refresh that changes nothing; a paused one takes the change.
+  await r.jobs.write(jiraJob('app', 'ABC-1', 'working'));
+  await assert.rejects(r.setup.refreshPlan('app', 'ABC-1'), coded('job_active'));
+  await r.jobs.write(jiraJob('app', 'ABC-1', 'paused'));
+  r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Paused', request: 'Again.\n', images: [], jira_points: null });
+  assert.equal((await r.setup.refreshPlan('app', 'ABC-1')).changed, true);
+  // A Start that claims while the issue is read: the Refresh is refused and the file stays.
+  let release!: () => void;
+  r.importer.gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Late', request: 'Late.\n', images: [], jira_points: null });
+  await r.jobs.write(jiraJob('app', 'ABC-1', 'aborted'));
+  const before = await readFile(r.path('app', 'ABC-1'), 'utf8');
+  const late = r.setup.refreshPlan('app', 'ABC-1');
+  await new Promise((resolve) => setImmediate(resolve));
+  await r.jobs.write(jiraJob('app', 'ABC-1', 'starting'));
+  release();
+  await assert.rejects(late, coded('job_active'));
+  r.importer.gate = undefined;
+  assert.equal(await readFile(r.path('app', 'ABC-1'), 'utf8'), before);
+  await r.jobs.write(jiraJob('app', 'ABC-1', 'aborted'));
   // The workspace switched to planner: the saved source still refreshes; a planner Task has none.
   await r.source('app', 'planner');
   assert.equal(typeof (await r.setup.refreshPlan('app', 'ABC-1')).changed, 'boolean');

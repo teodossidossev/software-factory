@@ -47,6 +47,9 @@ const OUTPUT: CheckOutput = {
   verdict: 'ready',
 };
 
+// The front matter line of a Task whose check is asked for no estimate.
+const POINTS = 'points: 3\n';
+
 function taskText(ticket: string, extra = '', body = 'Greet the reader in README.md.'): string {
   return `---\nticket: ${ticket}\ntitle: Greet the reader\nbase: main\n${extra}---\n\n# ${ticket}: Greet the reader\n\n${body}\n`;
 }
@@ -268,7 +271,7 @@ async function checkEnv(name: string, ticket: string, content: string, envOverri
 const option = (argv: string[], name: string): string | undefined => argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
 
 test('SF_REVIEW_EFFORT=xhigh (SF-320): sf check-task runs the check session at effort xhigh', async () => {
-  const { env } = await checkEnv('check-effort', 'C-2', taskText('C-2'), { SF_REVIEW_EFFORT: 'xhigh' });
+  const { env } = await checkEnv('check-effort', 'C-2', taskText('C-2', POINTS), { SF_REVIEW_EFFORT: 'xhigh' });
   await reviewScript(env, [{ output: OUTPUT }]);
   const run = await runCli(env, ['check-task', 'app', 'C-2']);
   assert.equal(run.code, 0, run.stderr);
@@ -354,7 +357,7 @@ test('the links out of the check\'s worktree are cut, the links inside it kept',
 });
 
 test('sf check-task: the read-only session in the work checkout, its prompt the Task file only, the paraphrase first in the output, stored by sha', async () => {
-  const content = taskText('C-2');
+  const content = taskText('C-2', POINTS);
   const { env, repo } = await checkEnv('check-cli', 'C-2', content);
   // What the Context owner's side and the jobs keep, which the checker never gets: the user's request and a ledger.
   await mkdir(join(env.state, 'requests', 'app'), { recursive: true });
@@ -416,7 +419,7 @@ test('sf check-task: the read-only session in the work checkout, its prompt the 
 });
 
 test('sf check-task with coding rules (SF-059): the prompt gives the <rules> block read at the commit of the check\'s checkout', async () => {
-  const content = taskText('C-9');
+  const content = taskText('C-9', POINTS);
   const { env, repo } = await checkEnv('check-rules', 'C-9', content);
   const block = await putRules(env, repo);
   // Not committed: not at the base the check reads.
@@ -430,7 +433,7 @@ test('sf check-task with coding rules (SF-059): the prompt gives the <rules> blo
 });
 
 test('sf check-task is not refused by the rules budget: its prompt gives what fits and names the file left out', async () => {
-  const { env, repo } = await checkEnv('check-rules-budget', 'C-13', taskText('C-13'), { SF_RULES_MAX_BYTES: '100' });
+  const { env, repo } = await checkEnv('check-rules-budget', 'C-13', taskText('C-13', POINTS), { SF_RULES_MAX_BYTES: '100' });
   // AGENTS.md 52 bytes, docs/style.md 30, rules/app.md 24: docs/style.md is left out at 100.
   await putRules(env, repo);
   await reviewScript(env, [{ output: OUTPUT }]);
@@ -442,7 +445,7 @@ test('sf check-task is not refused by the rules budget: its prompt gives what fi
 });
 
 test('sf check-task and an automatic check take Claude\'s turns and the budget of rule files from the workspace\'s workflow file, over both settings of the environment; a new number in the file counts from the next check', async () => {
-  const { env, repo } = await checkEnv('check-file-numbers', 'C-14', taskText('C-14'), { SF_RULES_MAX_BYTES: '200' });
+  const { env, repo } = await checkEnv('check-file-numbers', 'C-14', taskText('C-14', POINTS), { SF_RULES_MAX_BYTES: '200' });
   // The rule files need 106 bytes: at 100, docs/style.md (30) is left out; the setting would give them all.
   await putRules(env, repo);
   await mkdir(join(env.config, 'workflows'), { recursive: true });
@@ -469,7 +472,7 @@ test('sf check-task and an automatic check take Claude\'s turns and the budget o
 });
 
 test('sf check-task (SF-220): the workspace\'s own slice.change_max_files of norms.json holds the expected files; the prompt does not change', async () => {
-  const content = taskText('C-12');
+  const content = taskText('C-12', POINTS);
   const { env } = await checkEnv('check-norms', 'C-12', content);
   await mkdir(env.config, { recursive: true });
   await writeFile(join(env.config, 'norms.json'), JSON.stringify({ slice: { change_max_files: 50 }, workspaces: { app: { slice: { change_max_files: 1 } } } }));
@@ -486,7 +489,7 @@ test('sf check-task (SF-220): the workspace\'s own slice.change_max_files of nor
 });
 
 test('sf check-task with decision documents: the prompt lists those at the Task\'s base; a contradiction with one is a blocker in task_check\'s answer', async () => {
-  const content = taskText('C-11');
+  const content = taskText('C-11', POINTS);
   const { env, repo } = await checkEnv('check-decisions', 'C-11', content);
   await mkdir(join(repo, 'docs', 'adr'), { recursive: true });
   await writeFile(join(repo, 'GLOSSARY.md'), '# Glossary\n\n## Reader\n\nA reader is a signed-in user.\n'); // 53 bytes
@@ -516,7 +519,7 @@ test('sf check-task with decision documents: the prompt lists those at the Task\
 });
 
 test('a failed check is stored as failed with its redacted error, exits 1 and never counts as ready', async () => {
-  const content = taskText('C-3');
+  const content = taskText('C-3', POINTS);
   const { env } = await checkEnv('check-failed', 'C-3', content);
   await reviewScript(env, [{ subtype: 'error_max_turns', errors: ['turn limit reached'] }, { output: { paraphrase: 'x' } }]);
   const run = await runCli(env, ['check-task', 'app', 'C-3']);
@@ -537,7 +540,7 @@ test('a failed check is stored as failed with its redacted error, exits 1 and ne
 
 test('end to end, Grep, Glob and Read cannot reach the Context owner\'s material, the jobs, the ledger, the state or the config: the hook refuses, the worktree has none of it', async () => {
   const SECRET = 'sf054-secret';
-  const content = taskText('C-6');
+  const content = taskText('C-6', POINTS);
   const { env, repo } = await checkEnv('check-isolation', 'C-6', content);
   // The user's request, a ledger, another Task file, an archived one and a config file, each with the secret.
   await mkdir(join(env.state, 'requests', 'app'), { recursive: true });
@@ -611,7 +614,7 @@ test('end to end, Grep, Glob and Read cannot reach the Context owner\'s material
 });
 
 test('end to end, the session answers with StructuredOutput after a Read: the hook lets the answer through and the check is stored as done', async () => {
-  const content = taskText('C-8');
+  const content = taskText('C-8', POINTS);
   const { env } = await checkEnv('check-answer', 'C-8', content);
   await reviewScript(env, [{ output: OUTPUT, probes: [{ tool: 'Read', input: { file_path: 'README.md' } }] }]);
   const run = await runCli(env, ['check-task', 'app', 'C-8']);
@@ -624,7 +627,7 @@ test('end to end, the session answers with StructuredOutput after a Read: the ho
 });
 
 test('a check whose base cannot be checked out fails without a session', async () => {
-  const content = taskText('C-8').replace('base: main', 'base: no-such-base');
+  const content = taskText('C-8', POINTS).replace('base: main', 'base: no-such-base');
   const { env } = await checkEnv('check-no-base', 'C-8', content);
   const run = await runCli(env, ['check-task', 'app', 'C-8']);
   assert.equal(run.code, 1);
@@ -635,7 +638,7 @@ test('a check whose base cannot be checked out fails without a session', async (
 });
 
 test('the dashboard: Check runs one check at a time, the tickets carry its summary and Start note, the endpoint its view and stale mark; task_check reads it', async () => {
-  const content = taskText('C-4');
+  const content = taskText('C-4', POINTS);
   const { env, repo } = await checkEnv('check-dashboard', 'C-4', content);
   await reviewScript(env, [{ output: { ...OUTPUT, findings: [finding('nit')] }, delayMs: 500 }]);
   const served = await serve(env);
@@ -669,7 +672,7 @@ test('the dashboard: Check runs one check at a time, the tickets carry its summa
     assert.deepEqual([read.verdict, read.paraphrase, read.findings.length, read.model], ['ready', OUTPUT.paraphrase, 1, 'fake-model']);
 
     // The Task file changes: the check is stale, task_check has none for it, Start says so.
-    await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'C-4', taskText('C-4', '', 'Greet the reader twice.'), new JobStore(env.state));
+    await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'C-4', taskText('C-4', POINTS, 'Greet the reader twice.'), new JobStore(env.state));
     assert.deepEqual([(await tickets())[0]!.check.stale, (await tickets())[0]!.check.start_note], [true, 'stale']);
     assert.equal(JSON.parse((await fetchRaw(new URL('api/tickets/app/C-4/check', base))).body).stale, true);
     assert.equal((await taskCheck()).verdict, 'none');
@@ -689,7 +692,7 @@ test('the dashboard: Check runs one check at a time, the tickets carry its summa
 });
 
 test('sf check-task (SF-085): the config lock the check\'s sandbox left goes once the check ended, an event in the ticket\'s job log; kept while a job of the workspace runs', async () => {
-  const { env, repo } = await checkEnv('check-lock', 'C-9', taskText('C-9'));
+  const { env, repo } = await checkEnv('check-lock', 'C-9', taskText('C-9', POINTS));
   const jobs = new JobStore(env.state);
   const created = new Date().toISOString();
   const job: Job = {
@@ -752,7 +755,7 @@ test('the Task check with images (SF-065): the factory gives the referenced imag
   await writeTask(workspace, 'C-10', taskText('C-10'), jobs);
   await addAttachment(workspace, 'C-10', PNG, jobs);
   await addAttachment(workspace, 'C-10', PNG, jobs, 'unused.png');
-  const content = taskText('C-10', '', 'Greet the reader as in ![the mockup](C-10/1.png).');
+  const content = taskText('C-10', POINTS, 'Greet the reader as in ![the mockup](C-10/1.png).');
   await writeTask(workspace, 'C-10', content, jobs);
   await reviewScript(env, [{ output: OUTPUT }]);
 
@@ -899,10 +902,10 @@ async function planEnv(name: string): Promise<{ workspace: { name: string; readC
   return { workspace: { name: 'app', readCheckout: repo, workCheckout: repo }, store: new CheckStore(env.state), head, commit };
 }
 
-// A Task text of exactly 100 lines (the final newline ending the last), scope README.md; body lines
+// A Task text of exactly 100 lines (the final newline ending the last), scope README.md, with points; body lines
 // "line <n>" from 1 on, each replaced by "changed <n>" when n is in changed, and the extra lines after.
 function hundredLines(ticket: string, changed: readonly number[] = [], extra: readonly string[] = [], frontExtra = ''): string {
-  const head = `---\nticket: ${ticket}\ntitle: A long Task\nbase: main\nscope: [README.md]\n${frontExtra}---\n\n# ${ticket}: A long Task\n\n`;
+  const head = `---\nticket: ${ticket}\ntitle: A long Task\nbase: main\nscope: [README.md]\n${POINTS}${frontExtra}---\n\n# ${ticket}: A long Task\n\n`;
   const headLines = head.split('\n').length - 1;
   const body = Array.from({ length: 100 - headLines }, (_item, index) => (changed.includes(index + 1) ? `changed ${index + 1}` : `line ${index + 1}`));
   return `${head}${[...body, ...extra].join('\n')}\n`;
@@ -1134,14 +1137,6 @@ test('sf check-task (SF-317): keeps the checked text beside the record, 0600; a 
 
 // --- Proposed points (SF-379).
 
-// The workspace app's engine, its settings in the strict schema src/workspace-engine.ts writes.
-const workflowEngine = async (env: Env, mode: 'classic' | 'workflow' = 'workflow'): Promise<void> => {
-  const at = '2026-12-12T10:00:00.000Z';
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(mode === 'classic'
-    ? { schema_version: 1, workspace: 'app', mode, revision: 0, history: [] }
-    : { schema_version: 1, workspace: 'app', mode, revision: 1, history: [{ mode, revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }] }));
-};
 const REASON = 'Two modules and their tests.';
 
 test('the estimating schemas (SF-379): points_estimate required and nullable in both, a strict pair of each value of the scale with split false or null with split true, a one-line reason of 1-240; the parser takes it left out', () => {
@@ -1155,7 +1150,7 @@ test('the estimating schemas (SF-379): points_estimate required and nullable in 
     const split = variants.find((variant) => variant.properties?.split?.const === true)!;
     assert.deepEqual([split.properties.points.type, split.additionalProperties], ['null', false]);
   }
-  // The classic schemas stay as they were.
+  // The schemas of a check that asks for no estimate have none.
   assert.equal((CHECK_SCHEMA.properties as Record<string, unknown>).points_estimate, undefined);
   assert.equal((FOLLOW_UP_SCHEMA.properties as Record<string, unknown>).points_estimate, undefined);
   assert.deepEqual(checkSchemas(false, false).schema, CHECK_SCHEMA);
@@ -1177,11 +1172,9 @@ test('the estimating schemas (SF-379): points_estimate required and nullable in 
   assert.ok(POINTS_INSTRUCTION.includes('1, 2, 3, 5, 8, 13') && POINTS_INSTRUCTION.includes('larger than 13'));
 });
 
-test('proposalSource, proposalOf and proposalFor (SF-379): the engine, explicit points, Jira provenance; the redacted, cut reason and the id; only a successful record of the exact text that the source still gives', async () => {
+test('proposalSource, proposalOf and proposalFor (SF-379): explicit points, Jira provenance; the redacted, cut reason and the id; only a successful record of the exact text that the source still gives', async () => {
   const env = await newEnv('points-source');
   const source = (task: string, ticket = 'C-1'): Promise<string> => proposalSource('app', env.state, task, ticket);
-  assert.equal(await source(taskText('C-1')), 'none', 'classic');
-  await workflowEngine(env);
   assert.equal(await source(taskText('C-1')), 'claude');
   assert.equal(await source(taskText('C-1', 'points: 5\n')), 'none');
   assert.equal(await source(taskText('C-1', 'points:\n')), 'none');
@@ -1225,10 +1218,9 @@ test('proposalSource, proposalOf and proposalFor (SF-379): the engine, explicit 
   assert.equal(proposalFor(undefined, task, 'claude'), undefined);
 });
 
-test('sf check-task in a workflow workspace (SF-379): the estimate instruction and schema; the redacted proposal on a not_ready record with its verdict and cost; printed with both digests; task_check and the dashboard view show it while it counts', async () => {
+test('sf check-task of a Task without points (SF-379): the estimate instruction and schema; the redacted proposal on a not_ready record with its verdict and cost; printed with both digests; task_check and the dashboard view show it while it counts', async () => {
   const content = taskText('C-60');
   const { env, repo } = await checkEnv('check-points', 'C-60', content);
-  await workflowEngine(env);
   await reviewScript(env, [{ output: { ...OUTPUT, points_estimate: { points: 5, split: false, reason: `Two modules, sk-${'a'.repeat(20)} aside, and tests.` } } }]);
   const run = await runCli(env, ['check-task', 'app', 'C-60']);
   assert.equal(run.code, 0, run.stderr);
@@ -1248,15 +1240,10 @@ test('sf check-task in a workflow workspace (SF-379): the estimate instruction a
     const read = await taskCheck();
     assert.deepEqual([read.verdict, read.sha256, read.points_proposal], ['not_ready', taskSha256(content), stored.points_proposal]);
     assert.deepEqual((await view()).points_proposal, stored.points_proposal);
-    // The workspace back on the classic engine: the same record proposes nothing.
-    await workflowEngine(env, 'classic');
-    assert.equal((await taskCheck()).points_proposal, undefined);
-    assert.equal('points_proposal' in (await view()), false);
-    await workflowEngine(env);
     // A new revision: its check has none, the old record's proposal is not shown for it.
     await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'C-60', taskText('C-60', '', 'Greet the reader twice.'), new JobStore(env.state));
     assert.equal((await taskCheck()).points_proposal, undefined);
-    assert.equal((await view()).points_proposal, undefined);
+    assert.equal('points_proposal' in (await view()), false);
   } finally {
     await stop(served);
   }
@@ -1265,7 +1252,6 @@ test('sf check-task in a workflow workspace (SF-379): the estimate instruction a
 test('sf check-task (SF-379): a Jira estimate above 13 sends no instruction and stores the factory\'s split advice, shown by task_check and the view; within 13, explicit points, no estimate, a null one, Claude\'s split advice; a malformed estimate or a failed check stores none', async () => {
   const jira = taskText('C-61', '# Jira estimate C-61: 21\n');
   const { env, repo } = await checkEnv('check-points-jira', 'C-61', jira);
-  await workflowEngine(env);
   const put = (ticket: string, text: string): Promise<unknown> => writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, text, new JobStore(env.state));
   await reviewScript(env, [
     { output: { ...OUTPUT, findings: [] } }, // C-61, Jira 21
@@ -1320,7 +1306,6 @@ test('sf check-task (SF-379): a Jira estimate above 13 sends no instruction and 
 
 test('a cancelled check (SF-379) proposes no points: runTaskCheck with an aborted signal is failed, cancelled, without a proposal', async () => {
   const { env, repo } = await checkEnv('check-points-cancel', 'C-65', taskText('C-65'));
-  await workflowEngine(env);
   const controller = new AbortController();
   controller.abort();
   const run = await runTaskCheck({ name: 'app', readCheckout: repo, workCheckout: repo }, 'C-65', taskText('C-65'), {

@@ -65,9 +65,11 @@ import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-chec
 import { batchId, requestId } from '../src/workflow-decision-records.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
-import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
 import { request as httpRequest } from 'node:http';
 import type { PreviewView } from '../src/managed-preview.js';
+
+wholeFlow();
 
 // The live log prints the local time of the sf process (SF-049); Sofia is UTC+2 in November.
 process.env.TZ = 'Europe/Sofia';
@@ -840,7 +842,7 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         selection: { workspace: 'bad', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.', file: 'workflows/bad.yaml', line: 5, column: 5, problems: 2 } },
         // Without the editor configured, it says no editing.
         can_edit_overlay: false,
-        engine: 'classic',
+        engine: 'workflow',
       });
       for (const secret of [...WORKFLOW_SECRETS, temp, 'Expected boolean', 'Unknown field', 'escalate']) {
         assert.ok(!badReply.body.includes(secret), secret);
@@ -1045,14 +1047,7 @@ test('dashboard: what the Workflow page\'s form offers: the engine, the efforts 
     const efforts = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh'] };
     const models = { claude: ['app-check', 'app-fix', 'app-polish', 'claude-opus-5-5', 'claude-sonnet-5-1', 'shared-fix', 'web-gate'], codex: ['gpt-check', 'gpt-factory', 'gpt-revise', 'gpt-shared', 'gpt-web'] };
     const app = await view();
-    const steps = { own_step: 'runs', own_step_places: ['implement'] };
-    assert.deepEqual(app.form, { engine: 'classic', models, efforts, ...steps });
-    await mkdir(join(stateRoot, 'workspace-engines'), { recursive: true, mode: 0o700 });
-    await writeFile(join(stateRoot, 'workspace-engines', 'app.json'), JSON.stringify({
-      schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-      history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-    }), { mode: 0o600 });
-    assert.deepEqual((await view()).form, { engine: 'workflow', models, efforts, ...steps });
+    assert.deepEqual(app.form, { engine: 'workflow', models, efforts, own_step: 'runs', own_step_places: ['implement'] });
     // Whether a step of the user's own runs, and after which steps one can stand: one that is there already
     // takes no place away, and a step that implements inside a group gives none.
     const off = (await readWorkflowView('app', config, true, loadConfig({ HOME: temp, SF_STATE_DIR: stateRoot, SF_REVIEW: 'off' })))!;
@@ -1068,9 +1063,7 @@ test('dashboard: what the Workflow page\'s form offers: the engine, the efforts 
     assert.deepEqual((await formOf('app', { nodes: more }, ['app'], config, stateRoot, settings)).own_step_places, ['implement', 'second']);
     const invalid = await view('bad');
     // An invalid file has no form; the engine, which a draft that repairs the file needs, stands alone.
-    assert.deepEqual([invalid.selection!.state, Object.hasOwn(invalid, 'form'), invalid.engine, Object.hasOwn(app, 'engine')], ['invalid', false, 'classic', false]);
-    await writeFile(join(stateRoot, 'workspace-engines', 'bad.json'), (await readFile(join(stateRoot, 'workspace-engines', 'app.json'), 'utf8')).replace('"app"', '"bad"'), { mode: 0o600 });
-    assert.equal((await view('bad')).engine, 'workflow');
+    assert.deepEqual([invalid.selection!.state, Object.hasOwn(invalid, 'form'), invalid.engine, Object.hasOwn(app, 'engine')], ['invalid', false, 'workflow', false]);
 
     assert.ok(app.selection?.state === 'ok');
     const { choices } = app.selection;
@@ -1788,13 +1781,6 @@ test('dashboard: api/workflows?workspace=_shared answers the shared settings alo
     await put('blog', `${STARTER}steps:\n  implement: {effort: low}\n`);
     await put('api', 'steps: [');
     await put('hollow', 'schema_version: 1\n');
-    const engine = async (name: string, mode: 'workflow' | 'classic'): Promise<void> => {
-      const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-      await mkdir(join(stateRoot, 'workspace-engines'), { recursive: true, mode: 0o700 });
-      await (mode === 'classic' ? rm(join(stateRoot, 'workspace-engines', `${name}.json`), { force: true })
-        : writeFile(join(stateRoot, 'workspace-engines', `${name}.json`), JSON.stringify({ schema_version: 1, workspace: name, mode, revision: 1, history }), { mode: 0o600 }));
-    };
-    await engine('app', 'workflow');
     const store = await fixture('dash-shared-view-jobs');
     const settings = loadConfig({ HOME: temp, SF_STATE_DIR: stateRoot, SF_REVIEW_EFFORT: 'high' });
     const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), undefined, { workflowEditor: { config: settings, configRoot: config } });
@@ -1821,20 +1807,18 @@ test('dashboard: api/workflows?workspace=_shared answers the shared settings alo
 
       const none: string[] = [];
       assert.deepEqual(form.reach, [
-        { workspace: 'api', reads: null, engine: 'classic', own: none }, { workspace: 'app', reads: true, engine: 'workflow', own: none },
-        { workspace: 'blog', reads: false, engine: 'classic', own: ['steps.implement.effort'] },
-        { workspace: 'docs', reads: true, engine: 'classic', own: ['steps.implement.model', 'steps.implement.effort', 'planning.task_check.executor', 'planning.task_check.claude.effort'] },
-        { workspace: 'hollow', reads: null, engine: 'classic', own: none }, { workspace: 'web', reads: true, engine: 'classic', own: none },
+        { workspace: 'api', reads: null, engine: 'workflow', own: none }, { workspace: 'app', reads: true, engine: 'workflow', own: none },
+        { workspace: 'blog', reads: false, engine: 'workflow', own: ['steps.implement.effort'] },
+        { workspace: 'docs', reads: true, engine: 'workflow', own: ['steps.implement.model', 'steps.implement.effort', 'planning.task_check.executor', 'planning.task_check.claude.effort'] },
+        { workspace: 'hollow', reads: null, engine: 'workflow', own: none }, { workspace: 'web', reads: true, engine: 'workflow', own: none },
       ]);
       assert.equal((await view('app')).form!.reach, undefined, 'for the shared settings alone');
 
-      // One reader on the new engine, then none, then no reader at all.
+      // The engine of the readers, beside a shared file that does not read too, then with no reader at all.
       assert.equal(form.engine, 'workflow');
-      await engine('app', 'classic');
-      assert.equal((await view()).form!.engine, 'classic');
       await put('_shared', 'steps: [');
       const invalid = await view();
-      assert.deepEqual([invalid.engine, invalid.form], ['classic', undefined]);
+      assert.deepEqual([invalid.engine, invalid.form], ['workflow', undefined]);
       assert.deepEqual(invalid.selection, { workspace: '_shared', state: 'invalid', diagnostic: {
         message: 'The shared settings do not pass their checks. Run sf workflow validate with a workspace that reads them for the details.', file: 'workflows/_shared.yaml', line: 1, column: 9, problems: 1,
       } });
@@ -1885,8 +1869,8 @@ test('dashboard: a workspace that adds a step of the same name as the shared set
     await put('web', `${STARTER}insert_after:\n${step('tidy', 'effort: max')}${step('polish', 'effort: low, model: null')}steps:\n  implement: {effort: low}\n`);
     await put('bad', `${STARTER}insert_after:\n${step('tidy', 'effort: low, model: null')}`);
     const reach = [
-      { workspace: 'app', reads: true, engine: 'classic', own: [] }, { workspace: 'bad', reads: false, engine: 'classic', own: [] },
-      { workspace: 'web', reads: false, engine: 'classic', own: ['steps.implement.effort', 'steps.polish.effort', 'steps.polish.model'] },
+      { workspace: 'app', reads: true, engine: 'workflow', own: [] }, { workspace: 'bad', reads: false, engine: 'workflow', own: [] },
+      { workspace: 'web', reads: false, engine: 'workflow', own: ['steps.implement.effort', 'steps.polish.effort', 'steps.polish.model'] },
     ];
     const sorted = (of: typeof reach) => of.map((entry) => ({ ...entry, own: [...entry.own].sort() }));
     const view = async (name: string) => JSON.parse((await fetchRaw(new URL(`api/workflows?workspace=${name}`, dashboard.url))).body);
@@ -1913,7 +1897,7 @@ test('dashboard: the editor\'s three routes take _shared on both listeners, a ch
     let current: string | null = null;
     // A step that the draft lacks is not named.
     await writeFile(join(configRoot, 'workflows', 'web.yaml'), 'schema_version: 1\nextends: shared\nsteps:\n  implement: {effort: max}\n  sentinel_key: {effort: max}\n');
-    const reach = [['app', true, []], ['bad', false, []], ['web', true, ['steps.implement.effort']]].map(([workspace, reads, own]) => ({ workspace, reads, engine: 'classic', own }));
+    const reach = [['app', true, []], ['bad', false, []], ['web', true, ['steps.implement.effort']]].map(([workspace, reads, own]) => ({ workspace, reads, engine: 'workflow', own }));
     for (const [base, options, level] of [[dashboard.url, {}, 'low'], [remote, far, 'high']] as const) {
       const read = await fetchRaw(new URL(path, base), options);
       const asRead: OverlayPreview = JSON.parse((await act(base, `${path}/validate`, { content: current ?? STARTER }, options)).body).result;
@@ -1926,7 +1910,7 @@ test('dashboard: the editor\'s three routes take _shared on both listeners, a ch
       const wrong = await act(base, `${path}/validate`, { content: `${STARTER}nope: 1\n` }, options);
       assert.deepEqual([wrong.status, JSON.parse(wrong.body).result], [200, { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Unknown field.', line: 3, column: 1 } }]);
       const refused = await act(base, path, { content: `${STARTER}steps:\n  claude_review: {enabled: false}\n`, sha256: current === null ? null : digest(current) }, options);
-      assert.deepEqual([refused.status, JSON.parse(refused.body).error], [400, { code: 'overlay_invalid', message: 'app would not pass its checks: Every route to a delivery step must run a review; one does not.' }]);
+      assert.deepEqual([refused.status, JSON.parse(refused.body).error], [400, { code: 'overlay_invalid', message: 'app would not pass its checks: No review is left: the Claude review is off here, and the Codex gate is off too (SF_GATE=off). The last review does not replace them.' }]);
       const saved = await act(base, path, { content: text, sha256: current === null ? null : digest(current) }, options);
       assert.deepEqual([saved.status, JSON.parse(saved.body)], [200, { ok: true, result: { sha256: digest(text), projection: result.projection } }]);
       const stale = await act(base, path, { content: STARTER, sha256: null }, options);
@@ -1980,7 +1964,7 @@ test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical ro
   });
 });
 
-test('dashboard (SF-423): home_user_only marks the stops only the user decides, on both engines: a waiting decision, failed tests or e2e, the unmet quality floor, ledger entries to settle; no other stop or state', async () => {
+test('dashboard (SF-423): home_user_only marks the stops only the user decides: a waiting decision, failed tests or e2e, the unmet quality floor, ledger entries to settle; no other stop or state', async () => {
   await withDashboard('dash-home-user-only', fakeActions(), async (dashboard, { jobs, job }) => {
     const base = dashboard.url;
     const at = '2026-11-01T10:06:00.000Z';
@@ -1994,22 +1978,20 @@ test('dashboard (SF-423): home_user_only marks the stops only the user decides, 
       // A review cap with a Fix or Say path, an error and an unknown code follow the ordinary ownership.
       ['gate_rounds', false], ['iteration_limit', false], ['max_turns', false], ['mr_failed', false], ['tests_unavailable', false], ['odd_code', false],
     ];
-    for (const engine of ['classic', 'workflow'] as const) {
-      for (const [code, userOnly] of cases) {
-        await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code, message: 'Stopped.' } });
-        assert.equal((await row()).home_user_only, userOnly, `${engine} ${code}`);
-      }
-      // Ledger entries to settle on a row the user settles in: the user's; none to settle: not.
-      await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code: 'review_disputed', message: 'Disputed.' } });
-      await jobs.writeLedger('app', 'T-1', [entry('R1', 'open'), entry('R2', 'fixed')]);
-      assert.equal((await row()).home_user_only, false, engine);
-      await jobs.writeLedger('app', 'T-1', [entry('R1', 'contested')]);
-      assert.equal((await row()).home_user_only, true, engine);
-      // The same code outside a stop: never.
-      await jobs.write({ ...job, state: 'aborted', updated_at: at, engine, error: { code: 'tests_failed', message: 'Stopped.' } });
-      assert.equal((await row()).home_user_only, false, engine);
-      await jobs.writeLedger('app', 'T-1', []);
+    const engine = 'workflow';
+    for (const [code, userOnly] of cases) {
+      await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code, message: 'Stopped.' } });
+      assert.equal((await row()).home_user_only, userOnly, code);
     }
+    // Ledger entries to settle on a row the user settles in: the user's; none to settle: not.
+    await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code: 'review_disputed', message: 'Disputed.' } });
+    await jobs.writeLedger('app', 'T-1', [entry('R1', 'open'), entry('R2', 'fixed')]);
+    assert.equal((await row()).home_user_only, false);
+    await jobs.writeLedger('app', 'T-1', [entry('R1', 'contested')]);
+    assert.equal((await row()).home_user_only, true);
+    // The same code outside a stop: never.
+    await jobs.write({ ...job, state: 'aborted', updated_at: at, engine, error: { code: 'tests_failed', message: 'Stopped.' } });
+    assert.equal((await row()).home_user_only, false);
   });
 });
 
@@ -2376,7 +2358,7 @@ const STRIP_TEMPLATE = {
   },
 };
 
-test('dashboard: the detail\'s steps_facts on GET and on the stream: the gate level, the steps enabled and running (classic and workflow), the checks, the MR text prompt and the landing of this revision; unreadable data is logged and the detail still answers', async () => {
+test('dashboard: the detail\'s steps_facts on GET and on the stream: the gate level, the steps enabled and running, the checks, the MR text prompt and the landing of this revision; unreadable data is logged and the detail still answers', async () => {
   const logged: string[] = [];
   const spy = mock.method(console, 'error', (...args: unknown[]) => {
     logged.push(args.map(String).join(' '));
@@ -2392,7 +2374,47 @@ test('dashboard: the detail\'s steps_facts on GET and on the stream: the gate le
         };
         const at = (minute: number): string => `2026-11-01T11:${String(minute).padStart(2, '0')}:00.000Z`;
         const event = (minute: number, record: Record<string, unknown>): Promise<void> => jobs.appendEvent('app', 'T-1', { ts: at(minute), iteration: 1, ...record } as EventRecord);
-        // Classic, awaiting the Claude review: the registry's test_command, no e2e_command, the gate on.
+        // The frozen snapshot's steps (the gate's disabled, no e2e step) and the checkpoint's active
+        // attempt; an unreadable snapshot or checkpoint is logged and leaves them empty.
+        const flow: Job = { ...job, engine: 'workflow' };
+        await jobs.write(flow);
+        const dir = jobs.dir('app', 'T-1');
+        await writeFile(join(dir, SNAPSHOT_FILE), '{"digest": ');
+        let now = await facts();
+        assert.deepEqual([now.enabled, now.active], [{ claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null }, []]);
+        assert.ok(logged.some((line) => line.includes('the workflow snapshot')), logged.join('\n'));
+        const freeze = async (template: string): Promise<void> => {
+          const workflow = buildWorkflow('strip', template).workflow;
+          const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: ['tests'], floor_gaps: [], command_fingerprints: { tests: createHash('sha256').update('npm test').digest('hex') } };
+          await rm(join(dir, SNAPSHOT_FILE));
+          await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+        };
+        await freeze(JSON.stringify(STRIP_TEMPLATE));
+        now = await facts();
+        assert.deepEqual([now.enabled, now.active], [{ claude_review: true, codex_gate: false, tests: true, e2e: false, mr_text: true }, []]);
+        await writeFile(join(dir, CHECKPOINT_FILE), 'not json');
+        now = await facts();
+        // Which step runs is not known: every step is unknown, none running.
+        assert.deepEqual([now.enabled, now.active], [{ claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null }, []]);
+        assert.ok(logged.some((line) => line.includes('the workflow checkpoint')), logged.join('\n'));
+        // As the job's runner (it holds runner.pid): the cursor's attempt begun on the step.
+        const begin = async (stepId: string, minute: number): Promise<void> => {
+          await rm(join(dir, CHECKPOINT_FILE));
+          const store = new WorkflowCheckpointStore(dir, flow, { freeText: (text: string) => text });
+          const position = { stepId, attempt: null, iterations: 0, edgeUses: {} };
+          const taken = await tryLock(lockPath(dir));
+          assert.ok('held' in taken);
+          try {
+            await store.initialize(position, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+            await store.beginAttempt(position, at(minute), []);
+          } finally {
+            await taken.held.release();
+          }
+        };
+
+        // Awaiting the Claude review, with the gate's step on and no e2e step.
+        await freeze(JSON.stringify(STRIP_TEMPLATE).replace('"enabled":false', '"enabled":true'));
+        await begin('review', 0);
         assert.deepEqual(await facts(), {
           gate_level: null, enabled: { claude_review: true, codex_gate: true, tests: true, e2e: false, mr_text: true }, active: ['claude_review'],
           checks: { tests: null, e2e: null }, mr_prompt: false, landing: { ownership: 'free', outcome: null },
@@ -2415,19 +2437,21 @@ test('dashboard: the detail\'s steps_facts on GET and on the stream: the gate le
         // MR preparation: a started run is running only while it has no end; the MR text prompt
         // counts since the latest change to preparing_mr.
         const sha = 'a'.repeat(40);
-        const preparing: Job = { ...job, state: 'preparing_mr', prepared_commit: sha };
+        const preparing: Job = { ...flow, state: 'preparing_mr', prepared_commit: sha };
         await jobs.write(preparing);
         await event(1, { state: { from: 'awaiting_review', to: 'preparing_mr' } });
         await event(2, { type: 'tests_started', run: 'r1', command: 'npm test' });
         await event(3, { type: 'e2e_started', run: 'e1', command: 'npm run e2e', ports: [] });
-        let now = await facts();
-        assert.deepEqual([now.checks, now.active, now.mr_prompt], [{ tests: 'running', e2e: 'running' }, ['tests', 'e2e'], false]);
+        await begin('tests', 2);
+        now = await facts();
+        assert.deepEqual([now.checks, now.active, now.mr_prompt], [{ tests: 'running', e2e: 'running' }, ['tests'], false]);
         const run = { command: 'npm test', started_at: at(2), ended_at: at(4), duration_ms: 1000, exit_code: 0, timed_out: false, output: '', output_truncated: false };
         await jobs.writeTests('app', 'T-1', 1, { ...run, outcome: 'passed' });
         await event(4, { type: 'tests', run: 'r1', command: 'npm test', outcome: 'passed', exit_code: 0, timed_out: false, duration_ms: 1000, tail: '' });
         await event(5, { prompt: 'MR preparation for T-1 on branch T-1-demo. The user approved the reviewed change.', by: 'factory' });
+        await begin('mr', 5);
         now = await facts();
-        assert.deepEqual([now.checks, now.active, now.mr_prompt], [{ tests: 'passed', e2e: 'running' }, ['e2e', 'mr_text'], true]);
+        assert.deepEqual([now.checks, now.active, now.mr_prompt], [{ tests: 'passed', e2e: 'running' }, ['mr_text'], true]);
         // Out of MR preparation an open start is not running; an Accept counts only over a proved failure.
         await jobs.write({ ...preparing, state: 'ready_for_human_review' });
         await jobs.writeTests('app', 'T-1', 1, { ...run, outcome: 'accepted_failing', exit_code: 1, accepted_at: at(6), accepted_from: 'failed' }, 'e2e');
@@ -2486,40 +2510,6 @@ test('dashboard: the detail\'s steps_facts on GET and on the stream: the gate le
         } finally {
           stream.close();
         }
-
-        // The workflow engine: the frozen snapshot's steps (the gate's disabled, no e2e step) and the
-        // checkpoint's active attempt; an unreadable snapshot or checkpoint is logged and leaves them empty.
-        const flow: Job = { ...job, engine: 'workflow' };
-        await jobs.write(flow);
-        const dir = jobs.dir('app', 'T-1');
-        await writeFile(join(dir, SNAPSHOT_FILE), '{"digest": ');
-        now = await facts();
-        assert.deepEqual([now.enabled, now.active], [{ claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null }, []]);
-        assert.ok(logged.some((line) => line.includes('the workflow snapshot')), logged.join('\n'));
-        const workflow = buildWorkflow('strip', JSON.stringify(STRIP_TEMPLATE)).workflow;
-        const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: ['tests'], floor_gaps: [], command_fingerprints: { tests: createHash('sha256').update('npm test').digest('hex') } };
-        await rm(join(dir, SNAPSHOT_FILE));
-        await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
-        now = await facts();
-        assert.deepEqual([now.enabled, now.active], [{ claude_review: true, codex_gate: false, tests: true, e2e: false, mr_text: true }, []]);
-        await writeFile(join(dir, CHECKPOINT_FILE), 'not json');
-        now = await facts();
-        // Which step runs is not known: every step is unknown, none running.
-        assert.deepEqual([now.enabled, now.active], [{ claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null }, []]);
-        assert.ok(logged.some((line) => line.includes('the workflow checkpoint')), logged.join('\n'));
-        await rm(join(dir, CHECKPOINT_FILE));
-        // As the job's runner (it holds runner.pid): the cursor's attempt begun on the review step.
-        const store = new WorkflowCheckpointStore(dir, flow, { freeText: (text: string) => text });
-        const position = { stepId: 'review', attempt: null, iterations: 0, edgeUses: {} };
-        const taken = await tryLock(lockPath(dir));
-        assert.ok('held' in taken);
-        try {
-          await store.initialize(position, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
-          await store.beginAttempt(position, at(20), []);
-        } finally {
-          await taken.held.release();
-        }
-        assert.deepEqual((await facts()).active, ['claude_review']);
       });
     });
   } finally {
@@ -2822,12 +2812,19 @@ test('dashboard end to end: a fake cycle, the stream across mark_clean (the bran
     await stream.seen('event', (event) => event.type === 'state' && event.text.endsWith('preparing_mr -> ready_for_human_review'));
     stream.close();
     const mr = await fetchRaw(new URL('api/jobs/app/T-1/mr', base));
-    assert.deepEqual([mr.status, mr.body], [200, mrText('feat(T-1): Change the README')]);
+    // The turn's text with the factory's line of the passed test command, its seconds as measured.
+    const passed = '\n### Checks\n- Tests: passed in # s.\n';
+    assert.deepEqual([mr.status, mr.body.replace(/passed in \d+ s\./u, 'passed in # s.')], [200, mrText('feat(T-1): Change the README').replace('npm test: passed\n', `npm test: passed\n${passed}\n`)]);
     // The file list of the iteration comes with the detail.
     const withFiles = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
     assert.deepEqual(withFiles.iterations[0].files, [{ path: 'README.md', status: 'modified', sensitive: 'no', scope: 'none', additions: 1, deletions: 1 }]);
 
-    const approved = await runCli(env, ['approve', 'app', 'T-1']);
+    // The approval names the commit that the push sends; without it, the refusal does.
+    const prepared: string = readyDetail.job.prepared_commit;
+    const unnamed = await runCli(env, ['approve', 'app', 'T-1']);
+    assert.equal(unnamed.code, 1, unnamed.stdout);
+    assert.ok(unnamed.stderr.includes(`(sf approve --commit ${prepared})`), unnamed.stderr);
+    const approved = await runCli(env, ['approve', 'app', 'T-1', '--commit', prepared]);
     assert.equal(approved.code, 0, approved.stdout + approved.stderr);
     assert.equal(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body).job.state, 'pushed');
   } finally {

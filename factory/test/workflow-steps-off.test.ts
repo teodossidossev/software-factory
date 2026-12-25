@@ -2,8 +2,8 @@
 // Codex gate, Simplify and the hand-over. Through the real sf serve, runner and CLI with the fake Claude and
 // Codex, on claims of the workflow engine: none of them runs where the job's frozen workflow has it off,
 // whatever starts it; the claims that would lose a review the Task names, or leave the review round without
-// a reviewer, are refused; the strip; and the classic engine, which reads no enabled. Simplify also turned on
-// by the file or the Task, and who decides on it. And the review rules a
+// a reviewer, are refused; and the strip. Simplify also turned on by the file or the Task, and who decides
+// on it. And the review rules a
 // settings file states (when the gate runs in full, the full and the sensitive paths) at each place that asks.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -41,26 +41,16 @@ const FAILED = { subtype: 'error_during_execution', errors: ['The review broke.'
 const file = (off: string[], on: string[] = [], base = 'classic'): string => ['schema_version: 1', `extends: ${base}`,
   ...(off.length + on.length === 0 ? [] : ['steps:', ...off.map((step) => `  ${step}: {enabled: false}`), ...on.map((step) => `  ${step}: {enabled: true}`)]), ''].join('\n');
 
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
 interface World { env: Env; repo: string; jobs: JobStore; dir: string; served: Served }
 // own and shared: the workflow files, workflows/app.yaml and workflows/_shared.yaml; front: more lines of
 // the Task's front matter; turns, reviews and gates: the scripts of the Implementer, the Claude sessions and Codex.
-interface Setup { own?: string; shared?: string; front?: string; turns?: Fields[]; reviews?: Fields[]; gates?: Fields[]; extra?: Record<string, string>; classic?: boolean; lastReview?: boolean }
+interface Setup { own?: string; shared?: string; front?: string; turns?: Fields[]; reviews?: Fields[]; gates?: Fields[]; extra?: Record<string, string>; lastReview?: boolean }
 
 const saveFile = (env: Env, name: string, text: string): Promise<void> => writeFile(join(env.config, 'workflows', `${name}.yaml`), text);
 
 // Workspace app with its files and its Task, sf serve running while work does.
 async function world(name: string, setup: Setup, work: (w: World) => Promise<void>): Promise<void> {
   const env = await newEnv(`off-${name}`, gateEnv({ SF_CLAUDE_REVIEW: 'ticket', ...setup.extra }));
-  if (setup.classic !== true) {
-    await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-    await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
-  }
   const repo = await newRepo(env, `off-${name}-repo`, false);
   const skill = join(env.home, 'team-review');
   await mkdir(skill, { recursive: true });
@@ -247,16 +237,12 @@ describe('who decides on Simplify', PARALLEL, () => {
     await unpinned(w);
   }
 
-  test('the workspace\'s file says enabled: true with SF_SIMPLIFY=off: the pass runs; the setting alone decides for a classic claim, a run pinned to classic and one that cannot be read', TIMEOUT, () => world('simplify-on', {
+  test('the workspace\'s file says enabled: true with SF_SIMPLIFY=off: the pass runs; the setting alone decides for a run pinned to classic and one that cannot be read', TIMEOUT, () => world('simplify-on', {
     ...ROUNDS, own: file([], ['simplify']),
   }, async (w) => {
     await passed(w);
     assert.deepEqual(await asked(w), [true, true]);
     const job = await jobOf(w);
-    await w.jobs.write({ ...job, engine: 'classic' });
-    assert.deepEqual(await asked(w), [true, false], 'a classic claim');
-    await w.jobs.write(job);
-    assert.deepEqual(await asked(w), [true, true]);
     const snapshot = await readFile(join(w.dir, SNAPSHOT_FILE), 'utf8');
     await writeFile(join(w.dir, SNAPSHOT_FILE), '{');
     const logged = mock.method(console, 'error', () => undefined);
@@ -451,13 +437,5 @@ describe('a claim', PARALLEL, () => {
     } finally {
       logged.mock.restore();
     }
-  }));
-
-  test('the classic engine reads no enabled: with the gate off in the file and review: claude both reviewers run, the frozen flags as ever', TIMEOUT, () => world('classic', {
-    own: file(['codex_gate']), front: 'review: claude', classic: true, turns: [turn('reader'), PREPARED], reviews: [CLEAN], gates: [CLEAN],
-  }, async (w) => {
-    await start(w);
-    await reach(w, READY, 1);
-    assert.deepEqual([(await jobOf(w)).engine ?? 'classic', await frozen(w), await claudeRuns(w), await gateRuns(w)], ['classic', [true, false], ['review 1'], 1]);
   }));
 });

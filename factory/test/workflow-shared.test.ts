@@ -323,24 +323,30 @@ test('a shape, reference or graph fault is refused in the file that holds it, th
 const WORKSPACE = { name: 'app', readCheckout: '/repo', workCheckout: '/repo', testCommand: 'npm test' };
 const CONFIG = { review: true, gate: { on: true, codexPath: '/usr/bin/codex' }, maxTurns: 40, turnLimitContinues: 3, reviewMaxTurns: 30, sources: {} } as unknown as Config;
 const CLAIM: SnapshotClaim = { members: async () => new Set(), workflow: true };
-const prepare = (root: string, lines: string[] = [], config = CONFIG, claim?: SnapshotClaim): Promise<Buffer> => prepareWorkflowSnapshot(WORKSPACE, config, taskText(...lines), undefined, root, claim);
+const prepare = (root: string, lines: string[] = [], config = CONFIG, claim = CLAIM): Promise<Buffer> => prepareWorkflowSnapshot(WORKSPACE, config, taskText(...lines), undefined, root, claim);
 
-test('the quality floor and the skills are checked with the shared file alone too: its gap and its unknown skill are cited there, also when the workspace\'s file or the Task mends them', async () => {
-  const gap = 'Every route to a delivery step must run a review; one does not.';
-  const off = file('classic', 'steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}');
-  const on = file('shared', 'steps:', '  claude_review: {enabled: true}');
-  for (const [own, lines] of [[undefined, []], [on, []], [undefined, ['overrides: claude_review:enabled=true']]] as Array<[string | undefined, string[]]>) {
-    assert.deepEqual(await failure(async () => prepare(await settings(off, own), lines)), [`${SHARED}: (root): ${gap}`]);
-  }
-  assert.deepEqual(await failure(async () => prepare(await settings(file('classic'), off.replace('classic', 'shared')))), [`${OWN}: (root): ${gap}`]);
-  // Skills, installed: tdd alone; at a claim of either engine.
+test('the reviews, the quality floor and the skills are checked with the shared file alone too: files that leave no review are refused where each review was turned off, the shared file\'s gap and its unknown skill are cited there, also when the workspace\'s file or the Task mends them', async () => {
+  const reviews = (base: string, claude: boolean | undefined, gate?: boolean): string =>
+    file(base, 'steps:', ...(claude === undefined ? [] : [`  claude_review: {enabled: ${claude}}`]), ...(gate === undefined ? [] : [`  codex_gate: {enabled: ${gate}}`]));
+  const refusal = async (shared: string, own?: string, lines: string[] = []): Promise<string[]> => failure(async () => prepare(await settings(shared, own), lines));
+  const none = (claude: string, gate: string): string => `${claude}: steps.claude_review.enabled: No review is left: the Claude review is off here, and the Codex gate is off too (${gate}: steps.codex_gate.enabled). The last review does not replace them.`;
+  // Both off in the end: the job's workflow has no reviewer, each one off by the last file that says so.
+  const off = reviews('classic', false, false);
+  assert.deepEqual(await refusal(off), [none(SHARED, SHARED)]);
+  assert.deepEqual(await refusal(off, file('shared')), [none(SHARED, SHARED)]);
+  assert.deepEqual(await refusal(file('classic'), reviews('shared', false, false)), [none(OWN, OWN)]);
+  assert.deepEqual(await refusal(reviews('classic', undefined, false), reviews('shared', false)), [none(OWN, SHARED)]);
+  // One on again above the shared file: a job would have its reviewer, and the shared file is refused for its own gap.
+  const gap = [`${SHARED}: (root): Every route to a delivery step must run a review; one does not.`];
+  assert.deepEqual(await refusal(off, reviews('shared', true)), gap);
+  assert.deepEqual(await refusal(off, reviews('shared', undefined, true)), gap);
+  assert.deepEqual(await refusal(off, undefined, ['overrides: claude_review:enabled=true']), gap);
+  // Skills, installed: tdd alone.
   const members = async (): Promise<ReadonlySet<string>> => new Set(['tdd']);
   const unknown = file('classic', 'steps:', '  implement: {skills: [tdd, nobody]}');
   const cited = [`${at(SHARED, unknown, 'skills')}: steps.implement.skills: Skill 2 is not installed (sf skills lists the installed ones).`];
   for (const own of [undefined, file('shared', 'steps:', '  implement: {skills: []}')]) {
-    for (const workflow of [true, false]) {
-      assert.deepEqual(await failure(async () => prepare(await settings(unknown, own), [], CONFIG, { members, workflow })), cited);
-    }
+    assert.deepEqual(await failure(async () => prepare(await settings(unknown, own), [], CONFIG, { members, workflow: true })), cited);
   }
 });
 
@@ -589,23 +595,22 @@ test('the review rules of the reviews section: each alone from the shared file a
   assert.equal(await frozen(file('classic')), undefined);
 });
 
-test('the frozen Claude review follows the files\' claude_review on the workflow engine, under the Task\'s key and at each layer; a classic claim keeps the section and goes by the setting', async () => {
-  const frozen = async (word: string, review: 'claude' | 'codex' | undefined, claudeReview: 'ticket' | 'always', workflow: boolean): Promise<unknown[]> => {
+test('the frozen Claude review follows the files\' claude_review, under the Task\'s key and at each layer', async () => {
+  const frozen = async (word: string, review: 'claude' | 'codex' | undefined, claudeReview: 'ticket' | 'always'): Promise<unknown[]> => {
     const root = await settings(file('classic', 'reviews:', `  claude_review: ${word}`));
-    const bytes = await prepareWorkflowSnapshot(WORKSPACE, { ...CONFIG, claudeReview }, taskText(...(review === undefined ? [] : [`review: ${review}`])), review, root, { ...CLAIM, workflow });
-    const { payload } = parseSnapshot(bytes, workflow ? 'workflow' : 'classic');
+    const bytes = await prepareWorkflowSnapshot(WORKSPACE, { ...CONFIG, claudeReview }, taskText(...(review === undefined ? [] : [`review: ${review}`])), review, root, CLAIM);
+    const { payload } = parseSnapshot(bytes, 'workflow');
     assert.deepEqual(payload.workflow.reviews, { claude_review: word });
     return [stepOf(payload.workflow, 'claude_review').enabled, payload.required_check_ids[0]];
   };
   const alone = { any_of: ['codex_gate'] };
   const joint = { any_of: ['claude_review', 'codex_gate'] };
   for (const setting of ['ticket', 'always'] as const) {
-    assert.deepEqual(await frozen('always', undefined, setting, true), [true, joint]);
-    assert.deepEqual(await frozen('ticket', undefined, setting, true), [false, alone]);
+    assert.deepEqual(await frozen('always', undefined, setting), [true, joint]);
+    assert.deepEqual(await frozen('ticket', undefined, setting), [false, alone]);
     for (const word of ['ticket', 'always']) {
-      assert.deepEqual(await frozen(word, 'claude', setting, true), [true, joint]);
-      assert.deepEqual(await frozen(word, 'codex', setting, true), [false, alone]);
-      assert.deepEqual(await frozen(word, undefined, setting, false), setting === 'always' ? [true, joint] : [false, alone]);
+      assert.deepEqual(await frozen(word, 'claude', setting), [true, joint]);
+      assert.deepEqual(await frozen(word, 'codex', setting), [false, alone]);
     }
   }
   // Each layer by its own word; with the gate's step off, Claude reviews whatever the word.
@@ -618,7 +623,7 @@ test('the frozen Claude review follows the files\' claude_review on the workflow
 
 test('every reader of a workspace without a file goes by the shared one: the plan check, the plan revision, the approval, the plan source, the Workflow page, the editor\'s Preview and sf workflow validate', async () => {
   const env = await newEnv('shared-readers');
-  const repo = await newRepo(env, 'shared-readers-repo', false);
+  const repo = await newRepo(env, 'shared-readers-repo', false, 'echo all tests passed');
   const shared = file('classic', 'planning:', '  task_check: {enabled: false, executor: codex, codex: {effort: low}}', '  plan_revision: {enabled: true, rounds: 4, model: common}', '  approval: {mode: required}', '  request: {planning_source: jira}', 'reviews: {claude_review: always}');
   await mkdir(join(env.config, 'workflows'));
   const path = join(env.config, 'workflows', '_shared.yaml');
@@ -649,17 +654,8 @@ test('every reader of a workspace without a file goes by the shared one: the pla
   assert.ok((await runCli(env, ['help'])).stdout.includes('workflows/_shared.yaml'));
 });
 
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
-test('a workflow claim refuses a Task that names another template than the shared file\'s at the Task\'s workflow field, with or without a workspace file, a canary\'s too; without the shared file the routing\'s refusal stays', { timeout: 300_000 }, async () => {
+test('a claim refuses a Task that names another template than the shared file\'s at the Task\'s workflow field, with or without a workspace file; without the shared file the routing\'s refusal stays', { timeout: 300_000 }, async () => {
   const env = await newEnv('shared-routing');
-  const engine = join(env.state, 'workspace-engines', 'app.json');
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(engine, JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, 'shared-routing-repo', false);
   const jobs = new JobStore(env.state);
   const put = (ticket: string, front: string) => writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, task(ticket, 'Greet').replace('---\n', `---\n${front}`), jobs);
@@ -688,12 +684,6 @@ test('a workflow claim refuses a Task that names another template than the share
     assert.deepEqual(await start('R-1'), ['invalid_content', mismatch]);
     // The right template: the routing's other changes stay refused as they were.
     assert.deepEqual(await start('R-2'), variant('simplify:enabled'));
-    // A canary on the classic engine, and the classic claim itself.
-    await rm(engine);
-    const canary = await runCli(env, ['start', 'app', 'R-1', '--workflow-canary']);
-    assert.notEqual(canary.code, 0);
-    assert.ok((canary.stdout + canary.stderr).includes(mismatch), canary.stdout + canary.stderr);
-    assert.deepEqual(await start('R-1'), ['invalid_content', mismatch]);
   } finally {
     await stop(served);
   }
@@ -701,8 +691,6 @@ test('a workflow claim refuses a Task that names another template than the share
 
 test('a real claim freezes the shared file\'s limits over the settings and the Task\'s override over its model; a later change of the file reaches the next claim, not the running job, in a new runner too', { timeout: 300_000 }, async () => {
   const env: Env = await newEnv('shared-claim', { SF_MAX_TURNS: '40', SF_REVIEW_MAX_TURNS: '30', SF_MODEL: 'set-implementer' });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, 'shared-claim-repo', false);
   const jobs = new JobStore(env.state);
   const put = (ticket: string, front = '') => writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, task(ticket, 'Greet').replace('---\n', `---\n${front}`), jobs);

@@ -24,6 +24,7 @@ import { FactoryError } from './errors.js';
 import type { Execution } from './execution.js';
 import { GO_ON_MESSAGE } from './execution/agent-holds.js';
 import { LOGIN_EXHAUSTED_MESSAGE } from './execution/implementer-adapter.js';
+import { NO_TEST_COMMAND } from './execution/workflow-dispatch-pickup.js';
 import { frozenRun } from './execution/workflow-step-model.js';
 import { type EventRecord, tailLines } from './job-events.js';
 import type { Job, JobStore } from './jobs.js';
@@ -64,14 +65,15 @@ type Stopped = Pick<Job, 'state'> & { error: NonNullable<Job['error']> };
 const isListed = (job: Pick<Job, 'state' | 'error'>): job is Stopped => job.state === 'needs_human' && job.error !== undefined && Object.hasOwn(RETRIED_STOPS, job.error.code);
 
 // The command of the attempt at the job's stop; undefined when the stop gets none: a code off the
-// list, a usage limit, a login that was not renewed, a held rebase conflict, or a quality floor whose
-// message asks the user for an instruction instead of offering sf retry.
+// list, a usage limit, a login that was not renewed, a held rebase conflict, a workspace without a test
+// command (only a setting helps there), or a quality floor whose message asks the user for an
+// instruction instead of offering sf retry.
 export function retryCommand(job: Pick<Job, 'state' | 'error'>, now: Date): RetryCommand | undefined {
   if (!isListed(job)) {
     return undefined;
   }
   const { code, message } = job.error;
-  if (usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || conflictHold(job)) {
+  if (usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || message === NO_TEST_COMMAND || conflictHold(job)) {
     return undefined;
   }
   return code === 'workflow_floor_unmet' && !message.includes('sf retry') ? undefined : RETRIED_STOPS[code];

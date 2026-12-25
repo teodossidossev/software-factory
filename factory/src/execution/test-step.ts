@@ -34,6 +34,7 @@ import { awaitLandings, GIT_LOCK_WAIT_MS, gitLockWithin, landingBefore, landsNex
 import { reusedSource } from './workflow-command-adapters.js';
 import { commandGuardFor, type GuardedCommand, launchRefusal } from './workflow-command-launch.js';
 import { type TestLaunchSettings, testLaunchSettings } from './workflow-command-settings.js';
+import { type Engine, jobEngine, runEngine } from './workflow-dispatch.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
@@ -76,12 +77,16 @@ function commandInMessage(command: string): string {
   return inlineCommand(command.length > 200 ? `${command.slice(0, 199)}…` : command);
 }
 
-// The stop of a test run that could not happen (tests_unavailable): its reason first, on a line of
-// its own (the dashboard's sentence quotes the first line); a run on the merge says where it ran.
-function unavailableMessage(record: TestsRecord, iteration: number): string {
+// The stop of a test run that could not happen (tests_unavailable, or a guarded run's
+// command_unavailable): its reason first, on a line of its own (the dashboard's sentence quotes the
+// first line); a run on the merge says where it ran. engine: the job's run's; only a classic run
+// offers the Accept, and never at a typed stop (record.stop_code), which a run pinned to classic
+// reaches too.
+function unavailableMessage(record: TestsRecord, iteration: number, engine: Engine): string {
   const merged = record.merged_into;
   const where = merged === undefined ? '' : ` It ran on the change merged into ${merged.ref} (${merged.commit.slice(0, 12)}), in a new worktree: the command must install or link what it needs there.`;
-  return `${record.reason ?? 'the command could not run'}.\nThe workspace's test command ${commandInMessage(record.command)} could not run on iteration ${iteration}.${where} Fix it on this machine and run sf retry, or accept the iteration without tests (sf accept).`;
+  const accept = engine === 'classic' && record.stop_code === undefined ? ', or accept the iteration without tests (sf accept)' : '';
+  return `${record.reason ?? 'the command could not run'}.\nThe workspace's test command ${commandInMessage(record.command)} could not run on iteration ${iteration}.${where} Fix it on this machine and run sf retry${accept}.`;
 }
 
 // The folder name of a run on the merge's worktree starts with this, then the ticket, "-" and 12 hex
@@ -632,16 +637,18 @@ export class TestStep {
         ? { ts: now(), iteration, type: 'tests_reused', run, command: record.command, tree, reused }
         : testsEvent(iteration, run, record));
       await lane.letGo();
+      const unavailable = unavailableMessage(record, iteration, runEngine(settings.engine ?? jobEngine, back));
       if (record.stop_code !== undefined) {
+        const words = { reason: record.reason, message: unavailable };
         // A refusal that proves no request (stale to the checkpoint) still stops the job, at its native stop: the step never hangs.
-        const held = (await guardedHold(this.#workflowPorts(), back, record.stop_code, guard?.refusal, record.reason)) ?? { code: record.stop_code, message: guardedStopMessage(record.stop_code, record.reason) };
+        const held = (await guardedHold(this.#workflowPorts(), back, record.stop_code, guard?.refusal, words)) ?? { code: record.stop_code, message: guardedStopMessage(record.stop_code, words) };
         // from: preparing_mr (the test step)
         await this.#store.transition(back, 'needs_human', 'tests', held, undefined, { results: [`tests-${iteration}.json`] });
         return;
       }
       const failed = record.outcome === 'failed' ? await this.#store.jobs.failedTests(name, ticket) : 0;
       // A workflow job's gate (workflow-dispatch-steps.ts): the tests' child settled; false: it stopped the job.
-      const classic = record.outcome === 'unavailable' ? { code: TESTS_UNAVAILABLE, message: unavailableMessage(record, iteration) }
+      const classic = record.outcome === 'unavailable' ? { code: TESTS_UNAVAILABLE, message: unavailable }
         : failed > TEST_FIX_ROUNDS ? { code: TESTS_FAILED, message: failedMessage(record, iteration) } : undefined;
       const status = record.outcome === 'passed' ? 'pass' : record.outcome === 'unavailable' ? 'needs_human' : 'fail';
       const failure = record.outcome === 'failed' ? { failedMessage: failedMessage(record, iteration), expect: ['fix'] } : {};
@@ -654,7 +661,7 @@ export class TestStep {
       }
       if (record.outcome === 'unavailable') {
         // from: preparing_mr (the test step)
-        await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_UNAVAILABLE, message: unavailableMessage(record, iteration) }, undefined, { results: [`tests-${iteration}.json`] });
+        await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_UNAVAILABLE, message: unavailable }, undefined, { results: [`tests-${iteration}.json`] });
         return;
       }
       if (failed > TEST_FIX_ROUNDS) {

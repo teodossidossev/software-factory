@@ -486,7 +486,8 @@ export class VisualStep {
     try {
       if (captured.kind === 'held') {
         // A refusal that proves no request (stale to the checkpoint) still stops the job at its native stop: the step never hangs.
-        const held = (await guardedHold(this.#workflowPorts(), current, captured.stop, captured.refusal, captured.reason)) ?? { code: captured.stop, message: guardedStopMessage(captured.stop, captured.reason) };
+        const words = { reason: captured.reason };
+        const held = (await guardedHold(this.#workflowPorts(), current, captured.stop, captured.refusal, words)) ?? { code: captured.stop, message: guardedStopMessage(captured.stop, words) };
         // from: preparing_mr (the paired screenshots)
         await this.#store.transition(current, 'needs_human', 'mr_turn_end', held);
         return;

@@ -316,6 +316,32 @@ test('E2E-3: exit 127 is e2e_unavailable; Retry runs the e2e command again, not 
   }
 });
 
+test('E2E-3: a command that says why it cannot run (E2E-CANNOT-RUN: and exit 126) stops the job with those words, the exit and the usual text; the same line with exit 1 is an E2E Fix', async () => {
+  const says = "echo 'E2E-CANNOT-RUN: the dependencies are not installed'";
+  const { env, repo } = await e2eEnv('e2e-cannot-run', { e2e: `${says}; exit 126` }, { SF_REVIEW: 'on' });
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello again\n' }, text: 'iteration 2' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }, { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.deepEqual(stopped.error, {
+      code: 'e2e_unavailable',
+      message: `the dependencies are not installed (exit 126).\nThe workspace's e2e command \`${says}; exit 126\` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry, or accept the iteration without e2e specs (sf accept).`,
+    });
+    await setCommands(env, repo, { e2e: `${says}; if grep -q again README.md; then exit 127; fi; exit 1` });
+    const again = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(again.code, 0, again.stdout + again.stderr);
+    // The failure of iteration 1 is a Fix; the command says it cannot run again on iteration 2.
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 2)).error.message.split('\n')[0], 'the dependencies are not installed (exit 127).');
+    const failed = await record(env, 'e2e', 1);
+    assert.deepEqual([failed.outcome, failed.exit_code, Object.hasOwn(failed, 'reason')], ['failed', 1, false]);
+    assert.equal((await taskText(repo)).match(/^## Fix \d+: E2E(?=$| \(full text: )/gmu)?.length, 1);
+  } finally {
+    await stop(served);
+  }
+});
+
 test('E2E-4: a listed port that does not answer is e2e_unavailable and the command does not run', async () => {
   const port = await freePort();
   const { env } = await e2eEnv('e2e-port', { e2e: 'echo ran', ports: [port] });

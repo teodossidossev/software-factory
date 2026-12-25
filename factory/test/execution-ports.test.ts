@@ -455,9 +455,19 @@ test('the stop table: each reason\'s job.error and stop row with its actions, or
   assert.deepEqual(row(workflowStop({ code: 'human_step', ...edge }, 'ask')), ['workflow_human_step', 'The workflow is waiting for your decision.', 'other', ['say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'tests_fix', edgeIndex: 2, cap: 2 }, 'tests', undefined, 'The tests still fail.')), ['tests_failed', 'The tests still fail.', 'tests_failed', ['accept', 'say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'e2e_fix', edgeIndex: 3, cap: 2 }, 'e2e', undefined, 'The specs still fail.')), ['e2e_failed', 'The specs still fail.', 'e2e_failed', ['accept', 'say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 3 }, 'review_round')), ['iteration_limit', 'Workflow edge review_fix reached limit 3.', 'iteration_limit', ['accept', 'goon', 'say', 'restart', 'abort']]);
+  // The limit of Fix rounds in words, by its cap; at review_fix what goes on from there follows.
+  const limitActions = ['accept', 'goon', 'say', 'restart', 'abort'];
+  const goesOn = 'The findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.';
+  const reviewFix = { edgeId: 'review_fix', edgeIndex: 0 };
+  for (const [cap, sent, limit] of [
+    [8, 'The reviews sent this job 8 Fix rounds, the most it gets.', 'This job reached its limit of 8 rounds.'],
+    [1, 'The reviews sent this job 1 Fix round, the most it gets.', 'This job reached its limit of 1 round.'],
+  ] as const) {
+    assert.deepEqual(row(workflowStop({ code: 'edge_cap', ...reviewFix, cap }, 'review_round')), ['iteration_limit', `${sent}\n${goesOn}`, 'iteration_limit', limitActions]);
+    assert.deepEqual(row(workflowStop({ code: 'iteration_cap', ...reviewFix, cap }, 'review_round')), ['iteration_limit', `${limit}\n${goesOn}`, 'iteration_limit', limitActions]);
+    assert.deepEqual(row(workflowStop({ code: 'iteration_cap', ...edge, cap }, 'a')), ['iteration_limit', limit, 'iteration_limit', limitActions]);
+  }
   assert.deepEqual(row(workflowStop({ code: 'edge_cap', ...edge, cap: 1 }, 'a')), ['workflow_edge_cap', 'Workflow edge x reached limit 1.', 'other', ['say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'iteration_cap', ...edge, cap: 9 }, 'a')), ['iteration_limit', 'Workflow iteration limit 9 reached.', 'iteration_limit', ['accept', 'goon', 'say', 'restart', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'unresolved_edge_cap', ...edge }, 'a')), ['workflow_unresolved_edge_cap', 'Workflow edge x has no resolved limit.', 'other', ['say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'cost_cap', usage: 'claude_usd' }, 'a')), ['workflow_cost_cap', 'Workflow cost limit reached for claude_usd.', 'other', ['say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'usage_incomplete', usage: 'codex_tokens' }, 'a')), ['workflow_usage_incomplete', 'Workflow usage is incomplete for codex_tokens.', 'other', ['say', 'abort']]);

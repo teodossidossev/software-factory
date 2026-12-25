@@ -509,6 +509,49 @@ test('EC-8 exit 127 is unavailable, exit 1 failed, the timeout failed and timed 
   assert.deepEqual([slow.outcome, slow.exit_code, slow.timed_out], ['failed', null, true]);
 });
 
+test('E2E-CANNOT-RUN: with exit 126 or 127 the last such line is the reason, cut at 200 characters, with the exit after it; an empty one, none, another output and another exit keep today\'s', async () => {
+  const lines = (...given: string[]): string => given.map((line) => `echo '${line}'`).join('; ');
+  const reasonOf = async (command: string): Promise<unknown[]> => {
+    const { outcome, exit_code: code, reason } = await recordOf(command, { env: anyBwrap() });
+    return [outcome, code, reason];
+  };
+  const NOT_FOUND = 'the command was not found (exit 127)';
+  const said = lines('installing', 'E2E-CANNOT-RUN: an earlier one', 'E2E-CANNOT-RUN:   the dependencies are not installed ', 'token=abc');
+  assert.deepEqual(await reasonOf(`${said}; exit 127`), ['unavailable', 127, 'the dependencies are not installed (exit 127)']);
+  assert.deepEqual(await reasonOf(`${lines('E2E-CANNOT-RUN: no browser')} >&2; exit 126`), ['unavailable', 126, 'no browser (exit 126)']);
+  assert.deepEqual(await reasonOf(`${lines(`E2E-CANNOT-RUN: ${'x'.repeat(200)}`)}; exit 127`), ['unavailable', 127, `${'x'.repeat(200)} (exit 127)`]);
+  assert.deepEqual(await reasonOf(`${lines(`E2E-CANNOT-RUN: ${'x'.repeat(201)}`)}; exit 127`), ['unavailable', 127, `${'x'.repeat(199)}… (exit 127)`]);
+  // The last line counts, also when it says nothing; the words elsewhere on a line are other output.
+  for (const other of [lines('E2E-CANNOT-RUN: an earlier one', 'E2E-CANNOT-RUN:  '), lines('some output', ' E2E-CANNOT-RUN: not at the start', 'E2E-FAILED: a spec'), 'true']) {
+    assert.deepEqual(await reasonOf(`${other}; exit 127`), ['unavailable', 127, NOT_FOUND], other);
+  }
+  assert.deepEqual(await reasonOf(`${said}; exit 1`), ['failed', 1, undefined]);
+  assert.deepEqual(await reasonOf(`${said}; exit 0`), ['passed', 0, undefined]);
+});
+
+test('E2E-CANNOT-RUN: at the target too, whose comparison keeps its sentence and shows the script\'s reason', async () => {
+  const sentence = async (command: string): Promise<string> => {
+    const guard = await targetGuard();
+    const result = await run(command, { env: anyBwrap(), selection: ['a.cy.ts'], specReport: true, guard });
+    assert.equal(result.aborted, false);
+    const { record, ending } = result as Extract<typeof result, { aborted: false }>;
+    assert.equal(record.stop_code, 'command_unavailable', `${guard.refusal?.reason ?? ''} ${record.output}`);
+    return compareTarget(['a.cy.ts'], record, undefined, 'c'.repeat(40), ending).reason;
+  };
+  assert.equal(await sentence("echo 'E2E-CANNOT-RUN: the dependencies are not installed'; exit 127"), 'the run at the target could not happen (the dependencies are not installed (exit 127))');
+  assert.equal(await sentence('exit 127'), 'the run at the target could not happen (the command was not found (exit 127))');
+});
+
+test('E2E-CANNOT-RUN: a run that ends with 127 but changed a watched path keeps the reason of that change', async () => {
+  const path = join(worktree, '.mcp.json');
+  try {
+    const record = await recordOf("echo '{}' > .mcp.json; echo 'E2E-CANNOT-RUN: no browser'; exit 127", { env: anyBwrap() });
+    assert.deepEqual([record.outcome, record.exit_code, record.reason], ['failed', 127, configChangedReason('.mcp.json')]);
+  } finally {
+    await rm(path, { force: true });
+  }
+});
+
 test('the limit counts from the call: run out before the command starts (the port probes, the setup, the sandbox\'s preparation), the run timed out without starting it', async () => {
   const host = await hostServer('host');
   try {

@@ -71,9 +71,17 @@ export interface GuardedRefusal {
   };
 }
 
+// The words of a command that could not run after its handshake: why (reason), and the whole message
+// of a step that names its command (the test and e2e steps' unavailableMessage).
+export interface GuardedStopWords {
+  reason?: string | undefined;
+  message?: string | undefined;
+}
+
 // The message a typed stop publishes: the refusals' fixed words (no path, no diagnostic), the
-// integrity change's, and a post-handshake unavailability's reason.
-export function guardedStopMessage(stop: GuardedStop, reason?: string): string {
+// integrity change's, and a post-handshake unavailability's: the step's own message as it is, else
+// its reason on a line of its own (the dashboard's sentence quotes the first line), then what to do.
+export function guardedStopMessage(stop: GuardedStop, words: GuardedStopWords = {}): string {
   switch (stop) {
     case 'sandbox_unavailable':
       return WORKFLOW_COMMAND_SANDBOX_STOP;
@@ -82,7 +90,7 @@ export function guardedStopMessage(stop: GuardedStop, reason?: string): string {
     case 'sandbox_integrity_changed':
       return 'A workflow command changed a protected file (.git, the agent configuration, a workflow or skill file).';
     case 'command_unavailable':
-      return `The workflow command could not run: ${reason ?? 'it could not be executed'}.`;
+      return words.message ?? `${words.reason ?? 'it could not be executed'}.\nA command of the workflow could not run. Fix it on this machine, then run sf retry.`;
     case 'hook_failed':
       return HOOK_FAILED_MESSAGE;
   }
@@ -168,15 +176,16 @@ export function stoppedEvidence(checkpoint: WorkflowCheckpointV1, attempt: strin
 
 // The stop a typed stop publishes (the file's header): the decision_requested pair of its staged
 // request, the native pair, or undefined for a stale refusal (dropped). Only under the operation lock.
+// words: guardedStopMessage's.
 // hook: the stop of an after hook of the step (its result bound before its hooks ran): its refusal is
 // the hook's, so neverStarted (the adapter's proof) does not apply; while it is current, its native
 // pair, whose Go on runs the held step again (no request: its proof would be the adapter's).
-export async function guardedHold(ports: WorkflowPorts, job: Job, stop: GuardedStop, refusal: GuardedRefusal | undefined, reason?: string, hook = false): Promise<ClassicPair | undefined> {
+export async function guardedHold(ports: WorkflowPorts, job: Job, stop: GuardedStop, refusal: GuardedRefusal | undefined, words?: GuardedStopWords, hook = false): Promise<ClassicPair | undefined> {
   if (stop === HOOK_FAILED) {
     // A failed hook of the step: the run's durable stop (workflow-hook-holds.ts), its request's event once.
     return hookStopError(ports, job);
   }
-  const native: ClassicPair = { code: stop, message: guardedStopMessage(stop, reason) };
+  const native: ClassicPair = { code: stop, message: guardedStopMessage(stop, words) };
   if ((stop !== 'sandbox_unavailable' && stop !== BUILTIN_UNAVAILABLE) || refusal === undefined) {
     return native;
   }

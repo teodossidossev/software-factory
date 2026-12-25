@@ -129,6 +129,7 @@ async function hold(file: string): Promise<{ child: ChildProcess; release: () =>
   } };
 }
 
+const NOT_FOUND = 'the command was not found (exit 127).';
 const LIMIT = 1500;
 for (const kind of ['tests', 'e2e'] as const) {
   test(`${kind}: the command stops at the limit frozen at the claim, whatever the overlay says later; the wait for the ${kind === 'tests' ? 'lane, on by the workflow alone,' : 'e2e lock'} takes none of it; its Fix follows`, LANE, async () => {
@@ -187,7 +188,9 @@ test('a Retry, and a preparation its killed runner left, run the selected tests 
   await serving(w, async (served) => {
     await claimed(w, served, () => saveOverlay(w.env, overlay(...timeouts(39_000, 39_000))));
     // The guarded run's own stop: its Retry opens a new attempt of the step it held.
-    assert.equal((await waitFor(served, T, 'needs_human', 1)).error.code, 'command_unavailable');
+    assert.deepEqual((await waitFor(served, T, 'needs_human', 1)).error, {
+      code: 'command_unavailable', message: `${NOT_FOUND}\nThe workspace's test command \`exit 127\` could not run on iteration 1. Fix it on this machine and run sf retry.`,
+    });
     await register(w, { test_command: 'if grep -q three README.md; then exit 0; fi; exec sleep 60' });
     await cli(w, 'retry', 'app', T);
     await until('the second iteration\'s run', async () => (await ofType(w, 'tests_started')).some((event) => event.iteration === 2), 60_000);
@@ -199,6 +202,35 @@ test('a Retry, and a preparation its killed runner left, run the selected tests 
   assert.deepEqual((await ofType(w, 'tests_started')).map((event) => event.iteration), [1, 1, 2, 2, 3]);
   const checkpoint = JSON.parse(await readFile(join(w.dir, 'workflow.checkpoint.json'), 'utf8')) as { superseded?: string };
   assert.equal(checkpoint.superseded, undefined, 'on the workflow to the end');
+});
+
+test('an e2e command that says why it cannot run stops the job at command_unavailable with its reason, the command and the iteration; no other output and no Accept; a Retry goes on', TIMEOUT, async () => {
+  const command = "echo installing; echo 'E2E-CANNOT-RUN: the dependencies are not installed'; echo token=abc; exit 127";
+  const w = await world('command-cannot-run', overlay(), { test_command: 'exit 0', e2e_command: command }, [turn('one'), MR_TURN]);
+  await serving(w, async (served) => {
+    await call(served, 'start', { workspace: 'app', ticket: T });
+    assert.deepEqual((await waitFor(served, T, 'needs_human', 1)).error, {
+      code: 'command_unavailable',
+      message: `the dependencies are not installed (exit 127).\nThe workspace's e2e command \`${command}\` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.`,
+    });
+    assert.deepEqual([(await recordOf(w, 'e2e', 1)).reason, (await ofType(w, 'e2e')).map((event) => event.reason)], ['the dependencies are not installed (exit 127)', ['the dependencies are not installed (exit 127)']]);
+    await register(w, { test_command: 'exit 0', e2e_command: 'echo ok' });
+    await cli(w, 'retry', 'app', T);
+    await waitFor(served, T, 'ready_for_human_review', 1);
+  });
+});
+
+test('a test command that cannot run on the merge stops the job at command_unavailable, and the message says where it ran', TIMEOUT, async () => {
+  const w = await world('command-cannot-run-merged', overlay(...testBinding('merged: "true"')), { test_command: 'exit 126' }, [held('one')]);
+  let target = '';
+  await serving(w, async (served) => {
+    await claimed(w, served, async () => (target = await moveMain(w.repo)));
+    const { error } = await waitFor(served, T, 'needs_human', 1);
+    assert.deepEqual(error, {
+      code: 'command_unavailable',
+      message: `the command could not be executed (exit 126).\nThe workspace's test command \`exit 126\` could not run on iteration 1. It ran on the change merged into origin/main (${target.slice(0, 12)}), in a new worktree: the command must install or link what it needs there. Fix it on this machine and run sf retry.`,
+    });
+  });
 });
 
 test('the E2E comparison\'s run at the target gets the frozen limit from its own start; the Retry\'s run has it too', TIMEOUT, async () => {
@@ -340,7 +372,9 @@ test('the e2e ports are the registry\'s: a matching declaration is probed there,
     // Nothing listens on the registered port now: its probe says so.
     await registered.close();
     const match = await run('command-ports-same', registered.port);
-    assert.deepEqual([match.code, match.message.split('\n')[0]], ['e2e_unavailable', `nothing answers on 127.0.0.1:${registered.port}.`]);
+    assert.deepEqual([match.code, match.message], [
+      'e2e_unavailable', `nothing answers on 127.0.0.1:${registered.port}.\nThe workspace's e2e command \`echo ran\` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.`,
+    ]);
     assert.deepEqual([(await ofType(match.w, 'e2e_started')).map((event) => event.ports), other.seen()], [[[registered.port]], 0]);
   } finally {
     await Promise.all([registered.close(), other.close()]);
@@ -373,7 +407,7 @@ interface Launch {
   ports?: number[];
 }
 // skipped: why the run did not go to GitHub, for each tests_github_skipped event.
-interface Launched { record: TestsRecord; limit: number | undefined; skipped: unknown[]; lane: boolean; registryReads: number; stop: string | undefined; fixed: boolean; logged: string[] }
+interface Launched { record: TestsRecord; limit: number | undefined; skipped: unknown[]; lane: boolean; registryReads: number; stop: string | undefined; message: string | undefined; fixed: boolean; logged: string[] }
 
 // One launch of a command, by the real step on Core's job store: a job of a workflow with
 // two steps of the handler, the first with a limit no case expects, the cursor on the second.
@@ -448,8 +482,8 @@ async function launch(given: Launch): Promise<Launched> {
     if (given.snapshot !== undefined) {
       await writeFile(join(dir, SNAPSHOT_FILE), given.snapshot);
     }
-    let ended!: (end: { stop?: string; fixed?: true }) => void;
-    const end = new Promise<{ stop?: string; fixed?: true }>((done) => (ended = done));
+    let ended!: (end: { stop?: string; message?: string; fixed?: true }) => void;
+    const end = new Promise<{ stop?: string; message?: string; fixed?: true }>((done) => (ended = done));
     const meta = { iteration: 1, base_commit: 'b'.repeat(40), changed_files: [] } as unknown as IterationMeta;
     const jobs = new Proxy(core.jobs, {
       get: (target, key) => {
@@ -461,7 +495,7 @@ async function launch(given: Launch): Promise<Launched> {
       jobs, job: (w: string, t: string) => core.job(w, t),
       transition: async (current: Job, to: Job['state'], action: string, error?: { code: string; message: string }, ...rest: unknown[]) => {
         const next = await (core.transition as (...args: unknown[]) => Promise<Job>)(current, to, action, error, ...rest);
-        ended(error === undefined ? {} : { stop: error.code });
+        ended(error === undefined ? {} : { stop: error.code, message: error.message });
         return next;
       },
     };
@@ -479,11 +513,11 @@ async function launch(given: Launch): Promise<Launched> {
     } else {
       new E2eStep(ports).start(job, workspace, { command, ports: e2ePorts }, context);
     }
-    const { stop: code, fixed } = await end;
+    const { stop: code, message, fixed } = await end;
     const events = (await readFile(core.jobs.eventsPath('app', T), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
     return {
       record: (await core.jobs.readTests('app', T, 1, kind))!, limit: events.find((event) => event.type === 'e2e_started')?.timeout_ms as number | undefined,
-      skipped: events.filter((event) => event.type === 'tests_github_skipped').map((event) => event.reason), lane: await exists(join(stateDir, TEST_LANE_FILE)), registryReads, stop: code, fixed: fixed === true, logged: logged.filter((line) => line.includes('settings in the workflow')),
+      skipped: events.filter((event) => event.type === 'tests_github_skipped').map((event) => event.reason), lane: await exists(join(stateDir, TEST_LANE_FILE)), registryReads, stop: code, message, fixed: fixed === true, logged: logged.filter((line) => line.includes('settings in the workflow')),
     };
   } finally {
     console.error = log;
@@ -525,6 +559,22 @@ test('run_on: github goes to GitHub, and without an origin the tests run here an
   assert.deepEqual(github.skipped, ['the origin URL of the checkout names no GitHub or GitLab repository']);
   for (const [runOn, logged] of [['here', []], [undefined, []], ['GitHub', [unusable('tests', 'settings.run_on')]]] as const) {
     assert.deepEqual((await stopsShort(String(runOn), { kind: 'tests', setting: LONG, own: SHORT, runOn }, [...logged])).skipped, [], String(runOn));
+  }
+});
+
+test('a command that cannot run: a run pinned to classic, whose commands still run guarded, stops at command_unavailable without the Accept, as the workflow engine\'s; a classic claim keeps its stop and its text', TIMEOUT, async () => {
+  const sentence = {
+    tests: ["The workspace's test command `exit 127` could not run on iteration 1. Fix it on this machine and run sf retry", ', or accept the iteration without tests (sf accept)'],
+    e2e: ["The workspace's e2e command `exit 127` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry", ', or accept the iteration without e2e specs (sf accept)'],
+  } as const;
+  for (const kind of ['tests', 'e2e'] as const) {
+    const [text, accept] = sentence[kind];
+    for (const pinned of [{}, { pinned: 'job and checkpoint' }] as const) {
+      const ran = await launch({ kind, setting: LONG, command: 'exit 127', ...pinned });
+      assert.deepEqual([ran.stop, ran.message], ['command_unavailable', `${NOT_FOUND}\n${text}.`], `${kind} ${JSON.stringify(pinned)}`);
+    }
+    const classic = await launch({ kind, setting: LONG, command: 'exit 127', classic: 'claim' });
+    assert.deepEqual([classic.stop, classic.message], [`${kind}_unavailable`, `${NOT_FOUND}\n${text}${accept}.`], kind);
   }
 });
 

@@ -4279,7 +4279,11 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      so the command can pick the specs to run. A line of its output that begins with
      `E2E-FAILED: ` names a failing test (at most 50 are kept). Exit 0 passes; exit 126 or 127
      says the command cannot run (`unavailable`, never a Fix); any other exit, or the timeout,
-     fails.
+     fails. With exit 126 or 127 the last line that begins with `E2E-CANNOT-RUN: ` gives the
+     reason in the command's own words (at most 200 characters; the exit follows in brackets), for
+     example `E2E-CANNOT-RUN: the dependencies are not installed`. Without one the reason is that
+     the command was not found or could not be executed. With another exit the line means nothing,
+     and no other output goes into a reason, because a stop's text also goes out in a notification.
    - **The record and the Stream.** Each run writes `e2e-<N>.json` (the test record's fields,
      `ports` and `failed_tests`) and the event `e2e`, and a run that got the e2e lock writes the
      event `e2e_started` at the grant first (one that could not run before it, as when the lock or
@@ -4477,9 +4481,10 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `guard_terms_invalid` | `guard-terms.txt` could not be read or has an invalid line (its number in the message) |
    | `guard_failed` | a scan of the guard failed: a Git command, a diff over 16 MiB, or an environment or token file that could not be read for the secret check; at the push of a workspace with `"guard": true`, also LFS files in the pushed range (the guard cannot read their content; section Approve) |
    | `tests_failed` | the workspace's tests still failed after `TEST_FIX_ROUNDS` (2) Tests Fixes (SF-128): the command and the exit code (or the timeout) in the message; Accept, or `sf say` |
-   | `tests_unavailable` | the workspace's tests could not run (SF-128): bwrap missing, the sandbox did not start, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept, or `sf say` |
+   | `tests_unavailable` | the workspace's tests could not run (SF-128): bwrap missing, the sandbox did not start, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept (on the classic engine only), or `sf say` |
    | `e2e_failed` | the workspace's e2e specs still failed after `E2E_FIX_ROUNDS` (2) E2E Fixes (SF-326): the command and the exit code (or the timeout) in the message; Accept, or `sf say` |
-   | `e2e_unavailable` | the workspace's e2e specs could not run (SF-326): a listed port that did not answer before the run or stopped answering in a failed run, the e2e lock or the sandbox that failed, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept, or `sf say` |
+   | `e2e_unavailable` | the workspace's e2e specs could not run (SF-326): a listed port that did not answer before the run or stopped answering in a failed run, the e2e lock or the sandbox that failed, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept (on the classic engine only), or `sf say` |
+   | `command_unavailable` | a job claimed on the workflow engine: the test command, the e2e command or the paired screenshots' command started in its sandbox but could not run (exit 126 or 127), or a listed port stopped answering in a failed e2e run; the reason is the message's first line, and at the test and e2e commands the second names the command and the iteration; Retry only |
 
    A failed MR text turn keeps its own code (for example `turn_failed` or `sandbox_unavailable`).
    Fix with `sf say` (its iteration is reviewed again, and a clean verdict prepares again) or by
@@ -5804,6 +5809,7 @@ words of each row, keyed by `stop_code`:
 | `tests_unavailable` | error | Tests could not run | Retry (Decide after a conflict turn) |
 | `e2e_failed` | decision | E2E specs keep failing | Decide |
 | `e2e_unavailable` | error | E2E specs could not run | Retry (Decide after a conflict turn) |
+| `command_unavailable` | error | A command could not run | Retry |
 | `max_turns` | decision | Turn limit reached | Tell it to go on |
 | `gate_failed` | error | Codex gate gave no verdict | Decide |
 | `review_failed` | error | Claude review could not run | Retry review |
@@ -7630,7 +7636,8 @@ invalid) are the ports of the host's `127.0.0.1` that run may reach, for example
 `"e2e_ports": [8080, 4200]`; without it the run reaches no port. The command gets
 `E2E_CHANGED_FILES` (a file of the changed paths, one per line) and `E2E_BASE_COMMIT`, names its
 failing tests on lines that begin with `E2E-FAILED: ` (at most 50 are kept), and says with exit 126
-or 127 that it cannot run (`e2e_unavailable`, never a Fix). Edit the file to set both
+or 127 that it cannot run (`e2e_unavailable`, on the workflow engine `command_unavailable`, never a
+Fix), and why on a line that begins with `E2E-CANNOT-RUN: `. Edit the file to set both
 (`sf workspace add` and the dashboard's form do not show them; the Edit keeps them); they are read
 at each preparation. The optional `auto_queue` (SF-234: `true` or `false`, absent is
 `false`, any other value makes the file invalid) puts a ticket whose plan is ready into the run

@@ -5,7 +5,12 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-23, the design proof of a delivery ("A design claim delivers only the tree its
+Last checked: 2026-12-25, a workspace's message after the merge ("A workspace's message after the merge
+goes only to the address in `auth.env`" below), by `landing-messages.test.ts` with stand-in requests: for
+an address with a secret in its path, in its query, in its user and password, and for a value that is no
+address, each kind of failure leaves neither it nor a part of eight or more characters in the log, the
+record or the notification.
+Before it: 2026-12-23, the design proof of a delivery ("A design claim delivers only the tree its
 design review passed" below), by `workflow-principles.test.ts`, `workflow-design-commit.test.ts` and
 `workflow-design-pickup.test.ts` with stand-in agents, through a job's runner:
 routes that could skip the review, or that place it where no run starts it, refused at the
@@ -626,6 +631,23 @@ refused), and the factory's test command passed in a sandbox without network on 
   - Every file is scanned as text, whatever its attributes or bytes (a `-diff` or `binary`
     attribute, a NUL byte), and a workspace with `"guard": true` pushes no LFS files, whose content
     the guard cannot read.
+- **A workspace's message after the merge goes only to the address in `auth.env`.**
+  - What goes out is one `POST` with the text of the message, in which the ticket, the Task's title and
+    the pull request's link are filled in. It goes to an `https` address only, and no redirect is
+    followed. A user and a password in the address go along as the request's credential.
+  - Whoever may edit the workspace's own settings file chooses the text and the name of the address. Only
+    `auth.env` gives the address itself. The file that all workspaces share cannot hold a message, and no
+    Task can change one.
+  - A `<`, `>` or `&` in the title or the link is escaped, so a title cannot become a link or call people
+    in the chat.
+  - No log, record, notification or page holds the address. Of a failure you are told a fixed sentence, an
+    error code, or a short answer of the receiver. In that answer the address, its user and password, its
+    path, its query and every part of these with eight or more characters are masked, as `auth.env` writes
+    them and percent-encoded or decoded. An error code that repeats one of them is left out. The name of
+    the host alone, and a shorter part, are not masked.
+  - No agent sees the address: a job's sessions cannot read `auth.env`, and no session is given the
+    variable. The guard keeps it out of commits, as it does the value of every name that ends in `_SECRET`, when it
+    has twelve characters or more.
 - **Skill sources are pinned and read offline.**
   - `sf workflow skill-sources` reads each source only from its local bare mirror in the settings
     folder (`skill-repositories/<id>`); it never fetches. Git runs without the system, global or

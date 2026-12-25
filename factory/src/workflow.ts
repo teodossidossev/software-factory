@@ -16,7 +16,8 @@
 // installed or a step that takes none; the template's own is not (src/workflow-graph.ts's ByPerson).
 //
 // The shared file is an overlay with less to set: limits.calibrated_budget and steps.<id>.preview are
-// each workspace's own to turn on, and it extends a template. The workspace's file is merged over it
+// each workspace's own to turn on, a message after the merge is each workspace's own to send, and it
+// extends a template. The workspace's file is merged over it
 // by the same rules, the steps the shared file inserted counting as the template's (but for the
 // preview, the template's handover step's alone).
 //
@@ -26,7 +27,8 @@
 // to null), and its preview only on the template's builtin handover step, as the template declares
 // it before the overlay changes anything; each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
-// once by the inserts anchored on it; planning.rules_max_bytes sets the budget of rule files on the
+// once by the inserts anchored on it, but a message after: merge goes to the template's landing, in the
+// file's order (insertPlace); planning.rules_max_bytes sets the budget of rule files on the
 // template's planning; planning.task_check sets the plan check's policy on the
 // template's task_check planning stage, field by field (a provider's model, effort and skills each,
 // and Claude's max_turns),
@@ -49,9 +51,9 @@ import { FactoryError } from './errors.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblem, runOnProblems, skillProblems } from './workflow-graph.js';
+import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, insertPlace, messageFieldProblem, messageProblems, modelProblems, ownStep, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblem, runOnProblems, sharedInsertProblems, skillProblems } from './workflow-graph.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, MESSAGE_HANDLER, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
   templateSchema,
 } from './workflow-schema.js';
@@ -262,7 +264,7 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 // policy allowed on the task_check planning stage), then the references and the graph (a literal
 // model only on an agent step, a person's skills only on a Claude or Codex one, each installed when registered
 // is given, the planning stages' too: planningSkillProblems; byPerson: which lists are a person's, all without it), the steps' hooks (hookProblems: registered, on no human step and no builtin commit,
-// handover or push), a workspace's own step (ownStepProblems) and the decision bindings against the registry (src/workflow-decision-policy.ts);
+// handover or push), a workspace's own step (ownStepProblems), its messages after the merge (messageProblems) and the decision bindings against the registry (src/workflow-decision-policy.ts);
 // cite turns the problems into the error thrown. The one validator of checkEffective and validateEffectiveWorkflow.
 // legacy: a pinless snapshot's workflow, its skills under the rules it was written with (legacyEffectiveWorkflowSchema).
 // launches: the models, the skills and the run_on no launch can apply (modelProblems, skillProblems, runOnProblems), of a loaded layer only: a snapshot's launch uses its setting.
@@ -271,7 +273,7 @@ function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowEr
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data, registered, !legacy, byPerson), ...planningSkillProblems(parsed.data, registered, byPerson), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data, registered, !legacy, byPerson), ...planningSkillProblems(parsed.data, registered, byPerson), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...messageProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -432,12 +434,21 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
   const touched = new Set<Node[]>();
   (value.insert_after ?? []).forEach((insert, index) => {
     const anchor = anchors.get(insert.after);
-    if (anchor === undefined) {
+    const place = insertPlace(root, insert, anchor !== undefined || steps.has(insert.after) || groups.has(insert.after));
+    if (typeof place === 'object' || (place === 'job' && anchor === undefined)) {
       const message = steps.has(insert.after) ? 'Inserts go after a step of a sequential group.' : groups.has(insert.after) ? 'Inserts go after a step, not a group.' : 'Unknown step.';
-      problems.push(diagnostic({ source: overlay, path: ['insert_after', index, 'after'] }, message));
+      const refused = typeof place === 'object' ? place : { path: ['after'], message };
+      problems.push(diagnostic({ source: overlay, path: ['insert_after', index, ...refused.path] }, refused.message));
       return;
     }
     const step = adopt(insert.step, { source: overlay, path: ['insert_after', index, 'step'] }, provenance) as unknown as Step;
+    if (anchor === undefined) { // a message after the merge (insertPlace)
+      if (root.landing!.steps === undefined) {
+        record(root.landing!, 'steps', [], ['insert_after']);
+      }
+      root.landing!.steps!.push(step);
+      return;
+    }
     following.set(anchor.step, [...(following.get(anchor.step) ?? []), step]);
     if (!anchors.has(step.id)) {
       anchors.set(step.id, { step, siblings: anchor.siblings });
@@ -512,23 +523,27 @@ const templateOnly = (who: string) => (problem: Problem): Problem => {
   return TEMPLATE_ONLY_FIELDS.includes(field) ? { path: problem.path, message: `Template-only: ${who} cannot set ${field}.` } : problem;
 };
 
-// The schema's problem with an action's run_on (no text, or an empty one) in the setting's own words
-// (runOnProblem); any other problem as it is. root: the value checked.
-function runOnWorded(problem: Problem, root: unknown): Problem {
+// The schema's problem in the words of what it is about: an action's run_on (no text, or an empty one:
+// runOnProblem), or a field of a message under insert_after (messageFieldProblem; an action that no settings file
+// binds counts by its name, which is its handler's in classic.yaml); any other as it is. root: the value checked; shared: the shared file's under it.
+function ownWorded(problem: Problem, root: unknown, shared: unknown): Problem {
   const [bindings, actions, name, settings, field] = problem.path;
+  const action = bindings === 'insert_after' && name === 'step' && settings !== undefined ? valueAt(root, [...problem.path.slice(0, 3), 'action']) : undefined;
+  if (typeof action === 'string' && ([root, shared].map((file) => valueAt(file, ['bindings', 'actions', action, 'handler'])).find((handler) => handler !== undefined) ?? action) === MESSAGE_HANDLER) {
+    return messageFieldProblem(problem, problem.path.slice(0, 4));
+  }
   return problem.path.length === 5 && bindings === 'bindings' && actions === 'actions' && settings === 'settings' && field === 'run_on'
     ? runOnProblem(name!, valueAt(root, ['bindings', 'actions', name!, 'handler']), valueAt(root, problem.path)) ?? problem : problem;
 }
 
 // A source's value checked by a schema; the parsed value or the diagnostics in that file, in the
-// file's order, each problem worded by word first (an overlay's: templateOnly), an action's run_on in
-// its own words. refused: fields the file may not set, whatever their value, each reported once in its
-// own words.
-function checkInput<T>(source: Source, schema: z.ZodType<T>, word: (problem: Problem) => Problem = (problem) => problem, refused: readonly Problem[] = []): T {
+// file's order, each problem worded by word first (an overlay's: templateOnly), then by ownWorded. refused: fields the file may not set, whatever their value, each reported once in its
+// own words. shared: the shared file's value under a workspace's own.
+function checkInput<T>(source: Source, schema: z.ZodType<T>, word: (problem: Problem) => Problem = (problem) => problem, refused: readonly Problem[] = [], shared?: unknown): T {
   const parsed = schema.safeParse(source.value);
   if (!parsed.success || refused.length > 0) {
     const inRefused = ({ path }: Problem): boolean => refused.some((field) => field.path.every((key, index) => path[index] === key));
-    const problems = [...refused, ...issueProblems(parsed.error?.issues ?? [], source.value, []).filter((problem) => !inRefused(problem)).map((problem) => runOnWorded(word(problem), source.value))];
+    const problems = [...refused, ...issueProblems(parsed.error?.issues ?? [], source.value, []).filter((problem) => !inRefused(problem)).map((problem) => ownWorded(word(problem), source.value, shared))];
     const diagnostics = problems.map((problem) => diagnostic({ source, path: problem.path }, problem.message));
     throw new WorkflowError(diagnostics.sort((a, b) => (a.line ?? 0) - (b.line ?? 0) || (a.column ?? 0) - (b.column ?? 0)));
   }
@@ -537,13 +552,14 @@ function checkInput<T>(source: Source, schema: z.ZodType<T>, word: (problem: Pro
 
 type Overlay = z.output<typeof overlaySchema>;
 
-// The workspace's own file checked: an overlay's shape.
-const checkOverlay = (source: Source): Overlay => checkInput(source, overlaySchema, templateOnly('a workspace overlay'));
+// The workspace's own file checked: an overlay's shape. shared: the shared file that it is merged over.
+const checkOverlay = (source: Source, shared: Source | undefined): Overlay => checkInput(source, overlaySchema, templateOnly('a workspace overlay'), [], shared?.value);
 
 // The shared settings file checked: an overlay's shape without the fields each workspace turns on
 // itself (the budget fuse's switch, a step's preview and an action's run_on), extending a template.
 // The message on run_on names no action: the page shows it, and never repeats a key of this file.
-function checkShared(source: Source): Overlay {
+// template: given, the file's inserts are checked against it (sharedInsertProblems).
+function checkShared(source: Source, template?: Template): Overlay {
   const keysOf = (path: Path): string[] => {
     const value = valueAt(source.value, path);
     return isMapping(value) ? Object.keys(value) : [];
@@ -558,6 +574,10 @@ function checkShared(source: Source): Overlay {
   const value = checkInput(source, overlaySchema, templateOnly('the shared settings file'), own.map((path) => ({ path, message: `Set per workspace: the shared settings file cannot set ${path.at(-1) === 'run_on' ? 'run_on' : path.join('.')}.` })));
   if (value.extends === SHARED_BASE) {
     throw new WorkflowError([diagnostic({ source, path: ['extends'] }, 'The shared settings file must extend a template.')]);
+  }
+  const outside = template === undefined ? [] : sharedInsertProblems(template, value.insert_after ?? [], value.bindings?.actions);
+  if (outside.length > 0) {
+    throw new WorkflowError(outside.map(({ path, message }) => diagnostic({ source, path }, message)));
   }
   return value;
 }
@@ -615,8 +635,8 @@ function build(templateId: string, templateText: string, { shared, overlay }: Ov
   const taskSource = task === undefined || task.overrides.length === 0 ? undefined : { label: task.label, doc: undefined, lines: undefined, value: undefined, overrides: task.overrides };
   const sources: Sources = { template, shared, overlay, task: taskSource, registered };
   let last = compose(sources, 'template');
-  const common = shared === undefined ? undefined : checkShared(shared);
-  const own = overlay === undefined ? undefined : checkOverlay(overlay);
+  const common = shared === undefined ? undefined : checkShared(shared, last.workflow);
+  const own = overlay === undefined ? undefined : checkOverlay(overlay, shared);
   if (overlay !== undefined && own!.extends !== (shared === undefined ? templateId : SHARED_BASE)) {
     throw new WorkflowError([diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')]);
   }
@@ -730,8 +750,8 @@ export async function loadWorkflow(workspace: string | undefined, configRoot: st
   }
   const text = workspace === undefined ? undefined : supplied?.text ?? await readOverlay(configRoot, workspace);
   const overlay = text === undefined ? undefined : parseSource(settingsLabel(workspace!), text);
-  const base = overlay === undefined ? undefined : checkOverlay(overlay).extends;
-  const shared = base === undefined || base === SHARED_BASE ? await readShared(configRoot, supplied?.shared) : undefined;
+  const shared = overlay === undefined || valueAt(overlay.value, ['extends']) === SHARED_BASE ? await readShared(configRoot, supplied?.shared) : undefined;
+  const base = overlay === undefined ? undefined : checkOverlay(overlay, shared).extends;
   if (base === SHARED_BASE && shared === undefined) {
     throw new WorkflowError([diagnostic({ source: overlay!, path: ['extends'] }, `The shared settings file ${SHARED_LABEL} does not exist.`)]);
   }
@@ -758,7 +778,7 @@ export async function loadWorkflow(workspace: string | undefined, configRoot: st
 }
 
 // The workflow as YAML: two-space indents, no line wrapping, mapping keys sorted, except that
-// planning, the stages before the job, comes right before flow. The approval stage states its
+// planning, the stages before the job, comes right before flow and landing, those after it, right after. The approval stage states its
 // effective mode (approvalMode) and the request stage its plan source (planningSource), defaults included.
 export function workflowYaml(workflow: Template): string {
   const effective = (stage: NonNullable<Template['planning']>['stages'][number]): typeof stage => (stage.id === APPROVAL_STAGE ? { ...stage, mode: approvalMode(workflow) }
@@ -767,12 +787,10 @@ export function workflowYaml(workflow: Template): string {
   const doc = new Document(planning === undefined ? workflow : { ...workflow, planning }, { sortMapEntries: true });
   const root = doc.contents;
   if (isMap(root)) {
-    const keyOf = (pair: (typeof root.items)[number]): unknown => (isScalar(pair.key) ? pair.key.value : pair.key);
-    const planning = root.items.findIndex((pair) => keyOf(pair) === 'planning');
-    if (planning >= 0) {
-      const [pair] = root.items.splice(planning, 1);
-      const flow = root.items.findIndex((item) => keyOf(item) === 'flow');
-      root.items.splice(flow < 0 ? root.items.length : flow, 0, pair!);
+    const at = (key: string): number => root.items.findIndex((pair) => isScalar(pair.key) && pair.key.value === key);
+    for (const [key, offset] of [['planning', 0], ['landing', 1]] as const) {
+      const [pair] = at(key) < 0 ? [] : root.items.splice(at(key), 1);
+      root.items.splice(at('flow') + offset, 0, ...(pair === undefined ? [] : [pair]));
     }
   }
   return doc.toString({ indent: 2, lineWidth: 0 });

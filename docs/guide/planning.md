@@ -346,8 +346,9 @@ before Save which workspaces a value reaches, and refuses a value that would bre
 
 The page writes `workflows/_shared.yaml` in the settings folder (`~/.config/software-factory`), which
 you can also change by hand with any editor. The file extends a template and takes the fields of a
-workspace's own file, except `limits.calibrated_budget`, a step's `preview` and `run_on` ([the tests on
-GitHub's machines](tests-on-github.md)), which each workspace sets itself:
+workspace's own file, except `limits.calibrated_budget`, a step's `preview`, `run_on` ([the tests on
+GitHub's machines](tests-on-github.md)) and [a message after the merge](#a-message-after-the-merge),
+which each workspace sets itself:
 
 ```yaml
 schema_version: 1
@@ -462,9 +463,57 @@ The step runs only on the workflow engine, and not while the reviews are off (`S
 comes in addition to the reviews and replaces none of them. If it fails, the job stops at
 `review_failed` ([When a job stops](when-a-job-stops.md#errors-of-the-reviewers)).
 
-Not possible yet: a step at another place or a second one (name both skills in one step instead), a step
-that changes the code, Codex as the reader, and a step that asks you what to do with its comments.
-A file that asks for one is refused when it is checked, and the message says what to write instead.
+Not possible yet: a step with the action `skill` at another place or a second one (name both skills in one
+step instead), one that changes the code, Codex as the reader, one that asks you what to do with its
+comments, and another step after the job than the message below. A file that asks for one is refused when
+it is checked, and the message says what to write instead.
+
+#### A message after the merge
+
+A workspace can tell a chat of every change that is merged. Add the message to the workspace's own file;
+the shared file cannot hold one:
+
+```yaml
+schema_version: 1
+extends: shared
+insert_after:
+  - after: merge
+    step:
+      id: tell_team
+      executor: builtin
+      action: message
+      to: SF_TEAM_SECRET
+      text: "{ticket} is merged: {title} {link}"
+```
+
+The address stands only in `auth.env`, under the name that `to` gives:
+
+```sh
+SF_TEAM_SECRET=https://…
+```
+
+It is the `https` address that a chat such as Slack gives for incoming messages. Choose any name that
+begins with `SF_` and ends with `_SECRET`, in capital letters, digits and `_`. The line counts at once,
+without a restart. While it is missing, `sf workflow validate` and the Stream of each new job warn you.
+
+`text` has 1 to 2,000 characters. The factory replaces three words in it: `{ticket}`, `{title}` (the
+Task's) and `{link}` (the pull request's address; nothing when it knows none). Give each message an `id`
+of its own to send several; they go out in the file's order.
+
+A message goes out when the merged job goes to the archive, on both engines:
+
+- At once after an automatic landing and after **Merged — archive**.
+- At most ten minutes after any other merge, with the **Merge** button or at your Git host, because the
+  factory looks for merged jobs every ten minutes. After a squash merge without a token for the Git host
+  it finds the merge only when the commit names the ticket and changes a file of the job; otherwise
+  choose **Merged — archive**.
+- Not after an Archive, a Restart or a Reset without a merge, and not for what was in the archive before
+  you added the message.
+
+A message that does not get through is tried again after five minutes and once more fifteen minutes later.
+Then you get a notification with the reason, as the workspace's `notify` setting has it. A message holds
+nothing: the job is in the archive either way. In rare cases one arrives twice, for example when the chat
+took it but did not answer within ten seconds.
 
 ## 4. Writing the Task file by hand
 

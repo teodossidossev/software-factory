@@ -49,8 +49,9 @@ const distinct = (values: readonly unknown[]): boolean => new Set(values).size =
 
 // The JSON Schema's metadata, the only registry workflowJsonSchema reads: an id names a shared
 // definition ($defs, the recursive parts); uniqueItems marks a list that refuses repeats and
-// minProperties an object that refuses to be empty; default names what an absent value means.
-const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1; default?: number }>();
+// minProperties an object that refuses to be empty; default names what an absent value means; type
+// names the type of a value that src/workflow-graph.ts checks alone (messageText).
+const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1; default?: number; type?: 'string' }>();
 
 // A result's blocking severities, worst first: a findings result with neither counts as a pass.
 export const BLOCKING_SEVERITIES = ['blocker', 'major'] as const;
@@ -84,6 +85,14 @@ export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'cod
 // Where the change comments of a workspace's own step lead: a Fix before the reviews (what an absent
 // field means too), or nowhere, as comments on the job's page.
 export const OWN_STEP_FINDINGS = ['fix', 'comments'] as const;
+
+// The action handler of a workspace's message after the merge (src/landing-messages.ts), and the stage
+// of landing that it stands after.
+export const MESSAGE_HANDLER = 'message';
+export const MERGE_STAGE = 'merge';
+// A message's to and text, of any type here: src/workflow-graph.ts's messageProblems refuses a value
+// that is no text in the words of its field.
+const messageText = z.unknown().register(definitions, { type: 'string' }).optional();
 
 // A list of skills, a step's or a planning agent's: the names of installed skills, each once. Absent,
 // the step has none, but for last_review, which then follows the workspace's last_review_skill; empty,
@@ -166,6 +175,9 @@ const stepSchema =z.strictObject({
   ports: stepFields.ports.optional(),
   hooks: stepFields.hooks.optional(),
   findings: stepFields.findings.optional(),
+  // Of a message after the merge alone: the name of its address in auth.env, and its text.
+  to: messageText,
+  text: messageText,
 });
 
 // An effective step: a template's, with the preview an overlay may merge onto the builtin handover.
@@ -541,8 +553,15 @@ export type Planning = z.output<typeof effectivePlanningSchema>;
 // The fields only a template may hold, by their path; an overlay's are refused as template-only
 // (src/workflow.ts): planning's own fields, beside the budget of rule files, the plan check's policy,
 // the plan revision's patch, the plan approval's mode, the plan source and the planner's skills an
-// overlay may set.
-export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning.note', 'planning.stages'];
+// overlay may set; and landing whole.
+export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning.note', 'planning.stages', 'landing'];
+
+// Landing: the stages after the job, described and never run, as planning's (stageSchema): the
+// factory's own services run them, the job snapshot leaves them out and an overlay cannot set them. In
+// the effective workflow, steps is the workspace's messages after the merge, as its file's insert_after
+// writes them, in the file's order.
+const landingSchema = planningOf(stageSchema);
+const effectiveLandingSchema = landingSchema.safeExtend({ steps: z.array(stepSchema).optional() });
 
 export const templateSchema = z.strictObject({
   schema_version: z.literal(1),
@@ -552,6 +571,7 @@ export const templateSchema = z.strictObject({
   limits,
   planning: planningOf(templateStageSchema).optional(),
   flow: groupSchema,
+  landing: landingSchema.optional(),
   transitions: z.array(transition).optional(),
 });
 
@@ -604,8 +624,9 @@ export const overlaySchema = z.strictObject({
 // the plan check's policy on the task_check planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
 // approval's mode on the approval stage alone, the plan source on the request stage alone and the
 // planner's skills on the planner_session stage alone; a preview on a builtin handover step alone
-// (previewProblems); and the settings files' reviews section, absent when none of them says anything.
-const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: effectivePlanningSchema.optional(), flow, reviews: reviews.optional() }).superRefine((value, context) => {
+// (previewProblems); a workspace's messages in landing.steps; and the settings files' reviews section,
+// absent when none of them says anything.
+const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: effectivePlanningSchema.optional(), flow, landing: effectiveLandingSchema.optional(), reviews: reviews.optional() }).superRefine((value, context) => {
   for (const problem of previewProblems(value)) {
     context.addIssue({ code: 'custom', ...problem });
   }

@@ -3,7 +3,7 @@
 // checks of each layer with the file and field each refusal names, where a value comes from (setIn),
 // the order of a claim's limits, the reviews section with the frozen Claude review it leads to, and the shared file through every reader of a workspace's workflow:
 // the plan check, the plan revision, the approval, the plan source, the editor's Preview and
-// sf workflow validate. Last, a real claim that freezes the shared file's values while the file
+// sf workflow validate; and that a message after the merge stands in a workspace's own file alone. Last, a real claim that freezes the shared file's values while the file
 // changes for the next one.
 import assert from 'node:assert/strict';
 import { chmod, link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -246,6 +246,34 @@ test('what the shared file cannot set: the template-only fields, the budget fuse
   // Only the template's own handover step takes one, not a step the shared file inserted.
   const second = file('shared', 'steps:', '  second: {preview: {command: dev, port: 4000}}');
   assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(shared, second))), [`${at(OWN, second, 'preview')}: steps.second.preview: Only the template's builtin handover step takes a preview.`]);
+});
+
+test('a message after the merge stands only in a workspace\'s own file: the shared file is refused with after: merge and with the action message at any place, at after and without a value, also beside a workspace\'s own file; it cannot set landing; a file over it may hold one', async () => {
+  const NOT_SHARED = 'Set per workspace: a step after the merge sends something outside, so it stands only in a workspace\'s own file.';
+  const insert = (base: string, after: string, step: string, ...more: string[]): string => file(base, 'insert_after:', `  - after: ${after}`, `    step: {id: tell_team, executor: builtin, ${step}}`, ...more);
+  const MESSAGE = 'action: message, to: SF_TEAM_SECRET, text: "{ticket} is merged"';
+  const notice = 'bindings: {actions: {notice: {executor: builtin, handler: message}}}';
+  for (const shared of [
+    insert('classic', 'merge', MESSAGE), insert('classic', 'clean', MESSAGE), insert('classic', 'archive', MESSAGE), insert('classic', 'nowhere', MESSAGE),
+    // Another action after the merge, the action under another name, and a message whose own fields are wrong too.
+    insert('classic', 'merge', 'action: clean'), insert('classic', 'clean', 'action: notice, to: SF_TEAM_SECRET, text: x', notice), insert('classic', 'merge', 'action: message, to: SENTINEL'),
+  ]) {
+    for (const own of [undefined, file('shared')]) {
+      assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(shared, own))), [`${at(SHARED, shared, 'after: ')}: insert_after.0.after: ${NOT_SHARED}`], shared);
+    }
+  }
+  const landing = file('classic', 'landing: {note: SENTINEL}');
+  assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(landing))), [`${at(SHARED, landing, 'landing')}: landing: Template-only: the shared settings file cannot set landing.`]);
+  // The workspace's own file over it, also with the shared file's name for the action.
+  for (const [shared, own] of [[file('classic'), insert('shared', 'merge', MESSAGE)], [file('classic', notice), insert('shared', 'merge', 'action: notice, to: SF_TEAM_SECRET, text: x')]] as const) {
+    const { workflow } = await loadWorkflow('app', await settings(shared, own));
+    assert.deepEqual([workflow.landing!.steps!.map(({ id }) => id), place(workflow.flow).some(({ node }) => node.id === 'tell_team')], [['tell_team'], false]);
+  }
+  // Under the shared file's name for the action too, a field at fault is refused in the message's own words.
+  for (const [wrong, message] of [['executor: 5', 'The factory sends the message itself: write executor: builtin.'], ['color: red', 'A step with the action message takes only id, executor, action, to and text: remove it here.']] as const) {
+    const own = file('shared', 'insert_after:', '  - after: merge', `    step: {id: tell_team, action: notice, to: SF_TEAM_SECRET, text: x, ${wrong}${wrong.startsWith('executor') ? '' : ', executor: builtin'}}`);
+    assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(file('classic', notice), own))), [`${at(OWN, own, wrong)}: insert_after.0.step.${wrong.split(':')[0]!}: ${message}`]);
+  }
 });
 
 test('the shared file is read as a regular file with one link: a link, a folder, a hard link, an unreadable or a malformed file is refused, never taken as absent', async () => {

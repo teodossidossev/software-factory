@@ -435,6 +435,15 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **A cut.** A runner that ends on the way leaves a Retry at worst, never a Restart: Commit begins again, or the saved Fix goes on. A message works as well, except while the Fix's entry into the workflow is staged and not applied.
 > - **What stays.** The classic engine and the runs pinned to it, a part's move onto its base, and the recovery of an automatic landing. A job that is inside the old turn when the version changes still ends in it; no new job enters it, and its code goes next.
 
+> Amendment 2026-12-25: The stages after the job, and a workspace's message after the merge (SF-573).
+>
+> - **What `landing` is.** The template describes the three stages that follow a job, merge check, merge and archive, in the shape of `planning`: in words, with the code that reads each setting and writes each record. No settings file sets it, and a job's snapshot leaves it out.
+> - **The engine runs neither side.** The planning before the start and the stages after the job stay services of `sf serve`. The engine runs a job from its start to its delivery and knows nothing of either.
+> - **What may stand after the merge.** A message alone: a step with the action `message`, inserted with `after: merge`. It has a name for its address and a text, and nothing else. It stands beside the stages and not among the job's steps, so no Task can change it. Another action there, another stage as its place, and a message inside the job are refused at their field.
+> - **Who gives it.** A message sends something outside, so whoever may edit the workspace's own file gives it, as for the tests on GitHub's machines. The shared file cannot hold one. The file has only the name of the address; `auth.env` has the address.
+> - **When it goes out.** The archive of a merged run stores the finished text in the job's folder before the folder moves, on both engines and however the merge became known. A sender of `sf serve` reads the archive and sends it, at most three times.
+> - **It holds nothing.** The archive does not wait for a message and does not fail because of one. A message that is not sent after the third try is told to the user, once.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

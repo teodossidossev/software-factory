@@ -65,7 +65,7 @@ import { DEFAULT_ROLES } from '../src/skill-roles.js';
 import { jobSkills, stepLists, turnSkills } from '../src/skills.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { WorkflowError } from '../src/workflow.js';
-import { NO_TEST_COMMAND_WARNING } from '../src/workflow-warnings.js';
+import { NO_TEST_COMMAND_WARNING, noAddressWarning } from '../src/workflow-warnings.js';
 
 const TIMEOUT = { timeout: 90_000 };
 
@@ -757,7 +757,7 @@ async function pinJob(w: World, ticket: string): Promise<void> {
 }
 
 const pinOf = (source: { commit: string; content_sha256: string; skills: Record<string, string> }) => ({ commit: source.commit, content_sha256: source.content_sha256, skills: source.skills });
-type EventLine = { type?: unknown; steps?: unknown; versions?: Record<string, string> };
+type EventLine = { type?: unknown; text?: unknown; steps?: unknown; versions?: Record<string, string> };
 const eventLines = async (world: World, ticket: string): Promise<EventLine[]> => (await readFile(world.jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as EventLine);
 const eventTypes = async (world: World, ticket: string): Promise<string[]> => (await eventLines(world, ticket)).map(({ type }) => String(type));
 
@@ -1215,6 +1215,29 @@ test('a claim with a test command writes no warning, by hand, from the queue and
     assert.deepEqual([await startWarnings(w, 'S-8'), (await eventTypes(w, 'S-8')).filter((type) => type === 'skills')], [[], ['skills']]);
   } finally {
     logged.mock.restore();
+    await shutdown(w);
+  }
+});
+
+test('a claim writes the warning of a message after the merge without an address once, on each engine, after the one of a missing test command; with the address in the environment file it writes none', TIMEOUT, async () => {
+  const w = await world('wf-start-message-warning');
+  try {
+    await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\ninsert_after:\n  - {after: merge, step: {id: tell_team, executor: builtin, action: message, to: SF_TEAM_SECRET, text: "{ticket} is merged"}}\n');
+    const missing = noAddressWarning('tell_team', 'SF_TEAM_SECRET');
+    const texts = async (ticket: string): Promise<unknown[]> => (await startWarnings(w, ticket)).map(({ text }) => text);
+    await putTask(w, 'S-9');
+    await w.execution.start('app', 'S-9');
+    assert.deepEqual([(await w.jobs.read('app', 'S-9'))!.engine, await texts('S-9')], ['classic', [missing]]);
+    await workflowWorkspace(w);
+    await putTask(w, 'S-10');
+    await w.execution.start('app', 'S-10', { queued: true });
+    assert.deepEqual([(await w.jobs.read('app', 'S-10'))!.engine, await texts('S-10')], ['workflow', [NO_TEST_COMMAND_WARNING, missing]]);
+    await writeFile(join(w.env.config, 'auth.env'), 'SF_TEAM_SECRET=https://chat.invalid/services/T0/B0\n', { mode: 0o600 });
+    await putTask(w, 'S-11');
+    await w.execution.start('app', 'S-11');
+    assert.deepEqual(await texts('S-11'), [NO_TEST_COMMAND_WARNING]);
+  } finally {
     await shutdown(w);
   }
 });

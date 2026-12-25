@@ -678,11 +678,11 @@ export async function prepareWorkflowSnapshot(workspace: Workspace, config: Conf
 }
 
 // The file's bytes from the settled workflow, its floor report and gaps, and a workflow claim's
-// resolved limits, whose values replace the workflow's. The template's planning (the stages before the job) is left out before the payload is
-// serialized and hashed: the job never runs it, and a difference in planning alone gives the same
-// bytes and digest.
+// resolved limits, whose values replace the workflow's. The template's planning (the stages before the job) and landing (those
+// after it, with the workspace's messages) are left out before the payload is serialized and hashed: the
+// job never runs them, and a difference in them alone gives the same bytes and digest.
 export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace, limits?: readonly ResolvedLimit[]): Buffer {
-  const { planning: _planning, ...merged } = settled;
+  const { planning: _planning, landing: _landing, ...merged } = settled;
   const workflow: Template = limits === undefined ? merged : { ...merged, limits: { ...merged.limits, ...Object.fromEntries(limits.map(({ field, value }) => [field, value])) } };
   const payload: WorkflowSnapshotV1 = {
     schema_version: 1, template_id: workflow.id, workflow, required_check_ids: requiredChecks(report), floor_gaps: floorGaps, command_fingerprints: fingerprints(workflow, workspace),

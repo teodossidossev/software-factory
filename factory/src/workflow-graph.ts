@@ -2,8 +2,8 @@
 // document the schema accepted: unique IDs, every reference bound (executors, actions, commands,
 // facts, nodes, resumed steps), each step's fields fit for its executor's kind and handler (a literal
 // model only on an agent step, a person's skills only on a Claude or Codex agent step, each installed
-// when the caller gives the installed names: ByPerson), and the flow's graph. Each problem names the
-// document path of the field at fault.
+// when the caller gives the installed names: ByPerson), the flow's graph, and where a workspace's message
+// after the merge stands and what it holds. Each problem names the document path of the field at fault.
 //
 // The graph: nodes are numbered in depth-first child order, each with an entry and an exit (after
 // its whole subtree). A transition whose destination's entry comes after its source's exit is
@@ -17,7 +17,7 @@
 // a sibling branch of a parallel group.
 import { takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, type Node, OWN_STEP_HANDLER, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, MERGE_STAGE, MESSAGE_HANDLER, type Node, OWN_STEP_HANDLER, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
 // A problem at path; alternatives: other paths at fault for the same problem (a duplicate ID's
@@ -656,6 +656,96 @@ function fixProblems(workflow: Template, step: Step, at: (field: string) => Path
     problems.push({ path: [...fix.path, 'when'], message: `When the step ${step.id} asks for no change, the reviews follow, but the step fix could start instead: write when: {fact: fix_due, equals: true}.`, alternatives: [at('action'), at('enabled')] });
   }
   return problems;
+}
+
+// The refusals of a workspace's message after the merge (action handler MESSAGE_HANDLER), by its place
+// and by its field; none quotes a value.
+const AFTER_JOB = 'After the job only a message can stand, right after the merge: write after: merge and action: message.';
+const ONLY_AFTER_MERGE = 'A step with the action message stands only after the merge: add it with insert_after and after: merge.';
+const NOT_SHARED = 'Set per workspace: a step after the merge sends something outside, so it stands only in a workspace\'s own file.';
+const MESSAGE_FIELDS: Readonly<Record<string, string>> = {
+  executor: 'The factory sends the message itself: write executor: builtin.',
+  to: 'to is the name of the line in auth.env that holds the address, never the address itself: SF_, capital letters, digits and _, and _SECRET at the end, for example SF_TEAM_SECRET.',
+  text: 'text is the message, from 1 to 2,000 characters.',
+};
+const OTHER_FIELD = 'A step with the action message takes only id, executor, action, to and text: remove it here.';
+const MESSAGE_WORDS = ['ticket', 'title', 'link'];
+export const MESSAGE_WORD = /\{([\p{L}\p{N}_-]+)\}/gu;
+const MAX_MESSAGE_CHARS = 2000;
+export const ADDRESS_NAME = /^SF_[A-Z0-9_]+_SECRET$/;
+
+type Insert = { after: string; step: Pick<Step, 'id' | 'action'> };
+const isMessage = (bindings: Template['bindings'], { action }: Pick<Step, 'action'>): boolean => handlerIn(bindings.actions, action) === MESSAGE_HANDLER;
+const hasStage = ({ landing }: Pick<Template, 'landing'>, id: string): boolean => landing?.stages.some((stage) => stage.id === id) === true;
+
+// Where an entry of insert_after goes: a message after the stage merge, the job (every entry that is
+// looked up among its steps), or nowhere, with the field of the entry at fault. inJob: the job has a node
+// of the name in after, which then decides. A template without landing knows the job alone.
+export function insertPlace(workflow: Pick<Template, 'landing' | 'bindings'>, { after, step }: Insert, inJob: boolean): 'landing' | 'job' | Problem {
+  const message = isMessage(workflow.bindings, step);
+  const stage = !inJob && hasStage(workflow, after);
+  if (workflow.landing === undefined || (!message && !stage)) {
+    return 'job';
+  }
+  if (!stage) {
+    return { path: ['after'], message: ONLY_AFTER_MERGE };
+  }
+  return after !== MERGE_STAGE ? { path: ['after'], message: AFTER_JOB } : message ? 'landing' : { path: ['step', 'action'], message: AFTER_JOB };
+}
+
+// The entries of the shared settings file's insert_after that only a workspace's own file may hold: a
+// message, wherever it is put, and a step after the stage merge. actions: the file's own bindings.
+export function sharedInsertProblems(template: Template, inserts: readonly Insert[], actions: Template['bindings']['actions']): Problem[] {
+  const bindings = { actions: { ...template.bindings.actions, ...actions } };
+  const job = place(template.flow).map(({ node }) => node.id);
+  return inserts.flatMap((insert, index) => {
+    const named = job.includes(insert.after) || inserts.some((other) => other !== insert && other.step.id === insert.after);
+    const outside = template.landing !== undefined && (isMessage(bindings, insert.step) || (insert.after === MERGE_STAGE && !named && hasStage(template, MERGE_STAGE)));
+    return outside ? [{ path: ['insert_after', index, 'after'], message: NOT_SHARED }] : [];
+  });
+}
+
+// The schema's problem at a field of a message (path: the field's, whatever lies under it), in the
+// message's own words; the ID and the action are the schema's.
+export function messageFieldProblem(problem: Problem, path: Path): Problem {
+  const field = String(path.at(-1));
+  return field === 'id' || field === 'action' ? problem : { path, message: Object.hasOwn(MESSAGE_FIELDS, field) ? MESSAGE_FIELDS[field]! : OTHER_FIELD };
+}
+
+// The problems of the workspace's messages after the merge (landing.steps), each at the field at fault,
+// and of what belongs to a message alone in a step of the job: the action, also of a step that is off, and
+// the fields to and text.
+export function messageProblems(workflow: Template): Problem[] {
+  const { bindings, landing } = workflow;
+  const nodes = place(workflow.flow);
+  const inJob = nodes.flatMap(({ node, path }): Problem[] => (isGroup(node) ? []
+    : isMessage(bindings, node) ? [{ path: [...path, 'action'], message: ONLY_AFTER_MERGE, alternatives: [['bindings', 'actions', node.action, 'handler']] }]
+      : ['to', 'text'].filter((field) => Object.hasOwn(node, field)).map((field) => ({ path: [...path, field], message: `Only a step with the action message takes ${field}: remove it here.` }))));
+  const ids = new Set([...nodes.map(({ node }) => node.id), ...(landing?.stages ?? []).map((stage) => stage.id)]);
+  const builtin = (name: string | undefined): boolean => name !== undefined && bindings.executors !== undefined && Object.hasOwn(bindings.executors, name) && bindings.executors[name]!.kind === 'builtin';
+  return [...inJob, ...(landing?.steps ?? []).flatMap((step, index) => {
+    const problems: Problem[] = [];
+    const refuse = (field: string, message: string): void => void problems.push({ path: ['landing', 'steps', index, field], message });
+    if (ids.has(step.id)) {
+      refuse('id', 'Duplicate node ID.');
+    }
+    ids.add(step.id);
+    if (!builtin(step.executor)) {
+      refuse('executor', MESSAGE_FIELDS.executor!);
+    } else if (!builtin(bindings.actions?.[step.action]?.executor)) {
+      problems.push({ path: ['bindings', 'actions', step.action, 'executor'], message: MESSAGE_FIELDS.executor! });
+    }
+    if (typeof step.to !== 'string' || !ADDRESS_NAME.test(step.to)) {
+      refuse('to', MESSAGE_FIELDS.to!);
+    }
+    if (typeof step.text !== 'string' || step.text.length === 0 || step.text.length > MAX_MESSAGE_CHARS) {
+      refuse('text', MESSAGE_FIELDS.text!);
+    } else if ([...step.text.matchAll(MESSAGE_WORD)].some(([, word]) => !MESSAGE_WORDS.includes(word!))) {
+      refuse('text', 'text knows {ticket}, {title} and {link} only.');
+    }
+    Object.keys(step).filter((field) => !['id', 'executor', 'action', 'to', 'text'].includes(field)).forEach((field) => refuse(field, OTHER_FIELD));
+    return problems;
+  })];
 }
 
 // The builtin handlers no hook runs on: the delivery steps (their effects are classic's).

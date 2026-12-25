@@ -13,7 +13,9 @@
 // flow), the overlay's refusal, its absence from the snapshot and its projection for the page. And
 // the Design review's step: when the evaluator skips it and when it reaches it. And a workspace's own
 // step after Implement (the action skill): its transition, its refusals, its place on the Workflow page
-// and in the snapshot, its skills' way to the job.
+// and in the snapshot, its skills' way to the job. Last, the template's landing, the stages after the job,
+// and a workspace's messages after the merge in it (the action message): where they load, each refusal at
+// its line, their absence from the snapshot and the warning of a name without an address.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
@@ -36,7 +38,7 @@ import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
-import { NO_TEST_COMMAND_WARNING } from '../src/workflow-warnings.js';
+import { NO_TEST_COMMAND_WARNING, noAddressWarning } from '../src/workflow-warnings.js';
 import { approvalMode, type Group, isGroup, LIMIT_NAMES, PATCH_FIELDS, planningSource, type Step, technicalRetries, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { readPlanningSource } from '../src/planning-source.js';
 import { claimLimits, parseSnapshot, prepareWorkflowSnapshot, resolveLimits, type SnapshotClaim, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
@@ -285,6 +287,7 @@ test('classic: executors, actions with their settings by source name, commands, 
     mr_text: { executor: 'claude', handler: 'mr_text', settings: implementer },
     last_review: { executor: 'claude', handler: 'last_review', settings: { ...reviewer, skill: 'last_review_skill' } },
     skill: { executor: 'claude', handler: 'skill', settings: reviewer },
+    message: { executor: 'builtin', handler: 'message' },
     evidence: { executor: 'builtin', handler: 'evidence' },
     design_review: { executor: 'claude', handler: 'design_review', settings: reviewer },
     last_review_triage: { executor: 'builtin', handler: 'last_review_triage' },
@@ -1002,7 +1005,7 @@ test('planning: sf workflow validate prints it right before flow, its ten stages
   assert.equal(result.stderr, '');
   assert.equal(result.status, 0);
   const lines = result.stdout.split('\n');
-  assert.deepEqual(lines.filter((line) => /^\S/.test(line)), ['bindings:', 'facts:', 'planning:', 'flow:', 'id: classic', 'limits:', 'schema_version: 1', 'transitions:']);
+  assert.deepEqual(lines.filter((line) => /^\S/.test(line)), ['bindings:', 'facts:', 'planning:', 'flow:', 'landing:', 'id: classic', 'limits:', 'schema_version: 1', 'transitions:']);
   const at = (needle: string): number => lines.indexOf(needle);
   const stages = PLANNING_STAGES.map((id) => at(`      id: ${id}`));
   assert.ok(stages.every((index, position) => index > at('planning:') && (position === 0 || index > stages[position - 1]!)), stages.join(','));
@@ -3280,6 +3283,154 @@ test('an own step is no review of the quality floor, and a snapshot freezes it w
   const alone = await refused(['schema_version: 1', 'extends: classic', ...skippable, ''].join('\n'));
   assert.ok(alone.some((line) => /every route to a delivery step/i.test(line)), alone.join('\n'));
   assert.deepEqual(await refused(ownStep({}, skippable)), alone);
+});
+
+// ---------- The stages after the job, and a workspace's messages after the merge (the action message) ----------
+
+// The step of the guide's example (docs/guide/planning.md), as its file writes it; a file that inserts it,
+// with some lines replaced (an undefined one leaves the line out) and more lines of the file.
+const MESSAGE = { id: 'tell_team', executor: 'builtin', action: 'message', to: 'SF_TEAM_SECRET', text: '"{ticket} is merged: {title} {link}"' };
+const MESSAGE_STEP = { ...MESSAGE, text: '{ticket} is merged: {title} {link}' };
+const messageStep = (changes: Record<string, string | undefined> = {}, more: string[] = [], after = 'merge'): string => [
+  'schema_version: 1', 'extends: shared', 'insert_after:', `  - after: ${after}`, '    step:',
+  ...Object.entries({ ...MESSAGE, ...changes }).flatMap(([field, value]) => (value === undefined ? [] : [`      ${field}: ${value}`])), ...more, '',
+].join('\n');
+const SHARED_EMPTY = 'schema_version: 1\nextends: classic\n';
+
+test('landing: classic describes the three stages after the job, in order, with their executors; each setting\'s reader and each record\'s writer stands in the file it names; sf workflow validate prints it right after flow', async () => {
+  const { workflow } = await loadWorkflow('demo', await settings());
+  const landing = workflow.landing!;
+  assert.equal(landing.note, 'after the job, the change waits for its merge');
+  assert.deepEqual(landing.stages.map(({ id, label, optional, executors }) => [id, label, optional ?? false, executors.map(({ kind, handler }) => `${kind}:${handler}`)]), [
+    ['merge_check', 'Merge check', true, ['command:merge_check']], ['merge', 'Merge', false, ['human:user', 'builtin:auto_land']], ['archive', 'Archive', false, ['builtin:archive']],
+  ]);
+  assert.equal(Object.hasOwn(landing, 'steps'), false);
+  assert.deepEqual(landing.stages.map(({ settings: used }) => (used ?? []).map(({ name }) => name)), [['test_command', 'SF_TEST_TIMEOUT_MS', 'SF_TEST_LANE'], ['auto_land'], []]);
+  const code = landing.stages.flatMap(({ settings: used, records }) => [...(used ?? []).flatMap(({ readers }) => readers), ...(records ?? []).flatMap(({ writers }) => writers)]);
+  assert.equal(code.length, 8);
+  for (const each of code) {
+    const [, name, path] = /^(\w+) \(factory\/(src\/[a-z/-]+\.ts)\)$/.exec(each) ?? assert.fail(each);
+    assert.match(await readFile(join(PACKAGE, path!), 'utf8'), new RegExp(`(?:function|class|async|const) ${name}\\b`), each);
+  }
+  // Right after flow, also with a message in it; the output reads back as the same workflow.
+  for (const root of [await registered(), await registered(messageStep().replace('shared', 'classic'))]) {
+    const { stdout, status } = sf(['workflow', 'validate', 'demo'], root);
+    assert.equal(status, 0);
+    const top = stdout.split('\n').filter((line) => /^\S/.test(line));
+    assert.equal(top[top.indexOf('flow:') + 1], 'landing:');
+    assert.deepEqual(validateEffectiveWorkflow(parseYaml(stdout)), printed(await effective(root)));
+  }
+});
+
+test('a message after the merge: the example over the shared file loads into landing, not into the job; two keep the file\'s order, an action of another name bound to the handler counts, and a braced text that is no word passes', async () => {
+  const classic = await effective(await settings());
+  const workflow = await effective(await sharing(SHARED_EMPTY, messageStep()));
+  assert.deepEqual(workflow, { ...classic, landing: { ...classic.landing!, steps: [MESSAGE_STEP] } });
+  const second = ['  - {after: merge, step: {id: tell_boss, executor: builtin, action: notice, to: SF_1_SECRET, text: "{} { ticket } {a b} { <!here>"}}', 'bindings: {actions: {notice: {executor: builtin, handler: message}}}'];
+  const two = await effective(await settings(messageStep({}, second).replace('shared', 'classic')));
+  assert.deepEqual(two.landing!.steps!.map(({ id, to, text }) => [id, to, text]), [['tell_team', 'SF_TEAM_SECRET', MESSAGE_STEP.text], ['tell_boss', 'SF_1_SECRET', '{} { ticket } {a b} { <!here>']]);
+  assert.deepEqual(two.flow, classic.flow);
+  // It keeps where it came from.
+  assert.equal((await loadWorkflow('demo', await sharing(SHARED_EMPTY, messageStep()))).setIn(['landing', 'steps', 0, 'text']), 'workflows/demo.yaml');
+  // A step of the job takes the name before a stage does: another step may be put after it.
+  const named = messageStep({ id: 'archive', action: 'clean', to: undefined, text: undefined }, ['  - {after: archive, step: {id: again, executor: builtin, action: clean}}'], 'clean');
+  assert.deepEqual((await effective(await sharing(SHARED_EMPTY, named))).flow.children.map(({ id }) => id).filter((id) => ['clean', 'archive', 'again'].includes(id)), ['clean', 'archive', 'again']);
+});
+
+const AFTER_JOB = 'After the job only a message can stand, right after the merge: write after: merge and action: message.';
+const ONLY_AFTER_MERGE = 'A step with the action message stands only after the merge: add it with insert_after and after: merge.';
+const ADDRESS_LINE = 'to is the name of the line in auth.env that holds the address, never the address itself: SF_, capital letters, digits and _, and _SECRET at the end, for example SF_TEAM_SECRET.';
+const TEXT_LENGTH = 'text is the message, from 1 to 2,000 characters.';
+const TEXT_WORDS = 'text knows {ticket}, {title} and {link} only.';
+const MESSAGE_TAKES = 'A step with the action message takes only id, executor, action, to and text: remove it here.';
+const BUILTIN_ONLY = 'The factory sends the message itself: write executor: builtin.';
+
+test('a message after the merge refused, each at its line and without the value: another stage or action, a place in the job, to, text, a word, another field, another executor, an ID that is taken, and to or text on another step', async () => {
+  // Each refusal is the only one of its file: [the file, the text it is cited at, the field, the message].
+  const of = 'insert_after.0.step';
+  const steps = (id: string, fields: string): string => `schema_version: 1\nextends: shared\nsteps:\n  ${id}: ${fields}\n`;
+  const refusals: Array<[string, string, string, string]> = [
+    ...['merge_check', 'archive'].map((stage): [string, string, string, string] => [messageStep({}, [], stage), 'after: ', 'insert_after.0.after', AFTER_JOB]),
+    [messageStep({ action: 'clean', to: undefined, text: undefined }), 'action', `${of}.action`, AFTER_JOB],
+    [messageStep({ action: 'clean', to: undefined, text: undefined }, [], 'archive'), 'after: ', 'insert_after.0.after', AFTER_JOB],
+    ...['implement', 'handover', 'delivery', 'nowhere'].map((step): [string, string, string, string] => [messageStep({}, [], step), 'after: ', 'insert_after.0.after', ONLY_AFTER_MERGE]),
+    [messageStep({ action: 'notice' }, ['bindings: {actions: {notice: {executor: builtin, handler: message}}}'], 'clean'), 'after: ', 'insert_after.0.after', ONLY_AFTER_MERGE],
+    [steps('clean', '{action: message}'), 'action', 'steps.clean.action', ONLY_AFTER_MERGE],
+    [steps('simplify', '{executor: builtin, action: message, enabled: false}'), 'action', 'steps.simplify.action', ONLY_AFTER_MERGE],
+    [messageStep({ to: undefined }), 'step:', `${of}.to`, ADDRESS_LINE],
+    ...['https://chat.invalid/SENTINEL', 'SF_SECRET', 'SF_team_SECRET', 'TEAM_SECRET', 'SF_TEAM_SECRET_2', '12', 'null', '[SF_TEAM_SECRET]', '{name: SENTINEL}'].map((to): [string, string, string, string] => [messageStep({ to }), 'to: ', `${of}.to`, ADDRESS_LINE]),
+    [messageStep({ text: undefined }), 'step:', `${of}.text`, TEXT_LENGTH],
+    ...['""', `"${'x'.repeat(2001)}"`, '12', 'null', '[SENTINEL]', '{ticket}'].map((text): [string, string, string, string] => [messageStep({ text }), 'text: ', `${of}.text`, TEXT_LENGTH]),
+    ...['{author}', '{Ticket}', '{ticket}{SENTINEL-1}', '{größe}'].map((text): [string, string, string, string] => [messageStep({ text: `"${text}"` }), 'text: ', `${of}.text`, TEXT_WORDS]),
+    ...['model: SENTINEL', 'when: {fact: fix_due, equals: true}', 'enabled: false', 'optional: true', 'hooks: {before: []}', 'skills: [tdd]', 'timeout_ms: SENTINEL', 'color: SENTINEL'].map((line): [string, string, string, string] => {
+      const field = line.split(':')[0]!;
+      return [messageStep({ [field]: line.slice(field.length + 2) }), `${field}: `, `${of}.${field}`, MESSAGE_TAKES];
+    }),
+    [messageStep({ executor: 'claude' }), 'executor', `${of}.executor`, BUILTIN_ONLY],
+    [messageStep({ executor: undefined }), 'step:', `${of}.executor`, BUILTIN_ONLY],
+    // A step, a group and a stage after the job.
+    ...['implement', 'delivery', 'merge'].map((id): [string, string, string, string] => [messageStep({ id }), 'id: ', `${of}.id`, 'Duplicate node ID.']),
+    [messageStep({}, ['  - {after: merge, step: {id: tell_team, executor: builtin, action: message, to: SF_TEAM_SECRET, text: x}}']), 'id: tell_team, ', 'insert_after.1.step.id', 'Duplicate node ID.'],
+    [messageStep({ action: 'clean', text: undefined }, [], 'clean'), 'to: ', `${of}.to`, 'Only a step with the action message takes to: remove it here.'],
+    [messageStep({ action: 'clean', to: undefined, text: 'SENTINEL' }, [], 'clean'), 'text: ', `${of}.text`, 'Only a step with the action message takes text: remove it here.'],
+    // A patch does not know them, whatever its step.
+    [steps('implement', '{to: SF_TEAM_SECRET}'), 'to: ', 'steps.implement.to', 'Unknown field.'],
+    [steps('implement', '{text: SENTINEL}'), 'text: ', 'steps.implement.text', 'Unknown field.'],
+    [steps('tell_team', '{enabled: false}'), 'tell_team', 'steps.tell_team', 'Unknown template step.'],
+    ['schema_version: 1\nextends: shared\nlanding: {note: SENTINEL}\n', 'landing', 'landing', 'Template-only: a workspace overlay cannot set landing.'],
+  ];
+  for (const [text, needle, field, message] of refusals) {
+    const lines = await failure(async () => effective(await sharing(SHARED_EMPTY, text)));
+    assert.deepEqual(lines, [`workflows/demo.yaml:${at(text, needle)}: ${field}: ${message}`], text);
+  }
+  // The two ends of a text's length.
+  for (const text of ['x', 'x'.repeat(2000)]) {
+    assert.equal((await effective(await sharing(SHARED_EMPTY, messageStep({ text })))).landing!.steps![0]!.text, text);
+  }
+  // Everything wrong at once is told at once, still without a value; validate and a start's reading say the same.
+  const all = messageStep({ to: 'https://chat.invalid/SENTINEL', text: '"{SENTINEL}"', model: 'SENTINEL' });
+  const lines = [['to: ', 'to', ADDRESS_LINE], ['text: ', 'text', TEXT_WORDS], ['model: ', 'model', MESSAGE_TAKES]].map(([needle, field, message]) => `workflows/demo.yaml:${at(all, needle!)}: ${of}.${field}: ${message}`);
+  assert.deepEqual(await failure(async () => effective(await sharing(SHARED_EMPTY, all))), lines);
+  refusedWith(await validated(all, { more: { 'workflows/_shared.yaml': SHARED_EMPTY } }), ...lines);
+  assert.deepEqual(await failure(async () => prepare({ overlay: all.replace('shared', 'classic') })), lines);
+});
+
+test('a message after the merge: a template without landing refuses it in the words of an unknown step, and a Task that overrides one is refused with Unknown step', async () => {
+  const own = messageStep({}, ['bindings: {actions: {message: {executor: bot, handler: message}}}']).replace('extends: shared', 'extends: mini').replace('executor: builtin', 'executor: bot');
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', mini([A]), { workspace: 'demo', text: own })), [`demo.yaml:${at(own, 'after: ')}: insert_after.0.after: Unknown step.`].map((line) => `workflows/${line}`));
+  for (const value of ['enabled=false', 'model=opus']) {
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(messageStep().replace('shared', 'classic')), taskWorkflow(taskText(`overrides: tell_team:${value}`), TASK))), [`${TASK}: overrides entry 1: Unknown step.`]);
+  }
+});
+
+test('landing is left out of the job snapshot: the same bytes with a message and without, and nothing of the stages', async () => {
+  const plain = await prepare();
+  const messaging = await prepare({ overlay: messageStep().replace('shared', 'classic') });
+  assert.deepEqual([messaging.bytes, messaging.digest], [plain.bytes, plain.digest]);
+  assert.equal(Object.hasOwn(plain.payload.workflow, 'landing'), false);
+  assert.ok(!/merge_check|tell_team|SF_TEAM_SECRET/.test(messaging.bytes.toString('utf8')));
+});
+
+test('sf workflow validate warns of a message without an https address in auth.env, on both engines and in the file\'s order, and never shows the value; an address there is enough, a name that only the environment has is not', async () => {
+  const own = messageStep({}, ['  - {after: merge, step: {id: tell_boss, executor: builtin, action: message, to: SF_BOSS_SECRET, text: x}}']).replace('shared', 'classic');
+  const [team, boss] = [['tell_team', 'SF_TEAM_SECRET'], ['tell_boss', 'SF_BOSS_SECRET']].map(([step, to]) => `warning: ${noAddressWarning(step!, to!)}\n`);
+  assert.equal(noAddressWarning('tell_team', 'SF_TEAM_SECRET'), 'The step tell_team sends its message to the address in SF_TEAM_SECRET, but auth.env has no https address under that name. Add the line to auth.env.');
+  const said = async (options: Parameters<typeof validated>[1]): Promise<string> => {
+    const { status, stdout, stderr } = await validated(own, options);
+    assert.equal(status, 0, stderr);
+    assert.ok(!`${stdout}${stderr}`.includes('SENTINEL'));
+    return stderr;
+  };
+  const [good, plain, none] = ['https://chat.invalid/SENTINEL-1', 'http://chat.invalid/SENTINEL-2', 'SENTINEL-3'];
+  assert.equal(await said({}), `${team}${boss}`);
+  assert.equal(await said({ engine: 'classic' }), `${team}${boss}`);
+  assert.equal(await said({ env: `SF_TEAM_SECRET=${good}\n` }), boss);
+  assert.equal(await said({ env: `SF_BOSS_SECRET=${good}\nSF_TEAM_SECRET=${plain}\n` }), team);
+  assert.equal(await said({ env: `SF_BOSS_SECRET=${none}\nSF_TEAM_SECRET=\n` }), `${team}${boss}`);
+  assert.equal(await said({ env: `SF_BOSS_SECRET=${good}\nSF_TEAM_SECRET=${good}\n` }), '');
+  assert.equal(await said({ extra: { ...REVIEWERS, SF_TEAM_SECRET: good!, SF_BOSS_SECRET: good! } }), `${team}${boss}`);
+  // After the warning of a missing test command.
+  assert.equal(await said({ entry: { test_command: undefined } }), `warning: ${NO_TEST_COMMAND_WARNING}\n${team}${boss}`);
 });
 
 test('ADR 0006, Snapshot and restart: an interrupted commit or hand-over gets no new attempt and the run stays on the workflow, followed by the dated approval of the rebase conflict at Commit on the workflow engine, now whatever Say routes the workflow has, its pickup stop and its holds\' Restart and Abort', async () => {

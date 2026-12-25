@@ -1,11 +1,13 @@
 // sf serve's side of the automatic landing (src/execution/auto-land.ts) and of the automatic update (src/auto-update.ts): both made after the
 // recovery with the ports sf serve gives them, the timer of the landing's passes with a look of the update after each, and the release of a
-// hold that a landing of an earlier version left on the run queue.
+// hold that a landing of an earlier version left on the run queue. The timer also starts the looks of the sender of the workspaces' messages
+// after the merge (src/landing-messages.ts), beside each pass and not after it, as a pass can last long.
 import { type AutoUpdatePorts, AutoUpdate, installedClone, notifyUpdate } from './auto-update.js';
 import { FactoryError } from './errors.js';
 import type { Execution } from './execution.js';
 import { type AutoLand, PASS_EVERY_MS } from './execution/auto-land.js';
-import { landingNotifier, notifyConfig } from './notify.js';
+import { LandingMessages } from './landing-messages.js';
+import { landingNotifier, notifyConfig, sendNotification } from './notify.js';
 import { plannerActivity } from './planner-session.js';
 import { parkedJobs, type QueueStore, type RunQueue } from './queue.js';
 import { loadRegistry, workspaceNotifyMode } from './registry.js';
@@ -32,8 +34,8 @@ export async function releaseOldHold(queue: Pick<RunQueue, 'changeHold'>): Promi
   });
 }
 
-// The automatic landing and the automatic update, made after the recovery: once an old hold is released, a pass of the landing now and
-// every PASS_EVERY_MS until stop, and after each one a look of the update. An archived job's Task file no longer there is done.
+// The automatic landing, the automatic update and the sender of the messages after the merge, made after the recovery: once an old hold is
+// released, a pass of the landing now and every PASS_EVERY_MS until stop, after each one a look of the update, and beside it a look of the sender. An archived job's Task file no longer there is done.
 export function startAutoLand(execution: Execution, serve: ServeLanding): { autoLand: AutoLand; updates: AutoUpdate; stop: () => void } {
   const { stateDir, queueStore, setup } = serve;
   const notify = landingNotifier(notifyConfig(), workspaceNotifyMode);
@@ -52,7 +54,13 @@ export function startAutoLand(execution: Execution, serve: ServeLanding): { auto
     notify: (workspace, ticket, action, detail) => void notify(workspace, ticket, action, detail),
     archiveTask: async (workspace, ticket, id) => void await setup.archiveTicket(workspace, ticket, id).catch((error: unknown) => (error instanceof FactoryError && error.code === 'task_not_found' ? undefined : Promise.reject(error))),
   });
-  const pass = (): void => void autoLand.pass().then(() => updates.pass());
+  const messages = new LandingMessages({
+    jobsDir: execution.jobs.root, fetch: (url, init) => fetch(url, init), now: () => new Date(), notifyModeOf: workspaceNotifyMode, notifyConfig: notifyConfig(), sendNotification,
+  });
+  const pass = (): void => {
+    void messages.look();
+    void autoLand.pass().then(() => updates.pass());
+  };
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
   void releaseOldHold(serve.runQueue).catch((error: unknown) => console.error('the hold of an earlier landing could not be looked at:', error)).then(() => {
@@ -64,6 +72,7 @@ export function startAutoLand(execution: Execution, serve: ServeLanding): { auto
   return { autoLand, updates, stop: () => {
     stopped = true;
     clearInterval(timer);
+    messages.stop();
     autoLand.close();
     updates.close();
   } };

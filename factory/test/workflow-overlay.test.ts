@@ -156,6 +156,30 @@ test('SF-416: GET, Preview and Save answer the same projection: the policy, a no
   }
 });
 
+test('the limits of the next job: GET, Preview and Save answer the same job_limits for a draft with limits: its numbers over the settings\' on the new engine, the settings alone on the old one, a cap by the first', async () => {
+  const { root } = await settings('ov-limits');
+  const config: Config = { ...CONFIG, maxTurns: 40, maxIterations: 7, sources: { ...settingSources({}), SF_MAX_TURNS: 'environment', SF_MAX_ITERATIONS: 'environment' } };
+  const service: OverlayService = { config, configRoot: root };
+  const draft = `${STARTER}limits: {implementer_max_turns: 300, stalled_review_rounds: 2, gate_token_budget: {tokens_per_block: 600, changed_lines_per_block: 100}}\n`;
+  const preview = await previewWorkflowOverlay('app', draft, service);
+  assert.ok(preview.valid);
+  const saved = await saveWorkflowOverlay('app', draft, null, service);
+  const selection = (await readWorkflowView('app', root, false, config))?.selection;
+  assert.ok(selection?.state === 'ok');
+  assert.deepEqual(preview.projection, selection);
+  assert.deepEqual(saved.projection, selection);
+  const { workflow, classic } = selection.job_limits;
+  assert.deepEqual([workflow.implementer_max_turns, workflow.stalled_review_rounds, workflow.gate_token_budget, workflow.review_max_turns], [
+    { value: 300, from: 'overlay', setting: 'SF_MAX_TURNS' }, { value: 2, from: 'overlay', setting: 'SF_MAX_ITERATIONS' },
+    { value: { tokens_per_block: 600, changed_lines_per_block: 100 }, from: 'overlay', setting: 'SF_GATE_MAX_TOKENS' }, { value: 60, from: 'default', setting: 'SF_REVIEW_MAX_TURNS' },
+  ]);
+  assert.deepEqual([classic.implementer_max_turns, classic.stalled_review_rounds, classic.gate_token_budget], [
+    { value: 40, from: 'setting', setting: 'SF_MAX_TURNS' }, { value: 7, from: 'setting', setting: 'SF_MAX_ITERATIONS' },
+    { value: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 }, from: 'default', setting: 'SF_GATE_MAX_TOKENS' },
+  ]);
+  assert.equal(selection.transitions.find(({ id }) => id === 'review_fix')!.resolved_cap, 2);
+});
+
 test('the plan check\'s policy (SF-412): GET, Preview and Save answer the same projection with sf serve\'s Config, the policy from overlay, a model shaped like a path not shown in any; a refused field is overlay_invalid at its line', async () => {
   const { root, service, repo } = await settings('ov-policy');
   // plan_revision registered: the revision loop's rounds project alike in all three.

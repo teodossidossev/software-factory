@@ -38,7 +38,7 @@ import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflo
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
 import { approvalMode, type Group, isGroup, LIMIT_NAMES, PATCH_FIELDS, planningSource, type Step, technicalRetries, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { readPlanningSource } from '../src/planning-source.js';
-import { parseSnapshot, prepareWorkflowSnapshot, resolveLimits, type SnapshotClaim, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { claimLimits, parseSnapshot, prepareWorkflowSnapshot, resolveLimits, type SnapshotClaim, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
@@ -1150,11 +1150,11 @@ test('the Workflow page\'s steps (SF-416): what an overlay may set by the execut
   assert.deepEqual([step('implement').executor_handler, step('implement').action_handler, step('fix').action_handler, step('tests').executor_handler], ['claude', 'implement', 'fix', 'command']);
   assert.deepEqual([step('implement').model, step('simplify').enabled], ['claude-opus-5-5', false]);
   assert.deepEqual(step('implement').action_settings, [{ field: 'model', setting: 'SF_MODEL' }, { field: 'max_turns', setting: 'SF_MAX_TURNS' }, { field: 'turn_limit_continues', setting: 'SF_TURN_LIMIT_CONTINUES' }]);
-  // Each cap resolved: review_fix's SF_MAX_ITERATIONS from the Config, the numbers as they are.
+  // Each cap resolved: review_fix's SF_MAX_ITERATIONS by the job's limit of review rounds, the numbers as they are.
   assert.deepEqual(view.transitions.slice(0, 5).map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2], ['last_review_triage_fix', 1]]);
   // The 38 stock command edges after them, uncapped (cap: null).
   assert.deepEqual(view.transitions.slice(5).map((edge) => [edge.cap, edge.resolved_cap]), Array.from({ length: 38 }, () => [null, null]));
-  assert.equal(projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, { ...VIEW_CONFIG, maxIterations: 8 }).transitions[0]!.resolved_cap, 8);
+  assert.equal(projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, { ...VIEW_CONFIG, maxIterations: 8, sources: { ...settingSources({}), SF_MAX_ITERATIONS: 'environment' } }).transitions[0]!.resolved_cap, 8);
   // A workflow loaded without its template layer: every step counts as the template's.
   const flat = projectWorkflowView('demo', { workflow: (await loadWorkflow('demo', await settings())).workflow, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG);
   assert.ok(flat.nodes.every((node) => node.type === 'group' || node.origin === 'template'));
@@ -2710,6 +2710,62 @@ test('a snapshot\'s resolved_limits read back: a nonempty list of registered lim
   }
   assert.throws(() => read(['review_max_turns'], 'workflow', (limits) => void delete limits.review_max_turns), { code: 'snapshot_malformed' });
   assert.throws(() => read(['review_max_turns'], 'classic'), { code: 'snapshot_malformed' });
+});
+
+test('the page\'s limits of the next job: for every source the numbers a claim freezes from the same files and settings, each with where it comes from; beside them the old engine\'s, the settings alone; a cap that names a setting has the claim\'s number', async () => {
+  const env = { SF_MAX_TURNS: '40', SF_MAX_ITERATIONS: '8', SF_GATE_MAX_TOKENS: '9000' };
+  const setting: Record<string, string> = {
+    stalled_review_rounds: 'SF_MAX_ITERATIONS', stalled_gate_rounds: 'SF_GATE_MAX_ROUNDS', implementer_max_turns: 'SF_MAX_TURNS', implementer_turn_limit_continues: 'SF_TURN_LIMIT_CONTINUES',
+    review_max_turns: 'SF_REVIEW_MAX_TURNS', gate_token_budget: 'SF_GATE_MAX_TOKENS',
+  };
+  type Shown = Record<string, { value: unknown; from: string }>;
+  const allFrom = (from: string, values: Record<string, unknown>): Shown => Object.fromEntries(Object.entries(values).map(([name, value]) => [name, { value, from }]));
+  const own = allFrom('default', { stalled_review_rounds: 3, stalled_gate_rounds: 5, implementer_max_turns: 150, implementer_turn_limit_continues: 1, review_max_turns: 60, gate_token_budget: budgetOf(5_000_000) });
+  const set: Shown = { ...own, implementer_max_turns: { value: 40, from: 'setting' }, stalled_review_rounds: { value: 8, from: 'setting' }, gate_token_budget: { value: budgetOf(9000), from: 'setting' } };
+  const named = (limits: Shown): unknown => Object.fromEntries(Object.entries(limits).map(([name, limit]) => [name, { ...limit, setting: setting[name] }]));
+  const viewOf = (loaded: Parameters<typeof projectWorkflowView>[1], config: Config) => projectWorkflowView('demo', loaded, ENTRY, { ...VIEW_CONFIG, ...config });
+  const capOf = (view: ReturnType<typeof viewOf>): unknown[] => view.transitions.filter(({ id }) => id === 'review_fix' || id === 'tests_fix').map((edge) => edge.resolved_cap);
+  const all = `implementer_max_turns: 300, implementer_turn_limit_continues: 3, review_max_turns: 90, stalled_review_rounds: 6, stalled_gate_rounds: 9, ${budgetLine(700, 30)}`;
+  const everywhere = (from: string): Shown => allFrom(from, { implementer_max_turns: 300, implementer_turn_limit_continues: 3, review_max_turns: 90, stalled_review_rounds: 6, stalled_gate_rounds: 9, gate_token_budget: budgetOf(700, 30) });
+  const extending = (limits: string): string => limitsOverlay(limits, 'shared');
+  for (const [what, given, root, expected, classic] of [
+    ['nothing set: the template', {}, await settings(), own, own],
+    ['the settings', env, await settings(), set, set],
+    ['the own file, every limit', env, await settings(limitsOverlay(all)), everywhere('overlay'), set],
+    ['the shared file, every limit', env, await sharing(limitsOverlay(all)), everywhere('shared'), set],
+    ['the template\'s own number in the own file', env, await settings(limitsOverlay('implementer_max_turns: 150')), { ...set, implementer_max_turns: { value: 150, from: 'overlay' } }, set],
+    ['the template\'s own number in the shared file', env, await sharing(limitsOverlay('implementer_max_turns: 150')), { ...set, implementer_max_turns: { value: 150, from: 'shared' } }, set],
+    ['no continuation in the own file', { ...env, SF_TURN_LIMIT_CONTINUES: '2' }, await settings(limitsOverlay('implementer_turn_limit_continues: 0')),
+      { ...set, implementer_turn_limit_continues: { value: 0, from: 'overlay' } }, { ...set, implementer_turn_limit_continues: { value: 2, from: 'setting' } }],
+    ['no continuation by the setting', { SF_TURN_LIMIT_CONTINUES: '0' }, await settings(), { ...own, implementer_turn_limit_continues: { value: 0, from: 'setting' } }, { ...own, implementer_turn_limit_continues: { value: 0, from: 'setting' } }],
+    ['one number of the own file over the shared one\'s', env, await sharing(limitsOverlay('implementer_max_turns: 300, review_max_turns: 90'), extending('review_max_turns: 12')),
+      { ...set, implementer_max_turns: { value: 300, from: 'shared' }, review_max_turns: { value: 12, from: 'overlay' } }, set],
+    ['an own file that leaves the shared one', env, await sharing(limitsOverlay(all), 'schema_version: 1\nextends: classic\n'), set, set],
+  ] as const) {
+    const config = await limitConfig(given);
+    const payload = parseSnapshot(await prepareWorkflowSnapshot(WORKSPACE, config, taskText(), undefined, root, CLAIM), 'workflow').payload;
+    const view = viewOf(await loadWorkflow('demo', root), config);
+    assert.deepEqual(view.job_limits, { workflow: named(expected), classic: named(classic) }, what);
+    assert.deepEqual(Object.fromEntries(LIMIT_NAMES.map((name) => [name, view.job_limits.workflow[name].value])), Object.fromEntries(LIMIT_NAMES.map((name) => [name, payload.workflow.limits[name]])), what);
+    assert.deepEqual(capOf(view), [payload.workflow.limits.stalled_review_rounds, 2], what);
+  }
+  // A template without the fields, frozen as the claim does it: the factory's numbers, which its other numbers do not hide.
+  const template = (await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8')).replace('  stalled_review_rounds: 3\n', '').replace('  review_max_turns: 60\n', '').replace('  stalled_gate_rounds: 5\n', '  stalled_gate_rounds: 4\n');
+  const loaded = buildWorkflow('classic', template);
+  assert.deepEqual([loaded.workflow.limits.stalled_review_rounds, loaded.workflow.limits.review_max_turns], [undefined, undefined]);
+  const config = { ...await limitConfig({}), maxIterations: 11, reviewMaxTurns: 61, gateMaxRounds: 12 };
+  const bytes = workflowSnapshotBytes(loaded.workflow, validateQualityFloor(loaded.workflow, new Map(), true), [], WORKSPACE, claimLimits(loaded, loaded.workflow.limits, config));
+  const view = viewOf(loaded, config);
+  assert.deepEqual(view.job_limits.workflow, named({ ...own, stalled_review_rounds: { value: 11, from: 'default' }, review_max_turns: { value: 61, from: 'default' }, stalled_gate_rounds: { value: 4, from: 'default' } }));
+  assert.deepEqual(LIMIT_NAMES.map((name) => view.job_limits.workflow[name].value), LIMIT_NAMES.map((name) => parseSnapshot(bytes, 'workflow').payload.workflow.limits[name]));
+  assert.deepEqual(capOf(view), [11, 2]);
+  // What the files say stays beside it: the limits and the YAML of a template without the field.
+  assert.deepEqual([view.limits.review_max_turns, view.yaml.includes('review_max_turns')], [null, false]);
+  // The gate's rounds behind a cap too, and a loaded workflow without setIn: no number is the shared file's.
+  const gated = structuredClone(loaded.workflow);
+  gated.transitions!.find(({ id }) => id === 'review_fix')!.cap = { setting: 'SF_GATE_MAX_ROUNDS' };
+  assert.deepEqual(capOf(viewOf({ workflow: gated, template: 'classic.yaml', shared: 'workflows/_shared.yaml', layers: () => [] }, config)), [4, 2]);
+  assert.ok(claimLimits({ shared: 'workflows/_shared.yaml' }, loaded.workflow.limits, config).every(({ source }) => source === 'template' || source === 'default'));
 });
 
 // ---------- A workspace's own step after Implement (the action skill) ----------

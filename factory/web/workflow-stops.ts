@@ -38,6 +38,17 @@ function wpRouteText(kind: WpRouteKind, target: string, cap: number | null, shar
   return kind === 'go' ? head : `${head}, no round limit`;
 }
 
+// The rounds a transition may run in the workspace's next job, null without a cap: the cap's number,
+// but on the old engine, where the cap names a setting, that setting's own (its limit in job_limits,
+// which an older projection lacks).
+function wpRounds(shown: WfShown, { cap, resolved_cap: resolved }: WorkflowViewTransition): number | null {
+  if (!wpOldEngine() || cap === null || typeof cap === 'number') {
+    return resolved;
+  }
+  const own = Object.values(wpJobLimits(shown) ?? {}).find(({ setting }) => setting === cap.setting)?.value;
+  return typeof own === 'number' ? own : resolved;
+}
+
 // A transition placed: the row it leaves and the row it enters, whether it stays inside one row
 // between two nodes (inner), and its words by its projected direction: a node's loop onto itself
 // repeats that node, a return names the node it goes to, a forward route the row it enters (the node,
@@ -52,7 +63,7 @@ function wpRouteOf(shown: WfShown, rows: readonly WpRow[], anchors: ReadonlyMap<
   const inner = from === to && edge.from !== edge.to;
   const kind: WpRouteKind = edge.from === edge.to ? 'repeat' : edge.direction !== 'backward' ? 'go' : edge.status === 'findings' ? 'findings' : edge.status === 'fail' ? 'failure' : 'back';
   const target = kind === 'go' && !inner ? rows[to]!.name : wpNodeName(shown, edge.to, rows);
-  return { from, to, inner, label: wpRouteText(kind, target, edge.resolved_cap, shared) };
+  return { from, to, inner, label: wpRouteText(kind, target, wpRounds(shown, edge), shared) };
 }
 
 // A return inside a row: its words beside the node it leaves, the routes it stands for and the token
@@ -149,7 +160,8 @@ function wpByItself(shown: WfShown, nodes: ReadonlySet<string>): string[] {
       return [];
     }
     const target = route.inner ? wpNodeName(shown, edge.to, rows) : rows[route.to]!.name;
-    const cap = edge.resolved_cap === null ? '' : `, up to ${edge.resolved_cap} round${edge.resolved_cap === 1 ? '' : 's'}`;
+    const rounds = wpRounds(shown, edge);
+    const cap = rounds === null ? '' : `, up to ${rounds} round${rounds === 1 ? '' : 's'}`;
     return [`${drawn.get(edge.id) ?? `${WP_FORWARD[edge.status]}: goes on to ${target}${cap}`}.`];
   });
   return [...new Set(lines)];

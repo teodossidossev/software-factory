@@ -1,7 +1,8 @@
 // The Workflow page's read (GET api/workflows): a registered workspace's effective workflow as
 // loadWorkflow builds it (the template, with the shared settings file and the workspace's overlay
 // merged when they take part, the classic template without either), projected to the fields the page
-// shows, its planning by src/dashboard-workflow-planning.ts. The projection is an
+// shows, its planning by src/dashboard-workflow-planning.ts, the limits of the workspace's next job by
+// src/dashboard-workflow-limits.ts. The projection is an
 // allowlist: each field is copied by name, so a command's shell body, its credential mapping, a
 // local path and the source text never reach the answer, as JSON or as the YAML the page's YAML
 // pane numbers; the free-text fields shown go as they are only when they cannot be a path: a step's
@@ -26,6 +27,7 @@
 import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting, stateDir } from './config.js';
 import { choicesOf, engineOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
+import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
 import { declaredPlanner, declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { shownSharedSkills } from './planning-skills.js';
@@ -33,8 +35,8 @@ import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } 
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place } from './workflow-graph.js';
 import {
-  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, SKILL_STEPS, type Status, type Step, TASK_CHECK_STAGE,
-  technicalRetries, type Template,
+  APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, PLANNER_SESSION_STAGE, type Predicate, REQUEST_STAGE, SKILL_STEPS, type Status, type Step, TASK_CHECK_STAGE,
+  type Template,
 } from './workflow-schema.js';
 import { readRoles, type RoleSkills, rolesOf } from './skill-roles.js';
 import { skillMembers } from './skills.js';
@@ -117,8 +119,8 @@ export type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
 
 // An explicit transition: direction is backward when its destination's entry is not after its
 // source's exit (isBackward), self when it goes from a node onto itself; when: in words; cap as
-// declared, resolved_cap its number (a setting's as sf serve's Config resolves it, as the
-// workflow engine's edgeCapSettings does; null without a cap). answer and stop: the user's answer
+// declared, resolved_cap its number (for one that names a setting, the number the next job on the
+// workflow engine gets: resolvedCap; null without a cap). answer and stop: the user's answer
 // and the stop it answers at, each from the one fact of its kind the when requires true (answerOf);
 // command: whether it is a command edge (isCommandTransition), with or without a known answer.
 export type WorkflowViewTransition = {
@@ -140,20 +142,6 @@ export type WorkflowViewTransition = {
 // (sf serve's environment, its environment file included, sets it), default (the factory's default),
 // workspaces.json (the workspace's registry entry; with null, each workspace's own), or null when not known.
 export type WorkflowViewSetting = { name: string; value: string | number | boolean | null; source: 'environment' | 'default' | 'workspaces.json' | null };
-
-export type WorkflowViewLimits = {
-  iterations: number | null;
-  cost_usd: number | null;
-  codex_tokens: number | null;
-  stalled_review_rounds: number | null;
-  stalled_gate_rounds: number | null;
-  implementer_max_turns: number | null;
-  implementer_turn_limit_continues: number | null;
-  review_max_turns: number | null;
-  gate_token_budget: { tokens_per_block: number; changed_lines_per_block: number } | null;
-  // The effective number, the default where no file names one (technicalRetries).
-  technical_failure_retries: number;
-};
 
 // A planning stage as the Planning band shows it (the template's planning, src/workflow-schema.ts):
 // its executors' kinds and handlers, user (one of them is human: the user's own stage), the stage
@@ -269,7 +257,8 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 // nodes: the flow, flat (above); lines: each step's one-based first and last line in yaml;
 // planning: the template's stages before the job, null when it describes none; settings: each
 // setting the planning, the actions, the caps and the steps' launches name that the allowlist resolves,
-// once, in the order of their first reference; choices: the values a person can choose, by their places in the
+// once, in the order of their first reference; limits: what the files say; job_limits: what the next
+// job gets on each engine, with who set each (src/dashboard-workflow-limits.ts); choices: the values a person can choose, by their places in the
 // workspace's file, absent when the loaded workflow has no layers (src/dashboard-workflow-choices.ts);
 // reach: who gets those of a draft of the shared settings alone, in the answers of its check and its
 // Save (src/workflow-overlay.ts) only: the page's read has it in form.
@@ -277,7 +266,7 @@ export type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
     planning: WorkflowViewPlanning | null;
-    nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
+    nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits; job_limits: WorkflowViewJobLimits;
     settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
     choices?: Record<string, WorkflowViewChoice>;
@@ -457,18 +446,6 @@ function nodesOf(node: Node, path: Path, parent: string | null, projected: Proje
 // An edge's cap as the view shows it: null for none and for a command edge's explicit cap: null.
 const capCopy = (value: Cap | null | undefined): WorkflowViewTransition['cap'] => (value === undefined || value === null ? null : typeof value === 'number' ? value : { setting: value.setting });
 
-// A cap's number: its own, or its setting's as sf serve's Config resolves it (the workflow engine's
-// edgeCapSettings, src/execution/workflow-dispatch-recovery.ts); null without a cap (a command edge's cap: null included).
-function resolvedCap(value: Cap | null | undefined, config: WorkflowViewConfig): number | null {
-  if (value === undefined || value === null) {
-    return null;
-  }
-  if (typeof value === 'number') {
-    return value;
-  }
-  return value.setting === 'SF_MAX_ITERATIONS' ? config.maxIterations : config.gateMaxRounds;
-}
-
 // The facts a condition requires true: a fact's own when it equals true, every one an all's parts
 // require, those each part of an any requires; none from a result or a not.
 function requiredFacts(predicate: Predicate): string[] {
@@ -499,7 +476,7 @@ function answerOf(when: Predicate | undefined): Pick<WorkflowViewTransition, 'an
   return { answer: answers.length === 1 ? ANSWERS[answers[0]!]! : null, stop: stops.length === 1 ? stops[0]! : null };
 }
 
-function transitionsOf(workflow: Template, config: WorkflowViewConfig): WorkflowViewTransition[] {
+function transitionsOf(workflow: Template, limits: WorkflowViewJobLimits): WorkflowViewTransition[] {
   const placed = new Map(place(workflow.flow).map((entry) => [entry.node.id, entry]));
   return (workflow.transitions ?? []).map((edge): WorkflowViewTransition => {
     const from = placed.get(edge.from.node);
@@ -507,7 +484,7 @@ function transitionsOf(workflow: Template, config: WorkflowViewConfig): Workflow
     const direction = edge.from.node === edge.to ? 'self' : from !== undefined && to !== undefined && isBackward(from, to) ? 'backward' : 'forward';
     return {
       id: edge.id, from: edge.from.node, status: edge.from.status, to: edge.to, when: edge.when === undefined ? null : conditionText(edge.when), cap: capCopy(edge.cap),
-      resolved_cap: resolvedCap(edge.cap, config), direction, ...answerOf(edge.when), command: isCommandTransition(edge),
+      resolved_cap: resolvedCap(edge.cap, limits), direction, ...answerOf(edge.when), command: isCommandTransition(edge),
     };
   });
 }
@@ -587,17 +564,6 @@ function settingsOf(workflow: Template, nodes: readonly WorkflowViewNode[], entr
     ...nodes.flatMap((node) => (node.type === 'step' && node.launch_settings !== null ? Object.values(node.launch_settings).flatMap(({ model, effort }) => [model, effort]) : [])).filter((name) => name !== null),
   ];
   return [...new Set(names)].map((name) => settingOf(name, entry, config)).filter((row): row is WorkflowViewSetting => row !== undefined);
-}
-
-function limitsOf(value: Limits): WorkflowViewLimits {
-  return {
-    iterations: value.iterations, cost_usd: value.cost_usd, codex_tokens: value.codex_tokens,
-    stalled_review_rounds: value.stalled_review_rounds ?? null, stalled_gate_rounds: value.stalled_gate_rounds ?? null,
-    implementer_max_turns: value.implementer_max_turns ?? null, implementer_turn_limit_continues: value.implementer_turn_limit_continues ?? null,
-    review_max_turns: value.review_max_turns ?? null,
-    gate_token_budget: value.gate_token_budget === undefined ? null : { tokens_per_block: value.gate_token_budget.tokens_per_block, changed_lines_per_block: value.gate_token_budget.changed_lines_per_block },
-    technical_failure_retries: technicalRetries(value),
-  };
 }
 
 type Definition = Record<string, unknown>;
@@ -714,8 +680,8 @@ const changedIn = (workspace: string): { changed: WorkflowViewFile; below: reado
 // copied by the allowlist above, each step's origin and template condition from the template layer
 // (loaded.layers()), with the template's planning, its caps resolved from the workspace's registry
 // entry and the plan check's policy with the values it inherits from sf serve's Config
-// (workflowCheckSettings), the settings referenced with their values and sources (settingsOf) and
-// each transition's cap resolved. A value a settings file set names that file (settingsFileOf). roles:
+// (workflowCheckSettings), the settings referenced with their values and sources (settingsOf), the
+// limits the next job gets (jobLimitsOf) and each transition's cap resolved by them. A value a settings file set names that file (settingsFileOf). roles:
 // each role's skills, which a step without a list of its own uses. choices (choicesOf) come from the
 // layer under the file the page changes (changedIn), by the same functions; without layers there
 // are none. The Workflow page's read and the editor's Preview and Save (src/workflow-overlay.ts)
@@ -729,7 +695,8 @@ export function projectWorkflowView(
   const { changed, below } = changedIn(workspace);
   const layers = loaded.layers();
   const templateLayer = layers.find((layer) => layer.layer === 'template');
-  const edges = transitionsOf(workflow, config);
+  const jobLimits = jobLimitsOf(loaded, config);
+  const edges = transitionsOf(workflow, jobLimits);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(workflow, edges, shownLimits), { indent: 2, lineWidth: 0 });
   const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), roles };
@@ -744,7 +711,7 @@ export function projectWorkflowView(
   );
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined,
-    ...values, transitions: edges, limits: shownLimits, settings: settingsOf(workflow, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
+    ...values, transitions: edges, limits: shownLimits, job_limits: jobLimits, settings: settingsOf(workflow, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }
 

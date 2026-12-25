@@ -243,8 +243,11 @@ holds its slot"). The interrupted turn or review round is thrown away and runs a
 - You may resume a parked job at any time: *Resume now*, `sf resume my-app APP-12 [message]`
   (a message only when it was parked in a turn). Abort, reset and restart work as for a paused job;
   `sf say` and `sf pause` are refused.
-- MR preparation and the Task check are not parked: they stop as usual (`session_failed` with the
-  limit's message, or a failed check).
+- MR preparation is parked too when the limit cuts the turn that writes the MR text: that turn runs
+  again on the same iteration, and an Accept you gave stays. While the job's worktree is on another
+  branch, or has a rebase in progress or unmerged files, the job does not go on; the message says
+  what to put right.
+- The Task check is not parked: it ends as a failed check.
 
 The details: [Jobs](../../factory/README.md#jobs),
 [Pause, Resume and Restart](../../factory/README.md#pause-resume-and-restart),

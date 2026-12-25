@@ -1,13 +1,16 @@
-// The usage limit in a classic MR preparation: a Claude subscription limit that cuts its MR text turn
-// or a conflict turn (MR preparation's rebase, or the move's onto the base) parks the job in
-// waiting_limit instead of stopping it, and its Resume (the user's, or the run queue's at the reset)
-// replays the cut step with the inputs of its cut launch. A workflow claim (a superseded one and a
-// canary included: jobEngine, the claim's frozen engine) keeps its stops and its own recovery
-// (docs/adr/0006-workflow-engine.md); a guarded launch's hold goes its own way. Only under the
+// The usage limit in MR preparation: a Claude subscription limit that cuts a turn of it parks the job in
+// waiting_limit instead of stopping it. Which turns park is the claim's frozen engine's (mrTurnParks). On
+// the classic engine the MR text turn and a conflict turn (MR preparation's rebase, or the move's onto
+// the base), and the Resume (the user's, or the run queue's at the reset) replays the cut step here with
+// the inputs of its cut launch (paused.mr). On the workflow engine the MR text turn alone, without those
+// inputs: its Resume leaves the job to the workflow's recovery, which runs the step at the cursor again
+// (docs/adr/0006-workflow-engine.md). A superseded claim keeps its stops, and a guarded launch's hold
+// goes its own way. Either engine's Resume first checks the worktree (checkMrWorktree). Only under the
 // operation lock, in the runner.
 import { targetBranch } from '../continues.js';
 import { FactoryError } from '../errors.js';
 import { checkBranchFree } from '../handoff.js';
+import type { TurnKind } from '../implementer-results.js';
 import type { Job, PauseStep } from '../jobs.js';
 import { runGit } from '../git.js';
 import { abortRebase, rebaseInProgress, rebaseOnto, unmergedPaths } from '../mr.js';
@@ -17,6 +20,7 @@ import { DENIED_TOOLS } from '../rules.js';
 import type { IdleOutcome, ImplementerSession } from '../session.js';
 import { usageLimit, type UsageLimit } from '../usage-limit.js';
 import { recordBasePreparation } from './base-preparation.js';
+import { mrTurnParks } from './implementer-adapter.js';
 import type { MrControl } from './mr-peers.js';
 import { HUMAN_STOP, type MrTextStep } from './mr-text-step.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort, StopPort } from './ports.js';
@@ -48,11 +52,12 @@ export interface MrLimitPorts {
   moved(job: Job, workspace: Workspace, cwd: string): Promise<Job>;
 }
 
-// The usage limit a failed turn of the job's classic MR preparation reports, as the park takes it: the
+// The usage limit a failed turn of kind of the job's MR preparation reports, as the park takes it: the
 // turn's settlement's (its time and resolved reset, and its record), else the failure message's
-// first-line Claude match, resolved by the park now. Undefined for any other end.
-function cutLimit(job: Job, outcome: IdleOutcome): { limit: UsageLimit; at?: string; result?: string } | undefined {
-  if (outcome.ok || outcome.hold !== undefined || jobEngine(job) !== 'classic' || (outcome.code !== 'session_failed' && outcome.code !== 'turn_failed')) {
+// first-line Claude match, resolved by the park now. Undefined for any other end, and for a turn that
+// does not park on the job's engine (mrTurnParks).
+function cutLimit(job: Job, outcome: IdleOutcome, kind: TurnKind): { limit: UsageLimit; at?: string; result?: string } | undefined {
+  if (outcome.ok || outcome.hold !== undefined || !mrTurnParks(job, kind) || (outcome.code !== 'session_failed' && outcome.code !== 'turn_failed')) {
     return undefined;
   }
   const settled = outcome.settled?.limit;
@@ -72,12 +77,33 @@ async function checkedOut(cwd: string): Promise<{ ref: string; head: string } | 
   return ref.code !== 0 || head.code !== 0 ? undefined : { ref: ref.stdout.toString('utf8').trim(), head: head.stdout.toString('utf8').trim() };
 }
 
-// The stop of a replay that found unmerged files the factory did not leave in the job's worktree: nothing launched or rebased.
+// The refusal of a Resume that found unmerged files the factory did not leave in the job's worktree: nothing launched or rebased.
 function unmergedStop(job: Pick<Job, 'workspace' | 'ticket'>, files: string[]): { code: string; message: string } {
   return {
     code: 'mr_conflict',
-    message: `The worktree of ${job.workspace}/${job.ticket} has unmerged files the factory did not leave (${files.join(', ')}): MR preparation did not go on, nothing was launched or rebased, and they were left as they are. Resolve or reset them in the worktree, then tell the Implementer how to go on (its iteration is reviewed again).`.slice(0, 1000),
+    message: `The worktree of ${job.workspace}/${job.ticket} has unmerged files the factory did not leave (${files.join(', ')}): MR preparation did not go on, nothing was launched or rebased, and they were left as they are. Resolve or reset them in the worktree, then resume the job, or send it a message if it has stopped.`.slice(0, 1000),
   };
+}
+
+// Whether MR preparation may go on in the job's worktree after a pause or a park; a refusal otherwise, with
+// nothing launched and what was found there left as it is. The job's branch must be in the worktree
+// (checkBranchFree, as before every Implementer turn: a detached worktree is switched back to it), neither
+// held by the user's checkout (checkout) nor left for another branch (branch_in_checkout); no rebase someone started meanwhile may be in progress there
+// (rebase_in_progress); and no unmerged files may be left there (a conflicted merge or stash apply;
+// mr_conflict): the writer's commit would reset them, a rebase would take them for its own conflicts. It
+// takes the workspace's Git lock itself.
+export function checkMrWorktree(locks: Pick<LockPort, 'gitLocked'>, checkout: string, job: Job): Promise<void> {
+  return locks.gitLocked(job.workspace, async () => {
+    await checkBranchFree(checkout, job.worktree, job.branch, job.ticket);
+    if (job.worktree !== null && (await rebaseInProgress(job.worktree))) {
+      throw new FactoryError('rebase_in_progress', `A rebase the factory did not start is in progress in the worktree of ${job.workspace}/${job.ticket}; MR preparation does not go on over it, and it was left as it is. Finish or abort it in the worktree, then resume the job, or send it a message if it has stopped.`);
+    }
+    const unmerged = job.worktree === null ? [] : await unmergedPaths(job.worktree);
+    if (unmerged.length > 0) {
+      const refusal = unmergedStop(job, unmerged);
+      throw new FactoryError(refusal.code, refusal.message);
+    }
+  });
 }
 
 export class MrLimit {
@@ -99,18 +125,19 @@ export class MrLimit {
     return same && sessions.live.get(`${job.workspace}/${job.ticket}`)?.session === live.session && !stop.isStopping() ? read : undefined;
   }
 
-  #park(job: Job, step: PauseStep, cut: NonNullable<ReturnType<typeof cutLimit>>, mr: NonNullable<Pause['mr']>): Promise<void> {
-    return this.#ports.control().park(job, step, cut.limit, { ...(cut.at !== undefined ? { at: cut.at } : {}), ...(cut.result !== undefined ? { result: cut.result } : {}), mr });
+  // mr: the replay's inputs; none for a job on the workflow engine, whose recovery starts the step anew.
+  #park(job: Job, step: PauseStep, cut: NonNullable<ReturnType<typeof cutLimit>>, mr: Pause['mr']): Promise<void> {
+    return this.#ports.control().park(job, step, cut.limit, { ...(cut.at !== undefined ? { at: cut.at } : {}), ...(cut.result !== undefined ? { result: cut.result } : {}), ...(mr !== undefined ? { mr } : {}) });
   }
 
   // The end of an MR text turn (MrPart.mrIdle, before its failure is handled): a usage limit parks the
-  // job at mr_text, its open draft settled once as a human stop (no delivery failure charged), with the
-  // turn's target ref, the guard's rewrites so far (0 for the first draft) and the previous error its
-  // prompt carried. Whether the limit handled the end (a stop that won included); false: the ordinary
+  // job at mr_text, its open draft settled once as a human stop (no delivery failure charged); a classic
+  // job with the turn's target ref, the guard's rewrites so far (0 for the first draft) and the previous
+  // error its prompt carried. Whether the limit handled the end (a stop that won included); false: the ordinary
   // way, a conflict turn among them (mr_conflict_turn) whose rebase is no longer in progress: it parks
   // only once its rebase is aborted (conflictIdle), so it takes its ordinary stop.
   async writerIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<boolean> {
-    const cut = cutLimit(job, outcome);
+    const cut = cutLimit(job, outcome, 'mr_text');
     if (cut === undefined || job.mr_conflict_turn) {
       return false;
     }
@@ -123,7 +150,7 @@ export class MrLimit {
       return true;
     }
     const mr = live.mr;
-    await this.#park(current, 'mr_text', cut, {
+    await this.#park(current, 'mr_text', cut, jobEngine(current) === 'workflow' ? undefined : {
       target_ref: mr?.targetRef ?? targetBranch(current), guard_turns: mr?.guardTurns ?? 0, ...(mr?.previousError !== undefined ? { previous_error: mr.previousError } : {}),
     });
     return true;
@@ -136,7 +163,7 @@ export class MrLimit {
   // handled the end (a stop that won before the park included); false: the ordinary way, an abort that
   // failed, found no rebase or left the worktree off the job's branch among them (its MR stop).
   async conflictIdle(job: Job, live: Live, outcome: IdleOutcome, origin: MrOrigin | undefined, targetRef: string): Promise<boolean> {
-    const cut = cutLimit(job, outcome);
+    const cut = cutLimit(job, outcome, 'rebase');
     if (cut === undefined || origin === undefined) {
       return false;
     }
@@ -160,16 +187,15 @@ export class MrLimit {
     return true;
   }
 
-  // The Resume of a parked MR preparation (the job back in preparing_mr): the cut step again on the job's
+  // The Resume of a parked classic MR preparation (the job back in preparing_mr): the cut step again on the job's
   // Task copies, recorded sha256 and images as they were. The MR text turn with the same MR attempt,
   // target ref and target_commit, guard rewrites and previous error (no rewrite spent); a conflict turn's
   // rebase onto target_commit again (the move's and a part's own commit only: from base_commit), its
   // conflict turn again on a conflict, else MR preparation's ready step with the saved MR text or the
   // move's end; only while the job's branch is checked out at the commit the park left and the index has
   // no unmerged files (else mr_conflict: nothing rebased, the files left as they are), and a conflict turn
-  // only for the rebase actually in progress (else mr_rebase_failed). Every step first needs the job's branch in its worktree and out of the user's
-  // checkout (else branch_in_checkout), no rebase in progress there (else rebase_in_progress) and no
-  // unmerged files (else mr_conflict): nothing launched or rebased, what was found there left as it is. A failure stops the job the way its step
+  // only for the rebase actually in progress (else mr_rebase_failed). Every step first needs a worktree
+  // it may go on in (checkMrWorktree). A failure stops the job the way its step
   // stops, a refusal with its own code; only a rebase the replay started is aborted. The job as the replay left it (the
   // Resume's reply): still preparing_mr while a turn runs, else where its rebase took it.
   async replay(job: Job, pause: Pause): Promise<Job> {
@@ -190,22 +216,8 @@ export class MrLimit {
     let started = false;
     try {
       const workspace = await settings.resolve(job.workspace);
-      // No step runs while the job's branch is not in its worktree (checkBranchFree, as before every Implementer turn): the user's
-      // checkout holding it, or the worktree switched to another branch while parked, stops the job (branch_in_checkout); nor while
-      // a rebase someone started during the park is in progress there (rebase_in_progress), which stays as it is. Nothing launched.
-      await locks.gitLocked(job.workspace, async () => {
-        await checkBranchFree(workspace.workCheckout, job.worktree, job.branch, job.ticket);
-        if (job.worktree !== null && (await rebaseInProgress(job.worktree))) {
-          throw new FactoryError('rebase_in_progress', `A rebase the factory did not start is in progress in the worktree of ${job.workspace}/${job.ticket}; MR preparation does not go on over it, and it was left as it is. Finish or abort it in the worktree, then tell the Implementer how to go on (its iteration is reviewed again).`);
-        }
-        // Nor over unmerged files someone left there during the park (a conflicted merge or stash apply): the writer's commit
-        // would reset them, a rebase would take them for its own conflicts. They stay as they are (mr_conflict).
-        const unmerged = job.worktree === null ? [] : await unmergedPaths(job.worktree);
-        if (unmerged.length > 0) {
-          const stop = unmergedStop(job, unmerged);
-          throw new FactoryError(stop.code, stop.message);
-        }
-      });
+      // No step runs over what someone did in the worktree during the park: a refusal is the job's stop.
+      await checkMrWorktree(locks, workspace.workCheckout, job);
       if (pause.step === 'mr_text') {
         const turn = { targetRef, targetCommit: job.target_commit!, attempt: job.mr_attempts, previousError: pause.mr?.previous_error, guardTurns: pause.mr?.guard_turns ?? 0 };
         await launchOrStop({ store, locks, settings }, job, 'mr_text', () => this.#ports.mrText.launch(job, workspace, turn));

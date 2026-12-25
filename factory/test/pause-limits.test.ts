@@ -4,8 +4,8 @@
 // round's park is captured with its resolved limit (parsed, or the fallback) and its fresh attempt,
 // with no classic record; the Resume's round reuses the sibling's stored attempt. A classic MR
 // preparation's MR text turn and conflict turns (its rebase's and the move's) park and replay, an
-// Abort that comes first wins, and a workflow canary's MR preparation still stops. The shared
-// helpers are test/support/pause.ts's.
+// Abort that comes first wins. On the workflow engine the MR text turn parks too and runs again on
+// Resume and at the reset. The shared helpers are test/support/pause.ts's.
 import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -1099,25 +1099,119 @@ test('Usage limit in a conflict turn raced by Abort: the park waits on the Git l
   }
 });
 
-test('Usage limit in the MR text turn of a workflow canary: its MR preparation is the workflow\'s and stops in needs_human, never parked', async () => {
+// An MR preparation on the workflow engine parked on a usage limit: its recovery runs the MR text turn again.
+
+// A workspace whose test command writes a line to the file runs each time it runs; how often it ran.
+async function countedTests(env: Env, repo: string, name: string): Promise<() => Promise<number>> {
+  const runs = join(temp, `${name}-runs`);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: `echo run >> '${runs}'` } } }, env.config);
+  return async () => (await readFile(runs, 'utf8').catch(() => '')).split('\n').length - 1;
+}
+
+async function startCanary(env: Env, ticket: string): Promise<void> {
+  const started = await runCli(env, ['start', 'app', ticket, '--workflow-canary']);
+  assert.equal(started.code, 0, started.stderr);
+}
+
+test('Usage limit in the MR text turn of a workflow canary: parked at mr_text without replay inputs, its draft settled once as a human stop; Resume by hand prepares the MR on the same iteration and MR attempt, the tests not run again and the run never pinned', async () => {
   const env = await newEnv('limit-mr-canary', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'limit-mr-canary-repo', false);
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
+  const testRuns = await countedTests(env, repo, 'limit-mr-canary');
   await putTask(env, repo, 'L-9', 'Canary');
-  await script(env, [{ write: { 'README.md': 'hello canary\n' }, text: 'iteration 1' }, LIMIT_ERROR]);
+  await script(env, [
+    { write: { 'README.md': 'hello canary\n' }, text: 'iteration 1' }, LIMIT_ERROR,
+    { write: { '.software-factory/L-9.mr.md': mrText('feat(L-9): Canary') }, text: 'prepared' },
+  ]);
   await reviewScript(env, [{ output: CLEAN }]);
   const jobs = new JobStore(env.state);
   const served = await serve(env);
   try {
-    const started = await runCli(env, ['start', 'app', 'L-9', '--workflow-canary']);
-    assert.equal(started.code, 0, started.stderr);
-    const stopped = await waitFor(served, 'L-9', 'needs_human', 1);
-    const { engine, workflow_superseded: pinned } = (await jobs.read('app', 'L-9'))!;
-    assert.deepEqual([engine, pinned], ['workflow', undefined]);
-    assert.match(stopped.error.message, /hit your 5-hour limit/);
-    const events = await eventsOf(env, 'L-9');
-    assert.deepEqual([events.filter((event) => event.state?.to === 'waiting_limit').length, events.filter((event) => event.type === 'interrupted').length], [0, 0]);
-    assert.equal((await jobs.read('app', 'L-9'))!.paused, undefined);
+    await startCanary(env, 'L-9');
+    const job = await waitParked(env, 'L-9');
+    assert.deepEqual([job.engine, job.workflow_superseded, job.iteration, job.mr_attempts, job.error], ['workflow', undefined, 1, 1, undefined]);
+    assert.deepEqual(job.paused, { from: 'preparing_mr', step: 'mr_text', at: job.paused!.at });
+    const record = await parkRecord(env, 'L-9');
+    assert.deepEqual([record.kind, record.outcome, record.disposition, record.provider_limit], ['mr_text', 'usage_limit', 'parked', { provider: 'claude', resets_at: job.limit!.resets_at }]);
+    const interrupted = async (): Promise<unknown[]> => (await eventsOf(env, 'L-9')).filter((event) => event.type === 'interrupted').map((event) => [event.iteration, event.step]);
+    assert.deepEqual(await interrupted(), [[1, 'mr_text']]);
+    assert.deepEqual(await deliveries(env, 'L-9'), ['mr_text needs_human human stop']);
+
+    const resumed = await runCli(env, ['resume', 'app', 'L-9']);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    assert.match(resumed.stdout, /^state: preparing_mr\niteration: 1\nstep: mr_text$/m);
+    await waitFor(served, 'L-9', 'ready_for_human_review', 1);
+    const ready = (await jobs.read('app', 'L-9'))!;
+    assert.deepEqual([ready.iteration, ready.mr_attempts, ready.workflow_superseded, ready.paused, ready.limit, ready.error], [1, 1, undefined, undefined, undefined, undefined]);
+    assert.deepEqual([await testRuns(), await count(env, 'fake-review'), await count(env, 'fake-claude')], [1, 1, 3]);
+    assert.deepEqual(await interrupted(), [[1, 'mr_text']]);
+    assert.deepEqual(await deliveries(env, 'L-9'), ['mr_text needs_human human stop', 'mr_text pass null', 'commit pass null']);
+    assert.deepEqual((await statesTo(env, 'L-9')).slice(-4), ['preparing_mr', 'waiting_limit', 'preparing_mr', 'ready_for_human_review']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Usage limit in the MR text turn of a workflow job after an Accept: the queue goes on by itself at the reset, with that one Accept, no new review and no second test run, on the same iteration and MR attempt', async () => {
+  const env = await newEnv('limit-mr-flow-accepted', { SF_REVIEW: 'on', SF_MAX_ITERATIONS: '1' });
+  const repo = await newRepo(env, 'limit-mr-flow-accepted-repo', false);
+  const testRuns = await countedTests(env, repo, 'limit-mr-flow-accepted');
+  await putTask(env, repo, 'L-20', 'Accepted');
+  const fix = (n: number): unknown => ({ verdict: 'fix', summary: `Problem ${n}.`, items: [{ path: 'a.txt', problem: `Problem ${n}.`, expected: `Solved ${n}.`, severity: 'major' }], accepted_sensitive: [] });
+  await script(env, [
+    { write: { 'a.txt': '1\n' } },
+    { write: { 'a.txt': '2\n' }, text: '| R1 | fixed | Done. |' },
+    { subtype: 'error_during_execution', errors: ["You've hit your limit · Try again in 3s"] },
+    { write: { '.software-factory/L-20.mr.md': mrText('feat(L-20): Accepted') }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [{ output: fix(1) }, { output: fix(2) }]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await startCanary(env, 'L-20');
+    const limited = await waitFor(served, 'L-20', 'needs_human', 2);
+    assert.equal(limited.error.code, 'iteration_limit');
+    const accepted = await runCli(env, ['accept', 'app', 'L-20']);
+    assert.equal(accepted.code, 0, accepted.stderr);
+    // Nothing by hand: the queue's timer resumes it.
+    await waitFor(served, 'L-20', 'ready_for_human_review', 2);
+    const ready = (await jobs.read('app', 'L-20'))!;
+    assert.deepEqual([ready.engine, ready.workflow_superseded, ready.iteration, ready.mr_attempts, ready.paused, ready.limit], ['workflow', undefined, 2, 1, undefined, undefined]);
+    assert.deepEqual((await statesTo(env, 'L-20')).slice(-4), ['preparing_mr', 'waiting_limit', 'preparing_mr', 'ready_for_human_review']);
+    const events = await eventsOf(env, 'L-20');
+    assert.deepEqual([events.filter((event) => event.type === 'gate_overridden').length, (await jobs.readGateOverride('app', 'L-20', 2)) !== undefined], [1, true]);
+    assert.deepEqual([await testRuns(), await count(env, 'fake-review'), await count(env, 'fake-claude')], [1, 2, 4]);
+    assert.deepEqual(await deliveries(env, 'L-20'), ['mr_text needs_human human stop', 'mr_text pass null', 'commit pass null']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Usage limit in the MR text turn of a workflow job, its worktree on another branch at the reset: the job is handed to you with branch_in_checkout, no turn starts and neither branch moves', async () => {
+  const env = await newEnv('limit-mr-flow-switched', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'limit-mr-flow-switched-repo', false);
+  await putTask(env, repo, 'L-21', 'Switched');
+  await countedTests(env, repo, 'limit-mr-flow-switched');
+  await script(env, [
+    { write: { 'README.md': 'hello switched\n' }, text: 'iteration 1' },
+    { subtype: 'error_during_execution', errors: ["You've hit your limit · Try again in 8s"] },
+    { write: { '.software-factory/L-21.mr.md': mrText('feat(L-21): Switched') }, text: 'never sent' },
+  ]);
+  await reviewScript(env, [{ output: CLEAN }]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await startCanary(env, 'L-21');
+    const job = await waitParked(env, 'L-21');
+    const worktree = worktreeOf(env, 'L-21');
+    git(worktree, 'checkout', '-q', '-b', 'L-21-elsewhere');
+    const at = (): string[] => [git(repo, 'rev-parse', job.branch).trim(), git(repo, 'rev-parse', 'L-21-elsewhere').trim(), git(worktree, 'symbolic-ref', '--short', 'HEAD').trim(), git(worktree, 'status', '--porcelain')];
+    const before = at();
+    const stopped = await waitFor(served, 'L-21', 'needs_human', 1);
+    assert.equal(stopped.error.code, 'branch_in_checkout');
+    assert.match(stopped.error.message, /the job's worktree is on L-21-elsewhere, not on L-21-switched/);
+    assert.deepEqual([(await jobs.read('app', 'L-21'))!.mr_attempts, await count(env, 'fake-claude'), at()], [1, 2, before]);
+    assert.deepEqual((await statesTo(env, 'L-21')).slice(-3), ['preparing_mr', 'waiting_limit', 'needs_human']);
+    assert.deepEqual(await deliveries(env, 'L-21'), ['mr_text needs_human human stop']);
   } finally {
     await stop(served);
   }

@@ -125,7 +125,7 @@ and every job on the classic engine, goes by the settings.
 
 | Code | Card says | What it means | What to do |
 | --- | --- | --- | --- |
-| `session_failed` | Implementer session failed (Usage limit reached when the message is a usage limit) | The Claude Code session errored or ended without a result. A usage limit normally parks the job instead (`waiting_limit`); during MR preparation it stops here. | Read the message; *Tell it to go on* (`sf say`), or Restart…. After a usage limit, wait for the reset and then tell it to go on. Check that `claude` is still logged in. |
+| `session_failed` | Implementer session failed (Usage limit reached when the message is a usage limit) | The Claude Code session errored or ended without a result. A usage limit normally parks the job instead (`waiting_limit`), also while the MR text is written. | Read the message; *Tell it to go on* (`sf say`), or Restart…. After a usage limit, wait for the reset and then tell it to go on. Check that `claude` is still logged in. |
 | `turn_failed` | Implementer session failed | The turn ended with an error result other than the turn limit. | As `session_failed`. |
 | `permission_mode_mismatch` | Implementer session failed | The session did not report permission mode `auto` (your Claude Code settings or version forbid it). | Check your Claude Code settings (`~/.claude/settings.json`, managed settings) and version, then *Tell it to go on* or Restart…. |
 | `sandbox_unavailable` | Sandbox unavailable | Claude Code's sandbox could not start (on Linux it needs bubblewrap). | Install or fix the sandbox (see [Install](install.md#prerequisites)), then *Tell it to go on*. |
@@ -193,7 +193,7 @@ A job whose session hits your plan's usage limit is not stopped but **parked** (
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `worktree_missing` (or another code in the message) | The automatic resume at the reset failed, for example because the worktree is gone. | Restart… or Abort…. |
+| `worktree_missing` (or another code in the message) | The automatic resume at the reset failed, for example because the worktree is gone. A job that was preparing its MR also stops here when its worktree is not on the job's branch or your checkout has that branch checked out (`branch_in_checkout`), when a rebase is in progress in the worktree (`rebase_in_progress`), or when it has unmerged files (`mr_conflict`). | Restart… or Abort…. For the last three, first put the worktree right: switch it back to the job's branch (or your checkout to another one), finish or abort the rebase, resolve or reset the files. Then Send a message (`sf say`); the iteration is reviewed again. |
 | `resume_failed` | The automatic resume failed for another reason (in the message). | Restart… or Abort…. |
 
 Under the rule `wait`, a parked job shows "Limit reset: resume?" with *Resume*; nothing is stopped.

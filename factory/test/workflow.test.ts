@@ -983,7 +983,9 @@ test('planning: classic describes the ten stages before the job, in order, with 
   // Points as proposalSource chooses them, on the scale writeProposal saves.
   assert.equal(fact('points', 'Scale'), TASK_POINTS.join(', '));
   assert.match(stage('points').does, /Without a Jira estimate the check proposes .*within the scale gets no proposal, one above it gets split advice/);
-  assert.deepEqual(stage('points').settings!.flatMap((setting) => setting.readers), ['proposalSource (factory/src/task-check-output.ts)', 'proposalSource (factory/src/task-check-output.ts)', 'writeProposal (factory/src/plan-approval.ts)']);
+  assert.equal(stage('points').when, 'for a plan with front matter and no points');
+  assert.deepEqual(names('points'), ['points and the Jira estimate (the Task\'s front matter)']);
+  assert.deepEqual(stage('points').settings!.flatMap((setting) => setting.readers), ['proposalSource (factory/src/task-check-output.ts)', 'writeProposal (factory/src/plan-approval.ts)']);
   // Where the check's results and the approval are kept, with the code that writes them; no other stage records.
   assert.deepEqual(planning.stages.filter((entry) => entry.records !== undefined).map((entry) => [entry.id, entry.records!.flatMap((record) => record.writers)]), [
     ['task_check', ['CheckStore (factory/src/task-check.ts)']],

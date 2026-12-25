@@ -1,12 +1,12 @@
 // The Task check's output (src/task-check.ts): the schemas its sessions answer in, the verdict a
 // stored record counts as, what the board shows of it, and the points a check proposes for an unpointed Task (ADR 0006, Part 2).
-// In a workspace whose engine is workflow (src/workspace-engine.ts), the Claude check of a Task
-// without a `points:` key estimates it (one of TASK_POINTS, or split advice above MAX_TASK_POINTS);
-// a Task whose front matter records the ticket's Jira estimate (readJiraEstimate) is not estimated,
-// and above MAX_TASK_POINTS the factory itself advises a split. The proposal is kept on the check's
-// record (CheckRecord.points_proposal) and counts only while that record is the current Task file's
-// check and the Task is still eligible (proposalFor). The primary check estimates (Claude's, or
-// Codex's when the workspace selects Codex alone); a supplemental Codex check never does.
+// The check of a Task with a front matter and without a `points:` key estimates it (one of
+// TASK_POINTS, or split advice above MAX_TASK_POINTS); a Task whose front matter records the
+// ticket's Jira estimate (readJiraEstimate) is not estimated, and above MAX_TASK_POINTS the factory
+// itself advises a split. The proposal is kept on the check's record (CheckRecord.points_proposal)
+// and counts only while that record is the current Task file's check and the Task is still eligible
+// (proposalFor). The primary check estimates (Claude's, or Codex's when the workspace selects Codex
+// alone); a supplemental Codex check never does.
 import { createHash } from 'node:crypto';
 import * as z from 'zod/v4';
 import { TASK_POINTS, type TaskPoints } from './jobs.js';
@@ -16,7 +16,6 @@ import { matchesGlob, scopeOf } from './rules.js';
 import { sliceFindings } from './slices.js';
 import type { CheckRecord } from './task-check.js';
 import { jiraTaskPoints, MAX_TASK_POINTS, mayTouch, parseFrontMatter, readJiraEstimate, taskScope, taskSha256 } from './task-file.js';
-import { readWorkspaceEngine } from './workspace-engine.js';
 
 export const FINDING_KINDS = ['decision', 'contradiction', 'missing', 'overreach', 'unclear'] as const;
 export type FindingKind = (typeof FINDING_KINDS)[number];
@@ -309,14 +308,13 @@ export const POINTS_INSTRUCTION = [
   '',
 ].join('\n');
 
-// Who proposes the points of a Task: the Claude check (claude), the factory from the Task's Jira
-// estimate above MAX_TASK_POINTS (jira_split), or nobody (none): a classic workspace, a Task without
-// a front matter, with a points key (an empty or invalid one included) or with a Jira estimate within
-// the scale.
+// Who proposes the points of a Task: the primary check (claude), the factory from the Task's Jira
+// estimate above MAX_TASK_POINTS (jira_split), or nobody (none): a Task without a front matter, with
+// a points key (an empty or invalid one included) or with a Jira estimate within the scale.
 export type ProposalSource = 'claude' | 'jira_split' | 'none';
 
-export async function proposalSource(workspace: string, stateRoot: string, task: string, ticket: string): Promise<ProposalSource> {
-  if ((await readWorkspaceEngine(workspace, stateRoot)) !== 'workflow' || parseFrontMatter(task)?.has('points') !== false) {
+export function proposalSource(task: string, ticket: string): ProposalSource {
+  if (parseFrontMatter(task)?.has('points') !== false) {
     return 'none';
   }
   const jira = readJiraEstimate(task, ticket);

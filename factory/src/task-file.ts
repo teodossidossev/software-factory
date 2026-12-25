@@ -15,7 +15,6 @@ import { carriedEstimate, checkFactoryPlan, guardJiraWrite, hasJiraMarks, jiraPr
 import { type Job, TASK_POINTS, type TaskPoints, TERMINAL_STATES, type JobStore } from './jobs.js';
 import { withLock } from './pid-lock.js';
 import { type Workspace, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
-import { readWorkspaceEngine } from './workspace-engine.js';
 
 export const TICKET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const TICKET_DESCRIPTION = '1-64 characters of A-Z, a-z, 0-9, ".", "_" and "-", starting with a letter or digit';
@@ -492,11 +491,10 @@ export async function writeTask(workspace: Workspace, ticket: string, content: s
   return (await writeTaskWithText(workspace, ticket, content, jobs, options)).result;
 }
 
-// writeTask, answering the text written too. In a workspace whose engine is workflow (read from
-// the state directory of jobs), a write over a planner Task that is not a skeleton keeps the saved
-// file's Jira estimate (carriedEstimate); the file is read within the write's serialized section, so no other
-// write of this process comes between the read and the write. The content checks, the attachment
-// check and the sha256 apply to the text written.
+// writeTask, answering the text written too. A text that is not a skeleton, written over a planner
+// Task, keeps the saved file's Jira estimate (carriedEstimate); the file is read within the write's
+// serialized section, so no other write of this process comes between the read and the write. The
+// content checks, the attachment check and the sha256 apply to the text written.
 export function writeTaskWithText(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<{ result: WriteTaskResult; text: string }> {
   return serialized(() => writeTaskSerialized(workspace, ticket, content, jobs, options));
 }
@@ -531,7 +529,7 @@ async function writeTaskLocked(workspace: Workspace, ticket: string, content: st
   } else {
     guardJiraWrite(saved, content, ticket);
     const planner = saved !== undefined && !hasJiraMarks(saved) && !isDraft(content);
-    text = planner && (await readWorkspaceEngine(workspace.name, dirname(jobs.root))) === 'workflow' ? carriedEstimate(content, saved, ticket) : content;
+    text = planner ? carriedEstimate(content, saved, ticket) : content;
   }
   const buffer = checkTaskContent(ticket, text);
   await refuseWhileJobRunning(workspace, ticket, jobs);

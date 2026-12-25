@@ -600,7 +600,7 @@ function createMcpServer(
         `automatically after write_task, or the user presses Check). running: a check of the ticket runs now; pending: an automatic check of it is scheduled and has not started; call again until ` +
         `both are false. paraphrase is the checker's reading of the Task; findings are decision, contradiction, missing, overreach or unclear, each blocker, major or nit; files are the files it ` +
         `expects to change; verdict is ready (no blocker or major in either check), not_ready, failed (error says why; never ready), or none when the current Task file has no check (a check of an ` +
-        `earlier version does not count); codex is Codex's check of the same version (verdict, reason, findings, error, model), run for a Task not written by ChatGPT's write_task, or null: its findings count as the others; a failed one holds nothing. points_proposal, in a workflow workspace for a Task ` +
+        `earlier version does not count); codex is Codex's check of the same version (verdict, reason, findings, error, model), run for a Task not written by ChatGPT's write_task, or null: its findings count as the others; a failed one holds nothing. points_proposal, for a Task with front matter and ` +
         `without points:, is the check's proposed points (null with split true: split advice) and reason, with sha256, the Task file's own sha256, and proposal_id (null for split advice); ` +
         `absent when none counts. Rewrite the Task from the findings with write_task. Starts nothing.`,
       inputSchema: z.strictObject({ workspace: workspaceName, ticket: ticketKey }),

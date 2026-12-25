@@ -308,15 +308,12 @@ planning:
           handler: claude
         - kind: builtin
           handler: points
-      when: in a workspace on the workflow engine, for a plan without points
+      when: for a plan with front matter and no points
       does: Without a Jira estimate the check proposes story points; a Jira estimate within the scale gets no proposal, one above it gets split advice. A numeric proposal you approve is saved into the plan.
       facts:
         - label: Scale
           value: 1, 2, 3, 5, 8, 13
       settings:
-        - name: the workspace's engine (sf workflow engine)
-          readers:
-            - proposalSource (factory/src/task-check-output.ts)
         - name: "points and the Jira estimate (the Task's front matter)"
           readers:
             - proposalSource (factory/src/task-check-output.ts)

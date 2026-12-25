@@ -95,7 +95,7 @@ const issueImportSchema = z.strictObject({
   prefixes: z.array(z.string().regex(ISSUE_PREFIX_PATTERN, 'must be an issue key prefix: A-Z, then up to 19 of A-Z, 0-9 and _')).min(1).max(MAX_ISSUE_PREFIXES),
   site: z.string().regex(ISSUE_SITE_PATTERN, JIRA_SITE_MESSAGE),
   hook: absolutePath,
-  // The Jira field of a workflow workspace's estimate (src/issue-import.ts issueEstimate): a
+  // The Jira field of an issue's estimate (src/issue-import.ts issueEstimate): a
   // customfield_<digits> ID or a field's display name; trimmed, one line of 1 to 200 characters.
   points_field: z.string().trim().min(1).max(MAX_POINTS_FIELD_CHARS).regex(/^[^\r\n]*$/, 'must be one line').optional(),
 });

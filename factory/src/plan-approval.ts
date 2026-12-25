@@ -122,9 +122,8 @@ export async function checkPlanApproval(workspace: Workspace, ticket: string, co
 // numeric with proposalId (task_changed otherwise); text with its points line is written over the
 // revision read, recorded as edited by you. The sha256 written.
 async function writeProposal(workspace: Workspace, ticket: string, text: string, history: TicketHistory, jobs: JobStore, proposalId: string): Promise<string> {
-  const stateRoot = dirname(jobs.root);
-  const record = await new CheckStore(stateRoot).read(workspace.name, ticket, await currentCheckSha256(workspace, ticket, text));
-  const proposal = proposalFor(record, text, await proposalSource(workspace.name, stateRoot, text, ticket));
+  const record = await new CheckStore(dirname(jobs.root)).read(workspace.name, ticket, await currentCheckSha256(workspace, ticket, text));
+  const proposal = proposalFor(record, text, proposalSource(text, ticket));
   if (proposal === undefined || proposal.points === null || proposal.proposal_id !== proposalId) {
     throw new FactoryError('task_changed', `${TASK_DIR}/${ticket}.md or its points estimate changed since you reviewed them; read them again before approving.`);
   }

@@ -898,10 +898,7 @@ test('dashboard Approve plan and N points (SF-379) through the real Setup: point
   const env = await newEnv('dash-plan-points');
   const repo = await newRepo(env, 'dash-plan-points-repo', true);
   await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
-    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
-  }));
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'classic', revision: 0, history: [] }));
   const jobs = new JobStore(env.state);
   // A history whose plan_approved append can be made to fail (the receipt).
   let failReceipt = false;

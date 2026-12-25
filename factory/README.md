@@ -6747,10 +6747,10 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/digest-settings` | `{"times"?: ["HH:MM", ...], "weekdays_only"?: boolean, "language"?: string}`, at least one key | `Setup.saveDigestSettings` (SF-103, SF-210): only the keys given change; `times` 1 to 4 distinct `HH:MM`, written sorted, a stored `at` removed; bad times or a bad language `400 invalid_digest_settings` ("1 to 4 times, each HH:MM from 00:00 to 23:59, no time twice"); the model stays; result the settings `{times, weekdays_only, language}` |
 | `POST api/digests/run` | `{}` | `Digests.start('manual')` (SF-103): answers at once `{started: true}`; `409 digest_running` while a digest runs; 404 without the digest |
 | `POST api/workspaces/<name>/remove` | `{}` | `Setup.removeWorkspace`; `409 workspace_busy` while the workspace has a live job; result `{removed}` |
-| `POST api/tickets` | `{"workspace", "ticket", "title", "request", "owner"?: "chatgpt" \| "claude_code", "jira_points"?: {"issue": string, "raw": number}}` | `Setup.createTicket`: the ticket skeleton through the Task file writer, the request and the Context owner (`chatgpt` when left out) kept for the conversation; result `{workspace, ticket, path, base}`, with `auto_planner: true` when the workspace has it (section Workspace registry); `jira_points` takes no other key (`points` included) and a finite positive `raw`, else `400 invalid_body`; an `issue` that is not the ticket, or a workspace on the classic engine, is `400 invalid_content` (section Issue import, Jira points) |
+| `POST api/tickets` | `{"workspace", "ticket", "title", "request", "owner"?: "chatgpt" \| "claude_code", "jira_points"?: {"issue": string, "raw": number}}` | `Setup.createTicket`: the ticket skeleton through the Task file writer, the request and the Context owner (`chatgpt` when left out) kept for the conversation; result `{workspace, ticket, path, base}`, with `auto_planner: true` when the workspace has it (section Workspace registry); `jira_points` takes no other key (`points` included) and a finite positive `raw`, else `400 invalid_body`; an `issue` that is not the ticket is `400 invalid_content` (section Issue import, Jira points) |
 | `POST api/tickets/<ws>/<ticket>/owner` | `{"owner": "chatgpt" \| "claude_code"}` | `Setup.setTicketOwner` (the ticket page's *Plan with*): rewrites `<state dir>/requests/<ws>/<ticket>.owner`; the names checked, `409 job_active` while a job of the ticket is live, `404 task_not_found` without a Task file listed as a ticket; result the ticket's row as the tickets payload has it (with `owner` and its `conversation`, without the queue fields); every page gets the tickets again; POST only |
 | `POST api/tickets/<ws>/<ticket>/chat` | `{"url": string \| null}` | `Setup.setPlanningChat` (SF-208, the planning chat link's Save and Remove): writes `<state dir>/requests/<ws>/<ticket>.chat` (null removes it); the names checked, allowed while a job of the ticket is live, `404 task_not_found` without the ticket's active Task file, `400 invalid_chat_link` for anything but a `https://chatgpt.com/` link or a `https://claude.ai/code/<session>` link; result `{workspace, ticket, planning_chat}`; every page gets the tickets and the jobs again; POST only |
-| `POST api/tickets/<ws>/<ticket>/import` | `{}` | `importIssue` (section Issue import): the issue read of the key in the path for the New ticket form; result `{ticket, title, request, images: [{name, url}]}`, with `jira_points` (`{issue, raw, points?}` or `null`) in a workspace on the workflow engine; nothing is stored and no page is told; `409 issue_import_off`, `400 issue_key_invalid`, `403 issue_key_not_allowed`, `403 issue_import_refused` (the allowlist hook's refusal), `503 issue_import_unavailable`, `404 issue_not_found`, `502 issue_import_failed`, `404 workspace_not_found`; names that fail the workspace or ticket pattern: an empty 404, as every ticket route; an empty 404 without the issue read; POST only |
+| `POST api/tickets/<ws>/<ticket>/import` | `{}` | `importIssue` (section Issue import): the issue read of the key in the path for the New ticket form; result `{ticket, title, request, images: [{name, url}], jira_points}`, `jira_points` always there (`{issue, raw, points?}`, or `null` without a usable estimate); nothing is stored and no page is told; `409 issue_import_off`, `400 issue_key_invalid`, `403 issue_key_not_allowed`, `403 issue_import_refused` (the allowlist hook's refusal), `503 issue_import_unavailable`, `404 issue_not_found`, `502 issue_import_failed`, `404 workspace_not_found`; names that fail the workspace or ticket pattern: an empty 404, as every ticket route; an empty 404 without the issue read; POST only |
 | `POST api/tickets/<ws>/<ticket>/planner` | `{}` | `startPlanner` (`sf planner start`, section MCP endpoint, The planner session) through the dashboard's planner: only for a ticket of the tickets list (an empty 404 otherwise, before the body is read); it answers once start has watched the new session (about 3 s): `{started, session}`, `started` false with the session that runs already; `409` for `planner_starting`, `planning_copy_missing`, `planning_copy_unsafe` and `planning_copy_untrusted`, `404 workspace_not_found`, `500` with its code for `planner_start_failed` and `invalid_config`; every page gets the tickets again |
 | `POST api/tickets/<ws>/<ticket>/planner/stop` | `{}` | `stopPlanner` (`sf planner stop`): result `{stopped}`, the session it ended or `null` when none ran; for any ticket names (a job of the ticket may have started); `409 planner_starting` while a start of the ticket is under way; every page gets the tickets again; POST only |
 | `POST api/tickets/<ws>/<ticket>/planner/discuss` | `{}` | `startPlanner` on the job's result (*Discuss the result* for a ticket the Claude planner plans): only for a ticket with a job (an empty 404 otherwise, before the body is read); with the job read again, `404 job_not_found` "There is no job for <ws>/<ticket>.", `409 job_merged` for a pushed job whose run is merged, and `409 invalid_state` "The job is <state>; Discuss the result needs a job that waits for the user (needs_human, ready_for_human_review, handed_over) or a pushed job that waits for its merge.", else the start with the job's iteration: a new session in the planning copy whose first message is the message about the job's result, `result_of` the iteration; result `{started, session}` as `POST .../planner`, `started` false with the session that runs already (never restarted, typed into or given a new `result_of`); the planner's refusals as start's; who plans the ticket is not checked; no remote `confirm`; every page gets the tickets again; POST only |
@@ -7753,8 +7753,8 @@ dashboard's `POST api/tickets/<ws>/<ticket>/import` runs it (section Dashboard).
 Every field but `points_field` is required inside it. `prefixes`: 1 to 20 issue key prefixes (`A-Z`, then up to 19 of
 `A-Z`, `0-9` and `_`). `site`: the Jira site's host name in lower case; the session passes it as
 the `cloudId` of every call. `hook`: the absolute path of your PreToolUse allowlist hook for the
-Atlassian tools; there is no default. `points_field` (optional, used only on the workflow engine,
-below): the Jira field of the estimate, a `customfield_<digits>` ID or a field's display name; it
+Atlassian tools; there is no default. `points_field` (optional; see Jira
+points below): the Jira field of the estimate, a `customfield_<digits>` ID or a field's display name; it
 is trimmed and must then be one line of 1 to 200 characters. The Setup's Edit keeps `issue_import`
 as it is. Absent, or `"on": false`: no import.
 
@@ -7779,8 +7779,8 @@ as it is. Absent, or `"on": false`: no import.
    - `issue_import_failed` `The issue read answered without reading <key>; nothing is filled.` when
      no `getJiraIssue` call passed your hook.
 
-Nothing is stored: the caller gets `{ticket, title, request, images}` (with `jira_points` on the
-workflow engine, below).
+Nothing is stored: the caller gets `{ticket, title, request, images, jira_points}` (Jira points,
+below).
 
 **The session's limits.** One structured session (`runStructuredSession`) in an empty temporary
 folder, removed after it: no built-in tool (`tools: []`), no setting sources, no sandbox, one MCP
@@ -7849,13 +7849,7 @@ JPEG, WebP or GIF by their type or file name) are listed by name, the first 20 o
 `https://<site>/` link without whitespace and at most 500 characters; any other image is listed by
 name alone, so a crafted link cannot pose as the site's.
 
-**Jira points (workflow engine only).** A workspace's engine is read from
-`<state dir>/workspace-engines/<ws>.json` (`readWorkspaceEngine`, `src/workspace-engine.ts`): its
-`mode`, from the strict settings only. A missing, unreadable or invalid file (a link or anything
-but a regular file, or one outside the strict schema, the old `{"mode": ...}` shape included), or a
-name that is not a workspace name, is `classic`; `sf workflow engine` alone writes the file
-(section Workflow engine switch). On `classic` the read, its prompt and its
-answer are as above. On `workflow`:
+**Jira points.** Every read looks for the issue's estimate too:
 
 - The prompt asks `getJiraIssue` for `fields: ["*all"]` and `expand: "names"` (for `executeRead`,
   inside its `inputs`); the key, site and hook checks are the same.
@@ -7871,8 +7865,8 @@ answer are as above. On `workflow`:
   `points_field` has no fallback. A value is usable only as a finite positive JSON number (a string
   is not). Exactly one usable field gives the raw estimate; two usable fields, or two results with
   different values, give none.
-- The answer adds `jira_points`: `{issue, raw, points}` with `points` the smallest of 1, 2, 3, 5, 8
-  and 13 at or above `raw` (an off-scale value and a fraction round up: 4 is 5, 0.5 is 1), or
+- The answer always has `jira_points`: `{issue, raw, points}` with `points` the smallest of 1, 2, 3,
+  5, 8 and 13 at or above `raw` (an off-scale value and a fraction round up: 4 is 5, 0.5 is 1), or
   `{issue, raw}` above 13 (the ticket should be split), or `null` without a usable estimate.
 
 The New ticket form shows the estimate after Fill's status: `Jira estimate <issue>: <raw> →
@@ -7881,15 +7875,15 @@ form's workspace or key (a change back included) drops it, and an answer that co
 change fills nothing: `The workspace or issue key changed. Fill from the issue again.`. Create and
 Create & plan send `jira_points: {issue, raw}` of the last Fill of the same workspace and key; a
 refused create keeps the estimate, a create drops it. `Setup.createTicket` takes it only for its own
-ticket in a `workflow` workspace (else `400 invalid_content` before anything is written) and
-writes `# Jira estimate <ticket>: <raw>` and `points: <points>` as the skeleton's last front-matter
+ticket (else `400 invalid_content` before anything is written) and writes
+`# Jira estimate <ticket>: <raw>` and `points: <points>` as the skeleton's last front-matter
 lines; above 13 the comment alone, and the skeleton ends with `Split this ticket because its Jira
 estimate of <raw> points exceeds 13.` after its note. `readJiraEstimate(content, ticket)` reads
 the comment back (exactly one for the ticket in the front matter, a finite positive decimal,
 exponent notation included).
 
-On `workflow` the Task file writer (`writeTaskWithText`: `write_task`, the ticket page's Save, the
-review job's Task) keeps that provenance: a text that is not a skeleton, written over a file with
+The Task file writer (`writeTaskWithText`: `write_task`, the ticket page's Save, the review job's
+Task) keeps that provenance: a text that is not a skeleton, written over a file with
 the ticket's Jira comment, loses its own `# Jira estimate <ticket>:` lines and gets the saved one
 right before its closing `---`, then the saved `points:` line when its front matter has no
 `points:` key (one of its own, an empty one included, stays and is checked at Start as usual); the

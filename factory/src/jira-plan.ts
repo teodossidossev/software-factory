@@ -18,7 +18,6 @@ import { FactoryError } from './errors.js';
 import type { JiraPoints } from './issue-import.js';
 import { TASK_POINTS, type TaskPoints } from './jobs.js';
 import { DRAFT_MARKER, frontMatterParts, OLD_DRAFT_MARKER, parseFrontMatter } from './task-file.js';
-import { readWorkspaceEngine } from './workspace-engine.js';
 
 export const SNAPSHOT_OPEN = '<!-- sf:jira-snapshot -->';
 export const SNAPSHOT_CLOSE = '<!-- /sf:jira-snapshot -->';
@@ -98,17 +97,14 @@ export function carriedEstimate(incoming: string, saved: string, ticket: string)
 }
 
 // The Jira raw a new planner skeleton takes (Create): none without jira; else refused with
-// invalid_content, before anything is written, unless its issue is the ticket, its raw a finite
-// positive number and the workspace's engine (read under the state directory root) workflow.
-export async function jiraDraftRaw(jira: { issue: string; raw: number } | undefined, ticket: string, workspace: string, root: string): Promise<number | undefined> {
+// invalid_content, before anything is written, unless its issue is the ticket and its raw a finite
+// positive number.
+export function jiraDraftRaw(jira: { issue: string; raw: number } | undefined, ticket: string): number | undefined {
   if (jira === undefined) {
     return undefined;
   }
   if (jira.issue !== ticket || !Number.isFinite(jira.raw) || jira.raw <= 0) {
     throw new FactoryError('invalid_content', `The Jira estimate must be a positive number read from ${ticket} itself.`);
-  }
-  if ((await readWorkspaceEngine(workspace, root)) === 'classic') {
-    throw new FactoryError('invalid_content', `Workspace "${workspace}" runs the classic engine, which takes no Jira estimate.`);
   }
   return jira.raw;
 }

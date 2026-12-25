@@ -3,7 +3,7 @@
 // read-only seam (readOnlySessionOptions with and without mcp), the checks before any session, every
 // answer of the user's hook (runAllowlistHook) and the hook's environment, the callback's own
 // denials, the server's sign-in, the failures and the timeout, the request text's cleaning, images
-// and bound. The harness is imported for its default engine alone, which holds in this process.
+// and bound.
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,14 +12,13 @@ import { after, before, test } from 'node:test';
 import type { HookCallback, HookJSONOutput, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { FactoryError } from '../src/errors.js';
 import {
-  ATLASSIAN_MCP_URL, HOOK_MAX_OUTPUT, importIssue, ISSUE_ALLOWED_TOOLS, ISSUE_MAX_TURNS, ISSUE_SCHEMA, type IssueOutput, issuePrompt, issueRequest, type IssueSession, MAX_LISTED_IMAGES,
+  ATLASSIAN_MCP_URL, HOOK_MAX_OUTPUT, importIssue, ISSUE_ALLOWED_TOOLS, ISSUE_MAX_TURNS, ISSUE_SCHEMA, type IssueImportOptions, type IssueOutput, issuePrompt, issueRequest, type IssueSession, MAX_LISTED_IMAGES,
   runAllowlistHook,
 } from '../src/issue-import.js';
 import { Redactor } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
 import { readOnlySessionOptions, REVIEW_DENIED_TOOLS, type ReviewOptions, type StructuredOutcome, type StructuredSession } from '../src/review.js';
 import { MAX_REQUEST_BYTES } from '../src/setup.js';
-import './support/harness.js';
 
 const KEY = 'ABC-123';
 const SITE = 'example.atlassian.net';
@@ -84,8 +83,6 @@ const issueImport = (hook: string) => ({ on: true, prefixes: ['ABC'], site: SITE
 before(async () => {
   temp = await realpath(await mkdtemp(join(tmpdir(), 'sf-issue-test-')));
   config = join(temp, 'config');
-  // Empty: the read finds no engine file of the machine's own factory.
-  process.env.SF_STATE_DIR = join(temp, 'state');
   const deny = await script('deny.sh', ECHO_DENY);
   // Refuses listJiraIssueComments only, after a pause, so it answers after a getJiraIssue run at once.
   const denyComments = await script('deny-comments.sh', `input=$(cat)\ncase "$input" in *listJiraIssueComments*) sleep 0.2; ${ECHO_DENY};; esac`);
@@ -162,7 +159,7 @@ function fake(script: { init?: Array<{ name: string; status: string }> | null; c
 const GET: Call = { tool: 'mcp__atlassian__getJiraIssue', input: { cloudId: SITE, issueIdOrKey: KEY } };
 const COMMENTS: Call = { tool: 'mcp__atlassian__listJiraIssueComments', input: { cloudId: SITE, issueIdOrKey: KEY } };
 const READ_ARGS = { configDir: '', claudePath: undefined, model: undefined };
-const read = (workspace: string, key: string, session: IssueSession, extra: { timeoutMs?: number; signal?: AbortSignal } = {}) => importIssue(workspace, key, { ...READ_ARGS, configDir: config, session, ...extra });
+const read = (workspace: string, key: string, session: IssueSession, extra: Pick<IssueImportOptions, 'timeoutMs' | 'signal' | 'expectedSite' | 'expectedSettings'> = {}) => importIssue(workspace, key, { ...READ_ARGS, configDir: config, session, ...extra });
 
 const factoryError = (code: string, message: string | RegExp) => (error: unknown): boolean => {
   assert.ok(error instanceof FactoryError, String(error));
@@ -193,11 +190,27 @@ test('II-1: a read through the logging hook gives the title, the request text, t
     jira_points: { issue: KEY, raw: 4, points: 5 },
   });
   assert.deepEqual(seen.answers, [{}, {}]);
-  assert.equal(seen.prompt, issuePrompt(KEY, SITE, true));
-  assert.ok(seen.prompt!.includes(`with issueIdOrKey "${KEY}", fields ["*all"] and expand "names".`), seen.prompt);
+  assert.equal(seen.prompt, issuePrompt(KEY, SITE));
   const calls = (await readLog('main')).split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line) as { tool_name: string; tool_input: unknown });
   assert.deepEqual(calls.map((call) => [call.tool_name, call.tool_input]), [[GET.tool, GET.input], [COMMENTS.tool, COMMENTS.input]]);
   assert.equal((await read(WS, KEY, fake({ calls: [GET], outcome: () => ok(OUTPUT) }).session)).jira_points, null);
+});
+
+test('II-1: every read, with and without an expected site and expected settings, asks for all fields and their names; an issue without an estimate gives null', async () => {
+  const issue = { key: KEY, fields: { customfield_10016: null }, names: { customfield_10016: 'Story Points' } };
+  const settings = { prefixes: ['ABC'], site: SITE, hook: join(temp, 'main.sh') };
+  for (const expected of [{}, { expectedSettings: settings }, { expectedSite: SITE, expectedSettings: settings }]) {
+    const { session, seen } = fake({
+      calls: [GET],
+      outcome: async (options) => {
+        await options.onMessage?.({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-0', content: JSON.stringify(issue) }] } } as unknown as SDKMessage);
+        return ok(OUTPUT);
+      },
+    });
+    const imported = await read(WS, KEY, session, expected);
+    assert.deepEqual([Object.hasOwn(imported, 'jira_points'), imported.jira_points], [true, null], JSON.stringify(expected));
+    assert.equal(seen.prompt!.split('\n')[3], '1. Call mcp__atlassian__getJiraIssue with issueIdOrKey "ABC-123", fields ["*all"] and expand "names". When it is not among your tools, call mcp__atlassian__executeRead with name "getJiraIssue" and inputs {"issueIdOrKey": "ABC-123", "fields": ["*all"], "expand": "names"}.', JSON.stringify(expected));
+  }
 });
 
 test('II-2: the session\'s options are read-only with the Atlassian server alone, its folder is removed; readOnlySessionOptions with and without mcp', async () => {

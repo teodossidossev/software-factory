@@ -1172,19 +1172,19 @@ test('the estimating schemas (SF-379): points_estimate required and nullable in 
   assert.ok(POINTS_INSTRUCTION.includes('1, 2, 3, 5, 8, 13') && POINTS_INSTRUCTION.includes('larger than 13'));
 });
 
-test('proposalSource, proposalOf and proposalFor (SF-379): explicit points, Jira provenance; the redacted, cut reason and the id; only a successful record of the exact text that the source still gives', async () => {
-  const env = await newEnv('points-source');
-  const source = (task: string, ticket = 'C-1'): Promise<string> => proposalSource('app', env.state, task, ticket);
-  assert.equal(await source(taskText('C-1')), 'claude');
-  assert.equal(await source(taskText('C-1', 'points: 5\n')), 'none');
-  assert.equal(await source(taskText('C-1', 'points:\n')), 'none');
-  assert.equal(await source(taskText('C-1', 'points: 4\n')), 'none');
-  assert.equal(await source(taskText('C-1', '# Jira estimate C-1: 3\n')), 'none');
-  assert.equal(await source(taskText('C-1', '# Jira estimate C-1: 13\n')), 'none');
-  assert.equal(await source(taskText('C-1', '# Jira estimate C-1: 13.5\n')), 'jira_split');
-  assert.equal(await source(taskText('C-1', '# Jira estimate C-1: 21\n')), 'jira_split');
-  assert.equal(await source(taskText('C-1', '# Jira estimate OTHER-1: 21\n')), 'claude', 'another issue\'s estimate');
-  assert.equal(await source(taskText('C-1', 'points: 5\n# Jira estimate C-1: 21\n')), 'none');
+test('proposalSource, proposalOf and proposalFor (SF-379): no front matter, explicit points, Jira provenance; the redacted, cut reason and the id; only a successful record of the exact text that the source still gives', () => {
+  const source = (task: string): string => proposalSource(task, 'C-1');
+  assert.equal(source(taskText('C-1')), 'claude');
+  assert.equal(source('# C-1: Greet the reader\n\nGreet the reader in README.md.\n'), 'none', 'no front matter');
+  assert.equal(source(taskText('C-1', 'points: 5\n')), 'none');
+  assert.equal(source(taskText('C-1', 'points:\n')), 'none');
+  assert.equal(source(taskText('C-1', 'points: 4\n')), 'none');
+  assert.equal(source(taskText('C-1', '# Jira estimate C-1: 3\n')), 'none');
+  assert.equal(source(taskText('C-1', '# Jira estimate C-1: 13\n')), 'none');
+  assert.equal(source(taskText('C-1', '# Jira estimate C-1: 13.5\n')), 'jira_split');
+  assert.equal(source(taskText('C-1', '# Jira estimate C-1: 21\n')), 'jira_split');
+  assert.equal(source(taskText('C-1', '# Jira estimate OTHER-1: 21\n')), 'claude', 'another issue\'s estimate');
+  assert.equal(source(taskText('C-1', 'points: 5\n# Jira estimate C-1: 21\n')), 'none');
 
   const task = taskText('C-1');
   const at = '2026-12-12T10:00:00.000Z';
@@ -1218,9 +1218,11 @@ test('proposalSource, proposalOf and proposalFor (SF-379): explicit points, Jira
   assert.equal(proposalFor(undefined, task, 'claude'), undefined);
 });
 
-test('sf check-task of a Task without points (SF-379): the estimate instruction and schema; the redacted proposal on a not_ready record with its verdict and cost; printed with both digests; task_check and the dashboard view show it while it counts', async () => {
+test('sf check-task of a Task without points (SF-379), in a workspace whose engine file says classic: the estimate instruction and schema; the redacted proposal on a not_ready record with its verdict and cost; printed with both digests; task_check and the dashboard view show it while it counts', async () => {
   const content = taskText('C-60');
   const { env, repo } = await checkEnv('check-points', 'C-60', content);
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'classic', revision: 0, history: [] }), { mode: 0o600 });
   await reviewScript(env, [{ output: { ...OUTPUT, points_estimate: { points: 5, split: false, reason: `Two modules, sk-${'a'.repeat(20)} aside, and tests.` } } }]);
   const run = await runCli(env, ['check-task', 'app', 'C-60']);
   assert.equal(run.code, 0, run.stderr);

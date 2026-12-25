@@ -121,7 +121,7 @@ export interface TicketInput {
   title: string;
   request: string;
   owner?: TicketOwner;
-  // The Jira estimate that Fill from the issue read for this ticket (a planner skeleton of a workflow workspace only).
+  // The Jira estimate that Fill from the issue read for this ticket (a planner skeleton only).
   jira_points?: { issue: string; raw: number };
   // The source the form shows (src/planning-source.ts createSource); absent: the workspace's.
   planning_source?: PlanningSource;

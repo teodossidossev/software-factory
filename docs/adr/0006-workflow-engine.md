@@ -462,6 +462,16 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **What a failure does.** A step with `fix` that failed makes a check that is ready otherwise a failed one, and the start waits. A plan that is not ready stays so. A step with `comments` that failed holds nothing.
 > - **A plan without a check is not read.** The step has no trigger of its own: a plan that needs no plan check starts without it, and the ticket's page says so for each step.
 
+> Amendment 2026-12-25: A part moves onto its base on its own workflow (SF-578-2, coordinator default).
+>
+> - **What the move is.** Once the ticket that a part builds on is merged, the move goes back to the workflow's step that runs Clean, and the ordinary MR preparation runs once more with `origin/<base>` as its target. It is staged and applied as a command of the user is, before anything changes, and it counts as no iteration, no edge and no round. No run is pinned to the classic engine for a move any more; a pin of that kind from before still reads.
+> - **What runs again.** The MR text, the last review and the design review where the workspace or the workflow has them, and the tests, because their pass was measured on the old base. A pass on exactly the same files is taken over. The end-to-end command's pass and the user's Accept over failed tests stay.
+> - **A part on a newer commit of the other ticket.** Its reviewed tree was made on an older base, so its tests run on its worktree. Commit then finds a tree that no review has seen, and that becomes the next iteration with a review of its own. The quality floor takes a check's pass there on the tree that the check itself saw.
+> - **A part in the user's checkout.** The factory takes it back first, without a notification, and hands it over again at the end. When the move is refused in between, the part waits in its own worktree for the next pass.
+> - **A cut.** The move is over only when the job has left the other ticket's commit. Until then the pickup or the next pass goes on with the same move.
+> - **What it replaces.** "A part's move onto its base" under "What stays" in SF-472-2's amendment above: a conflict of a move is the Fix `Conflict` too. In "How the design proof holds delivery", the sentence that the proof follows a move holds for the classic engine alone: here the move starts only from the proved commit, and its preparation has a design review of its own. "A Move's test" under "What stays on this machine" in SF-541's amendment means the classic engine's.
+> - **What stays.** The move of a run on the classic engine and of a run pinned to it.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

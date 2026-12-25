@@ -80,7 +80,7 @@ import { type DeliveryAttempt } from './delivery-effects.js';
 import { type ClassicStop, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { stagedApply, stopLostJoinProof } from './e2e-baseline.js';
-import { carryProvedChecks, continuedFrom, FLOOR_UNMET, interruptedChecks, pinOf, retriedOf, staleCheck } from './workflow-command-adapters.js';
+import { carryProvedChecks, continuedFrom, FLOOR_UNMET, interruptedChecks, pinOf, preparationStale, retriedOf, staleCheck } from './workflow-command-adapters.js';
 import { journalPublishes, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { reconcileAtGate } from './workflow-continuations.js';
 import { NO_TEST_COMMAND } from './workflow-dispatch-pickup.js';
@@ -112,7 +112,7 @@ export interface StepOutcome {
   // The step the run belongs to (a check's guarded launch's own step), the join's child its boundary completes (childOf).
   stepId?: string;
   stalled?: number; // a review round that asks for a Fix: the number for its edges' counters under SF_MAX_ITERATIONS (judgeRound's uses)
-  target?: string; // prepare: the target commit Clean selected for this preparation, not saved yet (a continuation's carried proof is pinned to it)
+  target?: string; offPart?: boolean; // prepare: the target commit Clean selected for this preparation, not saved yet (a continuation's carried proof is pinned to it); whether it takes a part off the other ticket's commit (preparationStale)
 }
 
 // A gate's answer: whether the classic continuation runs, the job as the gate left it (carry it into
@@ -230,7 +230,7 @@ export class WorkflowSteps {
       return { go: false, job };
     }
     // A stock continuation's MR preparation first (a Skip's decision leaves simplify, which also ends here).
-    stop = outcome.target === undefined ? stop : { ...stop, target: outcome.target };
+    stop = outcome.target === undefined ? stop : { ...stop, target: outcome.target, offPart: outcome.offPart === true };
     const continued = boundary === 'prepare' ? await this.#continued(job, workflow, store, checkpoint, outcome, stop) : undefined;
     if (continued !== undefined) {
       return continued;
@@ -248,7 +248,8 @@ export class WorkflowSteps {
       // it once more, never deciding twice.
       return this.#republish(job, workflow, checkpoint, last.id, last.decision, boundary, stop);
     }
-    if (last !== null && (await journalPublishes(job, last.id))) return go; // a journaled replay: its saved state change publishes this decision
+    // A journaled replay: its saved state change publishes this decision; a stop saved in Clean's gate is published here (past Clean, only one without a test command stops there), any other by the classic handler.
+    if (last !== null && (await journalPublishes(job, last.id))) return boundary !== 'prepare' || last.decision.kind !== 'needs_human' ? go : this.#republish(job, workflow, checkpoint, last.id, last.decision, boundary, { ...stop, classic: stop.classic ?? { code: 'tests_unavailable', message: NO_TEST_COMMAND } });
     // MR preparation replayed with the commit due (commitDue: a dismissal's, a Retry's): its checks and capture go on; the MR text's gate begins the commit's attempt, the guarded destination.
     if (['tests', 'e2e', 'dashboard_screenshots', 'mr_text'].includes(boundary) && commitDue(workflow, checkpoint)) return boundary !== 'mr_text' ? go : this.#republish(job, workflow, await store.beginAttempt(positionOf(checkpoint), new Date().toISOString(), usageKeysOf(workflow, checkpoint.position.stepId)), last!.id, last!.decision, boundary, stop);
     const passing = attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active' && (!endsHere(workflow, checkpoint.position.stepId, boundary) || handlerOf(workflow, checkpoint.position.stepId) === 'last_review_triage')
@@ -536,17 +537,20 @@ export class WorkflowSteps {
   // A begun preparation's checks before any of them runs: those the iteration's record proves for the target Clean selected
   // carried over from before's attempts (carryProvedChecks); joined: the join, when that completed every child. again: only a
   // check that the quality floor would take now is, whatever an earlier Retry asked for, and the record of any other open check
-  // that the classic step would take as settled is removed, so that step runs it; not a pass on another merge (staleCheck), which
-  // runs anyway. retried: the check of a Retry not carried out yet, never carried (GateAnswer.fresh).
+  // that the classic step would take as settled is removed, so that step runs it; not a pass that settles nothing for this
+  // preparation (preparationStale), which is never carried and runs anyway. retried: the check of a Retry not carried out yet, never carried (GateAnswer.fresh).
   async #provedChecks(job: Job, workflow: EffectiveWorkflow, store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, before: JoinRecord | undefined, retried: 'tests' | 'e2e' | undefined, stop: ClassicStop, again: boolean): Promise<{ checkpoint: WorkflowCheckpointV1; joined?: ParallelJoined }> {
     const { store: { jobs }, settings } = this.#ports;
     const attempt = start.position.attempt!;
     const at = { ...job, target_commit: stop.target ?? job.target_commit };
     const workspace = await settings.resolve?.(job.workspace).catch(() => undefined);
     const active = (childId: string): boolean => start.attempts[start.joins![attempt]!.childAttempts[childId]!]?.disposition === 'active'; // one that ended is not carried again
-    const checkpoint = await carryProvedChecks(jobs, job, workspace, store, start, attempt, before, (childId) => (active(childId) ? handlerOf(workflow, childId) : undefined), retried, pinOf(at), again);
+    const stale = preparationStale(jobs, settings.engine, stop.offPart);
+    const testsStale = await stale(at, 'tests');
+    const carried = (childId: string): string | undefined => (active(childId) && !(testsStale && handlerOf(workflow, childId) === 'tests') ? handlerOf(workflow, childId) : undefined);
+    const checkpoint = await carryProvedChecks(jobs, job, workspace, store, start, attempt, before, carried, retried, pinOf(at), again);
     for (const check of again ? await interruptedChecks(jobs, job, checkpoint) : []) {
-      if (!(await staleCheck(jobs, settings.engine)(at, check))) await rm(join(jobs.dir(job.workspace, job.ticket), `${check}-${job.iteration}.json`), { force: true });
+      if (!(await stale(at, check))) await rm(join(jobs.dir(job.workspace, job.ticket), `${check}-${job.iteration}.json`), { force: true });
     }
     const { plan, childAttempts, completions } = checkpoint.joins![attempt]!;
     if (plan.childIds.some((id) => checkpoint.attempts[childAttempts[id]!]?.disposition === 'active')) return { checkpoint };
@@ -751,9 +755,9 @@ export class WorkflowSteps {
   }
 
   // A stop published from the job's phase, with the classic step's code and message, lines and note
-  // when it has them: publish from working, verdict from awaiting_review, tests for a check's stop
-  // and mr_turn_end otherwise from preparing_mr, mr_retry for a Retry's missing test command from
-  // needs_human. A hold keeps the state.
+  // when it has them: publish from working, verdict from awaiting_review, fix from ready_for_human_review,
+  // tests for a check's stop and mr_turn_end otherwise from preparing_mr, mr_retry for a Retry's missing
+  // test command from needs_human. A hold keeps the state.
   async #stop(job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, boundary: Boundary, stop: ClassicStop): Promise<Job> {
     const published = workflowStop(decision.reason, decision.at, stop.classic, stop.failedMessage);
     if (published.kind === 'hold') {
@@ -776,7 +780,8 @@ export class WorkflowSteps {
     if (job.state === 'awaiting_review') {
       // from: awaiting_review (a review round's gate)
       return core.transition(job, 'needs_human', 'verdict', error, stop.lines, stop.note);
-    }
+    } // from: ready_for_human_review (Clean's gate in a part's move onto its base; without a test command, the tests' that follows it)
+    if (job.state === 'ready_for_human_review' && (boundary === 'prepare' || boundary === 'tests')) return core.transition(job, 'needs_human', 'fix', error, stop.lines, stop.note);
     if (job.state === 'preparing_mr' && (boundary === 'tests' || boundary === 'e2e')) {
       // from: preparing_mr (a check's gate)
       return core.transition(job, 'needs_human', 'tests', error, stop.lines, stop.note);

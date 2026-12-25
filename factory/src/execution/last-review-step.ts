@@ -10,7 +10,7 @@
 // recorded for the step, else the workspace's last_review_skill. A commit waits for a successful run:
 // where the job has a last review, an MR preparation whose iteration has none stops the job
 // (lastReviewStop, last_review_failed) and its Retry runs it again. A quick fix and the move of a part
-// (its conflict turn too) run none. A cancelled run (abort, reset,
+// on the classic engine (its conflict turn too) run none. A cancelled run (abort, reset,
 // stop(), a newer iteration's run) is not run again and leaves no classic trace. Each session
 // that ran, cancelled or not, has its unified result written once (#recordSession, or #ended for the
 // last session of a run that still counts), and the runs and those results still under way keep the

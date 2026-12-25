@@ -6,7 +6,8 @@
 // preparing_mr.
 //
 // Clean's checks, in order: the state (checkPrepareMr, or checkRetryMr for sf retry), the sensitive
-// paths of the reviewed iteration each accepted, the worktree, no turn of the Implementer running, a
+// paths of the reviewed iteration each accepted (neither for a part's move onto its base, whose handler
+// checked the state and whose change was accepted before), the worktree, no turn of the Implementer running, a
 // saved Fix not applied yet (it starts as saved: staged), a rebase left in progress aborted under the
 // Git lock, beforeGuard (an Accept's settlement), the guard's scan of the change (journaledGuard: a
 // replay applies the saved branch and scan), then under the Git lock the rebase aborted again, the
@@ -45,6 +46,9 @@ export interface PrepareMrOptions {
   beforeGuard?: () => Promise<void>;
   onAccepted?: () => Promise<void>;
   retry?: boolean;
+  // A finished part's move onto its base, on the workflow engine (MrPart.moveInRunner): neither checkPrepareMr nor the question
+  // about sensitive paths, which the iteration's first preparation answered; the MR text turn is told no earlier error.
+  move?: boolean;
   note?: DecisionNote;
   // The guarded Clean's cancellation (a failed hook of the step): Clean stops before each of its
   // steps (the rebase's abort, the guard's scan, the target's resolution), throwing the signal's reason.
@@ -214,13 +218,15 @@ export async function prepareWorkflowClean(deps: CleanDeps, job: Job, sensitive:
   const { workspace: workspaceName, ticket } = job;
   // Whether the MR text turn is told the previous error: an earlier MR text turn ran.
   let afterTextTurn: boolean;
-  if (options.retry === true) {
+  if (options.move === true) {
+    afterTextTurn = false;
+  } else if (options.retry === true) {
     deps.checkRetry(job);
     afterTextTurn = job.mr_attempts > 0;
   } else {
     afterTextTurn = deps.checkPrepare(job, options.onAccepted !== undefined);
   }
-  const unacknowledged = markedGroups(await deps.unaccepted(job, sensitive));
+  const unacknowledged = options.move === true ? [] : markedGroups(await deps.unaccepted(job, sensitive));
   if (unacknowledged.length > 0) {
     const lines = unacknowledged.map((group) => `${group.label.charAt(0).toUpperCase()}${group.label.slice(1)} in the reviewed iteration: ${group.paths.join(', ')}.`);
     throw new FactoryError('sensitive_unacknowledged', `${lines.join(' ')} Each must be named in the accepted sensitive paths with the reason it is needed; otherwise it is a fix item.`);

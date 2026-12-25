@@ -2984,9 +2984,9 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   pass, or its Skip, when the pass runs), so never on an iteration the pass may still change, and
   not on a Guard fix. One run per iteration: none while the iteration has a record of a last review
   run or a run of it is under way; the Retry of `last_review_failed` removes the failed record, so
-  its MR preparation runs it again; the move of a part runs none (its iteration had its own), nor
-  does a quick fix; and a run of an earlier iteration is cancelled when a newer iteration's run
-  starts. A job keeps the list its claim recorded until a Restart; the workspace's entry, for the key,
+  its MR preparation runs it again; the move of a part runs none on the classic engine (its
+  iteration had its own) and a new one on the workflow engine, and a quick fix runs none; and a
+  run of an earlier iteration is cancelled when a newer iteration's run starts. A job keeps the list its claim recorded until a Restart; the workspace's entry, for the key,
   is read at each start.
   - The session: a fresh read-only Agent SDK `query()` in the job's worktree, as the Claude
     review's (its tools, path denials and sandbox, no user settings, memory or MCP server), on
@@ -3229,7 +3229,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   with no hand-over step in progress, whose workspace resolves and whose `builds_on` ticket is merged by
   the dependency rule, is asked to move onto its base: a `move` request to its runner (section MR
   preparation, The move onto the base). A refusal or failure is logged once per job, the job stays
-  as it was, and the next pass asks again. Merged — archive runs the parts phase too, after its
+  as it was (a part already taken back from the checkout stays taken back), and the next pass asks again. Merged — archive runs the parts phase too, after its
   Archive, unless a pass is under way. While the factory is being updated nothing is asked.
 - The ticket actions Archive and Delete (dashboard start screen) run in one hold of the same lock:
   they check the ticket (a live job refuses with `job_active`), retire its finished job, and only
@@ -4163,8 +4163,7 @@ the checkout is not affected, and a push the user makes from there is theirs.
 
 **The move onto the base.** Once the ticket a part builds on is merged, the parts phase of the
 pass of merged jobs (and of Merged — archive; section Jobs) asks the part's runner for a `move`
-(`MrPart.moveInRunner`), without a new MR text turn and without a new review: the reviewed commit
-is replayed as MR preparation's own clean rebase is. First the checks, which change nothing: the
+(`MrPart.moveInRunner`). First the checks, which change nothing: the
 job must be in `ready_for_human_review` or `handed_over` with its change on the prepared commit of
 the ticket it builds on (`builds_on_commit` set) and no cut-off hand-over step (`invalid_state`),
 that ticket must be merged by the dependency rule (`builds_on_not_merged`), for a job in
@@ -4176,17 +4175,38 @@ Hand-over to your checkout), only while the checkout is as the factory left it; 
 (`takeback_changed`, `handover_refused`, `takeback_switch_failed`, `checkout_busy`,
 `config_locked`) leaves it in the checkout, logged once, and the next pass tries again; Ask for
 changes sends your edits to the job instead, and its next MR preparation targets the base. Its end
-hands it over again as the hand-over setting says. Then the job goes to `preparing_mr` by `move`, without
-its prepared commit, with `target_commit` the commit of `origin/<base>` and `builds_on_commit`
-`null`, and the factory runs `git rebase -q --onto <origin/base> <base commit>` of the part's one
-commit, its message (the MR text) kept. A clean rebase makes `origin/<base>` the job's
-`base_commit`, runs the test step (below) on the moved worktree when the workspace has a test
-command (a failure is a Tests Fix, as in step 2), then step 6's end: the hand-over as configured,
-else `ready_for_human_review`. A conflict is step 4's conflict turn: its resolution is the next
-iteration against `origin/<base>` and goes back to review. A failure is `needs_human` by `move`
-with its code (`mr_rebase_failed`, `mr_failed`, …), and Retry runs MR preparation again. The move
-is not held by the run queue's `max_running`: it is a rebase and the test command, and a conflict
-turn is one turn. Nothing of it is pushed.
+hands it over again as the hand-over setting says. What follows depends on the job's engine. The
+move is not held by the run queue's `max_running`, and nothing of it is pushed.
+
+- On the workflow engine the job stays on its own frozen workflow: the move goes back to the step
+  that runs Clean, and MR preparation runs once more with `origin/<base>` as its target. It counts
+  as no iteration, no Fix and no review round, and it is refused with `invalid_state` when the
+  workflow has no step that runs Clean. A handed-over part is taken back before the move is asked
+  for, without a notification, so one whose move is then refused waits in its own worktree, in
+  `ready_for_human_review`, for the next pass. Once the checks have passed the job loses its
+  prepared commit, then goes to `preparing_mr` by `move`, with `builds_on_commit` `null`. What runs
+  again: the MR text turn (an MR text that you edited is kept), the last review where the workspace
+  has one, a design review where the workflow has one, and the test step, because its pass was
+  measured on the old base. With `test_merged` the tests run on the merge; a pass on exactly the
+  same files is taken over (step 2). The e2e step's pass and an accepted failure of the tests count
+  as before. The commit and its rebase are steps 3 and 4: a conflict there is the Fix `Conflict`, on
+  the target. When the part sat on a newer commit of the other ticket than the one its iteration
+  was reviewed on, the tests run on its worktree, and the change becomes the next iteration, with a
+  review of its own. A stop before `preparing_mr` (no test command any more) is `needs_human` by
+  `fix`. Such a stop after that change, found when an ended runner is picked up, removes the
+  iteration's pass of the tests while their check is still open, so that the Retry runs them. A
+  runner that ends on the way leaves the move open, and the pickup or the next pass goes on with it.
+- On the classic engine, and for a run pinned to it, there is no new MR text turn and no new
+  review: the reviewed commit is replayed as MR preparation's own clean rebase is. The job goes to
+  `preparing_mr` by `move`, without its prepared commit, with `target_commit` the commit of
+  `origin/<base>` and `builds_on_commit` `null`, and the factory runs `git rebase -q --onto
+  <origin/base> <base commit>` of the part's one commit, its message (the MR text) kept. A clean
+  rebase makes `origin/<base>` the job's `base_commit`, runs the test step (below) on the moved
+  worktree when the workspace has a test command (a failure is a Tests Fix, as in step 2), then
+  step 6's end: the hand-over as configured, else `ready_for_human_review`. A conflict is step 4's
+  conflict turn: its resolution is the next iteration against `origin/<base>` and goes back to
+  review. A failure is `needs_human` by `move` with its code (`mr_rebase_failed`, `mr_failed`, …),
+  and Retry runs MR preparation again.
 
 The Implementer only writes the MR text. The factory commits and rebases itself, outside the
 sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's placeholders.
@@ -4248,8 +4268,10 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      job's `target_commit` is set and differs from its `base_commit` and the iteration's meta has
      `commit_tree`. A part (a job with `builds_on`) runs there only on the workflow engine, and only
      once the ticket it builds on is merged and it targets its base branch (`builds_on_commit` null);
-     otherwise it runs on its worktree. After a move the base is the target, so
-     the run stays on the worktree. The merge comes before the path denials and the test lane,
+     otherwise it runs on its worktree. The run also stays on the worktree when the job's base moved
+     since its iteration (a part rebased onto a newer commit of the other ticket). After a move on the
+     classic engine the base is the target, so the run stays on the worktree; a move on the workflow
+     engine runs its tests before the rebase, on the merge. The merge comes before the path denials and the test lane,
      built as the merge check builds its own (`src/merge-check.ts`, each Git call bounded by its
      Git bound and stopped by the run's cancellation): the leftovers of earlier runs on the merge
      removed; the change as a commit in the checkout, under the workspace's Git lock (`git -c
@@ -4450,7 +4472,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      The key is the tree and the command: what the command reads outside the tree (an installed
      dependency, the machine) is not part of it. A run whose tree is not known (a `meta.json`
      without `commit_tree` or `base_commit`, a job whose `base_commit` moved since the iteration,
-     as after a part's move onto origin/<base> by Merged — archive, a failed `git rev-parse`) looks
+     as after a part's rebase onto a newer commit of the other ticket, or after its move onto
+     origin/<base> on the classic engine, a failed `git rev-parse`) looks
      nothing up and runs. On a match nothing
      runs: no sandbox, no lane, no `tests_started` (so health sees no open run), and the merge's
      worktree, if any, is removed as after a run. Its end goes on as a pass does: the record
@@ -4496,7 +4519,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    the factory runs it before the MR text turn: after the test step has passed (or was accepted)
    when the entry has a `test_command`, and without a test step when it has none. It runs on every
    way into MR preparation, as the test step; it is skipped when the iteration's `e2e-<N>.json`
-   already says `passed` or `accepted_failing`, and a part's move to the next part runs none.
+   already says `passed` or `accepted_failing`, so a part's move onto its base runs none on the
+   workflow engine after such a record, and never one on the classic engine.
    Without the key nothing of this happens. It is registered among the job's running
    reviews (`RunningReview.reviewer` `e2e`), its end takes the job lock, and Abort and `stop()`
    cancel it, a wait for the lock included.

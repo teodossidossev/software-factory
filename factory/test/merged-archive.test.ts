@@ -950,6 +950,36 @@ test('merged pass, hand merges: a job revised, or whose tracked merge request wa
   assert.equal(existsSync(ready.worktree!), true);
 });
 
+test('merged pass, parts: a handed-over part on the workflow engine that was moved, revised, pinned or replaced since the pass listed the jobs stays in the user\'s checkout, refused under the lock; the part as listed is taken back', TIMEOUT, async (t) => {
+  const w = await world('merged-part-stale');
+  const one = pushedBranch(w, 'T-1-one', 'one.txt');
+  mergeOnHost(w, 'T-1-one');
+  await w.jobs.write(pushedJob('T-1', 'T-1-one', one));
+  const part: Job = { ...await handedOver(w, 'T-2', 'T-2-b'), engine: 'workflow', builds_on: 'T-1', builds_on_commit: one };
+  await w.jobs.write(part);
+  // The pin before the replaced one: a run keeps its pin on every write, another run does not.
+  const parts = { moved: { builds_on_commit: null }, revised: { iteration: 2 }, 'pinned to classic': { workflow_superseded: 'delivery' }, replaced: { created_at: '2026-11-05T10:00:00.000Z' } };
+  const before = checkoutView(w.repo);
+  // Every listing gives the part as it was; its record on disk is the changed one.
+  const list = JobStore.prototype.list;
+  t.mock.method(JobStore.prototype, 'list', async function (this: JobStore) {
+    return (await list.call(this)).map((job) => (job.ticket === 'T-2' ? part : job));
+  });
+  for (const [name, change] of Object.entries(parts)) {
+    await w.jobs.write({ ...part, ...change } as Job);
+    const stored = await w.jobs.read('app', 'T-2');
+    await logged(async () => void (await w.execution.archiveMergedJobs()));
+    assert.deepEqual(await w.jobs.read('app', 'T-2'), stored, name);
+    assert.equal(checkoutView(w.repo), before, name);
+    assert.notEqual(localConfig(w.repo, 'commit.template'), null, name);
+  }
+  assert.equal(await w.jobs.read('app', 'T-1'), undefined, 'T-1 is merged and archived');
+  // As it was listed: back in its own worktree (the move after it is refused, this job has no workflow records).
+  await w.jobs.write(part);
+  await logged(async () => void (await w.execution.archiveMergedJobs()));
+  assert.deepEqual([(await w.jobs.read('app', 'T-2'))?.state, git(w.repo, 'symbolic-ref', '--short', 'HEAD').trim()], ['ready_for_human_review', 'main']);
+});
+
 test('merged pass, hand merges: a check Git fails leaves the job and is logged once with Git\'s reason until a check works; a pushed job on main is not marked by the base meanwhile', TIMEOUT, async (t) => {
   const w = await world('merged-hand-fails');
   const job = handJob(w, 'F-1', 'ready_for_human_review', 'f1.txt');

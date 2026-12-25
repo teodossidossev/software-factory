@@ -25,11 +25,11 @@
 // A working job whose applied message is lost stops instead of running its turn again without it
 // (workflow-command.ts's refuseLostSay).
 //
-// The pin: every classic handler that changes a workflow job, after its guards and before it
-// changes anything, records the checkpoint's superseded and mirrors it on job.json
-// (workflow_superseded): a quick fix, a move, and a command the workflow misses (undeclared, or no edge
-// of it matches; at its classic handler's first change of the job's files, Core.pinOnFirstChange). An
-// automatic landing's recovery, its push and its landing pin nothing (workflow-landing-recovery.ts). A
+// The pin: a classic handler that changes a workflow job outside its workflow records, after its guards
+// and before it changes anything, the checkpoint's superseded and mirrors it on job.json
+// (workflow_superseded; at its first change of the job's files, Core.pinOnFirstChange). An automatic
+// landing's recovery, its push and its landing pin nothing (workflow-landing-recovery.ts), nor does a
+// part's move onto its base, which goes back to Clean on the workflow (workflow-command.ts's movePart). A
 // Guard Fix that the MR preparation of such a command selects pins the run itself, before it is written (delivery, pinGuardFix); any other Guard
 // Fix enters the frozen workflow's Fix step and pins nothing (workflow-guard-fix.ts). The run is
 // classic from the pin on, whatever the selector says; nothing unpins it. A message at a stop that
@@ -58,7 +58,7 @@ import { place } from '../workflow-graph.js';
 import { planParallel } from '../workflow-parallel.js';
 import { CAP_LIMITS, type CapSetting, factoryLimit, isGroup } from '../workflow-schema.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
-import { type CommandSite, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
+import { type CommandSite, movePart, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
 import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
 import { authorizedAccept, isDeliveryStep, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { pickUpContinuations, type ReplayContinuation } from './workflow-continuations.js';
@@ -69,7 +69,7 @@ import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { publishHookStop } from './workflow-hook-holds.js';
 import { withJournal } from './continuation-journal.js';
-import { carriedReplay, guardedReplay, repairHeldPin, resumeGuardFix } from './workflow-dispatch-pickup.js';
+import { carriedReplay, guardedReplay, recoveredUntestedStop, repairHeldPin, resumeGuardFix, stoppedUntested } from './workflow-dispatch-pickup.js';
 import { type FrozenLimits, frozenLimit } from './workflow-step-model.js';
 import { visualOutcome } from './workflow-visual.js';
 import { commitDue, dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
@@ -401,6 +401,7 @@ export class WorkflowRecovery implements WorkflowSide {
       // no counter), and the preparation goes on from its first step not settled; a capture older than the preparation runs afresh,
       // as does a replaced e2e child that opts into the E2E comparison (replaceUnfinished). The children's sessions are settled first, each once.
       const fresh = await settleActive(this.#store.jobs, current, recovery.store, workflow).then(() => replaceUnfinished(this.#ports, current, recovery.store, workflow, outcome.checkpoint, outcome.attempt, new Date(now).toISOString()));
+      if (await stoppedUntested(this.#ports, current, workflow, outcome.checkpoint, outcome.attempt)) return; // the workspace has no test command any more
       await this.#adapters.replayPreparation(current, outcome.checkpoint.attempts[outcome.attempt]!.startedAt, fresh);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join === undefined && stepHandler(workflow, outcome.stepId) === 'e2e' && this.#adapters.replayPreparation !== undefined) {
       // A standalone e2e step whose runner ended during its run: its attempt replaced (no failure, no counter) and run afresh.
@@ -519,13 +520,23 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // A user's command, routed on the frozen workflow (workflow-command.ts's routeCommand) under the
-  // job's lock. requestId: the runner request's ID (a Say's owned request).
-  command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind, requestId?: string): Promise<CommandRoute> {
-    const site: CommandSite = {
+  // What workflow-command.ts uses of this side.
+  #site(): CommandSite {
+    return {
       ports: this.#ports, select: this.#select, guard: this.#guard, continuations: () => this.#continuations(),
       publish: (current, workflow, id, decision) => this.publish(current, workflow, id, decision),
     };
+  }
+
+  // The move of a finished part onto its base, staged (workflow-command.ts's movePart) under the job's lock.
+  move(job: Job): Promise<string> {
+    const scope = { workspace: job.workspace, ticket: job.ticket };
+    return lockedJob(this.#ports.locks, scope, () => movePart(this.#site(), scope));
+  }
+
+  // A user's command, routed on the frozen workflow (workflow-command.ts's routeCommand) under the
+  // job's lock. requestId: the runner request's ID (a Say's owned request).
+  command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind, requestId?: string): Promise<CommandRoute> {
     return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
       if (kind === 'review' || kind === 'say') {
         // An own step's answer that a failed write kept from its Fix or its round goes on first, unless the
@@ -533,7 +544,7 @@ export class WorkflowRecovery implements WorkflowSide {
         const current = await this.#store.job(job.workspace, job.ticket);
         await (await import('./own-step.js')).followLeftAnswer(this.#ports, current, () => this.#guard(current, request));
       }
-      return routeCommand(site, { workspace: job.workspace, ticket: job.ticket }, request, kind, requestId);
+      return routeCommand(this.#site(), { workspace: job.workspace, ticket: job.ticket }, request, kind, requestId);
     });
   }
 
@@ -637,8 +648,9 @@ export class WorkflowRecovery implements WorkflowSide {
     }
     const marked: Job = { ...job, workflow_decision: id };
     if (decision.kind === 'needs_human') {
-      // An e2e run that could not run keeps e2e_unavailable, a workspace's own step that failed review_failed (loaded when asked: own-step.ts reads this module).
-      const classic = (await recoveredE2eStop(this.#ports, job, decision)) ?? (await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision));
+      // Tests without a test command keep tests_unavailable, an e2e run that could not run e2e_unavailable, a workspace's own step that failed review_failed (loaded when asked: own-step.ts reads this module).
+      const untested = recoveredUntestedStop(workflow, (await validateRecovery(this.#ports, job).catch(() => undefined))?.checkpoint, decision.source.attempt);
+      const classic = untested ?? (await recoveredE2eStop(this.#ports, job, decision)) ?? (await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision));
       const stop = workflowStop(decision.reason, decision.at, classic);
       // A bound, proved stop is staged as a decision request (src/execution/workflow-decisions.ts).
       const error = stop.kind === 'stop' ? (await decisionRequestFor(this.#ports, job, decision, stop.error)) ?? stop.error : undefined;

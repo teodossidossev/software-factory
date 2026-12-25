@@ -1,9 +1,9 @@
 // The engine a job runs on and the routing of the runner's work between the two engines (ADR 0006):
 // Execution's apply, resume, recover, idle and stop come here. jobEngine is production's selector
 // and answers the engine frozen in the job's claim; ExecutionOptions.engine injects another (a test). A
-// run pinned to classic (job.workflow_superseded: a move, the classic recovery of an interrupted
-// delivery step or, by an earlier version, a quick fix or a command the workflow misses, mirrored from
-// the checkpoint's superseded) is classic whatever the selector says; nothing unpins it.
+// run pinned to classic (job.workflow_superseded: the classic recovery of an interrupted delivery step
+// or, by an earlier version, a move, a quick fix or a command the workflow misses, mirrored from the
+// checkpoint's superseded) is classic whatever the selector says; nothing unpins it.
 //
 // On the workflow engine (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's
 // side): the runner's pickup recovers the workflow after each lock it takes (recover), before it
@@ -13,7 +13,8 @@
 // (classic.yaml's) stages a continuation and the classic handler runs as its adapter, the decision
 // applied just before the handler's first change (continueOnFirstChange: a handler that refuses
 // before any change drops it); any other declared decision is staged, applied and published; every
-// miss, once its classic guards pass, is refused and nothing changes (noRoute). A message to a job in
+// miss, once its classic guards pass, is refused and nothing changes (noRoute). The factory's move of a
+// part onto its base is staged and carried out as a stock command is (WorkflowSide.move). A message to a job in
 // working is no command: it goes into the turn that runs (#tellWorking). An answer to a
 // decision request has its own rule (#carryOut). Send refuses while the recovery data is invalid. The
 // limit_reset request is the workflow's own reset of a parked job (classic keeps its resume).
@@ -115,6 +116,8 @@ export interface ClassicStop {
   handoverDue?: boolean;
   // MR preparation's: the target commit Clean selected (StepOutcome.target), which its carried checks are proved for.
   target?: string;
+  // Whether that preparation takes a part off the commit of the ticket it builds on (StepOutcome.offPart).
+  offPart?: boolean;
   // What the classic step writes before its own stop (a Fix round's ledger): run before a stop's
   // state change, never when the classic continuation runs. It gives what that write counts for in the
   // job (the round's judgeRound counts), which the stop is classified on and written with.
@@ -283,6 +286,9 @@ export interface WorkflowSide {
   // A user's command: decided by the workflow (its reply), a staged continuation the classic handler
   // carries out as its adapter, or no route. requestId: the request's queue ID.
   command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind, requestId?: string): Promise<CommandRoute>;
+  // The move of a finished part onto its base (workflow-command.ts's movePart): the key of the staged continuation that the
+  // classic handler carries out as its adapter. A refusal changes nothing.
+  move(job: Job): Promise<string>;
   // Whether a decision request's Retry goes only through the workflow's own edge (command), refused without one, never the pinned classic Retry:
   // an opted-in e2e step's e2e_unavailable request (src/execution/e2e-baseline.ts's workflowRetryRequest). Absent: none does.
   workflowRetry?(job: Job, requestId: string): Promise<boolean>;
@@ -478,6 +484,9 @@ export class WorkflowDispatch implements RunnerWork {
     }
     // A failed hook's stop takes no continuation (Say, Go on, Retry, Accept, …): only Restart and Abort, which are no runner request.
     refuseAtHookStop(job);
+    if (request.kind === 'move') {
+      return this.#continueOnFirstChange(job, await this.#workflow.move(job), () => this.#classic.apply(request));
+    }
     // Go on or Retry at the hold of a Design review that never started runs that review again on the workflow, by its own route below;
     // at any other agent's hold, or for Retry a failed step of MR preparation, that step runs again there (heldStep).
     const command = heldCommand(request, id);

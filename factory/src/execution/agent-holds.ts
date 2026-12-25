@@ -373,7 +373,8 @@ export async function leaveHold(ports: WorkflowPorts, job: Job | undefined, give
 // leaveHold's Retry at a failed step of MR preparation, its refusals first and with nothing changed: the
 // Retry's own checks, the frozen budget, a phase the log does not name. A stop published once the
 // preparation had begun (from preparing_mr) goes on at the step that failed: the position put back, then
-// the state change, and the pickup begins the step. Any other is Clean's refusal, and the classic handler
+// the state change, and the pickup begins the step. Any other (one of a part's move from
+// ready_for_human_review among them) is Clean's refusal, and the classic handler
 // runs Clean again (native) from the position as it stands. So it does at tests_unavailable without a test
 // command, whatever the phase, but Clean has passed there: the position is put back at it first, as after
 // a Retry cut once Clean had passed.
@@ -383,7 +384,7 @@ async function retryPreparation(ports: WorkflowPorts, job: Job, { snapshot, stor
   await retryReady(jobs, job);
   await refuseOverBudget(jobs, job, snapshot, checkpoint);
   const from = await heldFrom(jobs, job);
-  if (from !== 'awaiting_review' && from !== 'needs_human' && from !== 'preparing_mr') {
+  if (from !== 'awaiting_review' && from !== 'needs_human' && from !== 'preparing_mr' && from !== 'ready_for_human_review') {
     throw new FactoryError('invalid_state', HELD_PHASE_UNKNOWN);
   }
   const clean = from !== 'preparing_mr' || job.error!.code === 'tests_unavailable'; // atPreparationStop takes the latter only without a test command

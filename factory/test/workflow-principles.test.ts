@@ -634,8 +634,8 @@ test('a rebase that brings in the target\'s changes holds the delivery: the comm
   }
 });
 
-test('a move onto the base takes the proof along only from the proved commit to its own of the same tree: one amended by hand is not moved, bound or delivered', async () => {
-  const at = await claim('proof-move', 'P-18', [PASSED], { part: true });
+test('a move onto the base is a preparation with a design review of its own, from the proved commit alone: one amended by hand is not moved, bound or delivered', async () => {
+  const at = await claim('proof-move', 'P-18', [PASSED, PASSED], { part: true, turns: [mrTurn('P-18'), mrTurn('P-18')] });
   try {
     const ready = await at.settled();
     assert.equal(ready.state, 'ready_for_human_review', JSON.stringify(ready.error));
@@ -653,12 +653,13 @@ test('a move onto the base takes the proof along only from the proved commit to 
     git(at.repo, 'config', 'rebase.updateRefs', 'true');
     git(at.repo, 'branch', 'kept', ready.prepared_commit!);
     await sayMerged(at, 'Q-9');
-    await until('the move', async () => (await at.job()).workflow_superseded === 'move');
+    await until('the move', async () => (await at.job()).builds_on_commit === null);
     const moved = await at.settled();
-    assert.deepEqual([moved.state, moved.error, moved.builds_on_commit, moved.base_commit], ['ready_for_human_review', undefined, null, git(at.origin, 'rev-parse', 'main').trim()]);
+    assert.deepEqual([moved.state, moved.error, moved.iteration, moved.base_commit, moved.workflow_superseded], ['ready_for_human_review', undefined, 1, git(at.origin, 'rev-parse', 'main').trim(), undefined]);
     assert.notEqual(moved.prepared_commit, ready.prepared_commit);
     assert.equal(git(at.repo, 'rev-parse', 'refs/heads/kept').trim(), ready.prepared_commit);
-    assert.deepEqual([(await checkpointIn(at.dir)).delivered_commit?.oid, (await checkpointIn(at.dir)).branch_tip], [moved.prepared_commit, undefined]);
+    const checkpoint = await checkpointIn(at.dir);
+    assert.deepEqual([checkpoint.delivered_commit?.oid, checkpoint.superseded, stepAttempts(checkpoint, 'design_review')], [moved.prepared_commit, undefined, ['completed', 'completed']]);
     const approved = await runCli(at.env, ['approve', 'app', 'P-18', '--commit', moved.prepared_commit!]);
     assert.equal(approved.code, 0, approved.stderr);
     assert.equal(git(at.origin, 'rev-parse', moved.branch).trim(), moved.prepared_commit);
@@ -667,30 +668,54 @@ test('a move onto the base takes the proof along only from the proved commit to 
   }
 });
 
-test('a move onto a base with more changes holds the delivery: its commit is not of the tree the review passed, and a Restart delivers', async () => {
-  const at = await claim('proof-move-tree', 'P-19', [PASSED, PASSED], { part: true, turns: [mrTurn('P-19'), ...AGAIN('P-19')], gates: 2 });
+test('a move runs the last review and the design review again: nothing they found on the old base counts for the moved change', async () => {
+  const read = { output: { summary: 'Read.', comments: [] } };
+  const at = await claim('proof-move-last', 'P-44', [read, PASSED, read, PASSED], { part: true, lastReview: true, turns: [mrTurn('P-44'), mrTurn('P-44')] });
   try {
-    const ready = await at.settled();
+    assert.equal((await at.settled()).state, 'ready_for_human_review');
+    const before = (await at.jobs.readLastReview('app', 'P-44', 1))!;
+    await landBase(at, {});
+    await until('the move', async () => (await at.job()).builds_on_commit === null);
+    const moved = await at.settled();
+    assert.deepEqual([moved.state, moved.error, moved.iteration], ['ready_for_human_review', undefined, 1]);
+    const checkpoint = await checkpointIn(at.dir);
+    for (const step of ['last_review', 'design_review']) assert.deepEqual(stepAttempts(checkpoint, step), ['completed', 'completed'], step);
+    const after = (await at.jobs.readLastReview('app', 'P-44', 1))!;
+    assert.ok(after.started_at > before.ended_at, JSON.stringify([before, after]));
+  } finally {
+    await stop(at.served);
+  }
+});
+
+test('a move onto a base with more changes holds the delivery: its commit is not of the tree the review passed, and a Restart delivers', async () => {
+  const at = await claim('proof-move-tree', 'P-19', [PASSED, PASSED, PASSED], { part: true, turns: [mrTurn('P-19'), mrTurn('P-19'), ...AGAIN('P-19')], gates: 2 });
+  try {
+    assert.equal((await at.settled()).state, 'ready_for_human_review');
     await landBase(at, { 'other.txt': 'more\n' });
     await until('the hold', async () => (await at.job()).state === 'needs_human');
     await at.settled();
-    await assertHeld(at, /^The move onto the base changed the tree the design review of iteration 1 passed\. /);
-    assert.equal((await checkpointIn(at.dir)).delivered_commit?.oid, ready.prepared_commit);
+    const held = await assertHeld(at, /^The rebase onto the target changed the tree the design review of iteration 1 passed\. /);
+    assert.deepEqual([held.builds_on_commit, held.workflow_superseded], [null, undefined]);
     await restartsOver(at);
   } finally {
     await stop(at.served);
   }
 });
 
-test('a conflict of a move resolved is an iteration the classic fallback never had judged: its commit is held, and a Restart delivers', async () => {
-  const at = await claim('proof-move-conflict', 'P-21', [PASSED, PASSED], { part: true, turns: [mrTurn('P-21'), { write: { 'src/a.ts': 'export const a = 5;\n' }, text: '# Report\n\nKept both.' }, mrTurn('P-21'), ...AGAIN('P-21')], gates: 3 });
+test('a conflict of a move is the Fix Conflict, and the iteration that resolves it has a design review of its own', async () => {
+  const at = await claim('proof-move-conflict', 'P-21', [PASSED, PASSED, PASSED], { part: true, turns: [mrTurn('P-21'), mrTurn('P-21'), { write: { 'src/a.ts': 'export const a = 5;\n' }, text: '# Report\n\nKept both.' }, mrTurn('P-21')], gates: 2 });
   try {
-    await at.settled();
+    await at.settled(1);
     await landBase(at, { 'src/a.ts': 'export const a = 4;\n' });
-    await until('the hold', async () => (await at.job()).state === 'needs_human');
-    await at.settled(2);
-    await assertHeld(at, /^Iteration 2 has no usable design proof: no design review of it completed\. /);
-    await restartsOver(at);
+    await until('the resolution', async () => (await at.job()).iteration === 2);
+    const job = await at.settled(2);
+    assert.deepEqual([job.state, job.error, job.builds_on_commit, job.workflow_superseded], ['ready_for_human_review', undefined, null, undefined]);
+    assert.match(await readFile(join(at.repo, '.software-factory', 'P-21.md'), 'utf8'), /^## Fix 1: Conflict$/mu);
+    const checkpoint = await checkpointIn(at.dir);
+    assert.deepEqual([proofs(checkpoint).at(-1)?.outcome, checkpoint.delivered_commit?.oid], ['pass', job.prepared_commit]);
+    // The first preparation's, the move's before its commit, and the resolution's.
+    assert.deepEqual(stepAttempts(checkpoint, 'design_review'), ['completed', 'completed', 'completed']);
+    assert.deepEqual([git(at.repo, 'rev-parse', `${job.branch}~1`).trim(), git(at.repo, 'show', `${job.branch}:src/a.ts`)], [git(at.origin, 'rev-parse', 'main').trim(), 'export const a = 5;\n']);
   } finally {
     await stop(at.served);
   }

@@ -206,8 +206,8 @@ refused), and the factory's test command passed in a sandbox without network on 
   where a watched path is a link (a dangling one too), one whose guard could not be built, or one
   whose sandbox does not confirm its start, even with `SF_SANDBOX=off`. The stop says only that the
   sandbox could not start, never a path or a diagnostic. A protected file that changed by the run's
-  end, also after a cancellation, stops the job for you. A Move's test after its rebase keeps the
-  classic sandbox. Its builtin steps (Clean, the evidence check, the commit and the hand-over) run
+  end, also after a cancellation, stops the job for you. On the classic engine a Move's test after its
+  rebase keeps the classic sandbox; on the workflow engine a Move's tests run as any other. Its builtin steps (Clean, the evidence check, the commit and the hand-over) run
   only as registered handlers with the capabilities they declare and checked inputs; a refused one
   stops the job before it is entered. A push sends only the exact commit of the run you approved in
   the request (the dashboard sends what its page showed; `sf approve --commit`), or, for the
@@ -309,9 +309,10 @@ refused), and the factory's test command passed in a sandbox without network on 
   it, so another branch, a commit by hand and the factory's own commit amended by hand are left
   untouched, also when they come while it commits, rebases or hands over. It checks after the rebase that the commit still
   holds the tree; the commit's id is then kept, and the hand-over and every push read the proof
-  again and deliver only that commit, by its id, `--as-is` included. A move onto the base, and a Save
-  or Reset of the MR text, take the proof along only from that commit to the one they make of it,
-  while the tree stays the same. Findings, no judgment, or records that are missing, another run's or
+  again and deliver only that commit, by its id, `--as-is` included. A Save or Reset of the MR text,
+  and on the classic engine a move onto the base, take the proof along only from that commit to the one
+  they make of it, while the tree stays the same. On the workflow engine a move also starts only from
+  that commit, and its preparation has a design review and a proof of its own. Findings, no judgment, or records that are missing, another run's or
   unreadable stop the delivery; a job stopped so takes only Restart or Abort. The Task file as it is
   now never says that no proof is needed. The proof lies in the factory's state folder, which the agents' sandbox hides;
   it guards against a skipped or outdated review, not against someone who can write that folder.

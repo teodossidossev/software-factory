@@ -29,6 +29,8 @@ import { ACTIVE_RECEIPT, type ImplementerOutcome, parseImplementerResult, parseR
 import { effectId } from '../workflow-continuation-journal.js';
 import { FOLLOW_UP_CODE } from './workflow-decisions.js';
 import { SETTLEMENT_STOPS, unpublishedSettlement } from './workflow-dispute-settlement.js';
+import { sitsOnPart } from '../builds-on.js';
+import { partMove } from './workflow-command.js';
 
 // The line a continuation's Fix section carries under its heading: the continuation's key.
 export const fixMarker = (continuation: string): string => `<!-- continuation: ${continuation} -->`;
@@ -314,7 +316,8 @@ async function launchEnded(jobs: JobStore, { workspace, ticket }: Job, checkpoin
 // iteration published; a review by its destination's bound
 // results or ended attempt, else by its durable admission: the job at that round or past it (a round
 // without its verdict is resumed by the step's recovery, StartPart.resumable); MR preparation by its
-// durable admission, which the step's recovery picks up: its destination begun with its join, else its
+// durable admission, which the step's recovery picks up: its destination begun with its join (a part's
+// move, whose destination is Clean: that attempt ended, by the gate that begins the join), else its
 // attempt counted on job.json (mr_attempts). Without one, the launch stays open (unmarked) while the
 // runner's pickup runs the interrupted step again.
 export async function launchProved(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, key: string, selector: string, input: { binding: string | number }): Promise<boolean> {
@@ -336,7 +339,8 @@ export async function launchProved(jobs: JobStore, job: Job, checkpoint: Workflo
     const atStop = job.state === 'needs_human' && (job.error?.code === stop || job.error?.code === 'decision_requested');
     return typeof binding === 'string' ? bound || ended || checkpoint.attempts[binding] !== undefined : job.iteration > binding || (job.iteration === binding && !atStop);
   }
-  return typeof binding === 'string' ? checkpoint.attempts[binding] !== undefined && checkpoint.joins?.[binding] !== undefined : job.mr_attempts >= binding;
+  const move = checkpoint.continuations?.[key];
+  return typeof binding === 'string' ? (checkpoint.attempts[binding] !== undefined && checkpoint.joins?.[binding] !== undefined) || (move !== undefined && partMove(move) && ended) : job.mr_attempts >= binding;
 }
 
 // The journaled continuation whose Fix launch is recorded without its proof (a runner cut before its
@@ -420,13 +424,13 @@ async function probeGuardFix(ports: WorkflowPorts, job: Job): Promise<PendingGua
 // launchEnded; the written records by their saved input, a Fix's parts made again from it) and, once
 // every effect has its proof, finalized with its consumed request in one write and a Say's request
 // retired; a follow-up's rerun not published yet (unpublishedFollowUp) and a dispute's settlement whose
-// journal holds no publication (unpublishedSettlement) never are. True when finalized; false leaves it
-// open (its guards hold).
+// journal holds no publication (unpublishedSettlement) never are, nor is a part's move while the part has not
+// moved (atOriginalStop). True when finalized; false leaves it open (its guards hold).
 export async function settleJournal(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, key: string): Promise<boolean> {
   const { jobs } = ports.store;
   const dir = jobs.dir(job.workspace, job.ticket);
   const record = checkpoint.continuations?.[key];
-  if (record?.intent === undefined || unpublishedFollowUp(job, checkpoint, key)) {
+  if (record?.intent === undefined || unpublishedFollowUp(job, checkpoint, key) || (partMove(record) && atOriginalStop(job, checkpoint, record, key))) {
     return false;
   }
   const payload = record.action === 'settle_findings' ? (await store.snapshot())?.payload : undefined;
@@ -482,7 +486,10 @@ export async function settleJournal(ports: WorkflowPorts, job: Job, store: Workf
 // A journaled continuation is judged by the job alone: its publication is a job.json write of its journal, whatever the cursor did at a gate before it.
 // A follow-up's going on restores decision_follow_up, not its saved stop: that stop counts as the original one for its own continuation alone (atRestoredFollowUp).
 // A message to a finished job (its state is the stop's code: workflow-command.ts) is at its stop in that state at the iteration it was staged at, not at the next one's.
+// A part's move (partMove) often ends in the state and the iteration it began in: it is over once the change no longer sits on the other ticket's commit, which only
+// the change to preparing_mr clears. While it does, in that state and iteration, the move is not carried out, with or without the job's prepared commit.
 export function atOriginalStop(job: Job, checkpoint: WorkflowCheckpointV1, record: ContinuationRecord, key: string): boolean {
+  if (partMove(record)) return job.state === 'ready_for_human_review' && job.iteration === record.intent?.iteration && sitsOnPart(job);
   if (job.state === 'ready_for_human_review' || job.state === 'handed_over') return job.state === record.original_stop.code && job.iteration === record.intent?.iteration;
   const destination = record.route === 'workflow' ? record.destination_attempt : null;
   const stayed = record.intent !== undefined || destination === null || (checkpoint.position.attempt === destination && checkpoint.attempts[destination]?.disposition === 'active');
@@ -542,7 +549,8 @@ export async function finalizeJournals(ports: WorkflowPorts, job: Job, checkpoin
   await settleDecisionJournals(ports, job, checkpoint);
   const store = await checkpointStore(ports, job);
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
-    const atStop = job.state === 'needs_human' && (job.error?.code === record.original_stop.code || job.error?.code === 'decision_requested');
+    // A part's move ends at any stop; one that has not moved the part is left to settleJournal, which does not finalize it.
+    const atStop = !partMove(record) && job.state === 'needs_human' && (job.error?.code === record.original_stop.code || job.error?.code === 'decision_requested');
     if (key.startsWith('command:') && record.intent !== undefined && record.continued_at === null && checkpoint.decisions.applied.includes(key) && !atStop) {
       await settleJournal(ports, job, store, (await store.load())!, key).catch((error: unknown) => console.error(error));
     }

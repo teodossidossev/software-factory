@@ -1354,6 +1354,41 @@ async function putMeta(jobs: JobStore, iteration: number, tree: string): Promise
   });
 }
 
+test('the quality floor of a job whose base moved since its iteration (a part rebased onto a newer commit) credits a pass on the worktree on the tree its own result proves, and only then', async () => {
+  const floor = (jobs: JobStore, job: Job) => readFloor(jobs, job, TESTS_FLOOR, { testCommand: COMMAND });
+  const unmet = (reason: string) => ({ met: false, unmet: [`tests: ${reason}`], noEvidence: [], stale: [] });
+  await withState(async ({ jobs, job: bare }) => {
+    const [job, moved] = [BASE, OTHER].map((base) => ({ ...bare, target_commit: TARGET, base_commit: base })) as [Job, Job];
+    await putMeta(jobs, 1, TREE);
+    // The worktree's tree is not the iteration's: the record names none, its proof does.
+    await ended(jobs, moved, 'tests', record({}), { tree: MERGED }, 'ok\n');
+    assert.deepEqual(await floor(jobs, moved), { met: true });
+    assert.deepEqual(await floor(jobs, job), unmet('no_reusable_pass'), 'the base the iteration was made on: its tree alone');
+    // A failure is none until the user accepts it.
+    await ended(jobs, moved, 'tests', record({ outcome: 'failed', exit_code: 1 }), { tree: MERGED }, 'not ok\n');
+    assert.deepEqual(await floor(jobs, moved), unmet('no_reusable_pass'));
+    // An Accept counts only on the iteration's tree, wherever the failure ran.
+    await rewrite(jobs, moved, accept('failed'));
+    assert.deepEqual(await floor(jobs, moved), unmet('proof_gap'), 'over a failure of the moved worktree');
+    await rewrite(jobs, moved, (each) => ({ ...each, merged_into: onMerge() }));
+    assert.deepEqual(await floor(jobs, moved), unmet('proof_gap'), 'over a failure on a merge');
+  });
+  // The Accept given before the base moved, over a failure of the iteration's own tree, stays.
+  await withState(async ({ jobs, job: bare }) => {
+    const [job, moved] = [BASE, OTHER].map((base) => ({ ...bare, target_commit: TARGET, base_commit: base })) as [Job, Job];
+    await putMeta(jobs, 1, TREE);
+    await ended(jobs, job, 'tests', record({ outcome: 'failed', exit_code: 1 }), { tree: TREE }, 'not ok\n');
+    await rewrite(jobs, job, accept('failed'));
+    assert.deepEqual([await floor(jobs, job), await floor(jobs, moved)], [{ met: true }, { met: true }]);
+  });
+  // Without a proved tree nothing is credited.
+  await withState(async ({ jobs, job: bare }) => {
+    await putMeta(jobs, 1, TREE);
+    await ended(jobs, bare, 'tests', record({}), {}, 'ok\n');
+    assert.deepEqual(await floor(jobs, { ...bare, target_commit: TARGET, base_commit: OTHER }), unmet('no_reusable_pass'));
+  });
+});
+
 test('the quality floor credits a pass on the merge into the job\'s pinned target from its base, fresh or reused, on the merge\'s tree; another target, base, command or proof tree, no evidence, or an Accept on the merge does not meet it', async () => {
   const floor = (jobs: JobStore, job: Job, command = COMMAND) => readFloor(jobs, job, TESTS_FLOOR, { testCommand: command });
   const unmet = (reason: string, stale: boolean) => ({ met: false, unmet: [`tests: ${reason}`], noEvidence: [], stale: stale ? TESTS_FLOOR : [] });

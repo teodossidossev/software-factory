@@ -434,15 +434,20 @@ export class HandoverPart {
 
   // sf takeback: the job back from the checkout into ready_for_human_review, only while
   // the checkout is as the factory left it (takeback_changed otherwise). ready_for_human_review is
-  // not running: no limit applies.
-  takeback(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string; worktree: string }> {
+  // not running: no limit applies. silent: the change sends no notification (the pass that moves a
+  // part onto its base, SILENT_LINES). still: whether the job read under the lock is still the one the
+  // caller chose; when it is not, invalid_state and nothing changes.
+  takeback(workspaceName: string, ticket: string, silent = false, still?: (job: Job) => boolean): Promise<{ state: JobState; branch: string; worktree: string }> {
     return this.#tracked(workspaceName, ticket, 'take_back', () => lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.checkHandedOverJob(await this.#store.job(workspaceName, ticket), 'sf takeback');
       await this.#peers.mr.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);
+      if (still !== undefined && !still(job)) {
+        throw new FactoryError('invalid_state', `The job for ${workspaceName}/${ticket} changed since it was chosen; nothing was taken back.`);
+      }
       const taken = await this.takenBack(job, await this.#settings.resolve(workspaceName), 'sf takeback');
       // from: handed_over (checkHandedOverJob)
-      const next = await this.#store.transition(taken, 'ready_for_human_review', 'take_back');
+      const next = await this.#store.transition(taken, 'ready_for_human_review', 'take_back', undefined, silent ? SILENT_LINES : undefined);
       return { state: next.state, branch: next.branch, worktree: taken.worktree! };
     }));
   }

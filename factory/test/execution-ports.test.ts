@@ -176,6 +176,7 @@ function routed(command: 'decided' | 'continue' | 'fallback' = 'fallback'): { cl
       calls.push(`workflow:command:${kind}${id === undefined ? '' : `:${id}`}`);
       return command === 'decided' ? { kind: 'decided', result: { decided: kind } } : command === 'continue' ? { kind: 'continue', key: `command:${kind}:${id}` } : { kind: 'fallback' };
     },
+    move: async () => (calls.push('workflow:move'), 'command:clean:attempt-1'),
     checkSend: async () => void calls.push('workflow:checkSend'),
     checkResume: async () => void calls.push('workflow:checkResume'),
     limitReset: async () => (calls.push('workflow:limitReset'), 'waiting'),
@@ -250,7 +251,7 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
   assert.equal(await flow.apply({ kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: false }), 'waiting');
   await flow.recover();
   assert.deepEqual(calls.splice(0), [
-    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:checkSend', 'workflow:command:say', 'classic:move',
+    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:checkSend', 'workflow:command:say', 'workflow:move', 'classic:move',
     'workflow:limitReset', 'workflow:recover',
   ]);
   // A declared command's decision is the reply: the classic command never runs. A stock edge's
@@ -267,6 +268,20 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
   const gone = routed();
   await new WorkflowDispatch(gone.classic, gone.side, workflowAll, async () => undefined).apply({ kind: 'review' });
   assert.deepEqual(gone.calls, ['classic:review']);
+});
+
+test('the dispatch asks the workflow\'s side for the key of a part\'s move first and runs the classic handler under it, never pinned; its refusal runs nothing; a classic and a pinned run go straight to the classic handler', async () => {
+  const ready = { state: 'ready_for_human_review' } as const;
+  const { classic, side, calls } = routed();
+  const under: WorkflowDispatch = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1', ready), async () => assert.fail('a move is never pinned'),
+    async (_job, key, work) => (calls.push(`continue:${key}`), work()));
+  assert.deepEqual([await under.apply({ kind: 'move' }), calls.splice(0)], [{ classic: 'move' }, ['workflow:move', 'continue:command:clean:attempt-1', 'classic:move']]);
+  const refusal = new FactoryError('invalid_state', 'no');
+  await assert.rejects(new WorkflowDispatch(classic, { ...side, move: () => Promise.reject(refusal) }, workflowAll, async () => job('R-1', ready), undefined, async () => assert.fail('nothing is continued')).apply({ kind: 'move' }), refusal);
+  for (const [select, extra] of [[jobEngine, {}], [workflowAll, { workflow_superseded: 'move' }]] as const) {
+    const straight = new WorkflowDispatch(classic, side, select, async () => job('R-1', { ...ready, ...extra }), async () => assert.fail('the run is not pinned'), async () => assert.fail('nothing is continued'));
+    assert.deepEqual([await straight.apply({ kind: 'move' }), calls.splice(0)], [{ classic: 'move' }, ['classic:move']]);
+  }
 });
 
 test('the dispatch hands a message to a working job on the workflow engine to tellWorking with its request\'s ID, after checkSend, no command evaluated: its answer is the reply; undefined, the state the job is in by then decides; "Go on." is refused before it; a classic and a pinned run never ask it', async () => {

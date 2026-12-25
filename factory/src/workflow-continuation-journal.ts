@@ -1,6 +1,7 @@
 // The journal of a workflow continuation (ADR 0006, an interrupted step): ContinuationRecord.intent,
 // kept in workflow.checkpoint.json (src/workflow-checkpoint-schema.ts) and changed only through
-// WorkflowCheckpointStore's recordContinuationEffect and markContinuationEffect.
+// WorkflowCheckpointStore's recordContinuationEffect and markContinuationEffect; a part's move whose
+// gate runs again also withdraws the state changes it saved and never made (withdrawStateChanges).
 //
 // An intent carries the job's iteration when the continuation was first staged and its effects in
 // the order they were recorded. Each effect names its kind and selector (one per continuation), the
@@ -113,6 +114,19 @@ export function markEffect(record: Journaled | undefined, kind: JournalKind, sel
     return false;
   }
   found.done = true;
+  return true;
+}
+
+// The state changes of a journal without a proof (job_write transition/<to>/<n>) withdrawn, each with its event
+// state/<to>/<n>: for a caller that knows them never made and makes the choice before them again, whose own change
+// then takes the name; kept, one that is not made again would hold the continuation open. True when one was.
+export function withdrawStateChanges(record: Journaled | undefined): boolean {
+  const intent = record?.intent;
+  const saved = new Set((intent?.effects ?? []).filter((entry) => entry.kind === 'job_write' && !entry.done && entry.selector.startsWith('transition/')).map((entry) => entry.selector.slice('transition/'.length)));
+  if (intent === undefined || saved.size === 0) {
+    return false;
+  }
+  intent.effects = intent.effects.filter((entry) => entry.done || !((entry.kind === 'job_write' || entry.kind === 'event') && saved.has(entry.selector.replace(/^(?:transition|state)\//u, ''))));
   return true;
 }
 

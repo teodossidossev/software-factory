@@ -172,6 +172,12 @@ const STOPS = {
     reason: 'Pinned skill unavailable', button: () => 'Open the job',
     sentence: () => 'A skill pinned to this job is missing or corrupt. Restart with the current selection, or abort.',
   },
+  // A step or a setting of the job's workflow that the engine cannot run: the message's one line names it
+  // and ends with what to do.
+  workflow_route_unsupported: {
+    reason: 'Workflow cannot go on', button: () => 'Restart or abort',
+    sentence: (job: JobRow) => firstLine(job.error?.message),
+  },
   // A guarded workflow command or builtin: Retry runs the held step again, fresh.
   workflow_sandbox_unavailable: {
     reason: 'Workflow sandbox unavailable', button: () => 'Retry',

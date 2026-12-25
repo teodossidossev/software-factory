@@ -112,6 +112,10 @@ export const STOPS = {
   // A skill pinned to a workflow job is missing or corrupt (src/execution/workflow-skill-launch.ts):
   // no Go on, no Retry (every routed command is refused); Restart takes the current selection.
   skill_unavailable: row('error', [RESTART, ABORT]),
+  // The job's workflow asks for a step or a setting that the engine cannot run
+  // (src/execution/workflow-dispatch-steps.ts, its #route and #follow): the job keeps the workflow it
+  // started with, so a message or a Retry meets the same stop; Restart takes the corrected file.
+  workflow_route_unsupported: row('error', [RESTART, ABORT], { aliases: ['workflow_setting_unsupported'] }),
   // A guarded workflow command or builtin (src/execution/workflow-command-launch.ts,
   // workflow-builtin-guards.ts) that could not start, changed a protected file, could not be executed
   // or lacked its capability: Retry runs the held step again, fresh (workflow-guarded-retry.ts), never

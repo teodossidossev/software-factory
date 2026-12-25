@@ -36,6 +36,7 @@ import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
+import { NO_TEST_COMMAND_WARNING } from '../src/workflow-warnings.js';
 import { approvalMode, type Group, isGroup, LIMIT_NAMES, PATCH_FIELDS, planningSource, type Step, technicalRetries, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { readPlanningSource } from '../src/planning-source.js';
 import { claimLimits, parseSnapshot, prepareWorkflowSnapshot, resolveLimits, type SnapshotClaim, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
@@ -871,6 +872,19 @@ test('sf workflow validate on the workflow engine refuses an order that no job c
   const passed = await validated('schema_version: 1\nextends: classic\nsteps:\n  implement: {effort: low}\n', { extra: { ...REVIEWERS, SF_GATE: 'off' } });
   assert.deepEqual([passed.status, passed.stderr, passed.stdout], [0, '', workflowYaml((await loadWorkflow('demo', passed.config)).workflow)]);
   assert.ok(passed.stdout.includes('id: e2e\n') && !passed.stdout.includes('enabled: true'));
+});
+
+test('sf workflow validate warns on stderr, in one line and with exit 0, of a workspace on the workflow engine without a test command; with the command and on the classic engine it does not, and a refused file gives its refusal alone', async () => {
+  const none = { test_command: undefined };
+  const warned = await validated(undefined, { entry: none });
+  assert.deepEqual([warned.status, warned.stderr, warned.stdout], [0, `warning: ${NO_TEST_COMMAND_WARNING}\n`, workflowYaml((await loadWorkflow('demo', warned.config)).workflow)]);
+  for (const quiet of [await validated(undefined), await validated(undefined, { engine: 'classic', entry: none })]) {
+    assert.deepEqual([quiet.status, quiet.stderr, quiet.stdout], [0, '', warned.stdout]);
+  }
+  refusedWith(await validated(READING, { entry: none }), `workflows/demo.yaml:8:7: ${NO_READING}`);
+  // Refused at the last check, a hook's script.
+  const hooked = `schema_version: 1\nextends: classic\nbindings:\n  hooks:\n    lint: {script: lint, sha256: ${'a'.repeat(64)}, timeout_ms: 5000}\nsteps:\n  implement:\n    hooks: {before: [lint]}\n`;
+  refusedWith(await validated(hooked, { entry: none }), 'hooks/lint.sh: bindings.hooks.lint: The hook\'s script is missing.');
 });
 
 test('sf workflow validate refuses what the quality floor and the reviewers\' check of a start refuse: both reviews off, and a command of the file\'s own in the place of the workspace\'s check, by the workspace\'s commands and its last review', async () => {

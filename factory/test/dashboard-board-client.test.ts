@@ -504,6 +504,8 @@ const STOP_CARDS: Array<[string, 'decision' | 'error', string, string, Record<st
   ['permission_mode_mismatch', 'error', 'Implementer session failed', 'Tell it to go on'],
   ['sandbox_unavailable', 'error', 'Sandbox unavailable', 'Tell it to go on'],
   ['skill_unavailable', 'error', 'Pinned skill unavailable', 'Open the job'],
+  ['workflow_route_unsupported', 'error', 'Workflow cannot go on', 'Restart or abort'],
+  ['workflow_setting_unsupported', 'error', 'Workflow cannot go on', 'Restart or abort'],
   ['publish_failed', 'error', 'Iteration not published', 'Tell it to go on'],
   ['mr_conflict', 'error', 'Rebase conflict', 'Tell it how'],
   ['implementer_question', 'decision', 'Question for you before any change', 'Answer'],

@@ -429,15 +429,15 @@ export class WorkflowSteps {
   // parallel group's children) against the handlers the classic continuation runs. A step it does not
   // run stops the job (workflow_route_unsupported) before anything runs; undefined when they agree.
   // Deliberately a stop, not a dispatch: the engine runs the classic template here, whose routes are
-  // always the classic continuation, so only an edited workflow can select another step; the stop is
-  // explicit and the user can roll the workspace back. The first ticket that brings a non-classic
-  // route builds its dispatch.
+  // always the classic continuation, so only an edited workflow can select another step. The job keeps
+  // the workflow its claim froze, so the message sends the user to the file and a new run (Restart), or
+  // to Abort. The first ticket that brings a non-classic route builds its dispatch.
   #route(job: Job, workflow: EffectiveWorkflow, stepIds: readonly string[], decision: WorkflowDecision, boundary: Boundary, stop: ClassicStop, checkpoint: WorkflowCheckpointV1): Promise<GateAnswer> | undefined {
     const expect = stop.expect;
     const other = expect === undefined ? undefined : stepIds.find((id) => !expect.includes(handlerOf(workflow, id) ?? ''));
     if (other === undefined || decision.kind === 'needs_human' || decision.kind === 'wait') return undefined;
     const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: other, reason: { code: 'result_needs_human' } };
-    const message = `The workflow selects the step ${other}, which the classic continuation here does not run (it runs ${expect!.join(', ')}). Change the workflow, or roll the workspace back to classic.`;
+    const message = `The workflow selects the step ${other}, which the classic continuation here does not run (it runs ${expect!.join(', ')}). This job keeps the workflow it started with. Change the workflow file, then restart the job (sf restart), or abort it.`;
     return this.#stop(job, stopped, boundary, { classic: { code: 'workflow_route_unsupported', message } }).then((stoppedJob) => ({ go: false, job: stoppedJob }));
   }
 
@@ -637,7 +637,7 @@ export class WorkflowSteps {
       const unsupported = [decision.to, ...(plan?.childIds ?? [])].map((id) => resolveAgent(this.#ports.settings.config, current, workflow, checkpoint, id)?.unsupported).find((reason) => reason !== undefined);
       if (unsupported !== undefined) {
         const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: decision.to, reason: { code: 'result_needs_human' } };
-        const message = `The workflow's settings for this step cannot be applied by the classic launch: ${unsupported}. Change the workflow, or roll the workspace back to classic.`;
+        const message = `The workflow's settings for this step cannot be applied by the classic launch: ${unsupported}. This job keeps the workflow it started with. Change the workflow file, then restart the job (sf restart), or abort it.`;
         return { go: false, job: await this.#stop(current, stopped, boundary, { classic: { code: 'workflow_setting_unsupported', message } }) };
       }
       if (plan !== undefined) {

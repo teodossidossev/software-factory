@@ -476,6 +476,31 @@ test('ticket client: the workspace\'s steps that read the plan: their lines unde
   assert.deepEqual([folds(plain), cardOf(plain, /^Plan check/).querySelectorAll('p.fs13').length], [['▸ Notes (1)'], 0]);
 });
 
+test('ticket client: under the line of a step stands a small one with the model, the cost and the time of its session; a part that is not known is left out, and without any, or without the field, there is none', async () => {
+  const row = ticket('T-1');
+  const run = { model: 'claude-opus-5-5', cost_usd: 0.31, ms: 125_000 };
+  const cases: Array<[Record<string, unknown> | undefined, string | null]> = [
+    [run, 'Opus 5.5 · $0.31 · 2 min'],
+    [{ ...run, model: null }, '$0.31 · 2 min'],
+    [{ ...run, cost_usd: null }, 'Opus 5.5 · 2 min'],
+    [{ ...run, ms: null }, 'Opus 5.5 · $0.31'],
+    [{ model: null, cost_usd: null, ms: null }, null],
+    [{ ...run, ms: 59_999 }, 'Opus 5.5 · $0.31 · under 1 min'],
+    [{ ...run, ms: 0 }, 'Opus 5.5 · $0.31 · under 1 min'],
+    [{ ...run, ms: 60_000 }, 'Opus 5.5 · $0.31 · 1 min'],
+    [{ ...run, ms: 3_840_000 }, 'Opus 5.5 · $0.31 · 1 h 4 min'],
+    [{ ...run, cost_usd: 0.004 }, 'Opus 5.5 · $0.00 · 2 min'],
+    [undefined, null],
+  ];
+  // Every case is a step of one card, the second one's reading failed: each small line follows its own.
+  const step_lines = cases.map(([took], index) => ({ text: `Step ${index} read this plan.`, failed: index === 1, ...(took === undefined ? {} : { run: took }) }));
+  const page = await openTicketPage([row], payload(row, { check: VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { step_lines }) }));
+  const paragraphs = (cardOf(page, /^Plan check/).children as FakeElement[]).filter((child) => child.tagName.toLowerCase() === 'p');
+  assert.deepEqual(paragraphs.map((node) => [node.className, node.textContent]), cases.flatMap(([, small], index) => [
+    [index === 1 ? 'fs13 err-text' : 'fs13', `Step ${index} read this plan.`], ...(small === null ? [] : [['muted fs12', small]]),
+  ]));
+});
+
 // A record of the check of VIEW with a supplemental Codex part.
 const withCodex = (output: Record<string, unknown> | null, codex: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
   const base = VIEW(output, extra);

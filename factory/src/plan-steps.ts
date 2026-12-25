@@ -280,23 +280,36 @@ export function ownFindings(record: Pick<CheckRecord, 'output' | 'own_steps'>): 
   return all.slice(0, Math.max(0, all.length - joined));
 }
 
-// A line on one step: failed when it did not finish reading the plan.
+// A line on one step: failed when it did not finish reading the plan. run: what the session of the
+// record that the line speaks of took, each part null when it is not known; absent when there was no
+// session, or the step has not read the plan.
 export interface PlanStepLine {
   text: string;
   failed: boolean;
+  run?: { model: string | null; cost_usd: number | null; ms: number | null };
+}
+
+// The run of a step's line: none for a cost of 0, which is how a record says that no session ran.
+function runOf({ model, cost_usd, started_at, ended_at }: PlanStepRecord): Pick<PlanStepLine, 'run'> {
+  if (cost_usd === 0) {
+    return {};
+  }
+  // NaN, which is not at least 0 either, when one of the times cannot be read.
+  const ms = Date.parse(ended_at) - Date.parse(started_at);
+  return { run: { model, cost_usd, ms: ms >= 0 ? ms : null } };
 }
 
 function lineOf(step: PlanStepRecord): PlanStepLine {
   const name = stepName(step.id);
   if (step.output === null) {
-    return { text: `${name} did not finish reading this plan: ${oneLine(step.error ?? 'unknown error')}`, failed: true };
+    return { text: `${name} did not finish reading this plan: ${oneLine(step.error ?? 'unknown error')}`, failed: true, ...runOf(step) };
   }
   const { summary, findings } = step.output;
   const counted = (count: number, one: string, many = `${one}s`): string[] => (count === 0 ? [] : [`${count} ${count === 1 ? one : many}`]);
   const nits = findings.filter((item) => item.severity === 'nit').length;
   const counts = step.findings === 'comments' ? counted(findings.length, 'comment') : [...counted(findings.length - nits, 'to fix', 'to fix'), ...counted(nits, 'note')];
   const read = counts.length === 0 ? `${name} read this plan and found nothing.` : `${name} read this plan: ${counts.join(', ')}.`;
-  return { text: `${read} ${oneLine(summary)}`.trimEnd(), failed: false };
+  return { text: `${read} ${oneLine(summary)}`.trimEnd(), failed: false, ...runOf(step) };
 }
 
 // The lines of a plan's steps: one for each step in the record of the plan as it is now (undefined: it has

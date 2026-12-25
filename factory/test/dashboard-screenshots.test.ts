@@ -74,7 +74,9 @@ const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashe
 test('each file of factory/web/ shows its pages; every other file there and every file of factory/static/ the shared ones; other paths none; each page once, in PAGES order', () => {
   const cases: Array<[string, string[]]> = [
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
-    ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']],
+    ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']],
+    // The planning rows, and a model in words, which the planned ticket's page writes too.
+    ['workflow-planning.ts', ['#workflow', '#fixture/SF-4/ticket']],
     // The workspace's file as the page's second view: what keeps it, and what draws it.
     ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml']], ['workflow-yaml.ts', ['#workflow?view=yaml']],
     // "Add a step", a row of the rail.
@@ -640,6 +642,15 @@ test('the Goals readiness holds on both versions of the page once both weeks are
   assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval is optional. The queue can start without it.')]), true);
   assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Reading the workspace\'s workflow…')]), false);
   assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans.', false)]), false);
+  // The planned ticket: drawn once the plan check's card says what Plan security took.
+  const planned = PAGES.get('#fixture/SF-4/ticket')!;
+  assert.deepEqual(planned, { selector: '#tk-check p.muted', text: 'Opus 5.5 · $0.31 · 2 min' });
+  const small: Modelled = { selectors: ['#tk-check p.muted'], text: 'Opus 5.5 · $0.31 · 2 min' };
+  const body: Modelled = { selectors: ['#ticket'], text: 'Fixture task body: the planned ticket the capture opens.' };
+  assert.equal(holds(planned, [body, small]), true);
+  assert.equal(holds(planned, [body]), false);
+  assert.equal(holds(planned, [body, { ...small, text: '$0.31 · 2 min' }]), false);
+  assert.equal(holds(planned, [body, { ...small, drawn: false }]), false);
   // A page of one check.
   const board = PAGES.get('#board')!;
   const card: Modelled = { selectors: ['#cols .card[data-open="fixture/SF-6"] .meta.progress'], text: 'Cypress: 34 of 81 specs, about 34 min left' };
@@ -999,6 +1010,10 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // Point is gone (SF-431): the fixture answers no pins read.
   assert.equal(fixtureReply('/api/pins', new URLSearchParams()), undefined);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
+  // The planned ticket's check: the step that read the plan beside it, with what its session took.
+  assert.deepEqual((jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage).check?.step_lines, [
+    { text: 'Plan security read this plan and found nothing. Read the plan and the greeting it changes.', failed: false, run: { model: 'claude-opus-5-5', cost_usd: 0.31, ms: 125_000 } },
+  ]);
   // Settings: the fixture workspace's row and the software-factory one.
   assert.deepEqual((jsonOf('/api/workspaces') as WorkspacesPayload).workspaces.map((row) => row.name), ['fixture', 'software-factory']);
   // The skills: two in use and one that is not, one missing, one workspace not read.

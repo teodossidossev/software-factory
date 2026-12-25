@@ -74,8 +74,18 @@ function shownIteration(job: JobRow): number {
   return Math.max(1, underWay ? job.iteration + 1 : job.iteration);
 }
 
-// The sentence of a job's state, as the job page's header says it.
-function sentence(job: JobRow): string {
+// The sentence of a job awaiting the reviews of iteration it: who reviews it; nobody named while one
+// of the two is not known, or when neither reviews.
+function reviewSentence(it: number, { review, gate }: ReviewersNow): string {
+  if (review === null || gate === null || (!review && !gate)) {
+    return `Awaiting review of iteration ${it}`;
+  }
+  return `${review && gate ? 'Claude and Codex are' : review ? 'Claude is' : 'The Codex gate is'} reviewing iteration ${it}`;
+}
+
+// The sentence of a job's state, as the job page's header says it. reviewers: who reviews it
+// (job-rounds.ts reviewersNow); without them (a card has no detail) the job's Claude setting alone decides.
+function sentence(job: JobRow, reviewers?: ReviewersNow): string {
   const it = shownIteration(job);
   switch (job.state) {
     case 'starting':
@@ -96,7 +106,7 @@ function sentence(job: JobRow): string {
       return `Waiting for limits: the ${who} usage limit resets at ${limitClock(job) ?? 'its reset'} (iteration ${it})`;
     }
     case 'awaiting_review':
-      return claudeOn(job) ? `Claude and Codex are reviewing iteration ${it}` : `The Codex gate is reviewing iteration ${it}`;
+      return reviewSentence(it, reviewers ?? { review: claudeOn(job), gate: true });
     case 'preparing_mr':
       // What the preparation does now ("Running the end-to-end tests"), when the payload says it.
       return typeof job.preparation_label === 'string' && job.preparation_label !== '' ? job.preparation_label : 'Writing the MR text';

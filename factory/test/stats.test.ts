@@ -327,6 +327,20 @@ test('job_unusual: above three times the usual with the floors $5 and 5 iteratio
   ]);
 });
 
+test('job_unusual: a cost of which a part is not known is "at least" its known sum, a complete one at the same amount is not', async () => {
+  const env = await newEnv('stats-unusual-incomplete');
+  const jobs = new JobStore(env.state);
+  await references(jobs, 'cost', 5, 1, 2, 0);
+  await unusual(jobs, 'cost', 'J-1', 1, 7, on('2026-11-06', '11:00'));
+  await makeJob(jobs, 'cost', 'J-2', [{ ended: on('2026-11-06', '10:00'), cost: 7 }, { ended: on('2026-11-06', '10:00'), cost: null }], { updated_at: on('2026-11-06', '10:00') });
+
+  const payload = await stats(env.state, jobs).compute({ days: 7, workspace: null });
+  assert.deepEqual(payload.warnings.map((warning) => warning.text), [
+    'J-1: cost $7.00 (usual $2.00) — compared with the last 5 finished jobs of cost.',
+    'J-2: cost at least $7.00 (usual $2.00) — compared with the last 5 finished jobs of cost.',
+  ]);
+});
+
 test('recent only: job and review-churn warnings for jobs updated on the last 7 local days, whatever the period, the stop line from those days too; newest first, ties by ticket; the charts still the period\'s', async () => {
   const env = await newEnv('stats-recent');
   const jobs = new JobStore(env.state);

@@ -62,7 +62,8 @@ function renderComposer(): void {
   const ready = job.state === 'ready_for_human_review';
   // The detail's job, with what only the jobs payload has (the stop's numbers). A ready job: its
   // status chip and what it means instead; the primary action says what comes next.
-  const cs = [ready ? readyStatus() : el('b', '', `${headSentence({ ...(shownJob() ?? {}), ...job })}.`)];
+  const whole = { ...(shownJob() ?? {}), ...job };
+  const cs = [ready ? readyStatus() : el('b', '', `${headSentence(whole, reviewersNow(whole, state.detail))}.`)];
   if (job.state === 'paused' && job.task_changed === true) {
     cs.push(el('span', 'muted', TASK_CHANGED(job)));
   }

@@ -112,9 +112,9 @@ function parkedNext(job: JobRow): string {
 }
 
 // The sentence of the job page's header and composer: sentence(), and for a paused or parked job
-// what moves it on.
-const headSentence = (job: JobRow): string => (job.state === 'paused' ? `${sentence(job)}. ${pausedNext(job)}`
-  : job.state === 'waiting_limit' ? `${sentence(job)}. ${parkedNext(job)}` : sentence(job));
+// what moves it on. reviewers: who reviews a job awaiting its reviews (job-rounds.ts reviewersNow).
+const headSentence = (job: JobRow, reviewers?: ReviewersNow): string => (job.state === 'paused' ? `${sentence(job)}. ${pausedNext(job)}`
+  : job.state === 'waiting_limit' ? `${sentence(job)}. ${parkedNext(job)}` : sentence(job, reviewers));
 
 // A parked job's reset time, HH:MM in local time, or null.
 const limitClock = (job: JobRow): string | null => (typeof job.limit?.resets_at === 'string' ? clock(job.limit.resets_at) : null);

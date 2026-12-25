@@ -95,7 +95,7 @@ function renderHead(): void {
   // In MR preparation, what it does now: the followed detail's label first (newer than the board's).
   const followed = shownDetail()?.job;
   const label = job.state === 'preparing_mr' ? (followed?.state === 'preparing_mr' ? followed.preparation_label : undefined) ?? job.preparation_label : undefined;
-  line.setAttribute('title', headSentence(label === undefined ? job : { ...job, preparation_label: label }));
+  line.setAttribute('title', headSentence(label === undefined ? job : { ...job, preparation_label: label }, reviewersNow(job, shownDetail())));
   line.append(el('span', 'dot'), el('b', '', label ?? STATE_HEAD[job.state] ?? job.state));
   t2.append(line, el('span', '', roundLine(job)));
   const [from, to] = [clock(job.progress?.ready_from), clock(job.progress?.ready_to)];

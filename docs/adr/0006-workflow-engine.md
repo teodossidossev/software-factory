@@ -120,14 +120,15 @@ stays pushed, its branch as it was. A budget refusal before the take-back leaves
 recovery cut off between the take-back and the Fix step's start is refused with
 `workflow_recovery_invalid`, never taken up again.
 
-**Switch and rollback** (amended 2026-12-12). The user chose to be guided by the end result rather
+**Switch and rollback** (amended 2026-12-12 and 2026-12-25). The user chose to be guided by the end result rather
 than by consistency between the two engines: there is no shadow comparison and no count of
 comparisons, and the planned live shadow (SF-380) is dropped. A workspace switches, for jobs claimed
 after the switch, after a canary job on the engine whose result satisfies the user and the user's
 explicit yes. Going back to the classic engine, which is proven, is possible at any time: one
 recorded switch per workspace (CLI and dashboard) sends every new claim to classic at once; a job
 running on the engine finishes there or is reset and restarted on classic; the classic path stays
-intact and tested, and nothing removes the classic routing until the user decides otherwise. The
+intact and tested, and nothing removes the classic routing until the user decides otherwise (decided
+on 2026-12-25, see the amendment "The classic engine is removed"). The
 factory's own workspace switches first; the company frontend follows right after, in propose mode,
 with the features of Parts 3 and 4 turned on for it one by one as they land.
 
@@ -349,6 +350,14 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Quick fix.** It gets a route of its own on the workflow.
 > - **A message to a working job** (2026-12-24, SF-535). It needs no route. It goes into the turn that runs, and the job stays in `working`: no transition, no workflow edge, no continuation and no step attempt of its own.
 > - **Order.** Each part lands on its own, and until then its path works as it does today: first the missing routes (SF-496, SF-497, SF-509, and SF-502 for settling a stop and asking for a new review), then the refusal of commands (SF-498) and answers (SF-505) without a route, delivery (SF-499) and quick fix (SF-501). Runs that were pinned to classic earlier stay readable and finish there.
+
+> Amendment 2026-12-25: The classic engine is removed.
+>
+> - **Decision.** The user decided on 2026-12-25 that the classic engine goes now, not at some later date. This is the decision that "Switch and rollback" above waits for. What it says about the classic path (that it stays intact and tested, and that a workspace can go back to it) holds only until the steps below end it.
+> - **Order.** First the workflow engine learns what only the classic engine does today: the move of a part onto its base after the other ticket is merged (SF-578), and four smaller gaps (SF-583 to SF-586). Then every workspace switches. The test files move to the workflow engine one group after another (SF-582, SF-594 to SF-598). Last, in Tasks that land one after another, new jobs no longer start on the classic engine, and then its code, its switch and its settings go. The factory works after each of them.
+> - **Tests.** A test file that moves to the workflow engine no longer covers the classic path, on purpose. The classic path gets no second set of tests. A file stays on the classic engine as long as it stands on the list that SF-582 makes, and the list ends empty.
+> - **Jobs.** A job that runs on the classic engine finishes there. Once new jobs no longer start on it, a job that stopped there can be opened, aborted or started again, not continued. Its records stay readable.
+> - **No way back.** Right before new jobs stop starting on the classic engine, a Git tag and a copy of the state folder are made. They are the only way back: the old version cannot read a newer state.
 
 > Amendment 2026-12-23: One shared settings file for all workspaces.
 >

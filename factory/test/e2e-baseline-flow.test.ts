@@ -8,15 +8,18 @@
 // with no iteration or edge charged by its stops; the stop table's rows, codes and Accept; the
 // comparison kept on the completed attempt of a real checkpoint (never a group's), verified against
 // the job's target (a moved target or changed bytes prove nothing) and routed again by the recovery;
-// and the classic isolation: no comparison, no field, no floor credit.
+// the classic isolation: no comparison, no field, no floor credit; and the isolation of the job's e2e
+// state from the run at the target, through the e2e step itself.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { comparisonText, type E2eBaselineComparison } from '../src/e2e-baseline-report.js';
 import type { E2eRun } from '../src/e2e-command.js';
 import { E2E_BASELINE_PREFIX, hiddenUnder, runE2eBaseline } from '../src/execution/e2e-baseline.js';
@@ -367,6 +370,157 @@ test('dependency hides: only the job run\'s hides under its node_modules, by eit
   assert.ok(denied.some((path) => path.endsWith(join('node_modules', 'cypress', '.env'))));
   assert.ok(denied.some((path) => path.endsWith(join('node_modules', 'cypress', '.env.local'))));
   assert.equal(denied.some((path) => path.endsWith('.env.example')), false);
+});
+
+// ---- the state ------------------------------------------------------------------------------
+
+// A bwrap that only runs the command, in its folder: the comparison's two runs need no real sandbox here.
+const PLAIN_BWRAP = ['#!/bin/sh', 'dir=', 'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do', '  if [ "$1" = --chdir ]; then dir=$2; fi', '  shift', 'done', 'shift', 'cd "$dir" || exit 1', 'exec "$@"', ''].join('\n');
+
+// The e2e step itself on an opted-in workflow job that keeps the state "before": its run fails and is
+// compared. Each run notes the state it finds and leaves its own name as the state; refused: the
+// job's run leaves a link instead; changes: the run at the target changes a watched path of the job's
+// worktree; closeFails: no descriptor of a state can be closed; hostTmp: the host's temporary directory.
+// What each run found, the job's state after the end, the e2e result's omissions, each state file the
+// factory opened with whether the run at the target had run by then, the run directory of each run, and
+// those left.
+async function comparedStep(name: string, given: { refused?: boolean; changes?: boolean; closeFails?: boolean; hostTmp?: string }): Promise<{
+  found: Record<string, string>; state: string; omissions: unknown[]; stopCode: string | undefined; comparison: boolean; opened: Array<[string, string]>; dirs: string[]; left: string[];
+}> {
+  const { Core } = await import('../src/execution/core.js');
+  const { E2eStep } = await import('../src/execution/e2e-step.js');
+  const { checkpointStore } = await import('../src/execution/workflow-dispatch-recovery.js');
+  const { jobReviewResults } = await import('../src/review-result-store.js');
+  const at = await site(name);
+  const dir = join(root, name);
+  const { PATH: path, HOME: home, TMPDIR: tmpBefore } = process.env;
+  const opened: Array<[string, string]> = [];
+  const { open } = fsPromises;
+  try {
+    fsPromises.open = async (...args) => {
+      const file = basename(String(args[0]));
+      const handle = await open(...args);
+      if (file === 'state' || file === 'e2e-state') {
+        opened.push([file, existsSync(join(dir, 'found-target')) ? 'after the comparison' : 'before it']);
+        if (given.closeFails === true) {
+          const close = handle.close.bind(handle);
+          handle.close = async () => {
+            await close();
+            throw Object.assign(new Error('EIO: i/o error, close'), { code: 'EIO' });
+          };
+        }
+      }
+      return handle;
+    };
+    syncBuiltinESMExports();
+    await mkdir(join(dir, 'bin'));
+    await writeFile(join(dir, 'bin', 'bwrap'), PLAIN_BWRAP, { mode: 0o755 });
+    process.env.PATH = `${join(dir, 'bin')}:${path ?? ''}`;
+    process.env.HOME = join(dir, 'home');
+    if (given.hostTmp !== undefined) {
+      process.env.TMPDIR = given.hostTmp;
+    }
+    const report = (a: string): string => JSON.stringify({ schema_version: 1, specs: [{ id: 'a', outcome: a }, { id: 'b', outcome: 'failed' }] });
+    await writeFile(join(dir, 'e2e.sh'), [
+      's="$E2E_ARTIFACT_DIR/state"', 'who=job', `report='${report('failed')}'`, `if [ -n "$E2E_SPEC_SELECTION" ]; then who=target; report='${report('passed')}'; fi`,
+      `if [ -e "$s" ]; then cp "$s" "${dir}/found-$who"; else printf none > "${dir}/found-$who"; fi`, 'printf "$who" > "$s"', `dirname "$E2E_ARTIFACT_DIR" > "${dir}/dir-$who"`,
+      ...(given.refused === true ? ['if [ "$who" = job ]; then ln -sf /etc/hostname "$s"; fi'] : []),
+      ...(given.changes === true ? [`if [ "$who" = target ]; then mkdir '${at.worktree}/.claude'; fi`] : []),
+      'printf "%s" "$report" > "$E2E_ARTIFACT_DIR/spec-results.json"', 'exit 1', '',
+    ].join('\n'));
+    const config = { stateDir: at.stateDir, worktreeRoot: at.worktreeRoot, checkAfterStartMin: 15, checkAfterFixMin: 5, review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5, e2eTimeoutMs: 60_000 } as import('../src/config.js').Config;
+    const workspace = { name: 'app', workCheckout: at.checkout } as import('../src/registry.js').Workspace;
+    const core = new Core(config, async () => workspace, () => undefined, '', {});
+    const own = {
+      ...JOB, branch: 'T-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: at.base, target_commit: at.target, worktree: at.worktree, prepared_commit: null, mr_attempts: 1,
+      mr_conflict_turn: false, state: 'preparing_mr', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, updated_at: JOB.created_at, mr: null, engine: 'workflow',
+    } as unknown as import('../src/jobs.js').Job;
+    await core.jobs.write(own);
+    const jobDir = core.jobs.dir('app', 'T-1');
+    await writeFile(join(jobDir, 'e2e-state'), 'before');
+    await mkdir(core.jobs.iterationDir('app', 'T-1', 1), { recursive: true });
+    await writeFile(join(core.jobs.iterationDir('app', 'T-1', 1), 'meta.json'), JSON.stringify({ iteration: 1, base_commit: at.base, changed_files: [] }));
+    const workflow = build(template());
+    const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { e2e: null } };
+    await writeWorkflowSnapshot(jobDir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+    const settings = { config, handbook: '', resolve: async () => workspace, maxRunning: undefined, archiveTicket: undefined };
+    const taken = await tryLock(lockPath(jobDir));
+    assert.ok('held' in taken);
+    try {
+      const store = await checkpointStore({ store: core, locks: core, settings } as unknown as import('../src/execution/workflow-dispatch-recovery.js').WorkflowPorts, own);
+      await store.initialize({ stepId: 'e2e', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage: ZERO, now: NOW, edgeCapSettings: {} });
+    } finally {
+      await taken.held.release();
+    }
+    const stopped = await new Promise<{ code: string } | undefined>((resolve) => {
+      const store = {
+        jobs: core.jobs, job: (w: string, t: string) => core.job(w, t),
+        transition: async (...args: Parameters<typeof core.transition>) => {
+          const next = await core.transition(...args);
+          resolve(args[3]);
+          return next;
+        },
+      };
+      new E2eStep({
+        store, locks: core, settings, sessions: { live: new Map(), reviews: new Map(), appendLive: async () => undefined, afterSession: async () => undefined },
+        runner: { serveRunners: () => assert.fail('no runners'), runnerJob: () => ({ workspace: 'app', ticket: 'T-1' }), runners: undefined },
+        stop: { isStopping: () => false, setStopping: () => undefined }, fix: async () => resolve(undefined),
+      } as unknown as import('../src/execution/test-step.js').TestStepPorts).start(own, workspace, { command: `. '${join(dir, 'e2e.sh')}'`, ports: [] }, { attempts: 1, passed: () => assert.fail('the run failed') });
+    });
+    const found = Object.fromEntries(await Promise.all(['job', 'target'].map(async (who) => [who, await readFile(join(dir, `found-${who}`), 'utf8')] as const)));
+    const dirs = await Promise.all(['job', 'target'].map(async (who) => (await readFile(join(dir, `dir-${who}`), 'utf8')).trimEnd()));
+    const [result, ...more] = (await jobReviewResults(core.jobs, own)).filter((each) => each.step === 'e2e');
+    assert.deepEqual(more, []);
+    return {
+      found, state: await readFile(join(jobDir, 'e2e-state'), 'utf8'), omissions: result!.omissions, stopCode: stopped?.code, comparison: result!.evidence.some((each) => each.kind === 'comparison'),
+      opened, dirs, left: dirs.filter((each) => existsSync(each)),
+    };
+  } finally {
+    fsPromises.open = open;
+    syncBuiltinESMExports();
+    process.env.PATH = path;
+    process.env.HOME = home;
+    if (tmpBefore === undefined) {
+      delete process.env.TMPDIR;
+    } else {
+      process.env.TMPDIR = tmpBefore;
+    }
+  }
+}
+
+const LOADED = ['e2e-state', 'before it'];
+
+test('the state with a host temporary directory outside /tmp: the step\'s runs have their directories in /tmp, which every sandbox hides, and the state goes from the job to its run and back', async () => {
+  const hostTmp = await mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.sf-host-tmp-'));
+  try {
+    const { found, state, dirs, left } = await comparedStep('state-host-tmp', { hostTmp });
+    assert.deepEqual([found, state, dirs.map(dirname), left], [{ job: 'before', target: 'none' }, 'job', ['/tmp', '/tmp'], []]);
+  } finally {
+    await rm(hostTmp, { recursive: true, force: true });
+  }
+});
+
+test('the state: the comparison\'s run at the target finds none and what it leaves is never the job\'s; the job\'s own run finds the job\'s, and what it leaves is read once the comparison has ended, and replaces it', async () => {
+  const { found, state, omissions, comparison, opened, left } = await comparedStep('state-compared', {});
+  assert.deepEqual([found, state, omissions, comparison], [{ job: 'before', target: 'none' }, 'job', [], true]);
+  assert.deepEqual([opened, left], [[LOADED, ['state', 'after the comparison']], []]);
+});
+
+test('the state after the comparison: a refused one is the job\'s run\'s one omission; a comparison that ends the run with a typed stop keeps the job\'s state, what the job\'s run left is never read, and a refused one adds no omission', async () => {
+  const refused = await comparedStep('state-refused', { refused: true });
+  assert.deepEqual([refused.state, refused.omissions, refused.comparison, refused.left], ['before', [{ kind: 'artifacts', reason: 'unsafe path' }], true, []]);
+  for (const given of [{ changes: true }, { changes: true, refused: true }]) {
+    const { found, state, omissions, stopCode, comparison, opened, left } = await comparedStep(`state-changed-${String('refused' in given)}`, given);
+    assert.deepEqual([found, state, omissions, stopCode, comparison], [{ job: 'before', target: 'none' }, 'before', [], 'sandbox_integrity_changed', false], JSON.stringify(given));
+    assert.deepEqual([opened, left], [[LOADED], []], JSON.stringify(given));
+  }
+});
+
+test('the state when no descriptor of one can be closed: the command starts without the saved one, what it leaves is a refused one, and the run is compared as any failure', async () => {
+  const { found, state, omissions, stopCode, comparison, opened } = await comparedStep('state-unclosed', { closeFails: true });
+  assert.deepEqual([found, state, omissions, comparison], [{ job: 'none', target: 'none' }, 'before', [{ kind: 'artifacts', reason: 'invalid' }], true]);
+  assert.notEqual(stopCode, 'e2e_unavailable');
+  assert.deepEqual(opened, [LOADED, ['state', 'after the comparison']]);
 });
 
 // ---- the routes -----------------------------------------------------------------------------

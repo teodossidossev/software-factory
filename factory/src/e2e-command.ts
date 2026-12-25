@@ -15,10 +15,11 @@
 // "E2E-FAILED: ", which the runner collects as the output comes (and hands on to the caller's
 // reader, when given); one that ends with 126 or 127 may say why it cannot run on a line that begins
 // with "E2E-CANNOT-RUN: " (withOwnReason). The run directory (0700, read-only
-// in the sandbox) goes when the run ends, however it ends but by the runner's own SIGKILL; its one
+// in the sandbox, in the host's /tmp, which every other sandbox hides) goes when the run ends, however it ends but by the runner's own SIGKILL; its one
 // writable child, the run's own artifact folder (E2E_ARTIFACT_DIR, src/e2e-artifacts.ts), is
-// collected once the sandbox has exited and goes before it. Also the
-// run's record, the Fix section of a failure, the MR text's ### Checks line and the e2e events.
+// collected once the sandbox has exited and goes before it; a run of the job itself finds the job's
+// state there and may leave another (E2eRun.state). Also the run's record, the Fix section of a
+// failure, the MR text's ### Checks line and the e2e events.
 // A run at the target always has the forwarder, ports or not, which says on fd 3 how the command
 // ended (E2eResult's ending).
 // This module knows processes, sockets and text; it knows nothing about jobs or the host-wide lock.
@@ -29,10 +30,12 @@ import { constants as osConstants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
-import { collectArtifacts, E2E_ARTIFACT_ENV, type E2eArtifacts, makeArtifactFolder, removeArtifactFolder, SETUP_FAILED } from './e2e-artifacts.js';
+import {
+  collectArtifacts, E2E_ARTIFACT_ENV, type E2eArtifacts, makeArtifactFolder, mayLeaveState, readState, removeArtifactFolder, seedState, SETUP_FAILED, type StateRead,
+} from './e2e-artifacts.js';
 import {
   type CommandGuard, durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
-  unavailableExitReason,
+  unavailableExitReason, within,
 } from './test-command.js';
 
 // The reason of a guarded run whose port stopped answering after its handshake.
@@ -79,7 +82,7 @@ export interface E2eRun {
   // gives the e2e lock's grant.
   since?: number;
   env?: NodeJS.ProcessEnv;
-  // Where the run directory is made (default: os.tmpdir()).
+  // Where the run directory is made (default: runDirectoryParent, where no other sandbox sees it).
   tmp?: string;
   // Each chunk of the command's output as it comes, by its stream, after the failing tests' reader.
   onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
@@ -88,6 +91,15 @@ export interface E2eRun {
   // goes; SETUP_FAILED when the artifact folder could not be set up (the run went on without
   // E2E_ARTIFACT_DIR).
   onArtifacts?: (artifacts: E2eArtifacts) => void;
+  // The job's own run only: seed is the state the job keeps (none: undefined), put into the artifact
+  // folder before the command starts, and a run that may leave a state gives what it left
+  // (E2eResult's state). Absent (the comparison's run at the target): nothing seeded, nothing read.
+  state?: { seed: Buffer | undefined };
+  // The caller's verdict on a run that ended (the e2e step's comparison with the target), after
+  // onArtifacts and before the state is read: the run returns what it gives, and that record, not the
+  // run's own, says whether the run may leave a state. The run directory stands until then and goes
+  // after it. One that throws makes the run unavailable.
+  settle?: (ended: Omit<EndedE2eRun, 'state'>) => Promise<E2eResult>;
   // A workflow claim's guard, handed on to runTestCommand (src/execution/workflow-command-launch.ts).
   guard?: CommandGuard;
   // A workflow claim whose e2e command opts into the E2E comparison (src/e2e-baseline-report.ts):
@@ -128,8 +140,11 @@ export type E2eRecord = TestsRecord & { ports: number[]; failed_tests: string[] 
 export type TargetEnding = { kind: 'exit'; code: number } | { kind: 'signal'; signal: NodeJS.Signals };
 
 // What a run returns, as runTestCommand does; ending: a run with a selection (the comparison's run at
-// the target) whose fd 3 gave a valid transcript (targetEnding).
-export type E2eResult = { aborted: false; record: E2eRecord; ending?: TargetEnding } | { aborted: true; changed?: string };
+// the target) whose fd 3 gave a valid transcript (targetEnding); state: a run given E2eRun.state that
+// may leave one (mayLeaveState, by the record as settled), its state as read, apart from the record
+// and the report.
+export type EndedE2eRun = { aborted: false; record: E2eRecord; ending?: TargetEnding; state?: StateRead };
+export type E2eResult = EndedE2eRun | { aborted: true; changed?: string };
 
 // The bytes of fd 3 a run at the target keeps at most; more makes its transcript invalid.
 export const MAX_FD3_BYTES = 128;
@@ -540,7 +555,7 @@ export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
   }
   let made: string;
   try {
-    made = await mkdtemp(join(run.tmp ?? tmpdir(), `sf-e2e-${process.pid}-`));
+    made = await mkdtemp(join(run.tmp ?? (await runDirectoryParent()), `sf-e2e-${process.pid}-`));
   } catch (error) {
     return ends.unprepared(`the run directory could not be made (${errorText(error)})`);
   }
@@ -575,8 +590,9 @@ interface RunEnds {
 // The run with its directory made: the changed paths, the forwarder and the bridges, the command
 // under the same limit from the same start (runTestCommand: none left once its sandbox is
 // prepared, timed out without starting it), then the ports again after a failure (classicEnd),
-// and only then the runner's report collected and its folder removed. The record starts at since,
-// so a timeout names the whole limit.
+// and only then the runner's report collected, the caller's verdict (settle), the state read when
+// the run may leave one, and the folder removed. The record starts at since, so a timeout names the
+// whole limit.
 // launch: started set just before runTestCommand is entered.
 async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges: Bridges, ends: RunEnds, launch: { started: boolean }): Promise<E2eResult> {
   await chmod(dir, 0o700);
@@ -604,6 +620,10 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
   // run goes on without the variable.
   const artifacts = await makeArtifactFolder(dir);
   try {
+    if (artifacts !== undefined && run.state?.seed !== undefined) {
+      // Without it the command starts as on a job's first run.
+      await seedState(artifacts, run.state.seed).catch((error: unknown) => console.error(`The job's e2e state could not be copied for the run (${errorText(error)}).`));
+    }
     // The same limit from the same start: runTestCommand checks it once its sandbox is prepared.
     launch.started = true;
     const result = await runTestCommand({
@@ -637,13 +657,33 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
         console.error(`The e2e run's report could not be handed on (${errorText(error)}).`);
       }
     }
-    return ended.aborted || ending === undefined ? ended : { ...ended, ending };
+    if (ended.aborted) {
+      return ended;
+    }
+    const { settle } = run;
+    const own: EndedE2eRun = { ...ended, ...(ending !== undefined ? { ending } : {}) };
+    const settled = settle === undefined ? own : await settle(own);
+    if (settled.aborted || run.signal.aborted || artifacts === undefined || run.state === undefined || !mayLeaveState(settled.record)) {
+      return settled;
+    }
+    return { ...settled, state: await readState(artifacts) };
   } finally {
     // However the run ended: what the runner left there goes, unreadable folders too.
     if (artifacts !== undefined) {
       await removeArtifactFolder(artifacts).catch((error: unknown) => console.error(`The e2e artifact folder could not be removed (${errorText(error)}).`));
     }
   }
+}
+
+// Where a run directory is made: the host's temporary directory when it really lies in /tmp, else /tmp
+// itself. Every sandbox hides the host's /tmp (a command's has its own over it, bwrapArgs; an agent's
+// denies it, src/host-tmp.ts), so none but the run's own sees what the directory holds, the job's state
+// among it, for as long as it stands; a temporary directory elsewhere (TMPDIR=/var/tmp) would be shown,
+// read-only, to every other job's command.
+async function runDirectoryParent(): Promise<string> {
+  const hostTmp = tmpdir();
+  const real = await realpath(hostTmp).catch(() => undefined);
+  return real !== undefined && within(real, '/tmp') ? real : '/tmp';
 }
 
 // The record with the command's own words as its reason: of a run that is unavailable by its exit (126

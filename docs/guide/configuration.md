@@ -471,11 +471,11 @@ says `workspace_exists`. `sf workspace remove my-api` removes the registration o
 changes). On the dashboard, **Settings** (`#settings`; its index links `#settings/workspaces`,
 `#settings/digest`, `#settings/worklog`, `#settings/skills` and `#settings/workflow`) holds the
 workspaces, the morning digest, the worklog, the skills and a link to the Workflow page. Its
-**Workspaces** section lists each workspace with its checkout, what happens when a job is ready, its
-engine and its live jobs. **Add a workspace** registers one (its name, an absolute path, "When a
+**Workspaces** section lists each workspace with its checkout, what happens when a job is ready and
+its live jobs. **Add a workspace** registers one (its name, an absolute path, "When a
 job is ready", the description, the colour, the app and the two digest switches). **Edit** below a
-row changes the path, "When a job is ready", the description, the colour and the label, and opens
-**Engine…**; the name stays, and the path cannot change while the workspace has a live job.
+row changes the path, "When a job is ready", the description, the colour and the label; the name
+stays, and the path cannot change while the workspace has a live job.
 **Remove…** removes the registration only, once nothing of the workspace is live. "When a job is
 ready" shows `SF_HANDOFF`'s choice until you pick one; Edit of the `software-factory` workspace
 also offers **Land it on its own** (`auto_land`, above). Its **Morning digest** section sets

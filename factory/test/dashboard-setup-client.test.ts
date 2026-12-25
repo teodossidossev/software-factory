@@ -1,6 +1,6 @@
 // Behaviour of the setup in static/setup.js (SF-025, SF-046), run under node:vm against the fake
 // page of test/support/fake-dom.ts: Settings (#settings, SF-429) and New ticket from the header,
-// Settings' index and history, the workspace rows with their engines, Add and Edit (When a job is
+// Settings' index and history, the workspace rows, Add and Edit (When a job is
 // ready, the label, Remove…), the Morning digest section, the new-ticket form, on the planned ticket page
 // (SF-081) the conversation link (a click, never automatic) and the first message's Copy, an
 // archived Task in the drawer from the board search with its Restore and Delete… (SF-421), and
@@ -85,15 +85,12 @@ function waitingCard(page: Page, key: string): FakeElement | undefined {
   return page.$('list-waiting').querySelectorAll('.card').find((card) => card.dataset.ticket === key);
 }
 
-// Settings: its workspace rows (by name), a row's cells, a row's Edit form and its parts, and the
-// engine reads of a workspace (all of them without a name).
+// Settings: its workspace rows (by name), a row's cells, a row's Edit form and its parts.
 const wsRows = (page: Page): FakeElement[] => page.$('workspace-list').children.filter((child): child is FakeElement => (child as FakeElement).dataset?.workspace !== undefined);
 const wsRow = (page: Page, name: string): FakeElement => wsRows(page).find((row) => row.dataset.workspace === name)!;
 const cells = (page: Page, name: string): string[] => (wsRow(page, name).children[0] as FakeElement).children.map((cell) => (cell as FakeElement).textContent);
 const editForm = (page: Page, name: string): FakeElement => wsRow(page, name).querySelector('form')!;
 const wsf = (page: Page, name: string, key: string): FakeElement => editForm(page, name).querySelector(`[data-wsf="${key}"]`)!;
-const engineReads = (page: Page, name?: string): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && /^api\/workspaces\/[^/]+\/engine$/.test(request.path) && (name === undefined || request.path === `api/workspaces/${name}/engine`));
-const ENGINE_VIEW = (mode: 'classic' | 'workflow') => ({ workspace: 'app', mode, revision: 1, first_activation: null, history: [], e2e_configured: false, canaries: [], gaps: [], inspection_sha256: null });
 async function openSettingsPage(page: Page): Promise<void> {
   page.$('open-settings').click();
   await page.flush();
@@ -127,12 +124,12 @@ test('setup client: Settings opens #settings under the top bar with its title, l
   assert.deepEqual(empty.$('ticket-workspace').children.map((option) => (option as FakeElement).value), ['app']);
   empty.$('nt-cancel').click();
 
-  // The rows: name, checkout, when a job is ready, the engine, live jobs, Edit; the problem under the path.
+  // The rows: name, checkout, when a job is ready, live jobs, Edit; the problem under the path.
   const busy = await openPage([job('T-1')], [workspace('app', 1), workspace('web', 0, 'The work checkout does not exist.', 'off'), workspace('software-factory', 0, null, 'off', { auto_land: true })], [ticket('app/T-5')]);
   assert.equal(busy.$('board-hint').hidden, true);
   await openSettingsPage(busy);
-  assert.deepEqual(cells(busy, 'app'), ['app', '/srv/app', 'Handed over to you', 'Loading…', '1', 'Edit']);
-  assert.deepEqual(cells(busy, 'web'), ['web', '/srv/webThe work checkout does not exist.', 'Waits in Needs you', 'Loading…', 'None', 'Edit']);
+  assert.deepEqual(cells(busy, 'app'), ['app', '/srv/app', 'Handed over to you', '1', 'Edit']);
+  assert.deepEqual(cells(busy, 'web'), ['web', '/srv/webThe work checkout does not exist.', 'Waits in Needs you', 'None', 'Edit']);
   assert.equal(cells(busy, 'software-factory')[2], 'Lands on its own');
   // The workspace choice of New ticket keeps its value while the options are replaced.
   busy.$('ticket-workspace').value = 'web';
@@ -144,62 +141,28 @@ test('setup client: Settings opens #settings under the top bar with its title, l
   assert.equal(cells(busy, 'app')[2], 'Waits in Needs you');
 });
 
-test('setup client: each row\'s engine is read on entry and on each workspaces event while Settings shows; an older answer is ignored; a failed read says how to retry; a switch reads its row again', async () => {
+test('setup client: a workspace\'s row and its Edit form show no engine, and the page asks for none: at the entry to Settings, after a workspaces event and with the form open', async () => {
   const page = await openPage([], [workspace('app'), workspace('web')], []);
-  // Not read while Settings is hidden.
-  assert.equal(engineReads(page).length, 0);
+  // Every request under a workspace's engine, whatever its method and query.
+  const engineRequests = (): string[] => page.requests.filter((request) => /^api\/workspaces\/[^/]+\/engine/.test(request.path)).map((request) => `${request.method} ${request.path}`);
   await openSettingsPage(page);
-  assert.deepEqual(engineReads(page).map((request) => request.path), ['api/workspaces/app/engine', 'api/workspaces/web/engine']);
-  engineReads(page, 'app')[0]!.respond(200, ENGINE_VIEW('classic'));
-  engineReads(page, 'web')[0]!.respond(500, '');
+  assert.deepEqual(page.$('settings').querySelector('.set-ws-head')!.children.map((head) => (head as FakeElement).textContent), ['Workspace', 'Checkout', 'When a job is ready', 'Live jobs', 'Actions']);
+  assert.deepEqual(cells(page, 'app'), ['app', '/srv/app', 'Handed over to you', 'None', 'Edit']);
+  assert.deepEqual(engineRequests(), []);
+  // A workspaces event redraws the rows from its payload alone.
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 2), workspace('web')] });
   await page.flush();
-  assert.deepEqual([cells(page, 'app')[3], cells(page, 'web')[3]], ['Classic', 'Could not read engine. Reopen Settings to retry.']);
-  assert.match(wsRow(page, 'web').querySelector('[data-engine-mode]')!.className, /err-text/);
-  // A workspaces event: each row read again; the newer answer wins over a late older one.
+  assert.deepEqual([cells(page, 'app')[3], engineRequests()], ['2', []]);
+  // Edit: its fields and buttons, the same after an event that comes with the form open.
+  named(wsRow(page, 'web'), 'Edit').click();
+  await page.flush();
+  const parts = (): string[][] => ['LABEL', 'BUTTON'].map((tag) => editForm(page, 'web').all().filter((element) => element.tagName === tag).map((element) => element.textContent));
+  const shown = [['Path of the local checkout', 'When a job is ready', 'Description', 'Colour of its cards', 'Label on its cards'], ['Save', 'Cancel', 'Remove…']];
+  assert.deepEqual([parts(), engineRequests()], [shown, []]);
   page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
   await page.flush();
-  assert.equal(engineReads(page, 'app').length, 2);
-  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
-  await page.flush();
-  engineReads(page, 'app')[2]!.respond(200, ENGINE_VIEW('workflow'));
-  await page.flush();
-  engineReads(page, 'app')[1]!.respond(200, ENGINE_VIEW('classic'));
-  await page.flush();
-  assert.equal(cells(page, 'app')[3], 'Workflow');
-  // Hidden: no read on a workspaces event; opened again: read again.
-  page.$('open-board').click();
-  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
-  await page.flush();
-  assert.equal(engineReads(page, 'app').length, 3);
-  await openSettingsPage(page);
-  assert.equal(engineReads(page, 'app').length, 4);
-  engineReads(page, 'app')[3]!.respond(200, ENGINE_VIEW('workflow'));
-  await page.flush();
-
-  // Edit's Engine… opens the panel; its rollback, once answered, reads the row again.
-  named(wsRow(page, 'app'), 'Edit').click();
-  await page.flush();
-  assert.equal(wsf(page, 'app', 'engine').textContent, 'Engine…');
-  assert.equal(editForm(page, 'app').querySelector('[data-engine-mode]')!.textContent, 'Workflow');
-  wsf(page, 'app', 'engine').click();
-  await page.flush();
-  const panelRead = page.requests.filter((request) => request.path === 'api/workspaces/app/engine').at(-1)!;
-  panelRead.respond(200, ENGINE_VIEW('workflow'));
-  await page.flush();
-  const rollback = buttons(editForm(page, 'app')).find((button) => button.textContent === 'Roll back to classic')!;
-  rollback.click();
-  await page.flush();
-  const switched = posts(page).at(-1)!;
-  assert.deepEqual([switched.path, JSON.parse(switched.body!)], ['api/workspaces/app/engine', { mode: 'classic' }]);
-  const before = engineReads(page, 'app').length;
-  switched.respond(200, { ok: true, result: { workspace: 'app', mode: 'classic', revision: 2, changed: true } });
-  await page.flush();
-  assert.ok(engineReads(page, 'app').length > before);
-  for (const request of engineReads(page, 'app').slice(before)) {
-    request.respond(200, ENGINE_VIEW('classic'));
-  }
-  await page.flush();
-  assert.equal(cells(page, 'app')[3], 'Classic');
+  assert.deepEqual([parts(), engineRequests()], [shown, []]);
+  assert.doesNotMatch(page.$('set-workspaces').textContent, /engine/i);
 });
 
 test('setup client: Add opens an empty form above the rows; one form at a time; Close, Cancel and Escape fold it; it posts once, reports the answer, clears and folds only on success', async () => {
@@ -208,10 +171,10 @@ test('setup client: Add opens an empty form above the rows; one form at a time; 
   assert.equal(page.$('workspace-form').hidden, true);
   page.$('workspace-add-open').click();
   assert.deepEqual([page.$('workspace-form').hidden, page.$('workspace-add-open').textContent, page.document.activeElement], [false, 'Close', page.$('workspace-name')]);
-  // Its fields: no Label, no Engine…, no Remove…; When a job is ready without Land it on its own.
+  // Its fields: no Label, no Remove…; When a job is ready without Land it on its own.
   const text = page.$('workspace-form').textContent;
   assert.match(text, /Name[\s\S]*Path of the local checkout[\s\S]*When a job is ready[\s\S]*Colour of its cards[\s\S]*Description[\s\S]*App[\s\S]*Its main branch[\s\S]*My daily/);
-  assert.doesNotMatch(text, /Label|Engine…|Remove…/);
+  assert.doesNotMatch(text, /Label|Remove…/);
   assert.deepEqual(choices(page.$('workspace-handoff')).map(([value, words]) => [value, words]), [['checkout', 'Hand it over to my checkout'], ['off', 'Leave it in Needs you']]);
   // One form at a time: Edit folds Add, Add folds Edit.
   named(wsRow(page, 'app'), 'Edit').click();
@@ -349,7 +312,7 @@ test('setup client: Add\'s When a job is ready shows SF_HANDOFF\'s choice and se
   assert.equal(JSON.parse(posts(page)[1]!.body!).handoff, 'off');
 });
 
-test('setup client: Edit opens below its row with path, delivery, description, colour, label and engine; Save is on once a value changed, posts once with only the fields changed, and says Saved HH:MM; Cancel and Escape fold it; a refusal stays in the form', async () => {
+test('setup client: Edit opens below its row with path, delivery, description, colour and label; Save is on once a value changed, posts once with only the fields changed, and says Saved HH:MM; Cancel and Escape fold it; a refusal stays in the form', async () => {
   const page = await openPage([], [], []);
   const stream = page.streams.at(-1)!;
   const rows = [row103('api', { app: 'shop', description: 'The shop backend.', handoff: 'off', color: 'red', label: 'exp', digest: { track: true, my_work: false } }), row103('web', { color: 'purple' })];
@@ -367,7 +330,7 @@ test('setup client: Edit opens below its row with path, delivery, description, c
   const label = wsf(page, 'api', 'label') as unknown as Record<string, unknown>;
   assert.deepEqual([label.value, label.placeholder, label.maxLength], ['exp', 'api', 24]);
   assert.ok(wsf(page, 'api', 'label').closest('.set-pair') === wsf(page, 'api', 'color').closest('.set-pair'));
-  assert.match(editForm(page, 'api').textContent, /Path of the local checkout[\s\S]*When a job is ready[\s\S]*Description[\s\S]*Colour of its cards[\s\S]*Label on its cards[\s\S]*Engine/);
+  assert.match(editForm(page, 'api').textContent, /Path of the local checkout[\s\S]*When a job is ready[\s\S]*Description[\s\S]*Colour of its cards[\s\S]*Label on its cards/);
   assert.doesNotMatch(editForm(page, 'api').textContent, /App|My daily|Its main branch/);
   assert.equal(wsf(page, 'api', 'save').disabled, true);
   // A redraw keeps what is typed; Cancel folds, nothing sent.
@@ -2984,155 +2947,6 @@ test('setup client: Create & plan uploads the images before it reads the link; a
   fourth.upload.respond(400, { ok: false, error: { code: 'attachment_type', message: 'no' } });
   await page.flush();
   assert.deepEqual([pageReads(page, 'web/W-4').length, page.$('ticket-status').textContent], [0, `${failText('W-4')} ${BLOCKED}`]);
-});
-
-// A workspace's engine as GET api/workspaces/<ws>/engine answers it.
-function engineView(mode: 'classic' | 'workflow', revision: number, canaries: Record<string, unknown>[] = [], gaps: string[] = [], digest: string | null = null) {
-  return { workspace: 'software-factory', mode, revision, first_activation: revision > 0 ? { revision: 1, at: '2026-12-12T11:00:00.000Z' } : null, history: [], e2e_configured: true, canaries, gaps, inspection_sha256: digest };
-}
-const ENGINE_TESTS = '20261212T100500000Z-0000000a';
-const ENGINE_E2E = '20261212T100600000Z-0000000b';
-const engineCanary = (ticket: string, eligible = true) => ({
-  ticket, reference: `${ticket}@2026-12-12T10:00:00.000Z`, state: 'ready_for_human_review', engine: 'workflow', canary_revision: 0, eligible, problem: eligible ? null : 'its job is needs_human',
-  review_fix: ticket === 'C-1' ? 'seen' : 'none', e2e_failure: 'unavailable',
-  outcomes: ticket === 'C-1' ? [{ step: 'tests', attempt: ENGINE_TESTS, status: 'pass' }, { step: 'e2e', attempt: ENGINE_E2E, status: 'fail' }] : [],
-});
-const ENGINE_DIGEST = 'a'.repeat(64);
-const NEWER_DIGEST = 'b'.repeat(64);
-
-test('setup client: a workspace\'s Engine… shows its mode and revision; Preview reads the typed tickets as canaries with their references, evidence, outcomes and advisory gaps; a mixed selection offers no switch; editing the tickets or a new Preview takes the yes away and an older answer is ignored; Switch to workflow posts the shown references and digest only after the explicit yes; Roll back to classic is one action', async () => {
-  const page = await openPage([], [workspace('software-factory')], []);
-  await openSettingsPage(page);
-  // Settings reads the row's mode (first), then Edit's Engine… opens the panel, which reads it again.
-  const all = (): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path.startsWith('api/workspaces/software-factory/engine'));
-  all()[0]!.respond(200, engineView('classic', 0));
-  named(wsRow(page, 'software-factory'), 'Edit').click();
-  wsf(page, 'software-factory', 'engine').click();
-  await page.flush();
-  // The panel's reads: all but the row's own (the first, and the one each switch adds before the panel's).
-  const rowReads = new Set<FetchRequest>([all()[0]!]);
-  const gets = (): FetchRequest[] => all().filter((request) => !rowReads.has(request));
-  assert.deepEqual(gets().map((request) => request.path), ['api/workspaces/software-factory/engine']);
-  gets()[0]!.respond(200, engineView('classic', 0));
-  await page.flush();
-  const panel = (): FakeElement => wsRow(page, 'software-factory').querySelector('.ws-engine')!;
-  const find = (className: string): FakeElement | undefined => panel().all().find((element) => element.className === className);
-  // A boolean, not the element: a failed assert prints its values in depth, and an element reaches
-  // the whole fake page.
-  const confirmShown = (): boolean => find('ws-engine-confirm') !== undefined;
-  assert.equal(find('ws-engine-mode')!.textContent, 'Engine: classic · revision 0 · never switched to workflow');
-  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
-  const input = find('ws-engine-tickets')!;
-  input.value = 'C-1, C-2 C-3';
-  input.dispatch('input');
-  named(panel(), 'Preview').click();
-  await page.flush();
-  assert.equal(gets()[1]!.path, 'api/workspaces/software-factory/engine?canary=C-1&canary=C-2&canary=C-3');
-  // A mixed selection: its lines with their outcomes, the advisory gap, no digest and so no switch.
-  gets()[1]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-2'), engineCanary('C-3', false)], ['No eligible canary shows a failed e2e spec.']));
-  await page.flush();
-  const lines = (): string[] => panel().all().filter((element) => element.tagName === 'LI').map((element) => element.textContent);
-  assert.deepEqual(lines(), [
-    `C-1@2026-12-12T10:00:00.000Z · ready_for_human_review · eligible · review Fix: seen · failed e2e: unavailable · outcomes: tests#${ENGINE_TESTS}=pass e2e#${ENGINE_E2E}=fail`,
-    'C-2@2026-12-12T10:00:00.000Z · ready_for_human_review · eligible · review Fix: none · failed e2e: unavailable · outcomes: none',
-    'C-3@2026-12-12T10:00:00.000Z · ready_for_human_review · not eligible: its job is needs_human · review Fix: none · failed e2e: unavailable · outcomes: none',
-  ]);
-  assert.equal(find('ws-engine-gap hint')!.textContent, 'Advisory: No eligible canary shows a failed e2e spec.');
-  assert.equal(confirmShown(), false);
-  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
-  // Two eligible runs with a digest: the yes names their references; Switch is off until it is ticked.
-  const typed = (text: string): void => {
-    const field = find('ws-engine-tickets')!;
-    field.value = text;
-    field.dispatch('input');
-  };
-  typed('C-1 C-2');
-  named(panel(), 'Preview').click();
-  await page.flush();
-  assert.equal(gets()[2]!.path, 'api/workspaces/software-factory/engine?canary=C-1&canary=C-2');
-  gets()[2]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-2')], ['No eligible canary shows a failed e2e spec.'], ENGINE_DIGEST));
-  await page.flush();
-  assert.equal(find('ws-engine-gap hint')!.textContent, 'Advisory: No eligible canary shows a failed e2e spec.');
-  assert.match(find('ws-engine-confirm')!.textContent, /Yes: switch new claims of software-factory to the workflow engine on these runs: C-1@2026-12-12T10:00:00\.000Z, C-2@2026-12-12T10:00:00\.000Z$/);
-  assert.equal(named(panel(), 'Switch to workflow').disabled, true);
-  named(panel(), 'Switch to workflow').click();
-  await page.flush();
-  assert.equal(posts(page).length, 0);
-  const tick = (): void => {
-    const box = find('ws-engine-confirm')!.all().find((element) => element.tagName === 'INPUT')!;
-    box.checked = true;
-    box.dispatch('change');
-  };
-  tick();
-  assert.equal(named(panel(), 'Switch to workflow').disabled, false);
-  // Editing the tickets takes the yes and the switch away, even when typed back.
-  const staleSwitch = named(panel(), 'Switch to workflow');
-  typed('C-1 C-2 C-4');
-  assert.equal(confirmShown(), false);
-  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
-  staleSwitch.click();
-  typed('C-1 C-2');
-  assert.equal(confirmShown(), false);
-  await page.flush();
-  assert.equal(posts(page).length, 0);
-  // A Preview answered after the tickets were edited while it was asked for, even when typed back
-  // before the answer: its lines show, but it previews nothing, so no yes and no switch.
-  named(panel(), 'Preview').click();
-  await page.flush();
-  typed('C-1 C-4');
-  typed('C-1 C-2');
-  gets()[3]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-2')], [], ENGINE_DIGEST));
-  await page.flush();
-  assert.deepEqual(lines().map((line) => line.split(' · ')[0]), ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z']);
-  assert.equal(confirmShown(), false);
-  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
-  // Two Previews: no switch while they are asked for; the older answer, coming last, is ignored.
-  named(panel(), 'Preview').click();
-  await page.flush();
-  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
-  named(panel(), 'Preview').click();
-  await page.flush();
-  assert.equal(gets().length, 6);
-  gets()[5]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-2')], [], NEWER_DIGEST));
-  await page.flush();
-  gets()[4]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-3', false)], [], null));
-  await page.flush();
-  assert.deepEqual(lines().map((line) => line.split(' · ')[0]), ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z']);
-  // The new preview's yes starts unticked.
-  assert.equal(named(panel(), 'Switch to workflow').disabled, true);
-  tick();
-  named(panel(), 'Switch to workflow').click();
-  named(panel(), 'Switch to workflow').click();
-  await page.flush();
-  assert.equal(posts(page).length, 1);
-  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/workspaces/software-factory/engine', {
-    mode: 'workflow', yes: true, canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'], inspection_sha256: NEWER_DIGEST,
-  }]);
-  const before = all().length;
-  posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'software-factory', mode: 'workflow', revision: 1, changed: true } });
-  await page.flush();
-  // The row's mode is read again first, then the panel's view.
-  rowReads.add(all()[before]!);
-  all()[before]!.respond(200, engineView('workflow', 1));
-  gets()[6]!.respond(200, engineView('workflow', 1));
-  await page.flush();
-  assert.equal(find('status ok')!.textContent, 'software-factory: workflow engine, revision 1. New claims run it from now on.');
-  assert.equal(find('ws-engine-mode')!.textContent, 'Engine: workflow · revision 1 · first switched to workflow at revision 1 (2026-12-12T11:00:00.000Z)');
-  assert.equal(cells(page, 'software-factory')[3], 'Workflow');
-  // The rollback: one click, no confirmation; a refusal shows its code.
-  named(panel(), 'Roll back to classic').click();
-  await page.flush();
-  assert.deepEqual([posts(page)[1]!.path, JSON.parse(posts(page)[1]!.body!)], ['api/workspaces/software-factory/engine', { mode: 'classic' }]);
-  const beforeRollback = all().length;
-  posts(page)[1]!.respond(409, { ok: false, error: { code: 'engine_settings_invalid', message: 'workspace-engines/software-factory.json is not valid; fix or remove it (missing is classic).' } });
-  await page.flush();
-  rowReads.add(all()[beforeRollback]!);
-  all()[beforeRollback]!.respond(200, engineView('workflow', 1));
-  gets()[7]!.respond(200, engineView('workflow', 1));
-  await page.flush();
-  assert.equal(find('status error')!.textContent, 'engine_settings_invalid: workspace-engines/software-factory.json is not valid; fix or remove it (missing is classic).');
-  named(panel(), 'Close').click();
-  assert.equal(wsRow(page, 'software-factory').querySelector('.ws-engine'), null);
 });
 
 // ---------- A Jira issue as the plan (planning-source.js) ----------

@@ -867,62 +867,6 @@ interface RefreshedPlan {
   jira_points: JiraPoints | null;
 }
 
-// A workspace's engine: src/workspace-engine.ts.
-type WorkspaceEngineMode = 'classic' | 'workflow';
-type CanaryEvidence = 'seen' | 'none' | 'unavailable';
-
-// One switch of a workspace's engine: src/workspace-engine.ts EngineHistoryEntry.
-interface EngineHistoryEntry {
-  mode: WorkspaceEngineMode;
-  revision: number;
-  at: string;
-  actor: 'user';
-  via: 'cli' | 'dashboard';
-  canaries?: string[];
-}
-
-// A selected run as a canary: src/workspace-engine.ts CanaryPreview.
-interface EngineCanary {
-  ticket: string;
-  reference: string | null;
-  state: JobState | null;
-  engine: WorkspaceEngineMode | null;
-  canary_revision: number | null;
-  eligible: boolean;
-  problem: string | null;
-  review_fix: CanaryEvidence;
-  e2e_failure: CanaryEvidence | null;
-  outcomes: EngineCanaryOutcome[];
-}
-
-// One attempt of a canary's run: src/workspace-engine.ts CanaryOutcome.
-interface EngineCanaryOutcome {
-  step: string;
-  attempt: string;
-  status: string;
-}
-
-// GET api/workspaces/<ws>/engine: src/workspace-engine.ts EngineInspection.
-interface WorkspaceEngineView {
-  workspace: string;
-  mode: WorkspaceEngineMode;
-  revision: number;
-  first_activation: { revision: number; at: string } | null;
-  history: EngineHistoryEntry[];
-  e2e_configured: boolean;
-  canaries: EngineCanary[];
-  gaps: string[];
-  inspection_sha256: string | null;
-}
-
-// POST api/workspaces/<ws>/engine's result: src/workspace-engine.ts EngineWrite.
-interface EngineWriteResult {
-  workspace: string;
-  mode: WorkspaceEngineMode;
-  revision: number;
-  changed: boolean;
-}
-
 // The run queue of the tickets payload: src/queue.ts QueueView.
 interface QueueView {
   max_running: number;

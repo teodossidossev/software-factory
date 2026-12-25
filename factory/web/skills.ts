@@ -1,4 +1,4 @@
-// skills.js, the dashboard's script after engine.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
+// skills.js, the dashboard's script after setup.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
 // web/skills.ts into dist/web/: the Skills section of Settings (#settings/skills, settings.js), its
 // filter by name or description and its Refresh (settings.js binds it). One row per installed skill
 // (GET api/skills) with one checkbox, the coordinator's, the Claude Code session in the factory's own

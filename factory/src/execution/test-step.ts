@@ -507,7 +507,9 @@ export class TestStep {
   // Where the run goes. On the merge when launch.merged says so (the workflow's own literal, or false for a
   // quality floor's Retry replayed after its runner ended, workflow-command-settings.ts; undefined: when
   // the workspace has test_merged, as the registry holds it now; one that cannot be read counts as
-  // without), its target moved since its base and the iteration has a commit_tree; a part (a job that
+  // without), its target moved since its base and the iteration has a commit_tree built against that
+  // very base (#tree's rule: after a rebase onto a newer commit of the ticket a part builds on, a merge of
+  // the older tree would take back what that ticket changed since); a part (a job that
   // builds on another ticket) only on the workflow engine, and once it no longer sits on that ticket's
   // commit (sitsOnPart). The leftovers of earlier runs on the merge are removed and the change is made a
   // commit (changeCommit); then a detached worktree at the target's commit and the merge of that commit in
@@ -534,8 +536,9 @@ export class TestStep {
     if ((launch.merged ??(await settings.resolve(name).catch(() => undefined))?.testMerged) !== true) {
       return onWorktree;
     }
-    const tree = (await this.#store.jobs.readMeta(name, ticket, iteration).catch((error: unknown) => (console.error(error), undefined)))?.commit_tree;
-    if (tree === undefined) {
+    const meta = await this.#store.jobs.readMeta(name, ticket, iteration).catch((error: unknown) => (console.error(error), undefined));
+    const tree = meta?.commit_tree;
+    if (tree === undefined || meta?.base_commit !== base) {
       return onWorktree;
     }
     const ref = `origin/${targetBranch(job)}`;
@@ -634,8 +637,8 @@ export class TestStep {
   // The tree a run in place sees: on the merge, its worktree's HEAD tree after the merge (bounded and
   // cancelled as the merge's Git calls are); on the job's worktree, the iteration's commit_tree, the
   // tree the factory's commit gets, while the job's base_commit is still the one it was built against
-  // (the meta's base_commit): once the base moved (a part moved onto origin/<base> by Merged —
-  // archive, its worktree rebased), the worktree is no longer that tree. Undefined, never thrown,
+  // (the meta's base_commit): once the base moved (a part rebased onto a newer commit of the ticket it
+  // builds on, or by a classic run's move onto origin/<base>), the worktree is no longer that tree. Undefined, never thrown,
   // when it is not known: a base that moved, a meta without commit_tree or base_commit, a meta that
   // could not be read, or a Git call that failed (both logged).
   async #tree(job: Job, place: Extract<RunPlace, { kind: 'run' }>, signal: AbortSignal): Promise<string | undefined> {

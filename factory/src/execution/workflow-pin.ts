@@ -14,7 +14,7 @@ import { tryLock } from '../pid-lock.js';
 import { lockPath } from '../runner.js';
 import { isDeliveryStep } from './workflow-dispatch-adapters.js';
 
-// The run pinned to the classic engine after a quick fix's or a move's runner guards, before any
+// The run pinned to the classic engine after the runner guards of the handler that leaves the workflow, before any
 // change: the checkpoint's superseded recorded (when the job has a checkpoint), then job.json's
 // mirror; the job as written. A run already pinned, or not on the workflow engine, is returned as it
 // is; a run with a pending decision request is not pinned (invalid_state). A checkpoint a cut left

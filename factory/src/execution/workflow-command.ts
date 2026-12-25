@@ -1,4 +1,4 @@
-// A user's command on a workflow run (WorkflowRecovery.command calls routeCommand under the job's
+// A command on a workflow run. A user's (WorkflowRecovery.command calls routeCommand under the job's
 // lock): its classic guards, the evaluation of the frozen workflow's command edges, and the staging of
 // what they decide.
 //
@@ -12,6 +12,11 @@
 // gives way with the entry (reopening): its results are not the next one's, and the review rounds start
 // their count again, as the job's own limits do.
 //
+// The move of a part onto its base, once the ticket it builds on is merged, is the factory's own command on a
+// finished job (movePart): one decision back to the step that runs Clean, with an entry's rule. It is staged
+// before anything changes, applied with the job's first change, charges nothing, and the finished delivery's
+// results give way in the write that applies it (applyMove). A move is told by its record alone (partMove).
+//
 // The source: as an entry is applied, what the stop left running is closed first (retireSource), since
 // only the cursor's attempts may be active.
 import { FactoryError } from '../errors.js';
@@ -23,6 +28,7 @@ import { budgetOf } from '../workflow-checkpoint-budget.js';
 import type { AcceptRecord, ContinuationAction, ContinuationRecord, Usage, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { stepEligible } from '../workflow-conditions.js';
 import { type CommandKind, evaluateCommand, isCommandEdge, type WorkflowDecision } from '../workflow-evaluator.js';
+import { withdrawStateChanges } from '../workflow-continuation-journal.js';
 import { place } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
@@ -33,10 +39,12 @@ import { checkAcceptable } from './test-step.js';
 import { refuseOverBudget } from './workflow-budget.js';
 import { type CommandRoute, type EngineSelector, runEngine } from './workflow-dispatch.js';
 import { authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, floorRetry, floorRetryAsked, isDeliveryStep, originalStop, stepHandler, stockEdge, verifiedUnavailable } from './workflow-dispatch-adapters.js';
+import { journalPublishes } from './continuation-journal.js';
 import { attemptProved, openContinuation, ownedRequest } from './workflow-continuations.js';
 import { contextOf, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { settleNative, type SettlementContinuations } from './workflow-dispute-settlement.js';
 import { againDecision } from './workflow-escalation-settlement.js';
+import { stepWithHandler } from './workflow-last-review-triage.js';
 import { settleActive } from './workflow-sessions.js';
 
 type Command = Exclude<RunnerRequest, { kind: 'turn' }>;
@@ -289,6 +297,74 @@ async function again(site: CommandSite, job: Job, { snapshot, store, checkpoint 
   return { kind: 'continue', key };
 }
 
+// The refusal of a move whose run has no finished delivery to leave or no step to enter.
+const NO_MOVE = 'The move onto the base needs a finished MR preparation and a step that runs Clean in the job\'s workflow.';
+
+// The move of a finished part onto its base (the file's header): the key of the continuation its classic handler
+// (MrPart.moveInRunner) runs as the adapter of. The move's own state check is asked again first. One applied and
+// not finished is carried on, one staged and never applied is withdrawn (openContinuation). Then a new one is
+// staged at the finished delivery (finishedSource), back to the step that runs Clean. Refused before anything is
+// staged (invalid_state): a job that is not ready in its own worktree (a handed-over part is taken back first),
+// a run without that delivery or that step (NO_MOVE), and one past the frozen budget; a bound result of the
+// delivery that does not read back stops the job as invalid recovery data. Only under the job's lock.
+export async function movePart(site: CommandSite, scope: { workspace: string; ticket: string }): Promise<string> {
+  const { ports } = site;
+  const { jobs } = ports.store;
+  const job = await ports.store.job(scope.workspace, scope.ticket);
+  const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
+  site.guard(job, { kind: 'move' });
+  if (job.state !== 'ready_for_human_review') {
+    throw new FactoryError('invalid_state', `The move onto the base needs ready_for_human_review on the workflow engine; ${job.workspace}/${job.ticket} is ${job.state}.`);
+  }
+  if (checkpoint === undefined || checkpoint.superseded !== undefined) {
+    throw new FactoryError('invalid_state', NO_MOVE);
+  }
+  const stop = FINISHED.ready_for_human_review!;
+  const open = await openContinuation(ports, job, checkpoint, 'retry', stop, undefined);
+  if (open !== undefined) {
+    return open;
+  }
+  const { workflow } = snapshot.payload;
+  const source = await finishedSource(store, workflow);
+  const to = stepWithHandler(workflow, 'clean');
+  if (source === undefined || to === undefined) {
+    throw new FactoryError('invalid_state', NO_MOVE);
+  }
+  await refuseOverBudget(jobs, job, snapshot, source);
+  if (!(await attemptProved(jobs.dir(job.workspace, job.ticket), source))) {
+    return refuseUnproved(ports, job);
+  }
+  const key = commandKey('clean', source.position.attempt);
+  await stage(store, key, job, { action: 'retry', stop, decision: { source: positionOf(source), findings: [], iterationDelta: 0, kind: 'back', to, rule: { kind: 'entry' } } });
+  return key;
+}
+
+// Whether the job's run has a move applied and not finished, which then goes on: its proof of the finished delivery
+// went with that delivery's results, so its branch is checked without them (checkBranchCommit's moving). The part
+// has not moved yet, so its position is put back at Clean from wherever a cut left it (putPreparationBack; Clean's
+// active attempt stays): a preparation begun does not tell whether its gate has settled the checks that need no
+// run (a missing test command, a pass or an Accept that still counts), nor whether the workspace still has the
+// commands that gate saw, and a new gate settles them again from the records and the workspace. So does the replay of a
+// gate that had ended with its change to preparing_mr saved in the move's journal: the job was not written (the
+// move's own state check has passed), so that change is withdrawn first, or it would be made with the old checks or,
+// at a stop in its place, keep the journal open. The position stays only where the journal holds the change of another
+// decision of the gate, a stop or a Fix: the replay publishes that very one. Only under the job's lock, in the
+// move's journal.
+export async function moveGoesOn(ports: WorkflowPorts, job: Job): Promise<boolean> {
+  const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
+  const [key, move] = Object.entries(checkpoint?.continuations ?? {}).find(([each, record]) => partMove(record) && record.continued_at === null && checkpoint!.decisions.applied.includes(each)) ?? [];
+  if (checkpoint === undefined || key === undefined) {
+    return false;
+  }
+  const { last } = checkpoint.decisions;
+  const preparing = move?.intent?.effects.some(({ kind, selector, done }) => kind === 'job_write' && !done && selector.startsWith('transition/preparing_mr/')) === true;
+  if (preparing || last === null || !(await journalPublishes(job, last.id))) {
+    await store.amend((next) => withdrawStateChanges(next.continuations?.[key]));
+    await (await import('./workflow-dispatch-pickup.js')).putPreparationBack(ports, job, snapshot.payload.workflow, store, checkpoint, true);
+  }
+  return true;
+}
+
 // The Implementer step a message enters, by its action's handler: fix once the run published an
 // iteration, implement before, the other handler when that one has no eligible step. Of a handler's
 // eligible steps (fix_due true for fix: the message is what the Fix is due for): the cursor's, else the
@@ -312,6 +388,10 @@ export function entryStep(workflow: EffectiveWorkflow, checkpoint: WorkflowCheck
 
 // Whether a continuation is a message's entry (enter's), not a declared Say edge's.
 export const messageEntry = (record: ContinuationRecord): boolean => record.route === 'workflow' && record.action === 'say' && record.decision.kind === 'back' && record.decision.rule.kind === 'entry';
+
+// Whether a continuation is a part's move onto its base (movePart's): the Retry that answers the finished job's
+// state. The user's Retry answers a stop of a job in needs_human, and no other command of a finished job is one.
+export const partMove = (record: ContinuationRecord): boolean => record.route === 'workflow' && record.action === 'retry' && record.original_stop.code === 'ready_for_human_review';
 
 // Whether an applied Say's message (an entry's or a declared edge's) is proved delivered by its journal's
 // own evidence (sayDelivered's journal: the attempt of its prompt answered, or parked), and that continuation settled if
@@ -387,23 +467,36 @@ export async function retireSource(ports: WorkflowPorts, job: Job, store: Workfl
     return refuseUnproved(ports, job);
   }
   if (Object.hasOwn(FINISHED, stop.code)) {
-    const reopen = await reopening(workflow);
-    await store.amend((next) => {
-      const entry = next.decisions.pending;
-      if (entry?.decision.kind !== 'back' || entry.decision.rule.kind !== 'entry') {
-        return false; // no entry is staged: the caller's applyDecision refuses
-      }
-      // applyDecision's change for an entry, which charges nothing: inert when the caller asks for it.
-      Object.assign(next, reopen(next));
-      next.position = { stepId: entry.decision.to, attempt: null };
-      delete next.context.providerLimit;
-      next.decisions = { pending: null, last: entry, applied: [...next.decisions.applied, entry.id] };
-      return true;
-    });
+    await applyEntry(store, await reopening(workflow));
     return;
   }
   await settleActive(ports.store.jobs, job, store, workflow);
   await closeCursor(store);
+}
+
+// A staged move's decision applied, and in the same write the current results of the finished delivery gone
+// (enteringResults): its checks, MR text and reviews say nothing about the change on its base. Facts and the edges'
+// uses stay as they are. Only in the runner, as the lock's owner.
+export async function applyMove(store: WorkflowCheckpointStore, workflow: EffectiveWorkflow): Promise<void> {
+  const { enteringResults } = await import('./workflow-landing-recovery.js');
+  await applyEntry(store, (checkpoint) => ({ ...checkpoint, results: enteringResults(workflow, checkpoint) }));
+}
+
+// The staged entry applied in one write with what it makes of a finished job's checkpoint (entered): applyDecision's
+// change for an entry, which charges nothing, so the caller's applyDecision finds it done. Without a staged entry
+// nothing is written, and that applyDecision refuses.
+async function applyEntry(store: WorkflowCheckpointStore, entered: (checkpoint: WorkflowCheckpointV1) => WorkflowCheckpointV1): Promise<void> {
+  await store.amend((next) => {
+    const entry = next.decisions.pending;
+    if (entry?.decision.kind !== 'back' || entry.decision.rule.kind !== 'entry') {
+      return false;
+    }
+    Object.assign(next, entered(next));
+    next.position = { stepId: entry.decision.to, attempt: null };
+    delete next.context.providerLimit;
+    next.decisions = { pending: null, last: entry, applied: [...next.decisions.applied, entry.id] };
+    return true;
+  });
 }
 
 // What the cursor still has active interrupted, its group after its children, before a decision moves it

@@ -94,8 +94,8 @@ async function settleFailedAttempt(ports: WorkflowPorts, job: Job, checkpoint: W
   });
 }
 
-// The hook stop published from the job's phase (stopAction: publish, verdict or mr_turn_end; at
-// needs_human under another code, the code alone); a job at it already or finished is left as it
+// The hook stop published from the job's phase (stopAction: publish, verdict or mr_turn_end; fix from a
+// ready part whose move is at Clean; at needs_human under another code, the code alone); a job at it already or finished is left as it
 // is. The job as written. Only under the operation lock.
 export async function publishHookStop(ports: WorkflowPorts, job: Job): Promise<Job> {
   if (atHookStop(job) || TERMINAL_STATES.includes(job.state)) {
@@ -113,6 +113,10 @@ export async function publishHookStop(ports: WorkflowPorts, job: Job): Promise<J
       // from: preparing_mr (stopAction)
       return ports.store.transition(job, 'needs_human', 'mr_turn_end', error);
     default: {
+      if (job.state === 'ready_for_human_review') {
+        // from: ready_for_human_review (Clean's gate in a part's move onto its base)
+        return ports.store.transition(job, 'needs_human', 'fix', error);
+      }
       if (job.state !== 'needs_human') {
         return job;
       }

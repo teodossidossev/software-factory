@@ -7,7 +7,8 @@
 // `git fetch --no-tags origin <base>` to origin. The pass also finds a job the user merged by hand
 // (handMerge): a commit of origin's base that names the job's ticket and changes one of its paths;
 // such a job is archived without a notification. Then the parts phase (moveParts): every part waiting
-// for review whose change sits on a ticket now merged is asked to move onto its base, in its runner;
+// for review whose change sits on a ticket now merged is asked to move onto its base, in its runner
+// (a handed-over part on the workflow engine is taken back from the checkout first);
 // the move fetches and rebases as MR preparation does. Every move of a job directory to its archive
 // name goes through archiveWithFindings, which stages the run's MR findings record and the workspace's
 // messages after the merge first (sf serve sends those, src/landing-messages.ts); each scheduled pass
@@ -37,6 +38,7 @@ import { cutOffError } from './errors.js';
 import { sameRequest } from './mr-landing.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { exists } from './shared.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
 
 // How long the pass waits for the fetch of one target.
 const FETCH_TIMEOUT_MS = 60_000;
@@ -133,6 +135,9 @@ export interface MergedPorts {
   settings: SettingsPort;
   archive(workspace: string, ticket: string): Promise<Retired>;
   markHandedDone(workspace: string, ticket: string, silent?: boolean, still?: (job: Job) => boolean): Promise<unknown>;
+  // A handed-over job back from the user's checkout (HandoverPart.takeback); silent: without a notification;
+  // still: whether the job read under the lock is still the one to take back.
+  takeback(workspace: string, ticket: string, silent?: boolean, still?: (job: Job) => boolean): Promise<unknown>;
   // The move of a part onto its base, asked of its runner (ControlPart.request, kind move).
   move(workspace: string, ticket: string): Promise<unknown>;
   drainFindings(): void;
@@ -240,9 +245,13 @@ export class MergedPass {
 // The parts phase of the pass of merged jobs and of Merged — archive: every job in MOVE_STATES whose
 // change sits on the prepared commit of the ticket it builds on (sitsOnPart), with no step of the
 // hand-over in progress, whose workspace resolves and whose builds_on ticket is merged (ticketMerged,
-// in the workspace's checkout), is asked to move onto its base (ports.move, in its runner). A refusal
-// or failure is logged once per job until a move of it works; the next job is tried. Nothing is
-// asked while the factory is being updated. Never throws.
+// in the workspace's checkout), is asked to move onto its base (ports.move, in its runner). A
+// handed-over part on the workflow engine is taken back from the user's checkout first, without a
+// notification, only while it is still the part listed (samePart, under its lock): its move starts from its own
+// worktree, and the preparation hands it over again. A part
+// on the classic engine is taken back by the move itself. A refusal or failure is logged once per job
+// until a move of it works; a part taken back then waits ready, for the next pass; the next job is
+// tried. Nothing is asked while the factory is being updated. Never throws.
 export async function moveParts(ports: MergedPorts, failures: Set<string>): Promise<void> {
   if (updateMarked(ports.settings.config.stateDir)) {
     return;
@@ -264,6 +273,10 @@ export async function moveParts(ports: MergedPorts, failures: Set<string>): Prom
       if (workspace === undefined || !(await ticketMerged(ports.store.jobs, { workspace: job.workspace, ticket: job.builds_on! }, workspace.workCheckout))) {
         continue;
       }
+      const onWorkflow = (current: Job): boolean => runEngine(ports.settings.engine ?? jobEngine, current) === 'workflow';
+      if (job.state === 'handed_over' && onWorkflow(job)) {
+        await ports.takeback(job.workspace, job.ticket, true, (current) => samePart(job, current) && onWorkflow(current));
+      }
       await ports.move(job.workspace, job.ticket);
       failures.delete(key);
     } catch (error) {
@@ -274,6 +287,11 @@ export async function moveParts(ports: MergedPorts, failures: Set<string>): Prom
     }
   }
 }
+
+// Whether the ticket's job is still the run the parts phase listed, its change still on the same commit of the
+// same ticket: one replaced, revised or moved since stays as it is, in the user's checkout too.
+const samePart = (found: Job, current: Job): boolean => sitsOnPart(current) && current.created_at === found.created_at && current.iteration === found.iteration
+  && current.builds_on === found.builds_on && current.builds_on_commit === found.builds_on_commit;
 
 // What one run of the pass reads once: the fetch of each target, the Forge of each workspace; and
 // whether a workspace is due for the check for hand merges (MergedPass.run).

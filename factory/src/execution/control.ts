@@ -49,6 +49,7 @@ export type ParkEvidence = (limit: ResolvedLimit) => Promise<DecisionNote | unde
 export interface ControlHandover {
   leaveCheckout(job: Job, workspace: Workspace, pushed: boolean): Promise<Job>;
   markHandedDone(workspaceName: string, ticket: string, silent?: boolean, still?: (job: Job) => boolean): Promise<{ state: JobState; branch: string }>;
+  takeback(workspaceName: string, ticket: string, silent?: boolean, still?: (job: Job) => boolean): Promise<{ state: JobState; branch: string; worktree: string }>;
   worktreePath(workspace: string, ticket: string): string;
 }
 
@@ -123,7 +124,7 @@ export class ControlPart {
   // The pass of merged jobs (its logged failures, its run under way) and Merged — archive, with this part's ports.
   readonly #mergedPass = new MergedPass(() => ({ store: this.#store, locks: this.#locks, settings: this.#settings,
     archive: (w, t) => this.archiveFinished(w, t), markHandedDone: (w, t, silent, still) => this.#peers.handover.markHandedDone(w, t, silent, still),
-    move: (w, t) => this.request(w, t, { kind: 'move' }), drainFindings: () => void this.drainFindings() }));
+    takeback: (w, t, silent, still) => this.#peers.handover.takeback(w, t, silent, still), move: (w, t) => this.request(w, t, { kind: 'move' }), drainFindings: () => void this.drainFindings() }));
   // The drain of the MR findings records the pass starts (src/mr-findings.ts).
   readonly #findings = new MrFindings(() => ({ jobs: this.#store.jobs, resolve: this.#settings.resolve, forge: this.#settings.config.forge }));
   readonly recovery: LandingRecovery; // the automatic landing's recovery (auto-land-recovery.ts): recover_landing, its merge conflict turn's end

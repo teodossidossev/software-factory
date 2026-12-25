@@ -374,8 +374,8 @@ export function heldReviewReplay(ports: WorkflowPorts, route: ReplayRoute | unde
 
 type Proof = { kind: 'none' } | { kind: 'held'; error: FactoryError } | { kind: 'proved'; tree: string; snapshot: VerifiedSnapshot; checkpoint: WorkflowCheckpointV1 };
 
-// The run's current proof, verified again (the file's header).
-async function currentProof(jobs: JobStore, job: Job): Promise<Proof> {
+// The run's current proof, verified again (the file's header). moving: standing's.
+async function currentProof(jobs: JobStore, job: Job, moving = false): Promise<Proof> {
   const { required, records } = await policyOf(jobs, job);
   if (!required) {
     return { kind: 'none' };
@@ -391,11 +391,11 @@ async function currentProof(jobs: JobStore, job: Job): Promise<Proof> {
   if (attempt === undefined || proof === undefined || proof.iteration !== job.iteration) {
     return missing('no design review of it completed');
   }
-  const effective = checkpoint.results[proof.step]?.attempt === attempt ? checkpoint.results[proof.step] : undefined;
   if (proof.outcome !== 'pass') {
+    const effective = checkpoint.results[proof.step]?.attempt === attempt ? checkpoint.results[proof.step] : undefined;
     return { kind: 'held', error: held(holdMessage(proof, effective)) };
   }
-  if (effective?.status !== 'pass') {
+  if (!standing(checkpoint.results[proof.step], attempt, moving)) {
     return missing('the design review\'s effective result is not its pass');
   }
   const published = await boundReview(jobs.dir(job.workspace, job.ticket), record!, attempt, job.iteration, snapshot); // proof.result is its binding (designProofCoherent)
@@ -540,11 +540,16 @@ export function unboundCommit(job: Job): ClassicPair {
   return { code, message };
 }
 
+// Whether the step's result is the attempt's pass. moving: a part's open move dropped the results of the
+// delivery it takes back, so a step without one stands on its attempt's own record.
+const standing = (result: WorkflowCheckpointV1['results'][string] | undefined, attempt: string, moving: boolean): boolean =>
+  (result === undefined ? moving : result.attempt === attempt && result.status === 'pass');
+
 // Whether the bound commit's attempt is one a delivery may rest on: the run's own Commit attempt,
-// completed on exactly the bound result with a pass still the step's result; or the classic
+// completed on exactly the bound result with a pass still the step's result (standing); or the classic
 // fallback's, marked so. completing: only at the end of MR preparation, whose gate completes the
 // attempt next: the cursor's, still active.
-function ownCommit(snapshot: VerifiedSnapshot, checkpoint: WorkflowCheckpointV1, delivered: DeliveredCommit, completing: boolean): boolean {
+function ownCommit(snapshot: VerifiedSnapshot, checkpoint: WorkflowCheckpointV1, delivered: DeliveredCommit, completing: boolean, moving: boolean): boolean {
   const { attempt } = delivered.result;
   const record = Object.hasOwn(checkpoint.attempts, attempt) ? checkpoint.attempts[attempt]! : undefined;
   if (record === undefined) {
@@ -556,21 +561,20 @@ function ownCommit(snapshot: VerifiedSnapshot, checkpoint: WorkflowCheckpointV1,
   if (record.disposition === 'active') {
     return completing && checkpoint.position.attempt === attempt;
   }
-  const effective = checkpoint.results[record.stepId];
-  return record.disposition === 'completed' && canonical(record.resultRef) === canonical(delivered.result) && effective?.attempt === attempt && effective.status === 'pass';
+  return record.disposition === 'completed' && canonical(record.resultRef) === canonical(delivered.result) && standing(checkpoint.results[record.stepId], attempt, moving);
 }
 
 // The refusal of delivering target for the job (the file's header), undefined when it may go: read
-// in cwd, a worktree or checkout of the repository. completing: ownCommit's. Nothing for a run that
-// needs no proof.
-export async function deliveryRefusal(jobs: JobStore, job: Job, target: string, cwd: string, completing = false): Promise<FactoryError | undefined> {
-  const proof = await currentProof(jobs, job);
+// in cwd, a worktree or checkout of the repository. completing: ownCommit's; moving: standing's. Nothing
+// for a run that needs no proof.
+export async function deliveryRefusal(jobs: JobStore, job: Job, target: string, cwd: string, completing = false, moving = false): Promise<FactoryError | undefined> {
+  const proof = await currentProof(jobs, job, moving);
   if (proof.kind !== 'proved') {
     return proof.kind === 'held' ? proof.error : undefined;
   }
   const delivered = proof.checkpoint.delivered_commit;
   const result = delivered?.result.iteration !== job.iteration ? undefined : (await readBoundResult(jobs.dir(job.workspace, job.ticket), delivered.result, { evidence: true }))?.result;
-  if (delivered === undefined || result?.status !== 'pass' || !ownCommit(proof.snapshot, proof.checkpoint, delivered, completing)) {
+  if (delivered === undefined || result?.status !== 'pass' || !ownCommit(proof.snapshot, proof.checkpoint, delivered, completing, moving)) {
     return held(`Iteration ${job.iteration} has no proved commit to deliver.`);
   }
   if (delivered.oid !== job.prepared_commit || target !== delivered.oid) {
@@ -580,19 +584,17 @@ export async function deliveryRefusal(jobs: JobStore, job: Job, target: string, 
 }
 
 // deliveryRefusal, thrown.
-export async function checkDelivered(jobs: JobStore, job: Job, target: string, cwd: string): Promise<void> {
-  const refusal = await deliveryRefusal(jobs, job, target, cwd);
-  if (refusal !== undefined) {
-    throw refusal;
-  }
+export async function checkDelivered(jobs: JobStore, job: Job, target: string, cwd: string, moving = false): Promise<void> {
+  const refusal = await deliveryRefusal(jobs, job, target, cwd, false, moving);
+  if (refusal !== undefined) throw refusal;
 }
 
 // checkDelivered of the commit the job's branch holds now, not of the one its record names: a branch
 // edited since is refused before anything changes. A handed-over branch sits at its base, so its
 // saved commit is read. The commit checked (missing: none). Only under the Git lock.
-export async function checkBranchCommit(jobs: JobStore, job: Job, checkout: string): Promise<string> {
+export async function checkBranchCommit(jobs: JobStore, job: Job, checkout: string, moving = false): Promise<string> {
   const tip = (job.state === 'handed_over' ? job.handover?.saved : await branchTip(checkout, job)) ?? 'missing';
-  await checkDelivered(jobs, job, tip, checkout);
+  await checkDelivered(jobs, job, tip, checkout, moving);
   return tip;
 }
 

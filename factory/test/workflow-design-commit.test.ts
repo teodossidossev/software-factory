@@ -3,6 +3,7 @@
 // and a runner killed at each of those moments. Only the exact commit of the reviewed tree is delivered.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -10,11 +11,12 @@ import { ownCommits } from '../src/execution/delivery-effects.js';
 import { provedMove } from '../src/execution/workflow-design-proof.js';
 import type { Job } from '../src/jobs.js';
 import { commitAndRebase, continueRebase, rebaseOnto } from '../src/mr.js';
+import { loadRegistry, saveRegistry } from '../src/registry.js';
 import { fakeBwrapBin, git, runCli, serve, stop, temp } from './support/harness.js';
 import { act } from './support/dashboard-client.js';
 import { mrText, mrTurn } from './support/handoff.js';
 import { asRunner } from './support/triage-world.js';
-import { AGAIN, assertHeld, checkpointIn, type Claim, claim, exists, landBase, PASSED, preload, proofs, restartsOver, treeWith, until, upstream } from './support/design-proof.js';
+import { AGAIN, assertHeld, checkpointIn, type Claim, claim, exists, landBase, PASSED, preload, proofs, restartsOver, sayMerged, treeWith, until, upstream } from './support/design-proof.js';
 
 describe('the delivery\'s design proof: commits made or amended by hand, and cuts around them', { concurrency: 4 }, () => {
 // How the factory's commit is amended by hand after a crash: not at all, with a message of its own, or
@@ -764,36 +766,250 @@ test('a commit recorded before the branch moves onto it is what git commit makes
   }
 });
 
-for (const amended of [false, true]) test(`a runner killed right after it moved the commit onto its base, before the proof followed: a Retry ${amended ? 'refuses the moved commit amended by hand by another author, and leaves it' : 'knows the moved commit as the factory\'s and delivers'}`, async () => {
-  // The first change of a checkpoint pinned by a move: the binding of the moved commit.
-  const cut = await preload(`const amend = WorkflowCheckpointStore.prototype.amend;
-WorkflowCheckpointStore.prototype.amend = async function (...args) {
-  const now = await this.load().catch(() => undefined);
-  if (now?.superseded === 'move') die();
-  return amend.apply(this, args);
-};
+test('a move whose runner is killed after each write of Clean\'s gate, before the job is preparing_mr: every pickup goes on with it, and it ends once', async () => {
+  // The writes of the checkpoint in their order, each cut once: the scan of the change in the move's journal, Clean completed, its
+  // decision staged and applied, the preparation's attempt and its join begun, then its launch and its state change in the journal.
+  const cuts = ['recordContinuationEffect-branch', 'completeAttempt', 'stageDecision', 'applyDecision', 'beginAttempt', 'beginJoin', 'recordContinuationEffect-launch', 'recordContinuationEffect-job_write', 'recordContinuationEffect-event'];
+  const { env } = await preload(`import { existsSync as there } from 'node:fs';
+for (const name of ${JSON.stringify([...new Set(cuts.map((cut) => cut.split('-')[0]))])}) {
+  const write = WorkflowCheckpointStore.prototype[name];
+  WorkflowCheckpointStore.prototype[name] = async function (...args) {
+    const next = await write.apply(this, args);
+    const mark = process.env.HOME + '/cut-' + name + (name === 'recordContinuationEffect' ? '-' + args[1].kind : '');
+    const job = JSON.parse(readFileSync(this.jobDir + '/job.json', 'utf8'));
+    if (job.ticket === 'P-31' && job.state === 'ready_for_human_review' && job.prepared_commit === null && !(name === 'beginAttempt' && next.position.stepId === 'clean') && !there(mark)) {
+      writeFileSync(mark, '');
+      process.kill(process.pid, 'SIGKILL');
+    }
+    return next;
+  };
+}
 `);
-  const at = await claim(`proof-cut-move-${amended}`, 'P-31', [PASSED], { part: true, turns: [mrTurn('P-31'), mrTurn('P-31')], extra: cut.env });
+  const at = await claim('proof-cut-move-gate', 'P-31', [PASSED, PASSED], { part: true, turns: [mrTurn('P-31'), mrTurn('P-31')], extra: env });
   try {
     const ready = await at.settled();
     await landBase(at, {});
-    await until('the runner to die', cut.died);
-    await at.restart();
-    await until('the stop', async () => (await at.job()).state === 'needs_human'); // sf serve's own: no runner takes the dead one's lock
-    const left = await at.job();
-    const moved = git(left.worktree!, 'rev-parse', 'HEAD').trim();
-    assert.deepEqual([left.state, left.error?.code, moved === ready.prepared_commit, (await checkpointIn(at.dir)).delivered_commit?.oid], ['needs_human', 'mr_serve_restarted', false, ready.prepared_commit]);
-    if (amended) git(left.worktree!, 'commit', '-q', '--amend', ...AMENDS[2]![1]!);
-    const head = git(left.worktree!, 'rev-parse', 'HEAD').trim();
-    const retried = await runCli(at.env, ['retry', 'app', 'P-31']);
-    assert.equal(retried.code, 0, retried.stderr);
-    const job = await at.settled();
-    if (amended) {
-      await assertHeld(at, /^The worktree is not on .* at a commit the factory left there/);
-      assert.equal(git(left.worktree!, 'rev-parse', 'HEAD').trim(), head);
-      return;
+    for (const cut of cuts) {
+      await until(`the cut after ${cut}`, () => exists(join(at.env.home, `cut-${cut}`)));
+      await at.restart();
     }
-    assert.deepEqual([job.state, job.error, (await checkpointIn(at.dir)).delivered_commit?.oid], ['ready_for_human_review', undefined, job.prepared_commit]);
+    await until('the move', async () => (await at.job()).state !== 'ready_for_human_review' || (await at.job()).builds_on_commit === null);
+    const job = await at.settled();
+    assert.deepEqual([job.state, job.error, job.iteration, job.builds_on_commit, job.workflow_superseded], ['ready_for_human_review', undefined, 1, null, undefined]);
+    assert.notEqual(job.prepared_commit, ready.prepared_commit);
+    const checkpoint = await checkpointIn(at.dir);
+    assert.deepEqual([checkpoint.delivered_commit?.oid, Object.entries(checkpoint.continuations ?? {}).filter(([key]) => key.startsWith('command:clean:')).map(([, record]) => record.continued_at !== null)], [job.prepared_commit, [true]]);
+    assert.equal(Object.values(checkpoint.attempts).some((record) => record.disposition === 'active'), false);
+  } finally {
+    await stop(at.served);
+  }
+});
+
+test('a move whose runner is killed right after its preparation\'s group began, its workspace then without a test command, and again after each write of the stop: the pickup stops the job with needs_human and the reason, and a Retry with the command again ends the move', async () => {
+  // Once the group began: its child and its join completed, the decision staged and applied, the state change in the move's journal.
+  const cuts = ['beginJoin', 'completeChild', 'completeAttempt', 'stageDecision', 'applyDecision', 'recordContinuationEffect-job_write'];
+  const { env } = await preload(`for (const name of ${JSON.stringify(cuts.map((cut) => cut.split('-')[0]))}) {
+  const write = WorkflowCheckpointStore.prototype[name];
+  WorkflowCheckpointStore.prototype[name] = async function (...args) {
+    const next = await write.apply(this, args);
+    const cut = name + (name === 'recordContinuationEffect' ? '-' + args[1].kind : '');
+    const job = JSON.parse(readFileSync(this.jobDir + '/job.json', 'utf8'));
+    const stopping = (['applyDecision', 'recordContinuationEffect'].includes(name) ? next.decisions.last.decision.source : next.position).stepId === 'mr_prep';
+    if (job.ticket === 'P-31' && job.state === 'ready_for_human_review' && job.prepared_commit === null && ${JSON.stringify(cuts)}.includes(cut)
+      && (cut === 'beginJoin' || (existsSync(process.env.HOME + '/cut-beginJoin') && stopping)) && !existsSync(process.env.HOME + '/cut-' + cut)) {
+      writeFileSync(process.env.HOME + '/cut-' + cut, '');
+      process.kill(process.pid, 'SIGKILL');
+    }
+    return next;
+  };
+}
+`);
+  const at = await claim('proof-cut-move-untested', 'P-31', [PASSED, PASSED], { part: true, turns: [mrTurn('P-31'), mrTurn('P-31')], extra: env });
+  try {
+    await at.settled();
+    const { workspaces: { app } } = await loadRegistry(at.env.config);
+    const { test_command: _command, ...untested } = app!;
+    await landBase(at, {});
+    for (const cut of cuts) {
+      await until(`the cut after ${cut}`, () => exists(join(at.env.home, `cut-${cut}`)));
+      await saveRegistry({ workspaces: { app: untested } }, at.env.config);
+      await at.restart();
+    }
+    await until('the stop', async () => (await at.job()).state === 'needs_human');
+    const stopped = await at.settled();
+    assert.deepEqual([stopped.error?.code, stopped.iteration, stopped.workflow_superseded], ['tests_unavailable', 1, undefined]);
+    assert.match(stopped.error!.message, /^The workspace has no test command, /u);
+    await saveRegistry({ workspaces: { app: app! } }, at.env.config);
+    const retried = await runCli(at.env, ['retry', 'app', 'P-31']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    const job = await at.settled();
+    assert.deepEqual([job.state, job.error, job.iteration, job.builds_on_commit, job.base_commit, job.workflow_superseded], ['ready_for_human_review', undefined, 1, null, git(at.origin, 'rev-parse', 'main').trim(), undefined]);
+  } finally {
+    await stop(at.served);
+  }
+});
+
+// Clean's gate has ended and its change to preparing_mr is in the move's journal: alone, with its event, or on job.json too.
+for (const [when, name, effect, kind] of [
+  ['was saved', 'recordContinuationEffect', 'job_write', 'transition'],
+  ['and its event were saved', 'recordContinuationEffect', 'event', 'state'],
+  ['was written', 'markContinuationEffect', 'job_write', 'transition'],
+] as const) test(`a move whose runner is killed right after its change to preparing_mr ${when}, its workspace then without a test command: the pickup stops the job with needs_human and the reason and closes the move, and a Retry with the command again ends in ready`, async () => {
+  const written = name === 'markContinuationEffect';
+  const stopping = ['completeChild', 'completeAttempt', 'stageDecision', 'applyDecision'];
+  const { env } = await preload(`const cutOnce = (jobDir, cut) => {
+  if (JSON.parse(readFileSync(jobDir + '/job.json', 'utf8')).ticket === 'P-31' && !existsSync(process.env.HOME + '/' + cut)) {
+    writeFileSync(process.env.HOME + '/' + cut, '');
+    process.kill(process.pid, 'SIGKILL');
+  }
+};
+const { ${name}: write, amend } = WorkflowCheckpointStore.prototype;
+WorkflowCheckpointStore.prototype.${name} = async function (...args) {
+  const next = await write.apply(this, args);
+  const [kind, selector] = args.length === 2 ? [args[1].kind, args[1].selector] : args.slice(1);
+  if (kind === '${effect}' && selector === '${kind}/preparing_mr/1') cutOnce(this.jobDir, 'cut-saved');
+  return next;
+};
+// The saved change withdrawn: cut there too, before the position is back at Clean.
+WorkflowCheckpointStore.prototype.amend = async function (...args) {
+  const next = await amend.apply(this, args);
+  const effects = Object.values(next.continuations ?? {}).flatMap((record) => record.intent?.effects ?? []);
+  if (existsSync(process.env.HOME + '/cut-saved') && effects.length > 0 && !effects.some(({ selector }) => selector.includes('/preparing_mr/'))) cutOnce(this.jobDir, 'cut-withdrawn');
+  return next;
+};
+// The stop from preparing_mr: cut after each write of it, too.
+for (const step of ${JSON.stringify(written ? stopping : [])}) {
+  const settle = WorkflowCheckpointStore.prototype[step];
+  WorkflowCheckpointStore.prototype[step] = async function (...args) {
+    const next = await settle.apply(this, args);
+    if (existsSync(process.env.HOME + '/cut-saved') && next.position.stepId === 'mr_prep' && JSON.parse(readFileSync(this.jobDir + '/job.json', 'utf8')).state === 'preparing_mr') cutOnce(this.jobDir, 'cut-' + step);
+    return next;
+  };
+}
+`);
+  // No design review: it would hold the delivery on a base with another change.
+  const at = await claim(`proof-cut-move-${effect}-${written}`, 'P-31', [], { part: true, lines: [], overlay: null, turns: [mrTurn('P-31'), mrTurn('P-31')], extra: env });
+  const preparations = async (): Promise<number> => (await readFile(at.jobs.eventsPath('app', 'P-31'), 'utf8')).split('\n').filter((line) => line.includes('"to":"preparing_mr"')).length;
+  try {
+    await at.settled();
+    assert.equal(await preparations(), 1);
+    const tests = async (): Promise<{ outcome: string; merged_into?: { commit: string } }> => (await at.jobs.readTests('app', 'P-31', 1))!;
+    assert.deepEqual([(await tests()).outcome, (await tests()).merged_into], ['passed', undefined]);
+    // The tests run on the merge from here on, whose files are not those that passed: the base has one more change.
+    const { workspaces } = await loadRegistry(at.env.config);
+    const app = { ...workspaces.app!, test_merged: true };
+    const { test_command: _command, ...untested } = app;
+    await saveRegistry({ workspaces: { app } }, at.env.config);
+    await landBase(at, { 'other.txt': 'another change\n' });
+    for (const cut of ['cut-saved', ...(written ? stopping.map((step) => `cut-${step}`) : ['cut-withdrawn'])]) {
+      await until(cut, () => exists(join(at.env.home, cut)));
+      assert.equal((await at.job()).state, written ? 'preparing_mr' : 'ready_for_human_review');
+      await saveRegistry({ workspaces: { app: untested } }, at.env.config);
+      await at.restart();
+    }
+    await until('the stop', async () => (await at.job()).state === 'needs_human');
+    const stopped = await at.settled();
+    assert.deepEqual([stopped.error?.code, stopped.iteration, stopped.workflow_superseded, await preparations()], ['tests_unavailable', 1, undefined, written ? 2 : 1]);
+    assert.match(stopped.error!.message, /^The workspace has no test command, /u);
+    // Nothing of the preparation stays open, and the move is over.
+    const moves = async (): Promise<boolean[]> => Object.entries((await checkpointIn(at.dir)).continuations ?? {}).filter(([key]) => key.startsWith('command:clean:')).map(([, record]) => record.continued_at !== null);
+    await until('the end of the move', async () => (await moves()).every(Boolean));
+    assert.deepEqual([await moves(), Object.values((await checkpointIn(at.dir)).attempts).filter((record) => record.disposition === 'active')], [[true], []]);
+    await saveRegistry({ workspaces: { app: app! } }, at.env.config);
+    const retried = await runCli(at.env, ['retry', 'app', 'P-31']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    const job = await at.settled();
+    assert.deepEqual([job.state, job.error, job.iteration, job.builds_on_commit, job.base_commit, job.workflow_superseded], ['ready_for_human_review', undefined, 1, null, git(at.origin, 'rev-parse', 'main').trim(), undefined]);
+    // The pass from the old base counted for nothing: the tests ran again, on the merge into the new one.
+    assert.deepEqual([(await tests()).outcome, (await tests()).merged_into?.commit], ['passed', job.base_commit]);
+  } finally {
+    await stop(at.served);
+  }
+});
+
+test('a move whose after hook of Clean fails stops the job with needs_human, never ready without its commit and without a word', async () => {
+  // It reads the worktree, where a file put there after the first preparation makes it fail.
+  const text = '#!/bin/sh\ncat > /dev/null\n[ ! -e hook-fails ] || exit 1\necho \'{"schema_version":1}\'\n';
+  const digest = createHash('sha256').update(text).digest('hex');
+  const at = await claim('proof-move-hook', 'P-31', [PASSED], { part: true, hooks: { checked: text }, overlay: `schema_version: 1\nextends: classic\nbindings:\n  hooks:\n    checked: {script: checked, sha256: ${digest}, timeout_ms: 5000}\nsteps:\n  clean:\n    hooks: {after: [checked]}\n  design_review:\n    enabled: true\n` });
+  try {
+    const ready = await at.settled();
+    assert.equal(ready.state, 'ready_for_human_review', JSON.stringify(ready.error));
+    await writeFile(join(ready.worktree!, 'hook-fails'), '');
+    await landBase(at, {});
+    await until('the stop', async () => (await at.job()).state === 'needs_human');
+    const stopped = await at.settled();
+    assert.deepEqual([stopped.error?.code, stopped.iteration, stopped.workflow_superseded], ['hook_failed', 1, undefined]);
+  } finally {
+    await stop(at.served);
+  }
+});
+
+// The move of a part: its first change is the job without its prepared commit, which applies the staged decision and
+// begins Clean's attempt right before job.json is written (JobStore's beforeChange). The cut is made at that write, in the
+// runner, once: between the two (applied), or once it is written (written).
+const jobStore = JSON.stringify(new URL('../src/jobs.js', import.meta.url).href);
+const CUTS = {
+  before: ['killed after the decision was applied and before the job was written', 'die();', ''],
+  after: ['killed right after the job was written, before the preparation', '', 'die();'],
+  refused: ['whose write of the job fails after the decision was applied', 'await writeFile(once, "cut"); throw new Error("no space left");', ''],
+} as const;
+for (const [cut, [how, applied, written]] of Object.entries(CUTS)) test(`the move of a part by a runner ${how}: the move stays open, goes on in the same attempt of Clean, and is closed at its end`, async () => {
+  const { env, died } = await preload(`import { writeFile } from 'node:fs/promises';
+import { JobStore } from ${jobStore};
+const once = process.env.HOME + '/move-cut';
+const { write, setBeforeChange } = JobStore.prototype;
+let armed = false;
+JobStore.prototype.setBeforeChange = function (apply) {
+  setBeforeChange.call(this, async (...at) => {
+    await apply(...at);
+    if (armed) { ${applied} }
+  });
+};
+JobStore.prototype.write = async function (job) {
+  armed = job.ticket === 'P-31' && job.state === 'ready_for_human_review' && job.prepared_commit === null && !dead() && !existsSync(once);
+  await write.call(this, job);
+  if (armed) { ${written} }
+  armed = false;
+};
+`);
+  const at = await claim(`proof-cut-move-${cut}`, 'P-31', [PASSED, PASSED], { part: true, turns: [mrTurn('P-31'), mrTurn('P-31')], extra: env });
+  const moves = async (): Promise<Array<[string, boolean]>> => Object.entries((await checkpointIn(at.dir)).continuations ?? {}).filter(([key]) => key.startsWith('command:clean:')).map(([key, record]) => [key, record.continued_at !== null]);
+  const cleans = async (): Promise<string[]> => Object.entries((await checkpointIn(at.dir)).attempts).filter(([, record]) => record.stepId === 'clean').map(([attempt]) => attempt);
+  try {
+    const ready = await at.settled();
+    assert.deepEqual([ready.state, await moves(), (await cleans()).length], ['ready_for_human_review', [], 1], JSON.stringify(ready.error));
+    await landBase(at, {});
+    await until('the cut', () => (cut === 'refused' ? exists(join(at.env.home, 'move-cut')) : died()));
+    if (cut === 'refused') {
+      // Nothing of the job changed; the move is applied and open, and the next pass finishes it.
+      await at.settled();
+      assert.deepEqual(await at.job(), ready);
+      assert.deepEqual((await moves()).map(([, over]) => over), [false]);
+    }
+    const [[key]] = await moves() as [[string, boolean]];
+    const begun = await cleans();
+    assert.equal(begun.length, 2);
+    if (cut === 'refused') {
+      // The job still names its commit, so the branch is still held to it: one amended by hand is refused, and nothing changes.
+      const another = await at.jobs.read('app', 'Q-9');
+      git(ready.worktree!, 'commit', '-q', '--amend', '--no-edit', '--date=2026-11-01T10:00:00Z');
+      const amended = git(at.repo, 'rev-parse', ready.branch).trim();
+      assert.notEqual(amended, ready.prepared_commit);
+      await sayMerged(at, 'Q-9');
+      await at.settled();
+      assert.deepEqual([await at.job(), git(at.repo, 'rev-parse', ready.branch).trim(), await moves(), await cleans()], [ready, amended, [[key, false]], begun]);
+      // The proved commit back on it: the next pass goes on with the same move.
+      git(ready.worktree!, 'reset', '-q', '--hard', ready.prepared_commit!);
+      await at.jobs.write(another!);
+    }
+    await (cut === 'refused' ? sayMerged(at, 'Q-9') : at.restart());
+    await until('the move', async () => (await at.job()).builds_on_commit === null);
+    const job = await at.settled();
+    assert.deepEqual([job.state, job.error, job.iteration, job.base_commit, job.workflow_superseded], ['ready_for_human_review', undefined, 1, git(at.origin, 'rev-parse', 'main').trim(), undefined]);
+    assert.notEqual(job.prepared_commit, ready.prepared_commit);
+    // It ends in the state and the iteration it began in: closed all the same, once.
+    assert.deepEqual([await moves(), await cleans(), (await checkpointIn(at.dir)).delivered_commit?.oid], [[[key, true]], begun, job.prepared_commit]);
   } finally {
     await stop(at.served);
   }

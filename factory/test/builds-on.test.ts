@@ -10,20 +10,26 @@
 // from the checkout, moved and handed over again, unless the checkout changed since the hand-over.
 // With test_merged, where a part's tests run: on the change merged into the target once that ticket is
 // merged, on the workflow engine alone, and on the job's worktree otherwise.
+// On the workflow engine the move is one more MR preparation of the job's own workflow: a new MR text
+// turn, the tests asked again, no pin to the classic engine; its refusals leave the part as it was.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFile, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { callSocket } from '../src/ipc.js';
 import { type Job, type JobState, JobStore, now } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { jobReviewResults } from '../src/review-result-store.js';
+import { Runners } from '../src/runner.js';
+import { runnerLauncher } from '../src/runner-process.js';
 import { writeTask } from '../src/task-file.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
-import { call, codexScript, type Env, fakeCodex, git, newEnv, newRepo, processEnv, refused, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
+import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { checkpointIn, preload } from './support/design-proof.js';
+import { call, codexLog, codexScript, type Env, fakeBwrapBin, fakeCodex, git, newEnv, newRepo, processEnv, refused, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
 import { mrText, remoteTip, rev } from './support/handoff.js';
-import { eventsOf, exists, until } from './support/pause.js';
+import { count, eventsOf, exists, until } from './support/pause.js';
 
 const PART_ONE = 'T-1-part-one';
 const PART_TWO = 'T-2-part-two';
@@ -275,8 +281,9 @@ async function squashInClone(p: Parts, files: Record<string, string>): Promise<s
 
 // The state changes of the job's events.jsonl, in order, as "from → to".
 async function stateChanges(p: Parts, ticket: string): Promise<string[]> {
-  const lines = (await readFile(p.jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type?: string; state?: { from: string; to: string } });
-  return lines.flatMap((event) => (event.state === undefined ? [] : [`${event.state.from} → ${event.state.to}`]));
+  const lines = (await readFile(p.jobs.eventsPath('app', ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type?: string; state?: { from?: string; to: string } });
+  // An event of another kind may name a state alone.
+  return lines.flatMap((event) => (event.state?.from === undefined ? [] : [`${event.state.from} → ${event.state.to}`]));
 }
 
 test('once the part it builds on is merged, Merged — archive moves a part waiting for review onto origin/<base>, runs the test command on it and gives it back', TIMEOUT, async () => {
@@ -329,33 +336,6 @@ test('once the part it builds on is merged, Merged — archive moves a part wait
   }
 });
 
-test('a part on the workflow engine (SF_TEST_ENGINE): prepared by the workflow, never pinned; the move after Merged — archive pins its run to classic (move) before the move changes it, and gives it back', TIMEOUT, async () => {
-  const p = await parts('builds-on-move-workflow', { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
-  // With output: its log is the evidence the workflow's quality floor cites.
-  await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: 'test -f part1.txt && echo part one present' } } }, p.env.config);
-  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } }]);
-  await codexScript(p.env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
-  const checkpoint = async (): Promise<{ superseded?: string }> => JSON.parse(await readFile(join(p.jobs.dir('app', 'T-2'), CHECKPOINT_FILE), 'utf8')) as { superseded?: string };
-  const served = await serve(p.env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
-    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
-    assert.equal((await p.jobs.read('app', 'T-2'))!.workflow_superseded, undefined);
-    assert.equal((await checkpoint()).superseded, undefined);
-    await squashOnOrigin(p, { 'part1.txt': 'part one\n' });
-    await setPartOne(p, 'pushed', p.first);
-    const done = await runCli(p.env, ['handed-done', 'app', 'T-1', '--merged']);
-    assert.equal(done.code, 0, done.stdout + done.stderr);
-    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
-  } finally {
-    await stop(served);
-  }
-  assert.deepEqual((await stateChanges(p, 'T-2')).slice(-2), ['ready_for_human_review → preparing_mr', 'preparing_mr → ready_for_human_review']);
-  const moved = (await p.jobs.read('app', 'T-2'))!;
-  assert.deepEqual([moved.state, moved.builds_on_commit, moved.workflow_superseded], ['ready_for_human_review', null, 'move']);
-  assert.equal((await checkpoint()).superseded, 'move');
-});
-
 const RUN = `echo "HEAD $(git rev-list --parents -n 1 HEAD)" && echo "TREE $(git rev-parse 'HEAD^{tree}')" && cat part1.txt README.md && ls`;
 const CLEAN_REVIEW = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
 const HELD_TURN = { write: { 'README.md': 'hello part two\n' }, startFile: 'started', waitFile: 'go' };
@@ -366,25 +346,34 @@ interface Tested {
   served: Served;
   // What meanwhile returned: the commit the part's preparation is to target.
   target: string;
+  // sf serve stopped and started again: served is the new one.
+  restart: () => Promise<void>;
 }
 
-// T-2 on the workflow engine with command, by default RUN, whose output says where it ran. Its first turn is
-// held while meanwhile changes part one; then the test's work; sf serve stopped after it.
-async function testedOnWorkflow(name: string, { turns = [HELD_TURN, TEXT_TURN], command = RUN, testMerged = true, beforeStart, meanwhile }: { turns?: unknown[]; command?: string; testMerged?: boolean; beforeStart?: (env: Env) => Promise<void>; meanwhile: (p: Parts) => Promise<string> }, work: (tested: Tested) => Promise<void>): Promise<void> {
-  const p = await parts(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
-  await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: command, ...(testMerged ? { test_merged: true } : {}) } } }, p.env.config);
+// T-2 on the workflow engine with command, by default RUN, whose output says where it ran, and e2e as its e2e command, by
+// default none. Its first turn is held while meanwhile changes part one; then the test's work; sf serve stopped after it.
+async function testedOnWorkflow(name: string, { turns = [HELD_TURN, TEXT_TURN], command = RUN, e2e, testMerged = true, extra = {}, beforeStart, meanwhile }: { turns?: unknown[]; command?: string; e2e?: string; testMerged?: boolean; extra?: Record<string, string>; beforeStart?: (env: Env) => Promise<void>; meanwhile: (p: Parts) => Promise<string> }, work: (tested: Tested) => Promise<void>): Promise<void> {
+  const p = await parts(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', ...extra });
+  await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: command, ...(e2e === undefined ? {} : { e2e_command: e2e }), ...(testMerged ? { test_merged: true } : {}) } } }, p.env.config);
   await script(p.env, turns);
   await codexScript(p.env, turns.map(() => CLEAN_REVIEW));
   await beforeStart?.(p.env);
   const served = await serve(p.env);
+  const tested: Tested = {
+    p, served, target: '',
+    restart: async () => {
+      await stop(tested.served);
+      tested.served = await serve(p.env);
+    },
+  };
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
     await until('the first turn', () => exists(join(p.env.home, 'started')));
-    const target = await meanwhile(p);
+    tested.target = await meanwhile(p);
     await writeFile(join(p.env.home, 'go'), '');
-    await work({ p, served, target });
+    await work(tested);
   } finally {
-    await stop(served);
+    await stop(tested.served);
   }
 }
 
@@ -533,6 +522,234 @@ test('a part on the workflow engine whose change names a remote for a submodule:
     assert.deepEqual([await exists(join(p.env.home, 'ssh-asked')), git(p.repo, 'config', '--local', '--list').match(/^submodule\..*/gmu)], [false, null]);
     assert.deepEqual(await mergesOf(p), [{ ref: 'origin/main', commit: target, outcome: 'failed', reason: 'the change has other submodules than origin/main (.gitmodules)' }]);
     assert.equal(git(p.repo, 'ls-tree', target, 'lib').split(' ')[0], '160000');
+  });
+});
+
+// The user says that the ticket is merged: its job is archived, and every part on it is asked to move.
+async function sayMerged(p: Parts, ticket = 'T-1'): Promise<void> {
+  const done = await runCli(p.env, ['handed-done', 'app', ticket, '--merged']);
+  assert.equal(done.code, 0, done.stdout + done.stderr);
+}
+
+// T-2 prepared on part one's commit in state and iteration, then part one landed on origin/main with files by land, and
+// the user's word that it is merged. Returns origin/main.
+async function preparedThenMerged({ p, served }: Tested, files: Record<string, string>, { state = 'ready_for_human_review', iteration = 1, land = async (at, given) => landed(given)(at) }: { state?: JobState; iteration?: number; land?: (p: Parts, files: Record<string, string>) => Promise<string> } = {}): Promise<string> {
+  await waitFor(served, 'T-2', state, iteration);
+  const target = await land(p, files);
+  await sayMerged(p);
+  return target;
+}
+
+// The part stands on target in iteration, its one commit with its own file alone, still on its workflow.
+async function movedOnto(p: Parts, target: string, iteration = 1): Promise<Job> {
+  const over = async (): Promise<boolean> => {
+    const { state, builds_on_commit: on } = (await p.jobs.read('app', 'T-2'))!;
+    return ['ready_for_human_review', 'handed_over', 'needs_human'].includes(state) && on === null;
+  };
+  await until('the end of the move', over, 60_000);
+  const job = (await p.jobs.read('app', 'T-2'))!;
+  assert.deepEqual([job.iteration, job.base_commit, job.target_commit, job.workflow_superseded], [iteration, target, target, undefined], JSON.stringify(job.error));
+  assert.equal((JSON.parse(await readFile(join(p.jobs.dir('app', 'T-2'), CHECKPOINT_FILE), 'utf8')) as { superseded?: string }).superseded, undefined);
+  assert.equal(job.prepared_commit, rev(p.repo, PART_TWO));
+  assert.equal(rev(p.repo, `${PART_TWO}~1`), target);
+  assert.equal(git(p.repo, 'diff', '--name-only', target, PART_TWO).trim(), 'README.md');
+  return job;
+}
+
+const testsStarted = async ({ env }: Parts): Promise<number> => (await eventsOf(env, 'T-2')).filter((event) => event.type === 'tests_started').length;
+const stays = async (p: Parts): Promise<string> => p.first;
+
+test('a part on the workflow engine moves on its own workflow, never pinned: a second MR text turn, one commit on the target, and without test_merged the pass on the same files is taken over', TIMEOUT, async () => {
+  await testedOnWorkflow('builds-on-move-workflow', { turns: [HELD_TURN, TEXT_TURN, TEXT_TURN], testMerged: false, meanwhile: stays }, async (tested) => {
+    const { p } = tested;
+    const target = await preparedThenMerged(tested, LANDED);
+    const job = await movedOnto(p, target);
+    assert.equal(job.state, 'ready_for_human_review');
+    assert.deepEqual((await stateChanges(p, 'T-2')).slice(-3), ['preparing_mr → ready_for_human_review', 'ready_for_human_review → preparing_mr', 'preparing_mr → ready_for_human_review']);
+    // The Implementer's turn and an MR text turn of each preparation.
+    assert.equal(await count(p.env, 'fake-claude'), 3);
+    const record = (await p.jobs.readTests('app', 'T-2', 1))!;
+    assert.deepEqual([record.outcome, record.reused?.iteration, record.merged_into, await testsStarted(p)], ['passed', 1, undefined, 1]);
+    assert.equal((await eventsOf(p.env, 'T-2')).filter((event) => event.type === 'tests_reused').length, 1);
+    assert.equal(remoteTip(p.origin, PART_TWO), undefined);
+  });
+});
+
+test('a part on the workflow engine that moves with test_merged onto a base with one more change: its tests run once more, on the merge, though the iteration has a pass', TIMEOUT, async () => {
+  await testedOnWorkflow('builds-on-move-merged', { turns: [HELD_TURN, TEXT_TURN, TEXT_TURN], meanwhile: stays }, async (tested) => {
+    const { p } = tested;
+    await testedOnWorktree(tested);
+    const target = await preparedThenMerged(tested, LANDED);
+    assert.equal((await movedOnto(p, target)).state, 'ready_for_human_review');
+    assert.equal(await testsStarted(p), 2);
+    assert.deepEqual(await mergesOf(p), [{ ref: 'origin/main', commit: target, outcome: 'merged' }]);
+    const record = (await p.jobs.readTests('app', 'T-2', 1))!;
+    assert.deepEqual([record.outcome, record.merged_into, record.tree], ['passed', { ref: 'origin/main', commit: target, base: p.first }, rev(p.repo, `${PART_TWO}^{tree}`)]);
+    assert.match(record.output, /\npart one, as landed\nhello part two\n/u);
+  });
+});
+
+test('a part on the workflow engine whose last preparation put it onto a newer commit of part one: the move tests it on its worktree, and its next iteration has a review of its own', TIMEOUT, async () => {
+  const again = async (p: Parts): Promise<string> => {
+    const second = await p.prepare('part one, changed\n');
+    await setPartOne(p, 'ready_for_human_review', second);
+    return second;
+  };
+  await testedOnWorkflow('builds-on-move-newer', { turns: [HELD_TURN, TEXT_TURN, TEXT_TURN, TEXT_TURN], meanwhile: again }, async (tested) => {
+    const { p } = tested;
+    const land = async (at: Parts, files: Record<string, string>): Promise<string> => {
+      const merged = await squashOnOrigin(at, files);
+      await setPartOne(at, 'pushed', tested.target, { mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged' } });
+      return merged;
+    };
+    const target = await preparedThenMerged(tested, { 'part1.txt': 'part one, changed\n', 'landed.txt': 'landed\n' }, { land });
+    assert.equal((await movedOnto(p, target, 2)).state, 'ready_for_human_review');
+    // A merge of the reviewed tree, made on part one's older commit, would take that ticket's change back: the
+    // move's run was on the worktree, on the newer commit.
+    const first = (await p.jobs.readTests('app', 'T-2', 1))!;
+    assert.deepEqual([first.outcome, first.merged_into], ['passed', undefined]);
+    assert.match(first.output, new RegExp(`^HEAD [0-9a-f]{40} ${tested.target}\nTREE [0-9a-f]{40}\npart one, changed\nhello part two\n`, 'u'));
+    // The next iteration's change is made on that commit, so its own run is on the merge.
+    assert.deepEqual(await mergesOf(p), [{ ref: 'origin/main', commit: target, outcome: 'merged' }]);
+    assert.deepEqual((await p.jobs.readTests('app', 'T-2', 2))!.merged_into, { ref: 'origin/main', commit: target, base: tested.target });
+    // The first preparation's, the move's and the next iteration's; a review of each iteration.
+    assert.equal(await testsStarted(p), 3);
+    assert.equal((await codexLog(p.env)).length, 2);
+    assert.equal(git(p.repo, 'show', `${PART_TWO}:part1.txt`), 'part one, changed\n');
+  });
+});
+
+test('a part on the workflow engine whose workspace has no test command any more: the move stops it with needs_human and the reason', TIMEOUT, async () => {
+  await testedOnWorkflow('builds-on-move-untested', { turns: [HELD_TURN, TEXT_TURN, TEXT_TURN], meanwhile: stays }, async (tested) => {
+    const { p, served } = tested;
+    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+    await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo } } }, p.env.config);
+    await preparedThenMerged(tested, LANDED);
+    const stopped = await waitFor(served, 'T-2', 'needs_human', 1);
+    assert.match(stopped.error.message, /^The workspace has no test command, /u);
+    assert.equal((await stateChanges(p, 'T-2')).at(-1), 'ready_for_human_review → needs_human');
+    assert.equal((await p.jobs.read('app', 'T-2'))!.workflow_superseded, undefined);
+  });
+});
+
+// A preload of the sf processes that kills the runner of the open move once after each write of the checkpoint named, by its
+// name, its step and its child, until the job is preparing_mr: a file $HOME/cut-<that> for each.
+const cutMove = (writes: string[]): Promise<{ env: Record<string, string> }> => preload(`const cuts = ${JSON.stringify(writes)};
+for (const name of cuts) {
+  const write = WorkflowCheckpointStore.prototype[name];
+  WorkflowCheckpointStore.prototype[name] = async function (...args) {
+    const next = await write.apply(this, args);
+    const job = JSON.parse(readFileSync(this.jobDir + '/job.json', 'utf8'));
+    const detail = name === 'completeChild' ? args[1].stepId : name === 'recordContinuationEffect' ? args[1].kind : (await this.load()).position.stepId;
+    const mark = process.env.HOME + '/cut-' + name + '-' + detail;
+    if (job.ticket === 'T-2' && job.state === 'ready_for_human_review' && job.prepared_commit === null && !existsSync(mark)) {
+      writeFileSync(mark, '');
+      process.kill(process.pid, 'SIGKILL');
+    }
+    return next;
+  };
+}
+`);
+const cutsIn = async (p: Parts): Promise<string[]> => (await readdir(p.env.home)).filter((name) => name.startsWith('cut-')).map((name) => name.slice(4));
+
+test('a part on the workflow engine whose tests failure the user accepted and whose e2e command passed: a move killed after any write of its preparation\'s group carries both checks, its join completes, and neither command runs again', { timeout: 300_000 }, async () => {
+  const { env } = await cutMove(['completeAttempt', 'beginAttempt', 'beginJoin', 'completeChild', 'interruptAttempt', 'amend', 'stageDecision', 'applyDecision', 'recordContinuationEffect']);
+  const turns = [HELD_TURN, ...['two', 'three'].map((text) => ({ write: { 'README.md': `hello part two, round ${text}\n` } })), TEXT_TURN, TEXT_TURN];
+  await testedOnWorkflow('builds-on-move-carried', { turns, command: 'echo "tests: red"; exit 1', e2e: 'echo "e2e: green"', testMerged: false, extra: env, meanwhile: stays }, async (tested) => {
+    const { p } = tested;
+    await waitFor(tested.served, 'T-2', 'needs_human', 3);
+    assert.equal((await p.jobs.read('app', 'T-2'))!.error?.code, 'tests_failed');
+    const accepted = await runCli(p.env, ['accept', 'app', 'T-2']);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+    await waitFor(tested.served, 'T-2', 'ready_for_human_review', 3);
+    const started = async (): Promise<string[]> => (await eventsOf(p.env, 'T-2')).map((event) => event.type as string).filter((type) => ['tests_started', 'e2e_started'].includes(type));
+    const before = await started();
+    assert.deepEqual(before, ['tests_started', 'tests_started', 'tests_started', 'e2e_started']);
+    const target = await preparedThenMerged(tested, LANDED, { iteration: 3 });
+    const over = async (): Promise<boolean> => {
+      const job = (await p.jobs.read('app', 'T-2'))!;
+      return job.builds_on_commit === null || job.state === 'needs_human';
+    };
+    for (let cuts = 0; !(await over());) {
+      await until('the next cut, or the end of the move', async () => (await cutsIn(p)).length > cuts || (await over()), 60_000);
+      cuts = (await cutsIn(p)).length;
+      await tested.restart();
+    }
+    const job = await movedOnto(p, target, 3);
+    assert.deepEqual([job.state, job.error], ['ready_for_human_review', undefined]);
+    const cuts = await cutsIn(p);
+    for (const cut of [/^beginJoin-/u, /^completeChild-tests$/u, /^completeChild-e2e$/u, /^interruptAttempt-/u, /^recordContinuationEffect-job_write$/u]) {
+      assert.ok(cuts.some((name) => cut.test(name)), `${String(cut)} of ${cuts.join(', ')}`);
+    }
+    assert.deepEqual(await started(), before);
+    const record = async (check: string): Promise<{ outcome: string }> => JSON.parse(await readFile(join(p.jobs.dir('app', 'T-2'), `${check}-3.json`), 'utf8')) as { outcome: string };
+    assert.deepEqual([(await record('tests')).outcome, (await record('e2e')).outcome], ['accepted_failing', 'passed']);
+    const checkpoint = await checkpointIn(p.jobs.dir('app', 'T-2'));
+    const of = (step: string): string[] => Object.values(checkpoint.attempts).filter(({ stepId }) => stepId === step).map(({ disposition }) => disposition);
+    assert.deepEqual([of('tests').at(-1), of('e2e').at(-1), Object.values(checkpoint.attempts).some(({ disposition }) => disposition === 'active')], ['completed', 'completed', false]);
+    assert.deepEqual(Object.entries(checkpoint.continuations ?? {}).filter(([key]) => key.startsWith('command:clean:')).map(([, { continued_at: at }]) => at !== null), [true]);
+  });
+});
+
+test('the move of a part on the workflow engine is refused with invalid_state when its workflow has no step that runs Clean, and the part stays as it was', TIMEOUT, async () => {
+  await testedOnWorkflow('builds-on-move-no-clean', { meanwhile: stays }, async ({ p, served }) => {
+    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+    const runners = new Runners(p.jobs, runnerLauncher(processEnv(p.env)));
+    assert.equal(await runners.settled('app', 'T-2'), true);
+    // The frozen workflow with another handler behind the action of its Clean step, its checkpoint bound to it.
+    const dir = p.jobs.dir('app', 'T-2');
+    const { payload } = JSON.parse(await readFile(join(dir, SNAPSHOT_FILE), 'utf8')) as { payload: WorkflowSnapshotV1 };
+    (payload.workflow.bindings.actions as Record<string, { handler: string }>).clean!.handler = 'dashboard_screenshots';
+    const digest = workflowSnapshotDigest(payload);
+    const checkpoint = JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as Record<string, unknown>;
+    await writeFile(join(dir, SNAPSHOT_FILE), JSON.stringify({ digest, payload }));
+    await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify({ ...checkpoint, snapshot_digest: digest }));
+    await landed(LANDED)(p);
+    const before = await p.jobs.read('app', 'T-2');
+    await assert.rejects(runners.queue('app', 'T-2', { kind: 'move' }).then((id) => runners.reply('app', 'T-2', id)), {
+      code: 'invalid_state', message: 'The move onto the base needs a finished MR preparation and a step that runs Clean in the job\'s workflow.',
+    });
+    assert.deepEqual(await p.jobs.read('app', 'T-2'), before);
+  });
+});
+
+test('a handed-over part on the workflow engine: a move asked of it there is refused; the pass takes it back without a notification, waits when the fetch fails, and moves it and hands it over again at the next one', TIMEOUT, async () => {
+  const bin = await mkdtemp(join(temp, 'notify-bin-'));
+  await writeFile(join(bin, 'notify-send'), '#!/bin/sh\necho "$*" | tr "\\n" " " >> "$HOME/notified"\necho >> "$HOME/notified"\n', { mode: 0o755 });
+  const extra = { SF_HANDOFF: 'checkout', SF_DESKTOP_NOTIFY: 'on', PATH: `${bin}:${fakeBwrapBin}:${process.env.PATH}` };
+  await testedOnWorkflow('builds-on-move-workflow-handed', { turns: [HELD_TURN, TEXT_TURN, TEXT_TURN], extra, meanwhile: stays }, async ({ p, served }) => {
+    const notified = async (): Promise<string[]> => (await readFile(join(p.env.home, 'notified'), 'utf8').catch(() => '')).split('\n').filter((line) => line.includes('T-2'));
+    await waitFor(served, 'T-2', 'handed_over', 1);
+    await until('the notification of the first hand-over', async () => (await notified()).length === 1);
+    const target = await squashInClone(p, LANDED);
+    await setPartOne(p, 'pushed', p.first);
+
+    const handed = await p.jobs.read('app', 'T-2');
+    const runners = new Runners(p.jobs, runnerLauncher(processEnv(p.env)));
+    await assert.rejects(runners.queue('app', 'T-2', { kind: 'move' }).then((id) => runners.reply('app', 'T-2', id)), { code: 'invalid_state' });
+    assert.deepEqual(await p.jobs.read('app', 'T-2'), handed);
+
+    // Origin is away: taken back, and then nothing more.
+    await rename(p.origin, `${p.origin}.away`);
+    await sayMerged(p);
+    const waiting = (await p.jobs.read('app', 'T-2'))!;
+    assert.deepEqual([waiting.state, waiting.builds_on_commit, waiting.prepared_commit], ['ready_for_human_review', p.first, rev(p.repo, PART_TWO)]);
+    assert.equal(git(waiting.worktree!, 'branch', '--show-current').trim(), PART_TWO);
+    assert.equal((await stateChanges(p, 'T-2')).at(-1), 'handed_over → ready_for_human_review');
+
+    // The next pass, of another ticket's merge.
+    await rename(`${p.origin}.away`, p.origin);
+    await p.jobs.write(partOneJob('pushed', p.first, { ticket: 'T-9', branch: 'T-9-x' }));
+    await sayMerged(p, 'T-9');
+    await waitFor(served, 'T-2', 'handed_over', 1);
+    const job = (await p.jobs.read('app', 'T-2'))!;
+    assert.deepEqual([job.builds_on_commit, job.target_commit, job.handover?.base, job.workflow_superseded], [null, target, target, undefined]);
+    assert.equal(rev(p.repo, 'HEAD'), target);
+    assert.equal(git(p.repo, 'branch', '--show-current').trim(), PART_TWO);
+    assert.deepEqual((await stateChanges(p, 'T-2')).slice(-3), ['handed_over → ready_for_human_review', 'ready_for_human_review → preparing_mr', 'preparing_mr → handed_over']);
+    // The two hand-overs alone told the user.
+    await until('the notification of the second hand-over', async () => (await notified()).length === 2);
+    assert.deepEqual((await notified()).map((line) => /T-2: (in your checkout|ready to submit)/u.exec(line)?.[1]), ['in your checkout', 'ready to submit']);
   });
 });
 

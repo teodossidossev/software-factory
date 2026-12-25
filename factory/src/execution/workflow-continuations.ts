@@ -13,7 +13,7 @@ import { existsSync } from 'node:fs';
 import { jobEngine } from './workflow-dispatch.js';
 import { place } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
-import { closeCursor, messageEntry, retireSource, settleAnsweredSay, withdrawStaged } from './workflow-command.js';
+import { applyMove, closeCursor, messageEntry, partMove, retireSource, settleAnsweredSay, withdrawStaged } from './workflow-command.js';
 import { handedSays, heldSay, owedSays, requeueSay, retireSay, type RunnerRequest, sayDelivered, sayScope } from '../runner.js';
 import { atOriginalStop, repairEffects, settleDecisionJournals, settleJournal } from './continuation-effects.js';
 import { journalDone } from './continuation-journal.js';
@@ -47,8 +47,10 @@ export async function attemptProved(jobDir: string, checkpoint: WorkflowCheckpoi
 // as its destination_attempt; inert once recorded. While its decision is staged, what its stop left
 // running is closed first: a message's entry (workflow-command.ts) proves its request and its source
 // again (retireSource); a new round (Retry review, a rerun_review answer) and a settlement leave a round
-// that may still be open (settleActive, then closeCursor; inert at a completed attempt). Only in the
-// runner, as the lock's owner.
+// that may still be open (settleActive, then closeCursor; inert at a completed attempt). A part's move
+// (partMove) is applied with the finished delivery's results gone (applyMove), and its attempt of Clean
+// gets the start of that step's last one, since the simplification that ran after it still stands. Only in
+// the runner, as the lock's owner.
 export async function applyContinuation(ports: WorkflowPorts, job: Job, key: string): Promise<void> {
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
   const record = checkpoint?.continuations?.[key];
@@ -63,6 +65,8 @@ export async function applyContinuation(ports: WorkflowPorts, job: Job, key: str
   } else if (staged && (record.action === 'rerun_review' || record.action === 'settle_findings')) {
     await settleActive(ports.store.jobs, job, store, workflow);
     await closeCursor(store);
+  } else if (staged && partMove(record)) {
+    await applyMove(store, workflow);
   }
   let current = applied ? checkpoint : await store.applyDecision(key);
   const decision = record.decision;
@@ -70,7 +74,8 @@ export async function applyContinuation(ports: WorkflowPorts, job: Job, key: str
     return;
   }
   const at = new Date().toISOString();
-  current = current.position.attempt === null ? await store.beginAttempt(positionOf(current), at, usageKeysOf(workflow, decision.to)) : current;
+  const since = partMove(record) ? Object.values(current.attempts).findLast(({ stepId }) => stepId === decision.to)?.startedAt : undefined;
+  current = current.position.attempt === null ? await store.beginAttempt(positionOf(current), since ?? at, usageKeysOf(workflow, decision.to)) : current;
   const node = place(workflow.flow).find((placed) => placed.node.id === decision.to)?.node;
   // A parallel destination's join, begun with it; completed here when a cut came between the two.
   if (node !== undefined && isGroup(node) && node.kind === 'parallel' && current.joins?.[current.position.attempt!] === undefined) {
@@ -235,12 +240,15 @@ export async function ownedRequest(jobDir: string, requestId: string | undefined
 // classic command: the runner's), outside the operation lock, which the handler takes itself.
 export type ReplayContinuation = (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => Promise<unknown>;
 
-// The native command a continuation re-issues (Retry review by its key, a Say, or the quick fix it is,
-// with its own held message and the accepted risk that message reopens, if any); none for an answer's
-// own, which resumeDecisions carries on.
+// The native command a continuation re-issues (Retry review by its key, a part's move by its record, a Say,
+// or the quick fix it is, with its own held message and the accepted risk that message reopens, if any);
+// none for an answer's own, which resumeDecisions carries on.
 function replayRequest(key: string, record: ContinuationRecord, held: Awaited<ReturnType<typeof heldSay>>): Exclude<RunnerRequest, { kind: 'turn' }> | undefined {
   if (reviewsAgain(key)) {
     return { kind: 'review' };
+  }
+  if (partMove(record)) {
+    return { kind: 'move' };
   }
   if (record.action === 'say') {
     return held === undefined ? undefined : { kind: held.kind, message: held.message, ...(held.reopens !== undefined ? { reopens: held.reopens } : {}) };

@@ -41,7 +41,7 @@ import { TestStep } from './test-step.js';
 import { E2eStep } from './e2e-step.js';
 import { DashboardScreenshotsStep } from './dashboard-screenshots-step.js';
 import { capturedSince, DASHBOARD_SCREENSHOTS_MISSING, missingMessage, screenshotsReady } from '../dashboard-screenshots.js';
-import { continueCommandChecks, FLOOR_UNMET, interruptedChecks, staleCheck } from './workflow-command-adapters.js';
+import { continueCommandChecks, FLOOR_UNMET, interruptedChecks, preparationStale, staleCheck } from './workflow-command-adapters.js';
 import { checkSavedCommit, commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, type PushDelivery, pushOutcome, type PushRequest, recordedContinue, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
 import { checkLandingFence, landingStore, scrubText } from './auto-land.js';
 import { landsRecovered, recoversOnWorkflow, takeUpLanding } from './workflow-landing-recovery.js';
@@ -55,7 +55,9 @@ import { e2eRetryPin } from './e2e-baseline.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { checkpointStore, pinClassic, pinGuardFix } from './workflow-dispatch-recovery.js';
+import { checkpointStore, pinGuardFix } from './workflow-dispatch-recovery.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
+import { moveGoesOn } from './workflow-command.js';
 import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
 import { settledBeforeStop } from './workflow-budget.js';
 import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
@@ -529,10 +531,14 @@ export class MrPart {
     }
   }
 
-  // The move in the runner, once the ticket the part builds on is merged: its one prepared commit
-  // replayed onto origin/<base> (`git rebase -q --onto <target> <base commit>`), without a new MR
-  // text turn and without a new review. The checks, the fetch and, for a part in ready_for_human_review,
-  // the branch in the user's checkout come first and change nothing; a part in handed_over is then
+  // The move in the runner, once the ticket the part builds on is merged. The checks, the fetch and, for a part in
+  // ready_for_human_review, the branch in the user's checkout come first and change nothing. On the workflow engine it is a
+  // continuation (workflow-command.ts's movePart), whose decision back to Clean is applied by the first change, the job without
+  // its prepared commit; then MR preparation runs again on origin/<base> (prepareMr's move). While the job names that commit,
+  // its branch is held to the design proof, on the attempts' records once the decision dropped the results
+  // (moveGoesOn). On the classic engine the one prepared
+  // commit is replayed onto origin/<base> (`git rebase -q --onto <target> <base commit>`), without a new MR
+  // text turn and without a new review: a part in handed_over is
   // taken back from the checkout as Take it back does (HandoverPart.takenBack), only while the
   // checkout is as the factory left it. Then the job is preparing_mr (move) without its prepared
   // commit; a clean rebase runs the workspace's test command on the moved worktree (the test step),
@@ -548,6 +554,8 @@ export class MrPart {
       // stored: the job before the take back; the checkout holds a handed-over part's branch until then.
       const stored = job;
       const handedOver = stored.state === 'handed_over';
+      const onWorkflow = runEngine(this.#settings.engine ?? jobEngine, stored) === 'workflow';
+      const goesOn = onWorkflow && (await moveGoesOn(this.#workflowPorts(), stored));
       if (!handedOver && (stored.worktree === null || !(await exists(stored.worktree)))) {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf reset the ticket and start again.`);
       }
@@ -556,12 +564,14 @@ export class MrPart {
           // No move while the user's checkout holds the branch.
           await checkBranchFree(workspace.workCheckout, stored.worktree!, stored.branch, ticket);
         }
-        await checkBranchCommit(this.#store.jobs, stored, workspace.workCheckout); // nor of a branch edited since its design proof
+        if (!onWorkflow || stored.prepared_commit !== null) await checkBranchCommit(this.#store.jobs, stored, workspace.workCheckout, goesOn); // nor of a branch edited since its design proof
         return resolveTarget(workspace.workCheckout, targetBranch(stored));
       });
-      // The move's runner guards are behind it: its run is the classic engine's from here, before its
-      // first change (the take back from the user's checkout, or its state change).
-      job = await pinClassic({ store: this.#store, locks: this.#locks, settings: this.#settings }, stored, 'move');
+      if (onWorkflow) {
+        const moving = { ...stored, prepared_commit: null };
+        await (stored.prepared_commit === null ? undefined : this.#store.jobs.write(moving)); // the first change: the decision applied, Clean's attempt begun, before Clean compares its position
+        return this.prepareMr(moving, [], { move: true });
+      }
       job = handedOver ? await this.#peers.handover.takenBack(job, workspace, 'The move onto the base') : job;
       const cwd = job.worktree!;
       // from: ready_for_human_review, handed_over (checkMove)
@@ -630,7 +640,7 @@ export class MrPart {
     // A workflow claim's Clean runs as its guarded builtin (runLiveBuiltin); a refusal stops the job at its own stop.
     const guarded = await runLiveBuiltin(this.#workflowPorts(), job, 'clean', { clean: (current, paths, given) => prepareWorkflowClean(this.cleanDeps(), current, paths, { ...options, ...given }) }, { sensitive, ...(options.retry === true ? { retry: true } : {}) });
     if (guarded.kind === 'refused') {
-      // from: awaiting_review, needs_human (checkPrepareMr, checkRetryMr)
+      // from: awaiting_review, needs_human (checkPrepareMr, checkRetryMr), ready_for_human_review (moveInRunner)
       const next = await this.#store.transition(job, 'needs_human', 'fix', await builtinStop(this.#workflowPorts(), job, guarded), undefined, { by: 'rule' });
       return { state: next.state, iteration: next.iteration, branch: next.branch };
     }
@@ -644,7 +654,7 @@ export class MrPart {
       return { state: fixing.state, iteration: fixing.iteration, branch: fixing.branch };
     }
     if (clean.kind === 'stop') {
-      // from: awaiting_review, needs_human (checkPrepareMr, checkRetryMr)
+      // from: awaiting_review, needs_human (checkPrepareMr, checkRetryMr), ready_for_human_review (moveInRunner)
       const next = await this.#store.transition(job, 'needs_human', 'fix', { code: clean.code, message: clean.message }, undefined, { by: 'rule', ...(clean.guarded === null ? {} : { workspace: { ...clean.workspace, guard: clean.guarded } }) });
       return { state: next.state, iteration: next.iteration, branch: next.branch };
     }
@@ -660,15 +670,19 @@ export class MrPart {
     const attempt = attempts + 1;
     // A part records the prepared commit its change now sits on, null once it is on its base.
     const onPart = job.builds_on !== null ? { builds_on_commit: target.onPart ? target.commit : null } : {};
-    // from: awaiting_review, or needs_human: the retry and Accept or Skip (checkPrepareMr, checkAcceptGate), the Retry (checkRetryMr)
+    const offPart = sitsOnPart(job) && !target.onPart; // off the other ticket's commit: a pass of the tests there does not count here (preparationStale)
     // A workflow job's gate (workflow-dispatch-steps.ts): Clean settled, MR preparation's children begun; given the target Clean selected, saved below.
-    const gated = await this.#settings.steps?.gate(job, 'prepare', { status: 'pass', target: target.commit }, { expect: ['tests', 'e2e', 'mr_text'] });
+    const gated = await this.#settings.steps?.gate(job, 'prepare', { status: 'pass', target: target.commit, offPart }, { expect: ['tests', 'e2e', 'mr_text'] });
     if (gated?.go === false) {
       const stopped = await this.#store.job(workspaceName, ticket);
       return { state: stopped.state, iteration: stopped.iteration, branch: stopped.branch };
     }
     await planLaunch(job, 'mr_prep', attempt, gated?.fresh ?? null); // in a continuation's journal, staged before its state change
-    const next = await this.#peers.start.syncTask(workspace, await this.#store.transition({ ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart }, 'preparing_mr', 'prepare_mr', undefined, undefined, { ...options.note, by: options.retry === true ? { command: 'retry', actor: 'unknown' } : onAccepted !== undefined ? { command: 'accept', actor: 'user' } : options.note?.by ?? 'rule' }));
+    const entering: Job = { ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart };
+    // from: ready_for_human_review (moveInRunner)
+    const next = await this.#peers.start.syncTask(workspace, options.move === true ? await this.#store.transition(entering, 'preparing_mr', 'move')
+      // from: awaiting_review, or needs_human: the retry and Accept or Skip (checkPrepareMr, checkAcceptGate), the Retry (checkRetryMr)
+      : await this.#store.transition(entering, 'preparing_mr', 'prepare_mr', undefined, undefined, { ...options.note, by: options.retry === true ? { command: 'retry', actor: 'unknown' } : onAccepted !== undefined ? { command: 'accept', actor: 'user' } : options.note?.by ?? 'rule' }));
     // A stop of the test, e2e or capture step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
     const previousError = afterTextTurn && ![...TEST_CODES, ...E2E_CODES, 'last_review_failed', DASHBOARD_SCREENSHOTS_MISSING, FLOOR_UNMET].includes(job.error?.code ?? '') ? job.error?.message : undefined;
     const turn: MrTurn = { targetRef: target.ref, targetCommit: target.commit, attempt, previousError };
@@ -679,7 +693,7 @@ export class MrPart {
     // A workflow Retry's check runs again, fresh (the gate's fresh: its record not taken as settled, no earlier pass taken over).
     // In a continuation's journal the launch mr_prep, bound to its destination or this attempt and a Retry's check.
     await journaledLaunch(next, 'mr_prep', attempt, gated?.fresh ?? null, () => continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, {
-      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), stale: staleCheck(this.#store.jobs, this.#settings.engine), recovered: recoversOnWorkflow(this.#workflowPorts(), next), // admit: each command launch's budget admission; stale: a pass on an older merge runs again; recovered: the tests run fresh
+      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => launchOrStop({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, 'mr_text', () => this.#mrText.launch(shown, from, turn))), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}), admit: (shown, handler) => admittedLaunch({ store: this.#store, locks: this.#locks, settings: this.#settings }, shown, handler), stale: preparationStale(this.#store.jobs, this.#settings.engine, offPart), recovered: recoversOnWorkflow(this.#workflowPorts(), next), // admit: each command launch's budget admission; stale: a pass on an older merge, or on the commit a part leaves, runs again; recovered: the tests run fresh
       // The quality floor's Retry runs its tests on the job's worktree, never on the merge with the target.
       ...(gated?.onWorktree === true ? { onWorktree: true } : {}),
     }));

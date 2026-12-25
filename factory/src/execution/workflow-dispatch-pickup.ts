@@ -2,7 +2,10 @@
 // before the classic handling, and workflowReplay, whether a running job with no runner goes to a
 // runner that replays its checkpoint. The runner's own pickup is WorkflowRecovery.recover
 // (src/execution/workflow-dispatch-recovery.ts); where it goes on after a Retry at a failed step of MR
-// preparation is put back here (putPreparationBack).
+// preparation is put back here (putPreparationBack), and here a preparation whose workspace has no test
+// command any more stops (stoppedUntested).
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { checkBranchFree } from '../handoff.js';
 import { type Job, now } from '../jobs.js';
@@ -310,6 +313,35 @@ export function atPreparationStop(job: Job): boolean {
 // is unavailable, never met). Its message tells it from a run that could not happen, whatever a Retry
 // cut before its state change has written since: the job keeps the stop until then.
 export const NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
+
+// That stop as a recovery publishes it, whose runner ended between the gate's settlement of the tests and the stop's
+// publication: the decision's source is a join whose tests child ended at needs_human with no result bound,
+// which only a workspace without the command leaves. Undefined at any other decision.
+export function recoveredUntestedStop(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1 | undefined, source: string | null): { code: string; message: string } | undefined {
+  const tests = source === null ? undefined : checkpoint?.joins?.[source]?.completions.find(({ result }) => stepHandler(workflow, result.stepId) === 'tests')?.result;
+  return tests?.status === 'needs_human' && checkpoint!.attempts[tests.attempt]?.resultRef === undefined ? { code: 'tests_unavailable', message: NO_TEST_COMMAND } : undefined;
+}
+
+// A pickup of MR preparation (its group's attempt) whose tests child is still open in a workspace that has no test
+// command any more: the preparation's replay would skip the run and never end the join, so the tests settle as
+// Clean's gate settles them, and the job stops there; whether it did. The iteration's pass, when it has one, did not
+// settle this child (it was measured before a part's move, say, or its proof was never bound), and the stop's Retry
+// cannot tell: its record is removed first, so that the Retry runs the tests. A workspace that cannot be read is left
+// to the replay. Only under the operation lock, in the runner.
+export async function stoppedUntested(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, group: string): Promise<boolean> {
+  const { plan, childAttempts } = checkpoint.joins![group]!;
+  const open = plan.childIds.some((id) => stepHandler(workflow, id) === 'tests' && checkpoint.attempts[childAttempts[id]!]?.disposition !== 'completed');
+  const workspace = open ? await ports.settings.resolve?.(job.workspace).catch(() => undefined) : undefined;
+  if (workspace === undefined || workspace.testCommand !== undefined || ports.settings.steps === undefined) {
+    return false;
+  }
+  const { jobs } = ports.store;
+  if ((await jobs.readTests(job.workspace, job.ticket, job.iteration))?.outcome === 'passed') {
+    await rm(join(jobs.dir(job.workspace, job.ticket), `tests-${job.iteration}.json`), { force: true });
+  }
+  await ports.settings.steps.gate(job, 'tests', { status: 'needs_human', unpublished: true }, { classic: { code: 'tests_unavailable', message: NO_TEST_COMMAND } });
+  return true;
+}
 
 // The handler of the step such a stop's Retry runs again once the preparation had begun, whatever step
 // the position stands at; any other stop's runs the step at the position, and at a delivery step the

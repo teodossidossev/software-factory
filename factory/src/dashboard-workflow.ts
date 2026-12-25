@@ -23,7 +23,8 @@
 //
 // The flow goes out flat: every node in depth-first child order (the flow's own group first), each
 // with its parent's ID, and a condition as words, so the page's types (web/types.d.ts) stay
-// finite for their check against these.
+// finite for their check against these. The capture of the factory's own dashboard is left out where
+// it cannot run (withoutCapture).
 import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting, stateDir } from './config.js';
 import { choicesOf, engineOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
@@ -41,7 +42,7 @@ import {
 import { readRoles, type RoleSkills, rolesOf } from './skill-roles.js';
 import { skillMembers } from './skills.js';
 import { settingsLabel, SHARED_FILE } from './workflow-source.js';
-import type { WorkspaceEngine } from './workspace-engine.js';
+import { screenshotsApply, type WorkspaceEngine } from './workspace-engine.js';
 
 // A group: its kind, a parallel group's join rule (null for a sequential one) and the group it is
 // in (null for the flow's own).
@@ -672,6 +673,19 @@ const settingsFileOf = (loaded: LoadedWorkflow, setIn = loaded.setIn) => (path: 
   return label === undefined ? null : label === loaded.shared ? 'shared' : label === loaded.overlay ? 'overlay' : null;
 };
 
+// The capture of the factory's own dashboard, a step known by its action's handler: it can run only in
+// the workspace screenshotsApply names. withoutCapture: the workflow without its steps and actions, for
+// what goes by no path; a step's path in the files counts every step, so the nodes lose it only after
+// nodesOf (isCapture).
+const CAPTURE = 'dashboard_screenshots';
+const isCapture = (node: WorkflowViewNode): boolean => node.type === 'step' && node.action_handler === CAPTURE;
+function withoutCapture(workflow: Template): Template {
+  const kept = (node: Node): boolean => isGroup(node) || launchOf(workflow, node).action?.handler !== CAPTURE;
+  const pruned = <T extends Node>(node: T): T => (isGroup(node) ? { ...node, children: node.children.filter(kept).map(pruned) } : node);
+  const actions = Object.fromEntries(Object.entries(workflow.bindings.actions ?? {}).filter(([, action]) => action.handler !== CAPTURE));
+  return { ...workflow, flow: pruned(workflow.flow), bindings: { ...workflow.bindings, actions } };
+}
+
 // The file the page's form changes, the workspace's own or the shared settings file (SHARED_FILE), and
 // the layers under it.
 const changedIn = (workspace: string): { changed: WorkflowViewFile; below: readonly Layer[] } => (workspace === SHARED_FILE ? { changed: 'shared', below: ['template'] } : { changed: 'overlay', below: ['template', 'shared'] });
@@ -688,20 +702,25 @@ const changedIn = (workspace: string): { changed: WorkflowViewFile; below: reado
 // answer the same projection. entry: undefined with SHARED_FILE as the workspace. sharedSkills: the
 // shared settings file's list for the planner, which is ChatGPT's whether or not that file takes part in
 // the workspace; undefined without one, and with SHARED_FILE, whose loaded workflow has it (planningOf).
+// Where the capture of the factory's dashboard cannot run, SHARED_FILE included, the nodes, the YAML,
+// its lines and the settings have nothing of its step (withoutCapture).
 export function projectWorkflowView(
   workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry | undefined, config: WorkflowViewConfig, roles: RoleSkills = rolesOf(undefined), sharedSkills?: readonly string[],
 ): WorkflowViewProjection {
   const { workflow } = loaded;
+  const captures = screenshotsApply({ name: workspace, ...(entry?.product === undefined ? {} : { product: entry.product }) });
+  const drawn = captures ? workflow : withoutCapture(workflow);
   const { changed, below } = changedIn(workspace);
   const layers = loaded.layers();
   const templateLayer = layers.find((layer) => layer.layer === 'template');
   const jobLimits = jobLimitsOf(loaded, config);
   const edges = transitionsOf(workflow, jobLimits);
   const shownLimits = limitsOf(workflow.limits);
-  const yaml = stringify(definition(workflow, edges, shownLimits), { indent: 2, lineWidth: 0 });
+  const yaml = stringify(definition(drawn, edges, shownLimits), { indent: 2, lineWidth: 0 });
   const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), roles };
   const valuesOf = (of: Projected): Pick<WorkflowViewProjection, 'nodes' | 'planning'> => ({
-    planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, roles, sharedSkills), nodes: nodesOf(of.workflow.flow, ['flow'], null, of),
+    planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, roles, sharedSkills),
+    nodes: nodesOf(of.workflow.flow, ['flow'], null, of).filter((node) => captures || !isCapture(node)),
   });
   const values = valuesOf(projected);
   const under = layers.findLast(({ layer }) => below.includes(layer));
@@ -711,7 +730,7 @@ export function projectWorkflowView(
   );
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined,
-    ...values, transitions: edges, limits: shownLimits, job_limits: jobLimits, settings: settingsOf(workflow, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
+    ...values, transitions: edges, limits: shownLimits, job_limits: jobLimits, settings: settingsOf(drawn, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }
 

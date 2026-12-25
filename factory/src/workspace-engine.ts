@@ -31,7 +31,7 @@ import { stateDir } from './config.js';
 import { FactoryError } from './errors.js';
 import { type Job, type JobState, JobStore } from './jobs.js';
 import { withLock } from './pid-lock.js';
-import { configDir, loadRegistry, type Registry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { configDir, loadRegistry, type Registry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN, type Workspace } from './registry.js';
 import type { ReviewResult } from './review-results.js';
 // Read only inside functions: task-file.ts imports this module too.
 import { TICKET_PATTERN } from './task-file.js';
@@ -43,6 +43,13 @@ export const WORKSPACE_ENGINES_DIR = 'workspace-engines';
 export const WORKSPACE_ENGINES_LOCK = 'workspace-engines.lock';
 // The workspace that switches first (ADR 0006).
 export const FACTORY_WORKSPACE = 'software-factory';
+
+// Whether a workspace's dashboard changes carry screenshots: the factory's own, unless it is
+// registered as a product.
+export function screenshotsApply(workspace: Pick<Workspace, 'name' | 'product'>): boolean {
+  return workspace.name === FACTORY_WORKSPACE && workspace.product !== true;
+}
+
 // The states a canary's job must have reached.
 export const CANARY_STATES: readonly JobState[] = ['ready_for_human_review', 'handed_over', 'pushed'];
 export const MIN_CANARIES = 2;

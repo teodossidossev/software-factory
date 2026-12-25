@@ -186,8 +186,9 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
   ]);
 });
 
-test('classic: the Workflow page draws the dashboard screenshots after the checks and before the MR text, a builtin step under its fact', async () => {
-  const projection = projectWorkflowView('demo', await loadWorkflow('demo', await settings()), ENTRY, VIEW_CONFIG);
+test('classic: the Workflow page draws the dashboard screenshots after the checks and before the MR text, a builtin step under its fact, in the factory\'s own workspace alone', async () => {
+  const own = await loadWorkflow('software-factory', await settings());
+  const projection = projectWorkflowView('software-factory', own, ENTRY, VIEW_CONFIG);
   const delivery = projection.nodes.filter((node) => node.parent === 'delivery').map((node) => node.id);
   assert.deepEqual(delivery, ['mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'design_review']);
   const design = projection.nodes.find((node) => node.id === 'design_review');
@@ -203,6 +204,54 @@ test('classic: the Workflow page draws the dashboard screenshots after the check
   const mrText = projection.nodes.find((node) => node.id === 'mr_text');
   assert.ok(mrText !== undefined && mrText.type === 'step');
   assert.deepEqual(mrText.session, { resume: 'implement' });
+  assert.ok(projection.settings.some(({ name }) => name === 'SF_DASHBOARD_CHROME'));
+
+  // Where the capture cannot run, the answer is the same without the step: in another workspace, and in
+  // the factory's own when it is registered as a product.
+  const product = projectWorkflowView('software-factory', own, { ...ENTRY, product: true }, VIEW_CONFIG);
+  const demo = projectWorkflowView('demo', await loadWorkflow('demo', await settings()), ENTRY, VIEW_CONFIG);
+  for (const view of [product, demo]) {
+    assert.deepEqual(view.nodes, projection.nodes.filter((node) => node.id !== 'dashboard_screenshots'), view.workspace);
+    assert.deepEqual(view.nodes.filter((node) => node.parent === 'delivery').map((node) => node.id), ['mr_prep', 'mr_text', 'last_review', 'evidence', 'design_review'], view.workspace);
+    assert.ok(!view.yaml.includes('dashboard_screenshots'), view.workspace);
+    assert.deepEqual(Object.keys(view.lines), Object.keys(projection.lines).filter((id) => id !== 'dashboard_screenshots'), view.workspace);
+    assert.deepEqual(view.settings, projection.settings.filter(({ name }) => name !== 'SF_DASHBOARD_CHROME'), view.workspace);
+  }
+  const { nodes: _nodes, yaml, lines: _lines, settings: _settings, ...rest } = projection;
+  const { nodes: _productNodes, yaml: productYaml, lines: _productLines, settings: _productSettings, ...productRest } = product;
+  assert.deepEqual(productRest, rest);
+  // The YAML loses the step's own lines in the flow and its action's among the bindings, no other.
+  const text = yaml.split('\n');
+  const { start, end } = projection.lines.dashboard_screenshots!;
+  const binding = text.indexOf('    dashboard_screenshots:');
+  assert.deepEqual(text.slice(binding, binding + 3).map((line) => line.trim()), ['dashboard_screenshots:', 'executor: builtin', 'handler: dashboard_screenshots']);
+  assert.equal(productYaml, text.filter((_line, index) => !(index >= start - 1 && index < end) && !(index >= binding && index < binding + 3)).join('\n'));
+
+  // The step is known by its action's handler, whatever the two are called; a setting that another
+  // action reads as well stays.
+  const { workflow } = own;
+  const { dashboard_screenshots: capture, ...actions } = workflow.bindings.actions!;
+  const renamed = structuredClone(workflow.flow) as Group;
+  const placed = (renamed.children.find((node) => node.id === 'delivery') as Group).children[1] as Step;
+  placed.id = 'pictures';
+  placed.action = 'shoot';
+  const reading = { ...workflow, flow: renamed, bindings: { ...workflow.bindings, actions: { ...actions, shoot: capture!, evidence: { ...actions.evidence!, settings: { chrome: 'SF_DASHBOARD_CHROME' } } } } } as Template;
+  const elsewhere = projectWorkflowView('demo', { workflow: reading, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG);
+  assert.ok(!elsewhere.nodes.some((node) => node.id === 'pictures') && !Object.hasOwn(elsewhere.lines, 'pictures') && !/pictures|shoot|dashboard_screenshots/.test(elsewhere.yaml));
+  assert.ok(elsewhere.settings.some(({ name }) => name === 'SF_DASHBOARD_CHROME'));
+
+  // The steps behind it keep their places in the files: a value still names the one that sets it, and
+  // its choice what the file under that one gives.
+  const mrModel = async (root: string) => {
+    const view = projectWorkflowView('demo', await loadWorkflow('demo', root), ENTRY, VIEW_CONFIG);
+    const shown = view.nodes.find((node) => node.id === 'mr_text');
+    assert.ok(shown?.type === 'step');
+    const { own: stated, below } = view.choices!['steps.mr_text.model']!;
+    return [shown.model, shown.model_in, stated, below];
+  };
+  const file = (base: string, model: string): string => `schema_version: 1\nextends: ${base}\nsteps:\n  mr_text: {model: ${model}}\n`;
+  assert.deepEqual(await mrModel(await settings(file('classic', 'opus'))), ['opus', 'overlay', true, { value: null, from: 'default', setting: 'SF_MODEL' }]);
+  assert.deepEqual(await mrModel(await sharing(file('classic', 'sonnet'), file('shared', 'opus'))), ['opus', 'overlay', true, { value: 'sonnet', from: 'shared', setting: null }]);
 });
 
 test('classic: executors, actions with their settings by source name, commands, null limits and the capped transitions', async () => {

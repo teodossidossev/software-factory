@@ -203,13 +203,14 @@ async function openWorkflow(selection: unknown = appSelection(), codex?: CodexDe
 const withoutCommands = (selection: Awaited<ReturnType<typeof classic>>): Awaited<ReturnType<typeof classic>> =>
   ({ ...selection, transitions: selection.transitions.filter((edge) => edge.when?.includes('command_') !== true) });
 
-// The classic projection of a registry (app with two revision rounds, web without), with
-// SF_MODEL and SF_MAX_ITERATIONS set in the environment, and env's settings beside them; overlay:
-// the lines of the workspace's workflow file after its first two, no file without them.
+// The classic projection of a registry (app with two revision rounds, web and the factory's own
+// workspace, software-factory, without), with SF_MODEL and SF_MAX_ITERATIONS set in the environment,
+// and env's settings beside them; overlay: the lines of the workspace's workflow file after its first
+// two, no file without them.
 async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: string[] = []) {
   const config = await mkdtemp(join(tmpdir(), 'sf-workflow-view-'));
   try {
-    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } }, web: { read_checkout: '/srv/web' } } }, config);
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } }, web: { read_checkout: '/srv/web' }, 'software-factory': { read_checkout: '/srv/software-factory' } } }, config);
     if (overlay.length > 0) {
       await mkdir(join(config, 'workflows'));
       await writeFile(join(config, 'workflows', `${workspace}.yaml`), ['schema_version: 1', 'extends: classic', ...overlay, ''].join('\n'));
@@ -270,7 +271,7 @@ test('workflow client: #workflow and Settings\' Open the Workflow open the page 
 });
 
 test('workflow client (SF-435): an older projection without action_settings draws the rail, Implement with its executor\'s default model, and opens each step\'s details on that fallback', async () => {
-  const selection = await classic();
+  const selection = await classic('software-factory');
   const older = { ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' ? Object.fromEntries(Object.entries(node).filter(([key]) => key !== 'action_settings' && key !== 'launch_settings')) : node)) };
   assert.ok(older.nodes.every((node) => !Object.hasOwn(node, 'action_settings') && !Object.hasOwn(node, 'launch_settings')));
   const page = await openWorkflow(older);
@@ -287,7 +288,7 @@ test('workflow client (SF-435): an older projection without action_settings draw
 test('workflow client (SF-435): the dashboard screenshots\' browser shows only whether SF_DASHBOARD_CHROME is set and where: set from the environment with a path, not set by default when missing or empty; the path itself never in the projection nor on the page', async () => {
   const sentinel = '/opt/sentinel-browser-4f1c/chrome';
   const browser = async (env: NodeJS.ProcessEnv) => {
-    const selection = await classic('app', env);
+    const selection = await classic('software-factory', env);
     const page = await openWorkflow(selection);
     stepButton(page, 'dashboard_screenshots').click();
     return { row: settingRows(page).Browser, projection: JSON.stringify(selection), page: shownText(root(page)) };
@@ -332,9 +333,9 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual(root(page).querySelectorAll('.wp-dim'), []);
   // The job in the effective order: Fix under Implement, delivery flattened, the parallel groups one row of cards each.
   const job = rowsOf(page, 'The job');
-  assert.deepEqual(job.map((row) => row.dataset.wfrow), ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'design_review', 'last_review_triage', 'commit', 'handover']);
+  assert.deepEqual(job.map((row) => row.dataset.wfrow), ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep', 'mr_text', 'last_review', 'evidence', 'design_review', 'last_review_triage', 'commit', 'handover']);
   assert.deepEqual(job.map((row) => row.querySelector('.wp-name')!.textContent), [
-    'Implement', 'Reviews', 'Review stop', 'Clean', 'Simplify', 'Tests and end-to-end', 'Dashboard screenshots', 'Merge request text', 'Last review', 'Evidence check', 'Design review', 'Last review triage', 'Commit', 'Hand-over',
+    'Implement', 'Reviews', 'Review stop', 'Clean', 'Simplify', 'Tests and end-to-end', 'Merge request text', 'Last review', 'Evidence check', 'Design review', 'Last review triage', 'Commit', 'Hand-over',
   ]);
   // The Design review, the one step the template leaves off: dimmed, said in words, Claude's.
   assert.deepEqual(job.filter((row) => row.classList.contains('wp-off')).map((row) => row.dataset.wfrow), ['design_review']);
@@ -370,7 +371,6 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   const cards = (id: string) => rowOf(page, id).querySelectorAll('.wp-card').map((card) => [card.querySelector('.wp-cardname')!.textContent, card.querySelector('.wp-carddoes')!.textContent]);
   assert.deepEqual(cards('review_round'), [['Claude review', 'Spec and the repository\'s standards.'], ['Codex gate', 'An independent check by the other vendor.']]);
   assert.deepEqual(cards('mr_prep').map(([name]) => name), ['Tests', 'End-to-end']);
-  assert.equal(rowOf(page, 'dashboard_screenshots').querySelector('.wp-when')!.textContent, 'for changes to the factory\'s dashboard');
   assert.equal(rowOf(page, 'review_round').querySelector('.wp-does')!.textContent, 'Two vendors review the same change at once. Both must pass.');
   assert.equal(rowOf(page, 'mr_prep').querySelector('.wp-does')!.textContent, 'The configured checks run at once on the finished change. Both must pass.');
   // The purposes and timings keyed by ID.
@@ -382,7 +382,7 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual([rowOf(page, 'handover').querySelector('.wp-when')!.textContent, rowOf(page, 'handover').querySelector('.wp-does')!.textContent], ['when due', 'Delivers the change to your checkout.']);
   // Actors: Implement and Fix the Implementer's, a builtin the factory's, the user's step ringed, optional ones dashed.
   const tags = (id: string) => own(rowOf(page, id), 'wp-title')[0]!.querySelectorAll('.wp-tag').map((tag) => tag.textContent);
-  assert.deepEqual([tags('implement'), tags('review_round'), tags('review_stop'), tags('clean'), tags('mr_prep'), tags('dashboard_screenshots'), tags('mr_text')], [['Implementer'], ['Claude', 'Codex'], ['You'], ['Factory'], ['Factory'], ['Factory'], ['Claude']]);
+  assert.deepEqual([tags('implement'), tags('review_round'), tags('review_stop'), tags('clean'), tags('mr_prep'), tags('mr_text')], [['Implementer'], ['Claude', 'Codex'], ['You'], ['Factory'], ['Factory'], ['Claude']]);
   const dot = (id: string) => rowOf(page, id).querySelector('.wp-dot')!.className;
   assert.deepEqual([dot('implement'), dot('review_stop'), dot('simplify'), dot('request')], ['wp-dot wp-fill wp-a-impl', 'wp-dot wp-ring wp-a-you', 'wp-dot wp-optional wp-a-claude', 'wp-dot wp-ring wp-a-you']);
   // One short settings line at most: an agent step's model and effort, the plan check's Claude, the revision's Codex, the queue's wait.
@@ -398,6 +398,19 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual(root(page).querySelectorAll('.wf-who .wp-chip').map((chip) => chip.textContent), ['You', 'ChatGPT', 'Claude', 'Implementer', 'Codex', 'Factory']);
   assert.equal(inspector(page).getAttribute('aria-label'), 'Where you act');
   assert.deepEqual(inspector(page).querySelectorAll('.wf-act').map((link) => link.textContent), ['Request', 'Planner session', 'Approve the plan', 'Review stop']);
+});
+
+test('workflow client: the factory\'s own page, and it alone, has the capture of its dashboard between the checks and the merge request text: the name, when it runs, the Factory\'s tag, no model; the triage\'s return passes it', async () => {
+  const page = await openWorkflow(await classic('software-factory'));
+  const ids = rowsOf(page, 'The job').map((row) => row.dataset.wfrow);
+  assert.deepEqual(ids, ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'design_review', 'last_review_triage', 'commit', 'handover']);
+  const row = rowOf(page, 'dashboard_screenshots');
+  assert.deepEqual([row.querySelector('.wp-name')!.textContent, row.querySelector('.wp-when')!.textContent, own(row, 'wp-title')[0]!.querySelectorAll('.wp-tag').map((tag) => tag.textContent), pairs(row)],
+    ['Dashboard screenshots', 'for changes to the factory\'s dashboard', ['Factory'], []]);
+  assert.deepEqual(own(row, 'wp-br').map((piece) => [piece.dataset.wfroute, piece.className]), [['last_review_triage_fix', 'wp-br wp-br-through wp-a-impl']]);
+  const other = await openWorkflow(await classic('web'));
+  assert.deepEqual(rowsOf(other, 'The job').map((entry) => entry.dataset.wfrow), ids.filter((id) => id !== 'dashboard_screenshots'));
+  assert.doesNotMatch(root(other).textContent, /factory's dashboard|Dashboard screenshots/);
 });
 
 test('workflow client (SF-416): the classic routes: only the automatic returns, two brackets into Implement (Fix\'s row), tests_fix and e2e_fix sharing one, on lanes apart where they overlap, the planning loop with the workspace\'s rounds; their words in the row they leave', async () => {
@@ -1069,13 +1082,10 @@ test('workflow client: the classic checks send both failure routes through the g
   assert.deepEqual(checks.querySelectorAll('.wp-card .wp-br'), []);
   assert.equal(own(checks, 'wp-br').filter((piece) => piece.dataset.wfroute === 'tests_fix e2e_fix').length, 1);
   assert.deepEqual(pieces(page, 'tests_fix e2e_fix').map(([id]) => id), ['implement', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep']);
-  for (const id of ['dashboard_screenshots', 'mr_text']) {
-    // Only the triage's return passes these rows, on its way up from the triage to Implement.
-    assert.deepEqual(own(rowOf(page, id), 'wp-br').map((piece) => [piece.dataset.wfroute, piece.className]), [['last_review_triage_fix', 'wp-br wp-br-through wp-a-impl']]);
-  }
+  // Only the triage's return passes the merge request text, on its way up from the triage to Implement.
+  assert.deepEqual(own(rowOf(page, 'mr_text'), 'wp-br').map((piece) => [piece.dataset.wfroute, piece.className]), [['last_review_triage_fix', 'wp-br wp-br-through wp-a-impl']]);
   // The earlier three-card join still describes its cards and uses the same gutter.
-  const legacy = await openWorkflow({ ...selection, nodes: selection.nodes.filter((node) => node.id !== 'dashboard_screenshots')
-    .map((node) => node.id === 'mr_text' ? { ...node, parent: 'mr_prep' } : node) });
+  const legacy = await openWorkflow({ ...selection, nodes: selection.nodes.map((node) => node.id === 'mr_text' ? { ...node, parent: 'mr_prep' } : node) });
   const oldChecks = rowOf(legacy, 'mr_prep');
   assert.equal(oldChecks.querySelector('.wp-name')!.textContent, 'Tests, end-to-end and the merge request text');
   assert.equal(oldChecks.querySelector('.wp-does')!.textContent, 'Three things at once on the finished change. All must pass.');
@@ -1336,7 +1346,7 @@ test('workflow client: the canvas shows the model and effort of every enabled ag
     ['BUTTON', 'Implement: Effort Claude Code default'], ['BUTTON', 'Fix: Effort Claude Code default'], ['BUTTON', 'Codex gate: Effort high'],
   ]);
   // The disabled Design review, the parallel rows themselves and the steps of no agent: none.
-  for (const id of ['design_review', 'review_round', 'review_stop', 'clean', 'mr_prep', 'dashboard_screenshots', 'commit']) {
+  for (const id of ['design_review', 'review_round', 'review_stop', 'clean', 'mr_prep', 'commit']) {
     assert.deepEqual(pairs(rowOf(page, id)), [], id);
   }
   assert.deepEqual(cardOf(page, 'Tests').querySelectorAll('.wp-facts'), []);

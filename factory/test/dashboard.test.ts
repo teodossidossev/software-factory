@@ -696,7 +696,7 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.deepEqual([classic.workspaces, classic.selection.workspace, classic.selection.state, classic.selection.template_id, classic.selection.schema_version, classic.selection.overlay], [['app', 'bad', 'web'], 'app', 'ok', 'classic', 1, false]);
       assert.deepEqual(classic.selection.nodes.map((node: { id: string; parent: string | null }) => `${node.parent ?? '-'}>${node.id}`), [
         '->job', 'job>implement', 'job>fix', 'job>review_round', 'review_round>claude_review', 'review_round>codex_gate', 'job>review_stop', 'job>clean', 'job>simplify', 'job>delivery',
-        'delivery>mr_prep', 'mr_prep>tests', 'mr_prep>e2e', 'delivery>dashboard_screenshots', 'delivery>mr_text', 'delivery>last_review', 'delivery>evidence', 'delivery>design_review', 'job>last_review_triage', 'job>commit', 'job>handover',
+        'delivery>mr_prep', 'mr_prep>tests', 'mr_prep>e2e', 'delivery>mr_text', 'delivery>last_review', 'delivery>evidence', 'delivery>design_review', 'job>last_review_triage', 'job>commit', 'job>handover',
       ]);
       assert.deepEqual(classic.selection.transitions.map((edge: { id: string; from: string; status: string; to: string; cap: unknown; direction: string }) => [edge.id, edge.from, edge.status, edge.to, edge.cap, edge.direction]), [
         ['review_fix', 'review_round', 'findings', 'fix', { setting: 'SF_MAX_ITERATIONS' }, 'backward'], ['simplify_failed', 'simplify', 'fail', 'delivery', null, 'forward'],
@@ -1683,6 +1683,9 @@ test('dashboard: api/workflows?workspace=_shared answers the shared settings alo
       }
       const implement = selection.nodes.find((node) => node.id === 'implement');
       assert.deepEqual(implement?.type === 'step' && [implement.effort, implement.effort_in], ['medium', 'shared']);
+      // Nothing of the capture of the factory's own dashboard: what stands here holds for every workspace.
+      assert.deepEqual(selection.nodes.filter((node) => node.parent === 'delivery').map((node) => node.id), ['mr_prep', 'mr_text', 'last_review', 'evidence', 'design_review']);
+      assert.ok(!selection.yaml.includes('dashboard_screenshots') && !Object.hasOwn(selection.lines, 'dashboard_screenshots') && !selection.settings.some(({ name }) => name === 'SF_DASHBOARD_CHROME'));
 
       const none: string[] = [];
       assert.deepEqual(form.reach, [

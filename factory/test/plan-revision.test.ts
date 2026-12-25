@@ -4,7 +4,8 @@
 // folders hidden; redaction with the factory's tokens; the token cap; an unusable answer; the
 // checkout removed on every way out, a cancel included), the Codex settings whatever
 // SF_TASK_CHECK_CODEX says, the checkout at the record's exact commit, the sidecars and the attempts,
-// and the coordinator question. The service itself is tested in task-check-auto.test.ts.
+// the service under the updating marker, and the coordinator question. The rest of the service is
+// tested in task-check-auto.test.ts.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -15,16 +16,22 @@ import { loadConfig } from '../src/config.js';
 import { answerQuestion, askQuestion, MAX_QUESTION_CHARS, readCoordinator } from '../src/coordinator.js';
 import { FactoryError } from '../src/errors.js';
 import { type CodexTask, GATE_SANDBOX_UNAVAILABLE, type GateOptions, runCodex } from '../src/gate.js';
-import { prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
+import type { Execution } from '../src/execution.js';
+import { JobStore } from '../src/jobs.js';
+import { PlanRevisions, prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
 import { boundaryAnswer } from '../src/plan-revision-admission.js';
+import { QueueStore, RunQueue } from '../src/queue.js';
 import { REVISION_DIR, RevisionFiles } from '../src/queue-store.js';
 import type { Workspace } from '../src/registry.js';
+import type { Setup } from '../src/setup.js';
 import { SKILL_BLOCKS_LINE } from '../src/skills.js';
-import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, taskSha256, withPolicy } from '../src/task-check.js';
+import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, TaskChecks, type TaskChecksOptions, taskSha256, withPolicy } from '../src/task-check.js';
 import {
   capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, droppedProtected, protectedLines, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
 } from '../src/task-check-codex.js';
 import { TASK_DIR } from '../src/task-file.js';
+import { TicketHistory } from '../src/ticket-history.js';
+import { newMarker, removeMarker, updateMarked, writeMarker } from '../src/update.js';
 import { renderJiraPlan, SNAPSHOT_CLOSE, SNAPSHOT_OPEN } from '../src/jira-plan.js';
 
 let temp: string;
@@ -458,6 +465,65 @@ test('RevisionFiles: the sidecars are strict, private and refuse links; the atte
   assert.throws(() => files.dir('app', '../R-1'), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_ticket');
   await files.removeAll(ref);
   assert.deepEqual(await files.tickets(), []);
+});
+
+test('an updating marker written after a pass began: no revision starts; the next pass after it is gone starts it, and atWork names it while it runs', async () => {
+  const dir = join(temp, 'updating');
+  const work = join(dir, 'work');
+  const state = join(dir, 'state');
+  await mkdir(join(work, TASK_DIR), { recursive: true });
+  await writeFile(join(work, TASK_DIR, 'R-1.md'), TASK);
+  const resolve = async (): Promise<Workspace> => ({ name: 'app', readCheckout: work, workCheckout: work, planRevision: { rounds: 2, forceMajors: false } });
+  const jobs = new JobStore(state);
+  const store = new QueueStore(state, 1);
+  await store.write({ ...(await store.read()), entries: [{ workspace: 'app', ticket: 'R-1', queued_at: '2026-12-13T10:00:00.000Z' }] });
+  const checks = new TaskChecks({ stateDir: state, resolve } as unknown as TaskChecksOptions);
+  await checks.store.write(record());
+  const execution = { start: async () => assert.fail('no job starts'), fetchBase: async () => undefined, limitReset: async () => 'resumed' } as unknown as Execution;
+  const queue = new RunQueue(store, execution, { dependencyStates: async () => [] } as unknown as Setup, jobs, { resolve });
+  const marker = newMarker('draining', 'a'.repeat(40));
+  let reads = 0;
+  let marks = true;
+  let end: () => void = () => undefined;
+  const revised: string[] = [];
+  const revisions = new PlanRevisions({
+    stateDir: state, enabled: true, resolve, queue, checks, auto: () => undefined, jobs, history: new TicketHistory(state),
+    // The pass reads the queue at its start; the second read is the last look before the revision starts.
+    entries: async () => {
+      if ((reads += 1) === 2 && marks) {
+        await writeMarker(state, marker);
+      }
+      return (await store.read()).entries;
+    },
+    codex: { gate: { on: true, codexPath: '/bin/codex' } as CodexCheckSettings['gate'], model: 'gpt-x', timeoutMs: 1_000, maxTokens: 1_000 },
+    revise: (target, _settings, signal) => new Promise((settled) => {
+      revised.push(target.ticket);
+      end = () => settled({ ok: false, kind: signal.aborted ? 'cancelled' : 'failed', error: 'Ended by the test.', tokens });
+    }),
+    sandboxMissing: () => undefined,
+    questions: { ask: async () => assert.fail('nothing is asked'), answer: async () => undefined, recover: async () => undefined },
+    updating: () => updateMarked(state),
+  });
+  try {
+    await revisions.wake();
+    assert.deepEqual([reads, updateMarked(state), revised, revisions.running, revisions.atWork], [2, true, [], false, []]);
+    // A pass that begins under the marker starts none either.
+    await revisions.wake();
+    assert.deepEqual([revised, revisions.atWork], [[], []]);
+
+    marks = false;
+    await removeMarker(state);
+    await revisions.wake();
+    assert.deepEqual([revised, revisions.running, revisions.atWork], [['R-1'], true, [{ workspace: 'app', ticket: 'R-1' }]]);
+    revisions.close();
+    end();
+    await revisions.idle();
+    assert.deepEqual([revisions.running, revisions.atWork], [false, []]);
+  } finally {
+    revisions.close();
+    queue.close();
+    end();
+  }
 });
 
 test('the coordinator question: <ws>/<ticket> first, why and the remaining findings, cut to MAX_QUESTION_CHARS; ask, recover by attribution and time (open or answered) and answer through the coordinator', async () => {

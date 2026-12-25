@@ -61,7 +61,9 @@ import { call, FAKE, fakeBwrapBin, newEnv, newRepo, processEnv, putTask as putHa
 import { archivedMrView } from '../src/dashboard-reads.js';
 import { startAutoLand } from '../src/auto-land-serve.js';
 import { localTime } from '../src/local-time.js';
+import { tryLock } from '../src/pid-lock.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
+import { UPDATE_LOCK_FILE, updateMarked } from '../src/update.js';
 
 const root = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), 'sf-auto-land-'));
 after(() => rm(root, { recursive: true, force: true }));
@@ -923,7 +925,7 @@ test('the claim refuses while an updater runs that started after the pass had lo
   let updating = false;
   const asked: boolean[] = [];
   const land = new Evidenced(r.ports({
-    updating: () => (asked.push(updating), updating),
+    updating: async () => (asked.push(updating), updating),
     locks: {
       locked: async (work) => {
         updating = true; // the update's start ran under the lock right before the claim got it
@@ -2627,6 +2629,48 @@ test('startAutoLand, as sf serve wires it: the hold of an earlier version\'s lan
     landing?.stop();
     queue.close();
     logged.mock.restore();
+    for (const [name, value] of [['SF_DESKTOP_NOTIFY', notify[0]], ['SF_NTFY_URL', notify[1]]] as const) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+    await x.fake.close();
+  }
+});
+
+test('startAutoLand, as sf serve wires it: while a live process holds update.lock, as sf update does through its smoke test, nothing is claimed; once it has gone the job lands', async () => {
+  const x = await wired();
+  const store = new QueueStore(x.state, 3);
+  const queue = new RunQueue(store, { start: async () => ({}) as never, fetchBase: async () => undefined, limitReset: async () => 'skipped' as const }, x.setup, x.execution.jobs);
+  const notify = [process.env.SF_DESKTOP_NOTIFY, process.env.SF_NTFY_URL];
+  process.env.SF_DESKTOP_NOTIFY = 'off';
+  delete process.env.SF_NTFY_URL;
+  let landing: ReturnType<typeof startAutoLand> | undefined;
+  try {
+    await setUpdate(x, false); // sf update by hand: this sf serve started no updater, and the marker is gone
+    const lock = await tryLock(join(x.state, UPDATE_LOCK_FILE));
+    assert.ok('held' in lock);
+    const id = await readyBranch(x, 'SF-2');
+    const idle = { running: false, writing: false };
+    landing = startAutoLand(x.execution, {
+      stateDir: x.state, queueStore: store, runQueue: queue, setup: x.setup, checks: { runningCount: () => 0 }, revisions: idle, digests: idle, worklog: idle, packageRoot: x.w.repo, cli: join(x.state, 'no-cli.js'), updaterEnv: {},
+    });
+    const { autoLand, updates } = landing;
+    await autoLand.pass();
+    await autoLand.pass();
+    assert.deepEqual([updateMarked(x.state), updates.starting(), await updates.moving(), (await listLandings(x.state)).records], [false, false, true, []]);
+    await lock.held.release();
+    assert.equal(await updates.moving(), false);
+    for (const deadline = Date.now() + 30_000; (await readLanding(x.state, id))?.status !== 'finished'; await new Promise((resolve) => setTimeout(resolve, 20))) {
+      assert.ok(Date.now() < deadline, 'the landing');
+      await autoLand.pass();
+    }
+    assert.equal((await readLanding(x.state, id))!.result?.code, 'landed');
+  } finally {
+    landing?.stop();
+    queue.close();
     for (const [name, value] of [['SF_DESKTOP_NOTIFY', notify[0]], ['SF_NTFY_URL', notify[1]]] as const) {
       if (value === undefined) {
         delete process.env[name];

@@ -5,11 +5,11 @@
 // good build restarts the service and the new sf serve resumes them. Without a running sf serve it
 // updates directly, unless a job's runner still runs (jobs_running).
 // The updating marker (<state dir>/updating, JSON, always written atomically) holds the phase, the
-// pid of sf update, the start commit and the jobs the update paused. While it exists the gates of
-// sf serve refuse the commands that change something (update_in_progress) and the background work
-// skips (the run queue's pass, the automatic Task checks, the hand-over after config_locked); the
-// skipped automatic checks are recorded in update-skipped-checks.json for the catch-up. Every path
-// that resumes the recorded jobs reads the list, removes the marker, then resumes them.
+// pid of sf update, the start commit and the jobs the update paused. While it exists the gates of sf serve refuse the commands that
+// change something (update_in_progress) and the background work skips (the run queue's pass, the automatic Task checks, the plan
+// revisions, the hand-over after config_locked); the skipped automatic checks are recorded in update-skipped-checks.json for the
+// catch-up. sf serve resumes the recorded jobs under the marker (phase resuming), each taken off it once asked, and removes it after
+// the last; sf update itself (a give-up, a rollback, --abandon) removes the marker, then resumes them.
 // One update runs at a time: it holds <state dir>/update.lock from before its first look to its end,
 // the smoke included, so only the lock's holder writes a marker where there is none (updateOwner: who it is).
 // sf update --auto (auto) is the update sf serve starts by itself (src/auto-update.ts): only with sf serve as
@@ -30,14 +30,14 @@ import { liveOwner, ownerAlive, startTime, tryLock } from './pid-lock.js';
 import { AUTO_LAND_WORKSPACE, loadRegistry } from './registry.js';
 import { descendants } from './run-tests.js';
 import { lockPath } from './runner.js';
-import { JOURNAL_HINT, SERVICE_NAME } from './service.js';
+import { JOURNAL_HINT, SERVICE_NAME, type ServeBusy, serveBusyLines } from './service.js';
 
 export const UPDATE_MARKER_FILE = 'updating';
 export const UPDATE_LOCK_FILE = 'update.lock';
 export const SKIPPED_CHECKS_FILE = 'update-skipped-checks.json';
 export const UPDATE_LOG_FILE = 'update.log';
 
-export const UPDATE_PHASES = ['draining', 'building', 'restart_pending', 'rollback_failed'] as const;
+export const UPDATE_PHASES = ['draining', 'building', 'restart_pending', 'resuming', 'rollback_failed'] as const;
 export type UpdatePhase = (typeof UPDATE_PHASES)[number];
 
 // The drain's steps 2-5 share one timeout; the new sf serve has this long to answer.
@@ -114,18 +114,14 @@ export function updaterAlive(marker: Pick<UpdateMarker, 'pid' | 'pid_start'>): b
   return ownerAlive({ pid: marker.pid, start: marker.pid_start ?? undefined });
 }
 
-// The jobs to resume: the list is read, the marker removed, and the list returned (the order every
-// caller resumes them after). An unreadable marker is removed with no jobs.
-export async function takeMarkerJobs(stateDir: string): Promise<JobRef[]> {
-  const marker = await readMarker(stateDir).catch((error: unknown) => {
-    if (error instanceof FactoryError && error.code === 'update_marker_invalid') {
-      return undefined;
-    }
-    throw error;
-  });
-  await removeMarker(stateDir);
-  return marker?.paused ?? [];
-}
+// Whether the sf update that wrote the marker ended while it drained: nothing was pulled.
+const diedDraining = (marker: UpdateMarker): boolean => marker.phase === 'draining' && !updaterAlive(marker);
+// Whether both are the marker of one update: its phase and its jobs change, its process and its start do not.
+const sameUpdate = (a: UpdateMarker, b: UpdateMarker): boolean => a.at === b.at && a.pid === b.pid && a.start_commit === b.start_commit;
+// The marker; undefined also for one that is no marker (update_marker_invalid). Any other failure rejects.
+const validMarker = (stateDir: string): Promise<UpdateMarker | undefined> => readMarker(stateDir)
+  .catch((error: unknown) => (error instanceof FactoryError && error.code === 'update_marker_invalid' ? undefined : Promise.reject(error)));
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export const UPDATE_IN_PROGRESS = 'update_in_progress';
 
@@ -220,48 +216,39 @@ export async function testAhead(jobs: Pick<JobStore, 'readTests'>, job: Job): Pr
   }
 }
 
-// What sf serve does with the marker at its start. resume: the recorded jobs to resume once it
-// serves (the marker is removed already: restart_pending, or draining with its pid dead); gated:
-// the marker stays (draining or building with its pid alive, building with it dead, rollback_failed,
-// or unreadable), recovery starts no runner and the gates apply.
-// taken: the marker as it was when it was removed, so that a start that fails afterwards puts it back
-// (putMarkerBack) and the next sf serve still resumes the jobs.
-export async function markerAtServeStart(stateDir: string, log: (line: string) => void = console.log): Promise<{ gated: boolean; resume: JobRef[] | undefined; taken?: UpdateMarker }> {
+// The log's line for a marker that sf serve finishes.
+const finishLine = (marker: UpdateMarker): string => (marker.phase === 'draining'
+  ? `update: the sf update that drained (pid ${marker.pid}) has ended before it pulled: resuming ${marker.paused.length} job(s) it paused`
+  : `update: finishing the update (${marker.phase}): resuming ${marker.paused.length} job(s) the update paused`);
+
+// What sf serve does with the marker at its start; the file stays as it is. finish: the update to finish once sf serve
+// is up (MarkerWatch.finish): restart_pending, resuming, or draining with its pid dead. gated: the marker waits for its
+// sf update or for a person (draining or building with its pid alive, building with it dead, rollback_failed, or
+// unreadable). With either, recovery starts no runner: the catch-up does.
+export async function markerAtServeStart(stateDir: string, log: (line: string) => void = console.log): Promise<{ gated: boolean; finish?: UpdateMarker }> {
   let marker: UpdateMarker | undefined;
   try {
     marker = await readMarker(stateDir);
   } catch (error) {
     if (error instanceof FactoryError && error.code === 'update_marker_invalid') {
       log(`update: ${error.message}`);
-      return { gated: true, resume: undefined };
+      return { gated: true };
     }
     throw error;
   }
   if (marker === undefined) {
-    return { gated: false, resume: undefined };
+    return { gated: false };
   }
-  if (marker.phase === 'restart_pending' || (marker.phase === 'draining' && !updaterAlive(marker))) {
-    const jobs = await takeMarkerJobs(stateDir);
-    const taken = marker;
-    log(marker.phase === 'restart_pending'
-      ? `update: finishing the update (restart_pending): resuming ${jobs.length} job(s) the update paused`
-      : `update: the sf update that drained (pid ${marker.pid}) has ended before it pulled: resuming ${jobs.length} job(s) it paused`);
-    return { gated: false, resume: jobs, taken };
+  if (marker.phase === 'restart_pending' || marker.phase === 'resuming' || diedDraining(marker)) {
+    log(finishLine(marker));
+    return { gated: false, finish: marker };
   }
   if (interrupted(marker)) {
     log(`update interrupted (${marker.phase}): the install started from ${marker.start_commit}; ${INTERRUPTED_HINT}. Until then sf serve refuses the commands that change something.`);
   } else {
     log(`update: sf update (pid ${marker.pid}) is ${marker.phase}; sf serve refuses the commands that change something until it is done`);
   }
-  return { gated: true, resume: undefined };
-}
-
-// sf serve's start failed after markerAtServeStart took the marker: it goes back, unless a new one
-// was written meanwhile.
-export async function putMarkerBack(stateDir: string, taken: UpdateMarker | undefined): Promise<void> {
-  if (taken !== undefined && !updateMarked(stateDir)) {
-    await writeMarker(stateDir, taken);
-  }
+  return { gated: true };
 }
 
 export interface MarkerWatchHooks {
@@ -272,9 +259,8 @@ export interface MarkerWatchHooks {
   log?: (line: string) => void;
 }
 
-// sf serve's poll of the marker while it runs: a marker that went away (whoever removed it)
-// runs the catch-up; a draining marker whose sf update died has its recorded jobs resumed, then the
-// catch-up. finish() is the same for the jobs taken at start.
+// sf serve's poll of the marker while it runs: a marker that went away (whoever removed it) runs the catch-up; a draining
+// marker whose sf update died is finished (finish), and so is one whose finish could not write or remove it.
 export class MarkerWatch {
   readonly #stateDir: string;
   readonly #hooks: MarkerWatchHooks;
@@ -283,6 +269,10 @@ export class MarkerWatch {
   #timer: NodeJS.Timeout | undefined;
   #busy: Promise<void> = Promise.resolve();
   #closed = false;
+  #finishing = false;
+  // The marker of the update that this sf serve finishes, with the jobs still to ask: a marker that could not be written
+  // or removed holds more of them, and none is asked twice.
+  #left: UpdateMarker | undefined;
 
   constructor(stateDir: string, present: boolean, hooks: MarkerWatchHooks, pollMs = MARKER_POLL_MS) {
     this.#stateDir = stateDir;
@@ -317,47 +307,72 @@ export class MarkerWatch {
 
   // One look at the marker.
   async poll(): Promise<void> {
-    if (this.#closed) {
+    if (this.#closed || this.#finishing) {
       return;
     }
-    let marker: UpdateMarker | undefined;
-    try {
-      marker = await readMarker(this.#stateDir);
-    } catch (error) {
-      if (error instanceof FactoryError && error.code === 'update_marker_invalid') {
-        this.#present = true;
-        return;
-      }
-      throw error;
+    const marker = await validMarker(this.#stateDir);
+    const before = this.#present;
+    this.#present = marker !== undefined || updateMarked(this.#stateDir); // one that cannot be read is there too
+    if (before && !this.#present) {
+      this.#log('update: the updating marker is gone; catching up on what it held back');
+      await this.#hooks.catchUp();
     }
     if (marker === undefined) {
-      if (this.#present) {
-        this.#present = false;
-        this.#log('update: the updating marker is gone; catching up on what it held back');
-        await this.#hooks.catchUp();
-      }
       return;
     }
-    this.#present = true;
-    if (marker.phase === 'draining' && !updaterAlive(marker)) {
-      const jobs = await takeMarkerJobs(this.#stateDir);
-      this.#present = false;
-      this.#log(`update: the sf update that drained (pid ${marker.pid}) has ended before it pulled: resuming ${jobs.length} job(s) it paused`);
-      await this.finish(jobs);
+    if (this.#left !== undefined && sameUpdate(this.#left, marker)) {
+      await this.finish(marker); // once more, whatever phase it was left in
+    } else if (marker.phase === 'resuming' || diedDraining(marker)) {
+      this.#log(finishLine(marker));
+      await this.finish(marker);
     }
   }
 
-  // The recorded jobs (the marker is gone already) are resumed one by one, then the catch-up.
-  async finish(jobs: JobRef[]): Promise<void> {
-    for (const ref of jobs) {
-      try {
-        await this.#hooks.resume(ref);
-        this.#log(`update: resumed ${refText(ref)}`);
-      } catch (error) {
-        this.#log(`update: ${refText(ref)} was not resumed: ${error instanceof Error ? error.message : String(error)}`);
+  // The recorded jobs are resumed one by one under the marker (phase resuming), which loses each one once it was asked, so
+  // that an sf serve that ends meanwhile leaves the others to the next. Then the marker goes, and the catch-up runs. A marker
+  // that cannot be removed holds the catch-up back, and the poll comes here again.
+  async finish(marker: UpdateMarker): Promise<void> {
+    this.#present = this.#finishing = true;
+    let left: UpdateMarker = this.#left !== undefined && sameUpdate(this.#left, marker) ? this.#left : { ...marker, phase: 'resuming' };
+    try {
+      for (;;) {
+        this.#left = left;
+        await this.#change(left, 'written');
+        const [ref, ...paused] = left.paused;
+        if (ref === undefined || this.#closed) {
+          break;
+        }
+        try {
+          await this.#hooks.resume(ref);
+          this.#log(`update: resumed ${refText(ref)}`);
+        } catch (error) {
+          this.#log(`update: ${refText(ref)} was not resumed: ${errorText(error)}`);
+        }
+        left = { ...left, paused };
       }
+      if (!this.#closed && (await this.#change(left, 'removed'))) {
+        this.#present = false;
+        await this.#hooks.catchUp();
+      }
+    } finally {
+      this.#finishing = false;
     }
-    await this.#hooks.catchUp();
+  }
+
+  // The marker of this update written with the jobs that are left, or removed. It is read right before: one that is gone is not
+  // written again, and another update's stays as it is (false, like a change that failed, which is logged). One that a person removes
+  // between that read and the write comes back once, and finish removes it after its last job.
+  async #change(left: UpdateMarker, how: 'written' | 'removed'): Promise<boolean> {
+    try {
+      const found = await readMarker(this.#stateDir);
+      if (found !== undefined && sameUpdate(found, left)) {
+        await (how === 'written' ? writeMarker(this.#stateDir, left) : removeMarker(this.#stateDir));
+      }
+      return found === undefined || sameUpdate(found, left);
+    } catch (error) {
+      this.#log(`update: the updating marker could not be ${how}: ${errorText(error)}`);
+      return false;
+    }
   }
 }
 
@@ -414,22 +429,16 @@ const IDLE_STATES = statesWith('idle');
 // The states that must not exist right before the pull.
 const BUSY_STATES = statesWith('busy');
 
-interface Busy {
-  checks: JobRef[];
-  handovers: Array<JobRef & { step: string }>;
-}
-
 class DrainTimeout extends Error {
-  readonly unsettled: string[];
-  constructor(unsettled: string[]) {
+  constructor(readonly unsettled: string[]) {
     super('drain timeout');
-    this.unsettled = unsettled;
   }
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 // The refusal of --auto without sf serve as the active service.
 const notActive = (): FactoryError => new FactoryError('service_not_active', 'service_not_active: sf serve does not run as the active service, so the factory does not update itself. Nothing was changed.');
+const stillResuming = (): FactoryError => new FactoryError(UPDATE_IN_PROGRESS, 'update_in_progress: sf serve is resuming the jobs that the last update paused; run sf update again in a moment.');
 const notStarted = (why: string): FactoryError => new FactoryError('serve_not_started', `serve_not_started: ${why}. The smoke was skipped and the marker stays (restart_pending): the first sf serve that starts resumes the paused jobs. See ${JOURNAL_HINT}.`);
 
 // One update run (see the top of this file): its exit code. A refusal throws its FactoryError, its code in its message.
@@ -490,7 +499,9 @@ class Updater {
     }
     const lock = await tryLock(join(this.#o.stateDir, UPDATE_LOCK_FILE));
     if ('owner' in lock) {
-      throw new FactoryError(UPDATE_IN_PROGRESS, `update_in_progress: another sf update (pid ${lock.owner}) runs; wait for it to end.`);
+      // The update that holds it may be past its restart, with sf serve at the resumes; a marker that cannot be read says nothing here.
+      const marker = await readMarker(this.#o.stateDir).catch(() => undefined);
+      throw marker?.phase === 'resuming' ? stillResuming() : new FactoryError(UPDATE_IN_PROGRESS, `update_in_progress: another sf update (pid ${lock.owner}) runs; wait for it to end.`);
     }
     try {
       return await this.#update();
@@ -527,7 +538,7 @@ class Updater {
     if (marker === undefined) {
       return;
     }
-    if (marker.phase === 'draining' && !updaterAlive(marker) && (await this.#o.server.answers())) {
+    if (diedDraining(marker) && (await this.#o.server.answers())) {
       // The running sf serve resumes its jobs and removes it (MarkerWatch).
       this.#print(`An earlier sf update (pid ${marker.pid}) died while it drained; waiting for sf serve to resume the jobs it paused.`);
       const deadline = Date.now() + TAKEOVER_WAIT_MS;
@@ -539,16 +550,16 @@ class Updater {
         return;
       }
     }
+    if (marker.phase === 'resuming') {
+      throw stillResuming();
+    }
     if (updaterAlive(marker) && marker.phase !== 'rollback_failed') {
       throw new FactoryError(UPDATE_IN_PROGRESS, `update_in_progress: another sf update (pid ${marker.pid}) is ${marker.phase}; wait for it to end.`);
     }
     if (marker.phase === 'restart_pending') {
       throw new FactoryError(UPDATE_IN_PROGRESS, 'update_in_progress: the last update is built and waits for sf serve to restart (restart_pending); restart sf serve, then run sf update again.');
     }
-    throw new FactoryError(
-      'update_interrupted',
-      `update_interrupted: an earlier sf update (pid ${marker.pid}) ended in ${marker.phase}; the install started from ${marker.start_commit}: ${INTERRUPTED_HINT}.`,
-    );
+    throw new FactoryError('update_interrupted', `update_interrupted: an earlier sf update (pid ${marker.pid}) ended in ${marker.phase}; the install started from ${marker.start_commit}: ${INTERRUPTED_HINT}.`);
   }
 
   async #readMarkerOrRefuse(): Promise<UpdateMarker | undefined> {
@@ -616,14 +627,7 @@ class Updater {
 
   // sf update --abandon: the marker goes, then the recorded jobs are resumed.
   async #abandon(): Promise<number> {
-    let marker: UpdateMarker | undefined;
-    try {
-      marker = await readMarker(this.#o.stateDir);
-    } catch (error) {
-      if (!(error instanceof FactoryError && error.code === 'update_marker_invalid')) {
-        throw error;
-      }
-    }
+    const marker = await validMarker(this.#o.stateDir);
     if (marker === undefined && !updateMarked(this.#o.stateDir)) {
       this.#print('There is no updating marker; nothing to abandon.');
       return 0;
@@ -640,7 +644,7 @@ class Updater {
   // ended, the next sf serve resumes them as the jobs of an update that died before it pulled (an
   // unreadable marker or one without jobs is removed). True when every one was resumed.
   async #handBack(): Promise<boolean> {
-    const marker = await readMarker(this.#o.stateDir).catch(() => undefined);
+    const marker = await validMarker(this.#o.stateDir);
     if (marker !== undefined && marker.paused.length > 0 && !(await this.#o.server.answers())) {
       await writeMarker(this.#o.stateDir, { ...marker, phase: 'draining' });
       this.#print(`sf serve does not answer: the updating marker stays (draining) with the jobs the update paused, and the next sf serve resumes them: ${marker.paused.map(refText).join(', ')}`);
@@ -649,7 +653,8 @@ class Updater {
     if (marker === undefined && updateMarked(this.#o.stateDir)) {
       this.#print('Removed the unreadable updating marker.');
     }
-    return this.#resumeJobs(await takeMarkerJobs(this.#o.stateDir));
+    await removeMarker(this.#o.stateDir);
+    return this.#resumeJobs(marker?.paused ?? []);
   }
 
   // Resumes the jobs (the marker is gone already); true when every one was resumed.
@@ -663,9 +668,7 @@ class Updater {
     }
     let all = true;
     for (const ref of jobs) {
-      const response = await this.#o.server.request('resume', [ref.workspace, ref.ticket]).catch((error: unknown): IpcResponse => ({
-        ok: false, error: { code: 'serve_not_running', message: error instanceof Error ? error.message : String(error) },
-      }));
+      const response = await this.#o.server.request('resume', [ref.workspace, ref.ticket]).catch((error: unknown): IpcResponse => ({ ok: false, error: { code: 'serve_not_running', message: errorText(error) } }));
       if (response.ok) {
         this.#print(`resumed ${refText(ref)}`);
       } else {
@@ -758,13 +761,12 @@ class Updater {
     await this.#handBack();
   }
 
-  async #busy(): Promise<Busy> {
+  async #busy(): Promise<ServeBusy> {
     const response = await this.#o.server.request('serve-busy', []);
     if (!response.ok) {
       throw new FactoryError(response.error.code, response.error.message);
     }
-    const result = response.result as Partial<Busy>;
-    return { checks: result.checks ?? [], handovers: result.handovers ?? [] };
+    return response.result as ServeBusy;
   }
 
   // Waits until probe finds nothing unsettled; DrainTimeout with what it found last at the deadline.
@@ -781,14 +783,11 @@ class Updater {
     }
   }
 
-  // The drain (checks and hand-overs, pauses, idle jobs, no runner), then the last check before
+  // The drain (what runs inside sf serve, pauses, idle jobs, no runner), then the last check before
   // the pull, from the pauses again while it finds work.
   async #drain(deadline: number): Promise<void> {
-    // 2. No Task check and no hand-over runs inside sf serve.
-    await this.#until(deadline, async () => {
-      const busy = await this.#busy();
-      return [...busy.checks.map((check) => `the Task check of ${refText(check)}`), ...busy.handovers.map((step) => `the ${step.step} of ${refText(step)}`)];
-    });
+    // 2. No Task check, no hand-over and no plan revision runs inside sf serve.
+    await this.#until(deadline, async () => serveBusyLines(await this.#busy()));
     for (;;) {
       // 3-4. Every job idle, pausing any that is pausable.
       await this.#until(deadline, async () => {
@@ -806,7 +805,7 @@ class Updater {
             continue;
           }
           const step = job.handover?.step ?? null;
-          if (step !== null && ((await this.#liveRunners([job])).length > 0 || busy.handovers.some((other) => sameRef(other, job)))) {
+          if (step !== null && ((await this.#liveRunners([job])).length > 0 || busy.handovers?.some((other) => sameRef(other, job)))) {
             unsettled.push(`${refText(job)} (hand-over step ${step})`);
           }
         }
@@ -852,9 +851,7 @@ class Updater {
     if (job === undefined) {
       return drop();
     }
-    const response = await this.#o.server.request('pause', [job.workspace, job.ticket]).catch((error: unknown): IpcResponse => ({
-      ok: false, error: { code: 'pause_failed', message: error instanceof Error ? error.message : String(error) },
-    }));
+    const response = await this.#o.server.request('pause', [job.workspace, job.ticket]).catch((error: unknown): IpcResponse => ({ ok: false, error: { code: 'pause_failed', message: errorText(error) } }));
     const after = await this.#jobs.read(job.workspace, job.ticket);
     if (after?.state === 'paused' && (response.ok || response.error.code !== 'invalid_state')) {
       if (response.ok) {
@@ -939,10 +936,7 @@ class Updater {
       && (await this.#step('npm run build', () => this.#o.npm(['run', 'build'], pkg)));
     if (!back) {
       await this.#setPhase('rollback_failed');
-      throw new FactoryError(
-        'rollback_failed',
-        `rollback_failed: the update failed and so did the rollback to ${start}: the install may not run. The updating marker stays (rollback_failed) and sf serve refuses changes; fix the install by hand (update.log in the state directory), then sf update --abandon.\n${await this.#logTail()}`,
-      );
+      throw new FactoryError('rollback_failed', `rollback_failed: the update failed and so did the rollback to ${start}: the install may not run. The updating marker stays (rollback_failed) and sf serve refuses changes; fix the install by hand (update.log in the state directory), then sf update --abandon.\n${await this.#logTail()}`);
     }
     this.#print(`Rolled back to ${start.slice(0, 12)} and rebuilt; resuming the jobs the update paused on the old code.`);
     await this.#handBack();
@@ -982,10 +976,12 @@ class Updater {
     }
   }
 
-  // Waits for the new sf serve, then the smoke.
+  // Waits for the new sf serve, then the smoke. It answers before its start is over, and takes the marker out of restart_pending
+  // only once it is (MarkerWatch.finish); a marker that cannot be read is waited for too.
   async #afterRestart(): Promise<number> {
     const deadline = Date.now() + (this.#o.serveStartMs ?? SERVE_START_TIMEOUT_MS);
-    while (!(await this.#o.server.answers())) {
+    const starting = (): Promise<boolean> => readMarker(this.#o.stateDir).then((marker) => marker?.phase === 'restart_pending', () => true);
+    while (!(await this.#o.server.answers()) || (await starting())) {
       if (Date.now() >= deadline) {
         throw new FactoryError('serve_not_started', `serve_not_started: the new sf serve did not answer within ${Math.round((this.#o.serveStartMs ?? SERVE_START_TIMEOUT_MS) / 1000)} s; the smoke was skipped and the marker stays (restart_pending): the first sf serve that starts resumes the paused jobs. See ${JOURNAL_HINT}.`);
       }

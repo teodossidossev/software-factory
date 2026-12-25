@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { serviceMemoryMax } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
-import { alertUnitText, type CommandOutput, type RunCommand, runCommand, serviceCommand, type ServiceOptions, uncopiedSettings, unitDir, unitPath, unitText, updateService, watchdogTimerText, watchdogUnitText } from '../src/service.js';
+import { alertUnitText, type CommandOutput, type RunCommand, runCommand, serveBusyLines, serviceCommand, type ServiceOptions, uncopiedSettings, unitDir, unitPath, unitText, updateService, watchdogTimerText, watchdogUnitText } from '../src/service.js';
 import { callSocket } from '../src/ipc.js';
 import { newEnv, runCli, serve, stop, temp } from './support/harness.js';
 
@@ -192,6 +192,14 @@ test('sf service install refuses with serve_running when the answering sf serve 
     assert.equal(existsSync(unitPath(opts.env, home)), false, name);
     assert.ok(!fake.calls.some(RELOADS_OR_RESTARTS), `${name}: ${fake.calls.join(', ')}`);
   }
+});
+
+test('serveBusyLines: one line for each check, hand-over and plan revision that serve-busy names; an answer without revisions, from an earlier sf serve, has none', () => {
+  const checks = [{ workspace: 'app', ticket: 'T-1' }];
+  const handovers = [{ workspace: 'web', ticket: 'H-1', step: 'take_back' }];
+  assert.deepEqual(serveBusyLines({ checks, handovers, revisions: [{ workspace: 'app', ticket: 'R-1' }] }), ['the Task check of app/T-1', 'the take_back of web/H-1', 'the plan revision of app/R-1']);
+  assert.deepEqual(serveBusyLines({ checks, handovers }), ['the Task check of app/T-1', 'the take_back of web/H-1']);
+  assert.deepEqual(serveBusyLines({ checks: [], handovers: [], revisions: [] }), []);
 });
 
 test('sf service install refuses with serve_busy while a Task check or a hand-over runs in the service\'s own sf serve, and passes on serveBusy\'s error, writing nothing', async () => {

@@ -24,19 +24,21 @@ sf update            # drain, pull, build, restart, resume, smoke
 fast-forward (`install_not_clean`, `install_not_on_main`, `install_diverged`) before it touches any
 job. Then it writes the `updating` marker and drains: while the marker exists `sf serve` refuses
 every command and dashboard action that changes something (`update_in_progress`; Pause, the merge
-request's status and the reads still answer), and the run queue, the automatic Task checks and the
-hand-over after `config_locked` wait. It pauses every job in `working` or `awaiting_review`, and on
+request's status and the reads still answer), and the run queue, the automatic Task checks, the plan
+revisions and the hand-over after `config_locked` wait. It pauses every job in `working` or `awaiting_review`, and on
 the workflow engine one in `preparing_mr`, except while its commit is made or it is handed over
 (then it asks again until it can). A job it could not pause is named, with the state it reached. It
 waits until every job is idle and no runner is left, then pulls, runs `npm ci` when the lockfile changed, builds and typechecks, with
 the output in `update.log` in the state directory. A failed step resets the install to the commit
 it started from, rebuilds it and resumes the paused jobs on the old code (`update_failed`). A good
 build restarts the service; the new `sf serve` resumes the jobs the update paused (jobs you had
-paused stay paused) and catches up on what the marker held back; then `sf update` runs `sf smoke`
-(`--no-smoke` skips it). The whole behaviour: [Updating the install](../../factory/README.md#updating-the-install).
+paused stay paused). The marker stays until each of them was asked to go on, about a second for each
+job; then `sf serve` removes it and catches up on what it held back. Once the new `sf serve` has
+started, `sf update` runs `sf smoke` (`--no-smoke` skips it). No job lands by itself before the update
+has ended, its smoke test included; only a landing that had begun before the update goes on. The whole behaviour: [Updating the install](../../factory/README.md#updating-the-install).
 
-- **The drain did not settle in 10 minutes** (`drain_timeout`): it names the jobs, checks or
-  hand-overs that held it, resumes the jobs it paused and pulls nothing. Run it again later.
+- **The drain did not settle in 10 minutes** (`drain_timeout`): it names the jobs, checks,
+  hand-overs or plan revisions that held it, resumes the jobs it paused and pulls nothing. Run it again later.
 - **Without the service** (an `sf serve` you started by hand): after the build it tells you to
   restart `sf serve`; the new one finishes the update. Until then the gates stay.
 - **Without a running `sf serve`**: it refuses with `jobs_running` while a job's runner still runs
@@ -427,11 +429,11 @@ Use `tailscale serve`, never `tailscale funnel`: Funnel puts the address on the 
 | `Port 8789 … Set SF_DASHBOARD_REMOTE_PORT to a free port.` | the remote port is taken | as above, or another `SF_DASHBOARD_REMOTE_PORT`; then point `tailscale serve --bg <port>` at it |
 | `Another sf serve is already listening on the socket.` (`serve_running`) | a second `sf serve` on the same state directory | use the running one; run only one `sf serve` per state directory |
 | `sf serve is not running.` | a command that needs `sf serve` (`start`, `say`, `queue`, `approve`, …) | start it (`npm start` or `npm run serve`, or `systemctl --user start software-factory`) |
-| `update_in_progress` | `sf update` is draining or building; or its build is done and waits for `sf serve` to restart (`sf status` shows the phase) | wait for it to end; restart `sf serve` when it says so |
+| `update_in_progress` | `sf update` is draining or building; or its build is done and waits for `sf serve` to restart; or `sf serve` is resuming the jobs it paused (`resuming`); `sf status` shows the phase | wait for it to end (`resuming` takes about a second for each job); restart `sf serve` when it says so |
 | `update_interrupted`, or `update interrupted` in `sf status` | an `sf update` ended while building, or its rollback failed (`rollback_failed`) | check the install (`git status`, `npm run build` in `factory/`), then `sf update --abandon` |
 | `state_too_new` at `sf serve`'s or a runner's start | the state was written by a newer factory than the one starting | update the factory (`sf update`) |
 | `serve_running` from `sf service install` | an `sf serve` you started by hand answers (not the service's own) | stop it (its jobs keep running), then `sf service install` again |
-| `serve_busy` from `sf service install` | a Task check or a hand-over runs inside the service's `sf serve`, and a restart would cut it off | run `sf service install` again when it has ended (`sf status` shows the job) |
+| `serve_busy` from `sf service install` | a Task check, a hand-over or a plan revision runs inside the service's `sf serve`, and a restart would cut it off | run `sf service install` again when it has ended (`sf status` shows the job) |
 | `systemd_unavailable` | no systemd user services on this machine | run `sf serve` (`npm run serve`) as before |
 | `socket_path_too_long` | `SF_STATE_DIR` is too deep for a Unix socket (107 bytes) | use a shorter state directory |
 | `sf serve` refuses to start with `registry_invalid` or `queue_invalid` | `workspaces.json` or `queue.json` has a key or value the strict parser does not accept | fix the file by the message (see [Configuration](configuration.md#the-workspace-registry-workspacesjson)) |

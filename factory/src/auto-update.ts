@@ -6,7 +6,7 @@
 // asks Git for it, and nothing writes it down; while an update runs, which moves HEAD and may move it back, the last answer stays.
 // The moment: nothing is in the way (#inTheWay) and no job is at work; or an hour after the oldest landing that is due, with no job in MR
 // preparation, or, right after a landing, with only jobs there whose whole test is still ahead (testAhead): they are paused and resumed.
-// The start runs under the operation lock, as a landing's claim does, which asks starting() there: a start and a claim never cross.
+// The start runs under the operation lock, as a landing's claim does, which asks moving() there: a start and a claim never cross.
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { join } from 'node:path';
@@ -165,18 +165,19 @@ export class AutoUpdate {
     });
   }
 
-  // Whether an update may be moving HEAD: a marker, a started updater, or a running sf update.
-  #moving = async (): Promise<boolean> => updateMarked(this.#ports.stateDir) || this.#updating || (await updateOwner(this.#ports.stateDir)) !== undefined;
+  // Whether an update may be moving HEAD or has not ended yet: a marker, a started updater, or a running sf update, which holds
+  // update.lock through its smoke test. The landing claims nothing while it is true.
+  moving = async (): Promise<boolean> => updateMarked(this.#ports.stateDir) || this.#updating || (await updateOwner(this.#ports.stateDir)) !== undefined;
 
   async #look(): Promise<Look> {
     const { stateDir } = this.#ports;
     const { marker, help } = await markerHelp(stateDir);
-    let moving = marker !== undefined || help !== undefined || (await this.#moving());
+    let moving = marker !== undefined || help !== undefined || (await this.moving());
     const listed = await listLandings(stateDir);
     let asked = false;
     if (!moving) {
       const due = await this.#notContained(landings(listed.records));
-      moving = await this.#moving(); // an update that began meanwhile: Git may have answered of its HEAD
+      moving = await this.moving(); // an update that began meanwhile: Git may have answered of its HEAD
       asked = !moving;
       this.#due = asked ? due : this.#due;
     }

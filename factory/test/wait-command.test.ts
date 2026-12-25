@@ -16,7 +16,7 @@ import { type Job, type JobState, JobStore, statesWith } from '../src/jobs.js';
 import { QueueStore } from '../src/queue.js';
 import { resolveWorkspace } from '../src/registry.js';
 import { type CheckRecord, CheckStore, currentCheckSha256 } from '../src/task-check.js';
-import { newMarker, removeMarker, writeMarker } from '../src/update.js';
+import { newMarker, removeMarker, updateMarked, writeMarker } from '../src/update.js';
 import { parseWait, waitCommand, type WaitClock } from '../src/wait-command.js';
 import { type Env, newEnv, newRepo, runCli, serve, type Served, stop } from './support/harness.js';
 
@@ -675,6 +675,10 @@ test('updated waits for no updating marker and an answered ping; the wait goes o
       },
       async () => {
         served = await serve(env);
+        // It answers before it removes the marker, and the fake clock's next look comes at once.
+        for (const deadline = Date.now() + 20_000; updateMarked(env.state); await new Promise((resolve) => setTimeout(resolve, 20))) {
+          assert.ok(Date.now() < deadline, 'timed out waiting for the marker to go');
+        }
       },
     ]);
     assert.deepEqual(restarted, { code: 0, stdout: `updated\t-\tup\t${at(2 * POLL)}\n`, stderr: [], polls: 2, ended: 2 * POLL });

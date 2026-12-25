@@ -1282,7 +1282,7 @@ sf service uninstall   # stops, disables and removes all four units and the memo
   with the pid of the `sf serve` that answers, and when that equals the service's `MainPID`
   (`systemctl --user show software-factory --property=MainPID`) it is the service's own; anything
   else (no pid, no `MainPID`, another number) counts as started by hand. While the service's own
-  `sf serve` runs a Task check or a hand-over (what `serve-busy` names), install refuses with
+  `sf serve` runs a Task check, a hand-over or a plan revision (what `serve-busy` names), install refuses with
   `serve_busy`, writing nothing: a restart would cut it off; run it again when it has ended. On a
   machine without systemd user services (`systemctl --user` does not answer), every `sf service`
   command says so (`systemd_unavailable`); run `sf serve` as before.
@@ -1357,12 +1357,15 @@ In this order:
    overwritten: one whose `sf update` still lives refuses with `update_in_progress` too; one that
    ended in `building`, or `rollback_failed`, with `update_interrupted` (check the install, then
    `sf update --abandon`); one that ended in `draining` is taken over by a running `sf serve`
-   (below), and without one it is `update_interrupted` too.
+   (below), and without one it is `update_interrupted` too. One in `resuming` refuses with
+   `update_in_progress`: run `sf update` again in a moment.
 2. **The marker** `updating` in the state directory (JSON, written atomically): the phase, the pid
    of `sf update`, the start commit and the jobs it paused. Phases: `draining` (first, with the
    start commit), `building` (just before the pull), `restart_pending` (after a good build),
-   `rollback_failed`. Every path that resumes "the recorded jobs" reads the list, removes the
-   marker, then resumes them. `sf status` shows the marker and its phase, and for `building` with a
+   `resuming` (`sf serve` resumes the recorded jobs), `rollback_failed`. `sf serve` resumes them under
+   the marker, takes each one off it once it was asked, and removes it after the last one; `sf update`
+   itself (a give-up, a rollback, `--abandon`) removes the marker, then resumes them. `sf status`
+   shows the marker, its phase and the jobs in it, and for `building` with a
    dead pid or `rollback_failed` that the update was interrupted, the start commit, and "check the
    install, then `sf update --abandon`".
 3. **The gates while the marker exists.** `sf serve` refuses every socket command and every
@@ -1371,11 +1374,14 @@ In this order:
    `planner-changed` (the planning copy's hooks telling the open pages) still answer. `sf check-task` and `sf attach`, which run in their own processes, refuse too. The
    background work skips, never as an error: the run queue's pass starts no ticket and applies no
    usage-limit reset (its reset timer is armed again, so a parked job stays in `waiting_limit`); an
-   automatic Task check is not started and its trigger goes to `update-skipped-checks.json`; the
-   hand-over after `config_locked` waits. Work already past a gate when the marker was written may
+   automatic Task check is not started and its trigger goes to `update-skipped-checks.json`; no plan
+   revision starts; the hand-over after `config_locked` waits. The automatic landing claims no job while
+   the marker exists, nor until the update has ended: `sf update` holds `update.lock` through its smoke
+   test, so no job is claimed before that has its result; a landing claimed before the update goes on.
+   Work already past a gate when the marker was written may
    still start a runner; the drain pauses that job like any other.
 4. **The drain**, with a running `sf serve` (over its socket, one command per job, as `sf pause`):
-   it waits until `serve-busy` lists no running Task check and no hand-over; pauses every job in
+   it waits until `serve-busy` lists no running Task check, no hand-over and no plan revision; pauses every job in
    `working`, `awaiting_review` or `preparing_mr`, each recorded in the marker before its pause is
    sent (one whose pause is refused, as in `preparing_mr` on the classic engine or while the commit
    is made, is taken off again and asked again at the next look; a job the
@@ -1399,10 +1405,12 @@ In this order:
 7. **Restart.** After a good build it writes `restart_pending`. With the service installed and
    active it runs `systemctl --user restart software-factory`; installed but not active with no
    `sf serve` answering, `systemctl --user start software-factory`. Then it waits up to 60 s for the
-   new `sf serve` to answer and runs `sf smoke` of the new install (unless `--no-smoke`) and
+   whole start of the new `sf serve`: it answers, and the marker is no longer in `restart_pending`,
+   which `sf serve` changes only once its state is checked and its ports are open. Then it runs
+   `sf smoke` of the new install (unless `--no-smoke`) and
    reports its verdict: the smoke's own output ends with its `smoke: PASS …` line or its failure
    summary (`smoke: FAIL (classic: …; workflow: …) …`); a failed smoke is reported (exit 1), nothing is rolled back. A new `sf
-   serve` that does not answer is `serve_not_started` (the marker stays in `restart_pending`: the
+   serve` that does not come that far is `serve_not_started` (the marker stays in `restart_pending`: the
    first `sf serve` that starts resumes the jobs; see `journalctl --user -u software-factory`).
    Without the service (or with it inactive while a hand-started `sf serve` answers) it says to
    restart `sf serve` by hand and leaves the marker for it; until then the gates stay. Jobs you had
@@ -1414,14 +1422,21 @@ In this order:
    (`restart_pending` with no jobs), else removes the marker and says to start `sf serve`.
 
 **What `sf serve` does with the marker**, at its start and on a 5 s poll while it runs:
-`restart_pending` at the start finishes the update: it resumes the recorded jobs, then the
-catch-up. `draining` whose `sf update` died (at the start or while it runs) the same. `draining`
-or `building` with the `sf update` alive, `building` with it dead, and `rollback_failed` leave the
-marker: the gates apply, and recovery at the start repairs the job states but starts no runner.
+`restart_pending` or `resuming` at the start finishes the update, and so does `draining` whose
+`sf update` died (at the start or while it runs). The start itself only reads the marker, so one that
+fails leaves it as it was. Once `sf serve` is up it writes `resuming` and asks the recorded jobs to go
+on, one by one, about a second for each; after each one, resumed or refused (logged), it writes the
+marker again without that job. After the last one it removes the marker, and the catch-up runs. The
+gates hold until then. An `sf serve` that ends in between leaves the other jobs in the marker for the
+next one. A marker that cannot be written or removed is logged; the jobs are resumed all the same, and
+the poll tries the removal again. A marker that somebody removes meanwhile is not written again.
+`draining` or `building` with the `sf update` alive, `building` with it dead, and `rollback_failed` leave the
+marker, and the gates apply. While there is a marker, recovery at the start repairs the job states but
+starts no runner.
 When the marker goes away (whoever removed it: a new `sf serve`, or `sf update` on a give-up, a
 rollback or `--abandon`), the catch-up runs: a runner for each job awaiting review that recovery
-left without one, one run-queue pass (which also resumes parked jobs whose limit reset), the
-hand-over of the jobs waiting with `config_locked`, and a check of each trigger in
+left without one, one run-queue pass (which also resumes parked jobs whose limit reset), one pass of
+the plan revisions, the hand-over of the jobs waiting with `config_locked`, and a check of each trigger in
 `update-skipped-checks.json` whose current Task file still has no stored check; then that file is
 deleted.
 

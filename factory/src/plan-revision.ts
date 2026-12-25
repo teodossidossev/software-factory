@@ -103,6 +103,8 @@ export interface PlanRevisionOptions {
   // Why no revision can run in a sandbox now (SF_SANDBOX off, no bwrap), or undefined.
   sandboxMissing: () => string | undefined;
   questions: RevisionQuestions;
+  // The updating marker: while it is true no revision starts; the catch-up after the update asks for a pass (wake).
+  updating?: () => boolean;
   // A question asked or closed, a revision started, ended or saved; never throws.
   onChange?: () => void;
   clock?: () => number;
@@ -153,7 +155,7 @@ export class PlanRevisions {
   readonly #timers: AutoTimers;
   #chain: Promise<void> = Promise.resolve();
   #queued: Promise<void> | undefined;
-  #running: { key: string; textSha: string; rounds: number; controller: AbortController } | undefined;
+  #running: { key: string; ref: TicketRef; textSha: string; rounds: number; controller: AbortController } | undefined;
   #runDone: Promise<void> = Promise.resolve();
   // The revisions ended so far: a pass that read queue.json before one ended launches none (its read
   // may lack what that one wrote); the end's own pass looks again.
@@ -218,6 +220,11 @@ export class PlanRevisions {
   // Whether a revision is at work: its run and the write of its outcome.
   get running(): boolean {
     return this.#running !== undefined;
+  }
+
+  // The ticket of that revision, or none (serve-busy).
+  get atWork(): TicketRef[] {
+    return this.#running === undefined ? [] : [this.#running.ref];
   }
 
   // sf serve stops: no pass any more, the running revision is cancelled (nothing counted), no timer.
@@ -641,9 +648,10 @@ export class PlanRevisions {
   // A revision starts under the ticket's lock (the approvals' and the writers'), after a last look:
   // still queued and not forced by hand, no revision ended since the pass read the queue, the same
   // text and rounds (no write under way), not a skeleton, no live job, no approval of it, still acting
-  // below the cap read now (the write looks at the check and the dependencies again). The
-  // Codex settings it runs with are resolved here, from the same policy. An approval after the start is
-  // the running revision's cancel.
+  // below the cap read now (the write looks at the check and the dependencies again), and last no
+  // update: with nothing awaited between that look and the launch, a revision that sf update's drain
+  // does not see in serve-busy never starts. The Codex settings it runs with are resolved here, from
+  // the same policy. An approval after the start is the running revision's cancel.
   async #dispatch(target: RevisionTarget, ended: number): Promise<void> {
     const ws = target.workspace.name;
     await this.#o.queue.withTicket(ws, target.ticket, async () => {
@@ -654,7 +662,7 @@ export class PlanRevisions {
         return;
       }
       const { stance } = await this.#stance(ws);
-      if (belowCap(stance, target.rounds)) {
+      if (belowCap(stance, target.rounds) && this.#o.updating?.() !== true) {
         this.#launch(target, revisionCodexSettings(this.#o.codex, stance.policy!));
       }
     });
@@ -662,7 +670,8 @@ export class PlanRevisions {
 
   #launch(target: RevisionTarget, settings: CodexCheckSettings): void {
     const controller = new AbortController();
-    this.#running = { key: keyOf({ workspace: target.workspace.name, ticket: target.ticket }), textSha: target.textSha, rounds: target.rounds, controller };
+    const ref = { workspace: target.workspace.name, ticket: target.ticket };
+    this.#running = { key: keyOf(ref), ref, textSha: target.textSha, rounds: target.rounds, controller };
     this.#changed();
     this.#runDone = this.#revise(target, settings, controller.signal).catch((error: unknown) => console.error(error)).finally(() => {
       this.#ended += 1;

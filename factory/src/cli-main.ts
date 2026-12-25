@@ -98,7 +98,7 @@ import { RETRY_LOOK_EVERY_MS, retriedNotifier, technicalRetryLook } from './tech
 import { turnLimitLine } from './turn-limit.js';
 import { watchEvents } from './watch.js';
 import { DEFAULT_BUDGET_USD, DEFAULT_TIMEOUT_MIN, positiveDecimal, runSmoke } from './live-smoke.js';
-import { INSTALLED_SF, serviceCommand } from './service.js';
+import { INSTALLED_SF, serveBusyLines, serviceCommand } from './service.js';
 import { isPlannerHook, plannerCommand, plannerHookCommand } from './planning-copy.js';
 import { plannerSession, startPlanner, stopPlanner } from './planner-session.js';
 import { prototypesRoot } from './prototypes.js';
@@ -109,7 +109,7 @@ import { DEFAULT_PORT, parsePort, USAGE } from './cli-usage.js';
 import { socketHandler } from './ipc-handlers.js';
 import { endRequestWaits } from './coordinator.js';
 import {
-  MARKER_POLL_MS, markerAtServeStart, markerLines, MarkerWatch, putMarkerBack, readSkippedChecks, recordSkippedCheck, refuseWhileUpdating, removeSkippedChecks, updateMarked,
+  MARKER_POLL_MS, markerAtServeStart, markerLines, MarkerWatch, readSkippedChecks, recordSkippedCheck, refuseWhileUpdating, removeSkippedChecks, updateMarked,
 } from './update.js';
 
 const dashboardOn = (): boolean => process.env.SF_DASHBOARD !== 'off';
@@ -200,7 +200,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     onQueueChanged: () => void revisions.wake(),
     onAdded: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
     onUnchecked: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
-    // The updating marker: no start or limit reset while sf update drains or builds.
+    // The updating marker: no start or limit reset until the update is over and its jobs run again.
     updating: () => updateMarked(config.stateDir),
     // A ticket queued by itself (auto_queue) is recorded in its history.
     history,
@@ -241,6 +241,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     revise: (target, settings, signal) => runRevision({
       ...target, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, configDir: configDir(), sandbox: config.sandbox !== undefined, signal, prepare: () => prepareRevision(target),
     }, settings),
+    updating: () => updateMarked(config.stateDir),
     onChange: () => {
       dashboard?.refreshSetup();
       dashboard?.coordinatorChanged();
@@ -271,17 +272,15 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   let boundMcpPort: number | undefined;
   // The socket first: it refuses a second sf serve on the same state before recovery touches it.
   const socket = await listenSocket(config.stateDir, socketHandler({
-    execution, queue: runQueue, checks, digests, worklog: timers.worklog, setup, mcpPort: () => boundMcpPort, toInstall: async () => landing?.updates.waiting(),
+    execution, queue: runQueue, checks, revisions, digests, worklog: timers.worklog, setup, mcpPort: () => boundMcpPort, toInstall: async () => landing?.updates.waiting(),
     stateDir: config.stateDir, testHooks: tests, onQueueChange: () => dashboard?.refreshSetup(), onCoordinatorChange: () => dashboard?.coordinatorChanged(),
     // The plan's waiting mark is on the tickets payload: the open pages get the tickets again.
     onPlannerChanged: (workspace, ticket) => dashboard?.refreshSetup([workspace, ticket]),
   }));
   let server;
-  // The updating marker at the start: the jobs of a finished (restart_pending) or dead
-  // (draining) update to resume, the marker removed already; or a marker that stays, under which
-  // recovery repairs the states but starts no runner.
-  // A start that fails after it took the marker puts it back, so the next sf serve resumes the jobs.
-  let atStart: Awaited<ReturnType<typeof markerAtServeStart>> | undefined;
+  // The updating marker at the start, only read here: an update to finish once this start is over (a start that fails leaves
+  // it to the next sf serve), or one that is not over. Under both, recovery repairs the states but starts no runner.
+  let atStart: Awaited<ReturnType<typeof markerAtServeStart>>;
   try {
     // The state format: a newer one is refused (state_too_new) before anything reads it.
     await checkStateVersion(config.stateDir);
@@ -291,11 +290,10 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
       console.error(`warning: ${narrowed}`);
     }
     atStart = await markerAtServeStart(config.stateDir);
-    await execution.recover({ startRunners: !atStart.gated });
+    await execution.recover({ startRunners: !atStart.gated && atStart.finish === undefined }); // under a marker the catch-up starts them
     server = await startServer(port, config.stateDir, handbook, await packageVersion(), execution, checks, history, runQueue, autoChecks, configDir());
     boundMcpPort = server.port;
   } catch (error) {
-    await putMarkerBack(config.stateDir, atStart?.taken).catch((putError: unknown) => console.error(putError));
     await socket.close();
     throw error;
   }
@@ -343,7 +341,6 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
       await removeToken(config.stateDir);
     }
   } catch (error) {
-    await putMarkerBack(config.stateDir, atStart.taken).catch((putError: unknown) => console.error(putError));
     await Promise.all([server.close(), socket.close(), preview.close(), autoChecks?.close()]);
     throw error;
   }
@@ -384,9 +381,10 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   const updaterEnv = shellEnv((options.fromEnvFile ?? []).filter((name) => name === 'SF_SERVICE_MEMORY_MAX'));
   landing = startAutoLand(execution, { stateDir: config.stateDir, queueStore, runQueue, setup, checks, revisions, digests, worklog: timers.worklog, packageRoot: PACKAGE_ROOT, updaterEnv, cli: fileURLToPath(new URL('./cli.js', import.meta.url)) });
   timers.start();
-  // The updating marker while sf serve runs: its poll; the catch-up once the marker is gone
-  // (what the gates held back), the resume of the jobs of an update that finished or died.
+  // The updating marker while sf serve runs: the resume of the jobs of an update that is built or died, under the marker;
+  // its poll; the catch-up once the marker is gone (what the gates held back).
   const catchUp = async (): Promise<void> => {
+    void revisions.wake();
     await execution.ensureResumable().catch((error: unknown) => console.error(error));
     await runQueue.schedule();
     await execution.handOverLocked().catch((error: unknown) => console.error(error));
@@ -399,8 +397,8 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     resume: ({ workspace, ticket }) => execution.resumePaused(workspace, ticket),
     catchUp,
   }, tests.markerPollMs ?? MARKER_POLL_MS);
-  if (atStart.resume !== undefined) {
-    markerWatch.finish(atStart.resume).catch((error: unknown) => console.error(error)).finally(() => markerWatch.start());
+  if (atStart.finish !== undefined) {
+    markerWatch.finish(atStart.finish).catch((error: unknown) => console.error(error)).finally(() => markerWatch.start());
   } else {
     markerWatch.start();
   }
@@ -1468,19 +1466,8 @@ async function servePid(): Promise<number | undefined> {
   }
 }
 
-// The Task checks and hand-overs running inside the answering sf serve, one line each, in the
-// texts of sf update's drain (sf service install refuses a restart while any runs).
-async function serveBusy(): Promise<string[]> {
-  const response = await callSocket(stateDir(), { command: 'serve-busy', args: [] });
-  if (!response.ok) {
-    throw new FactoryError(response.error.code, response.error.message);
-  }
-  const result = (response.result ?? {}) as { checks?: Array<{ workspace: string; ticket: string }>; handovers?: Array<{ workspace: string; ticket: string; step: string }> };
-  return [
-    ...(result.checks ?? []).map((check) => `the Task check of ${check.workspace}/${check.ticket}`),
-    ...(result.handovers ?? []).map((handover) => `the ${handover.step} of ${handover.workspace}/${handover.ticket}`),
-  ];
-}
+// What runs inside the answering sf serve (sf service install refuses a restart while anything does).
+const serveBusy = async (): Promise<string[]> => serveBusyLines(await request(socketName(COMMANDS.serveBusy), []));
 
 // The environment of the shell that ran sf, without what auth.env added, for sf service.
 function shellEnv(fromEnvFile: readonly string[]): NodeJS.ProcessEnv {

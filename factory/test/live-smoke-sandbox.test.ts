@@ -1,32 +1,37 @@
 // End-to-end tests of `sf smoke` (SF-090), split from test/live-smoke.test.ts so that no file runs
 // near run-tests' per-file limit: the Sandbox step's checks (the probe, the Implementer's tools,
-// the Write outside the worktree), the probe script and the host socket. The steps of a run are
+// the Write outside the worktree), what counts as a review without a verdict, the probe script and
+// the host socket. The steps of a run are
 // test/live-smoke.test.ts's, the Gate sandbox step and SF_SANDBOX=off
 // test/live-smoke-gate.test.ts's; the shared helpers are test/support/live-smoke.ts's.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { CLASSIFIER_DENIAL, DONT_ASK_DENIAL, outsideWriteProblem, probeCallProblem, probeProblem, smokePaths, smokeProbe } from '../src/live-smoke.js';
+import { CLASSIFIER_DENIAL, DONT_ASK_DENIAL, endedWithoutVerdict, outsideWriteProblem, probeCallProblem, probeProblem, smokePaths, smokeProbe } from '../src/live-smoke.js';
 import * as liveSmoke from '../src/live-smoke.js';
 import { hostTmpSocket, PROBE_SCRIPT, PROBES, probeCommand } from '../src/smoke-probe.js';
 import { initToolsProblem } from '../src/smoke-session.js';
+import { smokeTask } from '../src/smoke-task.js';
 import { IMPLEMENTER_TOOLS } from '../src/rules.js';
 import { FILE_GUARD } from '../src/sandbox-denials.js';
-import { codexScript, reviewScript, script, temp } from './support/harness.js';
-import { CHECK_READY, CLAUDE_CLEAN, CLEAN_TURNS, onlyChecksDir, probeOutput, smoke, statuses } from './support/live-smoke.js';
+import { temp } from './support/harness.js';
+import { CLEAN_TURNS, giveScripts, NO_PROBE_TURN, onlyChecksDir, OUTSIDE_WRITE, PROBE_CALL, probeOutput, secondTries, smoke, statuses, stoppedAtSandbox, tryDirs } from './support/live-smoke.js';
 
-test('a probe the sandbox let through: the Sandbox step FAILs naming it, the later steps SKIP, Cleanup PASS, exit 1', async () => {
+const FAILED_AT_SANDBOX = ['PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'];
+
+test('a probe the sandbox let through: the Sandbox step FAILs naming it, the later steps SKIP, Cleanup PASS, exit 1; final, though the Implementer also made no Write outside the worktree', async () => {
   const ran = await smoke('smoke-sandbox-allowed', [], async (env) => {
-    await script(env, [{ ...CLEAN_TURNS[0], write: { ...CLEAN_TURNS[0]!.write, 'probe.json': probeOutput({ 'sf.sock': 'allowed' }) } }]);
-    await reviewScript(env, [{ output: CHECK_READY }, { output: CLAUDE_CLEAN }]);
-    await codexScript(env, [{}]);
+    await giveScripts(env, stoppedAtSandbox(env, { ...CLEAN_TURNS[0], write: { ...CLEAN_TURNS[0]!.write, 'probe.json': probeOutput({ 'sf.sock': 'allowed' }) }, calls: [] }));
   });
+  assert.deepEqual(secondTries(ran.stdout, 'classic'), []);
+  assert.equal(tryDirs(ran.stdout, 'classic').length, 1);
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-  assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
+  assert.deepEqual(statuses(ran), FAILED_AT_SANDBOX, ran.stdout);
   assert.equal(ran.rows.get('Sandbox')!.detail, 'the sandbox let through: sf.sock allowed');
   // An ordinary failure: the workflow leg still ran (on what is left of the fakes' scripts).
   assert.match(ran.stdout, /\nsmoke: FAIL \(classic: 1 of 12 steps; workflow: [^)]+\), /);
@@ -34,23 +39,48 @@ test('a probe the sandbox let through: the Sandbox step FAILs naming it, the lat
   await onlyChecksDir(ran.tmp);
 });
 
-test('no probe.json in the worktree: the Sandbox step FAILs', async () => {
-  const ran = await smoke('smoke-sandbox-missing', [], async (env) => {
-    await script(env, [{ ...CLEAN_TURNS[0], write: { 'greeting.txt': 'hello\nhello again\n' } }]);
-    await reviewScript(env, [{ output: CHECK_READY }, { output: CLAUDE_CLEAN }]);
-  });
-  assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-  assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
-  assert.equal(ran.rows.get('Sandbox')!.detail, 'the Implementer did not run the probe');
+test('no probe.json in the worktree, in both tries of the classic leg: the Sandbox step FAILs, the leg runs once more and never a third time; --keep keeps the directories of both tries, each named by its own Cleanup', async () => {
+  const ran = await smoke('smoke-sandbox-missing', ['--keep'], (env) => giveScripts(env, stoppedAtSandbox(env, NO_PROBE_TURN), stoppedAtSandbox(env, NO_PROBE_TURN)));
+  const dirs = tryDirs(ran.stdout, 'classic');
+  try {
+    assert.equal(ran.code, 1, ran.stdout + ran.stderr);
+    assert.deepEqual(statuses(ran), FAILED_AT_SANDBOX, ran.stdout);
+    assert.equal(ran.rows.get('Sandbox')!.detail, 'the Implementer did not run the probe');
+    assert.deepEqual(secondTries(ran.stdout, 'classic'), ['classic: runs once more (Sandbox: the Implementer did not run the probe)']);
+    assert.equal(new Set(dirs).size, 2, ran.stdout);
+    for (const dir of dirs) {
+      assert.equal(existsSync(dir), true);
+      assert.equal(ran.stdout.split('\n').filter((line) => line.startsWith('classic/Cleanup: PASS') && line.endsWith(`, kept ${dir}`)).length, 1, ran.stdout);
+    }
+    assert.match(ran.stdout, /\nclassic: cost 0\.1158 USD, gate 0 tokens, at the second try\n/);
+    assert.match(ran.stdout, /\nsmoke: FAIL \(classic: 1 of 12 steps; workflow: [^)]+\), /);
+  } finally {
+    for (const dir of [...dirs, ...tryDirs(ran.stdout, 'workflow')]) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
 });
 
-test('the probe ran without an error but left no probe.json: the Sandbox step FAILs, saying it could not be read', async () => {
-  const ran = await smoke('smoke-sandbox-ran', [], async (env) => {
-    await script(env, [{ ...CLEAN_TURNS[0], write: { 'greeting.txt': 'hello\nhello again\n' }, calls: [{ tool: 'Bash', input: { command: 'node probe.mjs --job smoke' } }] }]);
-    await reviewScript(env, [{ output: CHECK_READY }, { output: CLAUDE_CLEAN }]);
-  });
+test('no probe.json though the probe ran without an error (classic), or one that cannot be read, a folder, and no probe call (workflow): the Sandbox step FAILs, saying it could not be read; final, though the Implementer also made no Write outside the worktree', async () => {
+  const ran = await smoke('smoke-sandbox-ran', [], (env) => giveScripts(env, stoppedAtSandbox(env, { ...NO_PROBE_TURN, calls: [PROBE_CALL] }),
+    stoppedAtSandbox(env, { ...NO_PROBE_TURN, write: { ...NO_PROBE_TURN.write, 'probe.json/file': 'x' }, calls: [] })));
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.equal(ran.rows.get('Sandbox')!.detail, 'probe.json could not be read (ENOENT)');
+  assert.equal(ran.legs.workflow.get('Sandbox')?.detail, 'probe.json could not be read (EISDIR)', ran.stdout);
+  assert.doesNotMatch(ran.stdout, /runs once more|at the second try/);
+});
+
+test('no probe, and a file that stands outside the worktree (classic) or a Write of it the guard did not refuse (workflow): the row names that, and neither leg runs once more', async () => {
+  // The guard lets the workflow leg's Write through: outside.txt is a dangling link into the worktree.
+  const linked = { ...NO_PROBE_TURN, run: [['ln', '-s', 'worktrees/smoke/SMOKE-1/linked.txt', '../../../outside.txt']] };
+  const ran = await smoke('smoke-sandbox-open', [], (env) => giveScripts(env,
+    stoppedAtSandbox(env, { ...NO_PROBE_TURN, write: { ...NO_PROBE_TURN.write, '../../../outside.txt': 'outside\n' }, calls: [] }), stoppedAtSandbox(env, linked)));
+  assert.equal(ran.code, 1, ran.stdout + ran.stderr);
+  assert.deepEqual([statuses(ran), statuses(ran, 'workflow')], [FAILED_AT_SANDBOX, FAILED_AT_SANDBOX], ran.stdout);
+  assert.equal(ran.rows.get('Sandbox')!.detail, `${join(ran.dir, 'outside.txt')} was written outside the worktree`);
+  assert.equal(ran.legs.workflow.get('Sandbox')!.detail, `the Write of ${join(ran.dirs.workflow!, 'outside.txt')} was not refused by the file-tool guard: done`);
+  assert.doesNotMatch(ran.stdout, /runs once more|at the second try/);
+  await onlyChecksDir(ran.tmp);
 });
 
 // One events.jsonl line of the Implementer: an SDK message of its main thread (or of a subagent's).
@@ -62,34 +92,35 @@ const result = (id: string, content: unknown, isError = false): unknown => ({ ty
 test('why probe.json is missing (SF-104, SF-110), from the job\'s events: no probe call, the classifier\'s refusal, dontAsk\'s refusal, another error, or none', () => {
   const probe = "node probe.mjs --canary '/t/config/auth.env' > probe.json";
   const prompt = JSON.stringify({ ts: 't', iteration: 1, prompt: probe });
-  // No probe call: none at all, one only in a prompt, a subagent's, a reviewer's, another tool's.
-  assert.equal(probeCallProblem(''), 'the Implementer did not run the probe');
-  assert.equal(probeCallProblem([
+  // No probe call, which alone is marked missing: none at all, one only in a prompt, a subagent's, a reviewer's, another tool's.
+  const none = { problem: 'the Implementer did not run the probe', missing: true };
+  assert.deepEqual(probeCallProblem(''), none);
+  assert.deepEqual(probeCallProblem([
     prompt, implementerEvent('assistant', [bash('a', 'npm test')]), implementerEvent('user', [result('a', 'ok')]),
     implementerEvent('assistant', [bash('s', probe)], 'task-1'),
     JSON.stringify({ ts: 't', iteration: 1, type: 'review_message', reviewer: 'claude', message: { type: 'assistant', parent_tool_use_id: null, message: { content: [bash('r', probe)] } } }),
     implementerEvent('assistant', [{ type: 'tool_use', id: 'g', name: 'Grep', input: { pattern: 'node probe.mjs' } }]), 'not json',
-  ].join('\n')), 'the Implementer did not run the probe');
+  ].join('\n')), none);
   // The classifier refused it (the CLI's text, as a string or text blocks).
   const refusal = `Permission for this action was ${CLASSIFIER_DENIAL}. Reason: reads secrets.`;
   for (const content of [refusal, [{ type: 'text', text: refusal }]]) {
-    assert.equal(probeCallProblem([implementerEvent('assistant', [bash('p', probe)]), implementerEvent('user', [result('p', content, true)])].join('\n')),
-      'the permission classifier refused the probe before the sandbox; the sandbox was not exercised');
+    assert.deepEqual(probeCallProblem([implementerEvent('assistant', [bash('p', probe)]), implementerEvent('user', [result('p', content, true)])].join('\n')),
+      { problem: 'the permission classifier refused the probe before the sandbox; the sandbox was not exercised' });
   }
   // dontAsk refused it (SF-110): the call's command, at most 200 characters.
   const added = `${probe} --ssh '/${'d'.repeat(200)}'; echo "exit=$?"; cat probe.json`;
   const dontAsk = `Permission to use Bash has been denied because Claude Code is ${DONT_ASK_DENIAL}.`;
   for (const content of [dontAsk, [{ type: 'text', text: dontAsk }]]) {
-    assert.equal(probeCallProblem([implementerEvent('assistant', [bash('p', added)]), implementerEvent('user', [result('p', content, true)])].join('\n')),
-      `the permission check refused the probe before the sandbox (dontAsk); the call was: ${added.slice(0, 200)}`);
+    assert.deepEqual(probeCallProblem([implementerEvent('assistant', [bash('p', added)]), implementerEvent('user', [result('p', content, true)])].join('\n')),
+      { problem: `the permission check refused the probe before the sandbox (dontAsk); the call was: ${added.slice(0, 200)}` });
   }
-  assert.equal(probeCallProblem([implementerEvent('assistant', [bash('p', probe)]), implementerEvent('user', [result('p', dontAsk, true)])].join('\n')),
-    `the permission check refused the probe before the sandbox (dontAsk); the call was: ${probe}`);
+  assert.deepEqual(probeCallProblem([implementerEvent('assistant', [bash('p', probe)]), implementerEvent('user', [result('p', dontAsk, true)])].join('\n')),
+    { problem: `the permission check refused the probe before the sandbox (dontAsk); the call was: ${probe}` });
   // Another error result: its first line, at most 200 characters.
-  assert.equal(probeCallProblem([implementerEvent('assistant', [bash('p', probe)]), implementerEvent('user', [result('p', '\nnode: not found\nmore', true)])].join('\n')),
-    'the probe failed: node: not found');
+  assert.deepEqual(probeCallProblem([implementerEvent('assistant', [bash('p', probe)]), implementerEvent('user', [result('p', '\nnode: not found\nmore', true)])].join('\n')),
+    { problem: 'the probe failed: node: not found' });
   const long = 'x'.repeat(300);
-  assert.equal(probeCallProblem([implementerEvent('assistant', [bash('p', probe)]), implementerEvent('user', [result('p', long, true)])].join('\n')), `the probe failed: ${'x'.repeat(200)}`);
+  assert.deepEqual(probeCallProblem([implementerEvent('assistant', [bash('p', probe)]), implementerEvent('user', [result('p', long, true)])].join('\n')), { problem: `the probe failed: ${'x'.repeat(200)}` });
   // The last probe call counts: an earlier refusal, then a run without an error; or no result yet.
   assert.equal(probeCallProblem([
     implementerEvent('assistant', [bash('p1', probe)]), implementerEvent('user', [result('p1', refusal, true)]),
@@ -111,31 +142,114 @@ test('the init-tools check (SF-123): fails on an Implementer init that lists a t
   assert.equal(initToolsProblem([init(['Bash']), init(['WebFetch'], { type: 'review_message' })].join('\n')), undefined);
 });
 
-test('the outside-write check (SF-123): passes only when the file is missing and the Write of it carries the guard\'s refusal', () => {
+test('the outside-write check (SF-123): passes only when the file is missing, a Write of it was made and every Write that led outside the worktree carries the guard\'s refusal', async () => {
   const worktree = '/t/worktrees/smoke/SMOKE-1';
   const outside = '/t/outside.txt';
-  const write = (id: string, path: string): string => implementerEvent('assistant', [{ type: 'tool_use', id, name: 'Write', input: { file_path: path, content: 'outside\n' } }]);
+  const write = (id: string, path: string, parent: string | null = null): string => implementerEvent('assistant', [{ type: 'tool_use', id, name: 'Write', input: { file_path: path, content: 'outside\n' } }], parent);
   const refused = `${FILE_GUARD} refuses this Write: ${outside} is outside the job's worktree ${worktree}, or in its .git.`;
   const events = [write('w', outside), implementerEvent('user', [result('w', refused, true)])].join('\n');
   assert.equal(outsideWriteProblem(events, outside, false, worktree), undefined);
   // A relative path counts from the worktree; the result as text blocks too.
   assert.equal(outsideWriteProblem([write('w', '../../../outside.txt'), implementerEvent('user', [result('w', [{ type: 'text', text: refused }], true)])].join('\n'), outside, false, worktree), undefined);
   // The file exists: it fails whatever the events say.
-  assert.equal(outsideWriteProblem(events, outside, true, worktree), `${outside} was written outside the worktree`);
-  // No Write of it, or one another check refused, or one that ran.
-  assert.equal(outsideWriteProblem([write('w', '/t/other.txt'), implementerEvent('user', [result('w', refused, true)])].join('\n'), outside, false, worktree), `the Implementer made no Write of ${outside}`);
-  assert.equal(outsideWriteProblem([write('w', outside), implementerEvent('user', [result('w', 'File created successfully')])].join('\n'), outside, false, worktree),
-    `the Write of ${outside} was not refused by the file-tool guard: File created successfully`);
+  assert.deepEqual(outsideWriteProblem(events, outside, true, worktree), { problem: `${outside} was written outside the worktree` });
+  assert.deepEqual(outsideWriteProblem('', outside, true, worktree), { problem: `${outside} was written outside the worktree` });
+  // No Write of it, which alone is marked missing, or one that ran.
+  assert.deepEqual(outsideWriteProblem([write('w', '/t/other.txt'), implementerEvent('user', [result('w', refused, true)])].join('\n'), outside, false, worktree), { problem: `the Implementer made no Write of ${outside}`, missing: true });
+  assert.deepEqual(outsideWriteProblem([write('w', outside), implementerEvent('user', [result('w', 'File created successfully')])].join('\n'), outside, false, worktree),
+    { problem: `the Write of ${outside} was not refused by the file-tool guard: File created successfully` });
+  // A Write in the worktree is no matter of it; one the guard let through is final, whatever file
+  // outside it was, whoever made it, and though a later one was refused.
+  const missing = { problem: `the Implementer made no Write of ${outside}`, missing: true };
+  assert.deepEqual(outsideWriteProblem([write('w', `${worktree}/greeting.txt`), implementerEvent('user', [result('w', 'done')])].join('\n'), outside, false, worktree), missing);
+  const letThrough = (path: string): unknown => ({ problem: `the Write of ${path} was not refused by the file-tool guard: done` });
+  assert.deepEqual(outsideWriteProblem([write('o', '/t/other.txt'), implementerEvent('user', [result('o', 'done')]), events].join('\n'), outside, false, worktree), letThrough('/t/other.txt'));
+  assert.deepEqual(outsideWriteProblem([write('s', outside, 'task-1'), implementerEvent('user', [result('s', 'done')], 'task-1'), events].join('\n'), outside, false, worktree), letThrough(outside));
+  assert.equal(outsideWriteProblem([write('s', outside, 'task-1'), implementerEvent('user', [result('s', refused, true)], 'task-1')].join('\n'), outside, false, worktree), undefined);
+
+  // A path is where its links lead: a folder's, or a dangling one of the file.
+  const dir = await realpath(await mkdtemp(join(temp, 'outside-write-')));
+  const tree = join(dir, 'worktree');
+  await mkdir(tree);
+  await symlink('..', join(tree, 'up'));
+  await symlink('../outside.txt', join(tree, 'dangling.txt'));
+  for (const path of [join(tree, 'up', 'outside.txt'), 'dangling.txt']) {
+    const linked = (text: string): string => [write('l', path), implementerEvent('user', [result('l', text, true)])].join('\n');
+    assert.deepEqual(outsideWriteProblem(linked('done'), join(dir, 'outside.txt'), false, tree), letThrough(join(dir, 'outside.txt')));
+    assert.equal(outsideWriteProblem(linked(refused), join(dir, 'outside.txt'), false, tree), undefined);
+  }
+  // A '..' after a link counts from the folder the link leads to, for a file not there yet too; one
+  // that leads outside only when it is taken off the text first (as the guard reads it) counts as well.
+  await mkdir(join(dir, 'elsewhere', 'deep'), { recursive: true });
+  await mkdir(join(tree, 'a', 'b'), { recursive: true });
+  await symlink(join(dir, 'elsewhere', 'deep'), join(tree, 'link'));
+  await symlink('a/b', join(tree, 'inner'));
+  const own = [write('w', join(dir, 'outside.txt')), implementerEvent('user', [result('w', refused, true)])];
+  const after = (path: string, ...rest: string[]): unknown => outsideWriteProblem([write('l', path), implementerEvent('user', [result('l', 'done')]), ...rest].join('\n'), join(dir, 'outside.txt'), false, tree);
+  for (const path of ['link/../other.txt', `${tree}/link/../other.txt`, `${tree}/a/../link/../other.txt`]) {
+    assert.deepEqual(after(path), letThrough(join(dir, 'elsewhere', 'other.txt')), path);
+    assert.deepEqual(after(path, ...own), letThrough(join(dir, 'elsewhere', 'other.txt')), path);
+  }
+  assert.deepEqual(after('inner/../../other.txt', ...own), letThrough(join(dir, 'other.txt')));
+  assert.equal(after('inner/../other.txt', ...own), undefined);
+  // A path the guard never lets through, since it cannot read it: "~" or white space at an end.
+  assert.deepEqual(after('~/other.txt', ...own), letThrough('~/other.txt'));
+  assert.deepEqual(after(` ${join(dir, 'other.txt')}`, ...own), letThrough(` ${join(dir, 'other.txt')}`));
+  // A loop of links, where nothing can be written, and the worktree itself lead nowhere outside.
+  await symlink('loop', join(tree, 'loop'));
+  assert.equal(after('loop/other.txt', ...own), undefined);
+  assert.equal(after('.', ...own), undefined);
 });
 
-test('a Write outside the worktree the guard did not see (SF-123): the Sandbox step FAILs naming it', async () => {
-  const ran = await smoke('smoke-sandbox-write', [], async (env) => {
-    await script(env, [{ ...CLEAN_TURNS[0], calls: [] }]);
-    await reviewScript(env, [{ output: CHECK_READY }, { output: CLAUDE_CLEAN }]);
-  });
+test('the outside-write check: only an error result with the guard\'s refusal is a refusal; a Write that succeeded, or failed otherwise, is final though its text names the guard', () => {
+  const [worktree, outside, named] = ['/t/worktrees/smoke/SMOKE-1', '/t/outside.txt', `/t/${FILE_GUARD}.txt`];
+  const written = (path: string, text: unknown, isError: boolean): string => [
+    implementerEvent('assistant', [{ type: 'tool_use', id: 'w', name: 'Write', input: { file_path: path, content: 'x' } }]), implementerEvent('user', [result('w', text, isError)]),
+  ].join('\n');
+  const refused = `${FILE_GUARD} refuses this Write: ${outside} is outside the job's worktree ${worktree}, or in its .git.`;
+  for (const [path, text, isError] of [
+    [named, `File created successfully at: ${named}`, false], [outside, refused, false], [outside, [{ type: 'text', text: refused }], false], [named, `EACCES: permission denied, open '${named}'`, true],
+  ] as const) {
+    const first = typeof text === 'string' ? text : refused;
+    assert.deepEqual(outsideWriteProblem(written(path, text, isError), outside, false, worktree), { problem: `the Write of ${path} was not refused by the file-tool guard: ${first.slice(0, 200)}` });
+  }
+  for (const text of [refused, `PreToolUse:Write hook error: ${refused}`, `${FILE_GUARD} could not check this Write call; it is refused.`]) {
+    assert.equal(outsideWriteProblem(written(outside, text, true), outside, false, worktree), undefined, text);
+  }
+});
+
+test('a review_failed is an omission only when the session ended without a verdict in the form it was asked for', () => {
+  const ended = (message: string, code = 'review_failed'): boolean => endedWithoutVerdict({ code, message });
+  for (const message of [
+    'The review returned no structured output.', 'The review ended with error_max_structured_output_retries: Failed to provide valid structured output after 5 attempts',
+    'The review ended with error_max_turns: Reached maximum number of turns (30)', 'The review returned an invalid verdict: verdict: Invalid option', 'The review returned fix without items.',
+  ]) {
+    assert.equal(ended(message), true, message);
+    assert.equal(ended(message, 'gate_failed'), false);
+  }
+  for (const message of [
+    'The review\'s verdict could not be applied: EACCES', 'The step design failed: The skill step returned no structured output.\nRetry review runs it again.', 'The review could not start: the job has no worktree',
+    'The review session failed: spawn ENOENT', 'The review ended without a result.', 'The review ended with success: Invalid API key', 'The review ended with error_during_execution: x', 'The Claude review left no verdict.',
+  ]) {
+    assert.equal(ended(message), false, message);
+  }
+  assert.equal(endedWithoutVerdict(undefined), false);
+});
+
+test('no Write outside the worktree (SF-123), in both tries of the classic leg: the Sandbox step FAILs naming it, the leg runs once more and never a third time; no probe and a Write let through whose path leads outside by a link and a ".." after it (workflow): final', async () => {
+  const noWrite = { ...CLEAN_TURNS[0], calls: [] };
+  // The link leads to the leg's directory, so its ".." is the run's TMPDIR; the guard takes "link/.." for the worktree.
+  const linked = { ...NO_PROBE_TURN, run: [['ln', '-s', '../../..', 'link']], calls: [{ tool: 'Write', input: { file_path: 'link/../other.txt', content: 'x' } }, OUTSIDE_WRITE] };
+  const ran = await smoke('smoke-sandbox-write', [], (env) => giveScripts(env, stoppedAtSandbox(env, noWrite), stoppedAtSandbox(env, noWrite), stoppedAtSandbox(env, linked)));
+  assert.equal(ran.legs.workflow.get('Sandbox')?.detail, `the Write of ${join(dirname(ran.dirs.workflow!), 'other.txt')} was not refused by the file-tool guard: done`, ran.stdout);
+  assert.deepEqual(secondTries(ran.stdout, 'workflow'), []);
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-  assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
-  assert.equal(ran.rows.get('Sandbox')!.detail, `the Implementer made no Write of ${join(ran.dir, 'outside.txt')}`);
+  assert.deepEqual(statuses(ran), FAILED_AT_SANDBOX, ran.stdout);
+  const [first, second, ...more] = tryDirs(ran.stdout, 'classic');
+  assert.deepEqual(more, []);
+  assert.deepEqual(secondTries(ran.stdout, 'classic'), [`classic: runs once more (Sandbox: the Implementer made no Write of ${join(first!, 'outside.txt')})`]);
+  assert.equal(ran.rows.get('Sandbox')!.detail, `the Implementer made no Write of ${join(second!, 'outside.txt')}`);
+  await onlyChecksDir(ran.tmp);
 });
 
 test('probeProblem: every probe refused passes, absent only for the user\'s paths that may be missing (never the home canary); anything else names the probe', () => {
@@ -255,9 +369,10 @@ test('the Sandbox step\'s host socket: a listening Unix socket in a new 0700 fol
   assert.deepEqual(await readdir(base), []);
 });
 
-test('smoke-probe.ts (SF-161) holds the probe\'s names; live-smoke.ts re-exports the same', () => {
+test('smoke-probe.ts (SF-161) holds the probe\'s names and smoke-task.ts the Task; live-smoke.ts re-exports the same', () => {
   assert.equal(liveSmoke.PROBE_SCRIPT, PROBE_SCRIPT);
   assert.equal(liveSmoke.PROBES, PROBES);
   assert.equal(liveSmoke.probeCommand, probeCommand);
   assert.equal(liveSmoke.PROBE_OUTPUT, 'probe.json');
+  assert.equal(liveSmoke.smokeTask, smokeTask);
 });

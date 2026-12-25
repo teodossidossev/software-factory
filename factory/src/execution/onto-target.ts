@@ -4,6 +4,7 @@
 // worktree may go there, conflictAt gives the merge as Git writes it, moveOnto makes the move, and
 // failedRunFix and conflictFixContent write what the Implementer is told. After the turn, markersLeft finds
 // the conflict markers it left, and mergedBaseline gives the delta round what it measures from (turns.ts).
+// mergeTreeAt makes the merge that conflictAt reads, and a clean one for the tests step's run of a part.
 //
 // At Commit the reviewed change is a commit by then, in a stopped rebase: backToBase aborts that and puts the
 // change back on its base, uncommitted, before anything else is asked. abortLeftRebase aborts the rebase that
@@ -87,11 +88,12 @@ interface Listing {
   names?: 'exact' | 'bytes';
   settings?: readonly string[];
   env?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 // The entries of a NUL-separated list; throws when Git fails or the list is too long.
-async function list(cwd: string, args: string[], { names, settings = [], env = {} }: Listing = {}): Promise<string[]> {
-  const result = await runGit(cwd, [...settings, ...args], MAX_LIST_BYTES + 1, GIT_TIMEOUT_MS, env); // cut once it reaches its bound
+async function list(cwd: string, args: string[], { names, settings = [], env = {}, signal }: Listing = {}): Promise<string[]> {
+  const result = await runGit(cwd, [...settings, ...args], MAX_LIST_BYTES + 1, GIT_TIMEOUT_MS, env, undefined, signal); // cut once it reaches its bound
   if (result.truncated) {
     throw new Error(`git ${args[0]} listed more than ${MAX_LIST_BYTES} bytes`);
   }
@@ -514,14 +516,19 @@ export async function abortLeftRebase(worktree: string): Promise<boolean> {
   return (newest.startsWith(REBASE_ACTION) || (newest === OWN_ABORT && (await runsOwnExec(worktree)))) && (await abortOnBranch(worktree));
 }
 
-// The merge of the commit change into into.commit as Git writes it, in the workspace's checkout: the tree
-// with its conflict markers, the files in conflict, and what Git says of each conflict, one line each,
-// the target's commit named as its ref and the change's as "your change" (after a "~" either is part of a
-// file's name). mergeBase: the base that Git measures both from in place of the one it finds, for a change
-// that sits on commits of another ticket (its rebase is --onto); it needs Git 2.40. Under the merge's own Git
-// lock, time limit and signal. Throws when Git does not end in a conflict that names a file, a merge without
-// one among it, and for a name that is not UTF-8.
-export async function conflictAt(options: Pick<CheckWorktreeOptions, 'checkout' | 'gitLocked' | 'gitTimeoutMs' | 'signal'>, into: MergedInto, change: string, mergeBase?: string): Promise<{ onto: Onto; said: string[] }> {
+// What the merges below use of a run's options: its checkout, Git lock, time limit and signal.
+type MergeOptions = Pick<CheckWorktreeOptions, 'checkout' | 'gitLocked' | 'gitTimeoutMs' | 'signal'>;
+
+// A merge as `git merge-tree -z` gives it: its tree, or a conflict's output, as Git wrote it: listed, the tree
+// with the markers and at least one file in conflict, and messages, what Git says of each conflict.
+export type MergedTree = { clean: true; tree: string } | { clean: false; listed: Buffer; messages: Buffer };
+
+// The merge of the commit change into into.commit, in the workspace's checkout and without a worktree: no
+// branch, index or file changes. mergeBase: the base that Git measures both from in place of the one it
+// finds, for a change that sits on commits of another ticket (its rebase is --onto); it needs Git 2.40. Under
+// the merge's own Git lock, time limit and signal. Throws when Git ends in neither a clean merge nor a
+// conflict that names a file.
+export async function mergeTreeAt(options: MergeOptions, into: MergedInto, change: string, mergeBase?: string): Promise<MergedTree> {
   const args = ['-c', 'merge.conflictStyle=merge', 'merge-tree', '--write-tree', ...(mergeBase === undefined ? [] : [`--merge-base=${mergeBase}`]), '--name-only', '-z', into.commit, change];
   const limit = options.gitTimeoutMs ?? MERGE_TIMEOUT_MS;
   const { code, stdout, stderr, truncated } = await options.gitLocked(() => runGit(options.checkout, args, MAX_LIST_BYTES, limit, {}, undefined, options.signal));
@@ -531,21 +538,41 @@ export async function conflictAt(options: Pick<CheckWorktreeOptions, 'checkout' 
   if (code === UNKNOWN_OPTION && mergeBase !== undefined) {
     throw new Error(`git merge-tree --merge-base needs Git 2.40 or later: ${stderr.trim().split('\n')[0]}`);
   }
+  if (code === 0) {
+    const [tree = ''] = entries(stdout);
+    if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(tree)) {
+      throw new Error('git merge-tree named no tree');
+    }
+    return { clean: true, tree };
+  }
   if (code !== 1) {
-    throw new Error(code === 0 ? 'git merge-tree found no conflict' : gitFailure(args, { code, stdout, stderr }));
+    throw new Error(gitFailure(args, { code, stdout, stderr }));
   }
   // The tree and the files, up to the first empty entry; then the messages.
   const end = stdout.indexOf('\0\0');
-  const [tree = '', ...files] = new TextDecoder('utf-8', { fatal: true }).decode(stdout.subarray(0, Math.max(end, 0))).split('\0');
-  if (files.length === 0) {
+  const listed = stdout.subarray(0, Math.max(end, 0));
+  if (!listed.includes('\0')) {
     // Git ends so for a commit it does not have too.
     throw new Error(stderr.trim() === '' ? 'git merge-tree named no file in conflict' : gitFailure(args, { code, stdout, stderr }));
   }
+  return { clean: false, listed, messages: stdout.subarray(end + 2) };
+}
+
+// The conflict of that merge (mergeTreeAt, with its parameters) as Git writes it: the tree with its conflict
+// markers, the files in conflict, and what Git says of each conflict, one line each, the target's commit
+// named as its ref and the change's as "your change" (after a "~" either is part of a file's name). Throws
+// for a merge without a conflict too, and for a name that is not UTF-8.
+export async function conflictAt(options: MergeOptions, into: MergedInto, change: string, mergeBase?: string): Promise<{ onto: Onto; said: string[] }> {
+  const merged = await mergeTreeAt(options, into, change, mergeBase);
+  if (merged.clean) {
+    throw new Error('git merge-tree found no conflict');
+  }
+  const [tree = '', ...files] = new TextDecoder('utf-8', { fatal: true }).decode(merged.listed).split('\0');
   const named = (text: string): string => oneLine(text)
     .replace(new RegExp(`(?<!~)${into.commit}`, 'gu'), () => into.ref)
     .replace(new RegExp(`(?<!~)${change}`, 'gu'), 'your change');
   // Each message: how many paths, the paths, its type, its text.
-  const fields = stdout.subarray(end + 2).toString('utf8').split('\0');
+  const fields = merged.messages.toString('utf8').split('\0');
   const said: string[] = [];
   for (let index = 0; index + 2 < fields.length;) {
     const type = index + 1 + Number(fields[index]);
@@ -558,6 +585,14 @@ export async function conflictAt(options: Pick<CheckWorktreeOptions, 'checkout' 
     index = type + 2;
   }
   return { onto: { target: into.commit, tree, files }, said };
+}
+
+// The first path by which a merge's tree has other submodules than into.commit: a submodule, or the .gitmodules
+// that says where each is fetched from. A new worktree at such a tree would fetch, with the user's own access,
+// from a remote that the change names, and register it in the repository's shared configuration.
+export async function submodulesChanged({ checkout, signal }: Pick<MergeOptions, 'checkout' | 'signal'>, into: MergedInto, tree: string): Promise<string | undefined> {
+  return (await differences(checkout, into.commit, tree, { signal }))
+    .find(({ path, before, after }) => path === '.gitmodules' || before === SUBMODULE_MODE || after === SUBMODULE_MODE)?.path;
 }
 
 // The reviewed files in whose place the merge has a folder that a cut-off move made already. Git would warn

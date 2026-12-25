@@ -7,9 +7,11 @@
 // job's base (the tree and parent of the commit the factory will make), merged as the merge check
 // merges (src/merge-check.ts) in a temporary detached worktree at the target's commit
 // (<worktreeRoot>/<workspace>/.tests-merge-<ticket>-<random>), removed however the run ends and
-// before its end applies. A conflict is the result of the run where the worktree may go onto the target
-// (onto-target.ts's movesOnto: the workflow engine alone): no test runs, and its Fix asks the
-// Implementer to resolve it there; the Fix of a run on the merge that failed takes the worktree onto the
+// before its end applies. A part (a job that builds on another ticket) runs there on the workflow engine
+// alone, once it targets its base branch, and its worktree is at a commit of the merge that mergeTreeAt
+// (onto-target.ts) makes with the part's base. A conflict is the result of the run where the worktree may
+// go onto the target (onto-target.ts's movesOnto: the workflow engine alone): no test runs, and its Fix
+// asks the Implementer to resolve it there; the Fix of a run on the merge that failed takes the worktree onto the
 // target too. Any other conflict, and any other failure to build the merge, runs on the worktree,
 // as does the quality floor's Retry (TestsContext.onWorktree). Where jobs land by themselves the run
 // waits for the landing before it and reads the target again (landing-turn.ts). A frozen workflow's own
@@ -22,6 +24,7 @@
 // captured under the Git lock before the command's clock starts, or at a reuse's lookup; on the
 // merge its tree), and a reuse's original pass when its result proves it (reusedSource); its id
 // goes back onto the record (attachCommandResult) before the tests event.
+import { sitsOnPart } from '../builds-on.js';
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
@@ -33,7 +36,7 @@ import { pathDenials } from '../sandbox-denials.js';
 import { failureText, type GithubRun, inlineCommand, type MergedInto, reusableRun, type ReusedRun, runTestCommand, TEST_FIX_ROUNDS, TESTS_FAILED, type TestsMergeOutcome, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
 import { OutputTail } from '../result-evidence.js';
 import { scrubText } from './auto-land.js';
-import { CONFLICT_TITLE, conflictAt, conflictFixContent, failedRunFix, movesOnto } from './onto-target.js';
+import { CONFLICT_TITLE, conflictAt, conflictFixContent, failedRunFix, mergeTreeAt, movesOnto, submodulesChanged } from './onto-target.js';
 import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
 import { changeCommit, changeMessage, testsOnGithub } from './github-tests.js';
 import { awaitLandings, GIT_LOCK_WAIT_MS, gitLockWithin, landingBefore, landsNext, RunLane, TargetNotSaved, targetNow, worktreeLocks } from './landing-turn.js';
@@ -504,13 +507,18 @@ export class TestStep {
   // Where the run goes. On the merge when launch.merged says so (the workflow's own literal, or false for a
   // quality floor's Retry replayed after its runner ended, workflow-command-settings.ts; undefined: when
   // the workspace has test_merged, as the registry holds it now; one that cannot be read counts as
-  // without), the job builds on no other ticket, its target
-  // moved since its base and the iteration has a commit_tree: the leftovers of earlier runs on the
-  // merge removed, the change as a commit (#changeCommit), a detached worktree at the target's commit
-  // and the merge of that commit in it, as the merge check builds its own; then one tests_merge
-  // event. After a conflict the merge's worktree is removed before the event, and the answer is conflict,
-  // its files in the event, where the job's worktree may go onto the target (#conflictOf: a look, which
-  // #tested takes again under the operation lock). Any other conflict, and any other failure to build it:
+  // without), its target moved since its base and the iteration has a commit_tree; a part (a job that
+  // builds on another ticket) only on the workflow engine, and once it no longer sits on that ticket's
+  // commit (sitsOnPart). The leftovers of earlier runs on the merge are removed and the change is made a
+  // commit (changeCommit); then a detached worktree at the target's commit and the merge of that commit in
+  // it, as the merge check builds its own. A part's base is the other ticket's commit, which the target may
+  // have only as a squash, so Git is given it as the merge base: mergeTreeAt makes the merge first, and the
+  // worktree is added at a commit of its tree on the target. The worktree's submodules are then set up from that
+  // tree, not from the target, so a part that changes them counts as a merge that could not be built
+  // (submodulesChanged). Then one tests_merge event. After a conflict
+  // the merge's worktree is removed before the event, and the answer is conflict, its files in the event,
+  // where the job's worktree may go onto the target (#conflictOf: a look, which #tested takes again under
+  // the operation lock). Any other conflict, and any other failure to build it:
   // the job's worktree, once the merge's is removed (left, with why, when that removal fails or cannot be
   // verified). An abort during it: aborted, no event, its worktree removed. Otherwise: the job's worktree.
   // Removes its worktree before it throws (only a failed tests_merge append throws; a failed removal
@@ -519,7 +527,8 @@ export class TestStep {
     const { settings, locks } = this.#ports;
     const { workspace: name, ticket, iteration, base_commit: base, target_commit: target } = job;
     const onWorktree: RunPlace = { kind: 'run', cwd: job.worktree! };
-    if (base === null || target === null || target === base || job.builds_on !== null) {
+    const part = job.builds_on !== null;
+    if (base === null || target === null || target === base || (part && (sitsOnPart(job) || runEngine(settings.engine ?? jobEngine, job) !== 'workflow'))) {
       return onWorktree;
     }
     if ((launch.merged ??(await settings.resolve(name).catch(() => undefined))?.testMerged) !== true) {
@@ -547,13 +556,23 @@ export class TestStep {
         throw new Error(`an earlier run on the merge left a worktree that could not be removed (${leftover})`);
       }
       change = await changeCommit(options, tree, base, changeMessage(job));
-      path = checkWorktreePath(options);
-      await addCheckWorktree(options, path, target).catch((error: unknown) => {
-        throw new Error(`the worktree could not be created: ${messageOf(error)}`);
-      });
-      const merged = await mergeHead(path, job.branch, change, signal, GIT_TIMEOUT_MS);
-      outcome = merged === undefined ? 'merged' : merged.outcome === 'conflict' ? 'conflict' : 'failed';
-      reason = outcome === 'failed' ? merged?.failure : undefined;
+      const made = part ? await mergeTreeAt(options, into, change, base) : undefined;
+      if (made?.clean === false) {
+        outcome = 'conflict';
+      } else {
+        const changed = made === undefined ? undefined : await submodulesChanged(options, into, made.tree);
+        if (changed !== undefined) {
+          throw new Error(`the change has other submodules than ${ref} (${scrubText(changed)})`);
+        }
+        const at = made === undefined ? target : await changeCommit(options, made.tree, target, changeMessage(job));
+        path = checkWorktreePath(options);
+        await addCheckWorktree(options, path, at).catch((error: unknown) => {
+          throw new Error(`the worktree could not be created: ${messageOf(error)}`);
+        });
+        const merged = made === undefined ? await mergeHead(path, job.branch, change, signal, GIT_TIMEOUT_MS) : undefined;
+        outcome = merged === undefined ? 'merged' : merged.outcome === 'conflict' ? 'conflict' : 'failed';
+        reason = outcome === 'failed' ? merged?.failure : undefined;
+      }
     } catch (error) {
       outcome = 'failed';
       reason = messageOf(error);
@@ -592,9 +611,9 @@ export class TestStep {
   }
 
   // The conflict of the merge of the commit change (reviewed: its tree) as the run's end: only where the
-  // job's worktree may go onto the target, and only as Git gives it (conflictAt; an end of another kind is
-  // logged), looked at once more with the tree it gives, whose files may have names that neither side has.
-  // Undefined otherwise, and once the run was aborted. It waits for the Git lock as the merge does.
+  // job's worktree may go onto the target, and only as Git gives it (conflictAt, with a part's base; an end of
+  // another kind is logged), looked at once more with the tree it gives, whose files may have names that
+  // neither side has. Undefined otherwise, and once the run was aborted. It waits for the Git lock as the merge does.
   async #conflictOf(options: CheckWorktreeOptions, job: Job, into: MergedInto, reviewed: string, change: string): Promise<Conflict | undefined> {
     const locks: Pick<LockPort, 'gitLocked'> = { gitLocked: (_workspace, work) => options.gitLocked(work) };
     const may = async (tree?: string): Promise<boolean> => !options.signal.aborted && (await movesOnto({ ...this.#ports, locks }, job, into, tree)) && !options.signal.aborted;
@@ -602,7 +621,7 @@ export class TestStep {
       return undefined;
     }
     try {
-      const { onto, said } = await conflictAt(options, into, change);
+      const { onto, said } = await conflictAt(options, into, change, job.builds_on === null ? undefined : into.base);
       return (await may(onto.tree)) ? { kind: 'conflict', into, reviewed, onto, said } : undefined;
     } catch (error) {
       if (!options.signal.aborted) {

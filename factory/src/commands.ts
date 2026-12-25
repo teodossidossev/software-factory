@@ -24,8 +24,7 @@ import { landingUpdates, loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAM
 import { CHECKS_ANSWERS, CHECKS_COMMANDS } from './rule-checks.js';
 import type { ServeBusy } from './service.js';
 import type { Setup } from './setup.js';
-import { type SkillsView, skillsLines, skillsView, switchSkill } from './skills.js';
-import { stateDir } from './config.js';
+import { type SkillsView, skillsLines, skillsView } from './skill-uses.js';
 import type { TaskChecks } from './task-check.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { VISION_ANSWERS, VISION_COMMANDS } from './vision.js';
@@ -304,17 +303,12 @@ export const COMMANDS = {
     description: 'Confirm the differences of the job\'s current paired screenshots, named by the SHA-256 of their result (the refusal names the current one); automatic landing waits for it',
     run: (s, [w = '', t = '', sha256 = '']) => s.execution.confirmScreenshots(w, t, sha256, 'cli'),
   },
-  // sf skills: the installed skills and the coordinator's switch of each (src/skills.ts). The agents'
-  // skills are chosen in the workflow files; another role than coordinator gets that answer.
+  // sf skills: the installed skills with the steps that use each and the coordinator's state of each
+  // (src/skill-uses.ts). It only shows them: the lists are changed in the workflow files.
   skills: {
     name: 'skills', args: [], openWhileUpdating: true,
-    description: 'The installed skills (~/.agents/skills): source, updated, on or - for the coordinator, and description',
-    run: async () => skillsView(stateDir()),
-  },
-  skillsSet: {
-    name: 'skills set', args: ['<role>', '<skill>', 'on|off'],
-    description: 'Switch an installed skill on or off for coordinator, your own Claude Code session in its checkout, the only role there is; an agent\'s skills are chosen in the workflow files',
-    run: (_s, [role = '', skill = '', on = '']) => switchSkill(stateDir(), role, skill, on === 'on'),
+    description: 'The installed skills (~/.agents/skills): source, updated, on or - for the coordinator, and description; then the steps of each workspace that use each, and the listed skills that are not installed',
+    run: async () => skillsView(),
   },
   // sf coordinator: the dashboard's Coordinator card (src/coordinator.ts); each write tells the pages.
   ...COORDINATOR_COMMANDS,
@@ -536,7 +530,7 @@ export function cliCommand(argv: readonly string[]): { command: Command; args: s
   if (group.length === 0) {
     return undefined;
   }
-  // A word of its own wins over the group's command (sf skills set over sf skills).
+  // A word of its own wins over the group's command (sf vision put over sf vision).
   const single = group.find((command) => command.name === first && !group.some((sub) => sub.name === `${first} ${second}`));
   if (single !== undefined) {
     return { command: single, args: argv.slice(1) };
@@ -712,7 +706,6 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.mrComments, (result) => ({ lines: threadLines(result), failed: false })],
   ...DECISION_ANSWERS,
   [COMMANDS.skills, (result) => ({ lines: skillsLines(result as unknown as SkillsView), failed: false })],
-  [COMMANDS.skillsSet, (result) => ({ lines: skillsLines(result as unknown as SkillsView), failed: false })],
   ...COORDINATOR_ANSWERS,
   ...NORMS_ANSWERS, ...CHECKS_ANSWERS, ...VISION_ANSWERS, ...FINDINGS_ANSWERS,
   ...WORKLOG_ANSWERS,

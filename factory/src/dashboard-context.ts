@@ -147,8 +147,6 @@ export type Target =
   | { kind: 'both'; route: 'workspace-add' | 'ticket-new' }
   // The run queue: api/queue/<action>, POST only; name is its POST_ROUTES name.
   | { kind: 'queue'; name: string; route: QueueRoute }
-  // An agent role's skills: PUT api/skills/roles/<role>, PUT only.
-  | { kind: 'skill-roles'; role: string }
   // The ticket's planner session: GET api/tickets/<ws>/<ticket>/planner reads it, POST starts it
   // (start); POST .../planner/stop (stop) ends it and POST .../planner/discuss (discuss) starts it
   // on the result of the ticket's job, both POST only.
@@ -224,9 +222,6 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'tickets' && path.length === 7 && c === 'attachments' && path[6] === 'remove') {
     return { kind: 'ticket-attachment-remove', workspace: a, ticket: b, name: path[5] };
-  }
-  if (kind === 'skills' && path.length === 4 && a === 'roles' && b !== undefined) {
-    return { kind: 'skill-roles', role: b };
   }
   if (kind === 'worklog' && path.length === 3 && (a === 'settings' || a === 'run')) {
     return { kind: 'worklog', action: a, date: '' };

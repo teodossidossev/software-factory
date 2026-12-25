@@ -139,8 +139,7 @@ refused), and the factory's test command passed in a sandbox without network on 
     revision, the planner) has its lists in the same files. The factory reads `~/.agents/skills` and its lock file, and
     for a planning copy's settings the names of the skill folders in `~/.claude/skills`
     (`$CLAUDE_CONFIG_DIR/skills`): it installs nothing for you (`npx skills add` in your terminal
-    does) and never writes into `~/.agents`, `~/.claude` or a workspace's checkout, with one exception: the `skillOverrides` key of the
-    coordinator checkout's `.claude/settings.local.json` (below). The skills of a starting job's lists are copied verbatim into the factory's
+    does) and for skills writes nothing into `~/.agents`, `~/.claude` or a workspace's checkout. The skills of a starting job's lists are copied verbatim into the factory's
     skills snapshot in its state directory when their lock file's hashes change (their files' own, for a
     skill the lock file gives no hash), and never edited.
     `sf planner setup` copies the skills of the planner's list from the installed ones (links followed) into a
@@ -163,21 +162,16 @@ refused), and the factory's test command passed in a sandbox without network on 
     Without `bwrap` a job's turn stops; it never runs unwrapped. `SF_SANDBOX=off` turns the
     wrapper off with the rest of the sandbox, which opens the link swap again, on a classic claim
     only: a workflow claim's agents refuse to start without it.
-- **The coordinator's skills change one key of one file.** The Coordinator column of Settings' Skills section
-  and `sf skills set coordinator` switch the skills of your own Claude Code session in the checkout
-  of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by default) through Claude Code's
-  `skillOverrides` in `<checkout>/.claude/settings.local.json`. The factory writes that key only:
-  it sets a skill to `"off"` or removes its entry (and the empty `skillOverrides`), keeps every
-  other key and entry in value and order, and never writes a permission, an environment variable,
-  a hook or any other setting. The file is read again before each change and replaced atomically
-  with its own mode (a new one 0600, a new `.claude` 0700). A file that is not a JSON object, or
-  whose `skillOverrides` is not one, is refused (`coordinator_settings_unreadable`), never
-  overwritten; a `.claude` or a settings file that is a symlink, or a `.claude` that is not the
-  checkout's own, is refused (`coordinator_settings_unsafe`). The file is reached only through one
-  handle on `.claude`, opened without following a link and checked to be the checkout's own: the
-  read, the temporary file and the rename all go through it (`/proc/self/fd/<fd>`), so a `.claude`
-  swapped for a link during a change cannot send the write out of the checkout. Only installed
-  skills' names can be switched. The dashboard never gets the checkout's path.
+- **The coordinator's skills are only read.** The Coordinator column of Settings' Skills section
+  and of `sf skills` shows the skills of your own Claude Code session in the checkout
+  of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by default), from Claude Code's
+  `skillOverrides` in `<checkout>/.claude/settings.local.json`. The factory writes nothing there; you
+  change them with Claude Code's `/skills`. A file that is not a JSON object, or
+  whose `skillOverrides` is not one, is not used (`coordinator_settings_unreadable`); a `.claude` or a
+  settings file that is a symlink, or a `.claude` that is not the
+  checkout's own, is not read (`coordinator_settings_unsafe`). The file is reached only through one
+  handle on `.claude`, opened without following a link and checked to be the checkout's own. Only the
+  states of installed skills are shown. The dashboard never gets the checkout's path.
 - **Sandboxes do not outlive their session.** Sandbox processes left behind by a finished session
   are ended.
 - **Tests run before every merge request.** In the factory's own workspace, typecheck and the unit

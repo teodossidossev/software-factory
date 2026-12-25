@@ -1,31 +1,35 @@
-// The Skills section of Settings in skills.js (SF-202, SF-429), run under node:vm against the fake page of
-// test/support/fake-dom.ts: #settings/skills, the old #skills and Settings from the top bar read it; no box,
-// count or filter for an agent's skills; the rows and the coordinator's boxes from a fake api/skills,
-// each box labelled, the head with its count; a click sends the coordinator's new list at once
-// (PUT api/skills/roles/coordinator), every box disabled until the answer;
-// a refused PUT or a network error puts the box back, shows the message and reads the list again,
-// and a read under way when a later PUT is answered is dropped;
-// the filter with the focus kept; a skill's SKILL.md in the side
-// panel as text (a <script> stays text), Close and Escape; the other pages hiding Settings. Script
-// checks, not browser acceptance.
+// The Skills section of Settings in skills.js, run under node:vm against the fake page of
+// test/support/fake-dom.ts: #settings/skills, the old #skills and Settings from the top bar read it; the
+// rows from a fake api/skills with the steps that use each skill, by workspace, each step a link to the
+// Workflow page, and the coordinator's state as text; no box, and no request but reads; the workspaces
+// not counted, how a list is changed, the coordinator's line and the listed skills that are not
+// installed; the filters by words and by use, with the focus kept; the count in Settings' index; a
+// skill's SKILL.md in the side panel as text (a <script> stays text), Close and Escape; the other pages
+// hiding Settings. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 
-// The coordinator's column with these states over the ones of payload().
-const coordinator = (states: Record<string, string> = {}) => ({ workspace: 'software-factory', skills: { 'code-review': 'on', grilling: 'name-only', implement: 'on', tdd: 'off', ...states } });
+type Place = { step: string; label: string | null; agent: string | null };
+const inJob = (step: string): Place => ({ step, label: null, agent: null });
+const inPlan = (step: string, label: string, agent: string | null = null): Place => ({ step: `plan:${step}`, label, agent });
+const use = (places: Place[], workspaces: string[], all = false) => ({ places, workspaces, all });
 
 function payload(extra: Record<string, unknown> = {}) {
   return {
     skills: [
-      { name: 'code-review', source: 'mattpocock/skills', updated: '2026-11-10T08:00:00.000Z', description: 'Review the changes since a fixed point.\nAlong two axes.' },
-      { name: 'grilling', source: 'mattpocock/skills', updated: null, description: 'Grill the user relentlessly.' },
-      { name: 'implement', source: null, updated: '2026-11-01T08:00:00.000Z', description: null },
-      { name: 'tdd', source: 'mattpocock/skills', updated: '2026-11-02T08:00:00.000Z', description: 'Test-driven development.' },
+      {
+        name: 'code-review', source: 'mattpocock/skills', updated: '2026-11-10T08:00:00.000Z', description: 'Review the changes since a fixed point.\nAlong two axes.',
+        used_by: [use([inJob('implement'), inJob('fix'), inJob('mr_text')], ['api', 'app', 'web'], true), use([inPlan('task_check', 'Plan check', 'codex'), inJob('human_review')], ['app', 'web'])],
+      },
+      { name: 'grilling', source: 'mattpocock/skills', updated: null, description: 'Grill the user relentlessly.', used_by: [use([inPlan('planner_session', 'Planner session', 'chatgpt')], ['web'])] },
+      { name: 'implement', source: null, updated: '2026-11-01T08:00:00.000Z', description: null, used_by: [] },
+      { name: 'tdd', source: 'mattpocock/skills', updated: '2026-11-02T08:00:00.000Z', description: 'Test-driven development.', used_by: [] },
     ],
-    coordinator: coordinator(),
+    missing: [], unread: [],
+    coordinator: { workspace: 'software-factory', skills: { 'code-review': 'on', grilling: 'name-only', implement: 'user-invocable-only', tdd: 'off' } },
     ...extra,
   };
 }
@@ -46,10 +50,13 @@ function ticketRow(name: string) {
   };
 }
 
-// The page at the hash, with the board's data; the skills' requests stay pending for the test.
-async function openPage(hash: string): Promise<Page> {
+// The page at the hash, with the board's data; the skills' requests stay pending for the test. chosen: the
+// entry remembered as the one last chosen on the Workflow page.
+async function openPage(hash: string, chosen?: string): Promise<Page> {
   const jobs = [job('T-1', 'working')];
-  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined));
+  const stored = new Map(chosen === undefined ? [] : [['sf-workflow-workspace', chosen]]);
+  const localStorage = { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => void stored.set(key, value), removeItem: (key: string) => void stored.delete(key) };
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined), undefined, { localStorage });
   page.location.hash = hash;
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
@@ -63,53 +70,60 @@ async function openPage(hash: string): Promise<Page> {
 }
 
 const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === 'api/skills');
-const puts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'PUT');
 const textReads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/skills/') && request.method === 'GET');
 
 // #settings/skills opened and answered with data.
-async function openSkills(data: unknown = payload()): Promise<Page> {
-  const page = await openPage('#settings/skills');
+async function openSkills(data: unknown = payload(), chosen?: string): Promise<Page> {
+  const page = await openPage('#settings/skills', chosen);
   reads(page).at(-1)!.respond(200, data);
   await page.flush();
   return page;
 }
 
 const root = (page: Page): FakeElement => page.$('settings');
+const section = (page: Page): FakeElement => page.$('set-skills-body');
 const heads = (page: Page): string[] => root(page).querySelectorAll('.sk-table th').map((node) => node.textContent);
 const rows = (page: Page): FakeElement[] => root(page).querySelectorAll('.sk-table tbody tr');
-const box = (page: Page, label: string): FakeElement => root(page).querySelectorAll('input[type="checkbox"]').find((node) => node.getAttribute('aria-label') === label)!;
-const boxes = (row: FakeElement): boolean[] => row.querySelectorAll('input[type="checkbox"]').map((node) => node.checked);
-const message = (page: Page): string | undefined => root(page).querySelector('.sk-message')?.textContent;
-// A box clicked as a browser does: its checked state flips, then change fires.
-function click(node: FakeElement): void {
-  node.checked = !node.checked;
-  node.click();
-  node.dispatch('change');
-}
+const shownRows = (page: Page): Array<string | undefined> => rows(page).filter((row) => !row.hidden).map((row) => row.dataset.skRow);
+// What Used by says, a line per entry, and the links of an element: each one's words, address and name.
+const usedBy = (row: FakeElement): string[] => row.querySelector('.sk-uses')!.children.map((node) => (node as FakeElement).textContent);
+const links = (node: FakeElement): Array<[string, string | null, string | null]> => node.querySelectorAll('a').map((link) => [link.textContent, link.getAttribute('href'), link.getAttribute('aria-label')]);
+const choice = (page: Page, name: string): FakeElement => section(page).querySelectorAll('.sk-used button').find((node) => node.textContent.startsWith(name))!;
+const paragraphs = (page: Page): string[] => section(page).querySelectorAll('p').filter((node) => !node.hidden).map((node) => node.textContent);
 
-test('skills client: the old #skills is Settings\' Skills section in the same history entry and reads api/skills; the rows by name with the coordinator\'s boxes alone, labelled, the head with its count, nothing on an agent\'s skills; Settings from the top bar reads it too', async () => {
+const CHANGE = 'To change a step\'s skills, open the step from this table and choose YAML. To change the list that all workspaces share, choose All workspaces there first; a workspace with a list of its own keeps it. '
+  + 'A change counts for the jobs, plan checks and plan revisions that start after it, for ChatGPT at its next request, and for the planner in Claude Code from the next sf planner setup.';
+const COORDINATOR = 'Coordinator: what Claude Code has on in the software-factory checkout. Change it there with /skills.';
+
+test('skills client: the old #skills is Settings\' Skills section in the same history entry and reads api/skills; a row per skill with the steps that use it, one line per entry, and the coordinator\'s state as text; no box, nothing sent; Settings from the top bar reads it too', async () => {
   const page = await openPage('#skills');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash, page.pushed.includes('#skills')], [false, true, '#settings/skills', false]);
   assert.deepEqual(page.document.querySelectorAll('#skills').length, 0);
   assert.deepEqual(reads(page).length, 1);
   assert.match(root(page).textContent, /Loading the skills…/);
+  assert.equal(page.$('set-n-skills').textContent, '');
   reads(page)[0]!.respond(200, payload());
   await page.flush();
 
-  assert.deepEqual(heads(page), ['Skill', 'Coordinator 2Claude Code in your terminal']);
+  assert.deepEqual(heads(page), ['Skill', 'Used by', 'Coordinator']);
   assert.deepEqual(rows(page).map((row) => row.querySelector('[data-sk-open]')!.textContent), ['code-review', 'grilling', 'implement', 'tdd']);
-  assert.deepEqual(rows(page).map(boxes), [[true], [false], [true], [false]]);
+  assert.deepEqual(rows(page).map(usedBy), [
+    ['Implement, Fix, Merge request text · all workspaces', 'Plan check (Codex), Human review · app, web'], ['Planner session (ChatGPT) · web'], ['Not in use'], ['Not in use'],
+  ]);
+  assert.deepEqual(rows(page).map((row) => row.querySelector('.sk-role')!.textContent), ['on', 'name-only', 'user-invocable-only', 'off']);
   // The description's first line, the whole on hover; the source and the updated date, muted.
   const first = rows(page)[0]!;
   const description = first.querySelector('.sk-desc')!;
   assert.deepEqual([description.textContent, description.getAttribute('title')], ['Review the changes since a fixed point.', 'Review the changes since a fixed point.\nAlong two axes.']);
   assert.equal(first.querySelector('.sk-meta.muted')!.textContent, 'mattpocock/skills · 2026-11-10');
   assert.equal(rows(page)[2]!.querySelector('.sk-desc'), null);
-  assert.deepEqual([box(page, 'implement for Coordinator').checked, box(page, 'tdd for Coordinator').checked], [true, false]);
   assert.equal(page.$('set-skills').querySelector('.set-sec-lede')!.textContent, 'The skills installed on this machine. A step\'s skills are chosen in the workflow\'s YAML and shown on the Workflow page.');
   assert.equal(page.$('set-skills').querySelector('.set-sec-lede a')!.getAttribute('href'), '#workflow');
-  // No filter by use, no count in the index.
-  assert.deepEqual([root(page).querySelector('.sk-usage'), page.$('set-n-skills').textContent], [null, '']);
+  assert.deepEqual(paragraphs(page), [CHANGE, COORDINATOR]);
+  assert.equal(page.$('set-n-skills').textContent, '2 in use');
+  // Nothing to switch: no box, and nothing but reads went out.
+  assert.equal(page.$('set-skills').querySelectorAll('input[type="checkbox"]').length, 0);
+  assert.deepEqual(page.requests.filter(({ method }) => method !== 'GET'), []);
 
   // Settings from the top bar reads the skills; the page select has no Skills entry.
   const board = await openPage('');
@@ -118,129 +132,124 @@ test('skills client: the old #skills is Settings\' Skills section in the same hi
   await board.flush();
   assert.deepEqual([root(board).hidden, board.location.hash, reads(board).length], [false, '#settings', 1]);
   assert.equal(board.$('page-select').querySelectorAll('option').some((option) => option.value === 'skills'), false);
-  // Refresh reads them again.
+  // Refresh reads them again; an answer to the read before it is dropped, and the count is the last one's.
   board.$('skills-refresh').click();
   assert.equal(reads(board).length, 2);
+  reads(board)[1]!.respond(200, payload({ skills: payload().skills.slice(0, 1) }));
+  await board.flush();
+  reads(board)[0]!.respond(200, payload());
+  await board.flush();
+  assert.deepEqual([rows(board).length, board.$('set-n-skills').textContent], [1, '1 in use']);
 });
 
-test('skills client: a click sends the coordinator\'s new list at once, every box disabled until the answer; the answer is shown', async () => {
+test('skills client: a step\'s name leads to the step in the workspace last chosen on the Workflow page where the entry has it, else in the entry\'s first; its accessible name says which; the steps of a workspace called plan are text', async () => {
+  const linksOf = async (chosen?: string): Promise<ReturnType<typeof links>> => links(rows(await openSkills(payload(), chosen))[0]!.querySelector('.sk-uses')!);
+  const all = (first: string, second: string): ReturnType<typeof links> => [
+    ['Implement', `#workflow/${first}:implement`, `Implement, in the workflow of ${first}`],
+    ['Fix', `#workflow/${first}:fix`, `Fix, in the workflow of ${first}`],
+    ['Merge request text', `#workflow/${first}:mr_text`, `Merge request text, in the workflow of ${first}`],
+    ['Plan check (Codex)', `#workflow/${second}:plan:task_check`, `Plan check (Codex), in the workflow of ${second}`],
+    ['Human review', `#workflow/${second}:human_review`, `Human review, in the workflow of ${second}`],
+  ];
+  assert.deepEqual(await linksOf(), all('api', 'app'));
+  assert.deepEqual(await linksOf('web'), all('web', 'web'));
+  assert.deepEqual(await linksOf('api'), all('api', 'app'));
+  assert.deepEqual(await linksOf('_shared'), all('api', 'app'));
+
+  // A click follows the link: the Workflow page reads that workspace, and Back returns to Settings.
   const page = await openSkills();
-  click(box(page, 'tdd for Coordinator'));
+  page.location.hash = rows(page)[0]!.querySelectorAll('.sk-uses a')[4]!.getAttribute('href')!;
+  page.window.dispatch('hashchange');
   await page.flush();
-  assert.deepEqual(puts(page).map((request) => [request.path, request.body, request.headers['content-type']]), [['api/skills/roles/coordinator', '{"skills":["code-review","implement","tdd"]}', 'application/json']]);
-  // While it is sent: the box shows the new state, every box is disabled.
-  assert.deepEqual([box(page, 'tdd for Coordinator').checked, rows(page).map((row) => row.querySelector('input[type="checkbox"]')!.disabled)], [true, [true, true, true, true]]);
-  assert.equal(heads(page)[1], 'Coordinator 3Claude Code in your terminal');
-  // A change on a box while it is sent sends nothing.
-  box(page, 'implement for Coordinator').dispatch('change');
-  await page.flush();
-  assert.equal(puts(page).length, 1);
+  assert.deepEqual([root(page).hidden, page.$('workflow').hidden, page.requests.at(-1)!.path], [true, false, 'api/workflows?workspace=app']);
 
-  puts(page)[0]!.respond(200, { ok: true, result: payload({ coordinator: coordinator({ tdd: 'on' }) }) });
-  await page.flush();
-  assert.deepEqual([box(page, 'tdd for Coordinator').checked, box(page, 'tdd for Coordinator').disabled, heads(page)[1], message(page)], [true, false, 'Coordinator 3Claude Code in your terminal', undefined]);
-
-  // Off: the list without it.
-  click(box(page, 'code-review for Coordinator'));
-  await page.flush();
-  assert.deepEqual([puts(page)[1]!.path, puts(page)[1]!.body], ['api/skills/roles/coordinator', '{"skills":["implement","tdd"]}']);
+  const skill = (used_by: unknown) => ({ name: 'tdd', source: null, updated: null, description: null, used_by });
+  // The workspace is chosen first, from all of the entry's: where it is plan, remembered or the entry's
+  // first, the steps are text and lead to no other workspace.
+  const withPlan = payload({
+    skills: [skill([use([inJob('fix')], ['plan']), use([inJob('implement')], ['plan', 'web']), use([inJob('mr_text')], ['app', 'plan'])])],
+    unread: ['plan'], missing: [{ name: 'gone', used_by: [use([inJob('fix')], ['plan'])] }],
+  });
+  const inApp = ['Merge request text', '#workflow/app:mr_text', 'Merge request text, in the workflow of app'];
+  const inWeb = ['Implement', '#workflow/web:implement', 'Implement, in the workflow of web'];
+  for (const [chosen, expected] of [['plan', []], [undefined, [inApp]], ['web', [inWeb, inApp]]] as const) {
+    const plan = await openSkills(withPlan, chosen);
+    assert.deepEqual(usedBy(rows(plan)[0]!), ['Fix · plan', 'Implement · plan, web', 'Merge request text · app, plan'], chosen);
+    assert.deepEqual(links(section(plan)), expected, chosen);
+  }
 });
 
-test('skills client: a refused PUT and a network error put the box back, show the message next to the table and read the list again', async () => {
-  const page = await openSkills();
-  click(box(page, 'tdd for Coordinator'));
-  await page.flush();
-  puts(page)[0]!.respond(400, { ok: false, error: { code: 'skill_not_installed', message: 'Not an installed skill: tdd.' } });
-  await page.flush();
-  assert.deepEqual([box(page, 'tdd for Coordinator').checked, box(page, 'tdd for Coordinator').disabled, heads(page)[1]], [false, false, 'Coordinator 2Claude Code in your terminal']);
-  assert.equal(message(page), 'tdd for Coordinator was not switched on: Not an installed skill: tdd.');
-  assert.equal(reads(page).length, 2);
-  reads(page)[1]!.respond(200, payload());
-  await page.flush();
-  assert.equal(box(page, 'tdd for Coordinator').checked, false);
+test('skills client: above the table the workspaces not counted, each a link; under it the listed skills that are not installed, with their steps', async () => {
+  const one = await openSkills(payload({ unread: ['api'] }));
+  assert.equal(paragraphs(one)[0], 'Not counted here: api. Its workflow has a problem, which the Workflow page shows.');
+  assert.deepEqual(links(section(one).querySelector('.sk-unread')!), [['api', '#workflow/api:implement', 'Implement, in the workflow of api']]);
+  assert.equal(section(one).querySelector('.sk-missing'), null);
 
-  click(box(page, 'implement for Coordinator'));
-  await page.flush();
-  puts(page)[1]!.fail('connection reset');
-  await page.flush();
-  assert.deepEqual([box(page, 'implement for Coordinator').checked, box(page, 'implement for Coordinator').disabled], [true, false]);
-  assert.match(message(page)!, /^implement for Coordinator was not switched off: /);
-  // The read after it shows what the server stored.
-  reads(page)[2]!.respond(200, payload({ coordinator: coordinator({ implement: 'off' }) }));
-  await page.flush();
-  assert.equal(box(page, 'implement for Coordinator').checked, false);
-
-  // A read under way when a later PUT is answered is dropped: it predates the stored change.
-  click(box(page, 'tdd for Coordinator'));
-  await page.flush();
-  puts(page)[2]!.respond(409, { ok: false, error: { code: 'updating', message: 'The factory is updating.' } });
-  await page.flush();
-  click(box(page, 'grilling for Coordinator'));
-  await page.flush();
-  puts(page)[3]!.respond(200, { ok: true, result: payload({ coordinator: coordinator({ implement: 'off', grilling: 'on' }) }) });
-  await page.flush();
-  reads(page)[3]!.respond(200, payload({ coordinator: coordinator({ implement: 'off' }) }));
-  await page.flush();
-  assert.deepEqual([box(page, 'grilling for Coordinator').checked, box(page, 'tdd for Coordinator').checked, message(page)], [true, false, undefined]);
+  const page = await openSkills(payload({
+    unread: ['api', 'web'],
+    missing: [
+      { name: 'prototype', used_by: [use([inPlan('planner_session', 'Planner session')], ['api', 'app'], true)] },
+      { name: 'resolving', used_by: [use([inJob('fix')], ['app']), use([inJob('implement'), inJob('mr_text')], ['web'])] },
+    ],
+  }));
+  assert.deepEqual(paragraphs(page), [
+    'Not counted here: api, web. Their workflows have a problem, which the Workflow page shows.', CHANGE, COORDINATOR, 'Not installed, so the steps go without them (npx skills add <source> installs one):',
+  ]);
+  assert.deepEqual(section(page).querySelectorAll('.sk-missing li').map((node) => node.textContent), ['prototype · Planner session · all workspaces', 'resolving · Fix · app; Implement, Merge request text · web']);
+  assert.deepEqual(links(section(page).querySelector('.sk-missing')!)[0], ['Planner session', '#workflow/api:plan:planner_session', 'Planner session, in the workflow of api']);
 });
 
-test('skills client: the coordinator\'s column: a click PUTs its list of skills on; a name-only box is indeterminate and a click sets it on; a refusal puts the box back; a column not read has no boxes', async () => {
-  const page = await openSkills();
-  const grilling = box(page, 'grilling for Coordinator');
-  assert.deepEqual([grilling.checked, grilling.indeterminate, grilling.getAttribute('title')], [false, true, 'name-only in Claude Code\'s skillOverrides; a click switches it on']);
-  assert.equal(box(page, 'tdd for Coordinator').indeterminate, false);
-  assert.match(root(page).querySelector('.sk-coordinator')!.textContent, /^The coordinator's choice is Claude Code's skillOverrides in the software-factory checkout's \.claude\/settings\.local\.json; it applies to the next Claude Code session there \(or after \/skills\)\.$/);
-  // An on box clicked: off, the list without it (grilling, name-only, is not in the list: left as it is).
-  click(box(page, 'implement for Coordinator'));
-  await page.flush();
-  assert.deepEqual([puts(page)[0]!.path, puts(page)[0]!.body], ['api/skills/roles/coordinator', '{"skills":["code-review"]}']);
-  assert.equal(box(page, 'grilling for Coordinator').indeterminate, true);
-  const stored = { workspace: 'software-factory', skills: { 'code-review': 'on', grilling: 'name-only', implement: 'off', tdd: 'off' } };
-  puts(page)[0]!.respond(200, { ok: true, result: payload({ coordinator: stored }) });
-  await page.flush();
-  assert.equal(heads(page)[1], 'Coordinator 1Claude Code in your terminal');
-  // The indeterminate box clicked: on, it joins the list.
-  click(box(page, 'grilling for Coordinator'));
-  await page.flush();
-  assert.equal(puts(page)[1]!.body, '{"skills":["code-review","grilling"]}');
-  assert.deepEqual([box(page, 'grilling for Coordinator').checked, box(page, 'grilling for Coordinator').indeterminate], [true, false]);
-  // Refused: the box back as it was, the message, the list read again.
-  puts(page)[1]!.respond(500, { ok: false, error: { code: 'coordinator_settings_unreadable', message: 'the software-factory checkout\'s .claude/settings.local.json is not changed: it is not JSON.' } });
-  await page.flush();
-  assert.deepEqual([box(page, 'grilling for Coordinator').checked, box(page, 'grilling for Coordinator').indeterminate], [false, true]);
-  assert.equal(message(page), 'grilling for Coordinator was not switched on: the software-factory checkout\'s .claude/settings.local.json is not changed: it is not JSON.');
-  assert.equal(reads(page).length, 2);
-
-  // No coordinator workspace: the reason in the head's title and below the table, no boxes.
-  const none = await openSkills(payload({ coordinator: { error: { code: 'no_coordinator_workspace', message: 'No coordinator workspace (SF_COORDINATOR_WORKSPACE): "software-factory" is not registered.' } } }));
-  const head = root(none).querySelectorAll('.sk-table th').at(-1)!;
-  assert.deepEqual([head.textContent, head.getAttribute('title')], ['CoordinatorClaude Code in your terminal','No coordinator workspace (SF_COORDINATOR_WORKSPACE): "software-factory" is not registered.']);
-  assert.deepEqual(rows(none).map((row) => boxes(row).length), [0, 0, 0, 0]);
-  assert.match(root(none).querySelector('.sk-coordinator')!.textContent, /^Coordinator \(Claude Code\): No coordinator workspace/);
+test('skills client: without the coordinator\'s state the table has no column for it, and the line gives the reason', async () => {
+  const message = 'No coordinator workspace (SF_COORDINATOR_WORKSPACE): "software-factory" is not registered.';
+  const page = await openSkills(payload({ coordinator: { error: { code: 'no_coordinator_workspace', message } } }));
+  assert.deepEqual([heads(page), rows(page).map((row) => row.children.length)], [['Skill', 'Used by'], [2, 2, 2, 2]]);
+  assert.deepEqual(paragraphs(page), [CHANGE, `Coordinator: ${message}`]);
 });
 
-test('skills client: the filter hides the rows whose name and description miss it; it and the focus stay through a switch; no skill installed says how one is', async () => {
+test('skills client: the filter by words and the one by use hide the rows together, each choice with its count; they and the focus stay through a read; no row left says so; no skill installed says how one is', async () => {
   const page = await openSkills();
-  const filter = root(page).querySelector('input[type="search"]')!;
-  filter.focus();
-  filter.value = 'GRILL';
-  filter.dispatch('input');
-  assert.deepEqual(rows(page).filter((row) => !row.hidden).map((row) => row.dataset.skRow), ['grilling']);
-  filter.value = 'driven';
-  filter.dispatch('input');
-  assert.deepEqual(rows(page).filter((row) => !row.hidden).map((row) => row.dataset.skRow), ['tdd']);
+  const choices = (): Array<[string, string | null]> => section(page).querySelectorAll('.sk-used button').map((node) => [node.textContent, node.getAttribute('aria-pressed')]);
+  assert.deepEqual(choices(), [['All 4', 'true'], ['In use 2', 'false'], ['Not in use 2', 'false']]);
+  const filter = (): FakeElement => section(page).querySelector('input[type="search"]')!;
+  const type = (words: string): void => {
+    filter().value = words;
+    filter().dispatch('input');
+  };
+  type('GRILL');
+  assert.deepEqual(shownRows(page), ['grilling']);
+  type('driven');
+  assert.deepEqual(shownRows(page), ['tdd']);
+  type('');
+  choice(page, 'In use').focus();
+  choice(page, 'In use').click();
+  assert.deepEqual([shownRows(page), choices(), page.document.activeElement === choice(page, 'In use')], [['code-review', 'grilling'], [['All 4', 'false'], ['In use 2', 'true'], ['Not in use 2', 'false']], true]);
+  choice(page, 'Not in use').click();
+  assert.deepEqual(shownRows(page), ['implement', 'tdd']);
+  // Both at once, the counts of all the skills; a line where nothing is left.
+  assert.equal(section(page).querySelector('.sk-none')!.hidden, true);
+  type('grill');
+  assert.deepEqual([shownRows(page), choices()[0], section(page).querySelector('.sk-none')!.hidden, paragraphs(page)[0]], [[], ['All 4', 'false'], false, 'No skill passes the filter.']);
 
-  // The filter and the focus on it stay across the re-render.
-  click(box(page, 'tdd for Coordinator'));
+  // Both filters and the focus stay across a read.
+  filter().focus();
+  type('driven');
+  page.$('skills-refresh').click();
+  reads(page).at(-1)!.respond(200, payload());
   await page.flush();
-  puts(page)[0]!.respond(200, { ok: true, result: payload({ coordinator: coordinator({ tdd: 'on' }) }) });
+  assert.deepEqual([shownRows(page), filter().value, page.document.activeElement === filter(), choice(page, 'Not in use').getAttribute('aria-pressed')], [['tdd'], 'driven', true, 'true']);
+  // So does the focus on a step's link.
+  type('');
+  choice(page, 'All').click();
+  const link = (): FakeElement => rows(page)[0]!.querySelectorAll('.sk-uses a')[3]!;
+  link().focus();
+  page.$('skills-refresh').click();
+  reads(page).at(-1)!.respond(200, payload());
   await page.flush();
-  assert.deepEqual(rows(page).filter((row) => !row.hidden).map((row) => row.dataset.skRow), ['tdd']);
-  const shown = root(page).querySelector('input[type="search"]')!;
-  assert.deepEqual([shown.value, page.document.activeElement === shown], ['driven', true]);
+  assert.equal(page.document.activeElement, link());
 
-  const none = await openSkills(payload({ skills: [] }));
-  assert.match(root(none).textContent, /No skills installed: npx skills add <source> installs one\./);
+  const none = await openSkills(payload({ skills: [], missing: [{ name: 'tdd', used_by: [use([inJob('fix')], ['app'])] }] }));
+  assert.deepEqual([paragraphs(none)[0], none.$('set-n-skills').textContent], ['No skills installed: npx skills add <source> installs one.', '0 in use']);
+  assert.deepEqual([section(none).querySelector('.sk-filters'), section(none).querySelector('.sk-missing')!.textContent], [null, 'tdd · Fix · app']);
 });
 
 test('skills client: a skill\'s name opens its SKILL.md in the side panel as text (a <script> stays text); Close and Escape close it, the next Escape goes back', async () => {
@@ -284,6 +293,7 @@ test('skills client: a failed read with Retry; the board, job, ticket, digest an
   reads(page)[0]!.respond(500, '');
   await page.flush();
   assert.match(root(page).textContent, /The skills could not be read \(api\/skills: HTTP 500\)\.Retry/);
+  assert.equal(page.$('set-n-skills').textContent, '');
   root(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
   await page.flush();
   reads(page)[1]!.respond(200, payload());

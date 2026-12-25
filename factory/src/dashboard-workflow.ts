@@ -658,7 +658,9 @@ export function projectWorkflowView(
   };
 }
 
-async function selection(workspace: string, configRoot: string, entry: WorkspaceEntry | undefined, config: WorkflowViewConfig): Promise<WorkflowViewSelection> {
+// The effective workflow of one entry as the page shows it, or why it cannot be loaded; entry: undefined
+// with SHARED_FILE as the workspace. Where the skills are used (src/skill-uses.ts) is read from it too.
+export async function selection(workspace: string, configRoot: string, entry: WorkspaceEntry | undefined, config: WorkflowViewConfig): Promise<WorkflowViewSelection> {
   let loaded: LoadedWorkflow;
   try {
     loaded = await loadWorkflow(entry && workspace, configRoot, undefined, undefined, entry && { rounds: entry.plan_revision?.rounds }, () => skillMembers());

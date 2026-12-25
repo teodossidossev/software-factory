@@ -29,7 +29,8 @@ import { evidenceBytes } from './result-evidence.js';
 import { jobCommandResult } from './review-result-store.js';
 import { listPrototypes, PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, type PrototypeEntry, prototypePage, readPrototype } from './prototypes.js';
 import { WORKSPACE_NAME_PATTERN } from './registry.js';
-import { skillsForClients, skillsView, skillText } from './skills.js';
+import { skillsForClients, skillsView } from './skill-uses.js';
+import { skillText } from './skills.js';
 import { STATS_DAYS, type StatsDays } from './stats.js';
 import { type CheckMode, type CheckRecord, type CheckVerdict, recordMode, recordVerdict } from './task-check.js';
 import { jiraSourceOf } from './jira-plan.js';
@@ -184,10 +185,10 @@ export function readHandlers(ctx: DashboardContext) {
     // under its own policy; the security headers set before stay.
     { pattern: 'prototypes/*/*/*', when: (query) => prototypes !== undefined && noQuery(query), handler: ({ res, params }) => prototypePageRead(res, params) },
     { pattern: 'prototype-frames/*/*/*', when: (query) => prototypes !== undefined && noQuery(query), handler: ({ req, res, params }) => prototypeFrameRead(req, res, params) },
-    // The installed skills, the agent roles' choice and the coordinator's (sf skills; without the
-    // coordinator checkout's path), and one skill's SKILL.md, read from the skills' source folder (a
-    // name that is not an installed skill's is refused).
-    { pattern: 'api/skills', when: noQuery, handler: async ({ res }) => sendJson(res, 200, skillsForClients(await skillsView(ctx.stateDir))) },
+    // The installed skills with the steps that use each, by the settings the Workflow page reads with,
+    // and the coordinator's column (sf skills; without the coordinator checkout's path), and one skill's
+    // SKILL.md, read from the skills' source folder (a name that is not an installed skill's is refused).
+    { pattern: 'api/skills', when: noQuery, handler: ({ res }) => hostRead(res, skillsView(workflowEditor?.configRoot, workflowEditor?.config).then(skillsForClients)) },
     { pattern: 'api/skills/*', when: noQuery, handler: ({ res, params: [name] }) => hostRead(res, skillText(name!)) },
     // The morning digest: the list, newest first, and one stored record.
     { pattern: 'api/digests', when: (query) => digests !== undefined && noQuery(query), handler: async ({ res }) => sendJson(res, 200, await digests!.list()) },

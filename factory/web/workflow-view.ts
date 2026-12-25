@@ -24,8 +24,9 @@
 //
 // The address names the entry shown and the view, #workflow?ws=<workspace>&view=yaml (workflowQuery in
 // workflow-yaml.js), and each choice of either is a history entry; an address is not remembered as a choice.
-// #workflow/<step> (routing.js) opens the page with that step's details, and
-// #workflow/_shared[:<step>] on the shared settings; both then take the other form. Every string
+// #workflow/<step> (routing.js) opens the page with that step's details, #workflow/<workspace>:<step>
+// in that workspace's workflow and #workflow/_shared[:<step>] on the shared settings; each then takes
+// the other form. Every string
 // of the answer is set as text. A classic script, loaded in order with defer, sharing the page's
 // globals with the others. This file has no import or export on purpose: the compiler keeps it a
 // script, so its top-level names stay the page's globals.
@@ -116,15 +117,20 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
 }
 
 // #workflow/<step>, a job step's ID (ID_PATTERN in src/workflow-schema.ts) or plan:<id>: the page
-// with that step's details; #workflow/_shared:<step> with them in what all workspaces share, and
-// #workflow/_shared with nothing selected there. The history entry takes the page's other address
-// (workflowQuery). Whether the hash is such an address.
+// with that step's details; #workflow/<workspace>:<step> (a name of the registry, but plan, which is
+// the planning's word there) with them in that workspace's workflow, #workflow/_shared:<step> in what all
+// workspaces share, and #workflow/_shared with nothing selected there. The history entry takes the page's
+// other address (workflowQuery). Whether the hash is such an address.
 function routeWorkflowStep(hash: string): boolean {
-  const found = /^workflow\/(?:(_shared)(?::|$))?((?:plan:)?[a-z][a-z0-9_-]*)?$/.exec(hash);
-  if (found === null || (found[2] === undefined && hash !== `workflow/${WP_ALL}`)) {
+  if (hash === `workflow/${WP_ALL}`) {
+    openWorkflow(null, WP_ALL, 'steps', true);
+    return true;
+  }
+  const found = /^workflow\/(?:(_shared|(?!plan:)[a-z0-9][a-z0-9-]*):)?((?:plan:)?[a-z][a-z0-9_-]*)$/.exec(hash);
+  if (found === null) {
     return false;
   }
-  openWorkflow(found[2] ?? null, found[1] ?? null, 'steps', true);
+  openWorkflow(found[2]!, found[1] ?? null, 'steps', true);
   return true;
 }
 
@@ -179,8 +185,8 @@ function wfTake(data: WorkflowViewPayload, drafts: ReadonlySet<EdDraft>): void {
 // One read of the chosen workspace (the server's default without a choice); its answer is applied
 // only when it is the last read and the page is shown. A read without an answer within ED_WAIT_MS
 // failed as any other: the page says so with Retry, and nothing reads again by itself. A chosen workspace the server does not know
-// is forgotten and the default read instead; an address's that it does not know, and the chosen one
-// read. A choice of the form under way is dropped (fmStop); the page then takes over the workspace's
+// is forgotten and the default read instead; an address's that it does not know, with the step
+// wanted there, and the chosen one read. A choice of the form under way is dropped (fmStop); the page then takes over the workspace's
 // draft, whose check decides which steps there are (edCheck), or in the YAML view without one reads the
 // file (edLoad). quiet: for the choice under way itself, which goes on until the answer, and for the
 // text in its field; until then the page stays as it is drawn. After it what a Save of another entry
@@ -227,6 +233,8 @@ async function loadWorkflowView(quiet = false): Promise<void> {
       if (wf.visiting === null) {
         store.remove(WF_WORKSPACE_KEY);
         wf.chosen = null;
+      } else {
+        wf.wanted = null;
       }
       wf.visiting = null;
       wf.workspace = null;

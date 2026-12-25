@@ -52,7 +52,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
 // worklog's list read after the digest), the Stats tiles,
-// Settings with the workspace's row and its Edit, the worklog's day, the planned ticket's Task, New ticket's plan
+// Settings with the workspace's row and its Edit, its Skills with the steps that use two of them, the worklog's day, the planned ticket's Task, New ticket's plan
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
 // last review's comments and its design rationales, its MR title and added line, the stopped job's stop card, the e2e job's
 // strip with its whole Cypress note, and the landing rails of the factory's own job and of its
@@ -85,6 +85,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
   // The workspace's row with its Edit.
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
+  ['#settings/skills', { selector: '#set-skills .sk-use', text: WS, min: 2 }],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
   ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],
@@ -137,7 +138,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings'],
-  'settings.ts': ['#settings'], 'skills.ts': ['#settings'],
+  'settings.ts': ['#settings', '#settings/skills'], 'skills.ts': ['#settings/skills'],
   'worklog.ts': ['#worklog', '#settings', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
@@ -670,9 +671,19 @@ const DIGEST: DigestRecord = {
 };
 const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger: 'scheduled', ended_at: DIGEST.ended_at }] };
 
+// Two skills in use and one that is not, a listed one that is not installed, and the factory's own
+// workspace, whose workflow could not be read.
+const usedAt = (...places: SkillPlace[]): SkillUse[] => [{ places, workspaces: [WS], all: false }];
+const jobPlace = (step: string): SkillPlace => ({ step, label: null, agent: null });
 const SKILLS: SkillsPayload = {
-  skills: [{ name: 'fixture-skill', source: null, updated: at('08:00'), description: 'The capture\'s fixture skill.' }],
-  coordinator: { workspace: WS, skills: {} },
+  skills: [
+    { name: 'fixture-skill', source: null, updated: at('08:00'), description: 'The capture\'s fixture skill.', used_by: usedAt({ step: 'plan:task_check', label: 'Plan check', agent: 'codex' }, jobPlace('codex_gate')) },
+    { name: 'tdd', source: 'fixture/skills', updated: at('08:00'), description: 'Build features or fix bugs test-first.', used_by: usedAt(jobPlace('implement'), jobPlace('fix'), jobPlace('mr_text')) },
+    { name: 'writing-for-agents', source: 'fixture/skills', updated: null, description: 'Write documents for agents.', used_by: [] },
+  ],
+  missing: [{ name: 'prototype', used_by: usedAt({ step: 'plan:planner_session', label: 'Planner session', agent: null }) }],
+  unread: [FACTORY_WORKSPACE],
+  coordinator: { workspace: FACTORY_WORKSPACE, skills: { 'fixture-skill': 'on', tdd: 'name-only', 'writing-for-agents': 'off' } },
 };
 const SKILL_TEXT: SkillText ={ name: 'fixture-skill', text: '# Fixture skill\n\nWhat the fixture skill says.\n', truncated: false };
 

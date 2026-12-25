@@ -1813,9 +1813,24 @@ type CoordinatorOverride = 'on' | 'off' | 'name-only' | 'user-invocable-only';
 // The coordinator's column: its workspace and each installed skill's state, or why there is none
 // (src/coordinator-skills.ts CoordinatorColumn).
 type CoordinatorColumn = { workspace: string; skills: Readonly<Record<string, CoordinatorOverride>> } | { error: { code: string; message: string } };
-// GET api/skills and the answer of PUT api/skills/roles/coordinator: src/skills.ts SkillsView, as skillsForClients sends it.
+// A step that uses a skill (src/skill-uses.ts SkillPlace): its key on the Workflow page, a planning
+// stage's label, and whose list it is where a place has more than one.
+interface SkillPlace {
+  step: string;
+  label: string | null;
+  agent: 'claude' | 'codex' | 'chatgpt' | null;
+}
+// The places that the same workspaces have (src/skill-uses.ts SkillUse); all: every registered one.
+interface SkillUse {
+  places: SkillPlace[];
+  workspaces: string[];
+  all: boolean;
+}
+// GET api/skills: src/skill-uses.ts SkillsView, as skillsForClients sends it.
 interface SkillsPayload {
-  skills: SkillRow[];
+  skills: Array<SkillRow & { used_by: SkillUse[] }>;
+  missing: Array<{ name: string; used_by: SkillUse[] }>;
+  unread: string[];
   coordinator: CoordinatorColumn;
 }
 // GET api/skills/<name>: an installed skill's SKILL.md (src/skills.ts skillText).

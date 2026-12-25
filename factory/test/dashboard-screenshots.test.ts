@@ -86,9 +86,10 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
     ['digest-brief.ts', ['#digest', '#settings']], ['digest-cards.ts', ['#digest']],
-    // Settings: its own script and the skills'; setup.ts and worklog.ts keep New ticket
-    // and Worklog; worklog.ts draws the Digest's Worklog row too.
-    ['settings.ts', ['#settings']], ['skills.ts', ['#settings']],
+    // Settings: its own script, whose index counts the skills in use too, and the skills', which draws
+    // the Skills section; setup.ts and worklog.ts keep New ticket and Worklog; worklog.ts draws the
+    // Digest's Worklog row too.
+    ['settings.ts', ['#settings', '#settings/skills']], ['skills.ts', ['#settings/skills']],
     ['worklog.ts', ['#digest', '#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['ticket-images.ts', ['#fixture/SF-4/ticket', '#new-ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
     // the job's screens also the workflow agents' two stops (SF-9, SF-10), a pinned skill's stop (SF-15),
@@ -120,11 +121,13 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   }
   // Each page once, in PAGES order, whatever the order of the files.
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]);
-  assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#settings', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
+  assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#settings/skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
   // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's row has its Edit.
   assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
     [false, true, { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' }]);
+  // Its Skills section right after it, ready once Used by has the lines of the fixture's two skills in use.
+  assert.deepEqual([ALL.indexOf('#settings/skills') === ALL.indexOf('#settings') + 1, PAGES.get('#settings/skills')], [true, { selector: '#set-skills .sk-use', text: 'fixture', min: 2 }]);
 });
 
 test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts the shared pages', () => {
@@ -998,6 +1001,9 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
   // Settings: the fixture workspace's row and the software-factory one.
   assert.deepEqual((jsonOf('/api/workspaces') as WorkspacesPayload).workspaces.map((row) => row.name), ['fixture', 'software-factory']);
+  // The skills: two in use and one that is not, one missing, one workspace not read.
+  const skills = jsonOf('/api/skills') as SkillsPayload;
+  assert.deepEqual([skills.skills.map(({ name, used_by }) => [name, used_by.length]), skills.missing.map(({ name }) => name), skills.unread], [[['fixture-skill', 1], ['tdd', 1], ['writing-for-agents', 0]], ['prototype'], ['software-factory']]);
   // The preparing jobs on the board: the Factory running the e2e specs with its progress, the
   // Implementer's conflicts, the MR writer; SF-6's detail with its label and the strip's whole note.
   const rows = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => row.state === 'preparing_mr');

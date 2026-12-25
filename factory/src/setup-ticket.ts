@@ -5,7 +5,7 @@
 // Refresh under the run queue's lock of the ticket, then the Execution's, then the Task write lock
 // (src/task-file.ts writeTaskWithText).
 import { rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { canHaveAttachments } from './attachments.js';
 import type { TicketOwner } from './conversation.js';
@@ -138,7 +138,7 @@ async function createPlannerTicket(deps: TicketDeps, input: TicketInput): Promis
       throw new FactoryError('invalid_content', `The request must be at most ${MAX_REQUEST_BYTES} UTF-8 bytes and contain no NUL or unpaired surrogate.`);
     }
     const workspace = await resolveWorkspace(name, deps.configDir);
-    const jiraRaw = await jiraDraftRaw(input.jira_points, ticket, name, dirname(deps.jobs.root));
+    const jiraRaw = jiraDraftRaw(input.jira_points, ticket);
     const path = `${TASK_DIR}/${ticket}.md`;
     const base = await defaultBranch(workspace.workCheckout);
     await writeTask(workspace, ticket, draftContent(ticket, title, base, jiraRaw), deps.jobs, {
@@ -188,5 +188,5 @@ export async function refreshPlan(deps: TicketDeps, name: string, ticket: string
     return writeTaskWithText(workspace, ticket, next, deps.jobs, { expectedSha256: sha256, refreshJira: true, ...(changed ? { record: deps.record(name, ticket, 'edited') } : {}) });
   });
   const written = await (deps.withTicket === undefined ? commit() : deps.withTicket(name, ticket, commit));
-  return { changed, sha256: written.result.sha256, jira_points: issue.jira_points ?? null };
+  return { changed, sha256: written.result.sha256, jira_points: issue.jira_points };
 }

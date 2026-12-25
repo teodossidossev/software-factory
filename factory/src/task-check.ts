@@ -565,8 +565,8 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     // A follow-up of the previous check (followUpPlan), when allowed and due and Claude checks first; else full.
     const plan = options.followUp === true && primary === 'claude' ? await followUpPlan(new CheckStore(options.stateDir), workspace, ticket, task, lines, checkout.commit) : undefined;
     const record = plan === undefined ? fullRecord : { ...fullRecord, mode: 'follow_up' as CheckMode, follow_up_of: plan.of.sha256 };
-    // Who proposes the Task's points (never throws): the primary check estimates for claude only.
-    const source = await proposalSource(workspace.name, options.stateDir, task, ticket);
+    // Who proposes the Task's points: the primary check estimates for claude only.
+    const source = proposalSource(task, ticket);
     const refs = await placeImages(checkout.root, ticket, images);
     const redactor = new Redactor({ cwd });
     // A failed record of the check, with its error, before its session ran.
@@ -910,7 +910,7 @@ export class TaskChecks {
         reason = need.reason;
       }
     }
-    const proposal = current === undefined ? undefined : await this.#proposal(name, ticket, current.text, await stored(current.sha256));
+    const proposal = current === undefined ? undefined : this.#proposal(ticket, current.text, await stored(current.sha256));
     // The lines and the steps' findings on the page are of one record: the last check, else the current plan's own.
     const own = !steps || current === undefined ? undefined : stale ? await stored(current.sha256) : check ?? undefined;
     const lines = !steps || current === undefined || isDraft(current.text) ? [] : planStepLines(own, await this.#stepsOn(name));
@@ -936,8 +936,8 @@ export class TaskChecks {
 
   // The points proposal of the current Task text's committed check (record: CheckStore.read), while
   // the Task is eligible (proposalFor); undefined otherwise.
-  async #proposal(name: string, ticket: string, task: string, record: CheckRecord | undefined): Promise<PointsProposal | undefined> {
-    return record?.points_proposal === undefined ? undefined : proposalFor(record, task, await proposalSource(name, this.#options.stateDir, task, ticket));
+  #proposal(ticket: string, task: string, record: CheckRecord | undefined): PointsProposal | undefined {
+    return proposalFor(record, task, proposalSource(task, ticket));
   }
 
   // The board's summary of a ticket's last check against its current Task file; not_needed
@@ -959,7 +959,7 @@ export class TaskChecks {
     const task = await readTask(workspace, ticket);
     const sha256 = await currentCheckSha256(workspace, ticket, task);
     const record = await this.store.read(name, ticket, sha256);
-    const proposal = await this.#proposal(name, ticket, task, record);
+    const proposal = this.#proposal(ticket, task, record);
     return { sha256, record, ...(proposal === undefined ? {} : { points_proposal: proposal }) };
   }
 }

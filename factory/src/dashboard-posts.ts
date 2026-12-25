@@ -424,10 +424,11 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     }
     if (target.kind === 'ticket-import') {
       // POST api/tickets/<ws>/<ticket>/import with {}: Fill, the issue read of the ticket key
-      // (DashboardIssues.import); its answer {ticket, title, request, images} is the New ticket
-      // form's preview. Nothing is stored and no page is told. With {refresh: true, sha256}: the
-      // Refresh of the ticket's Jira plan over that version (Setup.refreshPlan), {changed, sha256,
-      // jira_points}; only a change reaches every page. None without the issue read.
+      // (DashboardIssues.import); its answer {ticket, title, request, images, jira_points} is the New
+      // ticket form's preview, jira_points null without a usable estimate. Nothing is stored and no
+      // page is told. With {refresh: true, sha256}: the Refresh of the ticket's Jira plan over that
+      // version (Setup.refreshPlan), {changed, sha256, jira_points}; only a change reaches every page.
+      // None without the issue read.
       const key = jobKey(target.workspace, target.ticket);
       const read = issues;
       if (key === undefined || read === undefined) {

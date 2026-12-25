@@ -199,7 +199,7 @@ const putFile = async (env: Env, text: string): Promise<void> => {
 };
 
 // A Task of a hundred lines, those of changed put otherwise: a revision of a few lines is one a follow-up reads.
-// It states its points, so on either engine the check is asked for no estimate; points '' leaves them out.
+// It states its points, so the check is asked for no estimate; points '' leaves them out.
 const taskText = (changed: readonly number[] = [], points = 'points: 3\n'): string => `---\nticket: C-1\ntitle: Greet the reader\nbase: main\n${points}scope: [README.md]\n---\n\n# C-1: Greet the reader\n\n${Array.from({ length: 90 }, (_, index) => `${changed.includes(index) ? 'changed' : 'line'} ${index}`).join('\n')}\n`;
 
 // A workspace app with the settings file and a Task C-1; its checks, made in this process with the
@@ -596,9 +596,6 @@ test('the cost is the check\'s and its steps\' together, unknown when a part is;
 
 test('the proposal of points of a ready check still counts beside a step, its times being the check\'s own; a check that a step failed proposes none', async (t) => {
   const { env, checks, check, put } = await bench(t, FIX);
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  const at = '2026-12-12T10:00:00.000Z';
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history: [{ mode: 'workflow', revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }] }));
   await put(taskText([], ''));
   const reason = 'One module and its tests.';
   const estimated = checked({ points_estimate: { points: 3, split: false, reason } } as never);

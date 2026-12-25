@@ -1,10 +1,10 @@
 // A workspace's plan source and the issue read bound for it. The source is the effective workflow's
 // planning.request.planning_source (src/workflow-schema.ts planningSource), loaded with the
-// registry's cap check on either engine; a workflow that does not load is planner, with its
-// diagnostics as the problem (they never quote a value). The issue read is one binding of
+// registry's cap check; a workflow that does not load is planner, with its diagnostics as the
+// problem (they never quote a value). The issue read is one binding of
 // src/issue-import.ts importIssue for Fill (the New ticket form's preview, read-only) and for the
-// plan reads of Create and Refresh (src/setup-ticket.ts), which read the estimate on either engine
-// and check the issue_import settings they read before (planSettings) again before the session.
+// plan reads of Create and Refresh (src/setup-ticket.ts), which check the issue_import settings they
+// read before (planSettings) again before the session.
 import { FactoryError } from './errors.js';
 import { type ImportedIssue, importIssue, type IssueImportOptions, sameIssueImport, SETTINGS_CHANGED, SITE_DIFFERS } from './issue-import.js';
 import { type IssueImportSettings, loadRegistry, WORKSPACE_NAME_PATTERN, workspaceIssueImport } from './registry.js';
@@ -88,9 +88,8 @@ export async function planSettings(workspace: string, configRoot: string, expect
   return settings;
 }
 
-// The issue read of a workspace: import is Fill's (the estimate on the workflow engine alone), plan
-// the plan read's (the estimate on either engine; refused before any session when the workspace's
-// settings are not the expected ones, as planSettings).
+// The issue read of a workspace, with its estimate: import is Fill's, plan the plan read's (refused
+// before any session when the workspace's settings are not the expected ones, as planSettings).
 export interface IssueImporter {
   import(workspace: string, ticket: string): Promise<ImportedIssue>;
   plan(workspace: string, ticket: string, expected?: PlanExpectation): Promise<ImportedIssue>;
@@ -102,7 +101,7 @@ export function issueImporter(options: Pick<IssueImportOptions, 'configDir' | 'c
   return {
     import: (workspace, ticket) => read(workspace, ticket, bound),
     plan: (workspace, ticket, expected = {}) => read(workspace, ticket, {
-      ...bound, estimates: true, ...(expected.site !== undefined ? { expectedSite: expected.site } : {}), ...(expected.settings !== undefined ? { expectedSettings: expected.settings } : {}),
+      ...bound, ...(expected.site !== undefined ? { expectedSite: expected.site } : {}), ...(expected.settings !== undefined ? { expectedSettings: expected.settings } : {}),
     }),
   };
 }

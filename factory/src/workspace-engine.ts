@@ -34,7 +34,6 @@ import { type Job, type JobState, JobStore } from './jobs.js';
 import { withLock } from './pid-lock.js';
 import { configDir, loadRegistry, type Registry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN, type Workspace } from './registry.js';
 import type { ReviewResult } from './review-results.js';
-// Read only inside functions: task-file.ts imports this module too.
 import { TICKET_PATTERN } from './task-file.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { type TestHooks, testHooks } from './test-hooks.js';
@@ -141,11 +140,10 @@ export async function readEngineSettings(workspace: string, root = stateDir(), h
   return parsed.data;
 }
 
-// The workspace's engine, advisory (the Task check's, the plan's and the issue import's wording):
-// the strict settings' mode (readEngineSettings), classic for a name that fails
-// WORKSPACE_NAME_PATTERN (before any file is touched) and for settings that are refused (a link, not
-// a regular file, not JSON, not the schema), so it never answers workflow where a claim would refuse
-// the file.
+// The workspace's engine, advisory: the strict settings' mode (readEngineSettings), classic for a
+// name that fails WORKSPACE_NAME_PATTERN (before any file is touched) and for settings that are
+// refused (a link, not a regular file, not JSON, not the schema), so it never answers workflow where
+// a claim would refuse the file.
 export async function readWorkspaceEngine(workspace: string, root = stateDir()): Promise<WorkspaceEngine> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     return 'classic';

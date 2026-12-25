@@ -8,11 +8,10 @@
 // issue_import.hook) and refuses the call on any refusal, failure, rewrite or unclear answer of it.
 // The factory, not the model, writes the ticket's request text from the session's output: the
 // issue's texts redacted, marked as other people's words, and cut to the request's bound. Nothing
-// is stored: the caller gets the title and the request text. In a workspace on the workflow engine
-// (src/workspace-engine.ts), and in a plan read of either engine (estimates, src/planning-source.ts),
-// the read asks for every field with their names, and the factory takes
-// the issue's estimate from the results of the approved reads alone (readResults, issueEstimate),
-// never from the model's answer: jira_points, or null without one.
+// is stored: the caller gets the title and the request text. The read asks for every field with
+// their names, and the factory takes the issue's estimate from the results of the approved reads
+// alone (readResults, issueEstimate), never from the model's answer: jira_points, or null without
+// one.
 import { execFile, type ExecFileException } from 'node:child_process';
 import { access, constants, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -27,7 +26,6 @@ import { sandboxEnvDenials, sessionEnvironment } from './session.js';
 import { MAX_REQUEST_BYTES, MAX_TITLE_CHARS } from './setup.js';
 import type { TaskPoints } from './jobs.js';
 import { jiraTaskPoints } from './task-file.js';
-import { readWorkspaceEngine } from './workspace-engine.js';
 
 export const ATLASSIAN_SERVER = 'atlassian';
 export const ATLASSIAN_MCP_URL = 'https://mcp.atlassian.com/v2/mcp';
@@ -77,16 +75,13 @@ export type IssueOutput = z.output<typeof issueOutput>;
 const { $schema: _draft, ...issueSchema } = z.toJSONSchema(issueOutput, { target: 'draft-7' });
 export const ISSUE_SCHEMA: Record<string, unknown> = issueSchema;
 
-// workflow: a workspace on the workflow engine, whose read asks for every field and their names.
-export function issuePrompt(key: string, site: string, workflow = false): string {
-  const first = workflow
-    ? `1. Call mcp__atlassian__getJiraIssue with issueIdOrKey "${key}", fields ["*all"] and expand "names". When it is not among your tools, call mcp__atlassian__executeRead with name "getJiraIssue" and inputs {"issueIdOrKey": "${key}", "fields": ["*all"], "expand": "names"}.`
-    : `1. Call mcp__atlassian__getJiraIssue with issueIdOrKey "${key}". When it is not among your tools, call mcp__atlassian__executeRead with name "getJiraIssue" and inputs {"issueIdOrKey": "${key}"}. When the tool takes a fields argument, ask for every field, the attachments included.`;
+// The read asks for every field and their names: the estimate's field is found by its name (issueEstimate).
+export function issuePrompt(key: string, site: string): string {
   return [
     'Read one Jira issue for the Software Factory and give it back as your structured output.',
     '',
     `The issue: ${key}, on the Jira site ${site}. Pass "${site}" as the cloudId of every call.`,
-    first,
+    `1. Call mcp__atlassian__getJiraIssue with issueIdOrKey "${key}", fields ["*all"] and expand "names". When it is not among your tools, call mcp__atlassian__executeRead with name "getJiraIssue" and inputs {"issueIdOrKey": "${key}", "fields": ["*all"], "expand": "names"}.`,
     `2. Call mcp__atlassian__listJiraIssueComments with issueIdOrKey "${key}" until you have all of its comments.`,
     '3. Give found, problem, title, description, comments and attachments as the output schema describes them. Copy every text as the issue has it, as Markdown: never summarise, shorten, translate or add to it.',
     '',
@@ -114,8 +109,8 @@ export interface ImportedIssue {
   title: string;
   request: string;
   images: IssueImage[];
-  // Workflow workspaces only: the estimate, or null without one usable.
-  jira_points?: JiraPoints | null;
+  // The estimate, or null without one usable.
+  jira_points: JiraPoints | null;
 }
 
 // A text cut to at most max UTF-16 units; a surrogate pair the cut would split is left out whole.
@@ -152,7 +147,7 @@ const plural = (count: number, one: string, many: string): string => (count === 
 // redacted and cleaned (cleanText), the one-line texts cut to their bounds, the issue inside
 // <issue key="...">, its images listed by name with the site's links, and the request cut to
 // MAX_REQUEST_BYTES: the oldest comments first, then the description.
-export function issueRequest(key: string, site: string, output: IssueOutput, redact: Redact): Omit<ImportedIssue, 'ticket'> {
+export function issueRequest(key: string, site: string, output: IssueOutput, redact: Redact): Omit<ImportedIssue, 'ticket' | 'jira_points'> {
   const clean = (text: string): string => cleanText(text, redact);
   const line = (text: string, max: number): string => cutUnits(oneLine(clean(text)), max);
   const title = line(output.title, MAX_TITLE_CHARS) || key;
@@ -369,8 +364,6 @@ export interface IssueImportOptions {
   // The whole read's time; ISSUE_IMPORT_TIMEOUT_MS by default.
   timeoutMs?: number;
   signal?: AbortSignal;
-  // A plan read (src/planning-source.ts): the estimate is read on either engine.
-  estimates?: boolean;
   // A Refresh's saved site: a workspace whose issue_import site is another one is refused
   // (issue_import_refused) before any session.
   expectedSite?: string;
@@ -597,7 +590,6 @@ export async function importIssue(workspace: string, key: string, options: Issue
   } catch { // missing, not a file or not executable: the read never runs without the hook
     throw new FactoryError('issue_import_unavailable', `The issue_import hook of workspace "${workspace}" is not an executable file; the factory reads no issue without it.`);
   }
-  const workflow = options.estimates === true || (await readWorkspaceEngine(workspace)) === 'workflow';
   const timeoutMs = options.timeoutMs ?? ISSUE_IMPORT_TIMEOUT_MS;
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = options.signal !== undefined ? AbortSignal.any([timeout, options.signal]) : timeout;
@@ -612,7 +604,7 @@ export async function importIssue(workspace: string, key: string, options: Issue
       if (message.type === 'system' && message.subtype === 'init') {
         status = message.mcp_servers.find((server) => server.name === ATLASSIAN_SERVER)?.status ?? 'missing';
       }
-      for (const value of workflow ? readResults(message, record.reads) : []) {
+      for (const value of readResults(message, record.reads)) {
         const estimate = issueEstimate(value, key, settings.points_field);
         if (estimate !== undefined) {
           estimates.push(estimate);
@@ -628,7 +620,7 @@ export async function importIssue(workspace: string, key: string, options: Issue
       schema: ISSUE_SCHEMA, output: issueOutput, noun: 'issue read', outputNoun: 'issue',
       hooks: { PreToolUse: [{ hooks: [issueCallback(hook, key, site, redact, record, signal)] }] },
     };
-    const outcome = await (options.session ?? runStructuredSession)(issuePrompt(key, site, workflow), reviewOptions, session);
+    const outcome = await (options.session ?? runStructuredSession)(issuePrompt(key, site), reviewOptions, session);
     if (timeout.aborted) {
       throw new FactoryError('issue_import_failed', `The issue read took longer than ${timeoutMs / 1000} s and was stopped.`);
     }
@@ -648,7 +640,7 @@ export async function importIssue(workspace: string, key: string, options: Issue
     if (!record.read) {
       throw new FactoryError('issue_import_failed', `The issue read answered without reading ${key}; nothing is filled.`);
     }
-    return { ticket: key, ...issueRequest(key, site, outcome.output, redact), ...(workflow ? { jira_points: jiraPointsOf(key, estimates) } : {}) };
+    return { ticket: key, ...issueRequest(key, site, outcome.output, redact), jira_points: jiraPointsOf(key, estimates) };
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

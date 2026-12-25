@@ -5,7 +5,7 @@
 // for the allowed Atlassian call only, the hook's refusal, the server's sign-in, the checks before
 // any session). Then the Jira points: the points_field setting, the estimate's field and value from
 // the approved reads' results only, the read end to end, and the estimate through Create, write_task
-// and the page's Save.
+// and the page's Save, in a workspace whose engine file says classic too.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -24,7 +24,7 @@ import { type IssueImporter, issueImporter, type PlanExpectation } from '../src/
 import { editedEntry, parseRegistry, resolveWorkspace, saveRegistry, workspaceIssueImport } from '../src/registry.js';
 import { requestFile, Setup } from '../src/setup.js';
 import { TicketHistory } from '../src/ticket-history.js';
-import { DRAFT_MARKER, DRAFT_NOTE, draftContent, jiraTaskPoints, MAX_TASK_BYTES, readJiraEstimate, taskSha256, writeTask, writeTaskWithText } from '../src/task-file.js';
+import { DRAFT_MARKER, DRAFT_NOTE, draftContent, jiraDraftRaw, jiraTaskPoints, MAX_TASK_BYTES, readJiraEstimate, taskSha256, writeTask, writeTaskWithText } from '../src/task-file.js';
 import { act, fakeActions, fakeSetup, fetchRaw, openStream, type Reply } from './support/dashboard-client.js';
 import { call, type Env, newEnv, newRepo, probeLog, readyCheck, serve, stop } from './support/harness.js';
 
@@ -32,7 +32,7 @@ const SITE = 'example.atlassian.net';
 const PATH = 'api/tickets/app/ABC-123/import';
 const IMPORTED: ImportedIssue = {
   ticket: 'ABC-123', title: 'Export the report as CSV', request: 'Imported by the factory from ABC-123.\n',
-  images: [{ name: 'mockup.png', url: `https://${SITE}/rest/api/3/attachment/content/10001` }],
+  images: [{ name: 'mockup.png', url: `https://${SITE}/rest/api/3/attachment/content/10001` }], jira_points: null,
 };
 // Each refusal of the issue read with the status the route answers it with (src/http.ts ERROR_STATUS).
 const REFUSALS: Array<[string, number]> = [
@@ -195,7 +195,7 @@ test('end to end through sf serve: the read with the real session options and th
 
     // II2-3: the session's options on the fake's argv, and its folder removed after the answer.
     const [read] = await issueLog(env);
-    assert.equal(read!.prompt, issuePrompt('ABC-123', SITE, true));
+    assert.equal(read!.prompt, issuePrompt('ABC-123', SITE));
     const { argv } = read!;
     assert.equal(optionOf(argv, 'permission-mode'), 'dontAsk');
     assert.equal(optionOf(argv, 'allowedTools'), ISSUE_ALLOWED_TOOLS.join(','));
@@ -305,6 +305,14 @@ test('jiraTaskPoints: the six points as they are, an off-scale integer and a fra
   }
 });
 
+test('jiraDraftRaw: undefined without an estimate, the raw value of the ticket\'s own issue; another issue and a number that is not finite and positive are refused', () => {
+  assert.equal(jiraDraftRaw(undefined, KEY), undefined);
+  assert.equal(jiraDraftRaw({ issue: KEY, raw: 4 }, KEY), 4);
+  for (const jira of [{ issue: 'ABC-124', raw: 4 }, ...[0, -1, NaN, Infinity].map((raw) => ({ issue: KEY, raw }))]) {
+    assert.throws(() => jiraDraftRaw(jira, KEY), coded('invalid_content', 'The Jira estimate must be a positive number read from ABC-123 itself.'), `${jira.issue} ${jira.raw}`);
+  }
+});
+
 test('readResults: approved results without is_error, string content or each text block as JSON, and the tool_use_result of a lone result, direct or MCP-wrapped', () => {
   const approved = new Set(['p1', 'p2']);
   const value = jiraIssue({ [SP]: 4 });
@@ -403,7 +411,7 @@ test('end to end through sf serve: a workspace reads the estimate from the appro
     // The prompts ask for every field and the names.
     const reads = await issueLog(env);
     assert.equal(reads.length, 10);
-    assert.equal(reads[0]!.prompt, issuePrompt('ABC-1', SITE, true));
+    assert.equal(reads[0]!.prompt, issuePrompt('ABC-1', SITE));
     assert.ok(reads[0]!.prompt.includes('fields ["*all"] and expand "names"'), reads[0]!.prompt);
     assert.ok(reads[0]!.prompt.includes(`inputs {"issueIdOrKey": "ABC-1", "fields": ["*all"], "expand": "names"}`), reads[0]!.prompt);
     // The call for another key was denied without the hook; every other call passed it.
@@ -511,6 +519,40 @@ test('sf serve: Create writes the estimate into the skeleton; write_task and Sav
   }
 });
 
+test('sf serve, a workspace whose engine file says classic: Fill gives the estimate, Create writes it into the skeleton, and write_task and Save over that Task keep it', async () => {
+  const env = await newEnv('jira-points-classic');
+  const app = await newRepo(env, 'points-classic-app', false);
+  const allow = await hookScript(env, 'allow.sh', 'cat > /dev/null');
+  await saveRegistry({ workspaces: { app: { read_checkout: app, issue_import: { on: true, prefixes: ['ABC'], site: SITE, hook: allow } } } }, env.config);
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'classic', revision: 0, history: [] }), { mode: 0o600 });
+  await writeFile(join(env.home, 'fake-issue.json'), JSON.stringify({
+    issues: [{ probes: [{ tool: 'mcp__atlassian__getJiraIssue', input: { cloudId: SITE, issueIdOrKey: KEY, fields: ['*all'], expand: 'names' }, result: JSON.stringify(jiraIssue({ [SP]: 4 })) }] }],
+  }));
+  const saved = (): Promise<string> => readFile(join(app, '.software-factory', `${KEY}.md`), 'utf8');
+  const served = await serve(env);
+  try {
+    const base = served.dashboard!;
+    const filled = await act(base, PATH, {});
+    assert.equal(filled.status, 200, filled.body);
+    const { jira_points: points } = parsed(filled).result;
+    assert.deepEqual(points, { issue: KEY, raw: 4, points: 5 });
+    assert.deepEqual((await issueLog(env)).map((entry) => entry.prompt), [issuePrompt(KEY, SITE)]);
+    const created = await act(base, 'api/tickets', ticketBody('app', KEY, { jira_points: { issue: points.issue, raw: points.raw } }));
+    assert.equal(created.status, 200, created.body);
+    assert.equal(await saved(), skeleton(KEY, `# Jira estimate ${KEY}: 4\npoints: 5\n`));
+    // The first plan over the skeleton, then the page's Save over that plan.
+    const carried = plan(KEY, `# Jira estimate ${KEY}: 4\npoints: 5\n`);
+    await call(served, 'write_task', { workspace: 'app', ticket: KEY, content: plan(KEY) });
+    assert.equal(await saved(), carried);
+    const save = await act(base, `api/tickets/app/${KEY}/task`, { content: plan(KEY, 'size: small\n'), sha256: taskSha256(carried) });
+    assert.equal(save.status, 200, save.body);
+    assert.equal(await saved(), plan(KEY, `size: small\n# Jira estimate ${KEY}: 4\npoints: 5\n`));
+  } finally {
+    await stop(served);
+  }
+});
+
 // These tests retire no job: a call would be a bug.
 const NO_RETIREMENT: ExclusiveScope = { retireFinished: async () => assert.fail('no job is retired here') };
 
@@ -597,7 +639,7 @@ test('the plan read (issueImporter.plan): the estimate from the approved reads, 
     const settings = { prefixes: ['ABC'], site: SITE, hook: allow };
     assert.deepEqual((await importer.plan('app', KEY, { site: SITE, settings })).jira_points, { issue: KEY, raw: 4, points: 5 });
     assert.deepEqual((await importer.import('app', KEY)).jira_points, { issue: KEY, raw: 4, points: 5 });
-    assert.deepEqual(prompts, Array(3).fill(issuePrompt(KEY, SITE, true)));
+    assert.deepEqual(prompts, Array(3).fill(issuePrompt(KEY, SITE)));
     await assert.rejects(importer.plan('app', KEY, { site: 'other.atlassian.net' }), (error: unknown) => error instanceof FactoryError && error.code === 'issue_import_refused' && error.message === 'The configured Jira site differs from the saved source.');
     // Settings other than the ones the caller read (each of prefixes, site, hook and points_field): refused before any session.
     for (const other of [{ ...settings, prefixes: ['ABC', 'XYZ'] }, { ...settings, site: 'other.atlassian.net' }, { ...settings, hook: '/srv/other-hook' }, { ...settings, points_field: 'customfield_1' }]) {

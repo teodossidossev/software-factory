@@ -1421,7 +1421,7 @@ test('setup client: a Fill shows the Jira estimate and both Create actions send 
   page.$('ticket-create').click();
   await page.flush();
   assert.deepEqual(body(1), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', planning_source: 'planner', jira_points: { issue: 'ABC-123', raw: 4 } });
-  posts(page)[1]!.respond(400, { ok: false, error: { code: 'invalid_content', message: 'Workspace "web" runs the classic engine, which takes no Jira estimate.' } });
+  posts(page)[1]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
   await page.flush();
   // A Fill whose answer has no estimate (null) replaces it: Create sends none.
   page.$('ticket-fill').click();

@@ -357,16 +357,11 @@ test('PC-3: sf check-task on a part whose ticket has a prepared commit reads tha
   assert.equal(run.stdout.split('\n')[1], `Builds on: T-1 (prepared ${prepared.slice(0, 12)})`);
 });
 
-test('SF-379: in a workflow workspace the estimate instruction ends the prompt whether the chain is sent, merged or read at a prepared commit; each record keeps its proposal', async () => {
+test('SF-379: the estimate instruction ends the prompt whether the chain is sent, merged or read at a prepared commit; each record keeps its proposal', async () => {
   const t1 = taskText('T-1', undefined, undefined, '');
   const t2 = taskText('T-2', 'T-1', undefined, '');
   const t3 = taskText('T-3', 'T-2', undefined, '');
   const { env, repo, workspace, jobs } = await checkEnv('chain-points', { 'T-1': t1, 'T-2': t2, 'T-3': t3 });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
-    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
-  }));
   const estimate = { points: 8, split: false, reason: 'Three files and a migration.' };
   await reviewScript(env, [{ output: { ...OUTPUT, points_estimate: estimate } }, { output: { ...OUTPUT, points_estimate: estimate } }, { output: { ...OUTPUT, points_estimate: estimate } }]);
   const proposed = async (ticket: string, text: string): Promise<number | null | undefined> =>

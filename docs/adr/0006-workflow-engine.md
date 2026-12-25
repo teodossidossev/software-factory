@@ -40,8 +40,10 @@ step whose launch uses them (Part 4B).
 
 **Limits.** Each edge back to an earlier step has its own cap; above them a job-wide iteration cap
 and cost caps. The template carries today's limits as data (review rounds, iterations, the turn
-limit). Cost caps are per provider in measured units, Claude in USD as the SDK reports it and Codex
-in tokens, and off by default. Budgets per story point are decided for Part 3 (see Budgets per point below).
+limit). The cap `SF_MAX_ITERATIONS` of the review's edge counts the review rounds without progress,
+not the uses of the edge; a cap that is a number counts every use. Cost caps are per provider in
+measured units, Claude in USD as the SDK reports it and Codex in tokens, and off by default.
+Budgets per story point are decided for Part 3 (see Budgets per point below).
 A caller of the evaluator takes its provider limit policy from the run queue's rule for a reset
 (`RunQueue.#resets` in `queue.ts`): `queue.json`'s `on_limit` value `wait` is `manual`, and both
 `resume-only` and `resume-then-queue` are `auto`. The queue's own holds stay as they are: after

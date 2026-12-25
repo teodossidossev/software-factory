@@ -3,8 +3,7 @@
 // limit, Skip and Simplify at the simplification's offer, Retry after a test command that could not
 // run. The workspace's overlay binds the stop's category for the answer and is absent for the direct
 // command: both take the same stock command edge, with the same effects, on a run never pinned to
-// classic. A real round at the limit asks for Stop alone (the edge's counted cap), so the answered
-// Accept's request is staged on that stopped job by the factory's own requestHold (limitRequested). Then each answer's runner SIGKILLed (test/support/fault.ts's kill mode) between the
+// classic. Then each answer's runner SIGKILLed (test/support/fault.ts's kill mode) between the
 // answer's consumption and its command, and a Retry's at its command's own checkpoint writes: sf
 // serve's restart carries the answer out once, with nothing answered again; a second start adds nothing.
 // A Skip cut so whose budget is spent since, with no request bound for it: the restart publishes the
@@ -16,7 +15,6 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
-import { requestHold } from '../src/execution/workflow-decisions.js';
 import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
@@ -65,8 +63,6 @@ interface Answer {
   command: 'accept' | 'simplify' | 'retry';
   testCommand: string;
   env: Record<string, string>;
-  // The bound stop's request staged again as the Fix round limit's own (limitRequested).
-  restaged?: true;
   // Claimed on the workflow engine, so its limits are its own: the limit's request needs one the claim froze.
   claimed?: true;
   turns: unknown[];
@@ -82,7 +78,7 @@ interface Answer {
 const ready = (job: Job): boolean => job.state === 'ready_for_human_review';
 const ANSWERS: Answer[] = [
   {
-    action: 'accept', code: 'iteration_limit', command: 'accept', testCommand: 'echo all tests passed', env: { SF_MAX_ITERATIONS: '3' }, restaged: true, claimed: true, turns: LIMIT_TURNS, reviews: LIMIT_REVIEWS,
+    action: 'accept', code: 'iteration_limit', command: 'accept', testCommand: 'echo all tests passed', env: { SF_MAX_ITERATIONS: '3' }, claimed: true, turns: LIMIT_TURNS, reviews: LIMIT_REVIEWS,
     edge: 'accept_iteration_limit', to: 'mr_prep', state: 'preparing_mr', effect: (event) => event.type === 'gate_overridden', effects: 1, done: ready,
   },
   {
@@ -149,28 +145,6 @@ async function runnerEnded(jobs: JobStore): Promise<HeldLock> {
   return held!;
 }
 
-// The job at review_fix's reached cap, held for the Fix round limit's own request instead (no process
-// of the job running). The review stops there as the edge's counted cap, whose request offers Stop
-// alone; the limit's request, which offers Accept, is the one the factory's requestHold makes of this
-// stopped job: its frozen limit, its rounds without progress with the last one counted, its open
-// findings and its round's proved results. The stop's code, message and position stay the job's own.
-async function limitRequested(env: Env, jobs: JobStore): Promise<void> {
-  const ports = portsOf(env);
-  const held = await runnerEnded(jobs);
-  try {
-    const job = { ...(await jobs.read('app', 'K-1'))!, stalled_fixes: ROUNDS.length - 1 };
-    const [counted] = Object.values((await checkpointOf(jobs)).decision_requests!);
-    assert.deepEqual([counted!.request.cause.kind === 'cap' && counted!.request.cause.code, counted!.request.offers.map((offer) => offer.action)], ['edge_cap', ['stop']]);
-    await (await checkpointStore(ports, job)).amend((next) => ((next.decision_requests = {}), true));
-    const error = await requestHold(ports, job, { code: counted!.request.stop_code, message: counted!.request.stop_message ?? '' });
-    await jobs.write({ ...job, error });
-  } finally {
-    await held.release();
-  }
-  const [limit] = Object.values((await checkpointOf(jobs)).decision_requests!);
-  assert.deepEqual([limit!.request.cause, limit!.request.offers.map((offer) => offer.action)], [{ kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R4'] }, ['stop', 'accept']]);
-}
-
 // The simplification offer's category alone bound, under a calibrated budget: a budget stop has no request, so the native one stands.
 const CAPPED = ['schema_version: 1', 'extends: classic', 'limits: { calibrated_budget: true }', 'bindings:', '  decisions:', ...OVERLAY.split('\n').filter((line) => line.startsWith('    offers:')), ''].join('\n');
 
@@ -218,7 +192,7 @@ async function atStop(name: string, answer: Answer, bound: boolean, extra: Recor
   await script(env, answer.turns);
   await reviewScript(env, answer.reviews);
   const jobs = new JobStore(env.state);
-  let served = await serve(env);
+  const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
     await settled(jobs, `the stop ${answer.code}`, (job) => job.state === 'needs_human' && job.error?.code === (bound ? 'decision_requested' : answer.code));
@@ -226,13 +200,13 @@ async function atStop(name: string, answer: Answer, bound: boolean, extra: Recor
     await stop(served);
     throw error;
   }
-  if (bound && answer.restaged) {
-    await stop(served);
-    await limitRequested(env, jobs);
-    served = await serve(env);
-  }
   const requests = Object.values((await checkpointOf(jobs)).decision_requests ?? {});
   assert.deepEqual(requests.map((each) => each.request.stop_code), bound ? [answer.code] : []);
+  if (bound && answer.code === 'iteration_limit') {
+    // The Fix round limit's own request, with the last round counted, never the edge's counter with Stop alone.
+    const { cause, offers } = requests[0]!.request;
+    assert.deepEqual([cause, offers.map((offer) => offer.action)], [{ kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R4'] }, ['stop', 'accept']]);
+  }
   return { env, jobs, served, request: requests[0]?.request.id ?? '' };
 }
 const resolveArgs = (answer: Answer, request: string): string[] => ['decision', 'resolve', 'app', 'K-1', request, 'none', answer.action, 'none', 'By hand.'];

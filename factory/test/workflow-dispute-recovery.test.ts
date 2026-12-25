@@ -16,8 +16,8 @@ import { applyVerdict, type LedgerEntry } from '../src/ledger.js';
 import { type ReviewItem, REVIEWER } from '../src/review.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { requestId, resolveRequest, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
-import { AGAIN, atStop, BOUND, built, checkpointOf, choices, CLEAN, cutAt, DISPUTE, disputed, DOCS_BLOCKED, entered, eventsOf, type Fields, fileOf, FIXED, fixesOf, fixText, fixTurns, FOUND, gateSince, isReady, item, jobOf, jsonOf, levelBesideFix, levelsOf, offerOf, one, onWorkflow, type Options, preloaded, PREPARED, quiet, reached, recorded, reopened, REOPENED, requestOf, resolve, restarted, RULED, settle, settled, settlesOf, statuses, T, TIMEOUT, verdict, within, withoutFile, withoutRules, type World } from './support/dispute-world.js';
-import { codexLog, fakeLog, reviewLog } from './support/harness.js';
+import { AGAIN, atStop, BOUND, built, checkpointOf, choices, CLEAN, cutAt, DISPUTE, disputed, DOCS_BLOCKED, entered, eventsOf, type Fields, fileOf, FIXED, fixesOf, fixText, fixTurns, FOUND, gateSince, isReady, item, jobOf, jsonOf, levelBesideFix, levelsOf, offerOf, one, onWorkflow, type Options, OVERLAY, preloaded, PREPARED, quiet, reached, recorded, reopened, REOPENED, requestOf, resolve, restarted, RULED, settle, settled, settlesOf, statuses, T, TIMEOUT, verdict, within, withoutFile, withoutRules, type World } from './support/dispute-world.js';
+import { codexLog, fakeLog, reviewLog, runCli } from './support/harness.js';
 
 // The stop's dispute request made two, one per finding, as two reviewers' own requests would be.
 async function siblings(w: World): Promise<[string, string]> {
@@ -199,13 +199,28 @@ describe('a settlement\'s runner killed, or its Fix ended before the provider\'s
   const OWN_FIX: Options = {
     turns: [...DISPUTE, { write: { 'a.txt': 'b\n' }, text: '| R3 | fixed | Checked now. |' }, PREPARED], reviews: [FOUND, verdict([...AGAIN, item('a.txt', { severity: 'blocker' })]), CLEAN],
   };
-  for (const [index, [how, writers, full]] of ([
+  // The runner killed once, right after the settled round's number is in its edge's counter, its decision not applied yet.
+  const COUNTED = preloaded(`
+    import { appendFileSync, existsSync } from 'node:fs';
+    import { WorkflowCheckpointStore } from ${built('../../src/workflow-checkpoint.js')};
+    const mark = process.env.SF_TEST_FAULT_MARK;
+    const { amend } = WorkflowCheckpointStore.prototype;
+    WorkflowCheckpointStore.prototype.amend = async function (...args) {
+      const next = await amend.apply(this, args);
+      const { pending } = next.decisions;
+      if (pending?.id.startsWith('command:settle:') && pending.decision.source.edgeUses[0] === 0 && !existsSync(mark)) {
+        appendFileSync(mark, process.pid + '\\n');
+        process.kill(process.pid, 'SIGKILL');
+      }
+      return next;
+    };
+  `);
+  for (const [index, [how, writers, full, extra]] of ([
     ['accept', ['intent:settle', 'write:working', 'launched'], false], ['accept', ['apply:settle', 'task', 'record:launch', 'launched'], true], ['decision', ['intent:decision', 'attempt', 'write:working'], false],
-  ] as Array<['accept' | 'decision', string[], boolean]>).entries()) {
-    test(`${how}, all accepted beside another blocker, cut right after ${writers.join(', then ')}: the round's own Fix is sent once as saved, never a bare "continue", its edge used once`, TIMEOUT, async () => {
-      let before: WorkflowCheckpointV1 | undefined;
-      const w = await cutAt(`own-fix-${index}`, how, writers, { options: { ...OWN_FIX, full, ...(how === 'decision' ? { overlay: BOUND, code: 'decision_requested' } : {}) }, answer: async (each) => {
-        before = await checkpointOf(each);
+    ['accept', ['counted'], false, COUNTED],
+  ] as Array<['accept' | 'decision', string[], boolean, Record<string, string>?]>).entries()) {
+    test(`${how}, all accepted beside another blocker, cut right after ${writers.join(', then ')}: the round's own Fix is sent once as saved, never a bare "continue", its edge's counter that of a round with progress`, TIMEOUT, async () => {
+      const w = await cutAt(`own-fix-${index}`, how, writers, { options: { ...OWN_FIX, full, ...(extra === undefined ? {} : { extra }), ...(how === 'decision' ? { overlay: BOUND, code: 'decision_requested' } : {}) }, answer: async (each) => {
         await (how === 'decision' ? accepting(each) : settled(each, 'R1', 'accept').then(() => settle(each, 'R2', 'accept')));
       } });
       await within(w, async () => {
@@ -218,10 +233,32 @@ describe('a settlement\'s runner killed, or its Fix ended before the provider\'s
         assert.equal(/<fix_section n="2"[^>]*>([\s\S]*?)<\/fix_section>/.exec(sent[0]!.prompt)?.[1]?.trim(), full ? fix.trim() : undefined);
         assert.deepEqual([await fixesOf(w), await statuses(w), (await reviewLog(w.env)).length], [[1, 2], ['R1:accepted_risk', 'R2:accepted_risk', 'R3:fixed'], 3]);
         const uses = (checkpoint: WorkflowCheckpointV1): number => Object.values(checkpoint.counters.edgeUses).reduce<number>((sum, count) => sum + (count ?? 0), 0);
-        assert.equal(uses(after) - uses(before!), 1);
+        assert.equal(uses(after), 1, 'the settled round made progress: 0, and its way back');
       });
     });
   }
+
+  test('all accepted beside two other findings at the limit of rounds without progress, cut after the ledger, after the decision and after the stop was written: that stop once, with its counts; sf accept prepares the MR', TIMEOUT, async () => {
+    const w = await cutAt('own-stop', 'accept', ['ledger', 'apply:settle', 'write:needs_human'], { options: {
+      overlay: OVERLAY('limits: { stalled_review_rounds: 1 }'), reviews: [FOUND, verdict([...AGAIN, item('a.txt'), item('a.txt', { problem: 'a.txt names nobody.' })])],
+    } });
+    await within(w, async () => {
+      const job = await reached(w.jobs, atStop('iteration_limit'));
+      const stopped = await onWorkflow(w);
+      assert.match(job.error!.message, /^1 of the job's review rounds made no progress, reaching the workflow's limit of 1 stalled review rounds/);
+      assert.deepEqual([job.stalled_fixes, job.least_open, stopped.counters.edgeUses[0], stopped.results.review_round?.status, await statuses(w), await fixesOf(w)],
+        [1, 2, 1, 'findings', ['R1:accepted_risk', 'R2:accepted_risk', 'R3:open', 'R4:open'], [1]]);
+      // A pickup later finds the stop it holds and changes nothing.
+      const before = await recorded(w);
+      await restarted(w, quiet);
+      await quiet();
+      assert.deepEqual(await recorded(w), before);
+      const accept = await runCli(w.env, ['accept', 'app', T]);
+      assert.equal(accept.code, 0, accept.stdout + accept.stderr);
+      await reached(w.jobs, isReady);
+      assert.deepEqual([entered(await onWorkflow(w), stopped.position.attempt!)[0], (await reviewLog(w.env)).length], ['mr_prep', 2]);
+    });
+  });
 
   for (const [index, [what, how, writers, fresh, options]] of ([
     ['its prompt was recorded', 'fix', ['launched'], false, {}],

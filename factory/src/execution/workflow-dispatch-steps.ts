@@ -15,7 +15,7 @@
 //   meta.json): the review round (ReviewsPart.startReview), or a workspace's own step before it (skill: src/execution/own-step.ts);
 // - review: a review round ended (each planned reviewer completed from its own record: its verdict,
 //   items and usage; the join decides): the Fix (TurnsPart.fix) back to the fix step under
-//   review_fix's cap, or Clean;
+//   review_fix's cap, which counts the rounds without progress (StepOutcome.stalled), or Clean;
 // - prepare: MR preparation begins (MrPart.prepareMr, after Clean and the simplification pass): the
 //   mr_prep group, its children (the tests, the e2e specs when configured, the MR text) run one at
 //   a time in declaration order by the classic steps (TestStep.start, E2eStep.start, MrTextStep);
@@ -91,6 +91,7 @@ import { visualOutcome } from './workflow-visual.js';
 import { enterGuardFix, guardFixStep, takesGuardFix } from './workflow-guard-fix.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { commitDue, lastReviewTriageDue, triageHold } from './workflow-last-review-triage.js';
+import { stalledUses } from './workflow-settled-round.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
 import { gateFacts, bindStep, stepRan } from './workflow-gate-reads.js';
 
@@ -110,6 +111,7 @@ export interface StepOutcome {
   e2eBaseline?: BaselineGiven; // a failed e2e run's comparison with the frozen target, kept on its attempt and routed by
   // The step the run belongs to (a check's guarded launch's own step), the join's child its boundary completes (childOf).
   stepId?: string;
+  stalled?: number; // a review round that asks for a Fix: the number for its edges' counters under SF_MAX_ITERATIONS (judgeRound's uses)
   target?: string; // prepare: the target commit Clean selected for this preparation, not saved yet (a continuation's carried proof is pinned to it)
 }
 
@@ -305,8 +307,10 @@ export class WorkflowSteps {
   // run's stop found at the boundary), every other settled child drains: its published original and usage, no hook, no join.
   async #complete(job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, start: WorkflowCheckpointV1, attempt: string, boundary: Boundary, outcome: StepOutcome, facts: Record<string, boolean>, drain = false):
     Promise<{ checkpoint: WorkflowCheckpointV1; decision?: WorkflowDecision; id: string; unbound?: string; halt?: Exclude<Completion, { kind: 'done' }> | { kind: 'stop' } }> {
-    let checkpoint = start;
-    const stepId = checkpoint.position.stepId;
+    const stepId = start.position.stepId;
+    const uses = outcome.stalled;
+    // A Fix round's number in its edges' counters before anything of it completes: whatever evaluates the finished round, a recovery too, finds it.
+    let checkpoint = uses === undefined ? start : await store.amend((next) => (next.counters.edgeUses = stalledUses(workflow, stepId, next.counters.edgeUses, uses), true));
     const join = checkpoint.joins?.[attempt];
     if (join === undefined) {
       const usage = () => this.#usage(job, store, workflow, attempt, boundary); // read once its result is bound
@@ -380,12 +384,7 @@ export class WorkflowSteps {
     const lost = evaluated.kind === 'pending' && (await stopLostJoinProof(this.#ports, job, workflow, checkpoint, attempt));
     if (evaluated.kind === 'pending') return lost ? { checkpoint, id: '', halt: { kind: 'stale' } } : { checkpoint, id: '' };
     checkpoint = await store.completeAttempt(evaluated.result, {}, { facts });
-    // The classic stalled-Fix cap the round was judged under, checked at the join: a Fix past it stops.
-    const back = evaluated.decision.kind === 'back' && evaluated.decision.rule.kind === 'edge' ? evaluated.decision.rule : undefined;
-    const decision: WorkflowDecision = back !== undefined && captured?.cap !== null && captured !== undefined && captured.stalled >= captured.cap
-      ? { source: evaluated.decision.source, findings: evaluated.decision.findings, iterationDelta: 0, kind: 'needs_human', at: checkpoint.position.stepId, reason: { code: 'iteration_cap', cap: captured.cap, edgeId: back.edgeId, edgeIndex: back.edgeIndex } }
-      : evaluated.decision;
-    return { checkpoint, decision: await routedDecision(this.#ports.store.jobs.dir(job.workspace, job.ticket), job, workflow, checkpoint, attempt, decision), id: `join:${attempt}` };
+    return { checkpoint, decision: await routedDecision(this.#ports.store.jobs.dir(job.workspace, job.ticket), job, workflow, checkpoint, attempt, evaluated.decision), id: `join:${attempt}` };
   }
 
   // What a completing step measured (stepUsage); nothing more when an earlier attempt of the step completed on the very result
@@ -764,7 +763,7 @@ export class WorkflowSteps {
       await this.#ports.store.jobs.write(held);
       return held;
     }
-    await stop.beforeStop?.();
+    job = { ...job, ...(await stop.beforeStop?.()) };
     // A stop the workflow binds a decision for is staged as a request first and published as
     // decision_requested (src/execution/workflow-decisions.ts); any other keeps its native stop.
     const error = (await decisionRequestFor(this.#ports, job, decision, published.error)) ?? published.error;

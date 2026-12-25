@@ -31,7 +31,8 @@
 //   sequential routing: the job goes back to awaiting_review and the review's own entry point
 //   (ReviewsPart.startReview) applies the stored round: Clean, the simplification and MR preparation,
 //   each through its gate. One left: the round's own Fix by review_fix, sent from the stop within the
-//   handoff, under the round limits. Another stop, another dispute among them: that stop.
+//   handoff, under the round limits (judgedFix: the edge's counter holds the rounds without progress).
+//   Another stop, another dispute among them: that stop.
 //
 // The handoff (src/execution/workflow-settlement-handoff.ts): a continuation (command:settle:<the stopped attempt>, another attempt's ID for one
 // that ends in another dispute of the same round or answers a limit a settlement of it ended at, or decision:<the resolution>) staged with its
@@ -88,8 +89,9 @@ import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
 import { contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { workflowStop } from './workflow-dispatch.js';
 import { escalationUnproved, limitUnproved, roundDecision } from './workflow-escalation-settlement.js';
-import { judgedAgain, LIMIT_STOPS, openFindings } from './workflow-settled-round.js';
+import { judgedAgain, judgeRound, LIMIT_STOPS, openFindings, type RoundJudgement, stalledUses } from './workflow-settled-round.js';
 import { againKey, carryNative, resumeSettledRound } from './workflow-settlement-handoff.js';
+import { reviewLimits } from './workflow-step-model.js';
 
 export const DISPUTED = 'review_disputed';
 export const ESCALATED = 'escalated';
@@ -298,26 +300,30 @@ export async function planSettlement(ports: WorkflowPorts, handlers: SettlementH
   }
   const { admitted } = reviewed;
   const { outcome } = judgedAgain(reviewed.saved.round, site.checkpoint, source.attempt!, ledger);
-  const stopped = (reason: Extract<WorkflowDecision, { kind: 'needs_human' }>['reason']): WorkflowDecision => ({ source, findings: [], iterationDelta: 0, kind: 'needs_human', at: REVIEW_ROUND_GROUP, reason });
   if (outcome.kind === 'park') {
     return undefined;
   }
   if (outcome.kind === 'stop') {
-    return { decision: stopped({ code: 'result_needs_human' }), admitted, ...(outcome.code === DISPUTED ? { again: true as const } : {}) };
+    return { decision: { source, findings: [], iterationDelta: 0, kind: 'needs_human', at: REVIEW_ROUND_GROUP, reason: { code: 'result_needs_human' } }, admitted, ...(outcome.code === DISPUTED ? { again: true as const } : {}) };
   }
   const fix = outcome.kind === 'fix';
   const result: WorkflowResult = { stepId: REVIEW_ROUND_GROUP, attempt: source.attempt!, status: fix ? 'findings' : 'pass', findings: fix ? openFindings(outcome.ledger, scrub) : [] };
-  const decision = evaluateSequential(workflow, source, result, { ...context, facts: { ...context.facts, fix_due: fix } });
+  // Evaluated with the round's number in its edges' counters, as its own gate would be; staged from the
+  // position the checkpoint has, where the handoff writes that number before it applies the decision.
+  const judged = await judgedFix(ports, job, reviewed.saved.round, outcome);
+  const counted = judged === undefined ? source : { ...source, edgeUses: stalledUses(workflow, REVIEW_ROUND_GROUP, source.edgeUses, judged.uses) };
+  const decision: WorkflowDecision = { ...evaluateSequential(workflow, counted, result, { ...context, facts: { ...context.facts, fix_due: fix } }), source };
   if (decision.kind === 'needs_human') {
     return { decision, admitted };
   }
-  const { max_iterations: cap, stalled_fixes: stalled } = captured.round.policy;
-  if (decision.kind === 'back' && decision.rule.kind === 'edge' && cap !== null && stalled >= cap) {
-    // The stalled-Fix limit the round was judged under, as the review's own join checks it.
-    return { decision: stopped({ code: 'iteration_cap', cap, edgeId: decision.rule.edgeId, edgeIndex: decision.rule.edgeIndex }), admitted };
-  }
   const handler = decision.kind === 'wait' || decision.to === null ? undefined : stepHandler(workflow, decision.to);
   return handler === (fix ? 'fix' : 'clean') ? { decision, admitted } : undefined;
+}
+
+// A settled round that asks for a Fix, judged against the limit of rounds without progress it started
+// with; undefined for any other outcome.
+export async function judgedFix(ports: WorkflowPorts, job: Job, { budget }: PreparedRound, outcome: RoundOutcome): Promise<RoundJudgement | undefined> {
+  return outcome.kind !== 'fix' ? undefined : judgeRound(job, outcome.progress, (budget.limits ?? await reviewLimits(ports, job)).stalled_review_rounds);
 }
 
 // The saved round of a complete capture on its own tree, none of its reviewers held by the gate budget

@@ -147,7 +147,7 @@ if (process.env[CHILD] !== undefined) {
       assert.equal(record.reason, `the test run changed ${changed}: the factory does not let a test run change .git, .claude, .mcp.json or .codex`);
       assert.equal(record.output, 'done\n');
       assert.ok(testsFixContent(record).includes(`It exited with 0. It failed because the test run changed ${changed}: the factory`), testsFixContent(record));
-      assert.equal(checksLine(record), `- \`${command}; echo done\`: failed (${record.reason}).`);
+      assert.equal(checksLine(record, 'tests'), '- Tests: failed.');
       // Nothing is put back.
       assert.equal(existsSync(join(own, changed)), true);
     });
@@ -163,7 +163,7 @@ if (process.env[CHILD] !== undefined) {
       const record = await recordOf('touch ran.txt', { cwd: own, env: anyBwrap() });
       assert.deepEqual([record.outcome, record.exit_code, record.timed_out, record.reason], ['failed', null, false, `the test run did not start: ${name} is a link`]);
       assert.equal(existsSync(join(own, 'ran.txt')), false);
-      assert.equal(checksLine(record), `- \`touch ran.txt\`: failed (the test run did not start: ${name} is a link).`);
+      assert.equal(checksLine(record, 'tests'), '- Tests: failed.');
     }
   });
 
@@ -617,12 +617,22 @@ if (process.env[CHILD] !== undefined) {
     // SF-152: a run killed by a signal from outside (no exit code, no timeout) says so, not "exit ?".
     const killed = { ...base, exit_code: null, duration_ms: 25_140_000 };
     assert.ok(testsFixContent(killed).includes('It was killed by a signal after 6 h 59 min, before it exited.'), testsFixContent(killed));
-    assert.equal(checksLine(killed), '- `npm test`: failed (killed after 6 h 59 min).');
-    // The command and its result only: no iteration, no word of who accepted it.
-    assert.equal(checksLine({ ...base, outcome: 'passed', exit_code: 0 }), '- `npm test`: passed in 4 min 12 s.');
-    assert.equal(checksLine({ ...base, outcome: 'accepted_failing', accepted_from: 'failed' }), '- `npm test`: failed (exit 1).');
-    assert.equal(checksLine({ ...base, outcome: 'accepted_failing', accepted_from: 'unavailable', exit_code: 127, reason: 'the command was not found (exit 127)' }),
-      '- `npm test`: could not run (the command was not found (exit 127)).');
+    // The check in words and its result only, for either kind: no command, no reason, no iteration, no word of
+    // who accepted it. The record's command and reason hold a path of the machine.
+    const pathed: TestsRecord = { ...base, command: 'bash /home/reader/private/run.sh', reason: '/home/reader/private/run.sh is a link' };
+    for (const [kind, check] of [['tests', 'Tests'], ['e2e', 'End-to-end tests']] as const) {
+      const lines: Array<[Partial<TestsRecord>, string]> = [
+        [{ outcome: 'passed', exit_code: 0 }, 'passed in 4 min 12 s.'],
+        [{ outcome: 'passed', exit_code: 0, duration_ms: 0, reused: { iteration: 1, started_at: base.started_at, duration_ms: 898_000 } }, 'passed in 14 min 58 s in an earlier run on the same tree; not run again.'],
+        [{ outcome: 'accepted_failing', accepted_from: 'failed' }, 'failed.'],
+        [{ outcome: 'accepted_failing', accepted_from: 'failed', exit_code: null, timed_out: true }, 'failed.'],
+        [{ outcome: 'accepted_failing', accepted_from: 'unavailable', exit_code: 127 }, 'could not run.'],
+        [{ outcome: 'unavailable', exit_code: 127 }, 'could not run.'], [{}, 'failed.'],
+      ];
+      for (const [extra, result] of lines) {
+        assert.equal(checksLine({ ...pathed, ...extra }, kind), `- ${check}: ${result}`);
+      }
+    }
   });
 
   test('the Fix section of a run on the merge (SF-349-1): it names the target, its commit and the worktree\'s base, with the git diff that shows what the target brought', () => {
@@ -711,9 +721,9 @@ if (process.env[CHILD] !== undefined) {
 
   test('checksLine of a reused record: the earlier run\'s duration, and that it did not run again', () => {
     const reused = passed(2, { duration_ms: 0, output: '', reused: { iteration: 1, started_at: '2026-12-01T10:00:00.000Z', duration_ms: 898_000 } });
-    assert.equal(checksLine(reused), '- `npm test`: passed in 14 min 58 s in an earlier run on the same tree; not run again.');
-    // A record that was not reused: as before.
-    assert.equal(checksLine(passed(1)), '- `npm test`: passed in 1 min.');
+    assert.equal(checksLine(reused, 'tests'), '- Tests: passed in 14 min 58 s in an earlier run on the same tree; not run again.');
+    // A record that was not reused.
+    assert.equal(checksLine(passed(1), 'tests'), '- Tests: passed in 1 min.');
   });
 
   // ---------------------------------------------------------------- Node's heap (SF-410)
@@ -773,7 +783,7 @@ if (process.env[CHILD] !== undefined) {
     for (const extra of [{ cwd: own }, { cwd: join(root, 'no-such-worktree') }, { cwd: own, since: Date.now() - 120_000 }]) {
       const record = await recordOf('touch ran.txt', { env, ...extra });
       assert.deepEqual([record.outcome, record.exit_code, record.timed_out, record.reason, record.output], ['unavailable', null, false, 'SF_TEST_HEAP_MB must be a positive integer, got "100001".', '']);
-      assert.equal(checksLine(record), '- `touch ran.txt`: could not run (SF_TEST_HEAP_MB must be a positive integer, got "100001".).');
+      assert.equal(checksLine(record, 'tests'), '- Tests: could not run.');
     }
     assert.equal(existsSync(join(own, 'ran.txt')), false);
     const controller = new AbortController();
@@ -784,7 +794,7 @@ if (process.env[CHILD] !== undefined) {
   // The cases whose process ends at a memory limit run under prlimit --core=1: no crash dump is left.
   const prlimitSkip = spawnSync('prlimit', ['--version']).status === 0 ? false : 'prlimit (util-linux) is not installed';
 
-  test('a test run past a 16 MB heap fails with "Node heap limit reached", in its record, Fix section and ### Checks line', { skip: prlimitSkip }, async () => {
+  test('a test run past a 16 MB heap fails with "Node heap limit reached", in its record and Fix section; the ### Checks line says only that it failed', { skip: prlimitSkip }, async () => {
     // Bounded: 32 arrays of a million small integers (256 MB at most) were the cap not applied; no core file.
     const command = 'prlimit --core=1 node -e "const kept = []; for (let i = 0; i < 32; i++) kept.push(new Array(1e6).fill(i)); console.log(\'survived\', kept.length)"';
     const record = await recordOf(command, { env: { ...anyBwrap(), SF_TEST_HEAP_MB: '16' } });
@@ -793,7 +803,7 @@ if (process.env[CHILD] !== undefined) {
     assert.match(record.output, /^FATAL ERROR: .*JavaScript heap out of memory$/m);
     assert.doesNotMatch(record.output, /survived/);
     assert.ok(testsFixContent(record).includes('It failed because Node heap limit reached.'), testsFixContent(record));
-    assert.equal(checksLine(record), `- \`${command}\`: failed (Node heap limit reached).`);
+    assert.equal(checksLine(record, 'tests'), '- Tests: failed.');
   });
 
   test('a test run whose process asks for more memory than its limit, outside Node\'s heap, fails with "Node heap limit reached" too', { skip: prlimitSkip }, async () => {

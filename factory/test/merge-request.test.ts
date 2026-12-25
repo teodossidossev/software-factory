@@ -18,7 +18,8 @@ import { messageText, mrMessage } from '../src/mr.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { commitMessagePath } from '../src/handoff.js';
 import { DEFAULT_MR_FORM, titleRule } from '../src/mr-form.js';
-import { COMMIT_TYPES, MANUAL_CLAIM, MR_REQUIRED_HEADINGS } from '../src/rules.js';
+import { COMMIT_TYPES, MANUAL_CLAIM, MR_READER_RULE, MR_REQUIRED_HEADINGS } from '../src/rules.js';
+import type { TestsRecord } from '../src/test-command.js';
 import { enqueue, lockPath, runJob, runnerLauncher } from '../src/runner.js';
 import { jobNotification } from '../src/notify.js';
 import { GUARD_MAX_MR_TURNS, type GuardTerm } from '../src/guard.js';
@@ -1754,16 +1755,21 @@ test('the form of the merge request in the MR text step, from a renamed step of 
   assert.deepEqual(lines.map(([text, error]) => [text, (error as { code?: string }).code]), Array(2).fill([UNREAD_FORM, 'snapshot_malformed']));
 });
 
-test('the factory\'s ### Checks in the draft and in the user\'s saved text go by the job\'s form: none without ## Testing in the template, whatever the title and a code fence say; else at the end of the real section', async () => {
+// A record of a check that ran for two seconds.
+const checkRecord = (extra: Partial<TestsRecord> = {}): TestsRecord => ({
+  command: 'npm test', started_at: '2026-11-04T10:00:00.000Z', ended_at: '2026-11-04T10:00:02.000Z', duration_ms: 2000, exit_code: 0, timed_out: false, outcome: 'passed', output: '', output_truncated: false, ...extra,
+});
+
+test('the factory\'s ### Checks in the draft and in the user\'s saved text go by the job\'s form: at the end of the section that {checks} marks, whatever the title and a code fence say; none without the word, with ## Testing in the template too; at the end of ## Testing without a template', async () => {
   const { jobs, step, live, job: given, draft } = await mrTextWorld('mr-form-checks');
   const job: Job = { ...given, engine: 'workflow' };
   await jobs.write(job);
-  await jobs.writeTests('app', 'T-1', 1, { command: 'npm test', started_at: '2026-11-04T10:00:00.000Z', ended_at: '2026-11-04T10:00:02.000Z', duration_ms: 2000, exit_code: 0, timed_out: false, outcome: 'passed', output: '', output_truncated: false });
-  const checks = '\n\n### Checks\n- `npm test`: passed in 2 s.\n';
+  await jobs.writeTests('app', 'T-1', 1, checkRecord({ command: '/home/reader/private/run.sh' }));
+  const checks = '\n\n### Checks\n- Tests: passed in 2 s.\n';
   const example = '```markdown\n## Testing\n- By hand: open the page\n```\n';
   // The text that the step gives the commit for a draft, and for a text the user saved over it.
-  const composed = async (template: string, text: string): Promise<unknown[]> => {
-    await freeze(jobs.dir('app', 'T-1'), [{ id: 'words', title: '{summary}', template }]);
+  const composed = async (template: string | undefined, text: string): Promise<unknown[]> => {
+    await freeze(jobs.dir('app', 'T-1'), [{ id: 'words', title: '{summary}', ...(template === undefined ? {} : { template }) }]);
     await draft(text);
     await jobs.writeMrFactoryText('app', 'T-1', text);
     await jobs.writeMrText('app', 'T-1', text);
@@ -1776,8 +1782,63 @@ test('the factory\'s ### Checks in the draft and in the user\'s saved text go by
     const untested = `${title}\n\n## What changes\nGreets the reader.\n${example}`;
     assert.deepEqual(await composed('## What changes\n', untested), [[false, untested], [true, untested]], title);
     const tested = `${title}\n\n## What changes\nGreets the reader.\n${example}## Testing\n- npm run lint: passed\n`;
-    assert.deepEqual(await composed('## What changes\n## Testing\n', tested), [false, true].map((usersOwn) => [usersOwn, `${tested.trimEnd()}${checks.trimEnd()}`]), title);
+    assert.deepEqual(await composed('## What changes\n## Testing\n{checks}\n', tested), [false, true].map((usersOwn) => [usersOwn, `${tested.trimEnd()}${checks.trimEnd()}`]), title);
+    assert.deepEqual(await composed('## What changes\n## Testing\n', tested), [[false, tested], [true, tested]], title);
+    // Under the first heading of two, and an earlier preparation's part gives way to the new one.
+    const marked = '## What changes\n{checks}\n## Testing\n';
+    const first = tested.replace(`${example}## Testing`, `${example.trimEnd()}${checks}\n## Testing`);
+    for (const text of [tested, first.replace('- Tests: passed in 2 s.', '- `/old/run.sh`: failed (exit 1).')]) {
+      assert.deepEqual(await composed(marked, text), [[false, first], [true, first]], title);
+    }
   }
+  const factorys = mrText('Change the README').replace('Changes the README.', 'Greets the reader.');
+  const listed = factorys.replace('\n## Testing\nnpm test: passed\n', `\n## Testing\nnpm test: passed${checks}\n`);
+  assert.notEqual(listed, factorys);
+  assert.deepEqual(await composed(undefined, factorys), [[false, listed], [true, listed]]);
+});
+
+test('the prompt of the MR text turn names the checks of the iteration in the words of the text, wherever the text lists them: an accepted failure as failed, no command and no reason, at a start, a retry and a guard rewrite; a record that cannot be read is logged and leaves the paragraph out, while the text itself needs it', async () => {
+  const { jobs, step, live, sent, job: given, draft } = await mrTextWorld('mr-form-told');
+  const job: Job = { ...given, engine: 'workflow', iteration: 2 };
+  await jobs.write(job);
+  const turn = { targetRef: 'origin/main', targetCommit: 'a'.repeat(40), attempt: 1, previousError: undefined };
+  const lead = 'The factory ran these checks on this change and records them itself. Do not write about them, and do not name them as not checked:';
+  // The bullets among the three lines after the paragraph's first: at most two checks, then a rule.
+  const told = (prompt: string): string[] | undefined => (prompt.includes(lead) ? prompt.split(`${MR_READER_RULE}.\n${lead}\n`)[1]!.split('\n').slice(0, 3).filter((line) => line.startsWith('- ')) : undefined);
+  // No check of the iteration ran, only one of an earlier one.
+  await jobs.writeTests('app', 'T-1', 1, checkRecord());
+  await step.launch(job, live.workspace, turn);
+  assert.deepEqual(sent.map(told), [undefined]);
+  await jobs.writeTests('app', 'T-1', 2, checkRecord({ command: '/home/reader/private/run.sh', outcome: 'accepted_failing', accepted_from: 'failed', exit_code: 1, reason: 'the test run changed /home/reader/private' }));
+  await jobs.writeTests('app', 'T-1', 2, checkRecord({ command: '/home/reader/private/e2e.sh', outcome: 'accepted_failing', accepted_from: 'unavailable', exit_code: 127, reason: '/home/reader/private/e2e.sh is missing' }), 'e2e');
+  const both = ['- Tests: failed.', '- End-to-end tests: could not run.'];
+  // The factory's form, a template without a place for the checks and one with it.
+  for (const words of [{}, OWN_FORM, { ...OWN_FORM, template: `${OWN_FORM.template}{checks}\n` }]) {
+    await freeze(jobs.dir('app', 'T-1'), [{ id: 'words', ...words }]);
+    sent.length = 0;
+    await step.launch(job, live.workspace, turn);
+    await step.launch(job, live.workspace, { ...turn, attempt: 2, previousError: 'Failed.' });
+    assert.deepEqual(sent.map(told), [both, both]);
+    assert.ok(sent.every((prompt) => !prompt.includes('/home/reader') && !prompt.includes('{checks}')));
+  }
+  assert.ok(sent.every(carriesOwnForm));
+  // The guard sends the draft back: the new turn is told too.
+  const terms: GuardTerm[] = [{ kind: 'name', text: 'Secretco', label: 'a workspace name', pattern: /Secretco/g }];
+  await draft(OWN_TEXT.replace('the reader', 'Secretco'));
+  assert.equal((await step.validate(job, live, terms, false)).kind, 'rewrite');
+  assert.deepEqual([sent.length, told(sent.at(-1)!)], [3, both]);
+  await draft(OWN_TEXT);
+  const valid = await step.validate(job, live, [], false);
+  assert.equal(valid.kind === 'valid' && valid.text, `${OWN_TEXT}\n### Checks\n${both.join('\n')}`);
+
+  // One of the two records is cut off: no paragraph, one line in the log; the text stops on it.
+  const file = join(jobs.dir('app', 'T-1'), 'e2e-2.json');
+  const whole = await readFile(file);
+  await writeFile(file, whole.subarray(0, whole.length / 2));
+  const lines = await logged(() => step.launch(job, live.workspace, turn));
+  assert.deepEqual([sent.length, told(sent.at(-1)!), sent.at(-1)!.includes('- Tests: failed.')], [4, undefined, false]);
+  assert.deepEqual(lines.map(([text, error]) => [text, error instanceof SyntaxError]), [['app/T-1: the records of the checks cannot be read, so the prompt for the MR text does not name them:', true]]);
+  await assert.rejects(step.validate(job, live, [], false), SyntaxError);
 });
 
 test('the form of the merge request is the step\'s with the handler mr_text that stands now, else the last one that ran, else the first enabled one; a field it does not state is the factory\'s, and so is every field of a replaced run', async () => {
@@ -1853,15 +1914,15 @@ test('the form of the merge request on the Merge request screen and its Save: th
   assert.deepEqual(lines.map(([text, error]) => [text, (error as { code?: string }).code]), [[UNREAD_FORM, 'snapshot_malformed']]);
 });
 
-// The whole run of a workspace whose workflow file states OWN_FORM, on the workflow engine: the first turn
-// waits for <env.home>/go, so the file can change after the start; then the turns given.
-async function formRun(name: string, turns: Array<Record<string, unknown>>, mode: 'checkout' | 'off'): Promise<{ env: Env; repo: string; origin: string; jobs: JobStore; served: Awaited<ReturnType<typeof serve>>; workflow: string }> {
+// The whole run of a workspace whose workflow file states a form (OWN_FORM by default), on the workflow engine:
+// the first turn waits for <env.home>/go, so the file can change after the start; then the turns given.
+async function formRun(name: string, turns: Array<Record<string, unknown>>, mode: 'checkout' | 'off', form = OWN_FORM): Promise<{ env: Env; repo: string; origin: string; jobs: JobStore; served: Awaited<ReturnType<typeof serve>>; workflow: string }> {
   const env = await newEnv(name, { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
   const repo = await newRepo(env, `${name}-repo`, true);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true', handoff: mode } } }, env.config);
   await mkdir(join(env.config, 'workflows'), { recursive: true });
   const workflow = join(env.config, 'workflows', 'app.yaml');
-  await writeFile(workflow, formYaml(OWN_FORM));
+  await writeFile(workflow, formYaml(form));
   await putTask(env, repo, 'T-1', 'Change README');
   await script(env, [{ write: { 'README.md': 'hello reader\n' }, text: 'Report of iteration 1', waitFile: 'go' }, ...turns]);
   await reviewScript(env, Array(2).fill({ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }));
@@ -1884,7 +1945,7 @@ test('the form of the merge request in a whole run: the file changed after the s
     await waitFor(served, 'T-1', 'ready_for_human_review', 2);
     const prompts = (await fakeLog(env)).map(({ prompt }) => prompt).filter((prompt) => prompt.startsWith('MR preparation for T-1'));
     assert.deepEqual(prompts.map(carriesOwnForm), [true, true]);
-    // No ## Testing in the template, so no ### Checks of the factory: the text is the draft.
+    // No {checks} in the template, so no ### Checks of the factory: the text is the draft.
     assert.equal(await jobs.readMrText('app', 'T-1'), OWN_TEXT);
 
     const shown = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1/mr-view', served.dashboard))).body);
@@ -1908,13 +1969,14 @@ test('the form of the merge request in a whole run: the file changed after the s
   }
 });
 
-test('the form of the merge request of a handed-over branch: Approve checks the text against it, but a branch with the person\'s own commits goes out as they wrote it', async () => {
-  const { env, repo, origin, jobs, served } = await formRun('mr-form-handed', [prepared(OWN_TEXT)], 'checkout');
+test('the form of the merge request of a handed-over branch: the message has the ### Checks where {checks} stands, Approve checks the text against the form, but a branch with the person\'s own commits goes out as they wrote it', async () => {
+  const { env, repo, origin, jobs, served } = await formRun('mr-form-handed', [prepared(OWN_TEXT)], 'checkout', { ...OWN_FORM, template: OWN_FORM.template.replace('One short paragraph.', '{checks}\nOne short paragraph.') });
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     await writeFile(join(env.home, 'go'), '');
     await waitFor(served, 'T-1', 'handed_over', 1);
-    assert.equal(await readFile(await commitMessagePath(repo, 'T-1'), 'utf8'), OWN_TEXT.trimEnd());
+    const message = await readFile(await commitMessagePath(repo, 'T-1'), 'utf8');
+    assert.equal(message.replace(/passed in \d+ s/u, 'passed in 0 s'), OWN_TEXT.trimEnd().replace('the reader.\n', 'the reader.\n\n### Checks\n- Tests: passed in 0 s.\n'));
     await jobs.writeMrText('app', 'T-1', mrText(TITLE));
     const refused = await approveCli(env);
     assert.equal(refused.code, 1);

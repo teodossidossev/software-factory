@@ -466,7 +466,7 @@ test('mr screen: a workspace\'s own form: the help under the title and the live 
 
 test('mr screen: the live check ends the ## Testing section where the factory\'s check of a text does: at "## " and "# " without a text too, not at "##" nor in a code fence, by the factory\'s form and by a template', async () => {
   const headings = ['## What changes', '## Testing'];
-  const template: MrForm = { title: DEFAULT_MR_FORM.title, headings, template: headings.join('\n') };
+  const template: MrForm = { title: DEFAULT_MR_FORM.title, headings, template: headings.join('\n'), checks: null };
   const forms = [
     { form: DEFAULT_MR_FORM, rules: RULES, body: BODY },
     { form: template, rules: { ...RULES, required_headings: headings, exact_headings: true }, body: '## What changes\nThe README.\n## Testing\n- npm test: passed' },

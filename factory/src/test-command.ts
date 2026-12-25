@@ -708,20 +708,20 @@ export function fixOutput(record: TestsRecord): string[] {
   return [`The last lines of its output${record.output_truncated || tail !== record.output.replace(/\n+$/u, '') ? '' : ' (all of it)'}:`, '', `${marks}text`, tail, marks];
 }
 
-// The ### Checks line of the MR text for the record of the iteration the MR is prepared from: the
-// command and its result only. An accepted run reads as the run did (could not run, or failed).
-export function checksLine(record: TestsRecord): string {
-  const command = inlineCommand(record.command);
+// The ### Checks line of the MR text for the record of the iteration the MR is prepared from, of the
+// test command (tests) or the e2e command (e2e): the check in words and its result. Never the command or
+// the reason of a failure: colleagues read the line in the commit, and either may hold a path of this
+// machine. An accepted run reads as the run did (could not run, or failed).
+export function checksLine(record: TestsRecord, kind: 'tests' | 'e2e'): string {
+  const check = kind === 'e2e' ? 'End-to-end tests' : 'Tests';
   if (record.outcome === 'passed' && record.reused !== undefined) {
-    return `- ${command}: passed in ${durationText(record.reused.duration_ms)} in an earlier run on the same tree; not run again.`;
+    return `- ${check}: passed in ${durationText(record.reused.duration_ms)} in an earlier run on the same tree; not run again.`;
   }
   if (record.outcome === 'passed') {
-    return `- ${command}: passed in ${durationText(record.duration_ms)}.`;
+    return `- ${check}: passed in ${durationText(record.duration_ms)}.`;
   }
-  if (record.outcome === 'unavailable' || (record.outcome === 'accepted_failing' && record.accepted_from === 'unavailable')) {
-    return `- ${command}: could not run (${record.reason ?? 'unknown reason'}).`;
-  }
-  return `- ${command}: failed (${failureText(record)}).`;
+  const unavailable = record.outcome === 'unavailable' || (record.outcome === 'accepted_failing' && record.accepted_from === 'unavailable');
+  return `- ${check}: ${unavailable ? 'could not run' : 'failed'}.`;
 }
 
 // Whether value is a run a record may stand for: an iteration, a start and a duration.

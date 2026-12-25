@@ -115,6 +115,9 @@ export interface MrPromptInput {
   mrText?: string | null | undefined;
   // The job's form of the title and the text; the factory's when left out.
   form?: MrForm;
+  // The ### Checks lines of the factory's own runs on this change (src/test-command.ts's checksLine),
+  // whether or not the form has a place for them.
+  checks?: readonly string[];
 }
 
 // The note after the user's message in a quick fix's turn (sf quickfix): the fix stays small and
@@ -153,7 +156,7 @@ const titleParagraph = (form: string, ticket: string): string => [
 // the MR text only; the Task-file rule and the Report form are restated instead. The Handbook's
 // sections go whole; what a workspace's form changes stands beside them, or in the place of a whole one.
 export function mrPrompt(input: MrPromptInput): string {
-  const { ticket, branch, targetRef, targetCommit, form = DEFAULT_MR_FORM } = input;
+  const { ticket, branch, targetRef, targetCommit, form = DEFAULT_MR_FORM, checks = [] } = input;
   const path = `${TASK_DIR}/${ticket}.mr.md`;
   const lines = [
     `MR preparation for ${ticket} on branch ${branch}. The user approved the reviewed change.`,
@@ -171,6 +174,7 @@ export function mrPrompt(input: MrPromptInput): string {
     ]),
     `The factory commits, rebases and pushes, not you. It commits the reviewed change as one commit on this branch; the commit message is the whole MR text: the title as the header, then the body. Then it rebases that commit onto ${targetRef}.`,
     `${MR_READER_RULE}.`,
+    ...(checks.length === 0 ? [] : ['The factory ran these checks on this change and records them itself. Do not write about them, and do not name them as not checked:', ...checks]),
     ...(hasTesting(form) ? [`${MR_TESTING_RULE}.`] : []),
     mrSliceRule(form.template === null ? '## Special things to note' : form.headings[0]!),
     'Change no other file and run no Git command that changes the repository; those commands are denied.',

@@ -7,7 +7,7 @@ import { type FileHandle, lstat, readFile, rm, writeFile } from 'node:fs/promise
 import { join, resolve } from 'node:path';
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
-import { DEFAULT_MR_FORM, headerProblem, headingsProblem, type MrForm, shownHeadingsProblems, shownTitleProblem, TESTING_HEADING, testingLines } from './mr-form.js';
+import { DEFAULT_MR_FORM, fencedLines, headerProblem, headingsProblem, type MrForm, shownHeadingsProblems, shownTitleProblem, testingLines } from './mr-form.js';
 import { changedPaths, writeResolutionPatch } from './patch.js';
 import { foreignPushTarget } from './push-target.js';
 import { manualClaim, processProblem, testingProblem } from './rules.js';
@@ -167,41 +167,34 @@ export async function readMrText(cwd: string, ticket: string, product = false, f
 }
 
 // Within the lines from to to, the index of heading and of the next line that matches stop after
-// it, both outside a code fence (end is to without one); undefined when the heading is absent.
+// it, both outside a code fence (fencedLines; end is to without one); undefined when the heading is absent.
 function sectionRange(lines: string[], heading: string, from: number, to: number, stop: RegExp): { start: number; end: number } | undefined {
-  let fenced = false;
-  let start: number | undefined;
-  for (let index = from; index < to; index += 1) {
-    const line = lines[index]!;
-    if (line.startsWith('```')) {
-      fenced = !fenced;
-    } else if (!fenced && start === undefined && line.trimEnd() === heading) {
-      start = index;
-    } else if (!fenced && start !== undefined && stop.test(line)) {
-      return { start, end: index };
-    }
-  }
-  return start === undefined ? undefined : { start, end: to };
+  const fenced = fencedLines(lines.slice(from, to), false);
+  const next = (after: number, matches: (line: string) => boolean): number => lines.findIndex((line, index) => index >= after && index < to && fenced[index - from] === false && matches(line));
+  const start = next(from, (line) => line.trimEnd() === heading);
+  const end = next(start + 1, (line) => stop.test(line));
+  return start < 0 ? undefined : { start, end: end < 0 ? to : end };
 }
 
-// The factory's subsection of the workspace's test command, and the section it ends.
+// The factory's subsection of the workspace's test command and e2e command.
 export const CHECKS_HEADING = '### Checks';
 
-// The MR text with the factory's ### Checks subsection at the end of `## Testing`: one line or
-// several, in order (the workspace's test command's, then its e2e command's), of the iteration the
-// MR is prepared from, replacing any ### Checks already there (an earlier preparation's, the
-// model's or the user's own). kinds: the record each line comes from, in the same order (default:
-// the test command's); a list cut to fit ends with a line naming the records of the lines cut.
-export function withChecks(text: string, lines: string | readonly string[], iteration: number, kinds: ReadonlyArray<'tests' | 'e2e'> = ['tests']): string {
+// The MR text with the factory's ### Checks subsection at the end of the section under heading (the
+// form's: MrForm.checks): one line or several, in order (the workspace's test command's, then its e2e
+// command's), of the iteration the MR is prepared from, replacing any ### Checks already there (an
+// earlier preparation's, the model's or the user's own). kinds: the record each line comes from, in the
+// same order (default: the test command's); a list cut to fit ends with a line naming the records of
+// the lines cut.
+export function withChecks(text: string, heading: string, lines: string | readonly string[], iteration: number, kinds: ReadonlyArray<'tests' | 'e2e'> = ['tests']): string {
   const entries = typeof lines === 'string' ? [lines] : [...lines];
   const more = (rest: number): string => `- See ${kinds.slice(-rest).map((kind) => `${kind}-${iteration}.json`).join(' and ')} of the job.`;
-  return withSubsection(text, CHECKS_HEADING, entries, more, TESTING_HEADING);
+  return withSubsection(text, CHECKS_HEADING, entries, more, heading);
 }
 
 // The MR text with a subsection the factory writes (heading) at the end of a section (parent), one
 // line per entry, replacing any such subsection already there (the model's, the user's or an
-// earlier preparation's); the rest of the section, a lone `- None.` too, stays. Without entries
-// only the old subsection goes; without either, or without the section, the text stays as it is.
+// earlier preparation's); the rest of the section, a lone `- None.` too, stays. Without the section
+// the text stays as it is. entries: at least one.
 // The list is cut, with a closing line (more) that counts the rest, so the text stays within
 // MAX_MR_TEXT_BYTES. The first line, the title, is no heading and no fence, whatever it says.
 function withSubsection(text: string, heading: string, entries: string[], more: (rest: number) => string, parent: string): string {
@@ -211,9 +204,6 @@ function withSubsection(text: string, heading: string, entries: string[], more: 
     return text;
   }
   const old = sectionRange(lines, heading, range.start + 1, range.end, /^#{1,3} /u);
-  if (entries.length === 0 && old === undefined) {
-    return text;
-  }
   const body = old === undefined
     ? lines.slice(range.start + 1, range.end)
     : [...lines.slice(range.start + 1, old.start), ...lines.slice(old.end, range.end)];
@@ -221,9 +211,6 @@ function withSubsection(text: string, heading: string, entries: string[], more: 
     body.pop();
   }
   const build = (section: string[]): string => [...lines.slice(0, range.start + 1), ...section, ...lines.slice(range.end)].join('\n');
-  if (entries.length === 0) {
-    return build(range.end < lines.length ? [...body, ''] : body);
-  }
   const lead = body.some((line) => line.trim() !== '') ? [...body, ''] : body;
   for (let shown = entries.length; shown >= 0; shown -= 1) {
     const rest = entries.length - shown;

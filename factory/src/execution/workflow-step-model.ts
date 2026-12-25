@@ -30,7 +30,7 @@ import type { ReviewEffort } from '../config.js';
 import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWorkflowEffort, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
 import type { ReviewRules } from '../gate-level.js';
 import type { Job } from '../jobs.js';
-import { DEFAULT_MR_FORM, type MrForm, mrHeadings } from '../mr-form.js';
+import { type MrForm, mrFormOf } from '../mr-form.js';
 import type { JobLimit, ReviewLimits } from '../round.js';
 import type { ToolStallOptions } from '../tool-stall.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
@@ -245,8 +245,7 @@ function lastRan(run: FrozenRun, handlers: readonly string[]): FrozenStep | unde
 export async function mrForm(ports: StepModelPorts, job: Job): Promise<MrForm> {
   const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the merge request uses the factory's form:`, error));
   const at = run === undefined ? undefined : standing(run, ['mr_text']) ?? lastRan(run, ['mr_text']) ?? run.steps.find((each) => each.handler === 'mr_text' && each.step.enabled !== false);
-  const { title = DEFAULT_MR_FORM.title, template } = at?.step ?? {};
-  return template === undefined ? { ...DEFAULT_MR_FORM, title } : { title, headings: mrHeadings(template), template };
+  return mrFormOf(at?.step ?? {});
 }
 
 // The enabled of each step of a handler in the job's frozen run, as it is written (undefined: no word).

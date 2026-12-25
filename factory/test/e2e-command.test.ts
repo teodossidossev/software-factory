@@ -19,7 +19,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  E2E_FAILED_PREFIX, E2E_PORT_PROBE_MS, type E2eRecord, e2eChecksLine, e2eFixContent, FailedTests, Fd3Transcript, MAX_FAILED_TESTS, MAX_FD3_BYTES, runE2eCommand, type TargetEnding, targetEnding,
+  E2E_FAILED_PREFIX, E2E_PORT_PROBE_MS, type E2eRecord, e2eFixContent, FailedTests, Fd3Transcript, MAX_FAILED_TESTS, MAX_FD3_BYTES, runE2eCommand, type TargetEnding, targetEnding,
 } from '../src/e2e-command.js';
 import type { E2eArtifacts, SpecReportRead } from '../src/e2e-artifacts.js';
 import { compareTarget } from '../src/e2e-baseline-report.js';
@@ -27,7 +27,7 @@ import { buildWorkflow } from '../src/workflow.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { GuardedCommand } from '../src/execution/workflow-command-launch.js';
 import { E2E_RUNNER, e2eEvent } from '../src/execution/events.js';
-import { bwrapArgs, cleanOutput, configChangedReason, NODE_HEAP_REASON, runTestCommand, type TestsRecord } from '../src/test-command.js';
+import { bwrapArgs, checksLine, cleanOutput, configChangedReason, NODE_HEAP_REASON, runTestCommand, type TestsRecord } from '../src/test-command.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts, fakeBwrapBin } from './support/harness.js';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -318,7 +318,7 @@ sandboxTest('a run that failed with Node heap limit reached while the backend an
     assert.deepEqual([record.outcome, record.exit_code, record.reason], ['failed', 134, NODE_HEAP_REASON], record.output);
     // The probe before the run and the one after it.
     assert.equal(host.accepted(), 2);
-    assert.match(e2eChecksLine(record), /: failed \(Node heap limit reached\)\.$/);
+    assert.equal(checksLine(record, 'e2e'), '- End-to-end tests: failed.');
     assert.deepEqual(await leftDirs(), []);
   } finally {
     await closeServer(host.server);
@@ -951,7 +951,7 @@ test('EC-9 bwrapArgs: the mounts after the hidden paths, the wrapper before the 
   assert.deepEqual(bwrapArgs({ command: 'npm run e2e', cwd: '/wt', hidden }), [...base, '--chdir', '/wt', '--', ...start]);
 });
 
-test("EC-10 the texts: e2eFixContent with and without ports and failing tests, e2eChecksLine for each outcome, e2eEvent's tail and count", () => {
+test("EC-10 the texts: e2eFixContent with and without ports and failing tests, the ### Checks line for each outcome, e2eEvent's tail and count", () => {
   const base: E2eRecord = {
     command: 'npm run e2e', started_at: '2026-11-26T10:00:00.000Z', ended_at: '2026-11-26T10:04:12.000Z', duration_ms: 252_000,
     exit_code: 1, timed_out: false, outcome: 'failed', output: 'ok 1\nnot ok 2\n', output_truncated: false,
@@ -984,13 +984,13 @@ test("EC-10 the texts: e2eFixContent with and without ports and failing tests, e
   assert.ok(e2eFixContent({ ...base, ports: [4200] }).includes('reaches only 127.0.0.1:4200 of this machine, and'));
   assert.ok(e2eFixContent({ ...base, exit_code: 0, reason: 'the test run changed .claude: x' }).includes('It exited with 0. It failed because the test run changed .claude: x. Make the specs'));
 
-  assert.equal(e2eChecksLine({ ...base, outcome: 'passed', exit_code: 0 }), '- `npm run e2e` (e2e): passed in 4 min 12 s.');
-  assert.equal(e2eChecksLine(base), '- `npm run e2e` (e2e): failed (exit 1).');
-  assert.equal(e2eChecksLine({ ...base, timed_out: true, exit_code: null }), '- `npm run e2e` (e2e): failed (timed out after 4 min 12 s).');
-  assert.equal(e2eChecksLine({ ...base, outcome: 'unavailable', reason: 'nothing answers on 127.0.0.1:4200' }), '- `npm run e2e` (e2e): could not run (nothing answers on 127.0.0.1:4200).');
-  assert.equal(e2eChecksLine({ ...base, outcome: 'accepted_failing', accepted_from: 'failed' }), '- `npm run e2e` (e2e): failed (exit 1).');
-  assert.equal(e2eChecksLine({ ...base, outcome: 'accepted_failing', accepted_from: 'unavailable', reason: 'the command was not found (exit 127)' }),
-    '- `npm run e2e` (e2e): could not run (the command was not found (exit 127)).');
+  // The line in the MR text: words alone, though the command and the reason hold a path of the machine.
+  const pathed: E2eRecord = { ...base, command: 'bash /home/reader/private/e2e.sh', reason: '/home/reader/private/e2e.sh: nothing answers on 127.0.0.1:4200' };
+  const line = (extra: Partial<E2eRecord>): string => checksLine({ ...pathed, ...extra }, 'e2e');
+  assert.equal(line({ outcome: 'passed', exit_code: 0 }), '- End-to-end tests: passed in 4 min 12 s.');
+  assert.equal(line({ outcome: 'passed', exit_code: 0, reused: { iteration: 1, started_at: base.started_at, duration_ms: 75_000 } }), '- End-to-end tests: passed in 1 min 15 s in an earlier run on the same tree; not run again.');
+  assert.deepEqual([line({}), line({ timed_out: true, exit_code: null }), line({ outcome: 'accepted_failing', accepted_from: 'failed' })], Array(3).fill('- End-to-end tests: failed.'));
+  assert.deepEqual([line({ outcome: 'unavailable' }), line({ outcome: 'accepted_failing', accepted_from: 'unavailable' })], Array(2).fill('- End-to-end tests: could not run.'));
 
   const output = Array.from({ length: 50 }, (_, index) => `line ${index}`).join('\n');
   const event = e2eEvent(2, 'run-1', { ...base, output, reason: 'why' });

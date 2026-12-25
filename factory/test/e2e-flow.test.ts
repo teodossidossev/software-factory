@@ -23,6 +23,7 @@ import { DEFAULT_E2E_TIMEOUT_MS, loadConfig, MAX_E2E_TIMEOUT_MS } from '../src/c
 import { FactoryError } from '../src/errors.js';
 import { checkCommandEvidence, readCommandCheck } from '../src/execution/workflow-command-adapters.js';
 import { MAX_MR_TEXT_BYTES, withChecks } from '../src/mr.js';
+import { TESTING_HEADING } from '../src/mr-form.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { loadRegistry, saveRegistry } from '../src/registry.js';
 import { jobReviewResults } from '../src/review-result-store.js';
@@ -146,19 +147,19 @@ function lockHeld(file: string): boolean {
 
 test('withChecks: several lines in order; a list cut to fit MAX_MR_TEXT_BYTES names the records of the lines cut', () => {
   const testing = (body: string): string => `t\n\n## Testing\n${body}\n## Screenshots\nN/A\n`;
-  const testLine = '- `exit 0`: passed in 1 s.';
-  const e2eLine = '- `npm run e2e` (e2e): passed in 2 s.';
-  assert.equal(withChecks(testing('- Unit tests.'), [testLine, e2eLine], 3, ['tests', 'e2e']), testing(`- Unit tests.\n\n### Checks\n${testLine}\n${e2eLine}\n`));
+  const testLine = '- Tests: passed in 1 s.';
+  const e2eLine = '- End-to-end tests: passed in 2 s.';
+  assert.equal(withChecks(testing('- Unit tests.'), TESTING_HEADING, [testLine, e2eLine], 3, ['tests', 'e2e']), testing(`- Unit tests.\n\n### Checks\n${testLine}\n${e2eLine}\n`));
   // A body that leaves room for one line and the closing line, not for both lines.
   const filler = (room: number): string => `- ${'x'.repeat(MAX_MR_TEXT_BYTES - Buffer.byteLength(testing('- \n\n### Checks\n')) - room)}`;
   const one = filler(Buffer.byteLength(`${testLine}\n- See e2e-3.json of the job.\n`));
-  assert.equal(withChecks(testing(one), [testLine, e2eLine], 3, ['tests', 'e2e']), testing(`${one}\n\n### Checks\n${testLine}\n- See e2e-3.json of the job.\n`));
+  assert.equal(withChecks(testing(one), TESTING_HEADING, [testLine, e2eLine], 3, ['tests', 'e2e']), testing(`${one}\n\n### Checks\n${testLine}\n- See e2e-3.json of the job.\n`));
   // Only the e2e command's line, cut: its own record is named.
   const none = filler(Buffer.byteLength('- See e2e-3.json of the job.\n'));
-  assert.equal(withChecks(testing(none), [e2eLine], 3, ['e2e']), testing(`${none}\n\n### Checks\n- See e2e-3.json of the job.\n`));
-  // One line as a string, cut: the test command's record, as before the e2e step.
+  assert.equal(withChecks(testing(none), TESTING_HEADING, [e2eLine], 3, ['e2e']), testing(`${none}\n\n### Checks\n- See e2e-3.json of the job.\n`));
+  // One line as a string, longer than the closing line, cut: the test command's record.
   const bare = filler(Buffer.byteLength('- See tests-3.json of the job.\n'));
-  assert.equal(withChecks(testing(bare), '- `npm run test:all`: passed in 12 s.', 3), testing(`${bare}\n\n### Checks\n- See tests-3.json of the job.\n`));
+  assert.equal(withChecks(testing(bare), TESTING_HEADING, '- Tests: passed in 12 s in an earlier run on the same tree; not run again.', 3), testing(`${bare}\n\n### Checks\n- See tests-3.json of the job.\n`));
 });
 
 test('E2E-1: the test command, then the e2e command: both in order, and the MR text and the commit carry both ### Checks lines', async () => {
@@ -188,9 +189,13 @@ test('E2E-1: the test command, then the e2e command: both in order, and the MR t
     assert.deepEqual([ended!.outcome, ended!.failed_tests, ended!.exit_code, ended!.timed_out], ['passed', 0, 0, false]);
     // The command ran through bwrap (the fake, first on PATH): the test command, then the e2e command.
     assert.deepEqual((await bwrapLog(env)).map((run) => run.argv.at(-1)), ['exit 0', e2e.command]);
-    const checks = /\n## Testing\nNot checked: nothing to run\.\n\n### Checks\n- `exit 0`: passed in \d+ s\.\n- `cat "\$E2E_CHANGED_FILES"; echo "base=\$E2E_BASE_COMMIT"` \(e2e\): passed in \d+ s\.\n\n## Screenshots\n/u;
+    const checks = /\n## Testing\nNot checked: nothing to run\.\n\n### Checks\n- Tests: passed in \d+ s\.\n- End-to-end tests: passed in \d+ s\.\n\n## Screenshots\n/u;
     assert.match(await readFile(join(jobDir(env), 'mr.md'), 'utf8'), checks);
-    assert.match(git(repo, 'log', '-1', '--format=%B', ready.branch), /### Checks\n- `exit 0`: passed in \d+ s\.\n- `cat "\$E2E_CHANGED_FILES"; echo "base=\$E2E_BASE_COMMIT"` \(e2e\): passed in \d+ s\.\n/u);
+    assert.match(git(repo, 'log', '-1', '--format=%B', ready.branch), /### Checks\n- Tests: passed in \d+ s\.\n- End-to-end tests: passed in \d+ s\.\n/u);
+    // The turn that wrote the text was told of both, in the same words and without a command.
+    const asked = (await fakeLog(env)).map(({ prompt }) => prompt).find((prompt) => prompt.startsWith('MR preparation for T-1'))!;
+    assert.match(asked, /do not name them as not checked:\n- Tests: passed in \d+ s\.\n- End-to-end tests: passed in \d+ s\.\n/u);
+    assert.equal(asked.includes('E2E_CHANGED_FILES'), false);
     // The lock was let go: nobody holds it now.
     assert.equal(lockHeld(lockFile(env)), false);
     // The e2e result proves its command on the iteration's tree, captured once the lock was held.
@@ -247,8 +252,7 @@ test('E2E-2: a failure is an E2E Fix with the failing tests; the third is e2e_fa
     const e2e = await record(env, 'e2e', 3);
     assert.deepEqual([e2e.outcome, e2e.accepted_from, e2e.exit_code, e2e.failed_tests, e2e.ports], ['accepted_failing', 'failed', 1, ['login.cy.ts › shows an error'], []]);
     const text = await readFile(join(jobDir(env), 'mr.md'), 'utf8');
-    assert.ok(text.includes(`### Checks\n- \`exit 0\`: passed in `), text);
-    assert.ok(text.includes(`\n- \`${command}\` (e2e): failed (exit 1).\n`), text);
+    assert.match(text, /\n### Checks\n- Tests: passed in \d+ s\.\n- End-to-end tests: failed\.\n/u);
     // The accepted iteration ran nothing again: three runs of each command, and the Accept's e2e event.
     assert.equal((await ofType(env, 'e2e_started')).length, 3);
     assert.equal((await ofType(env, 'tests_started')).length, 3);
@@ -536,7 +540,7 @@ test('E2E-9: each run of one iteration (unavailable, Retry, Retry) keeps its own
     // The classic record is the last run's, and the MR text names neither results nor evidence.
     assert.deepEqual([(await record(env, 'e2e', 1)).outcome, (await record(env, 'e2e', 1)).output], ['passed', 'e2e passed\n']);
     const text = await readFile(join(jobDir(env), 'mr.md'), 'utf8');
-    assert.ok(text.includes('\n- `echo e2e passed` (e2e): passed in '), text);
+    assert.ok(text.includes('\n- End-to-end tests: passed in '), text);
     assert.equal(/evidence|result-|output\.log/u.test(text), false, text);
     // One e2e event per run, as before.
     assert.equal((await ofType(env, 'e2e')).length, 3);
@@ -590,12 +594,12 @@ test('E2E-10: the runner\'s report: a failure keeps its summary and failed-spec 
     assert.deepEqual([first.outcome, first.failed_tests, second.outcome, second.failed_tests], ['failed', ['login.cy.ts › shows an error'], 'passed', []]);
     const task = await taskText(repo);
     assert.equal(task.match(/^## Fix \d+: E2E$/gmu)?.length, 1, task);
-    // (The command itself, quoted in both, names the runner's files; the report's contents and the
+    // (The command itself, quoted in the Fix, names the runner's files; the report's contents and the
     // evidence do not appear.)
     const stored = (text: string): boolean => text.includes(failed!.attempt) || text.includes(passed!.attempt) || /evidence\/|failed-1\.png|e2e run summary|Excluded known failures/u.test(text);
     assert.equal(stored(task), false, task);
     const text = await readFile(join(jobDir(env), 'mr.md'), 'utf8');
-    assert.ok(text.includes(' (e2e): passed in '), text);
+    assert.ok(text.includes('\n- End-to-end tests: passed in '), text);
     assert.equal(stored(text), false, text);
     // The e2e event of each run came after its result, as before: one per run.
     assert.deepEqual((await ofType(env, 'e2e')).map((event) => event.outcome), ['failed', 'passed']);
@@ -904,7 +908,7 @@ test('E2E-8: a workspace without e2e_command prepares the MR as before: no lock 
     await waitFor(served, 'T-1', 'awaiting_review', 1);
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
-    assert.match(await readFile(join(jobDir(env), 'mr.md'), 'utf8'), /\n## Testing\nNot checked: nothing to run\.\n\n### Checks\n- `exit 0`: passed in \d+ s\.\n\n## Screenshots\n/u);
+    assert.match(await readFile(join(jobDir(env), 'mr.md'), 'utf8'), /\n## Testing\nNot checked: nothing to run\.\n\n### Checks\n- Tests: passed in \d+ s\.\n\n## Screenshots\n/u);
     await assert.rejects(readFile(lockFile(env)), { code: 'ENOENT' });
     assert.deepEqual((await readdir(jobDir(env))).filter((name) => name.startsWith('e2e-')), []);
     assert.equal((await events(env)).some((event) => typeof event.type === 'string' && event.type.startsWith('e2e')), false);

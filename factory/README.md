@@ -4416,8 +4416,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      worktree), every entry below each of the four. A difference makes the run `failed` whatever its exit code
      (or `unavailable` exit), with `reason` "the test run changed <the first changed path>: the
      factory does not let a test run change .git, .claude, .mcp.json or .codex"; the Tests Fix
-     section adds "It failed because <reason>." to how the command ended, and the `### Checks` line
-     and the `tests_failed` message show the reason instead of the exit. Writing `dist/`, caches or
+     section adds "It failed because <reason>." to how the command ended, and the `tests_failed`
+     message shows the reason instead of the exit. Writing `dist/`, caches or
      coverage changes nothing of it. A run that writes a file the commit would take (not ignored,
      outside `.software-factory/`) is not refused here either: step 3 finds it, and the change
      goes back to review. Nothing is put back. When one of the four is a link (to a
@@ -4474,7 +4474,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      reused), then the e2e step and the MR text turn. In place of the `tests` event it writes
      `tests_reused` (`run`, `command`, `tree`, `reused`), whose Stream line is "tests: passed
      without a run: the same tree and command passed on iteration <i> (<duration>)", and the MR
-     text's `### Checks` line says "- `<command>`: passed in <the earlier run's duration> in an
+     text's `### Checks` line says "- Tests: passed in <the earlier run's duration> in an
      earlier run on the same tree; not run again." A reuse is never a failed round. A Retry of an
      iteration whose record passed still runs nothing, as before.
    - **A failure is a bounded Fix.** A non-zero exit other than 126 and 127, or the timeout, is a
@@ -4640,12 +4640,16 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    subsections keeps them in its text until the user deletes them.
    With a record of the test step or the e2e step for the iteration (SF-128, SF-326), the factory
    writes `### Checks` at the end of `## Testing` (`withChecks`), replacing any `### Checks` there,
-   at every preparation: one line per step, the command and its result, ``- `<command>`: passed in
-   4 min 12 s.``, ``- `<command>`: failed (exit 1).`` or ``- `<command>`: could not run
-   (<reason>).``, for a run the user accepted too; the e2e step's line comes after the test step's,
-   as ``- `<command>` (e2e): passed in 4 min 12 s.``. A text the user saved (SF-080) gets it too,
-   cleaned by the guard as the factory's lines are, and is written back to `mr.md` with it, so the
-   commit message always carries it.
+   at every preparation. With a `template` of the workspace's own it stands at the end of the section
+   whose heading is over the line `{checks}` (`MrForm.checks`), and nowhere when the template has no such
+   line. One line per step, the check in words and its result (`checksLine`): `- Tests: passed in
+   4 min 12 s.`, `- Tests: failed.` or `- Tests: could not run.`, for a run the user accepted too; the
+   e2e step's line comes after the test step's, as `- End-to-end tests: passed in 4 min 12 s.`. It never
+   has the command or a reason, which may hold a path of this machine. The prompt of the MR text turn
+   names the same lines right after `MR_READER_RULE`, whether or not the text has a place for them, so
+   that the writer does not write about them. A text the user saved (SF-080)
+   gets the part too, cleaned by the guard as the factory's lines are, and is written back to `mr.md`
+   with it, so the commit message carries it as well.
    The guard (SF-122) then cleans the lines the factory added (every line that is not a line of
    the Implementer's text): each match of a term on them becomes `[removed by the guard]`
    (`redactAdded`), and the cleaned text is the factory text from here on. When the commit is made
@@ -4684,8 +4688,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      `.software-factory/` (the MR text, the steps checklist) is in neither tree. An iteration
      published before the factory recorded `commit_tree` is committed without the comparison.
    - An empty index diff is `mr_empty`.
-   - `git commit -q --cleanup=verbatim -F <file>`: the commit message is the whole MR text, the
-     `### Checks` line included, normalised by `mrMessage` (`src/mr.ts`): CRLF becomes LF,
+   - `git commit -q --cleanup=verbatim -F <file>`: the commit message is the whole MR text, its
+     `### Checks` lines included, normalised by `mrMessage` (`src/mr.ts`): CRLF becomes LF,
      every line loses its trailing whitespace, the title is the first line and the body the rest
      without the blank lines around it; the message is the title, a blank line and the body (the
      title alone when the body is empty). The file is `git rev-parse --git-path

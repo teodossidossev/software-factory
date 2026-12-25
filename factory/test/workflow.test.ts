@@ -3154,6 +3154,31 @@ test('the form of the merge request: every bound of a title and of a template, r
       assert.ok(failureSync(() => validateEffectiveWorkflow(snapshot)).some((line) => line.endsWith(`.${field}: ${words[field]}`)));
     }
   }
+  // {checks} once, alone on its line under a ## heading, loads as it is written.
+  for (const value of ['## A\n{checks}', '## A\nx\n{checks}\ny\n## B\n', '## A\n```\nx\n```\n  {checks} \n', '# One\n## A\n### B\n{checks}\r\n',
+    // After a fence of each kind, closed by its own sign at its own length or more, whatever it holds.
+    '## A\n~~~\n# x\n```\n~~~~\r\n{checks}\n', '## A\n   ```sh\nx\n  ``` \n{checks}\n', '## A\n````\n```\n````\n{checks}\n', '## A\n~~~ `a`\n~~~\n{checks}\n',
+    // No fence: four spaces before the marks, or a backtick after them.
+    '## A\n    ~~~\n{checks}\n', '## A\n ```x```\n{checks}\n',
+    // After a fence in a list, closed there or ended by a heading.
+    '## A\n- ```sh\n  x\n  ```\n{checks}\n', '## A\n- ```sh\n  x\n## B\n{checks}\n', '## A\n- x\n  1. ~~~\n\n\t x\n     ~~~\n{checks}\n']) {
+    assert.equal(stepOf(await effective(await settings(formFile({ template: value }))), 'mr_text').template, value, JSON.stringify(value));
+  }
+  const elsewhere: Array<[string, string]> = [
+    ['twice', '## A\n{checks}\n## B\n{checks}\n'], ['twice on a line', '## A\n{checks} {checks}\n'], ['before the first heading', '{checks}\n## A\n'], ['after a line "# "', '## A\n# One\n{checks}\n'],
+    ['inside a sentence', '## A\nThe results: {checks}\n'], ['alone and in a sentence', '## A\nSee {checks}.\n{checks}\n'], ['in a heading', '## A {checks}\n'], ['in a list', '## A\n- {checks}\n'],
+    ['in a code fence', '## A\n```\n{checks}\n```\n'], ['alone and in a code fence', '## A\n{checks}\n```\n{checks}\n```\n'],
+    ['in a fence of tildes', '## A\n~~~\n{checks}\n~~~'], ['in an indented fence', '## A\n   ```\n{checks}\n   ```\n'], ['in an indented fence of tildes', '## A\n ~~~sh\n{checks}\n ~~~\n'],
+    ['in a fence that a shorter one does not close', '## A\n````\n```\n{checks}\n````\n'], ['in a fence that another sign does not close', '## A\n~~~\n```\n{checks}\n~~~\n'],
+    ['in a fence that marks with a word do not close', '## A\n```\n```sh\n{checks}\n```\n'], ['in a fence that nothing closes', '## A\n~~~\n{checks}\n'], ['under a heading in a fence of tildes', '~~~\n## A\n~~~\n{checks}\n'],
+    ['in a fence on the line of a list item', '## A\n- ```\n  {checks}\n  ```\n'], ['in a fence in a list, after an empty line', '## A\n1. x\n   - ~~~\n\n     {checks}\n     ~~~\n'],
+    ['in a fence of the outer list, after the inner one', '## A\n10. x\n    - y\n\n    ```\n    {checks}\n    ```\n'],
+    ['with no heading at all', '{checks}'], ['in a sentence with no heading at all', 'See {checks}.\n'],
+  ];
+  for (const [what, value] of elsewhere) {
+    const text = formFile({ template: value });
+    assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, 'template:')}: steps.mr_text.template: {checks} stands once, on a line of its own under a ## heading.`], what);
+  }
   // Another kind of value is the schema's to refuse, and both faults of one file are told, each once.
   const number = 'schema_version: 1\nextends: classic\nsteps:\n  mr_text: {title: 12}\n';
   assert.deepEqual(await failure(async () => effective(await settings(number))), [`workflows/demo.yaml:${at(number, 'title')}: steps.mr_text.title: Expected string.`]);

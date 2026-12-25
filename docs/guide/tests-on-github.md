@@ -81,7 +81,8 @@ files go along as at every push; a guarded workspace refuses them, and the tests
 
 ## How long it takes
 
-With ten machines per run, GitHub's free machines take two runs at a time; a third one waits for them.
+With twenty machines per run, one run takes all of GitHub's free machines, and a whole run ends after
+about seven minutes. The parts of a second run wait and take each machine that gets free.
 The wait counts toward [`SF_TEST_TIMEOUT_MS`](configuration.md#limits), which begins when the run
 appears on GitHub. A run that has no machine at all 20 minutes after the push is given up, and the tests
 run on this machine, with their full time limit. The factory cancels no run on GitHub: one that it gave

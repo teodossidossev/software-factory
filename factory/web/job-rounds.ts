@@ -521,6 +521,19 @@ const REVIEWERS: Readonly<Record<Reviewer, { handler: 'claude_review' | 'codex_g
 const reviewerRuns = (job: JobRow, detail: JobDetail | null, kind: Reviewer): boolean | null =>
   (detail?.steps_facts !== undefined ? detail.steps_facts.enabled[REVIEWERS[kind].handler] : kind === 'gate' || claudeOn(job));
 
+// Which reviewers review the job's iteration, for its sentence (board.ts sentence): reviewerRuns, and no
+// gate at level none; null is not known. The facts count only when the detail is of the same job and
+// iteration: one read before says nothing of this iteration.
+interface ReviewersNow {
+  review: boolean | null;
+  gate: boolean | null;
+}
+function reviewersNow(job: JobRow, detail: JobDetail | null): ReviewersNow {
+  const own = detail !== null && keyOf(detail.job) === keyOf(job) && detail.job.iteration === job.iteration ? detail : null;
+  const gate = reviewerRuns(job, own, 'gate');
+  return { review: reviewerRuns(job, own, 'review'), gate: gate === true && own?.steps_facts?.gate_level === 'none' ? false : gate };
+}
+
 // The states after a job's reviews: a reviewer without a record of the round reviews it no more.
 const PAST_REVIEWS: readonly string[] = ['preparing_mr', 'ready_for_human_review', 'handed_over', 'pushed'];
 // Whether the job went past its reviews without this reviewer's record of its round (job.iteration): the

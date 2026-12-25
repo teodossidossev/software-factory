@@ -1287,7 +1287,8 @@ function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { da
       const measures: string[] = [];
       const usualCost = median(reference.map(costOfJob))!;
       if (row.cost_usd > JOB_FACTOR * usualCost && row.cost_usd >= JOB_MIN_COST_USD) {
-        measures.push(`cost ${money(row.cost_usd)} (usual ${money(usualCost)})`);
+        // A part of the cost not known: the sum is a lower bound, in the job page's words (costWords).
+        measures.push(`cost ${row.cost_complete ? '' : 'at least '}${money(row.cost_usd)} (usual ${money(usualCost)})`);
       }
       const usualTokens = median(reference.map((other) => other.job.gate_tokens))!;
       if (usualTokens > 0 && row.codex_tokens > JOB_FACTOR * usualTokens) {

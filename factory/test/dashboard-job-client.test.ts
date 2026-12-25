@@ -405,6 +405,43 @@ test('job client: the strip shows a reviewer without a record of the job\'s roun
   assert.deepEqual(strip(page).slice(0, 2), [['Plan', 'done', 'not known'], ['Implement', 'current', 'round 2']]);
 });
 
+test('job client: while the reviews are awaited, the header\'s tooltip and the composer\'s sentence name the reviewers that the strip shows: a step that is off and a gate at level none review nothing, one not known names nobody, and without facts of the job\'s iteration the job\'s own Claude setting decides', async () => {
+  const row = job('awaiting_review', { iteration: 2 });
+  const page = await openJob(detail(row));
+  const steps = (claude_review: boolean | null, codex_gate: boolean | null) => ({ enabled: { claude_review, codex_gate, tests: true, e2e: false, mr_text: true } });
+  // The tooltip and the composer's sentence, and the notes of the strip's two reviewers.
+  const said = async (listed: Job, read: Job, facts: Record<string, unknown> | null): Promise<{ tooltip: string | null; composer: string; notes: string[] }> => {
+    page.streams.at(-1)!.emit('jobs', { jobs: [listed] });
+    await show(page, detail(read, (facts === null ? {} : { steps_facts: stepsFacts(facts) }) as unknown as Partial<Omit<Detail, 'job'>>));
+    return { tooltip: page.$('jhead').querySelector('.sentence')!.getAttribute('title'), composer: page.$('composer-sentence').textContent, notes: strip(page).slice(2, 4).map((step) => step[2]!) };
+  };
+  const [both, claude, gate, awaiting] = ['Claude and Codex are reviewing iteration 2', 'Claude is reviewing iteration 2', 'The Codex gate is reviewing iteration 2', 'Awaiting review of iteration 2'];
+  const cases: Array<[string, Record<string, unknown> | null, string, string[]]> = [
+    ['both', {}, both, ['not yet', 'not yet']],
+    ['one handler active', { active: ['claude_review'] }, both, ['round 2', 'not yet']],
+    ['Claude off', steps(false, true), gate, ['Off', 'not yet']],
+    ['gate off', steps(true, false), claude, ['not yet', 'Off']],
+    ['level none', { gate_level: 'none' }, claude, ['not yet', 'Skipped']],
+    ['level not read', { gate_level: null }, both, ['not yet', 'not yet']],
+    ['neither: both off', steps(false, false), awaiting, ['Off', 'Off']],
+    ['neither: Claude off, level none', { ...steps(false, true), gate_level: 'none' }, awaiting, ['Off', 'Skipped']],
+    ['Claude not known', steps(null, true), awaiting, ['not known', 'not yet']],
+    ['gate not known', steps(true, null), awaiting, ['not yet', 'not known']],
+    ['without facts', null, both, ['not yet', 'not yet']],
+  ];
+  for (const [name, facts, sentence, notes] of cases) {
+    assert.deepEqual(await said(row, row, facts), { tooltip: sentence, composer: `${sentence}.`, notes }, name);
+  }
+  // Without facts, the job's own setting; with them, the facts over it.
+  const withoutClaude = job('awaiting_review', { iteration: 2, claude_review: false });
+  assert.deepEqual(await said(withoutClaude, withoutClaude, null), { tooltip: gate, composer: `${gate}.`, notes: ['Off', 'not yet'] });
+  assert.deepEqual(await said(withoutClaude, withoutClaude, {}), { tooltip: both, composer: `${both}.`, notes: ['not yet', 'not yet'] });
+  // The board's row is an iteration ahead of the detail: its facts say nothing of the new iteration.
+  const earlier = job('awaiting_review', { iteration: 1 });
+  assert.equal((await said(row, earlier, steps(false, true))).tooltip, both);
+  assert.equal((await said(withoutClaude, earlier, { gate_level: 'none' })).tooltip, gate);
+});
+
 test('job client: the Stream says what a change of state is, and names no review: after an accepted stop the merge request is being prepared; with Show everything a round that goes back to work goes back to the Implementer', async () => {
   const change = (k: string, from: string, to: string, extra: Record<string, unknown> = {}) => ({ k, ts: `2026-11-01T10:0${k}:00.000Z`, it: 2, who: 'factory', t: 'state', from, to, ...extra });
   const entries = [

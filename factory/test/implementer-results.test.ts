@@ -423,7 +423,7 @@ test('settledLimit and turnKind: a working job\'s failure with a usage limit, pa
   assert.equal(await turnKind({ ...job, mr_conflict_turn: true } as Job, cwd), 'rebase');
 });
 
-test('settledLimit in MR preparation: a classic job\'s MR text or conflict turn takes its usage limit, parsed or by the fallback; a workflow claim (superseded or a canary), another kind or code, and an expired login do not', () => {
+test('settledLimit in MR preparation: a classic job\'s MR text or conflict turn and a workflow claim\'s MR text turn (a canary\'s too) take the usage limit, parsed or by the fallback; a workflow claim\'s conflict turn, a superseded claim, another kind or code, and an expired login do not', () => {
   const at = '2026-12-12T10:00:00.000Z';
   const classic = { workspace: 'software-factory', state: 'preparing_mr', target_commit: 'a'.repeat(40), mr_conflict_turn: false } as unknown as Job;
   const failed = (message: string, code = 'turn_failed', extra: { diagnostics?: string[]; status?: number } = {}): FinishedTurn => finished({ kind: 'failed', code, message, ...extra });
@@ -438,13 +438,22 @@ test('settledLimit in MR preparation: a classic job\'s MR text or conflict turn 
   assert.equal(settledLimit(failed("You've hit your limit"), classic, at, 'implementation'), undefined);
   assert.equal(settledLimit(failed("You've hit your limit", 'mr_failed'), classic, at, 'mr_text'), undefined);
   assert.equal(settledLimit(failed('plain failure'), classic, at, 'mr_text'), undefined);
-  // A workflow claim keeps its stop: its own, a superseded one (pinned classic) and a canary alike.
-  for (const workflow of [{ engine: 'workflow' }, { engine: 'workflow', workflow_superseded: 'move' }, { engine: 'workflow', canary_revision: 0 }]) {
-    assert.equal(settledLimit(failed("You've hit your limit"), { ...classic, ...workflow } as Job, at, 'mr_text'), undefined, JSON.stringify(workflow));
-    assert.equal(settledLimit(failed("You've hit your limit"), { ...classic, ...workflow } as Job, at, 'rebase'), undefined, JSON.stringify(workflow));
+  // A workflow claim, a canary too, takes it for its MR text turn and never for a conflict turn.
+  for (const workflow of [{ engine: 'workflow' }, { engine: 'workflow', canary_revision: 0 }]) {
+    const job = { ...classic, ...workflow } as Job;
+    assert.deepEqual(settledLimit(failed("You've hit your limit · try again in 2 hours"), job, at, 'mr_text'), parsed, JSON.stringify(workflow));
+    assert.deepEqual(settledLimit(failed("You've hit your limit", 'session_failed'), job, at, 'mr_text'), fallback, JSON.stringify(workflow));
+    assert.equal(settledLimit(failed("You've hit your limit"), job, at, 'rebase'), undefined, JSON.stringify(workflow));
+    assert.equal(settledLimit(failed("You've hit your limit"), job, at), undefined, JSON.stringify(workflow));
+    assert.equal(settledLimit(failed("You've hit your limit", 'mr_failed'), job, at, 'mr_text'), undefined, JSON.stringify(workflow));
   }
-  // An expired OAuth login of the factory's own workspace parks a working turn, never a classic MR turn.
+  // A superseded claim (its run pinned to classic) keeps its stop at either turn.
+  const superseded = { ...classic, engine: 'workflow', workflow_superseded: 'move' } as Job;
+  assert.equal(settledLimit(failed("You've hit your limit"), superseded, at, 'mr_text'), undefined);
+  assert.equal(settledLimit(failed("You've hit your limit"), superseded, at, 'rebase'), undefined);
+  // An expired OAuth login of the factory's own workspace parks a working turn, never an MR turn.
   const expired = failed('Failed to authenticate. API Error: 401 OAuth token has expired.', 'session_failed', { diagnostics: ['Failed to authenticate. API Error: 401 OAuth token has expired.'], status: 401 });
+  assert.equal(settledLimit(expired, { ...classic, engine: 'workflow' }, at, 'mr_text'), undefined);
   assert.equal(settledLimit(expired, { ...classic, state: 'working' }, at, 'implementation')?.kind, 'login');
   assert.equal(settledLimit(expired, classic, at, 'mr_text'), undefined);
   assert.equal(settledLimit(expired, classic, at, 'rebase'), undefined);

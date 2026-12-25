@@ -679,7 +679,8 @@ export class WorkflowRecovery implements WorkflowSide {
   // The workflow's reset of a parked job, in its runner (the file's header): skipped unless still
   // parked as the queue saw it (waiting_limit, its paused.at, its limit not yet seen); before the
   // reset it waits; the auto policy resumes it as Resume does without a message, within the cost
-  // caps (a cap stops it); the manual one stamps reset_seen and notified_at and holds.
+  // caps (a cap stops it), and a parked MR preparation then goes on from its cursor (recover), failed when
+  // that stopped the job; the manual one stamps reset_seen and notified_at and holds.
   limitReset(job: Job, request: Extract<RunnerRequest, { kind: 'limit_reset' }>): Promise<unknown> {
     return this.#ports.locks.locked(async () => {
       const current = await this.#ports.store.jobs.read(job.workspace, job.ticket);
@@ -709,14 +710,18 @@ export class WorkflowRecovery implements WorkflowSide {
         await publishBudgetStop(this.#ports, current, new BudgetRefusal(stop), undefined, { state: 'waiting_limit', action: 'limit_reset' });
         return 'failed';
       }
-      return 'resume';
+      return current.paused.from === 'preparing_mr' ? 'replay' : 'resume';
     }).then(async (outcome) => {
-      if (outcome !== 'resume') {
+      if (outcome !== 'resume' && outcome !== 'replay') {
         return outcome;
       }
       // The classic Resume takes the lock itself: outside the reset's acquisition.
       await this.#resume(job);
-      return 'resumed';
+      if (outcome === 'resume') {
+        return 'resumed';
+      }
+      await this.recover();
+      return (await this.#store.jobs.read(job.workspace, job.ticket))?.state === 'needs_human' ? 'failed' : 'resumed';
     });
   }
 }

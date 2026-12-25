@@ -491,7 +491,7 @@ export class WorkflowDispatch implements RunnerWork {
     if (request.kind === 'resume') {
       await this.#workflow.checkResume(job);
       const resumed = await this.#classic.apply(request);
-      return job.state === 'paused' && job.paused?.from === 'preparing_mr' ? this.#replayPaused(resumed as Resumed) : resumed;
+      return job.paused?.from === 'preparing_mr' ? this.#replayPaused(resumed as Resumed) : resumed;
     }
     if (request.kind === 'say' || request.kind === 'quick_fix') {
       await this.#workflow.checkSend(job);
@@ -546,7 +546,7 @@ export class WorkflowDispatch implements RunnerWork {
     return this.apply(request, id);
   }
 
-  // The Resume of a paused MR preparation, once the classic handler put the job back in preparing_mr
+  // The Resume of a paused or parked MR preparation, once the classic handler put the job back in preparing_mr
   // and let the operation lock go (recover takes it itself; it is not reentrant): the pickup's recovery
   // replays the preparation from its cursor, as for a runner that died. It starts the step without
   // waiting for its end, and may stop the job: the reply is the job's state and iteration after it.

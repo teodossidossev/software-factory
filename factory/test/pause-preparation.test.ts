@@ -3,7 +3,8 @@
 // (the workspace's settings file, as a recorded switch writes it) the job is paused while its test
 // command runs on the merge, while it waits for the test lane, while the MR text turn runs, while the
 // last review runs and while the evidence check runs: nothing of it runs on, the cut step has no result,
-// and Resume goes on at that step. The Pause is refused while the commit is made, on the classic engine and for a pinned run; a commit begun as the runner
+// and Resume goes on at that step, but is refused while the worktree is on another branch, holds a
+// rebase in progress or unmerged files. The Pause is refused while the commit is made, on the classic engine and for a pinned run; a commit begun as the runner
 // stops hands the job to the user. A Resume whose recovery stops the job answers with that stop.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -245,6 +246,66 @@ test('Pause while the MR text turn runs: Resume takes no message, reports a chan
     // The cut turn never got to log its prompt; the fake counts each turn as it starts.
     assert.equal(await mrTextPrompts(w.env), 1);
     assert.equal(await readFile(join(w.env.home, 'fake-claude.count'), 'utf8'), '3');
+  } finally {
+    await stop(w.served);
+  }
+});
+
+test('Pause while the MR text turn runs, then Git work in the job\'s worktree: Resume is refused over another branch, a rebase in progress and unmerged files, and changes nothing; once the worktree is right again the same Resume goes on', async () => {
+  const w = await preparing('pause-prep-worktree', { turns: [{ startFile: 'mr-text', waitFile: 'never', text: 'cut off' }, mrTurn(T)] });
+  const worktree = join(w.env.state, 'worktrees', 'app', T);
+  const readme = join(worktree, 'README.md');
+  // All a refused Resume could change: the job's record, its events, its checkpoint, and the worktree.
+  const all = async (): Promise<unknown[]> => [
+    ...(await Promise.all(['job.json', 'events.jsonl', CHECKPOINT_FILE].map((name) => readFile(join(jobDir(w.env, T), name), 'utf8')))),
+    git(worktree, 'rev-parse', '--symbolic-full-name', 'HEAD'), git(worktree, 'rev-parse', 'HEAD', BRANCH), git(worktree, 'status', '--porcelain'), git(worktree, 'ls-files', '--stage'), await readFile(readme, 'utf8'),
+    await exists(git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'rebase-merge').trim()),
+  ];
+  const refused = async (message: RegExp): Promise<void> => {
+    const before = await all();
+    const refusal = await runCli(w.env, ['resume', 'app', T]);
+    assert.equal(refusal.code, 1, refusal.stdout);
+    assert.match(refusal.stderr, message);
+    await until('the runner to end', async () => !(await exists(lockPath(jobDir(w.env, T)))));
+    assert.deepEqual(await all(), before);
+    // The first turn and the MR text's: no turn since.
+    assert.equal(await count(w.env, 'fake-claude'), 2);
+  };
+  try {
+    await until('the MR text turn', () => exists(join(w.env.home, 'mr-text')), 60_000);
+    await pauses(w);
+    const paused = (await job(w)).paused;
+    // A Task file changed while paused: only a Resume that goes on reports it.
+    const task = join(w.repo, '.software-factory', `${T}.md`);
+    await writeFile(task, `${await readFile(task, 'utf8')}\nOne more line.\n`);
+    const [head, clean] = [git(worktree, 'rev-parse', 'HEAD').trim(), await all()];
+
+    git(worktree, 'checkout', '-q', '-b', `${T}-elsewhere`);
+    await refused(new RegExp(`^sf: ${T}: the job's worktree is on ${T}-elsewhere, not on ${BRANCH}; `));
+    git(worktree, 'checkout', '-q', BRANCH);
+
+    git(worktree, '-c', 'sequence.editor=echo break >', 'rebase', '-q', '-i', '--autostash', 'HEAD');
+    await refused(/^sf: A rebase the factory did not start is in progress in the worktree of app\/T-1; .* Finish or abort it in the worktree, then resume the job, or send it a message if it has stopped\.$/m);
+    git(worktree, 'rebase', '--abort');
+
+    // The change applied back over a commit that conflicts with it.
+    const change = git(worktree, 'stash', 'create').trim();
+    await writeFile(readme, 'hello elsewhere\n');
+    git(worktree, 'commit', '-q', '-a', '-m', 'while paused');
+    git(worktree, 'reset', '-q', '--hard');
+    assert.throws(() => git(worktree, 'stash', 'apply', '-q', change));
+    assert.match(git(worktree, 'ls-files', '-u'), /README\.md/);
+    await refused(/^sf: The worktree of app\/T-1 has unmerged files the factory did not leave \(README\.md\): .* Resolve or reset them in the worktree, then resume the job, or send it a message if it has stopped\.$/m);
+    git(worktree, 'reset', '-q', '--hard', head);
+    git(worktree, 'stash', 'apply', '-q', change);
+
+    assert.deepEqual(await all(), clean);
+    assert.deepEqual((await job(w)).paused, paused);
+    await resumes(w, true);
+    await ready(w);
+    assert.deepEqual((await ofType(w, 'task_changed')).map((event) => event.applied), [false]);
+    assert.equal(await runCount(w), 1);
+    assert.equal(await count(w.env, 'fake-claude'), 3);
   } finally {
     await stop(w.served);
   }

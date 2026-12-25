@@ -35,6 +35,7 @@ import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { workflowReplay } from './workflow-dispatch-recovery.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
+import { checkMrWorktree } from './mr-limit.js';
 import { refuseDesignHold } from './workflow-design-proof.js';
 import { checkDecisionRequest, classicDecision, queueRequest } from './workflow-confirmation.js';
 import { recordSay } from '../user-actions.js';
@@ -264,7 +265,7 @@ export class ControlPart {
 
   // A session of the job hit the plan's usage limit: the job parks in waiting_limit, as a
   // pause would leave it (paused: from working for the turn, awaiting_review for a round, preparing_mr
-  // for a classic MR preparation's cut turn, with its replay inputs options.mr; the interrupted event on
+  // for MR preparation's cut turn, a classic one's with its replay inputs options.mr; the interrupted event on
   // the turn's iteration, else the job's, so the step is due again on Resume; a simplification pass not
   // used up), with the limit: its provider and when the run queue goes on (the parsed reset, else
   // paused.at + 30 minutes). Nothing of the round is recorded as a verdict. Only under the lock, in the runner.
@@ -375,7 +376,8 @@ export class ControlPart {
   // same iteration (no message: sf say sends one after). When the Task file changed since the
   // Implementer was last given it, the new one is copied into the worktree (the reviewers read it
   // there), its sha256 recorded, and the turn's message carries its diff. An MR preparation goes on at
-  // its cut step, without a message and with the Task file it had. A start by hand: the run queue's
+  // its cut step, without a message and with the Task file it had; on the workflow engine it is refused, and
+  // nothing changes, while the worktree is not one it may go on in (checkMrWorktree). A start by hand: the run queue's
   // limit does not apply.
   async resumePaused(workspaceName: string, ticket: string, message = ''): Promise<Resumed> {
     const id = await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
@@ -413,6 +415,10 @@ export class ControlPart {
       const pause = job.paused ?? { from: 'working' as const, step: 'turn' as const };
       // A paused or parked MR preparation goes on with its Task copies, recorded sha256 and images: a change is only reported (applied: false).
       const mr = job.paused?.from === 'preparing_mr' ? job.paused : undefined;
+      // On the workflow engine the worktree is checked before anything is written: a refusal is the reply, the job left paused or
+      // parked (a classic park's replay checks it itself, and stops the job).
+      const recovers = mr !== undefined && runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow';
+      await (recovers ? checkMrWorktree(this.#locks, workspace.workCheckout, job) : undefined);
       // The images the Task file refers to now, from the folder: an image changed while
       // paused is found even when the text did not change; one that cannot be used refuses the
       // Resume before anything changes (the job stays paused).
@@ -444,10 +450,10 @@ export class ControlPart {
         this.#peers.turns.session(next, workspace).send(factoryPrompt(text, ticket, next.iteration + 1, this.#peers.turns.imagesLine(next), next.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, by, by === 'user' ? message : undefined);
         if (by === 'user') await recordSay(this.#store.jobs, workspaceName, ticket, next.iteration);
       } else if (mr !== undefined) {
-        // from: paused, waiting_limit (#checkResume; a pause or a park of preparing_mr). A paused one is on the workflow engine,
-        // whose recovery replays it once this lock is let go (WorkflowDispatch.apply); a parked one's reply is the job as the replay here left it.
+        // from: paused, waiting_limit (#checkResume; a pause or a park of preparing_mr). One on the workflow engine is
+        // replayed by its recovery once this lock is let go (WorkflowDispatch.apply, WorkflowRecovery.limitReset), and a paused one has no inputs to replay here; a classic park's reply is the job as the replay here left it.
         const preparing = await this.#store.transition(job, 'preparing_mr', 'resume');
-        next = job.state === 'paused' ? preparing : await this.#peers.mr.replayParkedMr(preparing, mr);
+        next = recovers || job.state === 'paused' ? preparing : await this.#peers.mr.replayParkedMr(preparing, mr);
       } else {
         // The reviewers read the new Task file (copyTask writes it into the worktree and as their copy,
         // review-task.md) and its sha256 is recorded; task.md keeps what the Implementer was last given,

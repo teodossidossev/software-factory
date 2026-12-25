@@ -147,7 +147,7 @@ export class MrPart {
         return;
       }
       // Each stop before the draft's validation settles its send first. A guarded launch's hold settles as a human stop (no failure counted) with its own pair; a stale one publishes nothing.
-      // A classic job's usage limit parks it first (mr-limit.ts).
+      // A usage limit parks the job first, on either engine (mr-limit.ts).
       if (await this.#limit.writerIdle(job, live, outcome)) return;
       if (!outcome.ok) {
         const held = outcome.hold === undefined ? undefined : await heldError({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, outcome.hold);

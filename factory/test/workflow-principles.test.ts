@@ -527,14 +527,18 @@ test('findings hold the delivery with only Restart and Abort; the restarted run 
     // So is one whose flow has no delivery step left to hold: MR preparation would deliver all the same.
     const idle = 'schema_version: 1\nextends: classic\nsteps:\n  commit: {when: {fact: design_review_due, equals: false}}\n  handover: {enabled: false}\n';
     await writeTask({ name: 'app', readCheckout: at.repo, workCheckout: at.repo }, 'P-20', task('P-20', 'Prove it').replace('---\n', '---\nplan_flags: [redesign, nontrivial]\n'), at.jobs);
-    // And one whose only review runs where MR preparation starts none: right after Clean, or between the dashboard's screenshots and the MR text.
+    // And one whose only review stands where no job can go on (right after Clean, or between the dashboard's screenshots and the MR text), by the order of its steps.
     // And one whose review would resume the Implementer's session, which its launch refuses once the work has run, also beside one that is fresh.
-    for (const text of ['schema_version: 1\nextends: classic\n', idle, reviewAfter('clean'), reviewAfter('dashboard_screenshots'), RESUMING, RESUMING_BESIDE]) {
+    const UNROUTED = /redesign_from_first_principles needs an enabled design review on every delivery route\./;
+    const MISPLACED = /workflows\/app\.yaml:5:\d+: insert_after\.0\.step\.action: No job can run the step placed_design here: write after: mr_text\.\n/;
+    for (const [text, refusal] of [
+      ['schema_version: 1\nextends: classic\n', UNROUTED], [idle, UNROUTED], [reviewAfter('clean'), MISPLACED], [reviewAfter('dashboard_screenshots'), MISPLACED], [RESUMING, UNROUTED], [RESUMING_BESIDE, UNROUTED],
+    ] as const) {
       await writeFile(overlay, text);
       for (const args of [['restart', 'app', 'P-2'], ['start', 'app', 'P-20']]) {
         const unrouted = await runCli(at.env, args);
         assert.equal(unrouted.code, 1);
-        assert.match(unrouted.stderr, /redesign_from_first_principles needs an enabled design review on every delivery route\./);
+        assert.match(unrouted.stderr, refusal);
       }
       assert.deepEqual([await at.job(), await exists(before.worktree!), await exists(join(at.dir, CHECKPOINT_FILE)), await at.jobs.read('app', 'P-20')], [before, true, true, undefined]);
     }

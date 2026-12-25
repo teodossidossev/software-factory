@@ -2130,7 +2130,7 @@ const adds = (id: string, after: string, more: Body = {}): Body => ({ after, ste
 test('an added step: with optional: true it is turned off, the own file\'s in its entry, the shared file\'s under steps; without the line its row says it has no switch and names the file that adds it; the answer names the file of each switch and of each added step', async () => {
   await withSite(async (site) => {
     const shared = file('classic', { insert_after: [adds('common', 'clean', { optional: true }), adds('common_fixed', 'common')], steps: { handover: { enabled: false } } });
-    const own = `${file('shared', { insert_after: [adds('tidy', 'implement', { optional: true }), adds('tidy_fixed', 'tidy')], steps: { design_review: { enabled: true } } })}# the end\n`;
+    const own = `${file('shared', { insert_after: [adds('tidy', 'clean', { optional: true }), adds('tidy_fixed', 'tidy')], steps: { design_review: { enabled: true } } })}# the end\n`;
     await site.put(shared, own);
     const shown = await readOk(site);
     const files = (id: string): Array<string | null> => {
@@ -2166,7 +2166,7 @@ test('an action\'s own setting named "enabled" or "skills" stays plain text: the
     const binding = (handler: string): Body => ({ executor: 'claude', handler, settings: { enabled: 'SF_HANDOFF', skills: 'SF_HANDOFF' } });
     const text = file('classic', {
       bindings: { actions: { simplify: binding('simplify'), design_review: binding('design_review'), last_review: binding('last_review') } },
-      insert_after: [adds('tidy', 'implement')], steps: { last_review: { skills: ['code-review'] } },
+      insert_after: [adds('tidy', 'clean')], steps: { last_review: { skills: ['code-review'] } },
     });
     await site.put(undefined, text);
     const form = await openForm(site);
@@ -3078,7 +3078,7 @@ test('in a real browser: the longest workspace name, without a hyphen, wraps on 
   const long = 'w'.repeat(64);
   await withSite(async (site) => {
     await site.put(HEAD);
-    await writeFile(site.path(long), file('shared', { insert_after: [adds('tidy', 'implement')] }));
+    await writeFile(site.path(long), file('shared', { insert_after: [adds('tidy', 'clean')] }));
     const { chromium } = await import('playwright');
     const browser = await chromium.launch({ executablePath: chrome! });
     try {

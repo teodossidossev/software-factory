@@ -38,6 +38,8 @@ const CONFIG: Config = {
 };
 
 const STARTER = 'schema_version: 1\nextends: classic\n';
+// The quality floor's refusal of a file that puts a command of its own in the place of the workspace's check.
+const NO_CHECK = 'Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.';
 const sha = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
 const TEMPLATES = new URL('../../workflows/', import.meta.url);
 
@@ -114,7 +116,7 @@ test('Preview: a valid draft\'s projection is the one the Workflow page reads on
   assert.deepEqual(await previewWorkflowOverlay('app', 'a: [1\n', service), { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Invalid YAML (BAD_INDENT).', line: 2, column: 1 } });
   // The floor: no coordinates.
   const floor = await previewWorkflowOverlay('app', `${STARTER}bindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n`, service);
-  assert.deepEqual(floor, { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Every route to a delivery step must run the tests; one does not.' } });
+  assert.deepEqual(floor, { valid: false, diagnostic: { code: 'overlay_invalid', message: NO_CHECK } });
   // A problem cited in the template has no coordinates either.
   const unknownTemplate = await previewWorkflowOverlay('app', 'schema_version: 1\nextends: nope\n', service);
   assert.deepEqual(!unknownTemplate.valid && unknownTemplate.diagnostic.message, 'Unknown template.');
@@ -253,7 +255,7 @@ test('Save: refused drafts are overlay_invalid with the message only and keep th
   const { root, service } = await settings('ov-save');
   const templates = await Promise.all((await readdir(TEMPLATES)).map(async (name) => [name, await readFile(new URL(name, TEMPLATES))] as const));
   await assert.rejects(saveWorkflowOverlay('app', `${STARTER}steps:\n  implement:\n    escalate: SENTINEL_VALUE\n`, null, service), refusal('overlay_invalid', 'Expected boolean.'));
-  await assert.rejects(saveWorkflowOverlay('app', `${STARTER}steps:\n  tests: {command: own}\nbindings:\n  commands:\n    own: {shell: x}\n`, null, service), refusal('overlay_invalid', 'Every route to a delivery step must run the tests; one does not.'));
+  await assert.rejects(saveWorkflowOverlay('app', `${STARTER}steps:\n  tests: {command: own}\nbindings:\n  commands:\n    own: {shell: x}\n`, null, service), refusal('overlay_invalid', NO_CHECK));
   assert.deepEqual(await readdir(join(root, 'workflows')), [], 'nothing published, no temporary file or lock left');
   assert.equal((await stat(join(root, 'workflows'))).mode & 0o777, 0o700);
 
@@ -312,6 +314,34 @@ test('Preview and Save check the reviews a draft turns off as a claim on the wor
   assert.equal((await previewWorkflowOverlay('app', gateOff, at)).valid, true);
   await saveWorkflowOverlay('app', gateOff, null, at);
   assert.equal(await readFile(overlay(root), 'utf8'), gateOff);
+});
+
+test('a draft whose steps stand where no job can go on: on the workflow engine Preview answers with the sentence and its place in the draft and Save refuses it and keeps the file; on the classic engine both take it; a shared draft is refused by the name of the workspace it would stop', async () => {
+  const reading = '  - after: clean\n    step:\n      id: proofread\n      executor: claude\n      action: claude_review\n';
+  const draft = `${STARTER}insert_after:\n${reading}`;
+  const message = 'No job can run the step proofread here: to have the finished change read once more, name the skill at steps.last_review.skills.';
+  const [line, column] = [8, 7];
+  assert.equal(draft.split('\n')[line - 1]!.slice(column - 1), 'action: claude_review');
+
+  const site = await sharing('ov-order', { app: {}, web: {} }, { on: ['app'], files: { app: STARTER } });
+  const { root, service } = site;
+  assert.deepEqual(await previewWorkflowOverlay('app', draft, service), refused(message, line, column));
+  await assert.rejects(saveWorkflowOverlay('app', draft, sha(STARTER), service), refusal('overlay_invalid', message));
+  assert.equal(await textOf(root, 'app'), STARTER);
+  // The fault in the shared file under a workspace's own draft: that file is named, without a place in the draft.
+  await writeFile(overlay(root, '_shared'), draft);
+  const own = `${EXTENDS_SHARED}steps:\n  implement: {effort: low}\n`;
+  assert.deepEqual(await previewWorkflowOverlay('app', own, service), refused(`workflows/_shared.yaml: ${message}`));
+
+  // web is on the classic engine, which runs no added step.
+  assert.equal((await previewWorkflowOverlay('web', draft, service)).valid, true);
+  await saveWorkflowOverlay('web', draft, null, service);
+  assert.equal(await textOf(root, 'web'), draft);
+
+  // The shared draft: app reads the shared settings once it has no file of its own; the saved ones pass.
+  await rm(overlay(root));
+  await writeFile(overlay(root, '_shared'), STARTER);
+  await refusedBoth(site, draft, `app would not pass its checks: ${message}`, line, column);
 });
 
 test('Save compares the digest under the lock: a file created, changed or removed since it was read is overlay_changed and stays as it is', async () => {

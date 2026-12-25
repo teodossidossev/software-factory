@@ -928,6 +928,14 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
   comments that cannot start stops the job there too, and both then send that Fix; so does a failed
   write of the checkpoint once the answer is recorded, and both then go on from that answer.
+- **The order of the steps** (`src/workflow-order.ts`). The engine goes on from a step only to the
+  steps it knows there. A workflow whose steps that surely run stand in another order is refused, with
+  the place in the settings file and what to write instead, by every claim (Start, the run queue,
+  Restart), `sf workflow validate` and Preview and Save of the Workflow page, a change of the shared
+  file for each workspace that reads it. A step whose condition only the job can decide is not refused.
+  The loader does not judge this order, so a saved file can still be read, and a workspace on the
+  classic engine, which runs no inserted step, starts with it. A running job meets the same limit as
+  `workflow_route_unsupported`.
 - **A review, Simplify or the hand-over turned off.** On the workflow engine `claude_review`,
   `codex_gate`, `simplify` and `handover` do not run where the job's frozen workflow has them
   `enabled: false`, whoever turned them off; the classic engine reads no `enabled`. *Claude review:*

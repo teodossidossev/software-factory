@@ -15,7 +15,8 @@
 // Preview and Save check the draft as a job's claim would (src/workflow-snapshot.ts
 // validateWorkflowLayers: every layer settled under the service's Config, an empty Task without a
 // review key, for the workspace's engine (readWorkspaceEngine: on the workflow engine a draft that leaves
-// the review round without a reviewer is refused), the quality floor at each layer, the registry's commands for the floor's facts), with
+// the review round without a reviewer is refused, and so is one whose steps stand where no job can go on,
+// src/workflow-order.ts), the quality floor at each layer, the registry's commands for the floor's facts), with
 // the plan revision's cap checked against the registered entry (loadWorkflow's caps) and each
 // layer's skills against the installed ones (its members), and answer the declared effective
 // workflow's projection (src/dashboard-workflow.ts projectWorkflowView, with the workspace's registry

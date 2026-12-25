@@ -1896,9 +1896,9 @@ test('workflow editor: an edit clears the preview and turns Save off until its c
   page.tick(300);
   await page.flush();
   // A floor refusal has no place.
-  checksOf(page)[3]!.respond(200, refused('Every route to a delivery step must run the tests; one does not.'));
+  checksOf(page)[3]!.respond(200, refused('Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.'));
   await page.flush();
-  assert.equal(status(page), 'The draft does not pass its checks: Every route to a delivery step must run the tests; one does not.');
+  assert.equal(status(page), 'The draft does not pass its checks: Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.');
   await typeInto(page, `${STARTER}# abcde\n`);
   page.tick(300);
   await page.flush();

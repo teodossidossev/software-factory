@@ -65,6 +65,7 @@ import { DEFAULT_ROLES } from '../src/skill-roles.js';
 import { jobSkills, stepLists, turnSkills } from '../src/skills.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { WorkflowError } from '../src/workflow.js';
+import { NO_TEST_COMMAND_WARNING } from '../src/workflow-warnings.js';
 
 const TIMEOUT = { timeout: 90_000 };
 
@@ -1134,6 +1135,86 @@ test('hooks at the claim: a script changed while Restart\'s runner drains is not
     assert.deepEqual([held?.state, held?.error?.code], ['needs_human', 'hook_failed']);
   } finally {
     ControlPart.prototype.endSession = original;
+    await shutdown(w);
+  }
+});
+
+// The start_warning lines of the ticket's log.
+const startWarnings = async (world: World, ticket: string): Promise<EventLine[]> => (await eventLines(world, ticket)).filter(({ type }) => type === 'start_warning');
+// The one a claim writes on the workflow engine in a workspace without a test command.
+async function warnedOnce(world: World, ticket: string): Promise<void> {
+  const job = (await world.jobs.read('app', ticket))!;
+  assert.equal(job.engine, 'workflow', ticket);
+  assert.deepEqual(await startWarnings(world, ticket), [{ ts: job.created_at, iteration: 0, type: 'start_warning', text: NO_TEST_COMMAND_WARNING }], ticket);
+}
+
+test('a claim on the workflow engine without a test command writes the warning once, before the skills: a Start by hand, one from the queue, a canary of a classic workspace and a Restart in its own new log; a refused Start or Restart writes none', TIMEOUT, async () => {
+  const w = await world('wf-start-warning');
+  try {
+    await workflowWorkspace(w);
+    await putTask(w, 'S-1');
+    await putTask(w, 'S-2');
+    assert.equal((await w.execution.start('app', 'S-1')).state, 'working');
+    assert.equal((await w.execution.start('app', 'S-2', { queued: true })).state, 'working');
+    await warnedOnce(w, 'S-1');
+    await warnedOnce(w, 'S-2');
+    assert.deepEqual((await eventTypes(w, 'S-1')).filter((type) => ['fix_session_setup', 'start_warning', 'skills'].includes(type)), ['fix_session_setup', 'start_warning', 'skills']);
+    // Refused before the claim: no log of its own.
+    await putTask(w, 'S-3', 'overrides: implement:skills=nobody');
+    await assert.rejects(w.execution.start('app', 'S-3'), { code: 'invalid_content' });
+    assert.equal(await exists(w.jobs.dir('app', 'S-3')), false);
+    // A refused Restart leaves the old log as it was; a Restart archives it and warns in the new one.
+    const first = (await w.jobs.read('app', 'S-1'))!;
+    await w.execution.abort('app', 'S-1', false);
+    await putTask(w, 'S-1', 'overrides: implement:skills=nobody');
+    await assert.rejects(w.execution.restart('app', 'S-1'), { code: 'invalid_content' });
+    await warnedOnce(w, 'S-1');
+    await putTask(w, 'S-1');
+    const again = await w.execution.restart('app', 'S-1');
+    assert.equal(again.state, 'working');
+    assert.notEqual((await w.jobs.read('app', 'S-1'))!.created_at, first.created_at);
+    await warnedOnce(w, 'S-1');
+    // The job's engine decides, not the workspace's: a canary warns, a classic job beside it does not.
+    await workflowWorkspace(w, 'classic');
+    await putTask(w, 'S-4');
+    await putTask(w, 'S-5');
+    await w.execution.start('app', 'S-4', { canary: true });
+    await warnedOnce(w, 'S-4');
+    await w.execution.start('app', 'S-5');
+    assert.deepEqual([(await w.jobs.read('app', 'S-5'))!.engine, await startWarnings(w, 'S-5')], ['classic', []]);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('a claim with a test command writes no warning, by hand, from the queue and at a Restart; a warning that cannot be written is logged and the Start goes on', TIMEOUT, async () => {
+  const w = await world('wf-start-no-warning', { test_command: 'npm test' });
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    await workflowWorkspace(w);
+    await putTask(w, 'S-6');
+    await putTask(w, 'S-7');
+    await w.execution.start('app', 'S-6');
+    await w.execution.start('app', 'S-7', { queued: true });
+    await w.execution.abort('app', 'S-7', false);
+    await w.execution.restart('app', 'S-7');
+    assert.deepEqual([await startWarnings(w, 'S-6'), await startWarnings(w, 'S-7')], [[], []]);
+    // The command gone, and the log refusing the warning's line alone.
+    await saveRegistry({ workspaces: { app: { read_checkout: w.repo, work_checkout: w.repo } } }, w.env.config);
+    const append = w.execution.jobs.appendEvent.bind(w.execution.jobs);
+    const full = new Error('no space left');
+    w.execution.jobs.appendEvent = async (...args: Parameters<typeof append>) => {
+      if ('type' in args[2] && args[2].type === 'start_warning') {
+        throw full;
+      }
+      return append(...args);
+    };
+    await putTask(w, 'S-8');
+    assert.equal((await w.execution.start('app', 'S-8')).state, 'working');
+    assert.ok(logged.mock.calls.some((each) => each.arguments[0] === full));
+    assert.deepEqual([await startWarnings(w, 'S-8'), (await eventTypes(w, 'S-8')).filter((type) => type === 'skills')], [[], ['skills']]);
+  } finally {
+    logged.mock.restore();
     await shutdown(w);
   }
 });

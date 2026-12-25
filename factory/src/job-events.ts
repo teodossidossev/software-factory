@@ -76,6 +76,9 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // whose calibration failed, at iteration 0.
   | { type: 'budget_warning'; event_id: string; provider: 'claude' | 'codex'; amount: number; unit: 'usd' | 'tokens'; warning: number }
   | { type: 'budget_calibration_off'; event_id: string; reason: 'calibration_failed' }
+  // What the workspace's settings make the job meet later (src/workflow-warnings.ts), one sentence a line,
+  // written at the claim at iteration 0. Nothing decides by it.
+  | { type: 'start_warning'; text: string }
   // sf serve's automatic landing (src/execution/auto-land.ts): the landing's ID, what it did and its
   // detail (one line, scrubbed). The titles: AUTO_LAND_TITLES.
   | { type: 'auto_land'; action: AutoLandAction; landing_id: string; detail: string }

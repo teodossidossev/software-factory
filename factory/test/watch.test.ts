@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cutEvent, MAX_LIVE_EVENT_BYTES } from '../src/jobs.js';
 import { describeEvent, formatEvent } from '../src/watch.js';
+import { NO_TEST_COMMAND_WARNING } from '../src/workflow-warnings.js';
 
 // The lines print local time (SF-049); UTC here keeps the stored and the printed time alike.
 process.env.TZ = 'UTC';
@@ -216,6 +217,15 @@ test('the e2e step\'s events (SF-326): the wait with its holder, the start with 
   assert.deepEqual(formatEvent(ended({ outcome: 'unavailable', exit_code: 127 })), ['10:11:12 [2] e2e: could not run (the command could not run)']);
   assert.deepEqual(formatEvent(ended({ outcome: 'accepted_failing', failed_tests: 2 })), ['10:11:12 [2] e2e: accepted by the user without passing (exit 1)']);
   assert.deepEqual(formatEvent(ended({ outcome: 'accepted_failing', exit_code: null, duration_ms: 25_200_000 })), ['10:11:12 [2] e2e: accepted by the user without passing (killed after 7 h)']);
+});
+
+test('a warning of the job\'s start: its whole sentence on one line, never cut; without a text nothing is printed', () => {
+  const line = (fields: Record<string, unknown>): string[] => formatEvent(JSON.stringify({ ts: TS, iteration: 0, type: 'start_warning', ...fields }));
+  assert.ok(NO_TEST_COMMAND_WARNING.length > 200);
+  assert.deepEqual(line({ text: NO_TEST_COMMAND_WARNING }), [`10:11:12 [0] ${NO_TEST_COMMAND_WARNING}`]);
+  for (const fields of [{}, { text: '' }, { text: ' \n' }, { text: null }, { text: 7 }]) {
+    assert.deepEqual(line(fields), [], JSON.stringify(fields));
+  }
 });
 
 test('the tests_merge event (SF-349-1): merged, conflict and failed, each on one line, the commit cut to 12 characters', () => {

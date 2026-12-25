@@ -920,6 +920,9 @@ async function turnRecord(dir: string, at: string): Promise<void> {
   await recordImplementerResult(dir, questionResult(attemptId(at), 1, at, null));
 }
 
+// The end of both stops of a workflow that the engine cannot run: what helps the job that stands there.
+const KEEPS_WORKFLOW = 'This job keeps the workflow it started with. Change the workflow file, then restart the job (sf restart), or abort it.';
+
 test('sessions and effort through workflow-agent.ts: a review step\'s own effort reaches its launch as the attempt\'s override; the turn\'s session is recorded; a review step that resumes a session stops the job (workflow_setting_unsupported)', async () => {
   const { jobs, ports } = await workflowPorts(workflowAll);
   Object.assign(ports.settings.config, { reviewEffort: 'low', review: true, gate: { on: false } });
@@ -941,6 +944,7 @@ test('sessions and effort through workflow-agent.ts: a review step\'s own effort
     const stopped = (await jobs.read('app', 'E-2'))!;
     assert.deepEqual([stopped.state, stopped.error?.code], ['needs_human', 'workflow_setting_unsupported']);
     assert.match(stopped.error!.message, /the step claude_review resumes a session, which a review session does not take/);
+    assert.ok(stopped.error!.message.endsWith(`. ${KEEPS_WORKFLOW}`), stopped.error!.message);
   } finally {
     await resuming.release();
   }
@@ -1381,7 +1385,7 @@ test('the route check: a step the evaluator selects that the classic continuatio
     assert.equal(answer.go, false);
     const stopped = (await jobs.read('app', 'X-2'))!;
     assert.deepEqual([stopped.state, stopped.error?.code], ['needs_human', 'workflow_route_unsupported']);
-    assert.match(stopped.error!.message, /selects the step fix, which the classic continuation here does not run \(it runs clean\)/);
+    assert.equal(stopped.error!.message, `The workflow selects the step fix, which the classic continuation here does not run (it runs clean). ${KEEPS_WORKFLOW}`);
   } finally {
     await release();
   }

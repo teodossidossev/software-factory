@@ -2,8 +2,9 @@
 // checked, its plan revision's cap against its workspaces.json entry too, every layer's skills
 // against the installed ones, then as a claim of an empty Task checks it on the workspace's engine
 // (claimRefusal: the reviewers, the order of the steps, the quality floor and the hooks' scripts), and
-// printed as YAML on stdout, as merged, exit 0; each diagnostic on its own stderr line, exit 1. The
-// SF_* settings decide with the file, so src/cli-main.ts reads the environment file first.
+// printed as YAML on stdout, as merged, exit 0, each warning of the workspace (src/workflow-warnings.ts)
+// on its own stderr line after "warning: "; each diagnostic on its own stderr line, exit 1, without the
+// warnings. The SF_* settings decide with the file, so src/cli-main.ts reads the environment file first.
 // A wrong argument or a name that cannot be a workspace's is a usage error (exit 2, with the help).
 // The registry's own failures name workspaces.json only: unreadable or invalid, or the workspace
 // is not in it. sf workflow skill-sources ... is src/skill-source-cli.ts's, given the same io.
@@ -28,7 +29,8 @@ import { checkStateVersion } from './state-version.js';
 import { TICKET_PATTERN } from './task-file.js';
 import { formatDiagnostic, loadWorkflow, WorkflowError, workflowYaml } from './workflow.js';
 import { prepareWorkflowSnapshot } from './workflow-snapshot.js';
-import { type EngineInspection, type EngineWrite, INSPECTION_SHA256, inspectWorkspaceEngine, parseCanaryReference, readEngineSettings, setWorkspaceEngine } from './workspace-engine.js';
+import { workflowWarnings } from './workflow-warnings.js';
+import { type EngineInspection, type EngineWrite, INSPECTION_SHA256, inspectWorkspaceEngine, parseCanaryReference, readEngineSettings, setWorkspaceEngine, type WorkspaceEngine } from './workspace-engine.js';
 
 export type WorkflowIo = { stdout: (text: string) => void; stderr: (line: string) => void; configRoot?: string; stateRoot?: string };
 
@@ -70,10 +72,13 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
   try {
     // The plan revision's cap from the entry read above; each layer's skills are installed ones.
     const { workflow } = await loadWorkflow(workspace, configRoot, undefined, undefined, { rounds: entry.plan_revision?.rounds }, () => skillMembers());
-    const refused = await claimRefusal(workspace, entry, configRoot, io.stateRoot);
-    if (refused !== undefined) {
-      io.stderr(refused);
+    const checked = await claimRefusal(workspace, entry, configRoot, io.stateRoot);
+    if ('refused' in checked) {
+      io.stderr(checked.refused);
       return 1;
+    }
+    for (const warning of await workflowWarnings(checked.workspace, checked.engine, configRoot)) {
+      io.stderr(`warning: ${warning}`);
     }
     io.stdout(workflowYaml(workflow));
     return 0;
@@ -90,9 +95,9 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
 
 // What a claim of an empty Task checks, on the engine that it would take: the snapshot prepared (a
 // WorkflowError carries its diagnostics) and, on the workflow engine, each hook's script. The message of
-// an engine settings file or a hook that is refused; undefined: a job can start. The settings are this
-// process's (loadConfig).
-async function claimRefusal(name: string, entry: WorkspaceEntry, configRoot: string, stateRoot: string | undefined): Promise<string | undefined> {
+// an engine settings file or a hook that is refused; else a job can start, and the workspace and the engine
+// that were checked. The settings are this process's (loadConfig).
+async function claimRefusal(name: string, entry: WorkspaceEntry, configRoot: string, stateRoot: string | undefined): Promise<{ refused: string } | { workspace: Workspace; engine: WorkspaceEngine }> {
   const config = loadConfig();
   const refusal = (error: unknown): string => {
     if (error instanceof FactoryError) {
@@ -100,17 +105,19 @@ async function claimRefusal(name: string, entry: WorkspaceEntry, configRoot: str
     }
     throw error;
   };
-  const engine = await readEngineSettings(name, stateRoot ?? config.stateDir).then(({ mode }) => ({ workflow: mode === 'workflow' }), (error: unknown) => ({ refused: refusal(error) }));
+  const engine = await readEngineSettings(name, stateRoot ?? config.stateDir).then(({ mode }) => ({ mode }), (error: unknown) => ({ refused: refusal(error) }));
   if ('refused' in engine) {
-    return engine.refused;
+    return engine;
   }
+  const workflow = engine.mode === 'workflow';
   // The checkouts are not looked at: a claim's own check of them is no matter of the file.
   const workspace: Workspace = {
     name, readCheckout: entry.read_checkout, workCheckout: entry.read_checkout, ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
     ...(entry.e2e_command !== undefined ? { e2eCommand: entry.e2e_command } : {}), ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
   };
-  const snapshot = await prepareWorkflowSnapshot(workspace, config, '', undefined, configRoot, { members: () => skillMembers(), workflow: engine.workflow });
-  return engine.workflow ? verifyClaimHooks(snapshot, configRoot).then(() => undefined, refusal) : undefined;
+  const snapshot = await prepareWorkflowSnapshot(workspace, config, '', undefined, configRoot, { members: () => skillMembers(), workflow });
+  const refused = workflow ? await verifyClaimHooks(snapshot, configRoot).then(() => undefined, refusal) : undefined;
+  return refused === undefined ? { workspace, engine: engine.mode } : { refused };
 }
 
 // The engine's view as printed: workspace, mode and revision, one per line.

@@ -19,6 +19,7 @@ import type { ReviewItem } from '../src/review.js';
 import { lastReviewResult, metricsOf, type ReviewResult } from '../src/review-results.js';
 import { STALL_LEAD } from '../src/tool-stall.js';
 import { CONTINUE_PROMPT } from '../src/turn-limit.js';
+import { NO_TEST_COMMAND_WARNING } from '../src/workflow-warnings.js';
 import { temp } from './support/harness.js';
 
 const TS = '2026-11-05T10:11:12.000Z';
@@ -865,6 +866,12 @@ test('lineEntries: the arbiter\'s resolution is one factory note with its action
   assert.equal((await lineEntries(JSON.stringify({ ts: TS, iteration: 2, ...record, resolution_id: 'c'.repeat(64) }), 9, context)).length, 1);
   // Without a resolution it is the factory's plain note, as sf watch prints it.
   assert.deepEqual(await one({ type: 'workflow_arbitration', action: 'accept', category: 'cap_reached' }), { t: 'note', who: 'factory', text: 'workflow arbitration: accept at cap_reached', k: '7', ts: TS, it: 2 });
+});
+
+test('lineEntries: a warning of the job\'s start is one note of the factory with its whole sentence, longer than a cut line; a line without a text shows nothing', async () => {
+  assert.ok(NO_TEST_COMMAND_WARNING.length > 200);
+  assert.deepEqual(await build({ type: 'start_warning', text: NO_TEST_COMMAND_WARNING, iteration: 0 }), [{ t: 'note', who: 'factory', text: NO_TEST_COMMAND_WARNING, k: '7', ts: TS, it: 1 }]);
+  assert.deepEqual(await build({ type: 'start_warning', iteration: 0 }), []);
 });
 
 test('lineEntries: the budget fuse\'s notes: the warning with its provider and amounts (USD two decimals, tokens whole, halves up, ungrouped) and the calibration-off note, each once per event ID', async () => {

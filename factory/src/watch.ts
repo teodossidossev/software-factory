@@ -38,7 +38,7 @@ function resultText(content: unknown): string {
 export interface DescribedEvent {
   ts: string | null;
   iteration: number | null;
-  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "sandbox_restarted", "mr_edited", "auto_land" (the automatic landing's action), "workflow_arbitration" (the arbiter's resolution), "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
+  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "sandbox_restarted", "mr_edited", "start_warning" (a warning of the job's start), "auto_land" (the automatic landing's action), "workflow_arbitration" (the arbiter's resolution), "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
   type: string;
   lines: string[];
 }
@@ -305,6 +305,11 @@ function recordLines(record: Record<string, unknown>): string[] {
     // The verdict the factory acted on, when it is not the reviewer's.
     const effective = record.effective === 'clean' || record.effective === 'fix' ? `, acted on as ${record.effective}` : '';
     return [`${prefix} review by ${String(record.reviewer)}: ${String(record.verdict)}${items}${effective}${ignored}`];
+  }
+  // A warning of the job's start (src/workflow-warnings.ts), whole: its end says what to do.
+  if (record.type === 'start_warning') {
+    const text = typeof record.text === 'string' ? oneLine(record.text, Infinity) : '';
+    return text === '' ? [] : [`${prefix} ${text}`];
   }
   // The gate level of the iteration: whether the gate runs, and why.
   if (record.type === 'gate_level') {

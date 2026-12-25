@@ -33,6 +33,7 @@ import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, taskFixSes
 import { WorkflowError } from '../workflow.js';
 import { claimsDesign, DesignFreeze, touchesDesign } from '../workflow-principles.js';
 import { designSnapshotBytes, parseSnapshot, prepareWorkflowSnapshot, reviewsOff, writeWorkflowSnapshot } from '../workflow-snapshot.js';
+import { publishStartWarnings } from '../workflow-warnings.js';
 import { addWorktree, removeOwnWorktree } from '../worktree.js';
 import { type ClaimEngine, withClaimEngine } from '../workspace-engine.js';
 import { ClaimBudgets, publishClaimNote } from './workflow-budget.js';
@@ -380,6 +381,7 @@ export class StartPart {
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
     await publishClaimNote(this.#store.jobs, job, snapshot); // a failed calibration's one Stream note (src/execution/workflow-budget.ts)
+    await publishStartWarnings(this.#store.jobs, job, workspace, engine.engine, configDir()); // what the workspace's settings make the job meet later
     // The steps' lists are the snapshot's.
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
       job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(frozen),

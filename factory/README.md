@@ -6051,6 +6051,7 @@ words of each row, keyed by `stop_code`:
 | `session_failed` with the usage-limit message (a job stopped before SF-072; a workflow claim's MR preparation still stops so, a classic one parks) | error | Usage limit reached | Tell it to go on |
 | `session_failed`, `turn_failed`, `permission_mode_mismatch` | error | Implementer session failed | Tell it to go on |
 | `sandbox_unavailable` | error | Sandbox unavailable | Tell it to go on |
+| `workflow_route_unsupported`, `workflow_setting_unsupported` | error | Workflow cannot go on | Restart or abort |
 | `publish_failed` | error | Iteration not published | Tell it to go on |
 | `mr_conflict` | error | Rebase conflict | Tell it how |
 | `tool_stalled` | error | Command hung | Tell it how |
@@ -6093,6 +6094,7 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 | `publish_failed` | nothing | Tell it to go on, Abort… |
 | `session_failed` with the usage-limit message (before SF-072, and MR preparation), `sandbox_unavailable` | the message | Tell it to go on, Abort… |
 | `session_failed`, `turn_failed`, `permission_mode_mismatch` | the whole message | Tell it to go on, Restart…, Abort… |
+| `workflow_route_unsupported`, `workflow_setting_unsupported` | the whole message | Restart…, Abort… |
 | `mr_conflict` | the conflicting files; the whole message when the worktree may not move onto the target | Tell it how (Send), Abort… |
 | `tool_stalled` | the whole message (the hung command, how long it was open and why) | Tell it how (Send), Tell it to go on, Abort… |
 | `implementer_question` | the Implementer's open questions (the message) | Send, Abort… |

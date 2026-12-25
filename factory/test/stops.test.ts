@@ -173,6 +173,26 @@ test('hook_failed: an ungrouped error row of exactly Restart (primary) then Abor
   assert.notEqual(reason(stopped('hook_failed'), 'accept'), '');
 });
 
+test('a workflow that the engine cannot run: both codes are one ungrouped error row of exactly Restart (primary) then Abort, whatever the review and the engine, also after a conflict turn; Retry and Accept unavailable', () => {
+  const reviews: Array<ReviewRecord | undefined> = [CLEAN, FIX, undefined];
+  for (const code of ['workflow_route_unsupported', 'workflow_setting_unsupported']) {
+    assert.equal(canonicalStop(code, 'The workflow selects the step fix.', NOW), 'workflow_route_unsupported', code);
+    for (const engine of ['classic', 'workflow'] as const) {
+      for (const last of reviews) {
+        for (const extra of [{}, { mr_conflict_turn: true }, { claude_review: false }]) {
+          const actions: string[] = shown(stopped(code, { engine, ...extra }), { review: last, engine });
+          assert.deepEqual(actions, ['*restart:Restart…', '!abort:Abort…'], `${code} ${engine}`);
+        }
+      }
+    }
+    assert.deepEqual([reason(stopped(code), 'restart'), reason(stopped(code), 'abort')], ['', ''], code);
+    assert.notEqual(reason(stopped(code), 'retry'), '', code);
+    assert.notEqual(reason(stopped(code), 'accept'), '', code);
+  }
+  const { kind, group, settle, fix } = STOPS.workflow_route_unsupported;
+  assert.deepEqual({ kind, group, settle, fix }, { kind: 'error', group: null, settle: null, fix: false });
+});
+
 test('jobActions per row: each stop shows its row\'s actions in order, each precondition both ways', () => {
   const clean = { review: CLEAN };
   const send = 'say:Send';

@@ -896,9 +896,10 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   JSON `{schema_version: 1, workspace, mode, revision, history}`. A missing file is `classic` at
   revision 0. A file that is a link, not a regular file, not JSON or not that shape is refused
   (`engine_settings_invalid`) by every claim, inspection and switch; fix or remove it. Each switch
-  raises `revision` by one and appends `{mode, revision, at, actor: "user", via: "cli" |
-  "dashboard", canaries?}` to `history`; the history is never cut, so the first switch to workflow
-  stays recorded across a rollback.
+  raises `revision` by one and appends `{mode, revision, at, actor: "user", via, canaries?}` to
+  `history`; the history is never cut, so the first switch to workflow stays recorded across a
+  rollback. Only `sf workflow engine` records a switch, with `via: "cli"`; an older record may
+  carry `via: "dashboard"`, which stays valid.
 - **Canaries.** `sf start <ws> <ticket> --workflow-canary` claims the job on the workflow engine
   while the workspace is classic, with the workspace's current revision (`job.json`: `engine:
   "workflow"`, `canary_revision`); on a workflow workspace it is refused (`workspace_not_classic`)
@@ -1019,12 +1020,6 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   runs in the CLI under the same file lock, after the update marker's gate (`update_in_progress`)
   and the state version check (`state_too_new`). A switch back to workflow needs fresh canaries
   and the yes.
-- **Dashboard.** Workspaces → **Engine…** on a workspace shows its mode and revision; Preview reads
-  the typed tickets as canaries (`GET api/workspaces/<ws>/engine?canary=<ticket>...`) with each
-  attempt's outcome; when the preview has a digest (two or three tickets, all eligible) a checkbox
-  names their exact references, and **Switch to workflow** posts them with the digest once it is
-  ticked. Editing the tickets or a new Preview clears the yes until the new preview is shown.
-  On a workflow workspace **Roll back to classic** is one click.
 - Every write prints `workspace:`, `mode:` and `revision:`. A wrong command line exits 2 with the
   help; a refusal prints `sf: <code>: <message>` and exits 1.
 
@@ -6715,7 +6710,6 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/digest-settings` | `{"times"?: ["HH:MM", ...], "weekdays_only"?: boolean, "language"?: string}`, at least one key | `Setup.saveDigestSettings` (SF-103, SF-210): only the keys given change; `times` 1 to 4 distinct `HH:MM`, written sorted, a stored `at` removed; bad times or a bad language `400 invalid_digest_settings` ("1 to 4 times, each HH:MM from 00:00 to 23:59, no time twice"); the model stays; result the settings `{times, weekdays_only, language}` |
 | `POST api/digests/run` | `{}` | `Digests.start('manual')` (SF-103): answers at once `{started: true}`; `409 digest_running` while a digest runs; 404 without the digest |
 | `POST api/workspaces/<name>/remove` | `{}` | `Setup.removeWorkspace`; `409 workspace_busy` while the workspace has a live job; result `{removed}` |
-| `POST api/workspaces/<name>/engine` | `{"mode": "classic"}` or `{"mode": "workflow", "yes": true, "canaries": string[]}` | `setWorkspaceEngine` (section Workflow engine switch) under `Execution.exclusive` and the engines' file lock: the rollback, or the switch on the exact `<ticket>@<created_at>` references; result `{workspace, mode, revision, changed}`; `400 confirmation_required`, `400 canary_invalid`, `400 canary_count`, `409 canary_not_eligible`, `409 workspace_not_classic`, `409 factory_first_required`, `409 engine_settings_invalid`, `404 workspace_not_found`; `GET` on the same path (repeated `canary=<ticket>`, no other parameter) is the inspection, `inspectWorkspaceEngine`'s `{workspace, mode, revision, first_activation, history, e2e_configured, canaries, gaps}` |
 | `POST api/tickets` | `{"workspace", "ticket", "title", "request", "owner"?: "chatgpt" \| "claude_code", "jira_points"?: {"issue": string, "raw": number}}` | `Setup.createTicket`: the ticket skeleton through the Task file writer, the request and the Context owner (`chatgpt` when left out) kept for the conversation; result `{workspace, ticket, path, base}`, with `auto_planner: true` when the workspace has it (section Workspace registry); `jira_points` takes no other key (`points` included) and a finite positive `raw`, else `400 invalid_body`; an `issue` that is not the ticket, or a workspace on the classic engine, is `400 invalid_content` (section Issue import, Jira points) |
 | `POST api/tickets/<ws>/<ticket>/owner` | `{"owner": "chatgpt" \| "claude_code"}` | `Setup.setTicketOwner` (the ticket page's *Plan with*): rewrites `<state dir>/requests/<ws>/<ticket>.owner`; the names checked, `409 job_active` while a job of the ticket is live, `404 task_not_found` without a Task file listed as a ticket; result the ticket's row as the tickets payload has it (with `owner` and its `conversation`, without the queue fields); every page gets the tickets again; POST only |
 | `POST api/tickets/<ws>/<ticket>/chat` | `{"url": string \| null}` | `Setup.setPlanningChat` (SF-208, the planning chat link's Save and Remove): writes `<state dir>/requests/<ws>/<ticket>.chat` (null removes it); the names checked, allowed while a job of the ticket is live, `404 task_not_found` without the ticket's active Task file, `400 invalid_chat_link` for anything but a `https://chatgpt.com/` link or a `https://claude.ai/code/<session>` link; result `{workspace, ticket, planning_chat}`; every page gets the tickets and the jobs again; POST only |
@@ -7824,7 +7818,7 @@ name alone, so a crafted link cannot pose as the site's.
 `<state dir>/workspace-engines/<ws>.json` (`readWorkspaceEngine`, `src/workspace-engine.ts`): its
 `mode`, from the strict settings only. A missing, unreadable or invalid file (a link or anything
 but a regular file, or one outside the strict schema, the old `{"mode": ...}` shape included), or a
-name that is not a workspace name, is `classic`; `sf workflow engine` and the dashboard's Workspaces drawer write the file
+name that is not a workspace name, is `classic`; `sf workflow engine` alone writes the file
 (section Workflow engine switch). On `classic` the read, its prompt and its
 answer are as above. On `workflow`:
 

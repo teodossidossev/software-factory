@@ -51,8 +51,8 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // with the ones it reaches, when the Codex gate runs in full, the workspace's file with that first step beside it, both Goals weeks (on a
 // Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
-// worklog's list read after the digest), the Stats tiles, the
-// Settings with the workspace's engine read, the worklog's day, the planned ticket's Task, New ticket's plan
+// worklog's list read after the digest), the Stats tiles,
+// Settings with the workspace's row and its Edit, the worklog's day, the planned ticket's Task, New ticket's plan
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
 // last review's comments and its design rationales, its MR title and added line, the stopped job's stop card, the e2e job's
 // strip with its whole Cypress note, and the landing rails of the factory's own job and of its
@@ -83,8 +83,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // The Worklog's Approve in Waits on you; a page from before it, its Brief's first section.
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
   ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
-  // The workspace's engine read; a page without engines, the workspace's row with its Edit.
-  ['#settings', [{ selector: `#settings [data-workspace="${WS}"] [data-engine-mode]`, text: 'Classic' }, { selector: `#settings:not(:has([data-engine-mode])) [data-workspace="${WS}"] [data-ws-edit]` }]],
+  // The workspace's row with its Edit.
+  ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
   ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],
@@ -137,7 +137,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings'],
-  'settings.ts': ['#settings'], 'engine.ts': ['#settings'], 'skills.ts': ['#settings'],
+  'settings.ts': ['#settings'], 'skills.ts': ['#settings'],
   'worklog.ts': ['#worklog', '#settings', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
@@ -674,9 +674,6 @@ const SKILLS: SkillsPayload = {
   skills: [{ name: 'fixture-skill', source: null, updated: at('08:00'), description: 'The capture\'s fixture skill.' }],
   coordinator: { workspace: WS, skills: {} },
 };
-// The fixture workspace's engine, as Settings reads it per row: classic, never switched; the
-// software-factory row's is the same.
-const ENGINE: WorkspaceEngineView = { workspace: WS, mode: 'classic', revision: 0, first_activation: null, history: [], e2e_configured: false, canaries: [], gaps: [], inspection_sha256: null };
 const SKILL_TEXT: SkillText ={ name: 'fixture-skill', text: '# Fixture skill\n\nWhat the fixture skill says.\n', truncated: false };
 
 const WORKLOG_DAY_SUMMARY: WorklogDaySummary = { date: '2026-12-09', state: 'pending', total_minutes: 480, rows: 2, dismiss_reason: null, failure_reason: null };
@@ -765,8 +762,6 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     [`/api/digests/${DIGEST.id}`]: () => DIGEST,
     '/api/workspaces': () => WORKSPACES,
     [`/api/workspaces/${WS}/workflow-overlay`]: () => workflowFile(WS),
-    [`/api/workspaces/${WS}/engine`]: () => ENGINE,
-    [`/api/workspaces/${FACTORY_WORKSPACE}/engine`]: () => ({ ...ENGINE, workspace: FACTORY_WORKSPACE } satisfies WorkspaceEngineView),
     '/api/skills': () => SKILLS,
     '/api/skills/fixture-skill': () => SKILL_TEXT,
     '/api/worklog': () => WORKLOG,

@@ -62,8 +62,6 @@ function openStream(): void {
     state.wsSettings = { handoff_default: data.handoff_default ?? null, digest: readable ? data.digest : null };
     dgScheduleFrom(data);
     renderSetup();
-    // Settings, while shown, reads each workspace's engine again (settings.js).
-    settingsWorkspacesChanged();
     // The job page's last step: Landing or Merge request, by the workspace's auto_land.
     if (ui.job !== null) {
       renderHead();

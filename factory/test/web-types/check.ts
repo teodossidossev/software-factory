@@ -34,7 +34,6 @@ import type * as WorkflowConfirmation from '../../src/workflow-confirmation.js';
 import type * as WorkflowOverlay from '../../src/workflow-overlay.js';
 import type * as Worklog from '../../src/worklog.js';
 import type * as WorklogStore from '../../src/worklog-store.js';
-import type * as WorkspaceEngine from '../../src/workspace-engine.js';
 
 // The page types with no server value to check against, each with why.
 export const PAGE_ONLY = [
@@ -255,13 +254,6 @@ export interface Checks {
   ArchivedMrView: Copy<ArchivedMrView, NonNullable<Awaited<ReturnType<typeof DashboardReads.archivedMrView>>>>;
   LandingSearch: Copy<LandingSearch, Awaited<ReturnType<DashboardLandings.Landings['search']>>>;
   WorkspaceRow: Copy<WorkspaceRow, ServerWorkspaces['workspaces'][number]>;
-  WorkspaceEngineMode: Same<WorkspaceEngineMode, WorkspaceEngine.WorkspaceEngine>;
-  CanaryEvidence: Same<CanaryEvidence, WorkspaceEngine.CanaryEvidence>;
-  EngineHistoryEntry: Copy<EngineHistoryEntry, WorkspaceEngine.EngineHistoryEntry>;
-  EngineCanaryOutcome: Copy<EngineCanaryOutcome, WorkspaceEngine.CanaryOutcome>;
-  EngineCanary: Copy<EngineCanary, WorkspaceEngine.CanaryPreview>;
-  WorkspaceEngineView: Copy<WorkspaceEngineView, Awaited<ReturnType<typeof WorkspaceEngine.inspectWorkspaceEngine>>>;
-  EngineWriteResult: Copy<EngineWriteResult, Awaited<ReturnType<typeof WorkspaceEngine.setWorkspaceEngine>>>;
   QueueView: Copy<QueueView, NonNullable<ServerTickets['queue']>>;
   DigestSettings: Copy<DigestSettings, ServerWorkspaces['digest']>;
   WorkspacesPayload: Copy<WorkspacesPayload, ServerWorkspaces>;

@@ -121,9 +121,6 @@ export type Target =
   | { kind: 'workspace-remove'; name: string | undefined }
   // The Workspaces dialog's Edit and the Morning digest section, POST only.
   | { kind: 'workspace-edit'; name: string | undefined }
-  // A workspace's engine (src/workspace-engine.ts): GET api/workspaces/<ws>/engine inspects it
-  // (repeated canary=<ticket> previews runs), POST switches it.
-  | { kind: 'workspace-engine'; name: string | undefined }
   // A workspace's workflow overlay (src/dashboard-workflow-editor.ts): GET
   // api/workspaces/<ws>/workflow-overlay reads it and POST saves it; POST .../validate (validate)
   // checks a draft, POST only.
@@ -185,9 +182,6 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'workspaces' && path.length === 4 && b === 'edit') {
     return { kind: 'workspace-edit', name: a };
-  }
-  if (kind === 'workspaces' && path.length === 4 && b === 'engine') {
-    return { kind: 'workspace-engine', name: a };
   }
   if (kind === 'workspaces' && b === 'workflow-overlay' && (path.length === 4 || (path.length === 5 && c === 'validate'))) {
     return { kind: 'workflow-overlay', name: a, validate: path.length === 5 };

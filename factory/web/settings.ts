@@ -3,7 +3,7 @@
 // page under the top bar, like the Stats page. Its title and lede, a sticky index of the five
 // sections with what three of them hold now (the workspaces' count, the digest's times, the worklog on
 // or off), and the sections: Workspaces (a row per workspace with its checkout, what
-// happens when a job is ready, its engine, its live jobs, Vision ↗ and Edit; Add above the rows,
+// happens when a job is ready, its live jobs, Vision ↗ and Edit; Add above the rows,
 // Edit below its row, one form open at a time), Morning digest (its times, language, weekdays and
 // what it follows, one Save), Worklog (worklog.js), Skills (skills.js) and Workflow (a link to the
 // Workflow page). An index click is a new history entry; the hash's section is scrolled to on
@@ -38,8 +38,8 @@ const DELIVERY_LOCAL_ONLY = 'Landing on its own can be switched on only on this 
 // differ), its status line and whether Remove… asks; the addressed section (the hash's; null:
 // #settings) and the one the index highlights; the section to keep in view while the page fills
 // (entry, reload, Back and Forward; dropped at the user's first scroll); how many times Add has
-// opened, so a late answer can tell whether the form it was sent from is still the open one. Each
-// workspace's engine mode: engine.js; the Morning digest section's values: digest-brief.js.
+// opened, so a late answer can tell whether the form it was sent from is still the open one. The
+// Morning digest section's values: digest-brief.js.
 interface WorkspaceForm {
   name: string;
   node: HTMLFormElement;
@@ -59,7 +59,7 @@ const stg: {
 
 // Settings: the page, at the section given (the top for null). Each top bar destination opens
 // #settings (openSettings(null)); without an argument it opens the Workspaces section, as New
-// ticket's Workspaces link does. The engines are read on entry; the skills too.
+// ticket's Workspaces link does. The skills are read on entry.
 function openSettings(section: SettingsSection | null = 'workspaces'): void {
   if (ui.screen !== 'settings') {
     if (ui.job !== null) {
@@ -81,7 +81,6 @@ function openSettings(section: SettingsSection | null = 'workspaces'): void {
     // The main views' top bar, above the content; leavePages puts it back.
     page.prepend(byId('topbar'));
     renderHeader();
-    readEngines();
     void loadSkills();
   }
   stg.section = section;
@@ -242,13 +241,6 @@ function renderWorkspaces(): void {
   renderNewTicket();
 }
 
-// The workspaces event of the stream while Settings shows: each engine is read again.
-function settingsWorkspacesChanged(): void {
-  if (ui.screen === 'settings') {
-    readEngines();
-  }
-}
-
 // The hand-over the workspace has when it sets none: SF_HANDOFF's (checkout when unknown).
 const defaultHandoff = (): HandoffMode => (state.wsSettings.handoff_default === 'off' ? 'off' : 'checkout');
 // What happens to the row's ready job: it lands, or its own hand-over, else the default's.
@@ -284,15 +276,9 @@ function renderWorkspaceRows(): void {
     }
     const delivery = el('span', 'set-ws-delivery', DELIVERY_ROW[workspaceDelivery(row)]);
     delivery.setAttribute('role', 'cell');
-    const engine = el('span', 'set-ws-engine');
-    engine.setAttribute('role', 'cell');
-    // The column's name, which a phone shows before the value (app.css), its heads hidden there.
-    engine.dataset.label = 'Engine';
-    const mode = el('span', 'set-engine', engineWords(row.name));
-    mode.dataset.engineMode = row.name;
-    engine.append(mode);
     const live = el('span', 'set-ws-live', row.liveJobs > 0 ? String(row.liveJobs) : 'None');
     live.setAttribute('role', 'cell');
+    // The column's name, which a phone shows before the value (app.css), its heads hidden there.
     live.dataset.label = 'Live jobs';
     const actions = el('span', 'set-ws-actions');
     actions.setAttribute('role', 'cell');
@@ -306,7 +292,7 @@ function renderWorkspaceRows(): void {
     toggle.disabled = busy && !open;
     toggle.addEventListener('click', () => (open ? closeWorkspaceForm() : openWorkspaceEdit(row.name)));
     actions.append(toggle);
-    line.append(name, path, delivery, engine, live, actions);
+    line.append(name, path, delivery, live, actions);
     item.append(line);
     if (open && stg.edit !== null) {
       renderEditForm(stg.edit, row);
@@ -315,7 +301,6 @@ function renderWorkspaceRows(): void {
     }
     return item;
   })));
-  renderEngineCells();
 }
 
 // The Add form: shown while open, its When a job is ready on the default until changed, with the
@@ -360,9 +345,6 @@ function closeWorkspaceForm(): void {
   const edited = stg.edit?.name;
   stg.adding = false;
   stg.edit = null;
-  if (enginePanel !== null) {
-    enginePanel = null;
-  }
   renderAddForm();
   renderWorkspaceRows();
   const opener = edited === undefined ? byId('workspace-add-open') : [...byId('workspace-list').querySelectorAll<HTMLElement>('[data-ws-edit]')].find((node) => node.dataset.wsEdit === edited);
@@ -480,7 +462,7 @@ function editChanged(edit: WorkspaceForm): EditKey[] {
 
 // Edit: below its row, the checkout's path, When a job is ready (Land it on its own only where it
 // may), Description (its placeholder the repository's own), Colour and Label beside it (its
-// placeholder the name), the engine with Engine…, Save, Cancel and Remove…. An open Add folds first.
+// placeholder the name), Save, Cancel and Remove…. An open Add folds first.
 function openWorkspaceEdit(name: string): void {
   const row = (state.workspaces ?? []).find((each) => each.name === name);
   if (row === undefined) {
@@ -513,17 +495,6 @@ function openWorkspaceEdit(name: string): void {
   label.maxLength = WS_LABEL_CHARS;
   label.setAttribute('autocomplete', 'off');
   label.setAttribute('spellcheck', 'false');
-  const engine = el('div', 'field');
-  engine.append(el('span', 'set-label', 'Engine'));
-  const engineLine = el('div', 'row');
-  const mode = el('code', 'set-engine', engineWords(name));
-  mode.dataset.engineMode = name;
-  const engineButton = button('btn btn-sm', 'Engine…', { wsf: 'engine' });
-  engineButton.addEventListener('click', () => openEngine(name));
-  engineLine.append(mode, engineButton);
-  engine.append(engineLine, el('p', 'hint', 'Classic or the workflow engine. A switch waits for your yes on a canary.'));
-  const engineSlot = el('div', 'set-engine-panel');
-  engineSlot.dataset.wsf = 'engine-panel';
   const grid = el('div', 'set-grid');
   const colorLabel = el('div', 'set-pair');
   colorLabel.append(
@@ -534,7 +505,7 @@ function openWorkspaceEdit(name: string): void {
     wsField('Path of the local checkout', path, 'Typed or pasted: the page cannot browse this machine\'s disk. Refused while the workspace has a live job.'),
     wsField('When a job is ready', select, ''),
     wsField('Description', description, 'Optional, for the morning digest. Empty: the digest reads the first paragraph of the repository\'s README.md.', 'set-wide'),
-    colorLabel, engine,
+    colorLabel,
   );
   const hint = el('p', 'hint');
   hint.dataset.wsfHint = 'delivery';
@@ -552,7 +523,7 @@ function openWorkspaceEdit(name: string): void {
   const status = el('div', 'status');
   status.dataset.wsf = 'status';
   status.setAttribute('role', 'status');
-  form.append(grid, engineSlot, buttons, confirm, status);
+  form.append(grid, buttons, confirm, status);
   const edit: WorkspaceForm = { name, node: form, initial: editValues(form), delivery, status: null, removing: false };
   form.addEventListener('input', () => renderEditForm(edit, currentRow(name)));
   form.addEventListener('change', () => renderEditForm(edit, currentRow(name)));
@@ -567,7 +538,6 @@ function openWorkspaceEdit(name: string): void {
     }
   });
   stg.edit = edit;
-  enginePanel = null;
   renderWorkspaceRows();
   path.focus();
 }
@@ -575,8 +545,8 @@ function openWorkspaceEdit(name: string): void {
 const currentRow = (name: string): WorkspaceRow | undefined => (state.workspaces ?? []).find((row) => row.name === name);
 
 // The Edit form's live parts from its values and the row: the delivery's words, Save (on once a
-// value changed), Remove… (off with live jobs, the reason beside it), its confirmation, the engine
-// panel and the status line.
+// value changed), Remove… (off with live jobs, the reason beside it), its confirmation and the
+// status line.
 function renderEditForm(edit: WorkspaceForm, row: WorkspaceRow | undefined): void {
   const form = edit.node;
   if (row === undefined) {
@@ -623,14 +593,6 @@ function renderEditForm(edit: WorkspaceForm, row: WorkspaceRow | undefined): voi
     } else {
       confirm.replaceChildren();
     }
-  }
-  const slot = form.querySelector<HTMLElement>('[data-wsf="engine-panel"]');
-  if (slot !== null) {
-    slot.replaceChildren(...(enginePanel?.workspace === edit.name ? [enginePanel.node] : []));
-  }
-  const engine = form.querySelector<HTMLButtonElement>('[data-wsf="engine"]');
-  if (engine !== null) {
-    engine.disabled = enginePanel?.workspace === edit.name;
   }
   const status = wsPart(form, 'status', 'div');
   status.className = edit.status === null ? 'status' : `status ${edit.status.level}`;

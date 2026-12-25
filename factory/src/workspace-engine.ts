@@ -3,9 +3,10 @@
 // revision 0 (under the test hook defaultEngine, the workflow engine); a file that is not a regular
 // file of its own (a link, at the file or at its folder), not JSON or not that shape is refused (engine_settings_invalid), never read as classic, except by
 // the advisory readWorkspaceEngine, which never answers workflow for it. Each write raises the revision by one and appends the switch to
-// the history (mode, revision, UTC time, the user as actor, CLI or dashboard, a workflow switch's
-// exact canary references), written whole to a 0600 file in a 0700 folder. The history is never cut,
-// so the first activation stays recorded across a rollback.
+// the history (mode, revision, UTC time, the user as actor, via, a workflow switch's exact canary
+// references), written whole to a 0600 file in a 0700 folder. Only sf workflow engine records a
+// switch, with via "cli"; the schema also takes "dashboard", which older records carry. The history
+// is never cut, so the first activation stays recorded across a rollback.
 //
 // Writers and claims hold <state>/workspace-engines.lock (pid-lock.ts's withLock), inside Core's
 // operation lock in sf serve (Execution.exclusive; Start and Restart are under it already); sf
@@ -56,7 +57,7 @@ export const CANARY_STATES: readonly JobState[] = ['ready_for_human_review', 'ha
 export const MIN_CANARIES = 2;
 export const MAX_CANARIES = 3;
 
-// The HTTP status of each refusal of this module (the dashboard's engine route, Start and Restart).
+// The HTTP status of each refusal of this module (the dashboard's Start of a ticket).
 export const ENGINE_STATUS: Readonly<Record<string, number>> = {
   engine_settings_invalid: 409, registry_invalid: 409, workspace_not_classic: 409, factory_first_required: 409, canary_not_eligible: 409,
   workflow_routing_variant: 409, canary_inspection_changed: 409, confirmation_required: 400, canary_invalid: 400, canary_count: 400, bad_request: 400,
@@ -363,8 +364,8 @@ const firstActivation = (settings: EngineSettings): EngineInspection['first_acti
 };
 
 // The workspace's mode and revision and the user's selected tickets as canaries, read-only and
-// without a lock (sf workflow engine, GET api/workspaces/<ws>/engine). tickets: the selection, in
-// order; a ticket given twice is shown once. Each run's evidence is read once: its line, the gaps
+// without a lock (sf workflow engine). tickets: the selection, in order; a ticket given twice is
+// shown once. Each run's evidence is read once: its line, the gaps
 // and the digest all come from that read.
 export async function inspectWorkspaceEngine(workspace: string, tickets: readonly string[] = [], options: EngineOptions = {}): Promise<EngineInspection> {
   const root = options.root ?? stateDir();

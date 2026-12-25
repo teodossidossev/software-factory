@@ -43,7 +43,7 @@ export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
 // labels of a published capture that recorded none (legacyLabels). Its pages are the installed
 // ones in their order, #skills where #settings is now.
 const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'engine.ts'].includes(name))),
+  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => name !== 'settings.ts')),
   'setup.ts': ['#new-ticket'], 'skills.ts': ['#skills'], 'worklog.ts': ['#worklog'], 'digest-brief.ts': ['#digest'],
 };
 export const LEGACY_MAPPING: FixtureMapping = {

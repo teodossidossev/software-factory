@@ -86,9 +86,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
     ['digest-brief.ts', ['#digest', '#settings']], ['digest-cards.ts', ['#digest']],
-    // Settings: its own script, the engine's and the skills'; setup.ts and worklog.ts keep New ticket
+    // Settings: its own script and the skills'; setup.ts and worklog.ts keep New ticket
     // and Worklog; worklog.ts draws the Digest's Worklog row too.
-    ['settings.ts', ['#settings']], ['engine.ts', ['#settings']], ['skills.ts', ['#settings']],
+    ['settings.ts', ['#settings']], ['skills.ts', ['#settings']],
     ['worklog.ts', ['#digest', '#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['ticket-images.ts', ['#fixture/SF-4/ticket', '#new-ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
     // the job's screens also the workflow agents' two stops (SF-9, SF-10), a pinned skill's stop (SF-15),
@@ -122,15 +122,12 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#settings', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
-  // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's engine reads
-  // Classic, or on a page without engines once its row has its Edit.
-  assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')], [false, true, [
-    { selector: '#settings [data-workspace="fixture"] [data-engine-mode]', text: 'Classic' },
-    { selector: '#settings:not(:has([data-engine-mode])) [data-workspace="fixture"] [data-ws-edit]' },
-  ]]);
+  // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's row has its Edit.
+  assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
+    [false, true, { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' }]);
 });
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts and engine.ts the shared pages', () => {
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
@@ -982,7 +979,7 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
   const reads = [
     '/api/jobs', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
-    '/api/workspaces', '/api/workspaces/fixture/engine', '/api/workspaces/fixture/workflow-overlay',
+    '/api/workspaces', '/api/workspaces/fixture/workflow-overlay',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
   ];
@@ -999,10 +996,8 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // Point is gone (SF-431): the fixture answers no pins read.
   assert.equal(fixtureReply('/api/pins', new URLSearchParams()), undefined);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
-  // Settings: the fixture workspace's row and the software-factory one, each engine classic.
-  assert.deepEqual([(jsonOf('/api/workspaces') as WorkspacesPayload).workspaces.map((row) => row.name), (jsonOf('/api/workspaces/fixture/engine') as WorkspaceEngineView).mode], [['fixture', 'software-factory'], 'classic']);
-  assert.deepEqual([(jsonOf('/api/workspaces/software-factory/engine') as WorkspaceEngineView).workspace, (jsonOf('/api/workspaces/software-factory/engine') as WorkspaceEngineView).mode], ['software-factory', 'classic']);
-  assert.equal(fixtureReply('/api/workspaces/other/engine', new URLSearchParams()), undefined);
+  // Settings: the fixture workspace's row and the software-factory one.
+  assert.deepEqual((jsonOf('/api/workspaces') as WorkspacesPayload).workspaces.map((row) => row.name), ['fixture', 'software-factory']);
   // The preparing jobs on the board: the Factory running the e2e specs with its progress, the
   // Implementer's conflicts, the MR writer; SF-6's detail with its label and the strip's whole note.
   const rows = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => row.state === 'preparing_mr');

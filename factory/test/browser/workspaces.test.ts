@@ -64,7 +64,7 @@ browserTest('workspaces: Cancel and Escape fold the form and post nothing; Add h
   // Escape folded the form only: Settings stays.
   assert.equal(await fx.page.locator('#settings').isVisible(), true);
 
-  // Add: above the rows, two choices, no Label, Engine… or Remove….
+  // Add: above the rows, two choices, no Label or Remove….
   await fx.page.locator('#workspace-add-open').click();
   await fx.page.locator('#workspace-form').waitFor();
   assert.deepEqual(await choices(fx, '#workspace-handoff'), ['checkout', 'off']);
@@ -109,15 +109,20 @@ browserTest('settings: the index\'s clicks are history entries that Back walks t
   await eventually(() => topSection(fx), 'set-worklog');
   await fx.page.goForward();
   await eventually(() => topSection(fx), 'set-digest');
-  // A reload opens at the section (the reload aborts the old page's requests still out, its stream
-  // and an engine read: not a problem of the page).
+  // A reload opens at the section (the reload aborts the old page's requests still out, such as its
+  // stream: not a problem of the page).
   assert.deepEqual(fx.problems, []);
   await fx.page.reload();
   await row(fx).waitFor();
   fx.problems.splice(0, fx.problems.length, ...fx.problems.filter((problem) => !/net::ERR_ABORTED$/.test(problem)));
   await eventually(() => topSection(fx), 'set-digest');
-  // No horizontal overflow at 1280 px.
-  assert.equal(await fx.page.evaluate(() => [document.documentElement, document.getElementById('settings-scroll')!].some((node) => node.scrollWidth > node.clientWidth)), false);
+  // No horizontal overflow at 1280 px, with the rows alone and with an Edit form open below its row.
+  const sideways = (): Promise<string[]> => fx.page.evaluate(() => ['html', '#settings-scroll', '#set-workspaces', '#workspace-list', '#workspace-list form.ws-edit']
+    .filter((selector) => [...document.querySelectorAll(selector)].some((node) => node.scrollWidth > node.clientWidth)));
+  assert.deepEqual(await sideways(), []);
+  await row(fx).getByRole('button', { name: `Edit ${WS}` }).click();
+  await form(fx).waitFor();
+  assert.deepEqual(await sideways(), []);
   // Workflow, last: its link opens the Workflow page.
   await fx.page.locator('#settings-index a[data-set-index="workflow"]').click();
   await fx.page.locator('#settings-open-workflow').click();

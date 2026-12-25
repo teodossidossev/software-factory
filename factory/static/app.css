@@ -1402,8 +1402,8 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 #settings .status.pending, #settings .status.info { background: var(--selected); }
 #settings .status.ok { background: var(--add-bg); color: var(--add); }
 #settings .status.error { background: var(--del-bg); color: var(--del); }
-/* The workspaces: name, checkout, when a job is ready, engine, live jobs, then Vision and Edit. */
-#settings .set-ws-row { display: grid; grid-template-columns: minmax(120px, 1.1fr) minmax(0, 1.5fr) minmax(0, 1.1fr) minmax(70px, 0.7fr) 70px auto; gap: 4px 12px; align-items: center; padding: 10px 6px; border-top: 1px solid var(--border); font-size: 13px; }
+/* The workspaces: name, checkout, when a job is ready, live jobs, then Vision and Edit. */
+#settings .set-ws-row { display: grid; grid-template-columns: minmax(120px, 1.1fr) minmax(0, 1.5fr) minmax(0, 1.1fr) 70px auto; gap: 4px 12px; align-items: center; padding: 10px 6px; border-top: 1px solid var(--border); font-size: 13px; }
 #settings .set-ws-head { border-top: 0; padding-block: 0 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
 #settings .set-ws-item.open > .set-ws-row { background: var(--panel-2); }
 #settings .set-ws-item > .ws-edit { margin: 0 0 12px; border-top-left-radius: 0; border-top-right-radius: 0; }
@@ -1411,20 +1411,12 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 #settings .set-ws-path { display: grid; min-width: 0; }
 #settings .ws-path { font: 12.5px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 #settings .ws-problem { color: var(--del); font-size: 12px; overflow-wrap: anywhere; }
-#settings .set-engine { color: var(--muted); overflow-wrap: anywhere; }
-#settings code.set-engine { padding: 2px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); font: 12.5px var(--mono); }
 #settings .set-ws-actions { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 12px; }
 #settings .set-form-actions { justify-content: flex-start; }
 #settings .set-remove { margin-left: auto; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #settings .set-confirm { padding: 10px 12px; border: 1px solid var(--del); border-radius: var(--radius-sm); background: var(--del-bg); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #settings .set-confirm[hidden] { display: none; }
 #settings .set-confirm p { margin: 0; flex-basis: 100%; overflow-wrap: anywhere; }
-/* A workspace's engine panel: its mode, the canaries' preview and the switch. */
-#settings .ws-engine { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border); font-size: 13px; }
-#settings .ws-engine-mode { font-weight: 600; }
-#settings .ws-engine-tickets { flex: 1; min-width: 0; }
-#settings .ws-engine-canaries { margin: 0; padding-left: 18px; font: 12.5px var(--mono); overflow-wrap: anywhere; }
-#settings .ws-engine-confirm { overflow-wrap: anywhere; }
 /* What the digest follows: workspace, App, its main branch, My daily. */
 #settings .set-follow-row { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(0, 1.6fr) minmax(90px, 0.8fr) minmax(90px, 0.8fr); gap: 4px 12px; align-items: center; padding: 6px; border-top: 1px solid var(--border); font-size: 13px; }
 #settings .set-follow-head { border-top: 0; align-items: end; font-size: 12px; font-weight: 600; color: var(--muted); }

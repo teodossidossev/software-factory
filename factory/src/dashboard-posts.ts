@@ -30,7 +30,7 @@ import { setRoleSkills, skillsForClients } from './skills.js';
 import { MAX_TASK_BYTES } from './task-file.js';
 import { refuseWhileUpdating } from './update.js';
 import { DISMISS_REASONS } from './worklog-store.js';
-import { ENGINE_STATUS, setWorkspaceEngine } from './workspace-engine.js';
+import { ENGINE_STATUS } from './workspace-engine.js';
 import { PLANNING_SOURCES } from './workflow-schema.js';
 
 // The raw body of an action request, in bytes: a transport bound, not a lifecycle rule.
@@ -78,15 +78,6 @@ const BODIES = {
   // Generate now on the Digest page.
   'digest-run': { shape: '{}', schema: z.strictObject({}) },
   'workspace-remove': { shape: '{}', schema: z.strictObject({}) },
-  // The engine's switch: the rollback, or the switch to workflow with the user's yes and the exact
-  // canary references and the preview's digest (inspection_sha256) the drawer showed.
-  'workspace-engine': {
-    shape: '{"mode": "classic"} | {"mode": "workflow", "yes": true, "canaries": string[], "inspection_sha256": <64 lowercase hexadecimal digits>}',
-    schema: z.union([
-      z.strictObject({ mode: z.literal('classic') }),
-      z.strictObject({ mode: z.literal('workflow'), yes: z.literal(true), canaries: z.array(z.string()), inspection_sha256: z.string().regex(SHA256) }),
-    ]),
-  },
   'ticket-archive': { shape: '{}', schema: z.strictObject({}) },
   'ticket-restore': { shape: '{}', schema: z.strictObject({}) },
   'ticket-delete': { shape: '{}', schema: z.strictObject({}) },
@@ -393,22 +384,6 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         },
         statuses: { auto_land_local_only: 403 },
         refreshSetup: true,
-      };
-    }
-    if (target.kind === 'workspace-engine') {
-      // POST api/workspaces/<ws>/engine: the switch as sf workflow engine makes it, under the
-      // operation lock and the engines' file lock (src/workspace-engine.ts).
-      const name = target.name;
-      const exclusive = actions.exclusive?.bind(actions);
-      if (name === undefined || !WORKSPACE_NAME_PATTERN.test(name) || exclusive === undefined) {
-        return undefined;
-      }
-      return {
-        ...setupBody('workspace-engine'), statuses: ENGINE_STATUS, refreshSetup: true,
-        call: (data) => {
-          const parsed = BODIES['workspace-engine'].schema.safeParse(data);
-          return parsed.success ? () => exclusive(() => setWorkspaceEngine(name, parsed.data, 'dashboard', { root: stateDir })) : undefined;
-        },
       };
     }
     if (target.kind === 'digest-settings') {

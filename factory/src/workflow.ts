@@ -32,7 +32,8 @@
 // planning.approval the plan approval's mode on its approval stage (required is refused for the
 // factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory), planning.request
 // the plan source on its request stage and planning.planner_session the planner's skills on its
-// planner_session stage; limits replaces the template's limits it names. After every
+// planner_session stage; limits replaces the template's limits it names; reviews, which no template
+// has, is set field by field, and an empty section says nothing. After every
 // layer's changes each workspace's own step whose findings lead to a Fix gets its transition (connect).
 //
 // A Task's overrides (src/task-workflow.ts) patch the result as the last layer: each sets one field
@@ -294,7 +295,7 @@ function stepsById(flow: Group): Map<string, Step> {
 }
 
 // The overlay merged into root (the template's adopted copy, the shared file already merged for a
-// workspace's file over it), in place: its limits, its bindings, its step patches and its inserts.
+// workspace's file over it), in place: its limits, its reviews, its bindings, its step patches and its inserts.
 // template: the template alone, which decides where a preview may go. Diagnostics for patches and
 // inserts that name no fitting step.
 function merge(root: Template, overlay: Source, provenance: WeakMap<object, Provenance>, template: Template): void {
@@ -311,6 +312,12 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
   const problems: Diagnostic[] = misplaced.map((id) => diagnostic({ source: overlay, path: ['steps', id, 'preview'] }, PREVIEW_TARGET_ONLY));
   for (const [field, limit] of Object.entries(value.limits ?? {})) { // the limits supplied alone, an explicit false or 0 too, each cited at its overlay field
     record(root.limits, field, limit, ['limits', field]);
+  }
+  for (const [field, word] of Object.entries(value.reviews ?? {})) { // an empty section makes none
+    if (root.reviews === undefined) {
+      record(root, 'reviews', {}, ['reviews']);
+    }
+    record(root.reviews!, field, word, ['reviews', field]);
   }
   for (const map of ['executors', 'actions', 'commands', 'decisions', 'hooks'] as const) {
     const entries = value.bindings?.[map];

@@ -1,7 +1,7 @@
 // The settings all workspaces share (workflows/_shared.yaml in the settings folder, src/workflow.ts):
 // which files take part, the merge of the shared file and the workspace's own over a template, the
 // checks of each layer with the file and field each refusal names, where a value comes from (setIn),
-// the order of a claim's limits, and the shared file through every reader of a workspace's workflow:
+// the order of a claim's limits, the reviews section with the frozen Claude review it leads to, and the shared file through every reader of a workspace's workflow:
 // the plan check, the plan revision, the approval, the plan source, the editor's Preview and
 // sf workflow validate. Last, a real claim that freezes the shared file's values while the file
 // changes for the next one.
@@ -23,8 +23,8 @@ import { taskWorkflow } from '../src/task-workflow.js';
 import { previewWorkflowOverlay } from '../src/workflow-overlay.js';
 import { place } from '../src/workflow-graph.js';
 import { LIMIT_NAMES, type Step, type Template } from '../src/workflow-schema.js';
-import { parseSnapshot, prepareWorkflowSnapshot, resolveLimits, SNAPSHOT_FILE, type SnapshotClaim, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
-import { type CapCheck, formatDiagnostic, loadWorkflow, WorkflowError } from '../src/workflow.js';
+import { parseSnapshot, prepareWorkflowSnapshot, resolveLimits, SNAPSHOT_FILE, type SnapshotClaim, validateWorkflowLayers, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { buildWorkflow, type CapCheck, formatDiagnostic, loadWorkflow, WorkflowError } from '../src/workflow.js';
 import { exists, until } from './support/gate.js';
 import { call, type Env, fakeLog, newEnv, newRepo, refused, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
 
@@ -449,10 +449,66 @@ test('the shared file\'s limits of the reviews: over an explicit setting and und
   assert.deepEqual(await limitsOf(shared, file('classic')), [8, 7, budget(9000, 2000)]);
 });
 
+test('the reviews section: from the shared file, from the workspace\'s and from one over the other, each field with its file; an empty one says nothing; a wrong word, an unknown field and the section in a template are refused at their line', async () => {
+  const says = (base: string, word: string): string => file(base, 'reviews:', `  claude_review: ${word}`);
+  const reviewsOf = async (shared?: string, own?: string) => {
+    const { workflow, setIn } = await loadWorkflow('app', await settings(shared, own));
+    return [workflow.reviews, setIn(['reviews', 'claude_review'])];
+  };
+  assert.deepEqual(await reviewsOf(says('classic', 'always')), [{ claude_review: 'always' }, SHARED]);
+  assert.deepEqual(await reviewsOf(says('classic', 'always'), file('shared')), [{ claude_review: 'always' }, SHARED]);
+  assert.deepEqual(await reviewsOf(undefined, says('classic', 'ticket')), [{ claude_review: 'ticket' }, OWN]);
+  assert.deepEqual(await reviewsOf(says('classic', 'always'), says('shared', 'ticket')), [{ claude_review: 'ticket' }, OWN]);
+  assert.deepEqual(await reviewsOf(file('classic'), says('shared', 'always')), [{ claude_review: 'always' }, OWN]);
+  // A file that extends the template never reads the shared one.
+  assert.deepEqual(await reviewsOf(says('classic', 'always'), file('classic')), [undefined, undefined]);
+  // An empty section, alone and over another file's word.
+  const empty = (base: string): string => file(base, 'reviews: {}');
+  assert.equal('reviews' in (await loadWorkflow('app', await settings(empty('classic'), empty('shared')))).workflow, false);
+  assert.deepEqual(await reviewsOf(says('classic', 'always'), empty('shared')), [{ claude_review: 'always' }, SHARED]);
+  assert.deepEqual(await reviewsOf(empty('classic'), says('shared', 'always')), [{ claude_review: 'always' }, OWN]);
+  for (const [label, base] of [[SHARED, 'classic'], [OWN, 'shared']] as const) {
+    const load = async (text: string) => loadWorkflow('app', label === SHARED ? await settings(text) : await settings(file('classic'), text));
+    const never = says(base, 'never');
+    assert.deepEqual(await failure(() => load(never)), [`${at(label, never, 'claude_review')}: reviews.claude_review: Expected "ticket" or "always".`]);
+    const unknown = file(base, 'reviews:', '  claude_review: ticket', '  codex_review: always');
+    assert.deepEqual(await failure(() => load(unknown)), [`${at(label, unknown, 'codex_review')}: reviews.codex_review: Unknown field.`]);
+  }
+  const template = `${await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8')}\nreviews: {claude_review: always}\n`;
+  assert.deepEqual(await failure(async () => buildWorkflow('classic', template)), [`${at(CLASSIC, template, 'reviews: {')}: reviews: Unknown field.`]);
+});
+
+test('the frozen Claude review follows the files\' claude_review on the workflow engine, under the Task\'s key and at each layer; a classic claim keeps the section and goes by the setting', async () => {
+  const frozen = async (word: string, review: 'claude' | 'codex' | undefined, claudeReview: 'ticket' | 'always', workflow: boolean): Promise<unknown[]> => {
+    const root = await settings(file('classic', 'reviews:', `  claude_review: ${word}`));
+    const bytes = await prepareWorkflowSnapshot(WORKSPACE, { ...CONFIG, claudeReview }, taskText(...(review === undefined ? [] : [`review: ${review}`])), review, root, { ...CLAIM, workflow });
+    const { payload } = parseSnapshot(bytes, workflow ? 'workflow' : 'classic');
+    assert.deepEqual(payload.workflow.reviews, { claude_review: word });
+    return [stepOf(payload.workflow, 'claude_review').enabled, payload.required_check_ids[0]];
+  };
+  const alone = { any_of: ['codex_gate'] };
+  const joint = { any_of: ['claude_review', 'codex_gate'] };
+  for (const setting of ['ticket', 'always'] as const) {
+    assert.deepEqual(await frozen('always', undefined, setting, true), [true, joint]);
+    assert.deepEqual(await frozen('ticket', undefined, setting, true), [false, alone]);
+    for (const word of ['ticket', 'always']) {
+      assert.deepEqual(await frozen(word, 'claude', setting, true), [true, joint]);
+      assert.deepEqual(await frozen(word, 'codex', setting, true), [false, alone]);
+      assert.deepEqual(await frozen(word, undefined, setting, false), setting === 'always' ? [true, joint] : [false, alone]);
+    }
+  }
+  // Each layer by its own word; with the gate's step off, Claude reviews whatever the word.
+  const root = await settings(file('classic', 'reviews: {claude_review: always}'), file('shared', 'reviews: {claude_review: ticket}'));
+  const { settled } = await validateWorkflowLayers(WORKSPACE, { ...CONFIG, claudeReview: 'ticket' }, taskText(), undefined, { configRoot: root, workflow: true });
+  assert.deepEqual(settled.layers.map(({ layer, workflow }) => [layer, stepOf(workflow, 'claude_review').enabled]), [['template', false], ['shared', true], ['overlay', false]]);
+  const gateOff = await settings(file('classic', 'reviews: {claude_review: ticket}', 'steps:', '  codex_gate: {enabled: false}'));
+  assert.equal(stepOf(parseSnapshot(await prepare(gateOff, [], CONFIG, CLAIM), 'workflow').payload.workflow, 'claude_review').enabled, true);
+});
+
 test('every reader of a workspace without a file goes by the shared one: the plan check, the plan revision, the approval, the plan source, the Workflow page, the editor\'s Preview and sf workflow validate', async () => {
   const env = await newEnv('shared-readers');
   const repo = await newRepo(env, 'shared-readers-repo', false);
-  const shared = file('classic', 'planning:', '  task_check: {enabled: false, executor: codex, codex: {effort: low}}', '  plan_revision: {enabled: true, rounds: 4, model: common}', '  approval: {mode: required}', '  request: {planning_source: jira}');
+  const shared = file('classic', 'planning:', '  task_check: {enabled: false, executor: codex, codex: {effort: low}}', '  plan_revision: {enabled: true, rounds: 4, model: common}', '  approval: {mode: required}', '  request: {planning_source: jira}', 'reviews: {claude_review: always}');
   await mkdir(join(env.config, 'workflows'));
   const path = join(env.config, 'workflows', '_shared.yaml');
   await writeFile(path, shared);
@@ -465,11 +521,13 @@ test('every reader of a workspace without a file goes by the shared one: the pla
   assert.deepEqual(await readPlanningSource('app', env.config), { planning_source: 'jira', planning_problem: null });
   assert.equal((await readWorkflowView('app', env.config))?.selection?.state, 'ok');
   const service = { configRoot: env.config, config: { ...CONFIG, reviewModel: undefined, codexModel: undefined } as Config };
-  assert.equal((await previewWorkflowOverlay('app', file('shared', 'planning: {approval: {mode: advisory}}'), service)).valid, true);
+  assert.equal((await previewWorkflowOverlay('app', file('shared', 'planning: {approval: {mode: advisory}}', 'reviews: {claude_review: ticket}'), service)).valid, true);
   // The merged result, printed; then the shared file's fault on stderr, the file named.
   const printed = await runCli(env, ['workflow', 'validate', 'app']);
   assert.deepEqual([printed.code, printed.stderr], [0, '']);
-  const stages = (parseYaml(printed.stdout) as Template).planning!.stages;
+  const effective = parseYaml(printed.stdout) as Template;
+  assert.deepEqual(effective.reviews, { claude_review: 'always' });
+  const stages = effective.planning!.stages;
   const stage = (id: string) => stages.find((each) => each.id === id)!;
   assert.deepEqual([stage('task_check').executor, stage('plan_revision').rounds, stage('approval').mode, stage('request').planning_source], ['codex', 4, 'required', 'jira']);
   await writeFile(path, `${shared}limits: {calibrated_budget: true}\n`);

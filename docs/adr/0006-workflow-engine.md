@@ -390,6 +390,15 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **What still holds.** Nothing is committed, pushed or handed over whose iteration has neither passed its tests nor the user's Accept. A turn that leaves conflict markers stops the job before a review.
 > - **What stays.** The classic engine and the runs pinned to it, the end-to-end step, and a merge that could not be built.
 
+> Amendment 2026-12-25: A settings file says who reviews (SF-569-2, SF-569-3).
+>
+> - **What it extends.** ADR 0005's amendment SF-131 gives the choice of the Claude review to the Task and to `SF_CLAUDE_REVIEW`, one setting for the whole factory. On the workflow engine a settings file now has a word between the two, for one workspace or for all of them. The classic engine goes by the Task and the setting alone.
+> - **What the section holds.** `reviews:` stands in a workspace's own file or in the shared one, never in a template, and is merged field by field. `claude_review` says which Tasks get the Claude review: `ticket`, only one that says `review: claude`, or `always`, every one but those that say `review: codex`. With SF-569-3 the section also says when the gate runs in full, which paths make it full and which paths are sensitive.
+> - **Who decides about the Claude review.** The first of these that says something: a gate that is off, by `SF_GATE`, by a missing Codex or by the workflow, so that Claude reviews every job; the Task's `review:`; the workspace's file, then the shared file; `SF_CLAUDE_REVIEW`. A Claude review that the workflow turns off stays off.
+> - **What a job keeps.** A job keeps what the files said at its start. The variable counts for what no file says. It gives no warning until the month of warning begins for all the old variables together.
+> - **Sensitive paths.** The factory's own sensitive paths always count, whatever a file says.
+> - **What has no place there.** `SF_REVIEW=off`, because the quality floor asks for a review.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

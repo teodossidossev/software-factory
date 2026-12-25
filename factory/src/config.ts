@@ -50,6 +50,7 @@ export interface Config {
   review: boolean;
   // Which tickets the Claude review runs on (SF_CLAUDE_REVIEW): ticket, the default, only
   // those whose Task file says review: claude; always every ticket but those that say review: codex.
+  // On the workflow engine a settings file's reviews.claude_review comes before it (claudeReviewDecision).
   // A Config without it (the tests' literals) counts as always.
   claudeReview?: 'ticket' | 'always';
   // The session of the Implementer's fix rounds (SF_FIX_SESSION): resume, the default, the job's one
@@ -437,21 +438,25 @@ export interface ReviewsOff { claude: boolean; codex: boolean }
 
 // Whether the Claude review runs on a job, decided at Start from the setting, the Task
 // file's review (taskReview), the gate and, on the workflow engine, what the job's workflow turns off
-// (off), with the reason for the job's review_setup event. With the gate off, by its setting or by the
-// workflow, Claude reviews every job; otherwise review: claude and review: codex win, and without them
-// SF_CLAUDE_REVIEW decides (absent: always). Never yes for a Claude review that off turns off.
-export function claudeReviewDecision(config: Pick<Config, 'claudeReview' | 'gate'>, review: TaskReview | undefined, off?: ReviewsOff): { claude_review: boolean; reason: string } {
-  const chosen = claudeReviewChoice(config, review, off?.codex === true);
+// (off) and what the settings files say (declared: its merged reviews.claude_review), with the reason
+// for the job's review_setup event. With the gate off, by its setting or by the workflow, Claude
+// reviews every job; otherwise review: claude and review: codex win, then declared, then
+// SF_CLAUDE_REVIEW (absent: always). Never yes for a Claude review that off turns off.
+export function claudeReviewDecision(config: Pick<Config, 'claudeReview' | 'gate'>, review: TaskReview | undefined, off?: ReviewsOff, declared?: Config['claudeReview']): { claude_review: boolean; reason: string } {
+  const chosen = claudeReviewChoice(config, review, off?.codex === true, declared);
   return chosen.claude_review && off?.claude === true ? { claude_review: false, reason: 'the job\'s workflow turns the Claude review off' } : chosen;
 }
 
 // The choice of claudeReviewDecision before the workflow's word on the Claude review itself.
-function claudeReviewChoice(config: Pick<Config, 'claudeReview' | 'gate'>, review: TaskReview | undefined, gateOff: boolean): { claude_review: boolean; reason: string } {
+function claudeReviewChoice(config: Pick<Config, 'claudeReview' | 'gate'>, review: TaskReview | undefined, gateOff: boolean, declared: Config['claudeReview']): { claude_review: boolean; reason: string } {
   if (gateOff || !config.gate.on) {
     return { claude_review: true, reason: `the gate is off (${gateOff || config.gate.on ? OFF_BY_WORKFLOW : config.gate.reason})` };
   }
   if (review !== undefined) {
     return { claude_review: review === 'claude', reason: `the Task file says review: ${review}` };
+  }
+  if (declared !== undefined) {
+    return { claude_review: declared === 'always', reason: `the job's workflow says claude_review: ${declared}` };
   }
   const setting = config.claudeReview ?? 'always';
   return { claude_review: setting === 'always', reason: `SF_CLAUDE_REVIEW=${setting}` };

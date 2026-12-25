@@ -811,7 +811,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_CLAUDE` | bundled binary | Absolute path of the Claude Code executable (`pathToClaudeCodeExecutable`). |
 | `SF_MODEL` | unset | Model of every Implementer turn, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
 | `SF_REVIEW` | on | `off` runs no Claude review (nor the gate): a published iteration stays in `awaiting_review` until the user goes on with `sf say` or aborts. |
-| `SF_CLAUDE_REVIEW` | `ticket` | Which jobs get the Claude review (SF-131): `ticket` only those whose Task file says `review: claude`; `always` every job but those that say `review: codex`; any other value is `invalid_config`. Decided at Start; without it the Codex gate is the job's only review. With the gate off (`SF_GATE=off`, no Codex, or, on the workflow engine, the job's workflow), Claude reviews every job; a Claude review that the job's workflow turns off does not run (section Workflow engine switch). |
+| `SF_CLAUDE_REVIEW` | `ticket` | Which jobs get the Claude review (SF-131): `ticket` only those whose Task file says `review: claude`; `always` every job but those that say `review: codex`; any other value is `invalid_config`. On the workflow engine `reviews.claude_review` in a settings file that takes part in the workspace's workflow comes before it (section Jobs, the review setting). Decided at Start; without it the Codex gate is the job's only review. With the gate off (`SF_GATE=off`, no Codex, or, on the workflow engine, the job's workflow), Claude reviews every job; a Claude review that the job's workflow turns off does not run (section Workflow engine switch). |
 | `SF_REVIEW_MODEL` | unset | Model of the Claude review, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
 | `SF_REVIEW_EFFORT` | `high` | Reasoning effort of the Claude sessions that judge a job's code: the Claude review, the simplification pass, the last review and the Claude Task check, passed as the `effort` option of `query()`. One of `low`, `medium`, `high`, `xhigh`, `max`; unset or empty gives `high`, any other value stops the factory at start. The Implementer keeps the user's `effortLevel`, unless the workflow file sets an effort for the step (`implement`, `fix`, `mr_text`). |
 | `SF_REVIEW_MAX_TURNS` | `60` | `maxTurns` of the Claude review. |
@@ -939,7 +939,8 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   Preview and Save of the Workflow page refuse the second. The frozen `enabled` of the gate is the
   workflow's word alone: `SF_GATE` is read in every round. A claim with `SF_REVIEW=off` freezes both
   reviews as off, whatever the workflow says; such a job meets neither refusal, and when the reviews
-  come back, the settings and the Task's `review:` alone decide who reviews it. When a setting turns the gate off after the claim of a job without the Claude review,
+  come back, the answer of its start decides who reviews it: the settings, the Task's `review:` and the
+  settings files' `reviews.claude_review`, not what the workflow turns off. When a setting turns the gate off after the claim of a job without the Claude review,
   its next round stops at `gate_failed`. A run that cannot be read is logged, and the settings decide.
 - **Skill selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`,
   `claude_review`, `codex_gate`, `simplify`, `last_review`, and a workspace's own step, which needs one) may name an ordered list
@@ -1490,6 +1491,10 @@ Version 30: a job's `workflow.snapshot.json` may name `stalled_review_rounds`,
 `stalled_gate_rounds` and `gate_token_budget` in `resolved_limits`; an older factory's check refuses
 such a snapshot. Its migration from 29 changes nothing, since a job without them goes on with the
 settings.
+
+Version 31: the workflow in a job's `workflow.snapshot.json` may hold the settings files' section
+`reviews`; an older factory's check refuses such a snapshot. Its migration from 30 changes nothing,
+since a job without the section goes on with the `claude_review` of its `job.json`.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -2229,8 +2234,11 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   Claude review and stores it as `claude_review` in `job.json`, with a `review_setup` event that
   gives the reason (`claudeReviewDecision` in `src/config.ts`): with the gate off (by a setting or,
   on the workflow engine, by the job's workflow), always; else the
-  Task file's `review: claude` or `review: codex`; else `SF_CLAUDE_REVIEW` (`ticket`: no, `always`:
-  yes); never where the job's workflow turns the Claude review off (section Workflow engine switch). A job without the field (started before) counts as `true`. With `claude_review` false the
+  Task file's `review: claude` or `review: codex`; else, on the workflow engine,
+  `reviews.claude_review` of the workspace's settings file, then of the shared one, which a
+  workspace's file that extends a template never reads (`ticket`: no, `always`: yes; ADR 0006,
+  amendment 2026-12-25), as the job's snapshot freezes it; else
+  `SF_CLAUDE_REVIEW` (the same two words); never where the job's workflow turns the Claude review off (section Workflow engine switch). A job without the field (started before) counts as `true`. With `claude_review` false the
   gate is the review: `startReview` starts the gate (at level `full`, `gate_level` reasons `no
   Claude review`), its prompt says it is the only reviewer, its fix verdict is the next Fix section
   (`SF_GATE_MAX_ROUNDS` does not apply; `SF_MAX_ITERATIONS` does), its clean verdict goes to Clean

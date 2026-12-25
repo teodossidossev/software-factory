@@ -5,7 +5,7 @@
 // replaces the bytes a failed claim left; the tests slot stays without a test command, the e2e
 // step only with an e2e command; an overlay saved by the dashboard's editor is what the next manual
 // and queued claims freeze; the frozen reviewer flags match the classic engine's choice at the
-// claim; where the workspace requires plan approval, every new claim (manual, queued, canary,
+// claim, on the workflow engine also from the settings files' claude_review; where the workspace requires plan approval, every new claim (manual, queued, canary,
 // Restart with or without kept files) needs the approval of the exact text it read, and an edit after
 // it reaches none of the first copies; a Task's design claim is admitted, approved, frozen and published at every claim,
 // and its Implement and Fix launches mount the pinned prototype (the section at the end). Those tests run a real Execution in this process (the fake Claude Code as the
@@ -571,6 +571,70 @@ test('classic reviewer invocations match the frozen flags: the reviewers that ra
   assert.deepEqual(await reviewRounds('wf-rounds-off', { SF_REVIEW: 'off', SF_GATE: 'off' }, [['V-6', 'review: claude']]), {
     'V-6': [[], false, false, [], ['review']],
   });
+});
+
+// What a real Start of the ticket decided about its Claude review: claude_review of job.json, the
+// review_setup events, the frozen enabled of the Claude review and the section the snapshot holds.
+async function reviewSetup(world: World, ticket: string, ...lines: string[]): Promise<unknown[]> {
+  await putTask(world, ticket, ...lines);
+  await world.execution.start('app', ticket);
+  const job = (await world.jobs.read('app', ticket))!;
+  const events = (await eventLines(world, ticket)).filter(({ type }) => type === 'review_setup') as Array<{ claude_review?: unknown; reason?: unknown }>;
+  const { workflow } = (await readSnapshot(world, ticket)).payload;
+  return [job.claude_review, events.map((event) => [event.claude_review, event.reason]), stepsOf(workflow.flow).find(({ id }) => id === 'claude_review')!.enabled, workflow.reviews];
+}
+
+test('real starts on the workflow engine go by the settings files\' claude_review over SF_CLAUDE_REVIEW and under the Task\'s key, in job.json, the event and the snapshot alike; a changed file reaches only the jobs started after it', TIMEOUT, async () => {
+  const gate = { on: true as const, codexPath: fakeCodex };
+  const says = (word: string): [string, boolean, string] => [word, word === 'always', `the job's workflow says claude_review: ${word}`];
+  for (const [setting, word, other] of [['ticket', 'always', 'ticket'], ['always', 'ticket', 'always']] as const) {
+    const w = await world(`wf-file-${word}`, {}, { review: true, gate, claudeReview: setting });
+    try {
+      await workflowWorkspace(w);
+      await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+      const save = (name: string, base: string, value: string): Promise<void> => writeFile(join(w.env.config, 'workflows', `${name}.yaml`), `schema_version: 1\nextends: ${base}\nreviews:\n  claude_review: ${value}\n`);
+      await save('_shared', 'classic', word);
+      const [, runs, reason] = says(word);
+      const first = [runs, [[runs, reason]], runs, { claude_review: word }];
+      assert.deepEqual(await reviewSetup(w, 'F-1'), first);
+      // The Task's key, against the file's word.
+      const [key, asked] = word === 'always' ? ['codex', false] : ['claude', true];
+      assert.deepEqual(await reviewSetup(w, 'F-2', `review: ${key}`), [asked, [[asked, `the Task file says review: ${key}`]], asked, { claude_review: word }]);
+      // The workspace's own file over the shared one, for the next job alone.
+      await save('app', 'shared', other);
+      const [, next, why] = says(other);
+      assert.deepEqual(await reviewSetup(w, 'F-3'), [next, [[next, why]], next, { claude_review: other }]);
+      await w.execution.pause('app', 'F-1');
+      await w.execution.resumePaused('app', 'F-1');
+      assert.equal((await w.jobs.read('app', 'F-1'))!.claude_review, first[0]);
+      assert.equal((await eventLines(w, 'F-1')).filter(({ type }) => type === 'review_setup').length, 1);
+    } finally {
+      await shutdown(w);
+    }
+  }
+});
+
+test('the settings files\' claude_review with SF_REVIEW=off is the job\'s answer, both frozen reviews off; the classic engine goes by SF_CLAUDE_REVIEW although its snapshot holds the section', TIMEOUT, async () => {
+  const gate = { on: true as const, codexPath: fakeCodex };
+  for (const [name, settings, engine, expected] of [
+    ['wf-file-review-off', { review: false, gate, claudeReview: 'ticket' }, 'workflow', [true, [[true, 'the job\'s workflow says claude_review: always']], false]],
+    ['wf-file-classic-ticket', { review: true, gate, claudeReview: 'ticket' }, 'classic', [false, [[false, 'SF_CLAUDE_REVIEW=ticket']], false]],
+    ['wf-file-classic-always', { review: true, gate, claudeReview: 'always' }, 'classic', [true, [[true, 'SF_CLAUDE_REVIEW=always']], true]],
+  ] as const) {
+    const w = await world(name, {}, settings);
+    try {
+      if (engine === 'workflow') {
+        await workflowWorkspace(w);
+      }
+      const word = settings.claudeReview === 'ticket' ? 'always' : 'ticket';
+      await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+      await writeFile(join(w.env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nreviews: {claude_review: ${word}}\n`);
+      assert.deepEqual(await reviewSetup(w, 'F-4'), [...expected, { claude_review: word }], name);
+      assert.equal((await w.jobs.read('app', 'F-4'))!.engine ?? 'classic', engine);
+    } finally {
+      await shutdown(w);
+    }
+  }
 });
 
 // ---------- Skill selection at the claim (ADR 0006, Part 4B) ----------

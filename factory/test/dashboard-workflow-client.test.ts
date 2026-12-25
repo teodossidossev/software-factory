@@ -1073,6 +1073,53 @@ test('workflow client: #workflow/_shared and #workflow?ws=_shared open the page 
   }
 });
 
+test('workflow client: #workflow/<workspace>:<step> opens Steps with that step\'s details in that workspace and takes the address with ws in the same history entry, beside the remembered one; a workspace not registered is dropped with its step, which opens nowhere; plan before the colon stays the planning\'s', async () => {
+  const template = await classic('app');
+  for (const [hash, entry, title] of [
+    ['#workflow/app:fix', 'app', 'Fix'], ['#workflow/app:plan:task_check', 'app', 'Plan check'], ['#workflow/app:plan:fix', 'app', 'Where you act'], ['#workflow/web:implement', 'web', 'Implement'], ['#workflow/app:unknown', 'app', 'Where you act'],
+    ['#workflow/2nd-app:implement', '2nd-app', 'Implement'], ['#workflow/plan-b:implement', 'plan-b', 'Implement'], ['#workflow/implement:implement', 'implement', 'Implement'],
+  ] as const) {
+    const stored = new Map([['sf-workflow-workspace', 'web']]);
+    const { page, entries } = await openWithHistory(hash, { localStorage: storageOf(stored) });
+    reads(page)[0]!.respond(200, answer({ ...template, workspace: entry }));
+    await page.flush();
+    assert.deepEqual([reads(page).map((request) => request.path), entries(), detailsTitle(page), viewShown(page), stored.get('sf-workflow-workspace')], [[`api/workflows?workspace=${entry}`], [`> #workflow?ws=${entry}`], title, 'steps', 'web'], hash);
+  }
+  // From the page in its YAML view, another entry shown: a followed link turns it to the step.
+  const turned = await openWithHistory('#workflow?ws=web&view=yaml', { localStorage: storageOf(new Map()) });
+  await answerEntry(turned.page);
+  turned.page.location.hash = '#workflow/app:fix';
+  turned.page.window.dispatch('hashchange');
+  await turned.page.flush();
+  assert.deepEqual([await answerEntry(turned.page), detailsTitle(turned.page), viewShown(turned.page), turned.page.location.hash], ['api/workflows?workspace=app', 'Fix', 'steps', '#workflow?ws=app']);
+
+  // Not registered: the remembered workspace, else the default, with nothing selected, now and at the next read.
+  for (const [remembered, paths, entry] of [['web', ['?workspace=gone', '?workspace=web'], '#workflow?ws=web'], [null, ['?workspace=gone', ''], '#workflow']] as const) {
+    const stored = new Map(remembered === null ? [] : [['sf-workflow-workspace', remembered]]);
+    const { page, entries } = await openWithHistory('#workflow/gone:implement', { localStorage: storageOf(stored) });
+    reads(page)[0]!.respond(404, '');
+    await page.flush();
+    await answerEntry(page);
+    assert.deepEqual([reads(page).map((request) => request.path), entries(), detailsTitle(page)], [paths.map((query) => `api/workflows${query}`), [`> ${entry}`], 'Where you act']);
+    await pickEntry(page, 'app');
+    await answerEntry(page);
+    assert.equal(detailsTitle(page), 'Where you act');
+  }
+  // A remembered workspace that is gone keeps the step of an address without one.
+  const page = await openPage('#workflow/fix', { localStorage: storageOf(new Map([['sf-workflow-workspace', 'gone']])) });
+  reads(page)[0]!.respond(404, '');
+  await page.flush();
+  await answerEntry(page);
+  assert.equal(detailsTitle(page), 'Fix');
+
+  // plan is the planning's word there, also where a workspace has that name.
+  const planning = await openPage('#workflow/plan:task_check', { localStorage: storageOf(new Map([['sf-workflow-workspace', 'web']])) });
+  assert.deepEqual(reads(planning).map((request) => request.path), ['api/workflows?workspace=web']);
+  for (const hash of ['#workflow/plan:plan:task_check', '#workflow/app:', '#workflow/App:fix', '#workflow/-app:fix', '#workflow/app:Fix', '#workflow/app:fix:fix']) {
+    assert.deepEqual(reads(await openPage(hash)).map((request) => request.path), [], hash);
+  }
+});
+
 // What the server answers for the entry a read of api/workflows names, the default app's without one.
 async function answerEntry(page: Page): Promise<string> {
   const { path } = reads(page).at(-1)!;

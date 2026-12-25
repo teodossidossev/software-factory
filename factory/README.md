@@ -52,8 +52,7 @@ bin/sf start <workspace> <ticket> [--workflow-canary]  # start the job in a work
 bin/sf workflow engine <workspace> [--canary <ticket>]...   # the workspace's engine, its revision, each ticket's run as a canary and, for 2 or 3 that can switch, their inspection_sha256 (section Workflow engine switch); read-only, no sf serve needed
 bin/sf workflow engine <workspace> workflow --yes --inspection-sha256 <sha256> --canary <ticket>@<created_at>...   # switch new claims to the workflow engine on the 2 or 3 canaries the preview showed, with the digest it printed; needs sf serve
 bin/sf workflow engine <workspace> classic   # roll back at once; runs without sf serve too
-bin/sf skills                     # the installed skills and which are on for the coordinator (section The agents' skills); needs sf serve
-bin/sf skills set coordinator <skill> on|off  # switch an installed skill on or off for the coordinator's Claude Code session; an agent's skills are chosen in the workflow files; needs sf serve
+bin/sf skills                     # the installed skills, the steps of each workspace that use each and which are on for the coordinator (section The agents' skills); an agent's skills are chosen in the workflow files; needs sf serve
 bin/sf coordinator                # the coordinator's state (section Coordinator state; the Home reads it to tell whether the coordinator is connected): status, open questions with their ids, the chat's link; needs sf serve
 bin/sf coordinator status [text...] [--clear]  # what the coordinator does now (at most 2,000 characters, too_long beyond), with the time: several lines in one quoted argument, "- " lines a list; -- before a text that starts with "-"; --clear removes it; needs sf serve
 bin/sf coordinator ask <text...>  # a question that waits for the user's answer (at most 1,000 characters, 10 open: too_many_questions); prints its id, q1, q2, ...; needs sf serve
@@ -820,7 +819,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_REVIEW_EFFORT` | `high` | Reasoning effort of the Claude sessions that judge a job's code: the Claude review, the simplification pass, the last review and the Claude Task check, passed as the `effort` option of `query()`. One of `low`, `medium`, `high`, `xhigh`, `max`; unset or empty gives `high`, any other value stops the factory at start. The Implementer keeps the user's `effortLevel`, unless the workflow file sets an effort for the step (`implement`, `fix`, `mr_text`). |
 | `SF_REVIEW_MAX_TURNS` | `60` | `maxTurns` of the Claude review. |
 | `SF_REVIEW_SKILL` | `code-review/SKILL.md` of the skills snapshot's folder the job pinned at its start (`<state dir>/skills.d/<id>/`), for a reviewer whose step lists `code-review` | The code-review skill whose method both reviewers follow (the `<review_method>` block of the Claude review's and the Codex gate's prompt, section Jobs); set, it wins over the steps' lists; empty sends none. Read at each review; a missing or unreadable file sends none, and the record says `review_method: "none"`. |
-| `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Skills page's Coordinator column and `sf skills set coordinator` switch through its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read and change. |
+| `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Coordinator column of Settings' Skills section and of `sf skills` shows, read from its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read. |
 | `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch`, `sf update` and `sf workflow engine` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `auth.env`, which every `sf` command reads. |
 | `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies a job's listed skills from into its skills snapshot, and reads the skills listed for the plan check, the plan revision and the planner from (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
@@ -3664,55 +3663,53 @@ skill"). It stands in no list, and the snapshot does not hold it.
 - **`sf skills`** lists the installed skills (those the lock file lists whose folder has a
   `SKILL.md`): name, source (the lock file's `source`), updated (`updatedAt`, its date), the
   `coordinator` column (below) and the description of the `SKILL.md`
-  front matter, then a `coordinator:` line naming its settings file (or why there is no
-  column). `sf skills set coordinator <skill> on|off` switches a skill for the coordinator. Any other
-  role is refused (`unknown_role`: `Only coordinator is switched here: an agent's skills are chosen in
-  the workflow files (workflows/<workspace>.yaml, or workflows/_shared.yaml for all workspaces).`), and
-  so is a skill that is not installed (`skill_not_installed`). Both go through `sf serve`.
+  front matter. Under the table a `used:` line for each skill in use, with its steps and their
+  workspaces, a `missing:` line for each listed skill that is not installed, an `unread:` line for
+  each workspace whose workflow cannot be loaded, a `coordinator:` line naming its settings file (or
+  why there is no column), and where a list is changed. It goes through `sf serve` and changes nothing.
+- **Where a skill is used** (`src/skill-uses.ts`): the lists in force of every registered workspace,
+  from the Workflow page's own read of the saved files. A job's step counts unless it is off; at the
+  plan check the list of each agent that checks, also while the automatic checks are off; the plan
+  revision's list where a revision runs; the planner session's, and ChatGPT's where it differs. The
+  settings that hold a path (`last_review_skill`, `SF_PLAN_SKILL`, `SF_REVIEW_SKILL`) do not count.
 - **The coordinator** (`src/coordinator-skills.ts`) is the Claude Code session the user runs in the
   checkout of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by default; not
   registered: no column, `no_coordinator_workspace`). It is no agent of a job: the workflow, the
   snapshot and the prompts know nothing of it. Its choice is Claude Code's own per-project switch,
   `skillOverrides` in `<checkout>/.claude/settings.local.json` (`{ <skill>: "on" | "off" |
   "name-only" | "user-invocable-only" }`, absent is on), read on every view, so a change made with
-  `/skills` in Claude Code shows on the next read. The `coordinator` column prints `on`, `-` or the
-  other value. `sf skills set coordinator <skill> on|off` removes the skill's entry or sets it to
-  `"off"`; `PUT api/skills/roles/coordinator` takes the skills that are on and changes only those
-  whose state differs (in the list and not on: entry removed; not in it and on: `"off"`; not in it
-  and `name-only` / `user-invocable-only`: left). A change reads the file (missing: `{}`), changes
-  only those entries (removing an empty `skillOverrides`), keeps every other key in value and
-  order, and writes it atomically, 2-space indented, with its mode (new: 0600, a new `.claude`
-  0700); nothing to change writes nothing. Refused, the file untouched: a file that is not a JSON
-  object or whose `skillOverrides` is not one (`coordinator_settings_unreadable`), a `.claude` or
-  settings file that is a symlink or a `.claude` that is not the checkout's own
-  (`coordinator_settings_unsafe`; the file is read and replaced only through one handle on
-  `.claude`, opened without following a link, as `/proc/self/fd/<fd>`, so a `.claude` swapped
-  meanwhile cannot redirect the write), a name not installed (`skill_not_installed`); a file the system will not let it read or write is
-  `coordinator_settings_unreadable` / `coordinator_settings_unwritable` with the error's code (the
-  column's error in a read, never a failed view). Messages name the file relative to the checkout,
-  never by its path. Entries of other names (plugin skills) are kept and
-  not shown. It applies to the next Claude Code session there, or after `/skills`.
+  `/skills` in Claude Code shows on the next read. The factory only reads the file; that menu changes
+  it. The `coordinator` column prints `on`, `-` or the other value. Not read, with the reason in the
+  column's place and never a failed view: a file that is not a JSON
+  object or whose `skillOverrides` is not one, or that the system will not let it read
+  (`coordinator_settings_unreadable`), a `.claude` or
+  settings file that is a symlink or no folder or file, or a `.claude` that is not the checkout's own
+  (`coordinator_settings_unsafe`; the file is read only through one handle on
+  `.claude`, opened without following a link, as `/proc/self/fd/<fd>`). Messages name the file
+  relative to the checkout, never by its path. Entries of other names (plugin skills) are not shown.
 - **The API** (for the dashboard, behind its token and Origin check as every route): `GET
-  api/skills` answers what `sf skills` shows, `{ skills: [{ name, source, updated, description }],
-  coordinator: { workspace, skills: { <name>: "on" |
-  "off" | "name-only" | "user-invocable-only" } } }` (or `coordinator: { error: { code, message }
-  }`; never the checkout's path); `GET api/skills/<name>` answers `{ name, text,
+  api/skills` answers what `sf skills` shows, `{ skills: [{ name, source, updated, description,
+  used_by }], missing: [{ name, used_by }], unread: [<workspace>], coordinator: { workspace, skills:
+  { <name>: "on" | "off" | "name-only" | "user-invocable-only" } } }` (or `coordinator: { error: {
+  code, message } }`), without an absolute path: `source` is null for a skill installed from a local
+  folder, whose path only `sf skills` prints. `used_by` is `[{ places: [{ step, label, agent }], workspaces,
+  all }]`, an entry for the places that the same workspaces have: `step` is the step's key on the
+  Workflow page (`plan:<id>` for a place of the planning), `label` a planning stage's name, `agent`
+  (`claude`, `codex`, `chatgpt`) whose list it is where a place has more than one, `all` that the
+  entry has every registered workspace of several. A registry that cannot be read is the answer's
+  error, as at `api/workflows`. `GET api/skills/<name>` answers `{ name, text,
   truncated }`, the skill's `SKILL.md` from the source folder, at most 256 KiB (cut at a character's
   start, `truncated` then true), and refuses (400 `skill_not_installed`) a name that is not an
-  installed skill's folder name, a path (`/`, `..`) included, before anything is read; `PUT
-  api/skills/roles/coordinator` with `{ "skills": [...] }` (strict), the skills that are on (above),
-  checks each as `sf skills set` does and answers `{ ok: true, result: <the GET api/skills data> }`;
-  any other role there is 400 `unknown_role`.
-  The Skills section of Settings (section Dashboard, Skills) uses these three routes and no other.
+  installed skill's folder name, a path (`/`, `..`) included, before anything is read.
+  The Skills section of Settings (section Dashboard, Skills) uses these two routes and no other.
 - **The source**: `~/.agents/skills/<name>` (where the `skills` tool installs them; links
   followed) and its lock file `~/.agents/.skill-lock.json` (`skills.<name>.skillFolderHash`; a skill
   installed from a local folder has none there, and the sha256 of its files' paths and contents stands
   in for it; files that cannot be read, or a folder that links to one it is in, give none, and the skill
   is missing).
   `SF_SKILLS_DIR` names another folder; the lock file is then `.skill-lock.json` next to it. The
-  factory only reads it, and never writes into `~/.agents`, `~/.claude` or a workspace's checkout,
-  with one exception: the `skillOverrides` key of the coordinator checkout's
-  `.claude/settings.local.json` (above).
+  factory only reads it, and for skills writes nothing into `~/.agents`, `~/.claude` or a workspace's
+  checkout.
 - **The snapshot**: `<state dir>/skills` is a link to one folder of `<state dir>/skills.d/`, each a
   full set: the folder of every skill a step of the starting job lists (any other
   skill is left out of a new folder), copied verbatim, and `versions.json` (`{ <name>:
@@ -6642,7 +6639,7 @@ naming the type, when a type of `web/types.d.ts` has neither.
   headings, the switch, the model's `{text, en}`) and the schedule line with its Edit.
 - `setup.js`: the drawer and the setup (workspaces, new ticket, the archived Task with Restore and
   Delete…, ticket actions and their confirmations).
-- `skills.js`: the Skills section of Settings (the installed skills, with the coordinator's switched by a click).
+- `skills.js`: the Skills section of Settings (the installed skills, with the steps that use each and the coordinator's state).
 - `health.js`: the top bar's health dot and its details with the checks.
 - `main.js`: the stream, the job selected, the page's start and loading; it loads last.
 
@@ -7053,31 +7050,29 @@ used.
 
 ### Skills
 
-The Skills section of Settings (`#settings/skills`; the old `#skills` leads there) shows the installed skills and switches the
-coordinator's by clicks (section The agents' skills); it works on the local and the remote dashboard
-alike. An agent's skills are not switched here: the sentence under the title says that a step's skills
+The Skills section of Settings (`#settings/skills`; the old `#skills` leads there) shows the installed skills and the
+steps that use each (section The agents' skills); it works on the local and the remote dashboard
+alike. No skill is switched here: the sentence under the title says that a step's skills
 are chosen in the workflow's YAML and shown on the Workflow page, with a link to it. The section reads
 `GET api/skills` on open and on Refresh (never on a timer) and uses no route
-outside `api/skills`. Nothing is installed from it (`npx skills add` in a terminal does).
+outside `api/skills`. Nothing is installed from it (`npx skills add` in a terminal does). Settings'
+index has the count of the skills in use.
 
 - **The table**: one row per installed skill, by name: the name (a link to its `SKILL.md`), the
   first line of its description (the whole on hover), its source and updated date in muted text;
-  then one checkbox column, Coordinator ("Claude Code in your terminal"), its head with the count of
-  the skills that are on. A `name-only` or
-  `user-invocable-only` skill is an indeterminate box with the value in its title; a column the
-  factory could not read (no coordinator workspace, an unreadable or unsafe file) has no boxes and
-  the reason in its head's title and below the table. Below the table, the line "The coordinator's
-  choice is Claude Code's skillOverrides in the <workspace> checkout's .claude/settings.local.json;
-  it applies to the next Claude Code session there (or after /skills)." Each box is labelled
-  "<skill> for Coordinator" for screen readers. Above the table a filter (by name or description). The table scrolls sideways in its own box.
-- **Switching**: a click sends `PUT api/skills/roles/coordinator` with the skills that are then on, at
-  once; there is no Save button. A click on an on box takes the skill out, on an off or indeterminate
-  box adds it; the other indeterminate skills are not in the list and stay as they are. While it is sent every box is
-  disabled (one switch at a time, so no two answers race) and the boxes show the list sent.
-  The answer, the list the server stored, is shown, and a read of `api/skills` under way when it
-  arrives is dropped. A refusal or a network error puts the box back,
-  shows "<skill> for Coordinator was not switched on|off: <message>" next to the table and reads `GET
-  api/skills` again, so a box never shows a state the server did not store.
+  then **Used by**, a line for the steps that the same workspaces have ("Implement, Fix · all
+  workspaces"), or "Not in use"; then **Coordinator**, the skill's state in the coordinator's Claude
+  Code: `on`, `off`, `name-only` or `user-invocable-only`. Where that state could not be read (no
+  coordinator workspace, an unreadable or unsafe file) the column is left out and the line below the
+  table gives the reason. The table scrolls sideways in its own box.
+- **A step's name** is a link to `#workflow/<workspace>:<step>`, the step's details in that
+  workspace's workflow: the workspace last chosen on the Workflow page if the line has it, else the
+  line's first. For screen readers the link names the workspace. Where that workspace is
+  called `plan`, the steps have no link, because `#workflow/plan:<id>` is the address of a planning stage.
+- **Around the table**: above it the workspaces whose workflow cannot be loaded, which are not
+  counted, the filter by name or description, and All, In use and Not in use with their counts of all
+  the installed skills. Below it how a list is changed, the coordinator's line, and the skills that a
+  list in force names and that are not installed, with their steps.
 - **Reading a skill**: a click on a skill's name opens its `SKILL.md` (`GET api/skills/<name>`) in
   a side panel as plain text (set as text, never parsed as HTML, `white-space: pre-wrap`), with a
   note when the file was cut at 256 KiB; Close or Esc closes it, the focus back on the name. The

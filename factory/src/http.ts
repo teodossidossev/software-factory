@@ -75,8 +75,8 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   // A decision batch's answer whose proposals changed, or whose selector the job's run no longer holds.
   decision_batch_stale: 409,
   invalid_content: 400, invalid_ticket: 400, invalid_name: 400, workspace_invalid: 400,
-  // The agent roles' skills (src/skill-roles.ts): no such role, or a skill that is not installed.
-  unknown_role: 400, skill_not_installed: 400,
+  // The text of a skill that is not installed (src/skills.ts skillText).
+  skill_not_installed: 400,
   // A job from review comments: no comment ticked and no instructions, or a thread the host does not list.
   invalid_request: 400,
   // The merge request: the host's refusals and the actions being off are conflicts; a host

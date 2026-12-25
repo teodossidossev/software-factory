@@ -7,11 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { skillsMethod } from '../src/last-review.js';
-import { saveRegistry } from '../src/registry.js';
 import { rolesOf } from '../src/skill-roles.js';
 import {
-  implementerSkills, jobSkills, lastReviewSkills, MAX_SKILL_BLOCKS_BYTES, MAX_SKILL_TEXT_BYTES, recordSkills, setRoleSkills, skillBlocks, skillMembers, type SkillsEvent, skillsForClients, skillsLines, skillsSnapshot,
-  skillsSource, skillsText, skillsView, skillText, stepLists, switchSkill, syncSkills, turnSkills, turnStep,
+  implementerSkills, installedSkills, jobSkills, lastReviewSkills, MAX_SKILL_BLOCKS_BYTES, MAX_SKILL_TEXT_BYTES, recordSkills, skillBlocks, skillMembers, type SkillsEvent, skillsSnapshot,
+  skillsSource, skillsText, skillText, stepLists, syncSkills, turnSkills, turnStep,
 } from '../src/skills.js';
 
 // A job's lists of its steps, and the skills they name together: what its snapshot holds. The roles'
@@ -33,8 +32,7 @@ async function fixture(name: string): Promise<{ root: string; source: string; st
   }
   const lock = (hashes: Record<string, string>) => writeFile(join(root, 'agents', '.skill-lock.json'), JSON.stringify({ version: 3, skills: Object.fromEntries(Object.entries(hashes).map(([skill, hash]) => [skill, { skillFolderHash: hash, source: 'x' }])) }));
   await lock(Object.fromEntries(AGENT_SKILLS.map((skill) => [skill, `${skill}-1`])));
-  // SF_CONFIG_DIR: the coordinator's column reads a registry, this temp one (none: no coordinator workspace).
-  return { root, source, state: join(root, 'state'), env: { HOME: join(root, 'home'), SF_SKILLS_DIR: source, SF_CONFIG_DIR: join(root, 'config') }, lock };
+  return { root, source, state: join(root, 'state'), env: { HOME: join(root, 'home'), SF_SKILLS_DIR: source }, lock };
 }
 
 const snapshotFile = (state: string, ...path: string[]): Promise<string> => readFile(join(skillsSnapshot(state), ...path), 'utf8');
@@ -674,55 +672,15 @@ test('a skill installed without a version (a local folder: no hash in the lock f
   assert.equal(await snapshotFile(state, 'local', 'docs', 'more.md'), 'More of it.\n');
 });
 
-test('sf skills: the installed skills with source, updated and description; set and the PUT\'s list refuse every role but coordinator, and nothing is written', async () => {
-  const fixed = await fixture('view');
+test('the installed skills by name with source, updated and description, each null where the lock file or SKILL.md has none', async () => {
+  const fixed = await fixture('installed');
   await withMore(fixed);
-  const { state, env } = fixed;
-  const view = await skillsView(state, env);
-  assert.deepEqual(Object.keys(view).sort(), ['coordinator', 'skills']);
-  assert.deepEqual(view.skills.map((skill) => skill.name), ['code-review', 'extra', 'grilling', 'implement', 'prototype', 'tdd', 'unused']);
-  assert.deepEqual(view.skills.find((skill) => skill.name === 'extra'), { name: 'extra', source: 'owner/extra', updated: '2026-11-10T08:00:00.000Z', description: 'The extra skill' });
-  const lines = skillsLines(view);
-  assert.match(lines[0]!, /^skill +source +updated +description$/);
-  assert.match(lines.find((line) => line.startsWith('extra'))!, /^extra +owner\/extra +2026-11-10 +The extra skill$/);
-  // No updatedAt and no description: a dash, and nothing.
-  assert.match(lines.find((line) => line.startsWith('code-review'))!, /^code-review +x +-$/);
-  // No coordinator workspace: no column, one line saying why.
-  assert.equal(lines.at(-1), 'coordinator: No coordinator workspace (SF_COORDINATOR_WORKSPACE): "software-factory" is not registered.');
-  assert.equal(lines.length, view.skills.length + 2);
-  const refused = { code: 'unknown_role', message: 'Only coordinator is switched here: an agent\'s skills are chosen in the workflow files (workflows/<workspace>.yaml, or workflows/_shared.yaml for all workspaces).' };
-  for (const role of ['implementer', 'claude_review', 'codex_gate', 'task_check', 'planner', 'reviewer', '']) {
-    await assert.rejects(switchSkill(state, role, 'tdd', true, env), refused, role);
-    await assert.rejects(setRoleSkills(state, role, ['tdd'], env), refused, role);
-  }
-  await assert.rejects(stat(state), { code: 'ENOENT' });
-});
-
-test('sf skills: the coordinator\'s column (on, -, the override), its settings file; sf skills set coordinator changes that key only', async () => {
-  const fixed = await fixture('coordinator');
-  const { root, state, env } = fixed;
-  await mkdir(state, { recursive: true });
-  const repo = join(await realpath(root), 'repo');
-  await mkdir(join(repo, '.claude'), { recursive: true });
-  execFileSync('git', ['init', '-q', repo]);
-  await saveRegistry({ workspaces: { 'software-factory': { read_checkout: repo } } }, env.SF_CONFIG_DIR);
-  const settings = join(repo, '.claude', 'settings.local.json');
-  await writeFile(settings, JSON.stringify({ env: { A: '1' }, skillOverrides: { grilling: 'name-only' } }));
-  const lines = skillsLines(await skillsView(state, env));
-  assert.match(lines[0]!, /^skill +source +updated +coordinator +description$/);
-  assert.match(lines.find((line) => line.startsWith('grilling'))!, /^grilling +x +- +name-only$/);
-  assert.match(lines.find((line) => line.startsWith('tdd'))!, /^tdd +x +- +on$/);
-  assert.equal(lines.at(-1), `coordinator: Claude Code's skillOverrides in ${settings}; it applies to the next Claude Code session there (or after /skills).`);
-  const view = await switchSkill(state, 'coordinator', 'tdd', false, env);
-  assert.deepEqual(view.coordinator, { workspace: 'software-factory', checkout: repo, settings, skills: { 'code-review': 'on', grilling: 'name-only', implement: 'on', prototype: 'on', tdd: 'off' } });
-  assert.match(skillsLines(view).find((line) => line.startsWith('tdd'))!, /^tdd +x +- +-$/);
-  assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { env: { A: '1' }, skillOverrides: { grilling: 'name-only', tdd: 'off' } });
-  // The list form (PUT): grilling stays name-only; tdd on again.
-  assert.deepEqual(((await setRoleSkills(state, 'coordinator', ['tdd', 'implement', 'code-review', 'prototype'], env)).coordinator as { skills: unknown }).skills, { 'code-review': 'on', grilling: 'name-only', implement: 'on', prototype: 'on', tdd: 'on' });
-  assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { env: { A: '1' }, skillOverrides: { grilling: 'name-only' } });
-  await assert.rejects(switchSkill(state, 'coordinator', 'nope', true, env), { code: 'skill_not_installed' });
-  // The dashboard's form: no absolute path.
-  assert.deepEqual(skillsForClients(view).coordinator, { workspace: 'software-factory', skills: { 'code-review': 'on', grilling: 'name-only', implement: 'on', prototype: 'on', tdd: 'off' } });
+  const skills = await installedSkills(fixed.env);
+  assert.deepEqual(skills.map((skill) => skill.name), ['code-review', 'extra', 'grilling', 'implement', 'prototype', 'tdd', 'unused']);
+  assert.deepEqual(skills.slice(0, 2), [
+    { name: 'code-review', source: 'x', updated: null, description: null },
+    { name: 'extra', source: 'owner/extra', updated: '2026-11-10T08:00:00.000Z', description: 'The extra skill' },
+  ]);
 });
 
 test('a skill\'s SKILL.md for the API: an installed skill\'s text; a path, .. or a name not installed is refused before anything is read', async () => {

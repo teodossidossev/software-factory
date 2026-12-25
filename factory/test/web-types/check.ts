@@ -27,6 +27,7 @@ import type * as WorkflowSchema from '../../src/workflow-schema.js';
 import type * as JobStream from '../../src/job-stream.js';
 import type * as Prototypes from '../../src/prototypes.js';
 import type * as ReadyToTest from '../../src/ready-to-test.js';
+import type * as SkillUses from '../../src/skill-uses.js';
 import type * as Skills from '../../src/skills.js';
 import type * as Stats from '../../src/stats.js';
 import type * as TicketHistory from '../../src/ticket-history.js';
@@ -341,7 +342,9 @@ export interface Checks {
   HealthStatus: Same<HealthStatus, ReturnType<Dashboard.DashboardHealth['list']>[number]['status']>;
   HealthCheck: Copy<HealthCheck, ReturnType<Dashboard.DashboardHealth['list']>[number]>;
   SkillRow: Copy<SkillRow, Skills.InstalledSkill>;
-  SkillsPayload: Copy<SkillsPayload, ReturnType<typeof Skills.skillsForClients>>;
+  SkillPlace: Copy<SkillPlace, SkillUses.SkillPlace>;
+  SkillUse: Copy<SkillUse, SkillUses.SkillUse>;
+  SkillsPayload: Copy<SkillsPayload, ReturnType<typeof SkillUses.skillsForClients>>;
   CoordinatorOverride: Same<CoordinatorOverride, CoordinatorSkills.SkillOverride>;
   CoordinatorColumn: Copy<CoordinatorColumn, CoordinatorSkills.CoordinatorColumn>;
   SkillText: Copy<SkillText, Awaited<ReturnType<typeof Skills.skillText>>>;

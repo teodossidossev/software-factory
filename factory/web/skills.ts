@@ -1,39 +1,37 @@
 // skills.js, the dashboard's script after setup.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
 // web/skills.ts into dist/web/: the Skills section of Settings (#settings/skills, settings.js), its
-// filter by name or description and its Refresh (settings.js binds it). One row per installed skill
-// (GET api/skills) with one checkbox, the coordinator's, the Claude Code session in the factory's own
-// checkout: its list is the skills that are on in Claude Code's skillOverrides there. A click sends the
-// new list at once (PUT api/skills/roles/coordinator), every box disabled while it is sent; a refusal
-// or a network error puts the box back, shows the message next to the table and reads the list
-// again. A name-only or user-invocable-only skill is an indeterminate box with the value in its title,
-// which a click sets on; a column the server could not read has the reason in its head's title and no
-// boxes. The agents' skills are chosen in the workflow's YAML, by step, and shown on the Workflow page
-// alone. A skill's name opens its SKILL.md (GET api/skills/<name>) in a side
-// panel as plain text, never as HTML. A classic script, loaded in order with defer, sharing the
-// page's globals with the others. This file has no import or export on purpose: the compiler keeps
-// it a script, so its top-level names stay the page's globals.
+// filters and its Refresh (settings.js binds it). It shows and switches nothing. One row per installed
+// skill (GET api/skills): the steps that use it, by workspace, and what the coordinator has, the Claude
+// Code session in the factory's own checkout, whose skills its own /skills menu switches. The agents'
+// skills are chosen in the workflow's YAML, by step, so a step's name leads to the step on the Workflow
+// page. Above the table the workspaces that could not be counted, under it how a list is changed, the
+// coordinator's line and the listed skills that are not installed. A skill's name opens its SKILL.md
+// (GET api/skills/<name>) in a side panel as plain text, never as HTML. A classic script, loaded in
+// order with defer, sharing the page's globals with the others. This file has no import or export on
+// purpose: the compiler keeps it a script, so its top-level names stay the page's globals.
 'use strict';
 
-// The Skills section: the list as last read (or as the last PUT answered), a read's error, the read
-// under way, the filter, the PUT under way (the coordinator's list sent; one at
-// a time, so no two answers race), the message of the last switch that failed, and the side panel:
-// the skill shown, its text or error, the read under way. In page memory only; read when Settings
-// opens and on Refresh, never on a timer.
+type SkUsed = 'all' | 'used' | 'unused';
+
+// The Skills section: the list as last read, a read's error, the read under way, the filter by words and
+// the one by use, and the side panel: the skill shown, its text or error, the read under way. In page
+// memory only; read when Settings opens and on Refresh, never on a timer.
 const sk: {
   data: SkillsPayload | null;
   error: string | null;
   load: number;
   filter: string;
-  sending: string[] | null;
-  message: string | null;
+  used: SkUsed;
   panelSkill: string | null;
   text: SkillText | null;
   textError: string | null;
   textLoad: number;
-} = { data: null, error: null, load: 0, filter: '', sending: null, message: null, panelSkill: null, text: null, textError: null, textLoad: 0 };
+} = { data: null, error: null, load: 0, filter: '', used: 'all', panelSkill: null, text: null, textError: null, textLoad: 0 };
 
-// One read of the list; its answer is applied only when it is the last read and no PUT was
-// answered since it started (a PUT's answer counts as a read: switchSkill).
+type SkSkill = SkillsPayload['skills'][number];
+
+// One read of the list; its answer is applied only when it is the last read. The index of Settings
+// counts the skills in use, also after Settings was left.
 async function loadSkills(): Promise<void> {
   sk.load += 1;
   const load = sk.load;
@@ -50,50 +48,7 @@ async function loadSkills(): Promise<void> {
     }
     sk.error = errorMessage(error);
   }
-  renderSkills();
-}
-
-// The coordinator's stored list: the skills that are on (none when its column could not be read).
-function storedList({ coordinator }: SkillsPayload): string[] {
-  return 'error' in coordinator ? [] : Object.keys(coordinator.skills).filter((name) => coordinator.skills[name] === 'on');
-}
-
-// The list the page shows: the one being sent, else the one stored.
-const shownList = (data: SkillsPayload): string[] => sk.sending ?? storedList(data);
-
-// A skill's coordinator override that is neither on nor off (name-only, user-invocable-only); null otherwise.
-function partialOverride(data: SkillsPayload, name: string): string | null {
-  const value = 'error' in data.coordinator ? undefined : data.coordinator.skills[name];
-  return value === 'name-only' || value === 'user-invocable-only' ? value : null;
-}
-
-// A box clicked: the coordinator's list with the skill added at its end or taken out, sent at once; the
-// boxes show that list and are disabled until the answer. The answer is the list
-// the server stored, and outdates a read under way; a failure puts the box back (the list as it
-// was), shows the message and reads the list again, in case a request that failed on the way had
-// been stored.
-async function switchSkill(name: string, on: boolean): Promise<void> {
-  const data = sk.data;
-  if (data === null || sk.sending !== null) {
-    renderSkills();
-    return;
-  }
-  const list = storedList(data).filter((other) => other !== name);
-  const skills = on ? [...list, name] : list;
-  sk.sending = skills;
-  sk.message = null;
-  renderSkills();
-  try {
-    const stored = await post('api/skills/roles/coordinator', { skills }, 'PUT');
-    sk.load += 1;
-    sk.data = stored as SkillsPayload;
-    sk.error = null;
-    sk.sending = null;
-  } catch (error) {
-    sk.sending = null;
-    sk.message = `${name} for Coordinator was not ${on ? 'switched on' : 'switched off'}: ${errorMessage(error)}`;
-    void loadSkills();
-  }
+  renderSettingsIndex();
   renderSkills();
 }
 
@@ -135,51 +90,111 @@ function closeSkillText(): void {
   [...byId('set-skills-body').querySelectorAll<HTMLElement>('[data-sk-open]')].find((node) => node.dataset.skOpen === name)?.focus();
 }
 
-// Whether a skill passes the filter: its name or description holds the filter's words, any case.
-function skillMatches(skill: SkillRow): boolean {
+// Whether a step of a workspace has the skill in a list that is in force.
+const skillInUse = (skill: SkSkill): boolean => skill.used_by.length > 0;
+
+// Whether a skill passes both filters: its name or description holds the filter's words, any case, and
+// it is in use or not, as chosen.
+function skillShown(skill: SkSkill): boolean {
   const filter = sk.filter.trim().toLowerCase();
-  return filter === '' || skill.name.toLowerCase().includes(filter) || (skill.description ?? '').toLowerCase().includes(filter);
+  return (sk.used === 'all' || skillInUse(skill) === (sk.used === 'used'))
+    && (filter === '' || skill.name.toLowerCase().includes(filter) || (skill.description ?? '').toLowerCase().includes(filter));
 }
 
-// The coordinator's box for a skill, labelled for screen readers; disabled while a list is sent. The
-// box of a skill neither on nor off is indeterminate, the value in its title.
-function skillBox(name: string, data: SkillsPayload): HTMLInputElement {
-  const box = el('input', 'sk-box');
-  box.type = 'checkbox';
-  box.checked = shownList(data).includes(name);
-  const partial = box.checked ? null : partialOverride(data, name);
-  if (partial !== null) {
-    box.indeterminate = true;
-    box.setAttribute('title', `${partial} in Claude Code's skillOverrides; a click switches it on`);
+// The rows that the filters let through, and a line in their place when there is none.
+function filterSkills(data: SkillsPayload, body: HTMLElement): void {
+  const shown = new Set(data.skills.filter(skillShown).map(({ name }) => name));
+  for (const row of body.querySelectorAll<HTMLElement>('[data-sk-row]')) {
+    row.hidden = !shown.has(row.dataset.skRow ?? '');
   }
-  box.disabled = sk.sending !== null;
-  box.setAttribute('aria-label', `${name} for Coordinator`);
-  box.dataset.sk = `box:coordinator:${name}`;
-  box.addEventListener('change', () => void switchSkill(name, box.checked));
-  return box;
+  const none = body.querySelector<HTMLElement>('.sk-none');
+  if (none !== null) {
+    none.hidden = shown.size > 0;
+  }
+}
+
+// The filter by words, and All, In use and Not in use, each with how many of all the skills it holds.
+function skillFilters(data: SkillsPayload, body: HTMLElement): HTMLElement {
+  const filter = el('input', 'sk-filter');
+  filter.type = 'search';
+  filter.value = sk.filter;
+  filter.placeholder = 'Filter by name or description';
+  filter.setAttribute('aria-label', 'Filter the skills');
+  filter.dataset.sk = 'filter';
+  filter.addEventListener('input', () => {
+    sk.filter = filter.value;
+    filterSkills(data, body);
+  });
+  const group = el('div', 'sk-used seg2');
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', 'Skills in use');
+  const used = data.skills.filter(skillInUse).length;
+  const choices: ReadonlyArray<[SkUsed, string, number]> = [['all', 'All', data.skills.length], ['used', 'In use', used], ['unused', 'Not in use', data.skills.length - used]];
+  for (const [value, label, count] of choices) {
+    const choice = button(sk.used === value ? 'on' : '', `${label} `, { sk: `used:${value}` });
+    choice.append(el('span', 'sk-count', String(count)));
+    choice.setAttribute('aria-pressed', String(sk.used === value));
+    choice.addEventListener('click', () => {
+      sk.used = value;
+      renderSkills();
+    });
+    group.append(choice);
+  }
+  const row = el('div', 'sk-filters');
+  row.append(filter, group);
+  return row;
+}
+
+// A step's name as a link to the step in a workspace's workflow, which its accessible name says; key: the
+// link's own, by which it keeps the focus. The steps of a workspace called plan are text: before a colon
+// that word is the address of the planning (routeWorkflowStep in workflow-view.js).
+function skStepLink(text: string, name: string, step: string, workspace: string | undefined, key: string): HTMLElement | string {
+  if (workspace === undefined || workspace === 'plan') {
+    return text;
+  }
+  const link = el('a', 'linkish', text);
+  link.href = `#workflow/${workspace}:${step}`;
+  link.setAttribute('aria-label', `${name}, in the workflow of ${workspace}`);
+  link.dataset.sk = key;
+  return link;
+}
+
+// A place's name as the Workflow page has it, with whose list it is where the place has more than one.
+function skPlaceName({ step, label, agent }: SkillPlace): string {
+  const name = label ?? (Object.hasOwn(WP_COPY, step) ? WP_COPY[step]!.name : wpHuman(step));
+  return agent === null ? name : `${name} (${WP_AGENTS[agent]!.name})`;
+}
+
+// An entry of a skill: its steps, each a link, and their workspaces. A link leads to the workspace last
+// chosen on the Workflow page where the entry has it, else to the entry's first; where that one is
+// called plan, the steps are text (skStepLink), never links to another workspace of the entry.
+function skUse(skill: string, { places, workspaces, all }: SkillUse): Array<HTMLElement | string> {
+  const chosen = wf.chosen ?? store.get(WF_WORKSPACE_KEY);
+  const workspace = workspaces.find((name) => name === chosen) ?? workspaces[0];
+  return [
+    ...places.flatMap((place, index) => {
+      const name = skPlaceName(place);
+      const link = skStepLink(name, name, place.step, workspace, `use:${skill}:${place.step}:${place.agent ?? ''}`);
+      return index === 0 ? [link] : [', ', link];
+    }),
+    ` · ${all ? 'all workspaces' : workspaces.join(', ')}`,
+  ];
 }
 
 // The table: the skill (its name, a link to its SKILL.md; its description's first line, the whole
-// on hover; its source and updated date, muted), then the coordinator's box, its head with the count.
+// on hover; its source and updated date, muted), a line for each entry of its uses, and the
+// coordinator's state, a column that is left out where it could not be read.
 function skillsTable(data: SkillsPayload): HTMLElement {
+  const states = 'error' in data.coordinator ? null : data.coordinator.skills;
   const table = el('table', 'sk-table');
   const headRow = el('tr');
-  const unread = 'error' in data.coordinator ? data.coordinator.error.message : null;
-  const head = el('th', 'sk-role', 'Coordinator');
-  if (unread === null) {
-    head.append(' ', el('span', 'sk-count', String(shownList(data).length)));
-  } else {
-    head.setAttribute('title', unread);
-  }
-  head.append(el('span', 'sk-note', 'Claude Code in your terminal'));
-  headRow.append(el('th', '', 'Skill'), head);
+  headRow.append(el('th', '', 'Skill'), el('th', '', 'Used by'), ...(states === null ? [] : [el('th', 'sk-role', 'Coordinator')]));
   const thead = el('thead');
   thead.append(headRow);
   const tbody = el('tbody');
   for (const skill of data.skills) {
     const row = el('tr');
     row.dataset.skRow = skill.name;
-    row.hidden = !skillMatches(skill);
     const cell = el('td', 'sk-skill');
     const nameButton = button('linkish sk-name', skill.name, { skOpen: skill.name, sk: `open:${skill.name}` });
     nameButton.setAttribute('title', `Read ${skill.name}'s SKILL.md`);
@@ -194,17 +209,44 @@ function skillsTable(data: SkillsPayload): HTMLElement {
     if (meta.length > 0) {
       cell.append(el('div', 'sk-meta muted', meta.join(' · ')));
     }
-    const boxCell = el('td', 'sk-role');
-    if (unread === null) {
-      boxCell.append(skillBox(skill.name, data));
+    const uses = el('td', 'sk-uses');
+    for (const use of skill.used_by) {
+      const line = el('div', 'sk-use');
+      line.append(...skUse(skill.name, use));
+      uses.append(line);
     }
-    row.append(cell, boxCell);
+    if (!skillInUse(skill)) {
+      uses.append(el('span', 'muted', 'Not in use'));
+    }
+    row.append(cell, uses);
+    if (states !== null) {
+      row.append(el('td', 'sk-role', Object.hasOwn(states, skill.name) ? states[skill.name] : 'on'));
+    }
     tbody.append(row);
   }
   table.append(thead, tbody);
   const wrap = el('div', 'sk-scroll');
   wrap.append(table);
   return wrap;
+}
+
+// The workspaces whose workflow could not be loaded, each a link to the Workflow page, which says why.
+function skUnread(names: readonly string[]): HTMLElement {
+  const line = el('p', 'fs13 sk-unread', 'Not counted here: ');
+  names.forEach((name, index) => line.append(index === 0 ? '' : ', ', skStepLink(name, skPlaceName({ step: 'implement', label: null, agent: null }), 'implement', name, `unread:${name}`)));
+  line.append(names.length === 1 ? '. Its workflow has a problem, which the Workflow page shows.' : '. Their workflows have a problem, which the Workflow page shows.');
+  return line;
+}
+
+// The skills that a list in force names and that are not installed, a line for each with its uses.
+function skMissing(missing: SkillsPayload['missing']): HTMLElement[] {
+  const list = el('ul', 'sk-missing');
+  for (const { name, used_by: uses } of missing) {
+    const item = el('li', '', name);
+    uses.forEach((use, index) => item.append(index === 0 ? ' · ' : '; ', ...skUse(name, use)));
+    list.append(item);
+  }
+  return [el('p', 'muted fs13', 'Not installed, so the steps go without them (npx skills add <source> installs one):'), list];
 }
 
 // The side panel: the skill's SKILL.md as text (textContent: never read as HTML), Close and Esc.
@@ -231,13 +273,32 @@ function skillPanel(name: string): HTMLElement {
   return panel;
 }
 
+// The list as read, under the section's own sentence.
+function skillsList(data: SkillsPayload, body: HTMLElement): void {
+  if (data.unread.length > 0) {
+    body.append(skUnread(data.unread));
+  }
+  if (data.skills.length > 0) {
+    body.append(skillFilters(data, body), skillsTable(data), el('p', 'muted fs13 sk-none', 'No skill passes the filter.'),
+      el('p', 'muted fs13', 'To change a step\'s skills, open the step from this table and choose YAML. To change the list that all workspaces share, choose All workspaces there first; a workspace with a list of its own keeps it. '
+        + 'A change counts for the jobs, plan checks and plan revisions that start after it, for ChatGPT at its next request, and for the planner in Claude Code from the next sf planner setup.'));
+    filterSkills(data, body);
+  } else {
+    body.append(el('p', 'muted fs13', 'No skills installed: npx skills add <source> installs one.'));
+  }
+  body.append(el('p', 'muted fs13 sk-coordinator', `Coordinator: ${'error' in data.coordinator ? data.coordinator.error.message
+    : `what Claude Code has on in the ${data.coordinator.workspace} checkout. Change it there with /skills.`}`));
+  if (data.missing.length > 0) {
+    body.append(...skMissing(data.missing));
+  }
+}
+
 // The Skills section of Settings, drawn while Settings shows.
 function renderSkills(): void {
   if (ui.screen !== 'settings') {
     return;
   }
   const page = byId('set-skills-body');
-  const data = sk.data;
   const body = el('div', 'sk-body');
   if (sk.error !== null) {
     const card = el('div', 'card2');
@@ -246,35 +307,10 @@ function renderSkills(): void {
     card.append(el('p', 'err-text fs13', `The skills could not be read (${sk.error}).`), retry);
     body.append(card);
   }
-  if (data === null) {
-    if (sk.error === null) {
-      body.append(el('p', 'muted fs13', 'Loading the skills…'));
-    }
-  } else {
-    const filter = el('input', 'sk-filter');
-    filter.type = 'search';
-    filter.value = sk.filter;
-    filter.placeholder = 'Filter by name or description';
-    filter.setAttribute('aria-label', 'Filter the skills');
-    filter.dataset.sk = 'filter';
-    filter.addEventListener('input', () => {
-      sk.filter = filter.value;
-      for (const row of page.querySelectorAll<HTMLElement>('[data-sk-row]')) {
-        const skill = sk.data?.skills.find((one) => one.name === row.dataset.skRow);
-        row.hidden = skill === undefined || !skillMatches(skill);
-      }
-    });
-    body.append(filter);
-    if (sk.message !== null) {
-      const message = el('p', 'err-text fs13 sk-message', sk.message);
-      message.setAttribute('role', 'alert');
-      body.append(message);
-    }
-    body.append(data.skills.length > 0 ? skillsTable(data) : el('p', 'muted fs13', 'No skills installed: npx skills add <source> installs one.'));
-    const coordinator = data.coordinator;
-    body.append(el('p', 'muted fs13 sk-coordinator', 'error' in coordinator
-      ? `Coordinator (Claude Code): ${coordinator.error.message}`
-      : `The coordinator's choice is Claude Code's skillOverrides in the ${coordinator.workspace} checkout's .claude/settings.local.json; it applies to the next Claude Code session there (or after /skills).`));
+  if (sk.data !== null) {
+    skillsList(sk.data, body);
+  } else if (sk.error === null) {
+    body.append(el('p', 'muted fs13', 'Loading the skills…'));
   }
   // The focus stays on the control it was on.
   const active = document.activeElement;

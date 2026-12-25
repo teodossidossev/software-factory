@@ -64,7 +64,7 @@ test('every command of the CLI is in sf help once, with its usage line; the line
   const lines = help.stdout.split('\n');
   for (const command of CLI_COMMANDS) {
     assert.ok(lines.includes(usageLine(command)), `sf help lacks: ${usageLine(command)}`);
-    // Not counting the lines of a group's command under the same first word (sf skills set under sf skills).
+    // Not counting the lines of a group's command under the same first word (sf vision put under sf vision).
     const longer = CLI_COMMANDS.filter((other) => other.name.startsWith(`${command.name} `));
     assert.equal(lines.filter((line) => line.startsWith(`  sf ${command.name} `) && !longer.some((other) => line.startsWith(`  sf ${other.name} `))).length, 1, command.name);
   }
@@ -279,12 +279,13 @@ test('the CLI\'s lookup: one word or a group\'s two; a group without one of its 
   const serve = { execution: { confirmScreenshots: async (...args: unknown[]) => confirmed.push(args) } } as unknown as Serve;
   await COMMANDS.screenshotsConfirm.run(serve, ['app', 'T-1', 'c'.repeat(64)]);
   assert.deepEqual(confirmed, [['app', 'T-1', 'c'.repeat(64), 'cli']]);
-  // sf skills, and sf skills set: the group's own word wins over the command of the one word.
+  // sf vision, and sf vision put: the group's own word wins over the command of the one word.
+  assert.deepEqual(cliCommand(['vision']), { command: COMMANDS.vision, args: [] });
+  assert.deepEqual(cliCommand(['vision', 'put', 'app', 'en', 'dir']), { command: COMMANDS.visionPut, args: ['app', 'en', 'dir'] });
+  // sf skills only shows the skills: another word is an argument too many.
   assert.deepEqual(cliCommand(['skills']), { command: COMMANDS.skills, args: [] });
-  assert.deepEqual(cliCommand(['skills', 'set', 'planner', 'tdd', 'on']), { command: COMMANDS.skillsSet, args: ['planner', 'tdd', 'on'] });
-  assert.deepEqual(checkArgs(COMMANDS.skillsSet, ['planner', 'tdd', 'off']).args, ['planner', 'tdd', 'off']);
-  assert.throws(() => checkArgs(COMMANDS.skillsSet, ['planner', 'tdd', 'maybe']), UsageError);
-  assert.throws(() => checkArgs(COMMANDS.skills, ['extra']), UsageError);
+  assert.deepEqual(cliCommand(['skills', 'set', 'coordinator', 'tdd', 'on']), { command: COMMANDS.skills, args: ['set', 'coordinator', 'tdd', 'on'] });
+  assert.throws(() => checkArgs(COMMANDS.skills, ['set', 'coordinator', 'tdd', 'on']), (error: unknown) => error instanceof UsageError && error.message === 'skills takes no arguments.');
   assert.throws(() => cliCommand(['mr']), (error: unknown) => error instanceof UsageError && error.message === 'mr needs create, merge, status, list or comments.');
   assert.throws(() => cliCommand(['mr', 'open']), (error: unknown) => error instanceof UsageError && error.message === 'unknown mr command "open".');
   assert.throws(() => cliCommand(['queue', 'bogus']), (error: unknown) => error instanceof UsageError && error.message === 'unknown queue command "bogus".');

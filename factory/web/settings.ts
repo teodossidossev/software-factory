@@ -1,8 +1,8 @@
 // settings.js, the dashboard's script after skills.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built
 // from web/settings.ts into dist/web/: the Settings page (#settings, #settings/<section>), a full
 // page under the top bar, like the Stats page. Its title and lede, a sticky index of the five
-// sections with what three of them hold now (the workspaces' count, the digest's times, the worklog on
-// or off), and the sections: Workspaces (a row per workspace with its checkout, what
+// sections with what four of them hold now (the workspaces' count, the digest's times, the worklog on
+// or off, the skills in use), and the sections: Workspaces (a row per workspace with its checkout, what
 // happens when a job is ready, its live jobs, Vision ↗ and Edit; Add above the rows,
 // Edit below its row, one form open at a time), Morning digest (its times, language, weekdays and
 // what it follows, one Save), Worklog (worklog.js), Skills (skills.js) and Workflow (a link to the
@@ -179,8 +179,8 @@ function onSettingsIndex(event: MouseEvent): void {
   scrollToSection(section);
 }
 
-// The index: each section's link with what it holds now (nothing for Skills and Workflow), the
-// highlighted one marked.
+// The index: each section's link with what it holds now (nothing for Workflow, nor before a section's
+// first read), the highlighted one marked.
 function renderSettingsIndex(): void {
   const rows = state.workspaces;
   const digest = state.wsSettings.digest;
@@ -189,7 +189,7 @@ function renderSettingsIndex(): void {
     workspaces: rows === null ? '' : String(rows.length),
     digest: digest === null ? '' : (digest.times ?? []).join(', '),
     worklog: worklog === null ? '' : worklog.on ? 'On' : 'Off',
-    skills: '',
+    skills: sk.data === null ? '' : `${sk.data.skills.filter(skillInUse).length} in use`,
     workflow: '',
   };
   for (const section of SETTINGS_SECTIONS) {

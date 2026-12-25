@@ -3,9 +3,8 @@
 // routePost), the setup actions (setupPost), the Task check's start (checkPost), the planned
 // ticket page's Save (taskPost), a ticket's images (attachmentAddPost, attachmentRemovePost), a
 // ticket's planner session (plannerPost), a request for the coordinator's status, New
-// ticket's issue read and the daily worklog's actions (through setupPost) and an agent role's skills (skillRolesPost, the one
-// PUT); handlePost runs the transport checks, the call, and tells the open pages through the
-// change feed. Nothing here changes a job by itself; a job action and the Start of a ticket, once
+// ticket's issue read and the daily worklog's actions (through setupPost); handlePost runs the
+// transport checks, the call, and tells the open pages through the change feed. Nothing here changes a job by itself; a job action and the Start of a ticket, once
 // carried out, leave the user's request in the job's log (src/acted.ts).
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as z from 'zod/v4';
@@ -26,7 +25,6 @@ import type { ResultStart } from './planner-session.js';
 import { WAITING_STATES } from './planner.js';
 import { HANDOFF_MODES, WORKSPACE_COLORS, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { SHA256 } from './plan-approval.js';
-import { setRoleSkills, skillsForClients } from './skills.js';
 import { MAX_TASK_BYTES } from './task-file.js';
 import { refuseWhileUpdating } from './update.js';
 import { DISMISS_REASONS } from './worklog-store.js';
@@ -36,9 +34,6 @@ import { PLANNING_SOURCES } from './workflow-schema.js';
 // The raw body of an action request, in bytes: a transport bound, not a lifecycle rule.
 export const MAX_ACTION_BODY_BYTES = 128 * 1024;
 export const MAX_WORKLOG_ROWS_BODY_BYTES = 256 * 1024; // A worklog day's row list: a few dozen rows, far below it.
-// The bounds of PUT api/skills/roles/<role>'s list: its names, and a name's length.
-const MAX_ROLE_SKILLS = 200;
-const MAX_SKILL_NAME = 200;
 // The raw body of the planned ticket page's Save: a whole Task file as a JSON string, whose
 // escapes can take up to twice its bytes; the content's own size is checked by the Task file writer.
 // A file of mostly non-ASCII or control characters can need more and is written with write_task.
@@ -304,21 +299,6 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  // PUT api/skills/roles/<role>: the role's whole list of skills, checked as sf skills set checks a
-  // skill (an unknown role, a skill not installed: refused with the list), written, and the snapshot synced.
-  // coordinator: the skills on, written to its Claude Code settings file. The answer is the new view,
-  // without the coordinator checkout's path.
-  function skillRolesPost(role: string): Post {
-    const body = z.strictObject({ skills: z.array(z.string().max(MAX_SKILL_NAME)).max(MAX_ROLE_SKILLS) });
-    return {
-      route: 'skill-roles', shape: '{"skills": [<skill name>, ...]}',
-      call: (data) => {
-        const parsed = body.safeParse(data);
-        return parsed.success ? async () => skillsForClients(await setRoleSkills(stateDir, role, parsed.data.skills)) : undefined;
-      },
-    };
-  }
-
   // POST api/coordinator/request with {}: a request for the coordinator's status (requestStatus,
   // src/coordinator.ts), answered {requested_at, opened}. Only a request it opened marks the feed's
   // coordinator kind, so every page reads api/coordinator again; one open already writes nothing.
@@ -357,7 +337,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  function setupPost(target: Exclude<Target, { kind: 'read' | 'action' | 'ticket-check' | 'ticket-task' | 'queue' | 'ticket-attachment-add' | 'ticket-attachment-remove' | 'skill-roles' | 'ticket-planner' | 'workflow-overlay' }>): Post | undefined {
+  function setupPost(target: Exclude<Target, { kind: 'read' | 'action' | 'ticket-check' | 'ticket-task' | 'queue' | 'ticket-attachment-add' | 'ticket-attachment-remove' | 'ticket-planner' | 'workflow-overlay' }>): Post | undefined {
     if (target.kind === 'worklog') {
       return worklogPost(target);
     }
@@ -634,5 +614,5 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     sendJson(res, 200, { ok: true, result });
   }
 
-  return { checkPost, routePost, taskPost, attachmentAddPost, attachmentRemovePost, plannerPost, setupPost, skillRolesPost, handlePost };
+  return { checkPost, routePost, taskPost, attachmentAddPost, attachmentRemovePost, plannerPost, setupPost, handlePost };
 }

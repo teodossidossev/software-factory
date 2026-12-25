@@ -41,6 +41,7 @@ import { taskSha256 } from '../src/task-file.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
 import { saveRegistry } from '../src/registry.js';
+import { skillsSource } from '../src/skills.js';
 import { stepsFacts } from '../src/dashboard-strip.js';
 import type { ReviewResult } from '../src/review-results.js';
 import type { TestsRecord } from '../src/test-command.js';
@@ -480,12 +481,12 @@ test('dashboard (SF-103): the digest list and one digest, a manual run and diges
   });
 });
 
-test('dashboard: GET api/skills, the installed skills and the coordinator\'s column alone; GET api/skills/<name>, a skill\'s SKILL.md, refused for a path or a name not installed; PUT api/skills/roles/<role> for coordinator alone, as sf skills set', async () => {
+test('dashboard: GET api/skills, the installed skills with their uses, the missing ones, the workspaces not read and the coordinator\'s column; GET api/skills/<name>, a skill\'s SKILL.md, refused for a path or a name not installed; no PUT', async () => {
   // A temp registry without the coordinator workspace: never the machine's.
-  await withCoordinatorEnv('dash-skills-config', () => withDashboard('dash-skills', fakeActions(), async (dashboard, store) => {
+  await withCoordinatorEnv('dash-skills-config', () => withDashboard('dash-skills', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
     const view = JSON.parse((await fetchRaw(new URL('api/skills', base))).body) as { skills: Array<{ name: string; description: string | null }> };
-    assert.deepEqual([Object.keys(view).sort(), Object.keys(view.skills[0]!).sort()], [['coordinator', 'skills'], ['description', 'name', 'source', 'updated']]);
+    assert.deepEqual([Object.keys(view).sort(), Object.keys(view.skills[0]!).sort()], [['coordinator', 'missing', 'skills', 'unread'], ['description', 'name', 'source', 'updated', 'used_by']]);
     assert.deepEqual(view.skills.map((skill) => [skill.name, skill.description]), [['code-review', 'The fake code-review skill'], ['grilling', 'The fake grilling skill'], ['implement', 'The fake implement skill'], ['prototype', 'The fake prototype skill'], ['tdd', 'The fake tdd skill']]);
     const text = JSON.parse((await fetchRaw(new URL('api/skills/tdd', base))).body) as { text: string; truncated: boolean };
     assert.deepEqual(text, { name: 'tdd', text: '---\nname: tdd\ndescription: The fake tdd skill\n---\n\nTest-driven development: red, then green.\n', truncated: false });
@@ -498,21 +499,13 @@ test('dashboard: GET api/skills, the installed skills and the coordinator\'s col
     for (const path of ['api/skills/tdd/SKILL.md', 'api/skills/tdd?x=1']) {
       assert.equal((await fetchRaw(new URL(path, base))).status, 404, path);
     }
-    // PUT for an agent's role: refused with where its skills are chosen, nothing written; GET or POST there is 405.
-    for (const role of ['implementer', 'claude_review', 'codex_gate', 'task_check', 'planner', 'reviewer']) {
+    // Nothing switches a skill: a PUT gets 405 as at every address without one, a GET there 404.
+    for (const role of ['coordinator', 'implementer']) {
       const refused = await act(base, `api/skills/roles/${role}`, { skills: ['tdd'] }, { method: 'PUT' });
-      assert.deepEqual([refused.status, JSON.parse(refused.body).error], [400, {
-        code: 'unknown_role',
-        message: 'Only coordinator is switched here: an agent\'s skills are chosen in the workflow files (workflows/<workspace>.yaml, or workflows/_shared.yaml for all workspaces).',
-      }], role);
+      const elsewhere = await act(base, 'api/no-such-address', {}, { method: 'PUT' });
+      assert.deepEqual([refused.status, refused.headers.allow, elsewhere.status, elsewhere.headers.allow], [405, 'GET', 405, 'GET'], role);
+      assert.equal((await fetchRaw(new URL(`api/skills/roles/${role}`, base))).status, 404, role);
     }
-    await assert.rejects(stat(join(store.state, 'skill-roles.json')), { code: 'ENOENT' });
-    for (const [body, code] of [[{ skills: ['../tdd'] }, 'skill_not_installed'], [{ skills: 'tdd' }, 'invalid_body'], [{ skills: [], more: 1 }, 'invalid_body']] as const) {
-      const refused = await act(base, 'api/skills/roles/coordinator', body, { method: 'PUT' });
-      assert.deepEqual([refused.status, JSON.parse(refused.body).error.code], [400, code], JSON.stringify(body));
-    }
-    assert.equal((await act(base, 'api/skills/roles/coordinator', { skills: [] })).status, 405);
-    assert.equal((await act(base, 'api/skills/roles/coordinator', { skills: [] }, { headers: { origin: 'http://evil.example' }, method: 'PUT' })).status, 403);
   }));
 });
 
@@ -535,14 +528,12 @@ async function withCoordinatorEnv(config: string, work: () => Promise<void>): Pr
   }
 }
 
-test('dashboard: GET api/skills has the coordinator\'s column (or why not), never the checkout\'s path; PUT api/skills/roles/coordinator writes its settings file and answers the new view', async () => {
+test('dashboard: GET api/skills has where each skill is used and the coordinator\'s column (or why not), never the checkout\'s path; a registry that cannot be read is its error, as at api/workflows', async () => {
   await withCoordinatorEnv('dash-coordinator-config', async () => {
     await withDashboard('dash-coordinator', fakeActions(), async (dashboard, store) => {
       const base = dashboard.url;
       const none = JSON.parse((await fetchRaw(new URL('api/skills', base))).body) as { coordinator: unknown };
       assert.deepEqual(none.coordinator, { error: { code: 'no_coordinator_workspace', message: 'No coordinator workspace (SF_COORDINATOR_WORKSPACE): "sf" is not registered.' } });
-      const refused = await act(base, 'api/skills/roles/coordinator', { skills: [] }, { method: 'PUT' });
-      assert.equal(JSON.parse(refused.body).error.code, 'no_coordinator_workspace');
 
       const repo = join(temp, 'dash-coordinator-repo');
       await mkdir(join(repo, '.claude'), { recursive: true });
@@ -553,19 +544,46 @@ test('dashboard: GET api/skills has the coordinator\'s column (or why not), neve
       const read = await fetchRaw(new URL('api/skills', base));
       assert.deepEqual(JSON.parse(read.body).coordinator, { workspace: 'sf', skills: { 'code-review': 'on', grilling: 'name-only', implement: 'on', prototype: 'on', tdd: 'on' } });
       assert.ok(!read.body.includes(repo), 'no checkout path reaches the page');
-      // The list of skills on: implement off; grilling (not in it, name-only) left as it is.
-      const put = await act(base, 'api/skills/roles/coordinator', { skills: ['code-review', 'tdd', 'prototype'] }, { method: 'PUT' });
-      assert.equal(put.status, 200, put.body);
-      assert.deepEqual(JSON.parse(put.body).result.coordinator, { workspace: 'sf', skills: { 'code-review': 'on', grilling: 'name-only', implement: 'off', prototype: 'on', tdd: 'on' } });
-      assert.ok(!put.body.includes(repo));
-      assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { permissions: { allow: [] }, skillOverrides: { grilling: 'name-only', 'plugin:x': 'off', implement: 'off' } });
-      // An earlier factory's file of the roles is not written.
-      await assert.rejects(stat(join(store.state, 'skill-roles.json')), { code: 'ENOENT' });
-      // An unreadable file: refused with its code, the file unchanged.
+      // The template's lists: its one workspace is named, never "all".
+      const place = (step: string) => ({ step, label: null, agent: null });
+      const uses = (JSON.parse(read.body) as { skills: Array<{ name: string; used_by: unknown }> }).skills;
+      assert.deepEqual(uses.find(({ name }) => name === 'tdd')!.used_by, [{ places: ['implement', 'fix', 'mr_text'].map(place), workspaces: ['sf'], all: false }]);
+      assert.deepEqual(uses.find(({ name }) => name === 'prototype')!.used_by, [{ places: [{ step: 'plan:planner_session', label: 'Planner session', agent: null }], workspaces: ['sf'], all: false }]);
+      // A skill installed from a local folder: the route's answer has no source for it, never the folder's path.
+      const { lock } = skillsSource();
+      const locked = await readFile(lock, 'utf8');
+      const entries = JSON.parse(locked) as { skills: Record<string, object> };
+      await writeFile(lock, JSON.stringify({ ...entries, skills: { ...entries.skills, tdd: { ...entries.skills.tdd, source: '/home/me/local', sourceType: 'local' } } }));
+      try {
+        const local = await fetchRaw(new URL('api/skills', base));
+        assert.equal((JSON.parse(local.body) as { skills: Array<{ name: string; source: string | null }> }).skills.find(({ name }) => name === 'tdd')!.source, null);
+        assert.ok(!local.body.includes('/home/me'));
+      } finally {
+        await writeFile(lock, locked);
+      }
+      // A settings file that cannot be read: the column's error, the skills still there.
       await writeFile(settings, '{ nope');
-      const unreadable = await act(base, 'api/skills/roles/coordinator', { skills: [] }, { method: 'PUT' });
-      assert.equal(JSON.parse(unreadable.body).error.code, 'coordinator_settings_unreadable');
-      assert.equal(await readFile(settings, 'utf8'), '{ nope');
+      const unreadable = JSON.parse((await fetchRaw(new URL('api/skills', base))).body) as { coordinator: { error: { code: string } }; skills: unknown[] };
+      assert.deepEqual([unreadable.coordinator.error.code, unreadable.skills.length], ['coordinator_settings_unreadable', 5]);
+      // The registry broken: both pages' reads fail alike.
+      await writeFile(join(process.env.SF_CONFIG_DIR!, 'workspaces.json'), '{ nope');
+      const [skills, workflows] = await Promise.all(['api/skills', 'api/workflows'].map((path) => fetchRaw(new URL(path, base))));
+      assert.deepEqual([skills!.status, JSON.parse(skills!.body)], [workflows!.status, JSON.parse(workflows!.body)]);
+      assert.equal(JSON.parse(skills!.body).error.code, 'registry_invalid');
+      assert.ok(!skills!.body.includes(process.env.SF_CONFIG_DIR!));
+
+      // With the YAML editor: its settings folder and settings, as at api/workflows (Simplify on, which the environment has off).
+      const configRoot = join(temp, 'dash-coordinator-editor');
+      await mkdir(join(configRoot, 'workflows'), { recursive: true });
+      await saveRegistry({ workspaces: { app: { read_checkout: repo } } }, configRoot);
+      await writeFile(join(configRoot, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  simplify: {skills: [prototype]}\n');
+      const edited = await startDashboard(0, store.state, store.jobs, fakeActions(), undefined, { workflowEditor: { config: { ...loadConfig({ HOME: temp, SF_STATE_DIR: store.state }), simplify: true }, configRoot } });
+      try {
+        const { skills: rows } = JSON.parse((await fetchRaw(new URL('api/skills', edited.url))).body) as { skills: Array<{ name: string; used_by: Array<{ places: Array<{ step: string }>; workspaces: string[] }> }> };
+        assert.deepEqual(rows.find(({ name }) => name === 'prototype')!.used_by.map(({ places, workspaces }) => [places.map(({ step }) => step), workspaces]), [[['plan:planner_session', 'simplify'], ['app']]]);
+      } finally {
+        await edited.close();
+      }
     });
   });
 });

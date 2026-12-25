@@ -5,7 +5,8 @@
 // Implementer's wrapper binds its step's skills' folders read-only at <config dir>/skills; the reviewers
 // get theirs in their prompts (code-review as their method, the others as <skill> blocks, skillBlocks),
 // and so do the simplification pass and the last review (src/last-review.ts's skillsMethod). The skills
-// of the planning, before a job, are read from the installed ones (src/planning-skills.ts).
+// of the planning, before a job, are read from the installed ones (src/planning-skills.ts). Where each
+// skill is used is src/skill-uses.ts's.
 //
 // The snapshot, <state dir>/skills, is a link to one folder of <state dir>/skills.d/, each folder a
 // full set: every listed skill's folder and versions.json ({ <name>: <skillFolderHash> }). A sync
@@ -21,17 +22,12 @@
 // job's workflow (stepLists), which its launches use
 // (jobSkills); each turn's wrapper binds that folder's skills of the turn's step (turnStep), and the
 // cleanup keeps the folders the jobs not yet archived recorded.
-// Nothing here writes into the skills' source, ~/.claude or a workspace's checkout, with one
-// exception: the coordinator's column (src/coordinator-skills.ts) changes the skillOverrides key of
-// the coordinator checkout's .claude/settings.local.json, Claude Code's own per-project switch.
+// Nothing here writes into the skills' source, ~/.claude or a workspace's checkout.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { appendFile, cp, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import {
-  COORDINATOR, type CoordinatorColumn, coordinatorForClients, coordinatorSkills, type CoordinatorSkills, setCoordinatorSkills, switchCoordinatorSkill,
-} from './coordinator-skills.js';
 import { FactoryError } from './errors.js';
 import { type Job, JobStore } from './jobs.js';
 import { listOf, ROLES, type RoleSkills, rolesOf, SKILL_NAME } from './skill-roles.js';
@@ -557,67 +553,6 @@ export async function installedSkills(env: NodeJS.ProcessEnv = process.env): Pro
 
 // The names a workflow's skills lists may hold (src/workflow.ts's SkillMembers): the installed skills'.
 export const skillMembers = async (env: NodeJS.ProcessEnv = process.env): Promise<ReadonlySet<string>> => new Set((await installedSkills(env)).map((skill) => skill.name));
-
-// sf skills and GET api/skills: the installed skills and the coordinator's column
-// (src/coordinator-skills.ts, read from its file each time).
-export interface SkillsView {
-  skills: InstalledSkill[];
-  coordinator: CoordinatorSkills;
-}
-
-// This view and the two switches below take the state directory first, as their callers pass it; none of
-// them reads it, since the choice they show and change is not kept there.
-export async function skillsView(_stateDir: string, env: NodeJS.ProcessEnv = process.env): Promise<SkillsView> {
-  const skills = await installedSkills(env);
-  return { skills, coordinator: await coordinatorSkills(skills.map((skill) => skill.name), env) };
-}
-
-// The view for the dashboard: the coordinator's column without its absolute paths.
-export const skillsForClients = (view: SkillsView): Omit<SkillsView, 'coordinator'> & { coordinator: CoordinatorColumn } => ({ ...view, coordinator: coordinatorForClients(view.coordinator) });
-
-// The refusal of any role but the coordinator's, unknown_role: an agent's skills are not switched here.
-function checkCoordinator(role: string): void {
-  if (role !== COORDINATOR) {
-    throw new FactoryError('unknown_role', `Only ${COORDINATOR} is switched here: an agent's skills are chosen in the workflow files (workflows/<workspace>.yaml, or workflows/_shared.yaml for all workspaces).`);
-  }
-}
-
-// PUT api/skills/roles/coordinator: the coordinator's skills that are on, written to its settings file
-// (setCoordinatorSkills).
-export async function setRoleSkills(stateDir: string, role: string, skills: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<SkillsView> {
-  checkCoordinator(role);
-  await setCoordinatorSkills(skills, (await installedSkills(env)).map((skill) => skill.name), env);
-  return skillsView(stateDir, env);
-}
-
-// sf skills set coordinator <skill> on|off: that skill's override alone (switchCoordinatorSkill).
-export async function switchSkill(stateDir: string, role: string, skill: string, on: boolean, env: NodeJS.ProcessEnv = process.env): Promise<SkillsView> {
-  checkCoordinator(role);
-  await switchCoordinatorSkill(skill, on, (await installedSkills(env)).map((installed) => installed.name), env);
-  return skillsView(stateDir, env);
-}
-
-// sf skills: one row per installed skill (its name, source, the date it was updated, the coordinator's
-// state: on, - or the override, its description), then the coordinator's settings file (or
-// why it has no column).
-export function skillsLines(view: SkillsView): string[] {
-  const coordinator = 'error' in view.coordinator ? undefined : view.coordinator;
-  const state = (name: string): string[] => {
-    const value = coordinator?.skills[name] ?? 'on';
-    return coordinator === undefined ? [] : [value === 'on' ? 'on' : value === 'off' ? '-' : value];
-  };
-  const rows = [
-    ['skill', 'source', 'updated', ...(coordinator === undefined ? [] : [COORDINATOR]), 'description'],
-    ...view.skills.map((skill) => [skill.name, skill.source ?? '-', skill.updated?.slice(0, 10) ?? '-', ...state(skill.name), skill.description ?? '']),
-  ];
-  const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
-  return [
-    ...(view.skills.length === 0 ? ['No skills installed (npx skills add installs one).'] : rows.map((row) => row.map((cell, column) => cell.padEnd(widths[column]!)).join('  ').trimEnd())),
-    'error' in view.coordinator
-      ? `coordinator: ${view.coordinator.error.message}`
-      : `coordinator: Claude Code's skillOverrides in ${view.coordinator.settings}; it applies to the next Claude Code session there (or after /skills).`,
-  ];
-}
 
 // GET api/skills/<name>: an installed skill's SKILL.md from its source folder, at most
 // MAX_SKILL_TEXT_BYTES (cut at a character's start, truncated then true). A name not of SKILL_NAME's

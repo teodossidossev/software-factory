@@ -1,14 +1,14 @@
 // The coordinator's skills (src/coordinator-skills.ts): Claude Code's skillOverrides in the
-// coordinator workspace's checkout, .claude/settings.local.json, read on every view and changed one
-// key at a time; every other key kept; an unreadable file or a symlink refused, never overwritten.
+// coordinator workspace's checkout, .claude/settings.local.json, read on every view and never written;
+// an unreadable file, a symlink or anything that is no file is the column's error, without a path.
 // Everything in temp directories: a temp registry (SF_CONFIG_DIR) naming a temp Git checkout.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { coordinatorSkills, coordinatorTestHooks, coordinatorWorkspace, setCoordinatorSkills, switchCoordinatorSkill } from '../src/coordinator-skills.js';
+import { coordinatorForClients, coordinatorSkills, coordinatorWorkspace } from '../src/coordinator-skills.js';
 import { saveRegistry } from '../src/registry.js';
 
 const INSTALLED = ['code-review', 'grilling', 'implement', 'tdd'];
@@ -24,8 +24,8 @@ async function checkout(name: string): Promise<{ root: string; repo: string; env
   return { root, repo, env: { HOME: join(root, 'home'), SF_CONFIG_DIR: config, SF_COORDINATOR_WORKSPACE: 'sf' }, settings: join(repo, '.claude', 'settings.local.json') };
 }
 
-const parsed = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, 'utf8'));
-const mode = async (path: string): Promise<number> => (await stat(path)).mode & 0o777;
+const statesOf = async (env: NodeJS.ProcessEnv): Promise<Record<string, string>> => (await coordinatorSkills(INSTALLED, env) as { skills: Record<string, string> }).skills;
+const errorOf = async (env: NodeJS.ProcessEnv): Promise<{ code: string; message: string }> => (await coordinatorSkills(INSTALLED, env) as { error: { code: string; message: string } }).error;
 
 test('the coordinator workspace: SF_COORDINATOR_WORKSPACE, software-factory by default', () => {
   assert.equal(coordinatorWorkspace({}), 'software-factory');
@@ -33,82 +33,45 @@ test('the coordinator workspace: SF_COORDINATOR_WORKSPACE, software-factory by d
   assert.equal(coordinatorWorkspace({ SF_COORDINATOR_WORKSPACE: 'mine' }), 'mine');
 });
 
-test('no settings file and no .claude/: every skill on; a switch off creates both (0700, 0600), on again removes the key and the empty skillOverrides', async () => {
+test('no settings file and no .claude/: every skill on, and nothing is created', async () => {
   const { repo, env, settings } = await checkout('missing');
-  assert.deepEqual(await coordinatorSkills(INSTALLED, env), {
-    workspace: 'sf', checkout: repo, settings, skills: { 'code-review': 'on', grilling: 'on', implement: 'on', tdd: 'on' },
+  const view = await coordinatorSkills(INSTALLED, env);
+  assert.deepEqual(view, { workspace: 'sf', checkout: repo, settings, skills: { 'code-review': 'on', grilling: 'on', implement: 'on', tdd: 'on' } });
+  assert.deepEqual(await readdir(repo), ['.git']);
+  // The dashboard's form: no absolute path.
+  assert.deepEqual(coordinatorForClients(view), { workspace: 'sf', skills: { 'code-review': 'on', grilling: 'on', implement: 'on', tdd: 'on' } });
+});
+
+test('the state of each installed skill is its override\'s, on without one or for a value of another kind; an override of a name not installed is not shown; the file stays as it is', async () => {
+  const { env, settings } = await checkout('states');
+  await mkdir(join(settings, '..'));
+  const text = JSON.stringify({
+    permissions: { allow: ['Bash(npm test)'] },
+    skillOverrides: { 'plugin:thing': 'off', grilling: 'name-only', legacy: 'off', implement: 'user-invocable-only', tdd: 'off', 'code-review': 5 },
   });
-  await switchCoordinatorSkill('tdd', false, INSTALLED, env);
-  assert.deepEqual([await mode(join(repo, '.claude')), await mode(settings)], [0o700, 0o600]);
-  assert.equal(await readFile(settings, 'utf8'), '{\n  "skillOverrides": {\n    "tdd": "off"\n  }\n}\n');
-  assert.equal((await coordinatorSkills(INSTALLED, env) as { skills: Record<string, string> }).skills.tdd, 'off');
-  await switchCoordinatorSkill('tdd', true, INSTALLED, env);
-  assert.equal(await readFile(settings, 'utf8'), '{}\n');
+  await writeFile(settings, text);
+  assert.deepEqual(await statesOf(env), { 'code-review': 'on', grilling: 'name-only', implement: 'user-invocable-only', tdd: 'off' });
+  assert.equal(await readFile(settings, 'utf8'), text);
+  // A change of the file shows at the next read, a large one too.
+  await writeFile(settings, JSON.stringify({ notes: 'x'.repeat(3 * 1024 * 1024), skillOverrides: { grilling: 'off' } }));
+  assert.deepEqual(await statesOf(env), { 'code-review': 'on', grilling: 'off', implement: 'on', tdd: 'on' });
 });
 
-test('other keys are kept in value and order; the file\'s mode is kept; overrides of names not installed are kept and not shown', async () => {
-  const { env, settings } = await checkout('kept');
-  await mkdir(join(settings, '..'));
-  const before = {
-    permissions: { allow: ['Bash(npm test)'], deny: [] }, env: { A: '1', B: 'two' },
-    skillOverrides: { 'plugin:thing': 'off', grilling: 'name-only', legacy: 'user-invocable-only' }, outputStyle: 'terse', number: 1.5,
-  };
-  await writeFile(settings, JSON.stringify(before), { mode: 0o640 });
-  await chmod(settings, 0o640);
-  const view = await coordinatorSkills(INSTALLED, env) as { skills: Record<string, string> };
-  assert.deepEqual(view.skills, { 'code-review': 'on', grilling: 'name-only', implement: 'on', tdd: 'on' });
-  await switchCoordinatorSkill('implement', false, INSTALLED, env);
-  const after = await parsed(settings) as typeof before;
-  assert.deepEqual(after, { ...before, skillOverrides: { ...before.skillOverrides, implement: 'off' } });
-  assert.deepEqual(Object.keys(after), Object.keys(before));
-  assert.deepEqual(Object.keys(after.skillOverrides), ['plugin:thing', 'grilling', 'legacy', 'implement']);
-  assert.equal(await mode(settings), 0o640);
-  // A click on name-only sets it on: the key goes, the others stay in order.
-  await switchCoordinatorSkill('grilling', true, INSTALLED, env);
-  assert.deepEqual(Object.entries((await parsed(settings) as typeof before).skillOverrides), [['plugin:thing', 'off'], ['legacy', 'user-invocable-only'], ['implement', 'off']]);
-  assert.deepEqual(Object.keys(await parsed(settings) as object), Object.keys(before));
-});
-
-test('the list of skills on: only the skills whose state differs change; name-only and user-invocable-only survive when not clicked', async () => {
-  const { env, settings } = await checkout('list');
-  await mkdir(join(settings, '..'));
-  await writeFile(settings, JSON.stringify({ skillOverrides: { grilling: 'name-only', tdd: 'off', 'code-review': 'user-invocable-only' } }));
-  // implement off (was on), tdd on (was off), grilling and code-review left as they are.
-  await setCoordinatorSkills(['tdd'], INSTALLED, env);
-  assert.deepEqual(await parsed(settings), { skillOverrides: { grilling: 'name-only', 'code-review': 'user-invocable-only', implement: 'off' } });
-  // An indeterminate skill in the list: set on.
-  await setCoordinatorSkills(['tdd', 'grilling'], INSTALLED, env);
-  assert.deepEqual(await parsed(settings), { skillOverrides: { 'code-review': 'user-invocable-only', implement: 'off' } });
-  // Nothing to change: the file is not written.
-  const text = await readFile(settings, 'utf8');
-  await writeFile(settings, text.replace('\n', '\n\n'));
-  await setCoordinatorSkills(['tdd', 'grilling'], INSTALLED, env);
-  assert.equal(await readFile(settings, 'utf8'), text.replace('\n', '\n\n'));
-  // A name not installed (or of another form) is refused, the file untouched.
-  await assert.rejects(setCoordinatorSkills(['tdd', 'nope'], INSTALLED, env), { code: 'skill_not_installed' });
-  await assert.rejects(switchCoordinatorSkill('../x', false, INSTALLED, env), { code: 'skill_not_installed' });
-  await assert.rejects(switchCoordinatorSkill('plugin:thing', true, [...INSTALLED, 'plugin:thing'], env), { code: 'skill_not_installed' });
-  assert.equal(await readFile(settings, 'utf8'), text.replace('\n', '\n\n'));
-});
-
-test('a file that is not JSON, an array, or a skillOverrides that is not an object: refused, the file unchanged', async () => {
+test('a file that is not JSON, an array, or a skillOverrides that is not an object: the error says that it is not read, without a path or the file\'s text', async () => {
   const { env, settings } = await checkout('unreadable');
   await mkdir(join(settings, '..'));
-  for (const text of ['{ "permissions": ', '[1, 2]', 'null', '"x"', '{ "skillOverrides": 5 }', '{ "skillOverrides": ["tdd"] }']) {
+  for (const text of ['{ "permissions": ', '[1, 2]', 'null', '"x"', 'secret-value', '{ "skillOverrides": 5 }', '{ "skillOverrides": ["tdd"] }']) {
     await writeFile(settings, text);
-    const view = await coordinatorSkills(INSTALLED, env) as { error: { code: string; message: string } };
-    assert.equal(view.error.code, 'coordinator_settings_unreadable', text);
-    assert.match(view.error.message, /the sf checkout's \.claude\/settings\.local\.json/);
-    assert.doesNotMatch(view.error.message, new RegExp(settings));
-    await assert.rejects(switchCoordinatorSkill('tdd', false, INSTALLED, env), { code: 'coordinator_settings_unreadable' }, text);
-    await assert.rejects(setCoordinatorSkills([], INSTALLED, env), { code: 'coordinator_settings_unreadable' }, text);
-    assert.equal(await readFile(settings, 'utf8'), text);
+    const { code, message } = await errorOf(env);
+    assert.equal(code, 'coordinator_settings_unreadable', text);
+    assert.match(message, /^the sf checkout's \.claude\/settings\.local\.json is not read: /);
+    assert.doesNotMatch(message, new RegExp(`${settings}|secret-value`));
   }
 });
 
-test('a file the system will not let it read or write: the column\'s error (no path), never a failed view; the file untouched', async (t) => {
+test('a file the system will not let it read: the column\'s error (no path), never a failed view', async (t) => {
   if (process.getuid?.() === 0) {
-    t.skip('root reads and writes whatever the modes say');
+    t.skip('root reads whatever the modes say');
     return;
   }
   const { repo, env, settings } = await checkout('modes');
@@ -116,94 +79,44 @@ test('a file the system will not let it read or write: the column\'s error (no p
   await writeFile(settings, '{ "skillOverrides": { "tdd": "off" } }');
   await chmod(settings, 0o000);
   try {
-    const view = await coordinatorSkills(INSTALLED, env) as { error: { code: string; message: string } };
-    assert.deepEqual(view.error, { code: 'coordinator_settings_unreadable', message: 'the sf checkout\'s .claude/settings.local.json could not be read (EACCES).' });
+    assert.deepEqual(await errorOf(env), { code: 'coordinator_settings_unreadable', message: 'the sf checkout\'s .claude/settings.local.json could not be read (EACCES).' });
   } finally {
     await chmod(settings, 0o600);
   }
-  await chmod(join(repo, '.claude'), 0o500);
-  try {
-    await assert.rejects(switchCoordinatorSkill('tdd', true, INSTALLED, env), { code: 'coordinator_settings_unwritable', message: 'the sf checkout\'s .claude/settings.local.json could not be written (EACCES).' });
-  } finally {
-    await chmod(join(repo, '.claude'), 0o700);
-  }
-  assert.equal(await readFile(settings, 'utf8'), '{ "skillOverrides": { "tdd": "off" } }');
 });
 
-test('a .claude swapped for a symlink between the read and the write: the write goes to the folder that was read, never through the link', async () => {
-  const { root, repo, env, settings } = await checkout('swap');
-  const outside = join(root, 'outside');
-  await mkdir(outside);
-  await mkdir(join(repo, '.claude'));
-  await writeFile(settings, '{ "env": { "A": "1" } }');
-  coordinatorTestHooks.beforeWrite = async () => {
-    await rename(join(repo, '.claude'), join(repo, '.claude-moved'));
-    await symlink(outside, join(repo, '.claude'));
-  };
-  try {
-    await switchCoordinatorSkill('tdd', false, INSTALLED, env);
-  } finally {
-    delete coordinatorTestHooks.beforeWrite;
-  }
-  assert.deepEqual(await readdir(outside), []);
-  assert.deepEqual(await parsed(join(repo, '.claude-moved', 'settings.local.json')), { env: { A: '1' }, skillOverrides: { tdd: 'off' } });
-  // The next change finds the link and refuses.
-  await assert.rejects(switchCoordinatorSkill('tdd', true, INSTALLED, env), { code: 'coordinator_settings_unsafe' });
-  assert.deepEqual(await readdir(outside), []);
-});
-
-test('a large settings file that is valid JSON is read and changed like any other', async () => {
-  const { env, settings } = await checkout('large');
-  await mkdir(join(settings, '..'));
-  const big = { notes: 'x'.repeat(3 * 1024 * 1024), skillOverrides: { grilling: 'off' } };
-  await writeFile(settings, JSON.stringify(big));
-  assert.equal((await coordinatorSkills(INSTALLED, env) as { skills: Record<string, string> }).skills.grilling, 'off');
-  await switchCoordinatorSkill('tdd', false, INSTALLED, env);
-  assert.deepEqual(await parsed(settings), { ...big, skillOverrides: { grilling: 'off', tdd: 'off' } });
-});
-
-test('a name like __proto__ is no skill name: refused, nothing written; an own key of that name in the file is kept', async () => {
-  const { env, settings } = await checkout('proto');
-  await mkdir(join(settings, '..'));
-  await writeFile(settings, '{ "__proto__": { "x": 1 }, "skillOverrides": { "__proto__": "off" } }');
-  await assert.rejects(switchCoordinatorSkill('__proto__', false, [...INSTALLED, '__proto__'], env), { code: 'skill_not_installed' });
-  await switchCoordinatorSkill('tdd', false, INSTALLED, env);
-  const text = await readFile(settings, 'utf8');
-  assert.deepEqual(Object.keys(JSON.parse(text) as object), ['__proto__', 'skillOverrides']);
-  assert.deepEqual(Object.entries((JSON.parse(text) as { skillOverrides: object }).skillOverrides), [['__proto__', 'off'], ['tdd', 'off']]);
-});
-
-test('a symlinked settings file or .claude/: refused, nothing written through it', async () => {
-  const { root, repo, env, settings } = await checkout('symlink');
+test('a symlinked settings file or .claude/, a .claude that is a file, a settings file that is a folder or a pipe: not read, without waiting for a writer', async () => {
+  const { root, repo, env } = await checkout('symlink');
   const outside = join(root, 'outside');
   await mkdir(outside);
   await writeFile(join(outside, 'settings.local.json'), '{}\n');
   await symlink(outside, join(repo, '.claude'));
-  assert.equal((await coordinatorSkills(INSTALLED, env) as { error: { code: string } }).error.code, 'coordinator_settings_unsafe');
-  await assert.rejects(switchCoordinatorSkill('tdd', false, INSTALLED, env), { code: 'coordinator_settings_unsafe' });
-  assert.equal(await readFile(join(outside, 'settings.local.json'), 'utf8'), '{}\n');
+  const unsafe = (why: string): { code: string; message: string } => ({ code: 'coordinator_settings_unsafe', message: `the sf checkout's .claude/settings.local.json is not read: ${why}.` });
+  assert.equal((await errorOf(env)).code, 'coordinator_settings_unsafe');
 
   const other = await checkout('symlink-file');
   await mkdir(join(other.repo, '.claude'));
   await symlink(join(outside, 'settings.local.json'), other.settings);
-  await assert.rejects(switchCoordinatorSkill('tdd', false, INSTALLED, other.env), { code: 'coordinator_settings_unsafe' });
-  assert.equal(await readFile(join(outside, 'settings.local.json'), 'utf8'), '{}\n');
-  // A .claude that is a file: refused too.
+  assert.deepEqual(await errorOf(other.env), unsafe('a symlink is on its path (ELOOP)'));
+
   const file = await checkout('claude-file');
   await writeFile(join(file.repo, '.claude'), 'x');
-  await assert.rejects(switchCoordinatorSkill('tdd', false, INSTALLED, file.env), { code: 'coordinator_settings_unsafe' });
-  assert.ok(settings.startsWith(repo));
+  assert.equal((await errorOf(file.env)).code, 'coordinator_settings_unsafe');
+
+  const folder = await checkout('folder');
+  await mkdir(folder.settings, { recursive: true });
+  assert.deepEqual(await errorOf(folder.env), unsafe('it is not a file'));
+
+  const pipe = await checkout('pipe');
+  await mkdir(join(pipe.repo, '.claude'));
+  execFileSync('mkfifo', [pipe.settings]);
+  assert.deepEqual(await errorOf(pipe.env), unsafe('it is not a file'));
 });
 
-test('an unknown coordinator workspace: no_coordinator_workspace in the view and refused for a change; an invalid one passed through', async () => {
+test('an unknown coordinator workspace is no_coordinator_workspace; one whose checkout is gone has the registry\'s error', async () => {
   const { root, env } = await checkout('unknown');
-  const none = { ...env, SF_COORDINATOR_WORKSPACE: 'other' };
-  assert.deepEqual(await coordinatorSkills(INSTALLED, none), {
-    error: { code: 'no_coordinator_workspace', message: 'No coordinator workspace (SF_COORDINATOR_WORKSPACE): "other" is not registered.' },
-  });
-  await assert.rejects(switchCoordinatorSkill('tdd', false, INSTALLED, none), { code: 'no_coordinator_workspace' });
-  await assert.rejects(setCoordinatorSkills([], INSTALLED, none), { code: 'no_coordinator_workspace' });
+  assert.deepEqual(await errorOf({ ...env, SF_COORDINATOR_WORKSPACE: 'other' }), { code: 'no_coordinator_workspace', message: 'No coordinator workspace (SF_COORDINATOR_WORKSPACE): "other" is not registered.' });
   const config = join(root, 'config-gone');
   await saveRegistry({ workspaces: { sf: { read_checkout: join(root, 'gone') } } }, config);
-  assert.equal((await coordinatorSkills(INSTALLED, { ...env, SF_CONFIG_DIR: config }) as { error: { code: string } }).error.code, 'workspace_invalid');
+  assert.equal((await errorOf({ ...env, SF_CONFIG_DIR: config })).code, 'workspace_invalid');
 });

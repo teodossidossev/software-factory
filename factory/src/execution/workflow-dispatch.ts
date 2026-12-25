@@ -532,8 +532,12 @@ export class WorkflowDispatch implements RunnerWork {
 
   // A message to a job in working: no command, but the user's words into the turn that runs. A job that left
   // working before the message was taken gets the request applied from the start, by the state it is in then.
-  // "Go on." is refused: the agent goes on anyway, and the factory's own retry sends it too.
+  // "Go on." is refused: the agent goes on anyway, and the factory's own retry sends it too. So is a message that
+  // reopens a risk the arbiter accepted, in checkSettle's words: the risk stays accepted, and the next stop takes the command.
   async #tellWorking(job: Job, request: Extract<RunnerRequest, { kind: 'say' }>, id: string | undefined): Promise<unknown> {
+    if (request.reopens !== undefined) {
+      throw new FactoryError('invalid_state', `sf settle needs needs_human; the job is ${job.state}.`);
+    }
     if (request.message.trim() === GO_ON_MESSAGE) {
       throw new FactoryError('invalid_state', 'The agent is already working. Nothing was changed.');
     }

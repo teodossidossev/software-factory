@@ -41,11 +41,11 @@ export type { Launch } from './runner-process.js';
 export { runnerLauncher } from './runner-process.js';
 
 // What sf serve asks of a job's runner. turn: the first turn of a started job (its prompt, and the
-// image blocks that go with it), sent without a reply being awaited; the others are the
-// user's and the reviewers' requests.
+// image blocks that go with it), sent without a reply being awaited; the others are the user's and the
+// reviewers' requests. say's reopens: the risk the arbiter accepted that the message reopens, with the user's note (ReviewsPart.settle).
 export type RunnerRequest =
   | { kind: 'turn'; prompt: string; images?: ImageRef[] }
-  | { kind: 'say'; message: string }
+  | { kind: 'say'; message: string; reopens?: { id: string; note: string } }
   // The user's quick fix (sf quickfix): one turn, then MR preparation without a review round
   // while its change stays small (src/quick-fix.ts).
   | { kind: 'quick_fix'; message: string }
@@ -244,9 +244,9 @@ export async function takeRequest(jobDir: string): Promise<{ id: string; request
   return undefined;
 }
 
-// A held Say's (a quick fix's too: kind) ID, the SHA-256 of its bytes and its message (retired: a
-// retired one's); undefined when it is not held (retired).
-export async function heldSay(jobDir: string, id: string, retired = false): Promise<{ request_id: string; sha256: string; message: string; kind: 'say' | 'quick_fix' } | undefined> {
+// A held Say's (a quick fix's too: kind) ID, the SHA-256 of its bytes, its message and, when it has one, its
+// reopens (retired: a retired one's); undefined when it is not held (retired).
+export async function heldSay(jobDir: string, id: string, retired = false): Promise<{ request_id: string; sha256: string; message: string; kind: 'say' | 'quick_fix'; reopens?: { id: string; note: string } } | undefined> {
   const bytes = await readFile(retired ? retiredPath(jobDir, id) : heldPath(jobDir, id)).catch(() => undefined);
   const request = bytes === undefined ? undefined : (() => {
     try {
@@ -255,7 +255,7 @@ export async function heldSay(jobDir: string, id: string, retired = false): Prom
       return undefined;
     }
   })();
-  return !carriesMessage(request) ? undefined : { request_id: id, sha256: createHash('sha256').update(bytes!).digest('hex'), message: request.message, kind: request.kind };
+  return !carriesMessage(request) ? undefined : { request_id: id, sha256: createHash('sha256').update(bytes!).digest('hex'), message: request.message, kind: request.kind, ...(request.kind === 'say' && request.reopens !== undefined ? { reopens: request.reopens } : {}) };
 }
 
 // The held Says of this process, shared by runJob and the workflow's continuations

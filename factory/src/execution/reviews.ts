@@ -44,6 +44,7 @@ import { runSimplifyAttempt } from './simplify-step.js';
 type HeldEnd = SessionEnd & { hold?: AgentHold; refused?: BudgetRefusal };
 const LAUNCH_HANDLER = { review: 'claude_review', gate: 'codex_gate', simplify: 'simplify' } as const;
 import { fixReopened, reopensArbiterRisk } from './workflow-arbiter.js';
+import { reopenedMessage } from '../workflow-arbiter.js';
 import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
 import { mayTouch, parseFrontMatter, readTask } from '../task-file.js';
 import { TEST_CODES } from '../test-command.js';
@@ -421,11 +422,27 @@ export class ReviewsPart {
   // itself: a Fix section with the fixes the user decided, or else the review that was stopped runs again; after review_churn the settlement is only
   // recorded (sf say goes on). fix of a risk the arbiter accepted, at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at
   // once. A batch (the dashboard's stop card) settles the stop's offered findings at once (src/stop-findings.ts settleBatch). A run on its frozen
-  // workflow settles in workflow-dispute-settlement.ts instead, but for a reopened arbiter's risk.
+  // workflow settles in workflow-dispute-settlement.ts instead, but for a reopened arbiter's risk: that goes as the user's message (its checks, its
+  // journal), whose turn starts with the ledger written (UserTurns). The answer has the entry as it is after the reply: still accepted_risk where the
+  // workflow answered the message with a stop of its own.
   settle(workspaceName: string, ticket: string, id: string, decision: Decision, note?: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
   settle(workspaceName: string, ticket: string, batch: StopBatch): Promise<{ state: JobState }>;
-  settle(workspaceName: string, ticket: string, first: string | StopBatch, decision: Decision = 'accept', note = ''): Promise<unknown> {
-    return this.#peers.control.request(workspaceName, ticket, typeof first === 'string' ? { kind: 'settle', id: first, decision, note } : { kind: 'settle', ...first });
+  async settle(workspaceName: string, ticket: string, first: string | StopBatch, decision: Decision = 'accept', note = ''): Promise<unknown> {
+    const send = (request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> => this.#peers.control.request(workspaceName, ticket, request);
+    if (typeof first !== 'string') {
+      return send({ kind: 'settle', ...first });
+    }
+    const request = { kind: 'settle', id: first, decision, note } as const;
+    const job = decision === 'fix' ? await this.#store.job(workspaceName, ticket) : undefined;
+    if (job !== undefined && runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow') {
+      this.checkSettle(job, request);
+      if (reopensArbiterRisk(await this.#store.jobs.readLedger(workspaceName, ticket), first, job.state)) {
+        const { state } = await send({ kind: 'say', message: reopenedMessage(first), reopens: { id: first, note } }) as { state: JobState };
+        const ledger = await this.#store.jobs.readLedger(workspaceName, ticket);
+        return { state, id: first, status: ledger.find((entry) => entry.id === first)?.status, waiting: unsettled(ledger).map((entry) => entry.id) };
+      }
+    }
+    return send(request);
   }
 
   // sf settle needs needs_human (ready_for_human_review for a fix: a reopened arbiter's risk; after the

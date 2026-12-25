@@ -20,7 +20,9 @@ import { Core } from '../src/execution/core.js';
 import { entryStep } from '../src/execution/workflow-command.js';
 import { applyContinuation } from '../src/execution/workflow-continuations.js';
 import { WorkflowRecovery } from '../src/execution/workflow-dispatch-recovery.js';
+import { pinClassic } from '../src/execution/workflow-pin.js';
 import { type Job, JobStore } from '../src/jobs.js';
+import type { LedgerEntry } from '../src/ledger.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { saveRegistry } from '../src/registry.js';
 import { enqueue, lockPath, takeRequest } from '../src/runner.js';
@@ -31,7 +33,7 @@ import { place } from '../src/workflow-graph.js';
 import { isGroup, type Step } from '../src/workflow-schema.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { eventsOf, exists, gateEnv, iterationDir, mrText, until } from './support/gate.js';
-import { call, codexLog, codexScript, type Env, FAKE, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, FAKE, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
 
 const TIMEOUT = { timeout: 180_000 };
 // Cases that share nothing (each its own environment and repository), some at a time.
@@ -54,8 +56,8 @@ const PREPARED = { write: { [`.software-factory/${T}.mr.md`]: mrText(`feat(${T})
 // A turn that tells it started (<name>.started) and waits for the test (<name>.go), then changes the README.
 const held = (name: string): Record<string, unknown> => ({ write: { 'README.md': `hello ${name}\n` }, text: `Report of ${name}`, startFile: `${name}.started`, waitFile: `${name}.go` });
 
-interface World { env: Env; jobs: JobStore; dir: string; served: Served }
-interface Options { turns: unknown[]; reviews?: unknown[]; gates?: unknown[]; extra?: Record<string, string>; testEngine?: boolean }
+interface World { env: Env; jobs: JobStore; dir: string; served: Served; repo: string }
+interface Options { turns: unknown[]; reviews?: unknown[]; gates?: unknown[]; extra?: Record<string, string>; testEngine?: boolean; origin?: boolean }
 
 // A job of workspace app started and stopped at the code.
 async function stoppedAt(name: string, code: string, options: Options): Promise<World> {
@@ -94,7 +96,7 @@ async function assertFixPublished(w: World): Promise<void> {
 
 // A job of workspace app started, up to what reached waits for. Its claim is on the workflow engine
 // (job.engine, whose agent turns are guarded launches), or, with testEngine, SF_TEST_ENGINE selects the
-// engine of a job claimed on classic. gates: the Codex gate on, with its runs.
+// engine of a job claimed on classic. gates: the Codex gate on, with its runs. origin: the repository has one.
 async function startedJob(name: string, options: Options, reached: (world: World) => Promise<void>): Promise<World> {
   const env = await newEnv(name, {
     SF_REVIEW: 'on', ...(options.gates === undefined ? {} : gateEnv()), SF_CLAUDE: await signInClaude(name), ...(options.testEngine === true ? { SF_TEST_ENGINE: 'workflow' } : {}), ...options.extra,
@@ -105,14 +107,14 @@ async function startedJob(name: string, options: Options, reached: (world: World
     const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
     await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   }
-  const repo = await newRepo(env, `${name}-repo`, false);
+  const repo = await newRepo(env, `${name}-repo`, options.origin === true);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, T, TITLE);
   await script(env, options.turns);
   await reviewScript(env, options.reviews ?? []);
   await (options.gates === undefined ? undefined : codexScript(env, options.gates));
   const jobs = new JobStore(env.state);
-  const world: World = { env, jobs, dir: jobs.dir('app', T), served: await serve(env) };
+  const world: World = { env, jobs, dir: jobs.dir('app', T), served: await serve(env), repo };
   try {
     await call(world.served, 'start', { workspace: 'app', ticket: T });
     await reached(world);
@@ -836,11 +838,12 @@ Core.prototype.continueOnFirstChange = function (job, ...rest) {
 }
 const fired = async (mark: string): Promise<boolean> => (await readFile(mark, 'utf8').catch(() => '')).split('\n').some((line) => /^\d+$/.test(line));
 
-// The message given, its runner killed at the cut, sf serve stopped; sf serve started again carries it
-// out alone, to ready in the iteration; a second start of sf serve adds nothing to the job's logs.
-async function pickedUp(w: World, mark: string, message: string, iteration: number, atCut: (checkpoint: WorkflowCheckpointV1) => Promise<void>): Promise<void> {
+// The message given (command: by it, not by sf say), its runner killed at the cut, sf serve stopped; sf
+// serve started again carries it out alone, to ready in the iteration; a second start of sf serve adds
+// nothing to the job's logs.
+async function pickedUp(w: World, mark: string, message: string, iteration: number, atCut: (checkpoint: WorkflowCheckpointV1) => Promise<void>, command = ['say', 'app', T, message]): Promise<void> {
   try {
-    await runCli(w.env, ['say', 'app', T, message]);
+    await runCli(w.env, command);
     assert.ok(await fired(mark), 'the runner was killed');
   } finally {
     await stop(w.served);
@@ -1129,5 +1132,157 @@ describe('a message\'s entry whose runner is killed', PARALLEL, () => {
     assert.deepEqual(after.attempts[at.checkpoint.joins![at.checkpoint.position.attempt!]!.childAttempts.claude_review!], closed);
     assert.equal(after.usage.codex_tokens.total, 2 * (1000 + 100));
     await assertEntry(w, at, 'fix', false);
+  });
+});
+
+// sf settle fix of a risk the arbiter accepted (src/execution/reviews.ts): the message it becomes, its
+// ledger and its settlement, each written once.
+const RISK: LedgerEntry = {
+  id: 'R1', iteration: 1, reviewer: 'codex', severity: 'major', path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', status: 'accepted_risk', response: '', evidence: '', reopened: 0,
+  asked: 0, caused_by: '', dispute: null, settled: { decision: 'accept', note: 'Accepted over review_churn in iteration 1.', at: '2026-12-14T10:00:00.000Z', by: 'arbiter', reason: 'Only a rare edge.', resolution: 'f'.repeat(64) },
+};
+const REOPEN = ['settle', 'app', T, 'R1', 'fix', 'Name them.'];
+const REOPENED = `The user reopened R1, a risk the arbiter accepted, to fix.
+
+Fix this finding, and answer it in the Report's \`## Fix 1 items\` table, as for a Fix section:
+- [R1, major] \`README.md\`: It greets anyone. Expected: Check the reader first. The user decided: fix. Name them.`;
+const FIXED = { write: { 'README.md': 'hello named reader\n' }, text: '| R1 | fixed | Named. |' };
+const entriesOf = async (w: World): Promise<unknown[]> => (await w.jobs.readLedger('app', T)).map(({ id, status, asked, settled }) => [id, status, asked, settled?.by]);
+const settlesOf = async (w: World): Promise<unknown[]> => (await eventsOf(w.env, T)).filter((event) => event.type === 'user_action' && event.action === 'settle').map((event) => [event.id, event.decision]);
+
+describe('a message that reopens a risk the arbiter accepted', PARALLEL, () => {
+  const cuts = [
+    { what: 'working was published, before the ledger is written', writer: 'state:needs_human>working', entry: ['R1', 'accepted_risk', 0, 'arbiter'], settles: 0 },
+    { what: 'the ledger was written, before the settlement is recorded and the turn starts', writer: 'ledger', entry: ['R1', 'user_fix', 1, undefined], settles: 0 },
+    { what: 'the settlement was recorded, before the turn starts', writer: 'event:user_action', entry: ['R1', 'user_fix', 1, undefined], settles: 1 },
+  ];
+  cuts.forEach(({ what, writer, entry, settles }, index) => {
+    test(`its runner killed right after ${what}: sf serve's start sends it once, with the finding, and the log has one settlement`, TIMEOUT, async () => {
+      const { extra, mark } = await killedAfter(writer);
+      const w = await stoppedAt(`reopen-kill-${index}`, 'mr_text_missing', { turns: [FIRST, { text: 'no draft' }, FIXED, PREPARED], reviews: [CLEAN, CLEAN], extra });
+      await w.jobs.writeLedger('app', T, [RISK]);
+      await pickedUp(w, mark, REOPENED, 2, async () => {
+        assert.deepEqual([(await jobOf(w)).state, await entriesOf(w), (await settlesOf(w)).length, await saysTold(w)], ['working', [entry], settles, []]);
+      }, REOPEN);
+      const [told, ...others] = await saysTold(w);
+      assert.ok(String(told!.prompt).startsWith(REOPENED), String(told!.prompt));
+      assert.deepEqual([others, await settlesOf(w), await entriesOf(w)], [[], [['R1', 'fix']], [['R1', 'fixed', 1, undefined]]]);
+    });
+  });
+
+  // At the Fix round limit the job's ledger has a finding beside the risk that the refused Fix held back (R2).
+  const limitCuts = [
+    { what: 'working was published, before the ledger is written', writer: 'state:needs_human>working', entry: ['R9', 'accepted_risk', 0, 'arbiter'] },
+    { what: 'the ledger was written, before the turn starts', writer: 'ledger', entry: ['R9', 'user_fix', 2, undefined] },
+  ];
+  limitCuts.forEach(({ what, writer, entry }, index) => {
+    test(`at the Fix round limit, its runner killed right after ${what}: the message sent at sf serve's start has the risk and the other finding the limit held back, each once`, TIMEOUT, async () => {
+      const { extra, mark } = await killedAfter(writer);
+      const finding = (path: string): unknown => ({ output: { verdict: 'fix', summary: 'One finding.', items: [{ path, problem: `${path} greets anyone.`, expected: 'Check the reader first.', severity: 'major' }], accepted_sensitive: [] } });
+      const turns = [FIRST, { write: { 'README.md': 'hello all\n' }, text: '| R1 | fixed | Done. |' }, { write: { 'README.md': 'hello named reader\n' }, text: '| R2 | fixed | Done. |\n| R9 | fixed | Named. |' }, PREPARED];
+      const w = await stoppedAt(`reopen-limit-${index}`, 'iteration_limit', { turns, reviews: [finding('README.md'), finding('a.txt'), CLEAN], extra: { ...extra, SF_MAX_ITERATIONS: '1' } });
+      await w.jobs.writeLedger('app', T, [...await w.jobs.readLedger('app', T), { ...RISK, id: 'R9' }]);
+      await pickedUp(w, mark, '', 3, async () => {
+        assert.deepEqual([(await jobOf(w)).state, await entriesOf(w), await saysTold(w)], ['working', [['R1', 'fixed', 1, undefined], ['R2', 'open', 2, undefined], entry], []]);
+      }, ['settle', 'app', T, 'R9', 'fix', 'Name them.']);
+      const [told, ...others] = await saysTold(w);
+      const prompt = String(told!.prompt);
+      assert.ok(prompt.startsWith('The user reopened R9, a risk the arbiter accepted, to fix.\n\nThe factory held back Fix 2 at the Fix round limit.'), prompt);
+      assert.deepEqual([...prompt.matchAll(/^- \[(R\d+), major\]/gm)].map(([, id]) => id), ['R2', 'R9'], prompt);
+      assert.ok(prompt.includes('The user decided: fix. Name them.') && !prompt.includes('Fix this finding,'), prompt);
+      assert.deepEqual([others, await settlesOf(w), await entriesOf(w)], [[], [['R9', 'fix']], [['R1', 'fixed', 1, undefined], ['R2', 'fixed', 2, undefined], ['R9', 'fixed', 2, undefined]]]);
+    });
+  });
+
+  test('refused while the user\'s checkout holds the branch: the ledger, the log and the job as they were, and the same command works once the branch is free', TIMEOUT, async () => {
+    const w = await stoppedAt('reopen-branch', 'mr_text_missing', { turns: [FIRST, { text: 'no draft' }, FIXED, PREPARED], reviews: [CLEAN, CLEAN] });
+    try {
+      await w.jobs.writeLedger('app', T, [RISK]);
+      const job = await jobOf(w);
+      git(w.repo, 'checkout', '-q', '--ignore-other-worktrees', job.branch);
+      const refused = await runCli(w.env, REOPEN);
+      assert.equal(refused.code, 1, refused.stdout + refused.stderr);
+      assert.match(refused.stderr, /is checked out in your checkout/);
+      await runnerGone(w);
+      assert.deepEqual([await w.jobs.readLedger('app', T), await jobOf(w), await settlesOf(w), await saysTold(w)], [[RISK], job, [], []]);
+      git(w.repo, 'switch', '-q', 'main');
+      const settled = await runCli(w.env, REOPEN);
+      assert.equal(settled.code, 0, settled.stdout + settled.stderr);
+      await waitFor(w.served, T, 'ready_for_human_review', 2);
+      await runnerGone(w);
+      assert.deepEqual([await entriesOf(w), await settlesOf(w), (await saysTold(w)).length], [[['R1', 'fixed', 1, undefined]], [['R1', 'fix']], 1]);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('at a stop whose Fix is saved and not applied: the saved Fix\'s turn goes first and the message after it; the ledger keeps what the saved Fix changed and has the risk reopened, with one settlement', TIMEOUT, async () => {
+    const name = 'reopen-saved-fix';
+    const run = [['git', 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git')]];
+    const turns = [{ ...FIRST, run }, { write: { 'README.md': 'hello checked reader\n' }, text: 'Fixed as saved.' }, { ...held('reopened'), text: `${FIXED.text}\n| R2 | fixed | Done. |` }, PREPARED];
+    const w = await stoppedAt(name, 'fetch_failed', { turns, reviews: [CLEAN, CLEAN], origin: true });
+    try {
+      // What a stop right after the Fix's fix.md leaves at iteration 1; its ledger has a finding more than the job's.
+      const raised: LedgerEntry = { ...RISK, id: 'R2', path: 'a.txt', status: 'open', asked: 1, settled: null };
+      await w.jobs.writeLedger('app', T, [RISK]);
+      await w.jobs.writeLegacyFixIndex('app', T, []);
+      await w.jobs.writeFixLedger('app', T, 1, { ledger: [RISK, raised], action: 'tests', by: 'factory', counts: {}, note: { results: ['tests-1.json'] } });
+      await w.jobs.writeFix('app', T, { kind: 'iteration', n: 1 }, '## Fix 1: Tests\n\nThe tests failed before the stop.\n');
+      git(w.repo, 'remote', 'set-url', 'origin', join(temp, `${name}-repo-origin.git`));
+      const settled = await runCli(w.env, REOPEN);
+      assert.equal(settled.code, 0, settled.stdout + settled.stderr);
+      await started(w, 'reopened');
+      assert.deepEqual(await w.jobs.readLedger('app', T).then((ledger) => ledger.map((entry) => [entry.id, entry.status, entry.asked, entry.settled?.note])), [['R1', 'user_fix', 1, 'Name them.'], ['R2', 'open', 1, undefined]]);
+      assert.deepEqual(await settlesOf(w), [['R1', 'fix']]);
+      await release(w, 'reopened');
+      await waitFor(w.served, T, 'ready_for_human_review', 2);
+      await runnerGone(w);
+      const prompts = (await fakeLog(w.env)).map((each) => each.prompt);
+      assert.ok(prompts[1]!.startsWith(`/implement .software-factory/${T}.md Fix 1\n`), prompts[1]);
+      assert.ok(prompts[2]!.startsWith(REOPENED), prompts[2]);
+      assert.deepEqual([await entriesOf(w), await settlesOf(w), (await saysTold(w)).length], [[['R1', 'fixed', 1, undefined], ['R2', 'fixed', 1, undefined]], [['R1', 'fix']], 1]);
+      await assertToldOnce(w, 1);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('taken after its run was pinned to the classic engine, so outside a journal: refused, its request dropped, and the ledger, the log and the job as they were', TIMEOUT, async () => {
+    const w = await stoppedAt('reopen-pinned', 'mr_text_missing', { turns: [FIRST, { text: 'no draft' }], reviews: [CLEAN] });
+    try {
+      await w.jobs.writeLedger('app', T, [RISK]);
+      const lock = await runnerLock(w);
+      const { core } = side(w);
+      const pinned = await core.locked(async () => pinClassic({ store: core, locks: core, settings: core }, await jobOf(w), 'command'));
+      await lock.release();
+      assert.equal(pinned.workflow_superseded, 'command');
+      const now = async (): Promise<unknown[]> => [await w.jobs.readLedger('app', T), await readFile(join(w.dir, 'events.jsonl'), 'utf8'), await jobOf(w)];
+      const before = await now();
+      // As the command queues it when the run was pinned after the command checked it.
+      const id = await enqueue(w.dir, { kind: 'say', message: 'The user reopened R1, a risk the arbiter accepted, to fix.', reopens: { id: 'R1', note: 'Name them.' } });
+      const ran = await runCli(w.env, ['run', 'app', T]);
+      assert.equal(ran.code, 0, ran.stdout + ran.stderr);
+      assert.deepEqual(JSON.parse(await readFile(join(w.dir, 'replies', `${id}.json`), 'utf8')), { ok: false, error: { code: 'invalid_state', message: 'The run is on the classic engine now. Nothing was changed. Send sf settle again.' } });
+      assert.deepEqual([await now(), await readdir(join(w.dir, 'queue'))], [before, [`.said-${id}.json`]]);
+    } finally {
+      await stop(w.served);
+    }
+  });
+
+  test('taken by the runner once the job is working: refused, told to no turn, and the risk stays accepted', TIMEOUT, async () => {
+    const w = await workingOn('reopen-working', [{ ...FIRST, startFile: 'first.started', hangTool: { endAfterMs: 15_000 } }, PREPARED]);
+    try {
+      await w.jobs.writeLedger('app', T, [RISK]);
+      // As the command queues it when the job left its stop after the command checked it.
+      const id = await enqueue(w.dir, { kind: 'say', message: 'The user reopened R1, a risk the arbiter accepted, to fix.', reopens: { id: 'R1', note: 'Name them.' } });
+      const reply = join(w.dir, 'replies', `${id}.json`);
+      await until('the reply', () => exists(reply));
+      assert.deepEqual(JSON.parse(await readFile(reply, 'utf8')), { ok: false, error: { code: 'invalid_state', message: 'sf settle needs needs_human; the job is working.' } });
+      assert.deepEqual([(await jobOf(w)).state, await w.jobs.readLedger('app', T), await settlesOf(w)], ['working', [RISK], []]);
+      await waitFor(w.served, T, 'ready_for_human_review', 1);
+      assert.deepEqual([await w.jobs.readLedger('app', T), await saysTold(w)], [[RISK], []]);
+    } finally {
+      await stop(w.served);
+    }
   });
 });

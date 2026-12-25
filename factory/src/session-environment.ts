@@ -25,7 +25,7 @@ const SANDBOX_HIDDEN_PATTERN = /^(ANTHROPIC_\w+|AWS_\w+|GOOGLE_\w+|CLOUD_ML_\w+|
 // The child's environment: the basics, proxies and the Anthropic/Claude auth variables, and the
 // cloud provider's when Claude Code runs on Bedrock or Vertex; nothing of the factory (SF_*) and no
 // inherited Claude session markers. NODE_OPTIONS only as a job runner's heap cap (src/runner-memory.ts),
-// never the given environment's.
+// never the given environment's. SHLVL always 1, whatever the given environment has.
 export function sessionEnvironment(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const cloud = CLOUD_PROVIDER_SWITCHES.some((name) => switchOn(env[name]));
   const result: Record<string, string> = {};
@@ -34,6 +34,10 @@ export function sessionEnvironment(env: NodeJS.ProcessEnv = process.env): Record
       result[name] = value;
     }
   }
+  // Bash takes itself for a remote shell when its input is a socket and its level is below 2, and then
+  // reads ~/.bashrc; where the sandbox hides that file, every command's answer would begin with
+  // "Permission denied". A shell the session starts is at level 2 and does not read it.
+  result.SHLVL = '1';
   const nodeOptions = jobNodeOptions();
   return nodeOptions === undefined ? result : { ...result, NODE_OPTIONS: nodeOptions };
 }

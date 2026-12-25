@@ -609,9 +609,35 @@ test('the Task checks\' parent: made 0700, a wider mode narrowed, a link or a fi
 
 test('no SSH agent: SSH_AUTH_SOCK reaches neither a Claude session nor the Codex gate', () => {
   const env = { PATH: '/bin', HOME: '/h', SSH_AUTH_SOCK: '/run/agent.sock', ANTHROPIC_API_KEY: 'k', SF_STATE_DIR: '/s' };
-  assert.deepEqual(sessionEnvironment(env), { PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'k' });
+  assert.deepEqual(sessionEnvironment(env), { PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'k', SHLVL: '1' });
   // SF-125: the gate gets no other tool's key either.
   assert.deepEqual(gateEnvironment(env), { PATH: '/bin', HOME: '/h' });
+});
+
+test('SF-626: SHLVL is 1 in a session\'s environment, whatever the given environment has', () => {
+  for (const given of [{}, { SHLVL: '0' }, { SHLVL: '5' }]) {
+    assert.equal(sessionEnvironment({ PATH: '/bin', HOME: '/h', ...given }).SHLVL, '1', JSON.stringify(given));
+  }
+});
+
+test('SF-626: a bash that a session starts with a socket as its input does not read ~/.bashrc; without SHLVL it does', async (t) => {
+  const home = await mkdtemp(join(temp, 'bashrc-home-'));
+  await writeFile(join(home, '.bashrc'), 'echo from-bashrc\n');
+  // Node gives a child a socket for a piped input; the command says so itself.
+  const output = (env: Record<string, string>): string => {
+    const ran = spawnSync('bash', ['-c', '[ -S /dev/stdin ] && echo from-command'], { env, encoding: 'utf8', stdio: 'pipe' });
+    assert.deepEqual([ran.error, ran.status], [undefined, 0], ran.stderr);
+    return ran.stdout;
+  };
+  const environment = sessionEnvironment({ PATH: process.env.PATH, HOME: home });
+  assert.equal(output(environment), 'from-command\n');
+  const { SHLVL: _level, ...without } = environment;
+  const read = output(without);
+  if (read === 'from-command\n') {
+    t.skip('this bash was built without the habit of reading ~/.bashrc when its input is a socket');
+    return;
+  }
+  assert.equal(read, 'from-bashrc\nfrom-command\n');
 });
 
 test('the Implementer session: every query gets the prompt\'s deny list plus the path denials and the sandbox with their filesystem lists, built once per session object; a failing build fails the turn', async () => {

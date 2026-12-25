@@ -21,6 +21,7 @@ import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { readWorkflowView } from '../src/dashboard-workflow.js';
 import { saveRegistry } from '../src/registry.js';
+import { changeWorkflowText, type WorkflowValue } from '../src/workflow-edit.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
@@ -1315,7 +1316,8 @@ test('workflow client: the details\' Model and Effort say each value and where i
     return names.map((name) => settingRows(page)[name]);
   };
   const codexNames = ['Codex model', 'Codex effort'];
-  const bare = await classic('app', { SF_MODEL: '' });
+  // The default rule may ask Codex too, so no row of the plan check says that nothing uses it.
+  const bare = await classic('app', { SF_MODEL: '', SF_TASK_CHECK_CODEX: 'auto' });
   const model = 'SF_CODEX_MODEL is not set';
   const effort = 'SF_CODEX_EFFORT is not set';
   // Codex's three cases, alike in the gate, the plan check and the plan revision.
@@ -1351,7 +1353,7 @@ test('workflow client: the details\' Model and Effort say each value and where i
   }
 
   // The environment's values, then the workflow file's over them.
-  const env = { SF_MODEL: 'claude-opus-5-6[1m]', SF_CODEX_MODEL: 'gpt-env', SF_CODEX_EFFORT: 'low', SF_REVIEW_EFFORT: 'xhigh' };
+  const env = { SF_MODEL: 'claude-opus-5-6[1m]', SF_CODEX_MODEL: 'gpt-env', SF_CODEX_EFFORT: 'low', SF_REVIEW_EFFORT: 'xhigh', SF_TASK_CHECK_CODEX: 'auto' };
   const codexOwn = codexOf('gpt-6.3-astra', 'high');
   const set = await openWorkflow(await classic('app', env), codexOwn);
   assert.deepEqual([pair(set, 'implement')[0], pair(set, 'claude_review')[1], pair(set, 'codex_gate')], ['Opus 5.6 [1m] · set for the whole factory (SF_MODEL)', 'xhigh · set for the whole factory (SF_REVIEW_EFFORT)', ['gpt-env · set for the whole factory (SF_CODEX_MODEL)', 'low · set for the whole factory (SF_CODEX_EFFORT)']]);
@@ -1365,10 +1367,9 @@ test('workflow client: the details\' Model and Effort say each value and where i
 
 test('workflow client: a value on the rail leads to its row in the details, scrolled into view, with the focus on the row while it has no control; only the own file\'s value is "only here"; one choices lacks is text; the arrow keys go from name to name; without can_edit_overlay, form or choices no row has a control', async () => {
   const selection = await classic('app', {}, ['steps:', '  design_review: {enabled: true}', '  implement: {effort: low}']);
-  const form = { engine: 'workflow', models: { claude: ['claude-opus-5-6[1m]'], codex: [] }, efforts: { claude: ['low', 'high'], codex: ['low'] } };
   const open = async (given: Record<string, unknown>): Promise<Page> => {
     const page = await openPage('#workflow');
-    reads(page).at(-1)!.respond(200, { ...answer(selection), form, can_edit_overlay: true, ...given });
+    reads(page).at(-1)!.respond(200, { ...answer(selection), form: FORM, can_edit_overlay: true, ...given });
     await page.flush();
     return page;
   };
@@ -1405,6 +1406,105 @@ test('workflow client: a value on the rail leads to its row in the details, scro
   const full = await open({});
   stepButton(full, 'implement').click();
   assert.ok(inspector(full).querySelectorAll('dd button').length > 0);
+});
+
+// The form's part of an answer, app on the new engine.
+const FORM = { engine: 'workflow', models: { claude: ['claude-opus-5-6[1m]'], codex: [] }, efforts: { claude: ['low', 'high'], codex: ['low'] } };
+// The buttons of a value's group in the details, the pressed one marked by a star.
+const offered = (page: Page, at: string): string[] => inspector(page).querySelectorAll('dd button').filter((node) => node.dataset.wf?.startsWith(`fm:${at}=`) === true)
+  .map((node) => `${node.textContent}${node.getAttribute('aria-pressed') === 'true' ? '*' : ''}`);
+
+test('workflow client: the switches, who checks and the rounds as buttons, none pressed under the default rule or without rounds; an answer whose choices lack them shows the same rows without a control', async () => {
+  const selection = await classic('web');
+  const open = async (choices: unknown): Promise<Page> => {
+    const page = await openPage('#workflow');
+    reads(page).at(-1)!.respond(200, { ...answer({ ...selection, choices }), form: FORM, can_edit_overlay: true });
+    await page.flush();
+    return page;
+  };
+  const full = await open(selection.choices);
+  const older = await open(Object.fromEntries(Object.entries(selection.choices!).filter(([, choice]) => choice.values === undefined)));
+  for (const [key, at, row, text, buttons] of [
+    ['simplify', 'steps.simplify.enabled', 'Enabled', 'on · the factory\'s own', ['On*', 'Off']],
+    ['plan:task_check', 'planning.task_check.enabled', 'Automatic checks in this workspace', undefined, ['On*', 'Off']],
+    ['plan:task_check', 'planning.task_check.executor', 'Who checks', undefined, ['Claude alone', 'Codex alone', 'Claude and Codex']],
+    ['plan:plan_revision', 'planning.plan_revision.enabled', 'Revision in this workspace', undefined, ['On', 'Off*']],
+    ['plan:plan_revision', 'planning.plan_revision.rounds', 'Rounds', undefined, ['1', '2', '3', '4', '5']],
+  ] as const) {
+    stepButton(full, key).click();
+    assert.deepEqual(offered(full, at), buttons, at);
+    const cell = inspector(full).querySelectorAll('dd').find((node) => node.dataset.wf === `row:${at}`)!;
+    // An effort's control: one group with the row's name.
+    assert.deepEqual([cell.querySelectorAll('.seg2').length, cell.querySelector('.seg2')!.getAttribute('aria-label'), cell.querySelectorAll('input').length], [1, row, 0], at);
+    stepButton(older, key).click();
+    assert.equal(settingRows(older)[row], cell.querySelector('.wf-value')!.textContent, at);
+    assert.ok(text === undefined || settingRows(older)[row] === text, settingRows(older)[row]);
+    assert.deepEqual(offered(older, at), [], at);
+  }
+  // The answer still has the other values: they keep their controls.
+  assert.ok(offered(older, 'planning.plan_revision.effort').length > 0);
+  // What a switch takes away goes by the step's action, not by its name.
+  const renamed = await openPage('#workflow');
+  const off = { optional: true, enabled: false, enabled_in: 'overlay' };
+  const nodes = [groupNode('job', 'sequential', null), stepNode('second_look', 'job', { ...off, action_handler: 'claude_review' }), stepNode('codex_gate', 'job', { ...off, action_handler: 'simplify' })];
+  reads(renamed).at(-1)!.respond(200, { ...answer({ ...webSelection(), nodes }), form: FORM, can_edit_overlay: false });
+  await renamed.flush();
+  stepButton(renamed, 'second_look').click();
+  assert.equal(settingRows(renamed).Enabled, 'off · set for this workspaceCodex alone reviews every change. A Task that asks for the Claude review does not start.');
+  stepButton(renamed, 'codex_gate').click();
+  assert.equal(settingRows(renamed).Enabled, 'off · set for this workspace');
+  // An answer from before the files were named says on or off alone.
+  const before = await openWorkflow({ ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' ? { ...node, enabled_in: undefined, added_in: undefined } : node)) });
+  stepButton(before, 'design_review').click();
+  assert.equal(settingRows(before).Enabled, 'off');
+});
+
+test('workflow client: the rail shows a draft\'s switches, who checks and the rounds: a step turned off grey and without its values, a card "off", the agents that check, the loop\'s rounds; without a button or a mark of their own', async () => {
+  const env = { SF_TASK_CHECK_CODEX: 'auto' };
+  const page = await openPage('#workflow');
+  reads(page).at(-1)!.respond(200, { ...answer(await classic('app', env)), form: FORM, can_edit_overlay: true });
+  await page.flush();
+  let seen = page.requests.length;
+  // A choice clicked, its requests answered as the server would: the text changed, its projection.
+  const choose = async (key: string, at: string, value: WorkflowValue): Promise<void> => {
+    stepButton(page, key).click();
+    control(page, `fm:${at}=${value}`)!.click();
+    await page.flush();
+    for (; seen < page.requests.length; seen += 1) {
+      const request = page.requests[seen]!;
+      if (request.method === 'GET') {
+        request.respond(200, { content: null, sha256: null });
+      } else {
+        const { content, change } = JSON.parse(request.body!) as { content: string; change?: { at: string; value: WorkflowValue | null } };
+        const changed = change === undefined ? { content } : changeWorkflowText(content, change.at, change.value);
+        assert.ok('content' in changed);
+        const projection = await classic('app', env, changed.content.split('\n').slice(2, -1));
+        request.respond(200, { ok: true, result: { valid: true, projection, ...(change === undefined ? {} : { content: changed.content }) } });
+      }
+      await page.flush();
+    }
+  };
+  const tagged = (node: FakeElement): string[] => node.querySelectorAll('.wp-offtag').map((tag) => tag.textContent);
+  const simplify = rowOf(page, 'simplify');
+  assert.deepEqual([simplify.classList.contains('wp-off'), tagged(simplify), pairs(simplify).length], [false, [], 2]);
+  await choose('simplify', 'steps.simplify.enabled', false);
+  await choose('codex_gate', 'steps.codex_gate.enabled', false);
+  await choose('plan:task_check', 'planning.task_check.executor', 'codex');
+  await choose('plan:plan_revision', 'planning.plan_revision.rounds', 4);
+  const [off, card] = [rowOf(page, 'simplify'), cardOf(page, 'Codex gate')];
+  assert.deepEqual([off.classList.contains('wp-off'), tagged(off), pairs(off)], [true, ['off in this workspace'], []]);
+  assert.deepEqual([card.classList.contains('wp-off'), tagged(card), pairs(card)], [true, ['off'], []]);
+  assert.deepEqual(pairs(rowOf(page, 'task_check')), ['Codex model|Codex default', 'Codex effort|Codex default']);
+  assert.equal(rowOf(page, 'plan_revision').querySelector('.wp-looplabel')!.textContent, '↺ Back to Plan check, up to 4 rounds');
+  const rail = root(page).querySelector('.wp-railcard')!;
+  assert.deepEqual(rail.querySelectorAll('button').filter((node) => /\.(?:enabled|executor|rounds)$/.test(node.dataset.wf ?? '')).length, 0);
+  assert.equal(rail.querySelectorAll('.wp-mark').length, 0);
+  assert.deepEqual(root(page).querySelectorAll('.fm-bar .fm-changes li').map((node) => node.textContent), [
+    'Plan check, Who checks: the default rule → Codex alone · set for this workspace', 'Plan revision, Rounds: 2 · from workspaces.json → 4 · set for this workspace',
+    'Codex gate, Enabled: on · the factory\'s own → off · set for this workspace', 'Simplify, Enabled: on · the factory\'s own → off · set for this workspace',
+  ]);
+  await choose('plan:task_check', 'planning.task_check.enabled', false);
+  assert.deepEqual([rowOf(page, 'task_check').classList.contains('wp-off'), pairs(rowOf(page, 'task_check'))], [true, ['Automatic checks|off in this workspace']]);
 });
 
 test('workflow client: a workflow without planning has no Planning band and no Start rule', async () => {

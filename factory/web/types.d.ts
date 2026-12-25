@@ -1540,17 +1540,20 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // template's condition in words; origin: the template's step or one an overlay inserted; model_in
 // and effort_in: the settings file that set the step's own value, null for the template's or none;
 // skills_from: whether its skills are its own list or its role's, null when its launch uses none;
-// skills_in: as model_in, for its own list; overlay_paths: what a workspace overlay may set on it;
-// action_settings: each field of the action with the setting it reads, its value in the selection's
-// settings; launch_settings: the settings an agent step's launch takes its model and effort from on
-// each engine where no file states them, null for the agent's own default and for any other step.
-// skills_from, skills_in, action_settings and launch_settings are absent in an older projection, such
-// as the one a dashboard capture serves from the installed factory).
+// skills_in: as model_in, for its own list; enabled_in: the settings file that set enabled, null for
+// the template's or none; added_in: the one that adds the step, null for the template's;
+// overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
+// with the setting it reads, its value in the selection's settings; launch_settings: the settings an
+// agent step's launch takes its model and effort from on each engine where no file states them, null
+// for the agent's own default and for any other step. skills_from, skills_in, enabled_in, added_in,
+// action_settings and launch_settings are absent in an older projection, such as the one a dashboard
+// capture serves from the installed factory).
 interface WorkflowViewStep {
   type: 'step';
   id: string;
   parent: string;
   origin: 'template' | 'inserted';
+  added_in?: 'shared' | 'overlay' | null;
   overlay_paths: string[];
   template_when: string | null;
   executor: string;
@@ -1577,6 +1580,7 @@ interface WorkflowViewStep {
   budget: { cost_usd: number | null; codex_tokens: number | null } | null;
   optional: boolean;
   enabled: boolean;
+  enabled_in?: 'shared' | 'overlay' | null;
   floor: 'tests' | 'e2e' | 'review' | 'evidence' | null;
   command: string | null;
   lock: string | null;
@@ -1715,11 +1719,12 @@ interface WorkflowViewPlanning {
 // The selected workspace's workflow: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
 // flow in depth-first child order, the flow's own group first; planning: null without one;
 // settings: the settings referenced, with their values and sources; overlay and shared: whether the
-// workspace's own file and the shared settings file take part; choices: each model and effort the
-// form can set, by its place in the workspace's file, with the agent that takes it, whether that file
-// states it (a null too) and what holds without that file; mark and below_mark: what tells a model's
-// name that is not shown, the one that holds and below's, from another such name; choices is absent
-// from an older server).
+// workspace's own file and the shared settings file take part; choices: each value the form can set,
+// by its place in the workspace's file: a model or an effort with the agent that takes it, any other
+// with its allowed values in the order of the buttons, each with whether that file states it (a null
+// too) and what holds without that file (below, its value of the kind the file holds, null where
+// nothing gives one); mark and below_mark: what tells a model's name that is not shown, the one that
+// holds and below's, from another such name; choices is absent from an older server).
 type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
@@ -1727,7 +1732,11 @@ type WorkflowViewSelection =
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
-    choices?: Record<string, { agent: 'claude' | 'codex'; own: boolean; below: WorkflowViewPolicyValue; mark?: string; below_mark?: string }>;
+    choices?: Record<string, {
+      agent?: 'claude' | 'codex'; values?: Array<string | number | boolean>; own: boolean;
+      below: { value: string | number | boolean | null; from: 'overlay' | 'shared' | 'setting' | 'default' | 'workspaces.json'; setting: string | null };
+      mark?: string; below_mark?: string;
+    }>;
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 

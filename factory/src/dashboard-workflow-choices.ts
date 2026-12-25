@@ -1,26 +1,35 @@
 // What the Workflow page's form needs beside the workflow it shows (src/dashboard-workflow.ts). In a
-// projection, choices: each model and effort a workspace's own file can set, by its place in that
-// file (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN), with the agent that takes it, whether that file
-// states it and what holds without that file. In the page's read, form: the workspace's engine, the
+// projection, choices: each value of the form that a workspace's own file can set, by its place in that
+// file (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN): a model or an effort with the agent that takes
+// it, a value of VALUES with the allowed ones, each with whether that file states it and what holds
+// without that file. In the page's read, form: the workspace's engine, the
 // model names in use and each agent's effort levels. Every name passes the page's filters
 // (modelOrNull, plainOrNull); of a model's name they leave out, only a mark goes (markOf).
 import { createHmac, randomBytes } from 'node:crypto';
 import {
-  modelOrNull, NOT_SHOWN, type WorkflowViewNode, type WorkflowViewPlanning, type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy, type WorkflowViewSetting, type WorkflowViewStep,
+  modelOrNull, NOT_SHOWN, type WorkflowViewCheckPolicy, type WorkflowViewNode, type WorkflowViewPlanning, type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy, type WorkflowViewSetting,
+  type WorkflowViewStep,
 } from './dashboard-workflow.js';
+import { MAX_REVISION_ROUNDS } from './registry.js';
 import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, resolveWorkflowModel, takesModel } from './workflow-agent.js';
+import type { WorkflowValue } from './workflow-edit.js';
 import { type Path, place } from './workflow-graph.js';
-import { PLAN_REVISION_STAGE, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 import { parseSource, readOverlay, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { readWorkspaceEngine, type WorkspaceEngine } from './workspace-engine.js';
 
 export type WorkflowViewAgent = 'claude' | 'codex';
-// own: whether the workspace's own file states the value, a null too (it takes a step's value away, so
-// the setting's holds). below: what holds without that file: the shared file's value, else the
-// template's own (default, without a setting), else the one of the setting named, else none (null: the
-// agent's own default decides). mark and below_mark: for a model whose name is left out of the
-// answer (NOT_SHOWN), the one that holds and below's, what tells it from another such name.
-export type WorkflowViewChoice = { agent: WorkflowViewAgent; own: boolean; below: WorkflowViewPolicyValue; mark?: string; below_mark?: string };
+// What holds without the workspace's own file, of the kind that the file holds: the shared file's value,
+// else the one of workspaces.json, else the template's own (default, without a setting), else the one
+// of the setting named, else none (null: the agent's own default decides, or the default rule, or no
+// rounds are set).
+export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json'; setting: string | null };
+// agent: the one that takes a model or an effort; values: any other value's allowed ones, in the order
+// of the page's buttons; each entry has one of the two. own: whether the workspace's own file states
+// the value, a null too (it takes a step's value away, so the setting's holds). mark and below_mark: for
+// a model whose name is left out of the answer (NOT_SHOWN), the one that holds and below's, what tells
+// it from another such name.
+export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowValue[]; own: boolean; below: WorkflowViewBelow; mark?: string; below_mark?: string };
 // engine: which engine the workspace's next job runs on; models: the names in use, sorted, under the
 // agent that runs each; efforts: each agent's levels, ascending.
 export type WorkflowViewForm = { engine: 'classic' | 'workflow'; models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]> };
@@ -30,6 +39,11 @@ export type WorkflowViewForm = { engine: 'classic' | 'workflow'; models: Record<
 type Values = { nodes: readonly WorkflowViewNode[]; planning: WorkflowViewPlanning | null; workflow: Template };
 
 const FIELDS = ['model', 'effort'] as const;
+// The allowed values of the fields that are chosen among a few, as the schema checks them, in the order
+// of the page's buttons.
+const VALUES = {
+  enabled: [true, false], executor: TASK_CHECK_EXECUTORS, rounds: Array.from({ length: MAX_REVISION_ROUNDS }, (_, index) => index + 1),
+} as const satisfies Record<string, readonly WorkflowValue[]>;
 const agentOf = (handler: unknown): WorkflowViewAgent | undefined => (handler === 'claude' || handler === 'codex' ? handler : undefined);
 const stepsIn = (nodes: readonly WorkflowViewNode[]): WorkflowViewStep[] => nodes.filter((node) => node.type === 'step');
 
@@ -84,6 +98,21 @@ function revisionBelow({ value, source }: WorkflowViewRevisionPolicy['model'], s
   return source === 'shared' ? { value, from: 'shared', setting: null } : { value, from: source === setting ? 'setting' : 'default', setting };
 }
 
+// A step's switch in the layer under the changed file: on unless a file under it says otherwise, a step
+// that only the changed file adds too.
+const switchBelow = (under: WorkflowViewStep | undefined): WorkflowViewBelow => ({ value: under?.enabled ?? true, from: under?.enabled_in ?? 'default', setting: null });
+
+// The plan check's switch and who checks in that layer; the default rule is no value of the file's.
+const checksBelow = ({ enabled, executor }: WorkflowViewCheckPolicy): Record<'enabled' | 'executor', WorkflowViewBelow> => ({
+  enabled: { value: enabled.value === 'on', from: enabled.from, setting: null }, executor: { value: executor.value === 'default' ? null : executor.value, from: executor.from, setting: null },
+});
+
+// The plan revision's switch or its rounds in that layer, each of the shared file, of workspaces.json
+// or nobody's.
+const registryBelow = ({ value, source }: WorkflowViewRevisionPolicy['enabled' | 'rounds']): WorkflowViewBelow => (
+  { value, from: source === 'shared' || source === 'workspaces.json' ? source : 'default', setting: null }
+);
+
 type Json = { [key: string]: unknown };
 
 // Where a workflow has the value of a place in the file; undefined without that step or stage.
@@ -117,40 +146,49 @@ const PLANNING_ACTIONS: Readonly<Record<WorkflowViewAgent, ActionBinding>> = {
 
 // The values a person can choose in the workflow shown, by their places, each with whether the
 // changed file states it (own, by its path in the workflow) and what the layer under that file gives
-// (under). setting: a setting as it holds for the workspace; config: the settings' whole names, for
-// the marks.
+// (under); a step has a switch only with optional: true. setting: a setting as it holds for the
+// workspace; config: the settings' whole names, for the marks.
 export function choicesOf(
   shown: Values, under: Values, own: (path: Path) => boolean, setting: (name: string) => WorkflowViewSetting | undefined, config: ModelSettings,
 ): Record<string, WorkflowViewChoice> {
   const steps = new Map(stepsIn(under.nodes).map((step) => [step.id, step]));
   // action: what names the setting that gives the model where no file does.
-  const rows: Array<{ at: string; agent: WorkflowViewAgent; below: WorkflowViewPolicyValue; action: ActionBinding | undefined }> = [];
+  const rows: Array<{ at: string; of: Pick<WorkflowViewChoice, 'agent' | 'values'>; below: WorkflowViewBelow; action?: ActionBinding | undefined }> = [];
+  const chosen = (stage: string, field: keyof typeof VALUES, below: WorkflowViewBelow): void => void rows.push({ at: `${stage}.${field}`, of: { values: [...VALUES[field]] }, below });
   for (const step of stepsIn(shown.nodes)) {
     const agent = step.executor_kind === 'agent' ? agentOf(step.executor_handler) : undefined;
     if (agent !== undefined) {
       const { action, modelled } = launchOf(shown.workflow, step);
       // Its launch takes every effort.
-      rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({ at: `steps.${step.id}.${field}`, agent, below: stepBelow(step, steps.get(step.id), field, setting), action })));
+      rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({ at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting), action })));
+    }
+    if (step.optional) {
+      chosen(`steps.${step.id}`, 'enabled', switchBelow(steps.get(step.id)));
     }
   }
   const stages = new Map((under.planning?.stages ?? []).map((stage) => [stage.id, stage]));
   for (const { id } of shown.planning?.stages ?? []) {
     const { policy = null, revision_policy: revision = null } = stages.get(id) ?? {};
     if (id === TASK_CHECK_STAGE && policy !== null) {
+      const { enabled, executor } = checksBelow(policy);
+      chosen(`planning.${id}`, 'enabled', enabled);
+      chosen(`planning.${id}`, 'executor', executor);
       rows.push(...(['claude', 'codex'] as const).flatMap((agent) => FIELDS.map((field) => ({
-        at: `planning.${id}.${agent}.${field}`, agent, below: policy[agent][field], action: PLANNING_ACTIONS[agent],
+        at: `planning.${id}.${agent}.${field}`, of: { agent }, below: policy[agent][field], action: PLANNING_ACTIONS[agent],
       }))));
     }
     if (id === PLAN_REVISION_STAGE && revision !== null) {
+      chosen(`planning.${id}`, 'enabled', registryBelow(revision.enabled));
+      chosen(`planning.${id}`, 'rounds', registryBelow(revision.rounds));
       rows.push(...([['model', 'SF_CODEX_MODEL'], ['effort', 'SF_CODEX_EFFORT']] as const).map(([field, name]) => ({
-        at: `planning.${id}.${field}`, agent: 'codex' as const, below: revisionBelow(revision[field], name), action: PLANNING_ACTIONS.codex,
+        at: `planning.${id}.${field}`, of: { agent: 'codex' as const }, below: revisionBelow(revision[field], name), action: PLANNING_ACTIONS.codex,
       })));
     }
   }
-  return Object.fromEntries(rows.map(({ at, agent, below, action }): [string, WorkflowViewChoice] => {
+  return Object.fromEntries(rows.map(({ at, of, below, action }): [string, WorkflowViewChoice] => {
     const path = pathIn(shown.workflow, at);
     const [mark, belowMark] = at.endsWith('.model') ? [shown, under].map(({ workflow }) => markOf(modelIn(workflow, at, action, config))) : [];
-    return [at, { agent, own: path !== undefined && own(path), below, ...(mark === undefined ? {} : { mark }), ...(belowMark === undefined ? {} : { below_mark: belowMark }) }];
+    return [at, { ...of, own: path !== undefined && own(path), below, ...(mark === undefined ? {} : { mark }), ...(belowMark === undefined ? {} : { below_mark: belowMark }) }];
   }));
 }
 

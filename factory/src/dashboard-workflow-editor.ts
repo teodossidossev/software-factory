@@ -34,9 +34,9 @@ const PASSED: ReadonlySet<string> = new Set([...Object.keys(OVERLAY_ERRORS), 'ov
 
 // A string that encodes to UTF-8 as it is: no lone surrogate.
 const text = z.string().refine((value) => !/\p{Cs}/u.test(value));
-const VALIDATE_BODY = z.strictObject({ content: text, change: z.strictObject({ at: z.string().regex(WORKFLOW_VALUE_PATTERN), value: text.nullable() }).optional() });
+const VALIDATE_BODY = z.strictObject({ content: text, change: z.strictObject({ at: z.string().regex(WORKFLOW_VALUE_PATTERN), value: z.union([text, z.number(), z.boolean()]).nullable() }).optional() });
 const SAVE_BODY = z.strictObject({ content: text, sha256: z.string().regex(SHA256).nullable() });
-const VALIDATE_SHAPE = '{"content": string, "change"?: {"at": <the place of a model or an effort>, "value": string | null}}';
+const VALIDATE_SHAPE = '{"content": string, "change"?: {"at": <the place of a value of the form>, "value": string | number | boolean | null}}';
 const SAVE_SHAPE = '{"content": string, "sha256": <64 lowercase hexadecimal digits> | null}';
 
 // The editor's refusal as it is, or internal_error with one fixed log line for anything else.

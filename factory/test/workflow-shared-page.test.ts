@@ -3,8 +3,9 @@
 // a step's own model and effort); the line above the YAML names the files that take part; a fault in
 // the shared file is named with its line on the page, and before its message in Preview and Save,
 // never quoted; the editor's first text extends the shared file wherever its entry exists. Then the
-// form: a step's and the planning's model and effort chosen on the page, from the click on the rail
-// to the file on the disk. The page is the fake one of test/support/fake-dom.ts, its reads and posts
+// form: a step's and the planning's model and effort, the switches, who checks a plan and the rounds
+// chosen on the page, from the click to the file on the disk, with the sentences that say what a
+// value takes away. The page is the fake one of test/support/fake-dom.ts, its reads and posts
 // answered by a real dashboard over a settings folder of the test's own.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -53,12 +54,13 @@ const CANARIES = ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'
 const SWITCHED = { schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: CANARIES }] };
 
 // A dashboard with the editor on it, over a settings folder with the workspace app (and the others
-// named), app on the workflow engine unless old; settings: more of the factory's environment.
-async function withSite(work: (site: Site) => Promise<void>, { old = false, settings = {}, others = [] }: { old?: boolean; settings?: Record<string, string>; others?: string[] } = {}): Promise<void> {
+// named), app on the workflow engine unless old; settings: more of the factory's environment; entry:
+// more of app's entry in workspaces.json.
+async function withSite(work: (site: Site) => Promise<void>, { old = false, settings = {}, others = [], entry = {} }: { old?: boolean; settings?: Record<string, string>; others?: string[]; entry?: Body } = {}): Promise<void> {
   const name = `shared-page-${counter++}`;
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, false);
-  await saveRegistry({ workspaces: Object.fromEntries(['app', ...others].map((workspace) => [workspace, { read_checkout: repo }])) }, env.config);
+  await saveRegistry({ workspaces: Object.fromEntries(['app', ...others].map((workspace) => [workspace, { read_checkout: repo, ...(workspace === 'app' ? entry : {}) }])) }, env.config);
   await mkdir(join(env.config, 'workflows'));
   await mkdir(env.state, { recursive: true });
   if (!old) {
@@ -562,7 +564,7 @@ const type = (page: Page, at: string, name: string): void => {
   field.value = name;
   field.dispatch('input');
 };
-const RUNS = 'Jobs, plan checks and plan revisions that start after Save take these values; running ones keep theirs.';
+const RUNS = 'Jobs, plan checks and plan revisions that start after Save take these values; running ones keep theirs. A plan revision that these values no longer allow stops.';
 const HEAD = 'schema_version: 1\nextends: classic\n';
 // A workspace's file that sets Implement's effort alone.
 const effort = (level: string): string => `${HEAD}steps:\n  implement:\n    effort: ${level}\n`;
@@ -1886,6 +1888,324 @@ test('the editor open while another workspace is chosen: its preview waits for t
     await form.settle();
     assert.deepEqual([facts(), engine(), source(page).value], ['Model Claude Code defaultEffort Claude Code default', true, text]);
   }, { others: ['beta'] });
+});
+
+// ---------- The form's other values: on or off, who checks a plan, the rounds ----------
+
+const SIMPLIFY = 'steps.simplify.enabled';
+const CHECKS = 'planning.task_check.enabled';
+const WHO = 'planning.task_check.executor';
+const REVISION = 'planning.plan_revision.enabled';
+const ROUNDS = 'planning.plan_revision.rounds';
+// The details that hold a value, by its place.
+const holderOf = (at: string): string => (at.startsWith('steps.') ? at.split('.')[1]! : `plan:${at.split('.')[1]}`);
+// A value's button clicked where its details are open, its requests answered.
+async function choose(form: Form, at: string, value: string | number | boolean): Promise<void> {
+  select(form.page, holderOf(at));
+  pickOf(form.page, at, String(value))!.click();
+  await form.settle();
+}
+// The sentences right under a row's value: what the value means, or why it has no switch.
+const said = (page: Page, row: string): string[] => (rows(page)[row]!.children as FakeElement[]).filter((node) => node.tagName === 'P').map((node) => node.textContent);
+// The same after its details are selected.
+function saidAt(page: Page, key: string, row = 'Enabled'): string[] {
+  select(page, key);
+  return said(page, row);
+}
+const SWITCH = ['On', 'Off'];
+const starred = (names: string[], pressed: string): string[] => names.map((name) => (name === pressed ? `${name}*` : name));
+const PEOPLE = ['Claude alone', 'Codex alone', 'Claude and Codex'];
+
+test('a workspace without a file: Simplify off, Claude alone, two rounds and the revision on, each by a click with its line in the bar and no setting\'s name; one Save writes them, the switches and the number as such', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined);
+    const form = await openForm(site);
+    const { page } = form;
+    const here = 'set for this workspace';
+    const planned: string[] = [];
+    const steps: string[] = [];
+    for (const [at, value, before, after, line] of [
+      [SIMPLIFY, false, starred(SWITCH, 'On'), starred(SWITCH, 'Off'), `Simplify, Enabled: on · the factory's own → off · ${here}`],
+      [WHO, 'claude', PEOPLE, starred(PEOPLE, 'Claude alone'), `Plan check, Who checks: the default rule → Claude alone · ${here}`],
+      [ROUNDS, 2, ['1', '2', '3', '4', '5'], ['1', '2*', '3', '4', '5'], `Plan revision, Rounds: not set → 2 · ${here}`],
+      [REVISION, true, starred(SWITCH, 'Off'), starred(SWITCH, 'On'), `Plan revision, Revision in this workspace: off · the factory's own → on · ${here}`],
+    ] as const) {
+      select(page, holderOf(at));
+      assert.deepEqual(offered(page, at), before, at);
+      await choose(form, at, value);
+      assert.deepEqual([offered(page, at), focused(page)], [after, `fm:${at}=${value}`], at);
+      (at === SIMPLIFY ? steps : planned).push(line);
+      assert.deepEqual([...barLines(page)].sort(), [...planned, ...steps].sort());
+      assert.doesNotMatch(barOf(page)!.textContent, /SF_|\(.*\)|config\.toml|plan_revision|task_check/);
+      assert.equal(await ownText(site), null);
+    }
+    assert.ok(barOf(page)!.textContent.includes(RUNS));
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.equal(await ownText(site), `${HEAD}steps:\n  simplify:\n    enabled: false\nplanning:\n  task_check:\n    executor: claude\n  plan_revision:\n    rounds: 2\n    enabled: true\n`);
+    assert.deepEqual([barSays(page), barOf(page)!.textContent.includes(RUNS)], ['Saved workflows/app.yaml.', true]);
+    assert.deepEqual([details(page, 'simplify').Enabled, details(page, 'plan:plan_revision').Rounds], ['off · set for this workspace', '2 · set for this workspace']);
+  });
+});
+
+test('a switch, who checks and the rounds given back to the shared file\'s, the factory\'s and the value of workspaces.json: the button says what then holds, and a click on the value underneath does the same', async () => {
+  const common = file('classic', { steps: { simplify: { enabled: false } }, planning: { task_check: { executor: 'codex' } } });
+  // Each value the own file states, what its button says, the value underneath and its button (none for the default rule and for no rounds), and the row after.
+  const cases = async (shared: string | undefined, entry: Body, list: Array<[at: string, own: unknown, says: string, under: string | null, row: string, after: string]>): Promise<void> => withSite(async (site) => {
+    for (const [at, own, says, under, row, after] of list) {
+      const [first, second, field] = at.split('.') as [string, string, string];
+      const text = `${stringify({ schema_version: 1, extends: shared === undefined ? 'classic' : 'shared' })}# ours\n${stringify({ [first]: { [second]: { [field]: own } } })}`;
+      for (const by of ['button', 'value']) {
+        if (by === 'value' && under === null) {
+          continue;
+        }
+        await site.put(shared, text);
+        const form = await openForm(site);
+        const { page } = form;
+        select(page, holderOf(at));
+        assert.equal(partOfRow(page, at, 'back')!.textContent, says, at);
+        (by === 'button' ? partOfRow(page, at, 'back') : pickOf(page, at, under!))!.click();
+        await form.settle();
+        assert.deepEqual([valueOf(rows(page)[row]!), partOfRow(page, at, 'back') === undefined], [after, true], `${at} by its ${by}`);
+        named(page, 'save')!.click();
+        await form.settle();
+        assert.equal(await ownText(site), `${stringify({ schema_version: 1, extends: shared === undefined ? 'classic' : 'shared' })}# ours\n`, `${at} by its ${by}`);
+      }
+    }
+  }, { entry });
+  await cases(common, {}, [
+    [SIMPLIFY, true, 'Use the shared value: off', 'false', 'Enabled', 'off · from the shared settings'],
+    [WHO, 'both', 'Use the shared value: Codex alone', 'codex', 'Who checks', 'Codex alone · from the shared settings'],
+  ]);
+  await cases(undefined, {}, [
+    [SIMPLIFY, false, 'Use the factory\'s value: on', 'true', 'Enabled', 'on · the factory\'s own'],
+    [CHECKS, false, 'Use the factory\'s value: on', 'true', 'Automatic checks in this workspace', 'on · the factory\'s own'],
+    [WHO, 'claude', 'Use the factory\'s value: the default rule', null, 'Who checks', 'Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket\'s planner is Claude Code or the Task\'s text was not last written by ChatGPT (the default rule) · the factory\'s own'],
+    [ROUNDS, 3, 'Use the factory\'s value: not set', null, 'Rounds', 'not set (default: set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json)'],
+  ]);
+  await cases(undefined, { plan_revision: { rounds: 2 } }, [
+    [ROUNDS, 3, 'Use the value from workspaces.json: 2', '2', 'Rounds', '2 (workspaces.json: plan_revision.rounds)'],
+    [REVISION, false, 'Use the value from workspaces.json: on', 'true', 'Revision in this workspace', 'on (workspaces.json: plan_revision)'],
+  ]);
+});
+
+test('the revision turned on while no rounds are set is refused in its row and the draft stays; with the rounds chosen it is taken, and then the rounds cannot be given back', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined);
+    const form = await openForm(site);
+    const { page } = form;
+    const refusal = 'Not changed. Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.';
+    await choose(form, SIMPLIFY, false);
+    const draft = barLines(page);
+    await choose(form, REVISION, true);
+    assert.deepEqual([noteOf(page, REVISION), offered(page, REVISION), focused(page), barLines(page)], [refusal, starred(SWITCH, 'Off'), `fm:${REVISION}=true`, draft]);
+    await choose(form, ROUNDS, 2);
+    await choose(form, REVISION, true);
+    assert.deepEqual([noteOf(page, REVISION), offered(page, REVISION), barLines(page).length], ['', starred(SWITCH, 'On'), 3]);
+    partOfRow(page, ROUNDS, 'back')!.click();
+    await form.settle();
+    assert.deepEqual([noteOf(page, ROUNDS), offered(page, ROUNDS)], [refusal, ['1', '2*', '3', '4', '5']]);
+  });
+});
+
+test('the Codex gate turned off is taken, the Claude review after it refused: no review would be left', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined);
+    const form = await openForm(site);
+    const { page } = form;
+    await choose(form, 'steps.codex_gate.enabled', false);
+    assert.deepEqual([said(page, 'Enabled'), barLines(page)], [
+      ['Claude alone reviews every change. A Task that asks for the Codex gate does not start.'], ['Codex gate, Enabled: on · the factory\'s own → off · set for this workspace'],
+    ]);
+    await choose(form, 'steps.claude_review.enabled', false);
+    assert.equal(noteOf(page, 'steps.claude_review.enabled'), 'Not changed. No review is left: the Claude review is off here, and the Codex gate is off too (workflows/app.yaml: steps.codex_gate.enabled). The last review does not replace them.');
+    assert.deepEqual([offered(page, 'steps.claude_review.enabled'), said(page, 'Enabled'), barLines(page).length], [starred(SWITCH, 'On'), [], 1]);
+    // The gate on again, the Claude review goes.
+    await choose(form, 'steps.codex_gate.enabled', true);
+    await choose(form, 'steps.claude_review.enabled', false);
+    assert.deepEqual([said(page, 'Enabled'), saidAt(page, 'codex_gate')], [['Codex alone reviews every change. A Task that asks for the Claude review does not start.'], []]);
+  }, { settings: { SF_GATE: 'codex', SF_CODEX: process.execPath } });
+});
+
+const NO_SKILL = ['It does not run: no skill is set for it.'];
+const UNCHECKED = ['No plan is checked unless somebody asks for it, and none is revised. Where plans start by themselves, a new one starts unchecked.'];
+const NOT_REVISED = ['It does not run while the automatic plan checks are off.'];
+
+test('what a step\'s switch means, by its action and only in that state: the last review and Design review off, the last review on without a skill; none for Simplify and Hand-over; the editor\'s preview says it too', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined);
+    const form = await openForm(site);
+    const { page } = form;
+    assert.deepEqual([saidAt(page, 'last_review'), saidAt(page, 'design_review')], [NO_SKILL, ['A Task that claims a redesign or a nontrivial change does not start without a waiver.']]);
+    await choose(form, 'steps.last_review.enabled', false);
+    assert.deepEqual(said(page, 'Enabled'), ['Nobody reads the finished change once more before the commit.']);
+    await choose(form, 'steps.design_review.enabled', true);
+    assert.deepEqual(said(page, 'Enabled'), []);
+    for (const id of ['simplify', 'handover']) {
+      assert.deepEqual(saidAt(page, id), [], id);
+      await choose(form, `steps.${id}.enabled`, false);
+      assert.deepEqual([valueOf(rows(page).Enabled!), said(page, 'Enabled')], ['off · set for this workspace', []], id);
+    }
+    // In the editor the same rows and sentences, without a control.
+    named(page, 'edit')!.click();
+    await form.settle();
+    assert.deepEqual([saidAt(page, 'last_review'), root(page).querySelectorAll('.fm').length], [['Nobody reads the finished change once more before the commit.'], 0]);
+
+    // A list of its own, an empty one too, decides over the workspace's key.
+    for (const [skills, says] of [[['code-review'], []], [[], NO_SKILL]] as const) {
+      await site.put(undefined, file('classic', { steps: { last_review: { skills } } }));
+      assert.deepEqual(saidAt((await openForm(site)).page, 'last_review'), says);
+    }
+    // Its action bound without the workspace's key: the page does not know whether it has a skill.
+    await site.put(undefined, file('classic', { bindings: { actions: { last_review: { executor: 'claude', handler: 'last_review' } } } }));
+    assert.deepEqual(saidAt((await openForm(site)).page, 'last_review'), []);
+  });
+  await withSite(async (site) => {
+    await site.put(undefined);
+    assert.deepEqual(saidAt((await openForm(site)).page, 'last_review'), [], 'the workspace\'s key alone');
+    await site.put(undefined, file('classic', { steps: { last_review: { skills: [] } } }));
+    assert.deepEqual(saidAt((await openForm(site)).page, 'last_review'), NO_SKILL, 'the empty list wins');
+  }, { entry: { last_review_skill: '/srv/skills/last-review' } });
+});
+
+test('what the planning\'s values mean: the checks off, the revision on without them, here or on this machine, and the agent that does not check, whose controls stay', async () => {
+  const row = 'Automatic checks in this workspace';
+  const revision = 'Revision in this workspace';
+  await withSite(async (site) => {
+    await site.put(undefined);
+    const form = await openForm(site);
+    const { page } = form;
+    const claude = (): string[][] => ['Claude model', 'Claude effort'].map((name) => saidAt(page, 'plan:task_check', name));
+    const codex = (): string[][] => ['Codex model', 'Codex effort'].map((name) => saidAt(page, 'plan:task_check', name));
+    const [none, onlyClaude, onlyCodex] = [[[], []], Array(2).fill(['Not used: only Claude checks.']), Array(2).fill(['Not used: only Codex checks.'])];
+    assert.deepEqual([saidAt(page, 'plan:task_check', row), saidAt(page, 'plan:plan_revision', revision)], [[], []]);
+    await choose(form, WHO, 'claude');
+    assert.deepEqual([claude(), codex()], [none, onlyClaude]);
+    assert.deepEqual([offered(page, 'planning.task_check.codex.effort').length, partOfRow(page, 'planning.task_check.codex.model', 'name') !== undefined], [4, true]);
+    await choose(form, WHO, 'codex');
+    assert.deepEqual([claude(), codex()], [onlyCodex, none]);
+    await choose(form, WHO, 'both');
+    assert.deepEqual([claude(), codex()], [none, none]);
+    await choose(form, CHECKS, false);
+    assert.deepEqual([said(page, row), saidAt(page, 'plan:plan_revision', revision)], [UNCHECKED, NOT_REVISED]);
+    await choose(form, REVISION, false);
+    assert.deepEqual(said(page, revision), []);
+    await choose(form, REVISION, true);
+    await choose(form, CHECKS, true);
+    assert.deepEqual([said(page, row), saidAt(page, 'plan:plan_revision', revision)], [[], []]);
+  }, { entry: { plan_revision: { rounds: 2 } } });
+  await withSite(async (site) => {
+    await site.put(undefined);
+    const { page } = await openForm(site);
+    assert.deepEqual([saidAt(page, 'plan:task_check', row), saidAt(page, 'plan:plan_revision', revision)], [[], NOT_REVISED]);
+  }, { entry: { plan_revision: { rounds: 2 } }, settings: { SF_TASK_CHECK_AUTO: 'off' } });
+});
+
+// A settings file's entry that adds a step after another one.
+const adds = (id: string, after: string, more: Body = {}): Body => ({ after, step: { id, executor: 'claude', action: 'simplify', ...more } });
+
+test('an added step: with optional: true it is turned off, the own file\'s in its entry, the shared file\'s under steps; without the line its row says it has no switch and names the file that adds it; the answer names the file of each switch and of each added step', async () => {
+  await withSite(async (site) => {
+    const shared = file('classic', { insert_after: [adds('common', 'clean', { optional: true }), adds('common_fixed', 'common')], steps: { handover: { enabled: false } } });
+    const own = `${file('shared', { insert_after: [adds('tidy', 'implement', { optional: true }), adds('tidy_fixed', 'tidy')], steps: { design_review: { enabled: true } } })}# the end\n`;
+    await site.put(shared, own);
+    const shown = await readOk(site);
+    const files = (id: string): Array<string | null> => {
+      const step = stepIn(shown, id);
+      return [step.enabled_in, step.added_in];
+    };
+    assert.deepEqual(['simplify', 'handover', 'design_review', 'common', 'tidy'].map(files), [[null, null], ['shared', null], ['overlay', null], [null, 'shared'], [null, 'overlay']]);
+
+    const form = await openForm(site);
+    const { page } = form;
+    for (const [id, name] of [['tidy_fixed', 'workflows/app.yaml'], ['common_fixed', 'workflows/_shared.yaml']] as const) {
+      select(page, id);
+      assert.deepEqual([valueOf(rows(page).Enabled!), offered(page, `steps.${id}.enabled`), said(page, 'Enabled')],
+        ['on · the factory\'s own', [], [`It has no switch. For one, add the line "optional: true" to this step in ${name}.`]], id);
+    }
+    // A step of the template without a switch has no such row.
+    select(page, 'implement');
+    assert.equal(Object.hasOwn(rows(page), 'Enabled'), false);
+    await choose(form, 'steps.tidy.enabled', false);
+    assert.deepEqual([valueOf(rows(page).Enabled!), said(page, 'Enabled')], ['off · set for this workspace', []]);
+    await choose(form, 'steps.common.enabled', false);
+    named(page, 'save')!.click();
+    await form.settle();
+    const entry = '      id: tidy\n      executor: claude\n      action: simplify\n      optional: true\n';
+    assert.ok(own.includes(entry));
+    assert.equal(await ownText(site), own.replace(entry, `${entry}      enabled: false\n`).replace('    enabled: true\n', '    enabled: true\n  common:\n    enabled: false\n'));
+    assert.deepEqual([stepIn(await readOk(site), 'tidy').enabled_in, stepIn(await readOk(site), 'common').enabled_in], ['overlay', 'overlay']);
+  });
+});
+
+test('an action\'s own setting named "enabled" or "skills" stays plain text: the switch, its sentences and the one on skills stand only at the step\'s own row, which the click changes', async () => {
+  await withSite(async (site) => {
+    const binding = (handler: string): Body => ({ executor: 'claude', handler, settings: { enabled: 'SF_HANDOFF', skills: 'SF_HANDOFF' } });
+    const text = file('classic', {
+      bindings: { actions: { simplify: binding('simplify'), design_review: binding('design_review'), last_review: binding('last_review') } },
+      insert_after: [adds('tidy', 'implement')], steps: { last_review: { skills: ['code-review'] } },
+    });
+    await site.put(undefined, text);
+    const form = await openForm(site);
+    const { page } = form;
+    // Every row of that name: its value, its place, its sentences and how many controls it has.
+    const all = (name: string): unknown[] => {
+      const cells = settingsPart(page).querySelectorAll('dt, dd');
+      return cells.flatMap((cell, index) => (index % 2 === 0 && cell.textContent === name ? [cells[index + 1]!] : []))
+        .map((cell) => [valueOf(cell), cell.dataset.wf, (cell.children as FakeElement[]).filter((node) => node.tagName === 'P').map((node) => node.textContent), cell.querySelectorAll('.fm').length]);
+    };
+    const bound = ['checkout (SF_HANDOFF, default)', undefined, [], 0];
+    const off = ['A Task that claims a redesign or a nontrivial change does not start without a waiver.'];
+    const at = 'steps.design_review.enabled';
+    select(page, 'design_review');
+    assert.deepEqual(all('Enabled'), [bound, ['off · the factory\'s own', `row:${at}`, off, 1]]);
+    assert.deepEqual(offered(page, at), starred(SWITCH, 'Off'));
+    await choose(form, at, true);
+    assert.deepEqual(all('Enabled'), [bound, ['on · set for this workspace', `row:${at}`, [], 1]]);
+    // An added step without a switch, and the sentence on a step's skills.
+    select(page, 'tidy');
+    assert.deepEqual(all('Enabled'), [bound, ['on · the factory\'s own', undefined, ['It has no switch. For one, add the line "optional: true" to this step in workflows/app.yaml.'], 0]]);
+    select(page, 'last_review');
+    assert.deepEqual(all('Skills'), [bound, ['code-review · set for this workspace', undefined, ['Skills are chosen in the YAML, step by step.'], 0]]);
+    named(page, 'save')!.click();
+    await form.settle();
+    assert.equal(await ownText(site), `${text}  design_review:\n    enabled: true\n`);
+  });
+});
+
+test('on the old engine a step\'s switch says the file\'s word, without a control and a sentence; the four planning rows have theirs', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined, file('classic', { steps: { last_review: { enabled: false } }, insert_after: [adds('tidy', 'implement')], planning: { task_check: { enabled: false, executor: 'claude' } } }));
+    const form = await openForm(site);
+    const { page } = form;
+    for (const [id, words] of [['last_review', 'off · set for this workspace'], ['design_review', 'off · the factory\'s own'], ['simplify', 'on · the factory\'s own'], ['tidy', 'on · the factory\'s own']] as const) {
+      select(page, id);
+      assert.deepEqual([valueOf(rows(page).Enabled!), said(page, 'Enabled'), root(page).querySelectorAll('.fm').length], [words, [], 0], id);
+    }
+    assert.deepEqual([saidAt(page, 'plan:task_check', 'Automatic checks in this workspace'), said(page, 'Codex model')], [UNCHECKED, ['Not used: only Claude checks.']]);
+    assert.deepEqual([offered(page, CHECKS), offered(page, WHO)], [starred(SWITCH, 'Off'), starred(PEOPLE, 'Claude alone')]);
+    assert.deepEqual(saidAt(page, 'plan:plan_revision', 'Revision in this workspace'), NOT_REVISED);
+    await choose(form, ROUNDS, 5);
+    assert.deepEqual([offered(page, REVISION), barLines(page)], [starred(SWITCH, 'On'), ['Plan revision, Rounds: 2 · from workspaces.json → 5 · set for this workspace']]);
+  }, { old: true, entry: { plan_revision: { rounds: 2 } } });
+});
+
+test('somebody who cannot edit sees the rows and what the values mean, no control, and not how an added step gets a switch', async () => {
+  await withSite(async (site) => {
+    await site.put(undefined, file('classic', { insert_after: [adds('tidy', 'implement')], planning: { task_check: { enabled: false, executor: 'claude' } } }));
+    const page = await openPage();
+    const request = page.requests.find(({ path }) => path.startsWith('api/workflows'))!;
+    const reply = await fetchRaw(new URL(request.path, site.dashboard.url));
+    // The dashboard's answer, as one without the editor gives it.
+    request.respond(200, { ...JSON.parse(reply.body), can_edit_overlay: false });
+    await page.flush();
+    assert.deepEqual([saidAt(page, 'last_review'), saidAt(page, 'tidy'), valueOf(rows(page).Enabled!)], [NO_SKILL, [], 'on · the factory\'s own']);
+    assert.deepEqual([saidAt(page, 'plan:task_check', 'Automatic checks in this workspace'), said(page, 'Codex effort'), valueOf(rows(page)['Who checks']!)], [UNCHECKED, ['Not used: only Claude checks.'], 'Claude alone · set for this workspace']);
+    for (const key of ['simplify', 'last_review', 'tidy', 'plan:task_check', 'plan:plan_revision']) {
+      select(page, key);
+      assert.equal(root(page).querySelectorAll('.fm').length, 0, key);
+    }
+  });
 });
 
 test('the effective workflow and its sources are the same in Preview, after Save and on the page', async () => {

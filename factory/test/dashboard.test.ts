@@ -1022,10 +1022,12 @@ test('dashboard: what the Workflow page\'s form offers: the engine, the efforts 
     assert.ok(app.selection?.state === 'ok');
     const { choices } = app.selection;
     assert.deepEqual(Object.keys(choices!).filter((at) => at.startsWith('planning.')), [
-      'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.plan_revision.model', 'planning.plan_revision.effort',
+      'planning.task_check.enabled', 'planning.task_check.executor',
+      'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort',
+      'planning.plan_revision.enabled', 'planning.plan_revision.rounds', 'planning.plan_revision.model', 'planning.plan_revision.effort',
     ]);
-    // Every step an agent runs, off or added too; Design review without a model, no other step.
-    assert.deepEqual([...new Set(Object.keys(choices!).filter((at) => at.startsWith('steps.')).map((at) => at.split('.')[1]))], ['implement', 'fix', 'claude_review', 'codex_gate', 'simplify', 'polish', 'mr_text', 'last_review', 'design_review'].sort((a, b) => {
+    // Every step an agent runs, off or added too; Design review without a model; and Hand-over for its switch alone, no other step.
+    assert.deepEqual([...new Set(Object.keys(choices!).filter((at) => at.startsWith('steps.')).map((at) => at.split('.')[1]))], ['implement', 'fix', 'claude_review', 'codex_gate', 'simplify', 'polish', 'mr_text', 'last_review', 'design_review', 'handover'].sort((a, b) => {
       const order = app.selection!.state === 'ok' ? app.selection!.nodes.map((node) => node.id) : [];
       return order.indexOf(a) - order.indexOf(b);
     }));
@@ -1062,6 +1064,50 @@ test('dashboard: what the Workflow page\'s form offers: the engine, the efforts 
     const project = (given: typeof loaded) => projectWorkflowView('app', given, { read_checkout: temp }, settings);
     assert.deepEqual(project(loaded).choices!['steps.implement.model'], own(below('from-template', 'default', null)));
     assert.equal(Object.hasOwn(project({ ...loaded, layers: () => [] }), 'choices'), false);
+  });
+});
+
+test('dashboard: choices of the switches, of who checks and of the rounds: the allowed values in order, whether the own file states each, and what holds below from the shared file, workspaces.json, the template or nothing; a switch only with optional: true', async () => {
+  await withConfigDir('dash-workflows-switches', async (config) => {
+    await saveRegistry({ workspaces: { app: { read_checkout: join(temp, 'app-repo'), plan_revision: { rounds: 2 } }, bare: { read_checkout: join(temp, 'bare-repo') }, web: { read_checkout: join(temp, 'web-repo') } } }, config);
+    await mkdir(join(config, 'workflows'));
+    const put = (name: string, ...lines: string[]): Promise<void> => writeFile(join(config, 'workflows', `${name}.yaml`), ['schema_version: 1', ...lines, ''].join('\n'));
+    await put('_shared', 'extends: classic', 'steps:', '  simplify: {enabled: false}', 'planning:', '  task_check: {enabled: false, executor: claude}', '  plan_revision: {enabled: true, rounds: 4}',
+      'insert_after:', '  - after: clean', '    step: {id: common, executor: claude, action: simplify, optional: true, enabled: false}');
+    await put('app', 'extends: classic', 'steps:', '  codex_gate: {enabled: true}', 'planning:', '  task_check: {enabled: false}', '  plan_revision: {rounds: 3}',
+      'insert_after:', '  - after: clean', '    step: {id: tidy, executor: claude, action: simplify, optional: true, enabled: false}', '  - after: tidy', '    step: {id: fixed, executor: claude, action: simplify}');
+    await put('web', 'extends: shared', 'steps:', '  simplify: {enabled: true}', 'planning:', '  task_check: {executor: both}');
+    const choices = async (name: string) => {
+      const payload = await readWorkflowView(name, config, true, loadConfig({ HOME: temp, SF_STATE_DIR: join(temp, 'dash-workflows-switches-state') }));
+      assert.ok(payload?.selection?.state === 'ok');
+      return payload.selection.choices!;
+    };
+    const [SWITCH, WHO, ROUNDS] = [[true, false], ['claude', 'codex', 'both'], [1, 2, 3, 4, 5]];
+    const entry = (values: unknown[], value: unknown, from: string, own = false) => ({ values, own, below: { value, from, setting: null } });
+    const expect = async (name: string, expected: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const given = await choices(name);
+      for (const [at, choice] of Object.entries(expected)) {
+        assert.deepEqual(given[at], choice, `${name}: ${at}`);
+      }
+      return given;
+    };
+    const app = await expect('app', {
+      'steps.simplify.enabled': entry(SWITCH, true, 'default'), 'steps.codex_gate.enabled': entry(SWITCH, true, 'default', true), 'steps.handover.enabled': entry(SWITCH, true, 'default'), 'steps.tidy.enabled': entry(SWITCH, true, 'default', true),
+      'planning.task_check.enabled': entry(SWITCH, true, 'default', true), 'planning.task_check.executor': entry(WHO, null, 'default'),
+      'planning.plan_revision.enabled': entry(SWITCH, true, 'workspaces.json'), 'planning.plan_revision.rounds': entry(ROUNDS, 2, 'workspaces.json', true),
+    });
+    // Neither a step of the template nor an added one has a switch without the line optional: true.
+    for (const id of ['implement', 'commit', 'fixed']) {
+      assert.equal(Object.hasOwn(app, `steps.${id}.enabled`), false, id);
+    }
+    assert.equal(Object.hasOwn(app, 'steps.fixed.effort'), true);
+    await expect('web', {
+      'steps.simplify.enabled': entry(SWITCH, false, 'shared', true), 'steps.common.enabled': entry(SWITCH, false, 'shared'),
+      'planning.task_check.enabled': entry(SWITCH, false, 'shared'), 'planning.task_check.executor': entry(WHO, 'claude', 'shared', true),
+      'planning.plan_revision.enabled': entry(SWITCH, true, 'shared'), 'planning.plan_revision.rounds': entry(ROUNDS, 4, 'shared'),
+    });
+    await put('bare', 'extends: classic');
+    await expect('bare', { 'planning.plan_revision.enabled': entry(SWITCH, false, 'default'), 'planning.plan_revision.rounds': entry(ROUNDS, null, 'default') });
   });
 });
 
@@ -1447,14 +1493,15 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     // Save {content, sha256} with a lowercase digest or null; strings that do not encode to UTF-8 as
     // they are (a lone surrogate) are refused too.
     const changes = [
-      'null', '{}', '[]', '"steps.fix.model"', '{"at":"steps.fix.model"}', '{"value":"x"}', '{"at":"steps.fix.model","value":1}', '{"at":"steps.fix.model","value":"\\ud800"}', '{"at":"steps.fix.model","value":"x","extra":1}',
-      ...['steps.fix.enabled', 'steps.fix', 'steps.Fix.model', 'steps.fix.model.x', 'planning.task_check.model', 'planning.plan_revision.codex.model', 'planning.task_check.other.model', 'limits.review_max_turns', '', ' steps.fix.model', 'steps.fix.model\\n']
+      'null', '{}', '[]', '"steps.fix.model"', '{"at":"steps.fix.model"}', '{"value":"x"}', '{"at":"steps.fix.model","value":["x"]}', '{"at":"steps.simplify.enabled","value":[false]}', '{"at":"planning.plan_revision.rounds","value":{"value":2}}',
+      '{"at":"steps.fix.model","value":"\\ud800"}', '{"at":"steps.fix.model","value":"x","extra":1}',
+      ...['steps.fix.optional', 'planning.plan_revision.executor', 'steps.fix', 'steps.Fix.model', 'steps.fix.model.x', 'planning.task_check.model', 'planning.plan_revision.codex.model', 'planning.task_check.other.model', 'limits.review_max_turns', '', ' steps.fix.model', 'steps.fix.model\\n']
         .map((at) => `{"at":"${at}","value":"x"}`),
     ].map((change) => `{"content":"x","change":${change}}`);
     for (const body of ['{}', '{"content":1}', '{"content":null}', '{"content":"x","sha256":null}', '[]', 'null', '"x"', '{"content":"\\ud800"}', '{"change":{"at":"steps.fix.model","value":"x"}}', ...changes]) {
       const reply = await sent(validate, undefined, { body });
       assert.deepEqual([reply.status, JSON.parse(reply.body).error], [400, {
-        code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string, "change"?: {"at": <the place of a model or an effort>, "value": string | null}}; no other keys, and the strings must be well-formed.',
+        code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string, "change"?: {"at": <the place of a value of the form>, "value": string | number | boolean | null}}; no other keys, and the strings must be well-formed.',
       }], body);
     }
     for (const body of ['{"content":"x"}', '{"content":"x","sha256":"ABC"}', `{"content":"x","sha256":"${'A'.repeat(64)}"}`, `{"content":"x","sha256":"${'a'.repeat(63)}"}`, '{"content":null,"sha256":null}',
@@ -1496,9 +1543,22 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     assert.deepEqual(changed, { ok: true, result: { ...plain.result, content: commented.replace('low', 'max') } });
     const back = JSON.parse((await sent(validate, { content: commented, change: { at: 'steps.fix.effort', value: null } })).body);
     assert.equal(back.result.content, `${STARTER}    # kept\n`);
+    for (const [at, value, lines] of [
+      ['steps.simplify.enabled', false, '  simplify:\n    enabled: false\n'], ['planning.task_check.enabled', false, 'planning:\n  task_check:\n    enabled: false\n'],
+      ['planning.task_check.executor', 'claude', 'planning:\n  task_check:\n    executor: claude\n'], ['planning.plan_revision.rounds', 2, 'planning:\n  plan_revision:\n    rounds: 2\n'],
+      ['planning.plan_revision.enabled', false, 'planning:\n  plan_revision:\n    enabled: false\n'],
+    ] as const) {
+      const answer = JSON.parse((await sent(validate, { content: commented, change: { at, value } })).body);
+      const unchanged = JSON.parse((await sent(validate, { content: `${commented}${lines}` })).body);
+      assert.deepEqual(answer, { ok: true, result: { ...unchanged.result, content: `${commented}${lines}` } }, at);
+      assert.equal(answer.result.projection.choices[at].own, true, at);
+    }
     assert.equal(await stat(overlayFile).then(() => true, () => false), false, 'a check writes nothing');
     for (const [change, message] of [
       [{ at: 'steps.fix.effort', value: 'huge' }, undefined], [{ at: 'steps.design_review.model', value: 'opus' }, undefined], [{ at: 'steps.nowhere.model', value: 'opus' }, undefined],
+      [{ at: 'planning.plan_revision.rounds', value: 6 }, 'Must be at most 5.'], [{ at: 'steps.implement.enabled', value: false }, 'Only an optional step can be disabled.'],
+      [{ at: 'planning.task_check.enabled', value: 'false' }, undefined],
+      [{ at: 'steps.fix.model', value: 1 }, 'A model\'s name starts with a letter or a digit, has only letters, digits and . _ : / -, and may end in one part in square brackets.'],
       [{ at: 'steps.fix.model', value: 'my model' }, 'A model\'s name starts with a letter or a digit, has only letters, digits and . _ : / -, and may end in one part in square brackets.'],
     ] as const) {
       const answer = JSON.parse((await sent(validate, { content: commented, change })).body);

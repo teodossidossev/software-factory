@@ -1,10 +1,13 @@
 // workflow-form.js, the dashboard's script right after workflow-editor.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-form.ts into dist/web/: the Workflow page's form, which
-// chooses a model or an effort of the workspace shown in its own file. The values it knows are the
-// projection's choices, each by its place in that file ("steps.implement.effort"). In the details a
-// value's row has its controls under it: the effort levels or the model names in use as buttons, a
-// field for another name, and the button that gives the workspace's own value back; only where the
-// page's answer says can_edit_overlay and has form and choices, and not at a step on the old engine.
+// chooses a value of the workspace shown in its own file: a model or an effort, whether a step, the
+// plan check or the plan revision runs, who checks a plan and in how many rounds it is revised. The
+// values it knows are the projection's choices, each by its place in that file
+// ("steps.implement.effort"). In the details a value's row has its controls under it: the allowed
+// values, the effort levels or the model names in use as buttons, a field for another name, and the
+// button that gives the workspace's own value back; only where the page's answer says
+// can_edit_overlay and has form and choices, and not at a step on the old engine. Where wpMeaning has
+// a sentence on a value, it stands under it, for whoever cannot edit and in the editor's preview too.
 //
 // A choice changes the workspace's draft, the one the editor has (workflow-editor.js), and writes
 // nothing: without unsaved changes the file is read and checked as it is first, then the check gets
@@ -19,7 +22,7 @@
 // the compiler keeps it a script, so its top-level names stay the page's globals.
 'use strict';
 
-const FM_RUNS = 'Jobs, plan checks and plan revisions that start after Save take these values; running ones keep theirs.';
+const FM_RUNS = 'Jobs, plan checks and plan revisions that start after Save take these values; running ones keep theirs. A plan revision that these values no longer allow stops.';
 // A name the server left out of its answer (src/dashboard-workflow.ts NOT_SHOWN): none to choose.
 const FM_NOT_SHOWN = '<may be a path: not shown>';
 
@@ -63,13 +66,13 @@ interface FmPlace { key: string; name: string; own: boolean; mark: string | unde
 function fmPlace(shown: WfShown, at: string): FmPlace | undefined {
   const choice = shown.choices !== undefined && Object.hasOwn(shown.choices, at) ? shown.choices[at] : undefined;
   const found = (key: string, name: string, value: WpValue): FmPlace => ({ key, name, own: choice?.own ?? value.item.from === ED_TARGET.source, mark: choice?.mark, value });
-  const step = /^steps\.([^.]+)\.(model|effort)$/.exec(at);
+  const step = /^steps\.([^.]+)\.(model|effort|enabled)$/.exec(at);
   if (step !== null) {
     const node = shown.nodes.find((item): item is WorkflowViewStep => item.type === 'step' && item.id === step[1]);
-    return node === undefined ? undefined : found(node.id, wpStepWords(node).name, wpStepValue(shown, node, step[2] as WpField));
+    return node === undefined ? undefined : found(node.id, wpStepWords(node).name, step[2] === 'enabled' ? wpStepSwitch(node) : wpStepValue(shown, node, step[2] as WpField));
   }
   for (const stage of shown.planning?.stages ?? []) {
-    const value = wpStageValues(stage).find(([place]) => place === at)?.[1];
+    const value = [...wpStageChosen(stage), ...wpStageValues(stage)].find(([place]) => place === at)?.[1];
     if (value !== undefined) {
       return found(`plan:${stage.id}`, stage.label, value);
     }
@@ -127,7 +130,7 @@ function fmNames(shown: WfShown, agent: 'claude' | 'codex'): string[] {
   const names = Object.entries(shown.choices ?? {}).filter(([at, choice]) => choice.agent === agent && at.endsWith('.model'))
     .flatMap(([at, choice]) => [fmPlace(shown, at)?.value.item.value, choice.below.value]);
   return [...new Set([...wf.form!.models[agent], ...names, agent === 'codex' ? wf.codex.model.value : null])]
-    .filter((name): name is string => name != null && name !== FM_NOT_SHOWN).sort();
+    .filter((name): name is string => typeof name === 'string' && name !== FM_NOT_SHOWN).sort();
 }
 
 const fmTypedKey = (at: string): string => `${wf.workspace ?? ''} ${at}`;
@@ -169,33 +172,35 @@ function fmTyped(at: string): HTMLElement[] {
   return [row, el('p', 'muted fs12', `Nothing checks this name before ${what} starts with it.`)];
 }
 
-// The controls under a value's row: the levels or the names, the one in force pressed, another name
-// for a model, the button that gives the own value back, and what became of the last choice.
+// The controls under a value's row: the allowed values, the levels or the names, the one in force
+// pressed, another name for a model, the button that gives the own value back, and what became of the
+// last choice.
 function fmControls(shown: WfShown, at: string): HTMLElement[] {
   const place = fmPlace(shown, at);
   if (place === undefined || !fmChoosable(shown, at)) {
     return [];
   }
   const { field, label, codex, item } = place.value;
-  const { agent, below } = shown.choices![at]!;
+  const { agent, values, below } = shown.choices![at]!;
   const box = el('div', 'fm');
-  const group = el('div', field === 'effort' ? 'seg2' : 'fm-names');
+  const group = el('div', field === 'model' ? 'fm-names' : 'seg2');
   group.setAttribute('role', 'group');
   group.setAttribute('aria-label', label);
-  for (const name of field === 'effort' ? wf.form!.efforts[agent] : fmNames(shown, agent)) {
-    const words = wpFieldWords(field, name);
-    const pick = button(`fm-pick${item.value === name ? ' on' : ''}`, words, { wf: `fm:${at}=${name}` });
-    pick.setAttribute('aria-pressed', String(item.value === name));
-    if (words !== name) {
-      pick.append(document.createTextNode(' '), el('code', '', name));
+  for (const value of values ?? (agent === undefined ? [] : field === 'effort' ? wf.form!.efforts[agent] : fmNames(shown, agent))) {
+    const words = wpPickWords(field, value);
+    const pick = button(`fm-pick${item.value === value ? ' on' : ''}`, words, { wf: `fm:${at}=${value}` });
+    pick.setAttribute('aria-pressed', String(item.value === value));
+    if (field === 'model' && words !== value) {
+      pick.append(document.createTextNode(' '), el('code', '', String(value)));
     }
-    pick.addEventListener('click', () => void fmChoose(at, name, pick.dataset.wf!));
+    pick.addEventListener('click', () => void fmChoose(at, value, pick.dataset.wf!));
     fmSwitch(pick);
     group.append(pick);
   }
   box.append(group, ...(field === 'model' ? fmTyped(at) : []));
   if (place.own) {
-    const back = button('btn small fm-back', `Use the ${below.from === 'shared' ? 'shared' : 'factory\'s'} value: ${wpValueWords(codex, field, below.value)}`, { wf: `fm:${at}:back` });
+    const whose = below.from === 'workspaces.json' ? 'value from workspaces.json' : below.from === 'shared' ? 'shared value' : 'factory\'s value';
+    const back = button('btn small fm-back', `Use the ${whose}: ${wpValueWords(codex, field, below.value)}`, { wf: `fm:${at}:back` });
     back.addEventListener('click', () => void fmChoose(at, null, back.dataset.wf!));
     fmSwitch(back);
     box.append(back);
@@ -207,28 +212,34 @@ function fmControls(shown: WfShown, at: string): HTMLElement[] {
   return [box];
 }
 
-// The rows of what is selected: a value the workspace's file can set in an element of its own, with
-// its controls under it and a name for the rail's click (fmGo); and two sentences where the page's
-// form does not reach: a step's skills, and a model its launch does not take.
-function fmRows(shown: WfShown, found: WfFound, rows: ReadonlyArray<[string, string]>): HTMLElement {
-  const step = found.kind === 'step' && found.step.executor_kind === 'agent' ? found.step : null;
-  const places = new Map(found.kind === 'stage' ? wpStageValues(found.stage).map(([at, { label }]) => [label, at])
-    : step === null ? [] : [['Model', `steps.${step.id}.model`], ['Effort', `steps.${step.id}.effort`]]);
+// The rows of what is selected: a value the workspace's file can set in an element of its own, what
+// it means (wpMeaning) and its controls under it, and a name for the rail's click (fmGo); and three
+// sentences where the page's form does not reach: a step's skills, a model its launch does not take,
+// and an added step without a switch. All go by the row's place, never by its name.
+function fmRows(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): HTMLElement {
+  const step = found.kind === 'step' ? found.step : null;
   const list = el('dl', 'wf-dl');
-  for (const [name, text] of rows) {
-    const at = places.get(name);
+  for (const [name, text, at] of rows) {
+    const ofStep = (field: string): boolean => step !== null && at === `steps.${step.id}.${field}`;
     const row = el('dd');
+    const means = at === undefined ? null : wpMeaning(shown, found, at);
+    const meaning = means === null ? [] : [el('p', 'muted fs12', means)];
     if (at !== undefined && shown.choices !== undefined && Object.hasOwn(shown.choices, at)) {
       row.dataset.wf = `row:${at}`;
       row.setAttribute('tabindex', '-1');
-      row.append(el('span', 'wf-value', text), ...fmControls(shown, at));
+      row.append(el('span', 'wf-value', text), ...meaning, ...fmControls(shown, at));
     } else {
       row.textContent = text;
-      if (step !== null && name === 'Model' && fmChoosable(shown, `steps.${step.id}.effort`)) {
+      row.append(...meaning);
+      if (ofStep('model') && fmChoosable(shown, `steps.${step!.id}.effort`)) {
         row.append(el('p', 'muted fs12', 'This step always takes the factory\'s model.'));
       }
+      const without = ofStep('enabled') && fmEditable(shown) && fmTaken(at!) ? wpNoSwitch(shown, step!) : null;
+      if (without !== null) {
+        row.append(el('p', 'muted fs12', without));
+      }
     }
-    if (step !== null && name === 'Skills' && wf.canEdit && !workflowEditorOpen()) {
+    if (ofStep('skills') && step!.executor_kind === 'agent' && wf.canEdit && !workflowEditorOpen()) {
       row.append(el('p', 'muted fs12', 'Skills are chosen in the YAML, step by step.'));
     }
     list.append(el('dt', '', name), row);
@@ -305,7 +316,7 @@ type FmChecked = { content: string; projection: WfShown };
 type FmChanged = { draft: EdDraft; fresh: boolean; back: boolean; answer: FmChecked | null };
 
 // One question to the check: the text it passes with, or why it is not taken.
-async function fmAsk(workspace: string, body: { content: string; change?: { at: string; value: string | null } }): Promise<FmChecked | string> {
+async function fmAsk(workspace: string, body: { content: string; change?: { at: string; value: WpItem['value'] } }): Promise<FmChecked | string> {
   let answer: WorkflowOverlayPreview;
   try {
     answer = (await edAnswer(post(`${overlayPath(workspace)}/validate`, body))) as WorkflowOverlayPreview;
@@ -318,7 +329,7 @@ async function fmAsk(workspace: string, body: { content: string; change?: { at: 
 // The draft with one value changed (null: given back), not applied yet: the draft with unsaved
 // changes, else the file as it is now, read and checked. answer null: the value is in force there
 // already. A string says why it is not taken; undefined: the choice was dropped meanwhile.
-async function fmChange(workspace: string, at: string, value: string | null, run: number): Promise<FmChanged | string | undefined> {
+async function fmChange(workspace: string, at: string, value: WpItem['value'], run: number): Promise<FmChanged | string | undefined> {
   const dropped = (): boolean => run !== fm.run;
   const held = fmDraft();
   let draft: EdDraft;
@@ -354,7 +365,7 @@ async function fmChange(workspace: string, at: string, value: string | null, run
     return taken(null);
   }
   const choice = now.choices?.[at];
-  const ask = (to: string | null): Promise<FmChecked | string> => fmAsk(workspace, { content: draft.text, change: { at, value: to } });
+  const ask = (to: WpItem['value']): Promise<FmChecked | string> => fmAsk(workspace, { content: draft.text, change: { at, value: to } });
   // The value that holds without the own one gives the own one back.
   let next = place?.own === true && choice?.below.value === value ? null : value;
   let answer = await ask(next);
@@ -409,7 +420,7 @@ function fmApply(workspace: string, { draft, fresh, answer }: FmChanged): boolea
 
 // A value chosen, or given back with null; used: the control, by its data-wf; typed: a name from the
 // field, which is told when it is in force already.
-async function fmChoose(at: string, value: string | null, used: string, typed = false): Promise<void> {
+async function fmChoose(at: string, value: WpItem['value'], used: string, typed = false): Promise<void> {
   const workspace = wf.workspace;
   const shown = wfShown();
   const place = shown === null ? undefined : fmPlace(shown, at);
@@ -492,7 +503,7 @@ async function fmChoose(at: string, value: string | null, used: string, typed = 
 // workspace's file states a null, the value is another's, and the words say that the file asks for it.
 function fmBarWords({ own, value: { codex, field, item } }: FmPlace): string {
   const words = wpValueWords(codex, field, item.value);
-  const from = item.value === null ? null : item.from === 'setting' ? WF_FACTORY_SET : item.from === 'default' ? WF_FACTORY_OWN : WF_FILES[item.from];
+  const from = item.value === null ? null : item.from === 'setting' ? WF_FACTORY_SET : item.from === 'default' ? WF_FACTORY_OWN : item.from === 'workspaces.json' ? 'from workspaces.json' : WF_FILES[item.from];
   return `${from === null ? words : `${words} · ${from}`}${own && item.from !== ED_TARGET.source ? ', as this workspace\'s file says' : ''}`;
 }
 

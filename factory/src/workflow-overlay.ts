@@ -43,6 +43,7 @@ import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace 
 import { readRoles } from './skill-roles.js';
 import { skillMembers } from './skills.js';
 import { WorkflowError } from './workflow.js';
+import { changeWorkflowText } from './workflow-edit.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 import { readWorkspaceEngine } from './workspace-engine.js';
@@ -65,7 +66,11 @@ export interface OverlayService {
 export type OverlaySource = { content: string | null; sha256: string | null; starter?: string };
 // A refused draft: the first problem's message, and where it is in the draft when it is there.
 export type OverlayDiagnostic = { code: 'overlay_invalid'; message: string; line?: number; column?: number };
-export type OverlayPreview = { valid: true; projection: WorkflowViewProjection } | { valid: false; diagnostic: OverlayDiagnostic };
+// One value to change in a draft: its place (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN) and its new
+// value, null to give it back.
+export type OverlayChange = { at: string; value: string | null };
+// content: the changed text, for a draft sent with a change.
+export type OverlayPreview = { valid: true; projection: WorkflowViewProjection; content?: string } | { valid: false; diagnostic: OverlayDiagnostic };
 export type OverlaySaved = { sha256: string; projection: WorkflowViewProjection };
 
 // The editor's refusals, each with its fixed message.
@@ -245,12 +250,18 @@ async function checkDraft(workspace: string, content: string, { config, configRo
 }
 
 // The draft checked without reading or writing the workspace's overlay: its projection, or the
-// first problem as an OverlayDiagnostic.
-export async function previewWorkflowOverlay(workspace: string, content: string, service: OverlayService): Promise<OverlayPreview> {
+// first problem as an OverlayDiagnostic. With a change, the draft is changed first
+// (src/workflow-edit.ts), and the changed text is what is checked and answered.
+export async function previewWorkflowOverlay(workspace: string, content: string, service: OverlayService, change?: OverlayChange): Promise<OverlayPreview> {
   await checkRegistered(workspace, service.configRoot);
   checkSize(content);
+  const next = change === undefined ? { content } : changeWorkflowText(content, change.at, change.value);
+  if ('refused' in next) {
+    return { valid: false, diagnostic: { code: 'overlay_invalid', message: next.refused } };
+  }
+  checkSize(next.content);
   try {
-    return { valid: true, projection: await checkDraft(workspace, content, service) };
+    return { valid: true, projection: await checkDraft(workspace, next.content, service), ...(change === undefined ? {} : { content: next.content }) };
   } catch (error) {
     if (!(error instanceof WorkflowError)) {
       throw error;

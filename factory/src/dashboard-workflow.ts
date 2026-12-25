@@ -23,10 +23,11 @@
 // finite for their check against these.
 import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting, stateDir } from './config.js';
+import { choicesOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings } from './dashboard-workflow-choices.js';
 import { declaredPolicy, declaredRevision, planningOf } from './dashboard-workflow-planning.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
-import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
+import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place } from './workflow-graph.js';
 import {
   APPROVAL_STAGE, type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS, PLAN_REVISION_STAGE, type Predicate, REQUEST_STAGE, SKILL_STEPS, type Status, type Step, TASK_CHECK_STAGE,
@@ -35,6 +36,7 @@ import {
 import { readRoles, type RoleSkills, rolesOf } from './skill-roles.js';
 import { skillMembers } from './skills.js';
 import { settingsLabel, SHARED_FILE } from './workflow-source.js';
+import { readWorkspaceEngine, type WorkspaceEngine } from './workspace-engine.js';
 
 // A group: its kind, a parallel group's join rule (null for a sequential one) and the group it is
 // in (null for the flow's own).
@@ -65,7 +67,9 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 // a workspace overlay may set on the step (overlayPaths); executor_handler and action_handler: the
 // effective bindings' handlers (null when not bound); action_settings: the action's settings, each
 // field with the setting it reads by name (through plainOrNull), its value in the selection's settings;
-// a last review with a list leaves out the field skill (last_review_skill), which the list wins over.
+// a last review with a list leaves out the field skill (last_review_skill), which the list wins over;
+// launch_settings: the settings an agent step's launch takes its model and effort from on each engine
+// where no file states them, which need not be the bound ones (launchSettingsOf), else null.
 export type WorkflowViewStep = {
   type: 'step';
   id: string;
@@ -79,6 +83,7 @@ export type WorkflowViewStep = {
   action: string;
   action_handler: string | null;
   action_settings: Array<{ field: string; setting: string }>;
+  launch_settings: Record<WorkspaceEngine, WorkflowViewLaunchSettings> | null;
   model: string | null;
   model_from: WorkflowViewSource;
   model_in: WorkflowViewFile | null;
@@ -247,8 +252,9 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 // overlay and shared: whether the workspace's own file and the shared settings file take part;
 // nodes: the flow, flat (above); lines: each step's one-based first and last line in yaml;
 // planning: the template's stages before the job, null when it describes none; settings: each
-// setting the planning, the actions and the caps reference that the allowlist resolves, once, in the
-// order of their first reference.
+// setting the planning, the actions, the caps and the steps' launches name that the allowlist resolves,
+// once, in the order of their first reference; choices: the values a person can choose, by their places in the
+// workspace's file, absent when the loaded workflow has no layers (src/dashboard-workflow-choices.ts).
 export type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
@@ -256,14 +262,17 @@ export type WorkflowViewSelection =
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
+    choices?: Record<string, WorkflowViewChoice>;
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
 // can_edit_overlay: the editor's routes (src/dashboard-workflow-editor.ts) answer on this listener.
 // codex_defaults: what Codex's config.toml gives, each value with its profile (null: the top level,
-// or no value); src/dashboard-reads.ts adds it to a valid selection.
+// or no value); src/dashboard-reads.ts adds it to a valid selection. form: the workspace's engine and
+// what its controls offer, with a valid selection only; engine: the engine alone, with an invalid one,
+// for a draft that repairs the file.
 export type WorkflowViewPayload = {
-  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean;
+  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean; form?: WorkflowViewForm; engine?: WorkspaceEngine;
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 };
 
@@ -341,10 +350,11 @@ const budgetCopy = (value: NonNullable<Step['budget']>): { cost_usd: number | nu
 // whole; a template step's patch fields (PATCH_FIELDS, as steps.<id>.<field>) its executor's kind
 // takes (src/workflow-graph.ts): an agent's, a human's and a builtin's the same ones, a command's
 // command, lock and ports as well, enabled only on an optional step. On a step that is no agent's,
-// model and effort take only null, session only fresh and escalate only false (src/workflow.ts takes
-// a literal model only on an agent step).
+// model and effort take only null, session only fresh and escalate only false; model also on an
+// agent's step whose launch takes none (modelled: launchOf; src/workflow.ts refuses a literal one
+// there).
 const NOT_AGENT_ONLY: Readonly<Partial<Record<(typeof PATCH_FIELDS)[number], string>>> = { model: 'null', effort: 'null', session: 'fresh', escalate: 'false' };
-function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin']): string[] {
+function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean): string[] {
   if (origin === 'inserted') {
     return ['insert_after[].step'];
   }
@@ -352,7 +362,7 @@ function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origi
   // workspace's own step takes.
   return PATCH_FIELDS.filter((field) => field !== 'hooks' && field !== 'findings' && (field === 'enabled' ? step.optional === true : field === 'command' || field === 'lock' || field === 'ports' ? kind === 'command' : true))
     .map((field) => {
-      const only = kind === 'agent' || kind === null ? undefined : NOT_AGENT_ONLY[field];
+      const only = kind === null || (kind === 'agent' && (field !== 'model' || modelled)) ? undefined : NOT_AGENT_ONLY[field];
       return `steps.${step.id}.${field}${only === undefined ? '' : ` (${only} only)`}`;
     });
 }
@@ -391,18 +401,18 @@ function skillsOf(value: Step, handler: string | undefined, path: Path, { fileOf
 function stepView(value: Step, path: Path, parent: string, projected: Projected): WorkflowViewStep {
   const { workflow, template, fileOf } = projected;
   const ownIn = (field: 'model' | 'effort'): WorkflowViewFile | null => (typeof value[field] === 'string' ? fileOf([...path, field]) : null);
-  const executor = Object.hasOwn(workflow.bindings.executors ?? {}, value.executor) ? workflow.bindings.executors![value.executor] : undefined;
-  const action = Object.hasOwn(workflow.bindings.actions ?? {}, value.action) ? workflow.bindings.actions![value.action] : undefined;
+  const { executor, action, modelled } = launchOf(workflow, value);
   const kind = executor?.kind ?? null;
   const origin = template === undefined || template.has(value.id) ? 'template' : 'inserted';
   const templateStep = template === undefined ? value : template.get(value.id);
   // A last review with a list never reads the workspace's last_review_skill.
   const listedReview = action?.handler === 'last_review' && value.skills !== undefined;
   return {
-    type: 'step', id: value.id, parent, origin, overlay_paths: overlayPaths(value, kind, origin),
+    type: 'step', id: value.id, parent, origin, overlay_paths: overlayPaths(value, kind, origin, modelled),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     action_settings: Object.entries(action?.settings ?? {}).filter(([field]) => !(listedReview && field === 'skill')).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
+    launch_settings: kind !== 'agent' || action === undefined ? null : launchSettingsOf(action),
     model: modelOrNull(value.model) ?? null, model_from: sourceOf(value, 'model', workflow), model_in: ownIn('model'),
     effort: plainOrNull(value.effort) ?? null, effort_from: sourceOf(value, 'effort', workflow), effort_in: ownIn('effort'), when: value.when === undefined ? null : conditionText(value.when),
     session: value.session === undefined ? null : sessionCopy(value.session), escalate: value.escalate ?? null,
@@ -545,13 +555,15 @@ function settingOf(name: string, entry: WorkspaceEntry, config: WorkflowViewConf
   return Object.hasOwn(REGISTRY_VALUES, name) ? { name, ...REGISTRY_VALUES[name]!(entry, config) } : undefined;
 }
 
-// The settings the planning's stages, the actions' bindings and the caps reference, each once, in
-// the order of their first reference; only those settingOf resolves.
-function settingsOf(workflow: Template, entry: WorkspaceEntry, config: WorkflowViewConfig): WorkflowViewSetting[] {
+// The settings the planning's stages, the actions' bindings and the caps reference, then those the
+// steps' launches take (launch_settings), each once, in the order of their first reference; only
+// those settingOf resolves.
+function settingsOf(workflow: Template, nodes: readonly WorkflowViewNode[], entry: WorkspaceEntry, config: WorkflowViewConfig): WorkflowViewSetting[] {
   const names = [
     ...(workflow.planning?.stages ?? []).flatMap((stage) => (stage.settings ?? []).map((setting) => setting.name)),
     ...Object.values(workflow.bindings.actions ?? {}).flatMap((action) => Object.values(action.settings ?? {})),
     ...(workflow.transitions ?? []).flatMap((edge) => (edge.cap !== undefined && edge.cap !== null && typeof edge.cap !== 'number' ? [edge.cap.setting] : [])),
+    ...nodes.flatMap((node) => (node.type === 'step' && node.launch_settings !== null ? Object.values(node.launch_settings).flatMap(({ model, effort }) => [model, effort]) : [])).filter((name) => name !== null),
   ];
   return [...new Set(names)].map((name) => settingOf(name, entry, config)).filter((row): row is WorkflowViewSetting => row !== undefined);
 }
@@ -668,10 +680,14 @@ export type WorkflowViewProjection = Extract<WorkflowViewSelection, { state: 'ok
 
 // The settings file that set the value at a path of the effective workflow; null for a value of the
 // template and where no file sets one.
-const settingsFileOf = (loaded: LoadedWorkflow) => (path: Path): WorkflowViewFile | null => {
-  const label = loaded.setIn?.(path);
+const settingsFileOf = (loaded: LoadedWorkflow, setIn = loaded.setIn) => (path: Path): WorkflowViewFile | null => {
+  const label = setIn?.(path);
   return label === undefined ? null : label === loaded.shared ? 'shared' : label === loaded.overlay ? 'overlay' : null;
 };
+
+// The file the page's form changes, the workspace's own, and the layers under it.
+const CHANGED: WorkflowViewFile = 'overlay';
+const UNDER_CHANGED: readonly Layer[] = ['template', 'shared'];
 
 // A loaded workflow's projection, as the page shows it: the effective workflow (loaded.workflow)
 // copied by the allowlist above, each step's origin and template condition from the template layer
@@ -679,19 +695,30 @@ const settingsFileOf = (loaded: LoadedWorkflow) => (path: Path): WorkflowViewFil
 // entry and the plan check's policy with the values it inherits from sf serve's Config
 // (workflowCheckSettings), the settings referenced with their values and sources (settingsOf) and
 // each transition's cap resolved. A value a settings file set names that file (settingsFileOf). roles:
-// each role's skills, which a step without a list of its own uses. The Workflow
-// page's read and the editor's Preview and Save (src/workflow-overlay.ts) answer the same projection.
+// each role's skills, which a step without a list of its own uses. choices (choicesOf) come from the
+// layer under the file the page changes (UNDER_CHANGED), by the same functions; without layers there
+// are none. The Workflow page's read and the editor's Preview and Save (src/workflow-overlay.ts)
+// answer the same projection.
 export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig, roles: RoleSkills = rolesOf(undefined)): WorkflowViewProjection {
   const { workflow } = loaded;
-  const templateLayer = loaded.layers().find((layer) => layer.layer === 'template');
+  const layers = loaded.layers();
+  const templateLayer = layers.find((layer) => layer.layer === 'template');
   const edges = transitionsOf(workflow, config);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(workflow, edges, shownLimits), { indent: 2, lineWidth: 0 });
   const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), roles };
+  const valuesOf = (of: Projected): Pick<WorkflowViewProjection, 'nodes' | 'planning'> => ({
+    planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf), nodes: nodesOf(of.workflow.flow, ['flow'], null, of),
+  });
+  const values = valuesOf(projected);
+  const under = layers.findLast(({ layer }) => UNDER_CHANGED.includes(layer));
+  const choices = under === undefined ? undefined : choicesOf(
+    { ...values, workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: settingsFileOf(loaded, under.setIn) }), workflow: under.workflow },
+    (path) => projected.fileOf(path) === CHANGED, (name) => settingOf(name, entry, config), config,
+  );
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined,
-    planning: workflow.planning === undefined ? null : planningOf(workflow.planning, entry, workflowCheckSettings(config), projected.fileOf),
-    nodes: nodesOf(workflow.flow, ['flow'], null, projected), transitions: edges, limits: shownLimits, settings: settingsOf(workflow, entry, config), yaml, lines: stepLines(yaml),
+    ...values, transitions: edges, limits: shownLimits, settings: settingsOf(workflow, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }
 
@@ -718,6 +745,7 @@ export const PREFERRED_WORKSPACE = 'software-factory';
 // failure is loadRegistry's FactoryError. canEdit: the payload's can_edit_overlay, true only where
 // the editor's routes answer (the editor configured), whatever the selection. config: sf
 // serve's, for the settings' values and sources; without it, loadConfig() of the environment.
+// With a valid selection also the form's part (formOf), with an invalid one the engine.
 export async function readWorkflowView(workspace?: string, configRoot: string = configDir(), canEdit = false, config?: WorkflowViewConfig): Promise<WorkflowViewPayload | undefined> {
   if (workspace !== undefined && !WORKSPACE_NAME_PATTERN.test(workspace)) {
     return undefined;
@@ -728,5 +756,12 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
     return undefined;
   }
   const chosen = workspace ?? (names.includes(PREFERRED_WORKSPACE) ? PREFERRED_WORKSPACE : names[0]);
-  return { workspaces: names, selection: chosen === undefined ? null : await selection(chosen, configRoot, registry.workspaces[chosen]!, config ?? loadConfig()), can_edit_overlay: canEdit };
+  if (chosen === undefined) {
+    return { workspaces: names, selection: null, can_edit_overlay: canEdit };
+  }
+  const settings = config ?? loadConfig();
+  const view = await selection(chosen, configRoot, registry.workspaces[chosen]!, settings);
+  const stateRoot = settings.stateDir ?? stateDir();
+  const more = view.state === 'ok' ? { form: await formOf(chosen, view.nodes, names, configRoot, stateRoot, settings) } : { engine: await readWorkspaceEngine(chosen, stateRoot) };
+  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...more };
 }

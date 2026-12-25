@@ -12,7 +12,8 @@
 // workflow's projection; two Goals weeks with points and timings (one Task of them the factory's own
 // workspace's), the Stats of the same costs and
 // runs, and one record on each other data page. No file of the factory's state is read: the data is
-// all here, and the workflow is the package's own classic template's.
+// all here, but the workflow's (src/dashboard-fixture-workflow.ts), from the package's own classic
+// template.
 // Also the pages a capture takes, each with what it shows of this data once it is drawn (PAGES),
 // and which pages a change of a dashboard file shows (WEB_PAGES, SHARED).
 // A capture compiles this module from the reviewed worktree and runs it in a sandbox of its own
@@ -20,11 +21,7 @@
 // runFixtureWorker (src/dashboard-capture.ts) imports it there, and reads its exports as they are
 // here: WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { readFileSync } from 'node:fs';
-import { loadConfig } from './config.js';
-import { projectWorkflowView } from './dashboard-workflow.js';
-import { PACKAGE_ROOT } from './package-root.js';
-import { buildWorkflow } from './workflow.js';
+import { workflowView } from './dashboard-fixture-workflow.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 // The fixture's workspace.
@@ -46,8 +43,9 @@ export interface Readiness {
 export type PageReadiness = Readiness | readonly Readiness[];
 
 // Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
-// shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first step, both Goals weeks
-// (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
+// shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first
+// step, that step's effort with its controls, both Goals weeks (on a Goals page with tiles, this
+// week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
 // worklog's list read after the digest), the Stats tiles, the
 // Settings with the workspace's engine read, the worklog's day, the planned ticket's Task, New ticket's plan
@@ -70,6 +68,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#board', { selector: `#cols .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
   ['#workflow', { selector: '[data-wfstep="implement"]' }],
+  ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
   // The Worklog's Approve in Waits on you; a page from before it, its Brief's first section.
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
@@ -123,7 +122,7 @@ const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
   'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
-  'goals.ts': ['#goals'],
+  'workflow-settings.ts': ['#workflow/implement'], 'workflow-form.ts': ['#workflow/implement'], 'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings'],
   'settings.ts': ['#settings'], 'engine.ts': ['#settings'], 'skills.ts': ['#settings'],
@@ -707,13 +706,6 @@ const WORKLOG_DAY: WorklogDay = {
   left_out: [], dismiss_reason: null, failure: null, corrections: [], total_minutes: 480,
 };
 
-// The package's classic workflow (in a capture, the worktree's workflows/classic.yaml), as the
-// Workflow page shows it for the fixture's workspace.
-function workflowView(): WorkflowViewPayload {
-  const text = readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8');
-  return { workspaces: [WS], selection: projectWorkflowView(WS, buildWorkflow('classic', text), { read_checkout: '/fixture' }, loadConfig({})), can_edit_overlay: false };
-}
-
 // ---------- The replies ----------
 
 // One event of the change feed (GET api/stream): its name and its data, sent as JSON.
@@ -781,7 +773,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/coordinator': () => COORDINATOR,
     '/api/goals': () => GOALS,
     '/api/stats': () => STATS,
-    '/api/workflows': () => workflowView(),
+    '/api/workflows': () => workflowView(WS),
     '/api/digests': () => DIGESTS,
     [`/api/digests/${DIGEST.id}`]: () => DIGEST,
     '/api/workspaces': () => WORKSPACES,

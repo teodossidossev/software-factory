@@ -31,8 +31,10 @@
   <script src="goals.js" defer></script>
   <script src="workflow-stops.js" defer></script>
   <script src="workflow-planning.js" defer></script>
+  <script src="workflow-settings.js" defer></script>
   <script src="workflow-view.js" defer></script>
   <script src="workflow-editor.js" defer></script>
+  <script src="workflow-form.js" defer></script>
   <script src="worklog.js" defer></script>
   <script src="worklog-day.js" defer></script>
   <script src="digest-brief.js" defer></script>
@@ -236,9 +238,10 @@
   <section id="goals" hidden aria-label="Goals"></section>
 
   <!-- The Workflow page: how a ticket reaches main, one rail from the planning through the Start
-       rule to the job's hand-over (workflow-planning.js), with the selected step's details, the
-       read-only YAML (workflow-view.js) and the editor of the workspace's overlay, whose validated
-       draft shows on the same rail (workflow-editor.js). -->
+       rule to the job's hand-over (workflow-planning.js), with the selected step's details
+       (workflow-settings.js), the read-only YAML (workflow-view.js), the controls that choose a
+       step's model and effort (workflow-form.js) and the editor of the workspace's overlay, whose
+       validated draft shows on the same rail (workflow-editor.js). -->
   <section id="workflow" hidden aria-label="How a ticket reaches main"></section>
 
   <!-- Settings (#settings, #settings/<section>; settings.js): the top bar while it is shown, the

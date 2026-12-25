@@ -50,13 +50,15 @@ import type { DashboardDigests, DashboardPlanner } from '../src/dashboard.js';
 import type { PlannerSession } from '../src/planner-session.js';
 import { type Config, loadConfig, loadEnvFile } from '../src/config.js';
 import type { HealthCheck } from '../src/health.js';
-import { STOCK_EDGES } from '../src/workflow-graph.js';
+import { resolveAgent } from '../src/execution/workflow-agent-session.js';
+import { resolveWorkflowModel } from '../src/workflow-agent.js';
+import { place, STOCK_EDGES } from '../src/workflow-graph.js';
 import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
-import type { Predicate } from '../src/workflow-schema.js';
+import type { Predicate, Step } from '../src/workflow-schema.js';
 import { tryLock } from '../src/pid-lock.js';
 import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
-import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { batchId, requestId } from '../src/workflow-decision-records.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
@@ -154,8 +156,10 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // mr-row.js and review-page.js with it; the push approval, push-approval.js, right after job-delivery.js; SF-440: the Digest's cards and
     // footer, digest-cards.js, right after digest-brief.js; SF-450: the Workflow page's routes and
     // stops, workflow-stops.js, between goals.js and workflow-planning.js; SF-388: the job page's
-    // confirmation of workflow proposals, workflow-confirmation.js, right before job-page.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // confirmation of workflow proposals, workflow-confirmation.js, right before job-page.js;
+    // the Workflow page's settings in words, workflow-settings.js, right before workflow-view.js, and
+    // its form, workflow-form.js, right after workflow-editor.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-settings.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -759,8 +763,9 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.ok(webYaml.includes('  commands:') && webYaml.includes('    - lint'), 'the command bindings by name');
       // The template's planning names the settings its stages read, and the plan check's policy the
       // settings it inherits from, for a stage's detail (SF_REVIEW_EFFORT among them); SF-416: the
-      // settings rows and each step's action settings name the settings they resolve; no other part
-      // of the answer names a setting.
+      // settings rows, each step's action settings and its launch's name the settings they resolve,
+      // and so does what holds under each value a person can choose; no other part of the answer
+      // names a setting.
       const planningSettings = (body: string): string[] => JSON.parse(body).selection.planning.stages.flatMap((stage: { settings: Array<{ name: string }> }) => stage.settings.map((setting) => setting.name));
       const policySettings = (body: string): unknown => JSON.parse(body).selection.planning.stages.find((stage: { id: string }) => stage.id === 'task_check').policy.claude.effort.setting;
       const withoutPlanningSettings = (body: string): string => {
@@ -772,9 +777,16 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         value.selection.settings = [];
         for (const node of value.selection.nodes) {
           node.action_settings = [];
+          node.launch_settings = null;
+        }
+        for (const choice of Object.values<{ below: { setting: string | null } }>(value.selection.choices)) {
+          choice.below.setting = null;
         }
         return JSON.stringify(value);
       };
+      assert.deepEqual(web.selection.choices['steps.implement.model'], { agent: 'claude', own: false, below:{ value: null, from: 'default', setting: 'SF_MODEL' } });
+      // web's names in use, without the one that may be a path.
+      assert.deepEqual(web.form.models, { claude: ['anthropic/claude-opus-4.5', 'opus'], codex: [] });
       assert.ok(planningSettings(first.body).includes('SF_REVIEW_EFFORT') && planningSettings(webReply.body).includes('SF_REVIEW_EFFORT'));
       assert.deepEqual([policySettings(first.body), policySettings(webReply.body)], ['SF_REVIEW_EFFORT', 'SF_REVIEW_EFFORT']);
       for (const secret of [...WORKFLOW_SECRETS, temp, config]) {
@@ -793,6 +805,7 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         selection: { workspace: 'bad', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.', file: 'workflows/bad.yaml', line: 5, column: 5, problems: 2 } },
         // Without the editor configured, it says no editing.
         can_edit_overlay: false,
+        engine: 'classic',
       });
       for (const secret of [...WORKFLOW_SECRETS, temp, 'Expected boolean', 'Unknown field', 'escalate']) {
         assert.ok(!badReply.body.includes(secret), secret);
@@ -973,6 +986,113 @@ test('dashboard: a model\'s name is shown with one suffix in square brackets at 
       assert.equal(await model(name), NOT_SHOWN, name);
     }
   });
+});
+
+test('dashboard: what the Workflow page\'s form offers: the engine, the efforts and the model names in use, each once under the agent that runs it, none of a broken file or of one that may be a path; choices: each model and effort a workspace can choose, with what holds without its own file, none without layers', async () => {
+  await withConfigDir('dash-workflows-form', async (config) => {
+    await saveRegistry({ workspaces: Object.fromEntries(['app', 'bad', 'web'].map((name) => [name, { read_checkout: join(temp, `${name}-repo`) }])) }, config);
+    await mkdir(join(config, 'workflows'));
+    const put = (name: string, ...lines: string[]): Promise<void> => writeFile(join(config, 'workflows', `${name}.yaml`), ['schema_version: 1', ...lines, ''].join('\n'));
+    await put('_shared', 'extends: classic', 'steps:', '  fix: {model: shared-fix, effort: high}', '  codex_gate: {model: gpt-shared}', 'planning:', '  task_check: {codex: {model: gpt-check}}', '  plan_revision: {effort: high}');
+    await put('app', 'extends: shared', 'steps:', '  fix: {model: app-fix}', '  mr_text: {model: C:/private/SENTINEL_MODEL}', 'planning:', '  task_check: {claude: {model: app-check}}', '  plan_revision: {model: gpt-revise}',
+      'insert_after:', '  - after: clean', '    step: {id: polish, executor: claude, action: simplify, model: app-polish}');
+    // Only read for its names: an executor of the entry's own counts first, a step nobody knows not at all.
+    await put('web', 'extends: classic', 'steps:', '  codex_gate: {executor: claude, model: web-gate}', '  nowhere: {model: web-nowhere}', '  implement: {model: app-fix}', 'insert_after:', '  - {after: clean, step: {id: x, executor: codex, model: gpt-web}}');
+    await put('bad', 'steps: {fix: {model: broken-name}');
+    const stateRoot = join(temp, 'dash-workflows-form-state');
+    const settings = loadConfig({ HOME: temp, SF_STATE_DIR: stateRoot, SF_MODEL: 'claude-opus-5-5', SF_REVIEW_MODEL: 'claude-sonnet-5-1', SF_CODEX_MODEL: 'gpt-factory' });
+    const view = async (name = 'app') => (await readWorkflowView(name, config, true, settings))!;
+    const efforts = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh'] };
+    const models = { claude: ['app-check', 'app-fix', 'app-polish', 'claude-opus-5-5', 'claude-sonnet-5-1', 'shared-fix', 'web-gate'], codex: ['gpt-check', 'gpt-factory', 'gpt-revise', 'gpt-shared', 'gpt-web'] };
+    const app = await view();
+    assert.deepEqual(app.form, { engine: 'classic', models, efforts });
+    await mkdir(join(stateRoot, 'workspace-engines'), { recursive: true, mode: 0o700 });
+    await writeFile(join(stateRoot, 'workspace-engines', 'app.json'), JSON.stringify({
+      schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
+      history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
+    }), { mode: 0o600 });
+    assert.deepEqual((await view()).form, { engine: 'workflow', models, efforts });
+    const invalid = await view('bad');
+    // An invalid file has no form; the engine, which a draft that repairs the file needs, stands alone.
+    assert.deepEqual([invalid.selection!.state, Object.hasOwn(invalid, 'form'), invalid.engine, Object.hasOwn(app, 'engine')], ['invalid', false, 'classic', false]);
+    await writeFile(join(stateRoot, 'workspace-engines', 'bad.json'), (await readFile(join(stateRoot, 'workspace-engines', 'app.json'), 'utf8')).replace('"app"', '"bad"'), { mode: 0o600 });
+    assert.equal((await view('bad')).engine, 'workflow');
+
+    assert.ok(app.selection?.state === 'ok');
+    const { choices } = app.selection;
+    assert.deepEqual(Object.keys(choices!).filter((at) => at.startsWith('planning.')), [
+      'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.plan_revision.model', 'planning.plan_revision.effort',
+    ]);
+    // Every step an agent runs, off or added too; Design review without a model, no other step.
+    assert.deepEqual([...new Set(Object.keys(choices!).filter((at) => at.startsWith('steps.')).map((at) => at.split('.')[1]))], ['implement', 'fix', 'claude_review', 'codex_gate', 'simplify', 'polish', 'mr_text', 'last_review', 'design_review'].sort((a, b) => {
+      const order = app.selection!.state === 'ok' ? app.selection!.nodes.map((node) => node.id) : [];
+      return order.indexOf(a) - order.indexOf(b);
+    }));
+    assert.deepEqual([Object.hasOwn(choices!, 'steps.design_review.model'), Object.hasOwn(choices!, 'steps.design_review.effort')], [false, true]);
+    const below = (value: string | null, from: string, setting: string | null, agent = 'claude') => ({ agent, own: false, below: { value, from, setting } });
+    const own = (choice: ReturnType<typeof below>) => ({ ...choice, own: true });
+    for (const [at, expected] of Object.entries({
+      'steps.fix.model': own(below('shared-fix', 'shared', null)), 'steps.fix.effort': below('high', 'shared', null), 'steps.implement.model': below('claude-opus-5-5', 'setting', 'SF_MODEL'),
+      'steps.implement.effort': below(null, 'default', null), 'steps.claude_review.effort': below('high', 'default', 'SF_REVIEW_EFFORT'), 'steps.codex_gate.effort': below(null, 'default', 'SF_CODEX_EFFORT', 'codex'),
+      // Only app's file adds it: its action's setting.
+      'steps.polish.model': own(below('claude-sonnet-5-1', 'setting', 'SF_REVIEW_MODEL')),
+      'planning.task_check.claude.model': own(below('claude-sonnet-5-1', 'setting', 'SF_REVIEW_MODEL')),'planning.task_check.claude.effort': below('high', 'default', 'SF_REVIEW_EFFORT'),
+      'planning.task_check.codex.model': below('gpt-check', 'shared', null, 'codex'), 'planning.plan_revision.model': own(below('gpt-factory', 'setting', 'SF_CODEX_MODEL', 'codex')),
+      'planning.plan_revision.effort': below('high', 'shared', null, 'codex'),
+    })) {
+      assert.deepEqual(choices![at], expected, at);
+    }
+    // A name that is not shown has a mark, the one that holds and the one underneath each its own; no other value has one.
+    const { mark, ...others } = choices!['steps.mr_text.model']!;
+    assert.deepEqual([typeof mark, others], ['string', own(below('claude-opus-5-5', 'setting', 'SF_MODEL'))]);
+    assert.deepEqual(Object.entries(choices!).filter(([, choice]) => choice.mark !== undefined || choice.below_mark !== undefined).map(([at]) => at), ['steps.mr_text.model']);
+    const hidden = projectWorkflowView('app', buildWorkflow('classic', await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8'), {
+      workspace: 'app', text: 'schema_version: 1\nextends: classic\nsteps: {implement: {model: C:/private/SENTINEL_MODEL}, claude_review: {model: null}}\nplanning: {plan_revision: {model: a/b/c}}\n',
+    }), { read_checkout: temp }, { ...settings, model: 'a/b/c', reviewModel: 'a/b/c', codexModel: 'a/b/d' }).choices!;
+    assert.deepEqual(['steps.implement.model', 'steps.fix.model', 'steps.claude_review.model', 'planning.plan_revision.model', 'planning.task_check.claude.model', 'planning.task_check.codex.model'].map((at) => {
+      const known = [mark, hidden['steps.fix.model']!.mark, hidden['steps.codex_gate.model']!.mark];
+      return [known.indexOf(hidden[at]!.mark), known.indexOf(hidden[at]!.below_mark), hidden[at]!.own];
+    }), [[0, 1, true], [1, 1, false], [1, 1, true], [1, 2, true], [1, 1, false], [2, 2, false]]);
+    assert.ok(!JSON.stringify(app).includes('SENTINEL'));
+
+    // The template's own value, over the setting's.
+    const template = (await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8')).replace(/( +- id: implement\n +executor: claude\n +action: implement\n +model:) null\n/, '$1 from-template\n');
+    const loaded = buildWorkflow('classic', template, { workspace: 'app', text: 'schema_version: 1\nextends: classic\nsteps: {implement: {model: own}}\n' });
+    const project = (given: typeof loaded) => projectWorkflowView('app', given, { read_checkout: temp }, settings);
+    assert.deepEqual(project(loaded).choices!['steps.implement.model'], own(below('from-template', 'default', null)));
+    assert.equal(Object.hasOwn(project({ ...loaded, layers: () => [] }), 'choices'), false);
+  });
+});
+
+test('dashboard: the settings each step\'s launch takes where no file states its model or effort, with the bindings changed: on the old engine the factory\'s whatever the action binds; on the new one the model setting the action binds, or none, and the effort a launch has without one, as the launches resolve them', async () => {
+  const text = [
+    'schema_version: 1', 'extends: classic', 'steps: {design_review: {enabled: true}}', 'bindings:', '  actions:',
+    '    implement: {executor: claude, handler: implement}', '    mr_text: {executor: claude, handler: mr_text, settings: {model: SF_REVIEW_EFFORT}}',
+    '    fix: {executor: claude, handler: fix, settings: {model: SF_REVIEW_MODEL, effort: SF_REVIEW_EFFORT}}',
+    '    claude_review: {executor: claude, handler: claude_review, settings: {model: SF_REVIEW_EFFORT}}', '    codex_gate: {executor: codex, handler: codex_gate}',
+    '    simplify: {executor: claude, handler: simplify, settings: {model: SF_MODEL, effort: SF_CODEX_EFFORT}}', '    design_review: {executor: claude, handler: design_review, settings: {model: SF_MODEL}}', '',
+  ].join('\n');
+  const loaded = buildWorkflow('classic', await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8'), { workspace: 'app', text });
+  const settings = loadConfig({ HOME: temp, SF_MODEL: 'set-implementer', SF_REVIEW_MODEL: 'set-review', SF_REVIEW_EFFORT: 'medium', SF_CODEX_MODEL: 'set-codex', SF_CODEX_EFFORT: 'low' });
+  const { nodes, choices, settings: rows } = projectWorkflowView('app', loaded, { read_checkout: temp }, settings);
+  const agents = nodes.filter((node) => node.type === 'step').filter((step) => step.executor_kind === 'agent');
+  const [TURN, REVIEW, GATE] = [['SF_MODEL', null], ['SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT'], ['SF_CODEX_MODEL', 'SF_CODEX_EFFORT']];
+  assert.deepEqual(Object.fromEntries(agents.map(({ id, launch_settings: taken }) => [id, [taken!.classic, taken!.workflow].map(({ model, effort }) => [model, effort])])), {
+    implement: [TURN, [null, null]], mr_text: [TURN, [null, null]], fix: [TURN, ['SF_REVIEW_MODEL', null]], claude_review: [REVIEW, [null, 'SF_REVIEW_EFFORT']], codex_gate: [GATE, [null, 'SF_CODEX_EFFORT']],
+    simplify: [REVIEW, ['SF_MODEL', 'SF_REVIEW_EFFORT']], last_review: [REVIEW, REVIEW], design_review: [REVIEW, REVIEW],
+  });
+  assert.ok(nodes.every((node) => node.type !== 'step' || node.executor_kind === 'agent' || node.launch_settings === null));
+  // SF_MODEL and Codex's among the rows even where nothing binds them.
+  assert.deepEqual(['SF_MODEL', 'SF_CODEX_MODEL', 'SF_CODEX_EFFORT'].map((name) => rows.find((row) => row.name === name)?.value), ['set-implementer', 'set-codex', 'low']);
+  // What holds under each choice is what the launch on the new engine resolves.
+  const steps = new Map(place(loaded.workflow.flow).map(({ node }) => [node.id, node as Step]));
+  for (const { id, action } of agents) {
+    const launch = resolveAgent(settings, { session_id: null } as Job, loaded.workflow, { attempts: {}, results: {}, sessions: {} } as unknown as WorkflowCheckpointV1, id);
+    assert.equal(choices![`steps.${id}.effort`]!.below.value, launch!.effort ?? null, `${id}, effort`);
+    if (id !== 'design_review') {
+      assert.equal(choices![`steps.${id}.model`]!.below.value, resolveWorkflowModel(steps.get(id)!, loaded.workflow.bindings.actions![action], settings) ?? null, `${id}, model`);
+    }
+  }
 });
 
 test('dashboard (SF-450): a transition\'s answer and stop: the one recognized fact of each kind its when requires true, all\'s parts joined and any\'s shared; a false fact, a not, a result, two of a kind or none: null; command for every command edge', async () => {
@@ -1322,11 +1442,19 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     await rm(markerPath(store.state));
     assert.equal(await stat(overlayFile).then(() => true, () => false), false, 'no guard lets a write through');
 
-    // Strict bodies: validate takes {content}, Save {content, sha256} with a lowercase digest or null;
-    // strings that do not encode to UTF-8 as they are (a lone surrogate) are refused too.
-    for (const body of ['{}', '{"content":1}', '{"content":null}', '{"content":"x","sha256":null}', '[]', 'null', '"x"', '{"content":"\\ud800"}']) {
+    // Strict bodies: validate takes {content} and, when a value is to be changed, change {at, value};
+    // Save {content, sha256} with a lowercase digest or null; strings that do not encode to UTF-8 as
+    // they are (a lone surrogate) are refused too.
+    const changes = [
+      'null', '{}', '[]', '"steps.fix.model"', '{"at":"steps.fix.model"}', '{"value":"x"}', '{"at":"steps.fix.model","value":1}', '{"at":"steps.fix.model","value":"\\ud800"}', '{"at":"steps.fix.model","value":"x","extra":1}',
+      ...['steps.fix.enabled', 'steps.fix', 'steps.Fix.model', 'steps.fix.model.x', 'planning.task_check.model', 'planning.plan_revision.codex.model', 'planning.task_check.other.model', 'limits.review_max_turns', '', ' steps.fix.model', 'steps.fix.model\\n']
+        .map((at) => `{"at":"${at}","value":"x"}`),
+    ].map((change) => `{"content":"x","change":${change}}`);
+    for (const body of ['{}', '{"content":1}', '{"content":null}', '{"content":"x","sha256":null}', '[]', 'null', '"x"', '{"content":"\\ud800"}', '{"change":{"at":"steps.fix.model","value":"x"}}', ...changes]) {
       const reply = await sent(validate, undefined, { body });
-      assert.deepEqual([reply.status, JSON.parse(reply.body).error], [400, { code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string}; no other keys, no null.' }], body);
+      assert.deepEqual([reply.status, JSON.parse(reply.body).error], [400, {
+        code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string, "change"?: {"at": <the place of a model or an effort>, "value": string | null}}; no other keys, and the strings must be well-formed.',
+      }], body);
     }
     for (const body of ['{"content":"x"}', '{"content":"x","sha256":"ABC"}', `{"content":"x","sha256":"${'A'.repeat(64)}"}`, `{"content":"x","sha256":"${'a'.repeat(63)}"}`, '{"content":null,"sha256":null}',
       '{"content":"x","sha256":null,"extra":1}', '{"content":"\\udfff","sha256":null}']) {
@@ -1360,6 +1488,27 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     assert.deepEqual(twoProblems, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected boolean.', line: 5, column: 5 } } });
     const floor = JSON.parse((await sent(validate, { content: `${STARTER}bindings:\n  commands:\n    own: {shell: echo SENTINEL_SHELL}\nsteps:\n  tests: {command: own}\n` })).body);
     assert.deepEqual(floor, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Every route to a delivery step must run the tests; one does not.' } } });
+    // With change: the changed text and its projection, nothing written; the check itself is Preview's.
+    const commented = `${STARTER}steps:\n  fix:\n    effort: low # kept\n`;
+    const changed = JSON.parse((await sent(validate, { content: commented, change: { at: 'steps.fix.effort', value: 'max' } })).body);
+    const plain = JSON.parse((await sent(validate, { content: commented.replace('low', 'max') })).body);
+    assert.deepEqual(changed, { ok: true, result: { ...plain.result, content: commented.replace('low', 'max') } });
+    const back = JSON.parse((await sent(validate, { content: commented, change: { at: 'steps.fix.effort', value: null } })).body);
+    assert.equal(back.result.content, `${STARTER}    # kept\n`);
+    assert.equal(await stat(overlayFile).then(() => true, () => false), false, 'a check writes nothing');
+    for (const [change, message] of [
+      [{ at: 'steps.fix.effort', value: 'huge' }, undefined], [{ at: 'steps.design_review.model', value: 'opus' }, undefined], [{ at: 'steps.nowhere.model', value: 'opus' }, undefined],
+      [{ at: 'steps.fix.model', value: 'my model' }, 'A model\'s name starts with a letter or a digit, has only letters, digits and . _ : / -, and may end in one part in square brackets.'],
+    ] as const) {
+      const answer = JSON.parse((await sent(validate, { content: commented, change })).body);
+      assert.deepEqual([answer.ok, answer.result.valid, answer.result.diagnostic.code, Object.hasOwn(answer.result, 'content')], [true, false, 'overlay_invalid', false], change.at);
+      assert.ok(message === undefined || message === answer.result.diagnostic.message, answer.result.diagnostic.message);
+    }
+    // The changed text is held to the size of the file too.
+    const full = `${STARTER}#${'a'.repeat(65_536 - STARTER.length - 2)}\n`;
+    assert.equal(JSON.parse((await sent(validate, { content: full })).body).result.valid, true);
+    const grown = await sent(validate, { content: full, change: { at: 'steps.fix.effort', value: 'max' } });
+    assert.deepEqual([grown.status, JSON.parse(grown.body).error.code], [413, 'overlay_too_large']);
     const unknown = JSON.parse((await sent('api/workspaces/nope/workflow-overlay/validate', { content: STARTER })).body);
     assert.deepEqual(unknown, { ok: false, error: { code: 'workspace_invalid', message: 'The workspace is not a registered workspace.' } });
     for (const name of ['App', 'a%2Fb', 'constructor']) {

@@ -71,6 +71,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const cases: Array<[string, string[]]> = [
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
+    // The rows of a step's model and effort and their controls: the page of one step.
+    ['workflow-settings.ts', ['#workflow/implement']], ['workflow-form.ts', ['#workflow/implement']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
@@ -672,7 +674,7 @@ test('with the real browser (through a pass-through bwrap): every page of this c
 });
 
 // A test-only page script: api/workflows answered as an older projection, its step nodes without
-// action_settings (loaded before the dashboard's own scripts).
+// action_settings and launch_settings (loaded before the dashboard's own scripts).
 const OLDER_WORKFLOWS = `(() => {
   const original = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -685,6 +687,7 @@ const OLDER_WORKFLOWS = `(() => {
     for (const node of data.selection?.nodes ?? []) {
       if (node.type === 'step') {
         delete node.action_settings;
+        delete node.launch_settings;
       }
     }
     return new Response(JSON.stringify(data), { status: response.status, headers: response.headers });
@@ -1033,6 +1036,8 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.equal(goals.overview.weeks.slice(2).every((week) => week.factory.completed + week.product.completed === 0), true);
   const workflow = jsonOf('/api/workflows') as { selection: { nodes: Array<{ id: string }> } };
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);
+  // The page of one step comes right after the whole page.
+  assert.equal(ALL.indexOf('#workflow/implement'), ALL.indexOf('#workflow') + 1);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });

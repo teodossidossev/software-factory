@@ -72,7 +72,8 @@ export type Layer = 'template' | 'shared' | 'overlay' | 'task';
 // A caller's change to one layer's checked document, made in place; the document is then checked
 // again, and a problem cited where its field is defined (a field the hook set, at its step).
 export type LayerHook = (workflow: Template, layer: Layer) => void;
-export type CheckedLayer = { layer: Layer; label: string; workflow: Template };
+// setIn: as on LoadedWorkflow, of this layer's workflow.
+export type CheckedLayer = { layer: Layer; label: string; workflow: Template; setIn?: (path: Path) => string | undefined };
 
 export type LoadedWorkflow = {
   // The effective workflow.
@@ -604,7 +605,7 @@ function build(templateId: string, templateText: string, { shared, overlay }: Ov
   return {
     ...last, template: template.label, ...(shared !== undefined ? { shared: shared.label } : {}), ...(overlay !== undefined ? { overlay: overlay.label } : {}), ...(taskSource !== undefined ? { task: taskSource.label } : {}),
     ...(own?.limits !== undefined ? { overlayLimits: Object.keys(own.limits) } : {}),
-    layers: (hook) => layers.map(({ layer, label }) => ({ layer, label, workflow: compose(sources, layer, hook).workflow })),
+    layers: (hook) => layers.map(({ layer, label }) => ({ layer, label, ...compose(sources, layer, hook) })),
   };
 }
 

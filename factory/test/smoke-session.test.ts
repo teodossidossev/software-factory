@@ -26,7 +26,9 @@ const line = (record: Record<string, unknown>): string => JSON.stringify({ ts: '
 const skills = (event: Record<string, unknown> = {}): string => line({ type: 'skills', versions: COPIES, steps: STEPS, ...event });
 const prompt = (text: unknown): string => line({ prompt: text, by: 'factory' });
 const log = (...lines: string[]): string => `${lines.join('\n')}\n`;
-const USED = prompt('/implement .software-factory/SMOKE-1.md\n\n<rules>\n</rules>');
+const USED = prompt('/implement .software-factory/SMOKE-1.md\n\nRules from the Software Factory:\n- Do not commit.');
+// The first prompt of a job whose prompts carry its rules.
+const USED_WITH_RULES = prompt('/implement .software-factory/SMOKE-1.md\n\n<rules>\n</rules>\n\nRules from the Software Factory:\n- Do not commit.');
 
 test('no skills event, or one that does not parse: every check fails, whatever the prompt and the stored result say', () => {
   const all = (events: string): Array<string | undefined> =>
@@ -46,6 +48,7 @@ test('no skills event, or one that does not parse: every check fails, whatever t
 test('implement listed and copied: only a first prompt that begins with /implement and the Task file passes', () => {
   const check = (...lines: string[]): string | undefined => implementerSkillProblem(log(skills(), ...lines), TICKET);
   assert.equal(check(USED), undefined);
+  assert.equal(check(USED_WITH_RULES), undefined);
   assert.equal(check(USED, prompt('Write the MR text.')), undefined);
   assert.equal(check(prompt('.software-factory/SMOKE-1.md\n\nUse /implement .software-factory/SMOKE-1.md')), NO_IMPLEMENT);
   assert.equal(check(prompt('/implement .software-factory/OTHER-1.md')), NO_IMPLEMENT);

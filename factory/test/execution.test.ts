@@ -18,9 +18,10 @@ import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { FACTORY_PROMPT_RULES } from '../src/prompts.js';
 import { taskSha256 } from '../src/task-file.js';
 import {
-  call, FAKE, fakeLog, git, newEnv, newRepo, putRules, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted,
+  assertRules, bwrapLog, call, FAKE, fakeLog, git, implementerRun, newEnv, newRepo, putRules, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted,
   jobPrompt, waitFor,
 } from './support/harness.js';
+import { LONG } from './support/pause.js';
 
 function mrText(header: string): string {
   return [
@@ -212,7 +213,7 @@ test('full cycle in a worktree: start, awaiting_review with Report, Patch and fi
   assert.match((await runCli(env, ['status', 'app', 'DEMO-1'])).stdout, /pushed/);
 });
 
-test('coding rules (SF-059): the first prompt gives the <rules> block after /implement, a later turn does not; rules.md and rules.json once at Start, at the base commit, copied into each iteration; without rules.md a job gets none', async () => {
+test('coding rules (SF-059): every turn gets the stored <rules> block as its recorded system prompt and no message holds it; rules.md and rules.json once at Start, at the base commit, copied into each iteration; none for a job without rules.md', async () => {
   const env = await newEnv('exec-rules');
   const repo = await newRepo(env, 'exec-rules-repo', true);
   const block = await putRules(env, repo);
@@ -237,18 +238,106 @@ test('coding rules (SF-059): the first prompt gives the <rules> block after /imp
     await call(served, 'request_fix', { workspace: 'app', ticket: 'K-1', content: '1. README.md: again.' });
     await waitFor(served, 'K-1', 'awaiting_review', 2);
     assert.deepEqual(JSON.parse(await readFile(join(jobDir, 'iterations', '002', 'rules.json'), 'utf8')), list);
-    // A job started before SF-059 has no rules.md: no block, no iterations/NNN/rules.json.
+    // A job without rules.md: no iterations/NNN/rules.json.
     await rm(join(jobDir, 'rules.md'));
     await call(served, 'request_fix', { workspace: 'app', ticket: 'K-1', content: '1. README.md: once more.' });
     await waitFor(served, 'K-1', 'awaiting_review', 3);
     await assert.rejects(stat(join(jobDir, 'iterations', '003', 'rules.json')), { code: 'ENOENT' });
     const log = await fakeLog(env);
     assert.deepEqual(log.map((entry) => entry.prompt), [
-      await jobPrompt(env, `/implement .software-factory/K-1.md\n\n${block}`, 'K-1', 1),
+      await jobPrompt(env, '/implement .software-factory/K-1.md', 'K-1', 1),
       await jobPrompt(env, '/implement .software-factory/K-1.md Fix 1', 'K-1', 2),
       await jobPrompt(env, '/implement .software-factory/K-1.md Fix 2', 'K-1', 3),
     ]);
-    assert.ok(log[0]!.prompt.includes('\n\n### repository: docs/style.md\n\n# Style\n\nName things plainly.\n'));
+    assert.ok(block.includes('\n\n### repository: docs/style.md\n\n# Style\n\nName things plainly.\n'));
+    log.slice(0, 2).forEach((run) => assertRules(run, block));
+  } finally {
+    await stop(served);
+  }
+});
+
+test('coding rules: a job without rules, its rules.md empty or missing, gets the SDK\'s default system prompt; Restart collects the rules again and gives the new block', async () => {
+  const env = await newEnv('exec-rules-none');
+  const repo = await newRepo(env, 'exec-rules-none-repo', false);
+  await putTask(env, repo, 'K-8', 'No rules yet');
+  await putTask(env, repo, 'K-10', 'No rules at all');
+  const turn = (text: string): Record<string, unknown> => ({ write: { 'README.md': `${text}\n` }, text: 'Report' });
+  await script(env, [turn('hello empty'), { delayMs: LONG }, turn('hello none'), turn('hello rules')]);
+  const served = await serve(env);
+  const stored = join(env.state, 'jobs', 'app', 'K-8', 'rules.md');
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'K-10' });
+    await waitFor(served, 'K-10', 'awaiting_review', 1);
+    assert.equal(await readFile(join(env.state, 'jobs', 'app', 'K-10', 'rules.md'), 'utf8'), '');
+    await call(served, 'start', { workspace: 'app', ticket: 'K-8' });
+    await turnsStarted(env, 2);
+    assert.equal((await runCli(env, ['pause', 'app', 'K-8'])).code, 0);
+    await rm(stored);
+    assert.equal((await runCli(env, ['resume', 'app', 'K-8'])).code, 0);
+    await waitFor(served, 'K-8', 'awaiting_review', 1);
+    const block = await putRules(env, repo);
+    assert.equal((await runCli(env, ['abort', 'app', 'K-8'])).code, 0);
+    assert.equal((await runCli(env, ['restart', 'app', 'K-8'])).code, 0);
+    await waitFor(served, 'K-8', 'awaiting_review', 1);
+    const log = await fakeLog(env);
+    assert.equal(log.length, 3);
+    ['', '', block].forEach((given, index) => assertRules(log[index]!, given));
+    assert.equal(log[2]!.prompt, await jobPrompt(env, '/implement .software-factory/K-8.md', 'K-8', 1));
+  } finally {
+    await stop(served);
+  }
+});
+
+test('coding rules: two jobs with the same 400 KiB of rules get the same system prompt byte for byte through the wrapper; a rules.md that is there and cannot be read fails the turn before any session, and the next turn asks for it again', async (t) => {
+  const env = await newEnv('exec-rules-large', { SF_RULES_MAX_BYTES: String(1024 * 1024) });
+  const repo = await newRepo(env, 'exec-rules-large-repo', false);
+  // Two-byte characters and quotes across the pipe's chunks: the block must come out as the bytes stored.
+  const line = 'Überall "gleich": \\n is no newline, ünd … sö on.\n';
+  await mkdir(join(env.config, 'rules'), { recursive: true });
+  await writeFile(join(env.config, 'rules', 'app.md'), line.repeat(Math.ceil((400 * 1024) / Buffer.byteLength(line))));
+  const tickets = ['K-6', 'K-7'];
+  await Promise.all(tickets.map((ticket) => putTask(env, repo, ticket, `Large rules ${ticket}`)));
+  await script(env, tickets.map((ticket) => ({ write: { 'README.md': `hello ${ticket}\n` }, text: 'Report of iteration 1' })));
+  const served = await serve(env);
+  const stored = (ticket: string): string => join(env.state, 'jobs', 'app', ticket, 'rules.md');
+  try {
+    for (const ticket of tickets) {
+      await call(served, 'start', { workspace: 'app', ticket });
+      await waitFor(served, ticket, 'awaiting_review', 1);
+    }
+    const log = await fakeLog(env);
+    assert.equal(log.length, 2);
+    for (const [index, ticket] of tickets.entries()) {
+      const block = await readFile(stored(ticket));
+      assert.ok(block.length > 400 * 1024, String(block.length));
+      assertRules(log[index]!, block.toString('utf8'));
+      assert.deepEqual(Buffer.from(log[index]!.systemPrompt![0]!, 'utf8'), block);
+      assert.equal(log[index]!.prompt, await jobPrompt(env, `/implement .software-factory/${ticket}.md`, ticket, 1));
+      assert.ok(!log[index]!.argv.some((arg) => arg.includes('Überall')), 'never on the command line');
+    }
+    assert.deepEqual(log[0]!.systemPrompt, log[1]!.systemPrompt);
+    assert.equal((await bwrapLog(env, { implementer: true })).filter(implementerRun).length, 2);
+
+    if (process.getuid?.() === 0) {
+      t.diagnostic('root reads any file: the unreadable rules.md is not tested');
+      return;
+    }
+    // K-9, paused in its first turn: the Resume's new session finds rules.md unreadable.
+    await putTask(env, repo, 'K-9', 'Unreadable rules');
+    await script(env, [{ delayMs: LONG }, { write: { 'README.md': 'hello K-9\n' }, text: 'Report of iteration 1' }]);
+    await call(served, 'start', { workspace: 'app', ticket: 'K-9' });
+    await turnsStarted(env, 1);
+    assert.equal((await runCli(env, ['pause', 'app', 'K-9'])).code, 0);
+    await chmod(stored('K-9'), 0o000);
+    await runCli(env, ['resume', 'app', 'K-9']);
+    await waitFor(served, 'K-9', 'needs_human', 0);
+    const job = (await new JobStore(env.state).read('app', 'K-9'))!;
+    assert.deepEqual([job.error?.code, job.error?.message], ['session_failed', "The job's stored coding rules (rules.md) could not be read (EACCES)."]);
+    assert.equal((await fakeLog(env)).length, 2, 'no session started without the rules');
+    await chmod(stored('K-9'), 0o600);
+    assert.equal((await runCli(env, ['say', 'app', 'K-9', 'Go', 'on.'])).code, 0);
+    await waitFor(served, 'K-9', 'awaiting_review', 1);
+    assertRules((await fakeLog(env)).at(-1)!, await readFile(stored('K-9'), 'utf8'));
   } finally {
     await stop(served);
   }
@@ -281,7 +370,9 @@ test('coding rules (SF-059): a Start whose rules cannot be collected fails witho
     const restarted = await runCli(env, ['restart', 'app', 'K-2']);
     assert.equal(restarted.code, 0, restarted.stderr);
     await waitFor(served, 'K-2', 'awaiting_review', 1);
-    assert.equal((await fakeLog(env))[0]!.prompt, await jobPrompt(env, `/implement .software-factory/K-2.md\n\n${block}`, 'K-2', 1));
+    const [run] = await fakeLog(env);
+    assert.equal(run!.prompt, await jobPrompt(env, '/implement .software-factory/K-2.md', 'K-2', 1));
+    assertRules(run!, block);
   } finally {
     await chmod(ownRules, 0o600);
     await stop(served);

@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { fixSectionBlock } from '../src/execution/prompts.js';
 import { JobStore } from '../src/jobs.js';
 import { MAX_TASK_BYTES, writeTask } from '../src/task-file.js';
-import { call, codexLog, codexScript, fakeLog, newEnv, newRepo, putRules, reviewScript, runCli, script, serve, stop, task, turnsStarted, waitFor } from './support/harness.js';
+import { assertRules, call, codexLog, codexScript, fakeLog, newEnv, newRepo, putRules, reviewScript, runCli, script, serve, stop, task, turnsStarted, waitFor } from './support/harness.js';
 import { CLAUDE_CLEAN, eventsOf, GATE_CLEAN, GATE_FIX, gateEnv, mrText, taskFile, until } from './support/gate.js';
 
 // The Fix headings of a Task file, an earlier Fix's pointer line read as its heading.
@@ -96,7 +96,7 @@ test('a long history: six large gate Fixes pass the old Task cap together, a Pau
   }
 });
 
-test('fresh fix sessions: a cut Fix\'s turn paused before its session started resumes in a new session with the saved Fix whole after the rule blocks, and publishes', async () => {
+test('fresh fix sessions: a cut Fix\'s turn paused before its session started resumes in a new session with the rules as its system prompt and the saved Fix whole first in the message, and publishes', async () => {
   const env = await newEnv('important-fresh', { SF_REVIEW: 'on', SF_FIX_SESSION: 'fresh' });
   const repo = await newRepo(env, 'important-fresh-repo', false);
   const rules = await putRules(env, repo);
@@ -126,7 +126,7 @@ test('fresh fix sessions: a cut Fix\'s turn paused before its session started re
     const block = fixSectionBlock(1, saved);
     // The fresh Fix turn was sent the block right after its command (the fake logs a run only once its delay is over).
     const sent = (await eventsOf(env, 'IM-4')).map((event) => event.prompt).filter((prompt): prompt is string => typeof prompt === 'string');
-    assert.ok(sent.some((prompt) => prompt.startsWith(`/implement .software-factory/IM-4.md Fix 1\n\n${block}\n\n${rules.trimEnd()}\n\n`)), sent.map((prompt) => prompt.slice(0, 80)).join('\n'));
+    assert.ok(sent.some((prompt) => prompt.startsWith(`/implement .software-factory/IM-4.md Fix 1\n\n${block}\n\n<previous_report iteration="1">\n`)), sent.map((prompt) => prompt.slice(0, 80)).join('\n'));
 
     assert.equal((await runCli(env, ['pause', 'app', 'IM-4'])).code, 0);
     const resumed = await runCli(env, ['resume', 'app', 'IM-4']);
@@ -134,7 +134,8 @@ test('fresh fix sessions: a cut Fix\'s turn paused before its session started re
     await waitFor(served, 'IM-4', 'ready_for_human_review', 2);
     const run = (await fakeLog(env))[1]!;
     assert.ok(!run.argv.some((arg) => arg.startsWith('--resume')), run.argv.join(' '));
-    assert.ok(run.prompt.startsWith(`${rules.trimEnd()}\n\n${block}\n\nContinue where you stopped.\n\n`), run.prompt.slice(0, 400));
+    assert.ok(run.prompt.startsWith(`${block}\n\nContinue where you stopped.\n\n`), run.prompt.slice(0, 400));
+    assertRules(run, rules);
     assert.ok(run.prompt.includes(`\n${saved}\n</fix_section>`));
     assert.match((await jobs.readIteration('app', 'IM-4', 2)).report, /\| R1 \| fixed \| Done\. \|/u);
   } finally {
@@ -142,9 +143,10 @@ test('fresh fix sessions: a cut Fix\'s turn paused before its session started re
   }
 });
 
-test('fresh fix sessions: a cut Fix\'s turn cut off by an sf serve restart before its session started: sf say opens a new session with the saved Fix whole before the message, and publishes', async () => {
+test('fresh fix sessions: a cut Fix\'s turn cut off by an sf serve restart before its session started: sf say opens a new session with the rules as its system prompt and the saved Fix whole before the message, and publishes', async () => {
   const env = await newEnv('important-say', { SF_REVIEW: 'on', SF_FIX_SESSION: 'fresh' });
   const repo = await newRepo(env, 'important-say-repo', false);
+  const rules = await putRules(env, repo);
   const base = `${task('IM-5', 'Say')}\n${`${'f'.repeat(99)}\n`.repeat(2_400)}`;
   await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'IM-5', base, new JobStore(env.state));
   const problem = `${'p'.repeat(199)} `.repeat(150).trimEnd();
@@ -186,6 +188,7 @@ test('fresh fix sessions: a cut Fix\'s turn cut off by an sf serve restart befor
     const run = (await fakeLog(env))[1]!;
     assert.ok(!run.argv.some((arg) => arg.startsWith('--resume')), run.argv.join(' '));
     assert.ok(run.prompt.startsWith(`${block}\n\nGo on.\n\n`), run.prompt.slice(0, 300));
+    assertRules(run, rules);
     // The user's own words are recorded beside the prompt, so the Stream shows them and nothing of the frame.
     const userPrompts = (await eventsOf(env, 'IM-5')).filter((event) => event.by === 'user' && typeof event.prompt === 'string');
     assert.deepEqual(userPrompts.map((event) => event.said), ['Go on.']);

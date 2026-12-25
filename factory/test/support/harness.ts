@@ -24,7 +24,7 @@ import { saveRegistry } from '../../src/registry.js';
 import { MCP_TOKEN_FILE } from '../../src/server.js';
 import { cliRuleList, FACTORY_MCP_SERVER } from '../../src/sandbox-denials.js';
 import { jobSkills } from '../../src/skills.js';
-import { rulesBlock } from '../../src/rules-docs.js';
+import { RULES_SENTENCE, rulesBlock } from '../../src/rules-docs.js';
 import { CheckStore, taskSha256 } from '../../src/task-check.js';
 import { writeTask } from '../../src/task-file.js';
 import { checkChildren, isServe, killGroup, REFUSAL_MS, removeOnExit, stopChild, trackChild } from './children.js';
@@ -243,8 +243,18 @@ export async function turnsStarted(env: Env, count: number): Promise<void> {
 // A user message's blocks as the fake logs them (SF-065): only when one is not text.
 export type LoggedBlock = { type: 'text'; text: string } | { type: 'image'; media_type: string; bytes: number; sha256: string };
 
-export async function fakeLog(env: Env): Promise<Array<{ argv: string[]; prompt: string; sessionId: string; cwd: string; env: string[]; shell: Record<string, string>; tmpdir?: { path: string; mode: number | null }; blocks?: LoggedBlock[] }>> {
+// One run of the fake: systemPrompt and systemPromptSnapshot are what the SDK's initialize request gave it.
+export interface LoggedRun { argv: string[]; prompt: string; sessionId: string; cwd: string; env: string[]; shell: Record<string, string>; systemPrompt?: string[]; systemPromptSnapshot?: boolean; tmpdir?: { path: string; mode: number | null }; blocks?: LoggedBlock[] }
+
+export async function fakeLog(env: Env): Promise<LoggedRun[]> {
   return (await readFile(join(env.home, 'fake-claude.log'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+}
+
+// A run of the Implementer was given exactly this rules block as its recorded system prompt, and its message
+// holds none of it; without a block, the SDK's own default: an empty system prompt and no snapshot flag.
+export function assertRules(run: LoggedRun, block: string): void {
+  assert.deepEqual([run.systemPrompt, run.systemPromptSnapshot], block === '' ? [[''], undefined] : [[block], true], run.prompt.slice(0, 200));
+  assert.ok(!run.prompt.includes('<rules>') && !run.prompt.includes(RULES_SENTENCE), run.prompt.slice(0, 400));
 }
 
 // The fake's review script (runs with --json-schema), consumed in order.

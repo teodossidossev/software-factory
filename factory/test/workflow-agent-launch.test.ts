@@ -13,6 +13,7 @@ import { after, test } from 'node:test';
 import { authHold, claudeAuthFailed, codexAuthFailed, GuardedClaudeSpawn, runGuardedCodex, runGuardedStructured } from '../src/execution/agent-runs.js';
 import { atHeldStep, heldError, publishHold, skillHeld, workflowSandboxStop } from '../src/execution/agent-holds.js';
 import { firstPrompt, implementCommand } from '../src/execution/prompts.js';
+import { jobSkills, turnSkills } from '../src/skills.js';
 import { frontMatter } from '../src/workflow-skills.js';
 import { pinnedLaunch, trustedLaunch, SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_BUTTON, SKILL_UNAVAILABLE_MESSAGE, SKILL_UNAVAILABLE_REASON, skillHold, withSkills } from '../src/execution/workflow-skill-launch.js';
 import { WorkflowDispatch } from '../src/execution/workflow-dispatch.js';
@@ -44,7 +45,7 @@ import type { Group, Step } from '../src/workflow-schema.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/fake-bwrap.js';
-import { codexLog, codexScript, FAKE, fakeCodex, fakeLog, newEnv, reviewLog, reviewScript, script } from './support/harness.js';
+import { assertRules, call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, script, serve, stop, waitFor } from './support/harness.js';
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -412,6 +413,36 @@ test('an Implementer session runs its turns through the guarded launch in each w
   const refused = await turn(await e2eLaunch(env.home, 'implementer', undefined));
   assert.ok(!refused.ok && refused.code === 'sandbox_unavailable' && refused.hold?.code === 'sandbox_unavailable' && refused.hold.refusal.reason === 'bwrap_missing');
   assert.equal((await fakeLog(env)).length, 3, 'no provider started');
+});
+
+test('an Implementer session asks for its system prompt before its first query and keeps it for every later one; a failure starts no provider, and the next turn asks again', async () => {
+  const env = await newEnv('guarded-system-prompt');
+  await script(env, [{}, {}]);
+  const launch = await e2eLaunch(env.home, 'implementer', await passThroughBwrap());
+  let asked = 0;
+  const systemPrompt = async (): Promise<string> => {
+    asked += 1;
+    return asked === 1 ? Promise.reject(new Error('not readable')) : `the rules, asked ${asked}`;
+  };
+  let told: (outcome: IdleOutcome) => void = () => undefined;
+  const session = new ImplementerSession({ cwd: launch.worktree, maxTurns: 3, claudePath: FAKE, sandbox: undefined, agentLaunch: async () => launch, systemPrompt }, {
+    message: async () => undefined, prompt: async () => undefined, idle: async (outcome) => told(outcome),
+  });
+  const turn = (text: string): Promise<IdleOutcome> => withHome(env.home, () => new Promise<IdleOutcome>((resolve) => {
+    told = resolve;
+    session.send(text, []);
+  }));
+  const failed = await turn('Implement it.');
+  assert.ok(!failed.ok && failed.code === 'session_failed' && failed.message === 'not readable', JSON.stringify(failed));
+  await assert.rejects(stat(join(env.home, 'fake-claude.log')), { code: 'ENOENT' });
+  for (const text of ['Implement it.', 'Go on.']) {
+    const outcome = await turn(text);
+    assert.equal(outcome.ok, true, outcome.ok ? '' : outcome.message);
+  }
+  const runs = await fakeLog(env);
+  assert.deepEqual([asked, runs.length, runs[1]!.sessionId], [2, 2, runs[0]!.sessionId]);
+  runs.forEach((run) => assertRules(run, 'the rules, asked 2'));
+  await session.close();
 });
 
 // SF-448: a bwrap whose first `fails` starts fail as bwrap does on a hidden entry gone since (the
@@ -1039,9 +1070,43 @@ test('a pin-bearing job: the last review reviews by its pinned skills or, withou
   const pinned = lastReviewPrompt({ ...input, method: { pinned: 2 } });
   assert.ok(!pinned.includes('<review_method>') && pinned.split('\n')[2] === PINNED_REVIEW_LINE, pinned);
   assert.ok(pinned.split('\n')[3]!.includes('Where a skill says to run a command'));
-  assert.ok(!firstPrompt('T-1', [], '', [], '').includes('/implement'));
-  assert.ok(firstPrompt('T-1', [], '').startsWith('/implement '), 'classic: its default');
+  assert.equal(firstPrompt('T-1', [], []), '.software-factory/T-1.md');
+  assert.equal(firstPrompt('T-1', []), '/implement .software-factory/T-1.md', 'classic: its default');
   assert.equal(implementCommand('T-1', [], 3), '.software-factory/T-1.md Fix 3');
+});
+
+test('a job\'s command follows the skills its start recorded for the step of the turn: /implement where that step\'s list has implement, else the Task file\'s path alone', async () => {
+  const root = await tempDir();
+  const commands = async (steps: Record<string, string[]>): Promise<string[]> => {
+    const events = join(root, 'events.jsonl');
+    await writeFile(events, `${JSON.stringify({ type: 'skills', versions: { implement: 'implement-1', tdd: 'tdd-1' }, steps })}\n`);
+    const skills = await jobSkills(root, events);
+    return [firstPrompt('T-1', [], turnSkills(skills, 'implement')), implementCommand('T-1', turnSkills(skills, 'fix'), 3)];
+  };
+  const [path, command] = ['.software-factory/T-1.md', '/implement .software-factory/T-1.md'];
+  assert.deepEqual(await commands({ implement: ['implement', 'tdd'], fix: ['implement'] }), [command, `${command} Fix 3`]);
+  assert.deepEqual(await commands({ implement: ['implement'], fix: ['tdd'] }), [command, `${path} Fix 3`]);
+  assert.deepEqual(await commands({ implement: ['tdd'], fix: ['implement'] }), [path, `${command} Fix 3`]);
+  assert.deepEqual(await commands({}), [path, `${path} Fix 3`]);
+});
+
+test('Start and Fix of a real job each take the command from their own step\'s skills: implement chosen at Implement and not at Fix', async () => {
+  const env = await newEnv('launch-step-command');
+  const repo = await newRepo(env, 'launch-step-command-repo', false);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  fix: {skills: []}\n');
+  await putTask(env, repo, 'C-1', 'Commands');
+  await script(env, [{ write: { 'README.md': 'one\n' } }, { write: { 'README.md': 'two\n' } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'C-1' });
+    await waitFor(served, 'C-1', 'awaiting_review', 1);
+    await call(served, 'request_fix', { workspace: 'app', ticket: 'C-1', content: '1. README.md: again.' });
+    await waitFor(served, 'C-1', 'awaiting_review', 2);
+  } finally {
+    await stop(served);
+  }
+  assert.deepEqual((await fakeLog(env)).map((run) => run.prompt.split('\n')[0]), ['/implement .software-factory/C-1.md', '.software-factory/C-1.md Fix 1']);
 });
 
 test('the skill hold publishes its native stop (Restart or Abort, ungrouped, no request); it is no held step and every routed command is refused before dispatch', async () => {

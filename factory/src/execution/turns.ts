@@ -23,7 +23,7 @@ import { factoryPrompt, iterationCost, roundUsd } from '../prompts.js';
 import { DENIED_TOOLS, type Marks, marksOf } from '../rules.js';
 import { configDir, type Workspace } from '../registry.js';
 import { checkIteration } from '../rule-checks.js';
-import { copyRulesRecord, readJobRules } from '../rules-docs.js';
+import { copyRulesRecord } from '../rules-docs.js';
 import { fixContent } from '../review.js';
 import { reviewBase } from '../review-base.js';
 import { endSession, type IdleOutcome, type ImplementerSession } from '../session.js';
@@ -616,8 +616,7 @@ export class TurnsPart {
       // A new session reads the Task file as it is now: no change note; its images, as it refers to
       // them now, go as blocks.
       job = await this.#currentImages(await this.#endSessionForFix(job), images ?? []);
-      const dir = this.#store.jobs.dir(workspaceName, ticket);
-      first = freshFixPrompt(command, await readJobRules(dir), await this.#fixPack(job), job.base_commit, await readJobFindings(dir), fixBlock);
+      first = freshFixPrompt(command, await this.#fixPack(job), job.base_commit, await readJobFindings(this.#store.jobs.dir(workspaceName, ticket)), fixBlock);
       blocks = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspaceName, ticket)) ?? '');
     }
     await journaledLaunch(job, 'fix', job.iteration, null, () => this.session(job, workspace).send(factoryPrompt(first, ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, 'factory', undefined, undefined, launchKey(job)));

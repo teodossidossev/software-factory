@@ -3,7 +3,8 @@
 // the --resume one), an assistant message, optionally a tool_use and its tool_result, and a
 // result. Each run takes the next turn script from $HOME/fake-claude.json ({"turns": [...]},
 // consumed in order through $HOME/fake-claude.count) and logs argv, prompt and environment
-// names (and the CLAUDE_CODE_TMPDIR folder with its mode) to $HOME/fake-claude.log. A turn can
+// names (and the CLAUDE_CODE_TMPDIR folder with its mode, and the system prompt given at
+// initialize with its snapshot flag) to $HOME/fake-claude.log. A turn can
 // write files into cwd to produce a Patch, then run a list of argv commands in cwd (to delete
 // files or run Git where a test needs it), or end
 // with a startup failure. A turn can also leave sandbox placeholders behind, like bubblewrap does. Sandbox arguments are logged with argv and otherwise ignored.
@@ -287,6 +288,10 @@ const out = (message: Record<string, unknown>): void => {
 
 // The PreToolUse hook callbacks the SDK registered at initialize, and the answers awaited from it.
 let preToolUseHooks: string[] = [];
+// The system prompt the SDK gave at initialize and its snapshot flag, logged with the run; without the
+// option the SDK sends [''] and no flag.
+let systemPrompt: string[] | undefined;
+let systemPromptSnapshot: boolean | undefined;
 const awaiting = new Map<string, (response: Record<string, unknown>) => void>();
 let requests = 0;
 
@@ -476,7 +481,7 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
   const tmp = process.env.CLAUDE_CODE_TMPDIR;
   const tmpdir = tmp === undefined ? undefined : { path: tmp, mode: existsSync(tmp) ? statSync(tmp).mode & 0o777 : null };
   const shell = Object.fromEntries(SHELL_SETTINGS.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
-  appendFileSync(join(home, `${name}.log`), `${JSON.stringify({ argv, prompt, sessionId, cwd: process.cwd(), env: Object.keys(process.env).sort(), shell, memory: memory(), ...(tmpdir !== undefined ? { tmpdir } : {}), ...(blocks !== undefined ? { blocks } : {}) })}\n`);
+  appendFileSync(join(home, `${name}.log`), `${JSON.stringify({ argv, prompt, sessionId, cwd: process.cwd(), env: Object.keys(process.env).sort(), shell, memory: memory(), systemPrompt, systemPromptSnapshot, ...(tmpdir !== undefined ? { tmpdir } : {}), ...(blocks !== undefined ? { blocks } : {}) })}\n`);
   if (review) {
     void runReview();
     return;
@@ -663,7 +668,7 @@ const lines = createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   const message = JSON.parse(line) as {
     type: string; request_id?: string; uuid?: string; message?: { content: Array<{ type?: string; text?: string; source?: { media_type?: string; data?: string } }> };
-    request?: { subtype?: string; hooks?: { PreToolUse?: Array<{ hookCallbackIds?: string[] }> } };
+    request?: { subtype?: string; systemPrompt?: string[]; systemPromptSnapshot?: boolean; hooks?: { PreToolUse?: Array<{ hookCallbackIds?: string[] }> } };
     response?: { request_id?: string; response?: Record<string, unknown> };
   };
   if (message.type === 'control_response') {
@@ -673,6 +678,7 @@ lines.on('line', (line) => {
   } else if (message.type === 'control_request') {
     if (message.request?.subtype === 'initialize') {
       preToolUseHooks = (message.request.hooks?.PreToolUse ?? []).flatMap((matcher) => matcher.hookCallbackIds ?? []);
+      ({ systemPrompt, systemPromptSnapshot } = message.request);
     }
     out({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: {} } });
   } else if (message.type === 'user') {

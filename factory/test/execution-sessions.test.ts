@@ -19,7 +19,7 @@ import { initToolsProblem } from '../src/smoke-session.js';
 import { DENIED_TOOLS, IMPLEMENTER_TOOLS } from '../src/rules.js';
 import { SESSION_TMP_PREFIX } from '../src/host-tmp.js';
 import { type IdleOutcome, IMPLEMENTER_SESSION_TOOLS, ImplementerSession, SESSION_SHELL_ENV, SMOKE_PROBE_RULE, SMOKE_TOOLS, sessionAllowedTools } from '../src/session.js';
-import { bwrapLog, call, type Env, FAKE, FAKE_SKILLS, fakeLog, implementerRun, newEnv, newRepo, putRules, putTask, refused, runCli, script, serve, skillsSourceDir, stop, temp, waitFor, jobPrompt } from './support/harness.js';
+import { assertRules, bwrapLog, call, type Env, FAKE, FAKE_SKILLS, fakeLog, implementerRun, newEnv, newRepo, putRules, putTask, refused, runCli, script, serve, skillsSourceDir, stop, temp, waitFor, jobPrompt } from './support/harness.js';
 import { until } from './support/pause.js';
 
 // The lists a job's skills event records without a settings file: the template's.
@@ -78,6 +78,7 @@ async function parked(env: Env, ticket: string): Promise<void> {
 test('SF_FIX_SESSION=resume (SF-316, the default arm): a fix round resumes the job\'s session with today\'s prompt; a Resume after a usage-limit park keeps the session; the costs subtract within the session', async () => {
   const env = await newEnv('fix-session-resume');
   const repo = await newRepo(env, 'fix-session-resume-repo', false);
+  const rules = await putRules(env, repo);
   await putTask(env, repo, 'F-1', 'Resume');
   await script(env, [
     { write: { 'a.txt': 'a\n' }, costTotal: 0.25 },
@@ -118,6 +119,9 @@ test('SF_FIX_SESSION=resume (SF-316, the default arm): a fix round resumes the j
   // One session throughout.
   assert.ok(log.every((entry) => entry.sessionId === log[0]!.sessionId));
   assert.deepEqual(log.slice(1).map((entry) => entry.argv.includes(`--resume=${log[0]!.sessionId}`)), [true, true, true]);
+  // The first turn and every resumed one are given the stored rules as the system prompt, never in the message.
+  assert.equal(await readFile(join(jobs.dir('app', 'F-1'), 'rules.md'), 'utf8'), rules);
+  log.forEach((run) => assertRules(run, rules));
   const metas = await Promise.all([1, 2, 3].map((n) => jobs.readMeta('app', 'F-1', n)));
   assert.deepEqual(metas.map((meta) => [meta.session_id, meta.cost_usd, meta.cost_usd_total]), [[log[0]!.sessionId, 0.25, 0.25], [log[0]!.sessionId, 0.15, 0.4], [log[0]!.sessionId, 0.3, 0.7]]);
   // SF-342: the parked iteration's duration_ms sums the turn before the park and the resumed one; its
@@ -132,7 +136,7 @@ test('SF_FIX_SESSION=resume (SF-316, the default arm): a fix round resumes the j
   assert.ok(metas[2]!.started_at < parkedAt && parkedAt < metas[2]!.ended_at);
 });
 
-test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the pack (rules, the images the Task refers to now, previous Report, changed files) and no change note; an image that cannot be used refuses it; sf say continues that session; a Resume after a usage-limit park keeps it; the costs are per session, an ended session\'s unpublished spend carried', async () => {
+test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the same rules as its system prompt and with the pack (the images the Task refers to now, previous Report, changed files) and no change note; an image that cannot be used refuses it; sf say continues that session; a Resume after a usage-limit park keeps it; the costs are per session, an ended session\'s unpublished spend carried', async () => {
   const env = await newEnv('fix-session-fresh', { SF_FIX_SESSION: 'fresh' });
   const repo = await newRepo(env, 'fix-session-fresh-repo', false);
   const rules = await putRules(env, repo);
@@ -182,7 +186,7 @@ test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the p
   const first = await jobs.readIteration('app', 'F-1', 1);
   const meta1 = await jobs.readMeta('app', 'F-1', 1);
   assert.deepEqual(meta1.files!.map(changedFileLine).sort(), ['A new.txt', 'M README.md']);
-  const fixPrompt = factoryPrompt(freshFixPrompt('/implement .software-factory/F-1.md Fix 1', rules, { iteration: 1, report: first.report, files: meta1.files! }, base), 'F-1', 2, imagesLine, base);
+  const fixPrompt = factoryPrompt(freshFixPrompt('/implement .software-factory/F-1.md Fix 1', { iteration: 1, report: first.report, files: meta1.files! }, base), 'F-1', 2, imagesLine, base);
   // The prompt is the first block, then the Task's images as it refers to them now: the replaced
   // one's new bytes and the added one; their copies and records follow.
   const sha = (data: Buffer): string => createHash('sha256').update(data).digest('hex');
@@ -205,6 +209,8 @@ test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the p
   assert.notEqual(log[1]!.sessionId, log[0]!.sessionId);
   assert.ok(log[2]!.argv.includes(`--resume=${log[1]!.sessionId}`));
   assert.equal(log[2]!.prompt, await jobPrompt(env, 'go on', 'F-1', 3, imagesLine));
+  // Each of them has the same rules as the first session, as its system prompt.
+  log.forEach((run) => assertRules(run, rules));
 
   // An MR-preparation turn of the second session that published nothing, as job.json records it.
   const waiting = (await jobs.read('app', 'F-1'))!;

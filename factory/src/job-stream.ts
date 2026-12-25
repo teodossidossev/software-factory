@@ -48,15 +48,17 @@ const IMAGES_LEAD = "The Task's images are in ";
 const IMAGES_END = '. Read them when you need them.';
 const IMAGES_CHANGED_LEAD = "The Task's images changed while the job was paused: ";
 const CONTINUE = 'Continue where you stopped.';
-// The job's <rules> block, then its <recurring_findings> block (each when it has one), in the first
+// The job's blocks cut from a prompt: its <recurring_findings> block when it has one, in the first
 // prompt, after the /implement line and a blank line (firstPrompt, src/execution/prompts.ts), and
-// before a Resume's message in a new session (#resumePrompt, src/execution/control.ts): each up to
+// before a Resume's message in a new session (resumePrompt, src/execution/control.ts); before it, in
+// a recorded prompt that carries one, a <rules> block (the factory writes none into an
+// Implementer's message: the rules are the session's system prompt), so such a prompt shows as one without it. Each goes up to
 // the first line that is exactly its closing tag followed by a blank line or by the end.
 const BLOCK_TAGS = ['rules', 'recurring_findings'] as const;
 // The pack of a fix round in a new session (freshFixPrompt, src/execution/prompts.ts) after its
-// fix command line and a blank line: the job's <rules> and <recurring_findings> blocks when it has
-// them, <previous_report iteration="N">, then <changed_files>, last, up to the end of the text
-// before the factory's rules.
+// fix command line and a blank line: the job's blocks when it has them (BLOCK_TAGS),
+// <previous_report iteration="N">, then <changed_files>, last, up to the end of the text before the
+// factory's rules.
 const REPORT_OPEN = '<previous_report iteration="';
 const REPORT_CLOSE = '\n</previous_report>';
 const FILES_OPEN = '\n\n<changed_files>\n';
@@ -431,8 +433,8 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
   const names = Array.isArray(sent) ? sent.map((image) => asRecord(image).name).filter((name): name is string => typeof name === 'string') : [];
   const images = names.length > 0 ? { images: names } : {};
   // A 'user' prompt that records the user's own words (said): they are its text, whatever the
-  // factory put before them (a new session's rule blocks, which may hold the rules marker or an
-  // early </rules>); the Task change note, if any, comes after them.
+  // factory put before them (a new session's blocks, of which a recorded <rules> block may hold the
+  // rules marker or an early </rules>); the Task change note, if any, comes after them.
   if (by === 'user' && typeof said === 'string') {
     const at = prompt.lastIndexOf(said);
     const tail = at < 0 ? '' : prompt.slice(at + said.length);

@@ -43,7 +43,6 @@ import { type Job, type JobMr, type JobState, sameMr } from '../jobs.js';
 import type { MergeCheckObservation } from '../merge-check.js';
 import { type BaseOutcome, filesWithMarkers, gitFailure, type MrFailure, originUrl, resolveTarget, unmergedPaths } from '../mr.js';
 import { DENIED_TOOLS } from '../rules.js';
-import { readJobRules } from '../rules-docs.js';
 import type { Workspace } from '../registry.js';
 import type { IdleOutcome, ImplementerSession } from '../session.js';
 import { TASK_DIR } from '../task-file.js';
@@ -588,8 +587,7 @@ export class LandingRecovery {
         }
         throw error;
       }
-      const dir = this.#store.jobs.dir(workspaceName, ticket);
-      const blocks = working.session_id === null ? sessionBlocks(await readJobRules(dir), await readJobFindings(dir)) : [];
+      const blocks = working.session_id === null ? sessionBlocks(await readJobFindings(this.#store.jobs.dir(workspaceName, ticket))) : [];
       peers.session(working, workspace).send([...blocks, (await mergeConflictTurn(working))!].join('\n\n'), DENIED_TOOLS);
       return { state: working.state, iteration: working.iteration };
     });

@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { landingId } from '../src/execution/auto-land.js';
 import type { Job } from '../src/jobs.js';
 import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { FAKE, fakeLog, git, newEnv, temp, useFakeBwrap } from './support/harness.js';
+import { assertRules, FAKE, fakeLog, git, newEnv, temp, useFakeBwrap } from './support/harness.js';
 import { assertRecovered, capped, checkpointOf, claimApart, dirOf, failOnce, held, inBare, inRepo, jobOf, kill, landingOf, mergesIntoMain, moveMain, MR_TURN, NEEDS_FIX, open, parentsOf, pins, quiet, reach, recordOf, register, release, resumed, started, STARTED, T, turn, withWorld, type World, world, WS } from './support/landing.js';
 
 const TIMEOUT = { timeout: 300_000 };
@@ -272,7 +272,7 @@ for (const [name, title, cut, stop, resume] of [
   });
 }
 
-test('a conflict of a branch pushed by hand while auto_land was off, its session released: a new session is given the job\'s rules and the conflict, and the Fix one of its own', TIMEOUT, async () => {
+test('a conflict of a branch pushed by hand while auto_land was off, its session released: a new session is given the conflict and, as its system prompt, the job\'s rules, and the Fix one of its own', TIMEOUT, async () => {
   const w = await world('landing-conflict-released', [turn('world'), MR_TURN, RESOLVED, turn('fixed reader'), MR_TURN], { claim: async (site) => {
     await mkdir(join(site.env.config, 'rules'), { recursive: true });
     await writeFile(join(site.env.config, 'rules', `${WS}.md`), 'Greet politely.\n');
@@ -291,7 +291,11 @@ test('a conflict of a branch pushed by hand while auto_land was off, its session
     const turns = await fakeLog(w.env);
     const [conflict, fix] = [turns[2]!, turns[3]!];
     assert.deepEqual([turns.length, resumed(conflict), resumed(fix), CONFLICT.test(conflict.prompt)], [5, undefined, undefined, true]);
-    assert.deepEqual(turns.map((each) => each.prompt.includes('Greet politely.')), [true, false, true, true, false]);
+    // Every turn has the stored rules as its system prompt; the MR text's turns resume the session before them.
+    const rules = await readFile(join(dirOf(w), 'rules.md'), 'utf8');
+    assert.ok(rules.includes('Greet politely.'), rules);
+    turns.forEach((run) => assertRules(run, rules));
+    assert.deepEqual([resumed(turns[1]!), resumed(turns[4]!)], [turns[0]!.sessionId, fix.sessionId]);
   });
 });
 

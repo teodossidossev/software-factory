@@ -37,7 +37,6 @@ import { factoryRoots, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { BWRAP_MISSING, classicWrapper, SANDBOX_UNAVAILABLE, type WrappedSpawn } from './session-wrapper.js';
 import { type Stall, type StallAction, stallNote, type ToolStallOptions, ToolStallWatch } from './tool-stall.js';
 import { type Diagnostics, failureOf, resultFailure, sandboxFailure, StallError, TurnError } from './turn-failure.js';
-
 import { sessionEnvironment, withSandboxEnvDenials } from './session-environment.js';
 
 // The child's environment and its credentials hidden from sandboxed commands (src/session-environment.ts).
@@ -56,6 +55,9 @@ export interface SessionOptions {
   model?: string | undefined;
   // The effort option of query(); undefined leaves the user's effortLevel.
   effort?: ReviewEffort | undefined;
+  // The custom system prompt of every query(), verbatim, which Claude Code records for the session (snapshot) and keeps on resume; ''
+  // leaves the option out. Asked by the first turn before its query() and kept; a failure fails that turn, and the next one asks again.
+  systemPrompt?: (() => Promise<string>) | undefined;
   // Continuations after a turn limit per chain; default 0.
   turnLimitContinues?: number | undefined;
   // Each turn's own model, effort, maxTurns and turnLimitContinues in place of those above, asked once as the turn starts and
@@ -263,6 +265,7 @@ export class ImplementerSession {
   // The session's own temporary folder (CLAUDE_CODE_TMPDIR of every query), made by its first turn and
   // again by one that finds it gone; removed on close(), once collected (droppedSessions) or at exit.
   #tmp: string | undefined;
+  #systemPrompt: string | undefined; // the option's text once a turn has asked for it; '' for none
   // The turn running (or last run): the model it requests, and the SDK's last result and its init's model.
   #seen: { requested?: string | undefined; result?: SDKResultMessage | undefined; model?: string } = {};
   // The options the turn running (or last run) took (turnOptions, else the session's).
@@ -587,7 +590,8 @@ export class ImplementerSession {
     const { prompt, disallowedTools, images } = next;
     // Claude's query(), loaded once by the first turn (later ones reuse it); a failed load fails the turn.
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
-    // Closed while the hook ran (it reads the worktree) or the SDK loaded: no turn starts.
+    this.#systemPrompt ??= (await this.#options.systemPrompt?.()) ?? '';
+    // Closed while the hook ran (it reads the worktree), the SDK loaded or the system prompt was read: no turn starts.
     if (this.#closed) {
       throw new TurnError('closed', 'The session was closed before the turn started.');
     }
@@ -660,6 +664,7 @@ export class ImplementerSession {
         // Claude Code keeps its temporary files and sockets in the session's own folder.
         env: { ...environment, ...SESSION_SHELL_ENV, CLAUDE_CODE_STARTUP_FAILURE_RESULTS: '1', CLAUDE_CODE_TMPDIR: this.#tmp },
         ...(this.#sessionId !== undefined ? { resume: this.#sessionId } : {}),
+        ...(this.#systemPrompt !== '' ? { systemPrompt: { type: 'custom', prompt: [this.#systemPrompt], snapshot: true } } : {}), // on a resume too, where a recorded one wins
         ...(sandbox !== undefined ? { sandbox } : {}),
         // The file-tool guard, in every permission mode.
         ...(denials?.hooks !== undefined ? { hooks: denials.hooks } : {}),

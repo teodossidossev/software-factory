@@ -21,7 +21,7 @@ import { resolveWorkspace } from '../src/registry.js';
 import { runnerLauncher } from '../src/runner.js';
 import { taskSha256, writeTask } from '../src/task-file.js';
 import { type OverlayService, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
-import { call, FAKE, fakeBwrapBin, fakeLog, git, newEnv, newRepo, processEnv, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
+import { assertRules, call, FAKE, fakeBwrapBin, fakeLog, git, type LoggedRun, newEnv, newRepo, processEnv, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
 import { exists, LONG, worktreeOf } from './support/pause.js';
 
 test('Restart: a new job from the current Task file on a fresh branch; the old job archived and its branch deleted; --keep-files copies the old files in', async () => {
@@ -1045,7 +1045,7 @@ test('Restart --keep-files after the base moved: each kept file is copied, merge
 
     const first = (await fakeLog(env)).at(-1)!;
     const notCarried = ['gone.txt', 'image.bin', 'link', 'added.txt'];
-    assert.equal(first.prompt, await jobPrompt(env, firstPrompt('M-1', written, '', ['implement'], '', { merged: ['crlf.txt', 'src/chmod.sh', 'src/merge.sh'], conflicted: ['conflict.txt'], notCarried }), 'M-1', 1));
+    assert.equal(first.prompt, await jobPrompt(env, firstPrompt('M-1', written, ['implement'], '', { merged: ['crlf.txt', 'src/chmod.sh', 'src/merge.sh'], conflicted: ['conflict.txt'], notCarried }), 'M-1', 1));
     assert.ok(!first.prompt.includes('same.txt') && !first.prompt.includes('same-link'), first.prompt);
 
     // The saved files stay, named once; the merges' own folders are gone.
@@ -1334,7 +1334,7 @@ test('Restart --keep-files: a base that moves between its lookup and the creatio
   }
 });
 
-test('coding rules (SF-059): a Resume that opens a new session gives the <rules> block first (the first prompt without a message), a Restart gives it in its first prompt', async () => {
+test('coding rules (SF-059): a Resume that opens a new session, with or without a message, and a Restart get the stored <rules> block as the system prompt, and the message alone or the first prompt without it', async () => {
   const env = await newEnv('pause-rules');
   const repo = await newRepo(env, 'pause-rules-repo', false);
   const block = await putRules(env, repo);
@@ -1349,24 +1349,33 @@ test('coding rules (SF-059): a Resume that opens a new session gives the <rules>
     assert.equal((await runCli(env, ['pause', 'app', 'P-1'])).code, 0);
     assert.equal((await runCli(env, ['resume', 'app', 'P-1', 'go', 'on'])).code, 0);
     await waitFor(served, 'P-1', 'awaiting_review', 1);
-    assert.equal((await fakeLog(env)).at(-1)!.prompt, await jobPrompt(env, `${block}\n\ngo on`, 'P-1', 1));
+    const opened = async (): Promise<LoggedRun> => {
+      const run = (await fakeLog(env)).at(-1)!;
+      assert.ok(!run.argv.some((arg) => arg.startsWith('--resume')), run.argv.join(' '));
+      return run;
+    };
+    const told = await opened();
+    assert.equal(told.prompt, await jobPrompt(env, 'go on', 'P-1', 1));
+    assertRules(told, block);
 
     await call(served, 'start', { workspace: 'app', ticket: 'P-2' });
     await turnsStarted(env, 3);
     assert.equal((await runCli(env, ['pause', 'app', 'P-2'])).code, 0);
     assert.equal((await runCli(env, ['resume', 'app', 'P-2'])).code, 0);
     await waitFor(served, 'P-2', 'awaiting_review', 1);
-    const log = await fakeLog(env);
-    assert.equal(log.at(-1)!.prompt, await jobPrompt(env, firstPrompt('P-2', [], block), 'P-2', 1));
-    assert.ok(log.at(-1)!.prompt.startsWith(`/implement .software-factory/P-2.md\n\n${block}\n\nRules from the Software Factory:`));
+    const again = await opened();
+    assert.equal(again.prompt, await jobPrompt(env, firstPrompt('P-2', []), 'P-2', 1));
+    assert.ok(again.prompt.startsWith('/implement .software-factory/P-2.md\n\nRules from the Software Factory:'), again.prompt);
+    assertRules(again, block);
 
     // Restart collects the rules again, at the new job's base commit.
     assert.equal((await runCli(env, ['abort', 'app', 'P-2'])).code, 0);
     await writeFile(join(env.config, 'rules', 'global.md'), 'Global rule.\n');
     assert.equal((await runCli(env, ['restart', 'app', 'P-2'])).code, 0);
     await waitFor(served, 'P-2', 'awaiting_review', 1);
-    const restarted = (await fakeLog(env)).at(-1)!.prompt;
-    assert.ok(restarted.startsWith(`/implement .software-factory/P-2.md\n\n${block.replace('</rules>', '\n### global: rules/global.md\n\nGlobal rule.\n</rules>')}\n\nRules from the Software Factory:`), restarted);
+    const restarted = await opened();
+    assert.ok(restarted.prompt.startsWith('/implement .software-factory/P-2.md\n\nRules from the Software Factory:'), restarted.prompt);
+    assertRules(restarted, block.replace('</rules>', '\n### global: rules/global.md\n\nGlobal rule.\n</rules>'));
   } finally {
     await stop(served);
   }

@@ -106,6 +106,9 @@ rule changes, change it here, through a pull request like any other change.
     `q1`, `q2`, ...). When the answer comes, `sf coordinator answered <id>`. A question about one
     ticket names it: `sf coordinator ask --workspace <ws> --ticket <ticket> "<the question>"` (the
     Task file may come later); its answer time then counts on the Goals page.
+  - Which Tasks wait for the user's approval of their exact text: those that change the steps of a
+    template (`factory/workflows/*.yaml`). A Task that only adds lines to the generated
+    `factory/workflows/workflow-v1.schema.json` starts without it (the user, 2026-12-25).
   - Asking the user to approve a plan in the chat: first take the sha256 of the saved Task file you
     show them (`sha256sum .software-factory/<ticket>.md`), and put the question with
     `--workspace` and `--ticket`. On their yes, `sf plan approve <ws> <ticket> --sha256 <that sha256>`:

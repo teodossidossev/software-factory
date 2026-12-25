@@ -341,25 +341,6 @@ under a `## Why whole` heading why it is only safe whole gets a nit instead.
 Coding rules reach the Implementer, the reviewers and the Task check without you: `AGENTS.md` and
 the Markdown files it links to, and the user's own rules files; reference them by path, never copy them into the Task.
 
-In the factory's own repository, the dashboard's page code is TypeScript in `factory/web/`; no
-script lives in `factory/static/`. It is strict, with no `any`, and each file is a global classic
-script, with no `import` or `export`. A new page file goes into `DASHBOARD_SCRIPTS`
-(`factory/src/dashboard.ts`), in its load order, and gets its `<script>` in `dashboard.html`.
-A payload type of `factory/web/types.d.ts` copies the server's; a new one gets its check in
-`factory/test/web-types/check.ts`, or a `PAGE_ONLY` entry with its reason when no server value
-carries it (`npm run typecheck` and `npm test` fail otherwise).
-
-Comments in the factory's code describe what the code does now and why, not its history: no
-ticket numbers and no "now", "no longer" or "since" about earlier versions. The ticket lives in
-the commit and the Task file. `npm run check-code` (part of `npm test`) fails on a comment in
-`factory/src/` or `factory/web/` that cites `SF-` and a number.
-
-A `catch` without a binding (`catch {`) in `factory/src/` or `factory/web/` carries, on the `catch`
-line itself, why any failure there is fine: `} catch { // missing or not JSON: the job has no record`.
-It names the failure it expects and what follows; never a bare "ignore" or "best effort".
-`npm run check-code` fails on one without it, naming the file and line; a `catch (error) {` is not
-affected.
-
 The user can attach images to a ticket (screenshots, pasted on the dashboard or added with
 `sf attach`): they live in `.software-factory/<ticket>/` next to the Task file, at most 10 of
 PNG, JPEG, WebP or GIF, 5 MB each. Read them with `read_attachment`. In the Task file, refer to an
@@ -481,7 +462,7 @@ with every iteration. The Context owner does not review.
 - In a delta round (the prompt opens with "the change was clean at iteration N"), judge the delta
   (`<delta_patch>`); the rest of the change (`<accepted_change>`) was accepted at that clean round.
   An item on a file outside the delta sets `outside_delta`: `broken_by_delta` when the delta breaks
-  that code or requires a change there (say in `problem` which delta line, or what), or
+  that file or requires a change there (say in `problem` which delta line, or what), or
   `asked_by_user` when a user message after the clean round asks for it (cite it); without one the
   factory drops it. Outside a delta round, `outside_delta` is `""`.
 - An undeclared sensitive path (one the Task file's `may_touch` does not name) stays only when
@@ -501,10 +482,6 @@ with every iteration. The Context owner does not review.
   heading and quotes the sentence; its severity follows the definitions above. A question of the
   product that no document answers is not an item: put it in `summary`, on a line that begins
   `For the user:`.
-- A module of the factory aims to stay under 600 lines. `npm test` runs `check-code`: it warns
-  past 600 lines (or past a listed module's count in `code-size.json`) and fails past 800 (or
-  past that count plus 100). A module within those limits is not a fix item for its size; a
-  split may be a nit.
 
 ## Git rules
 

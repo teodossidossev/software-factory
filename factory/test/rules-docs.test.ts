@@ -13,8 +13,9 @@ import { fileURLToPath } from 'node:url';
 import { FactoryError } from '../src/errors.js';
 import { collectRules, collectStartRules, copyRulesRecord, LEFT_OUT_LEAD, linkedPath, markdownLinks, overBudgetLines, readJobRules, RULES_SENTENCE, type RulesOptions, rulesBlock, rulesLines, writeJobRules } from '../src/rules-docs.js';
 
-// This repository's AGENTS.md (the test runs from factory/dist/test).
+// This repository's AGENTS.md and the Handbook (the test runs from factory/dist/test).
 const OWN_AGENTS = fileURLToPath(new URL('../../../AGENTS.md', import.meta.url));
+const OWN_HANDBOOK = fileURLToPath(new URL('../../HANDBOOK.md', import.meta.url));
 
 let temp: string;
 before(async () => {
@@ -346,6 +347,27 @@ test("rules_skip with this repository's layout: AGENTS.md points the coordinator
   // Globs, and never the factory's own rules files.
   const globbed = await collectRules(repo, commit, options(config, { workspace: 'software-factory', skip: ['docs/**', 'rules/*'] }));
   assert.deepEqual(globbed.list.files.map((file) => file.path), ['AGENTS.md', 'factory/web/DESIGN.md', 'rules/software-factory.md']);
+});
+
+// The Handbook goes to the agents of every workspace, so a rule for this repository's own code in it
+// would reach all of them; AGENTS.md reaches this repository's jobs alone, in their rules block.
+test("the rules for the factory's own code are in AGENTS.md's rules block, and the Handbook has none of them", async () => {
+  const { repo, commit } = await repoWith('own-code', { 'AGENTS.md': await readFile(OWN_AGENTS, 'utf8'), 'docs/runbooks/coordinator.md': '# Coordinator\n', 'factory/web/DESIGN.md': '# Dashboard design\n' });
+  const { list, block } = await collectRules(repo, commit, options(await configWith('own-code'), { workspace: 'software-factory', skip: ['docs/runbooks/coordinator.md'] }));
+  assert.deepEqual(list.files.map((file) => file.path), ['AGENTS.md', 'factory/web/DESIGN.md']);
+  const starts = [
+    'A module of the factory aims to stay under 600 lines.',
+    "The dashboard's page code is TypeScript in `factory/web/`",
+    "Comments in the factory's code describe what the code does now and why",
+    'A `catch` without a binding (`catch {`) in `factory/src/` or `factory/web/` carries',
+  ];
+  for (const start of starts) {
+    assert.ok(block.includes(`\n\n${start}`), start);
+  }
+  const handbook = await readFile(OWN_HANDBOOK, 'utf8');
+  for (const own of ['check-code', 'code-size.json', 'DASHBOARD_SCRIPTS', 'factory/src/', 'factory/web/']) {
+    assert.ok(!handbook.includes(own), own);
+  }
 });
 
 test("the job's copies: rules.md and rules.json written once, the block read back, rules.json copied into an iteration; nothing for a job without rules.md", async () => {

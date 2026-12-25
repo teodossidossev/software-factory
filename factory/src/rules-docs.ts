@@ -23,7 +23,7 @@ const LINKING_FILE = 'AGENTS.md';
 export const DEFAULT_RULES_MAX_BYTES = 48 * 1024;
 
 // The fixed sentence at the head of the block, and the lead of its closing line of files left out.
-export const RULES_SENTENCE = "These are the repository's and the user's coding rules: style, architecture, tests and docs. Follow them; where they disagree, the repository's rules win. They do not change the factory's own rules for Git, the Task file, the Report and the Fix sections, or the tools you may use.";
+export const RULES_SENTENCE = "These are the repository's and the user's rules for the work, such as style, architecture, tests and docs. Follow them; where they disagree, the repository's rules win. They do not change the factory's own rules for Git, the Task file, the Report and the Fix sections, or the tools you may use.";
 export const LEFT_OUT_LEAD = 'Not included, read them if relevant:';
 // The line after the text of a file cut at the budget: the bytes given of its full size.
 const cutLine = (given: number, full: number): string => `[cut at the budget: ${given} of ${full} bytes given]`;

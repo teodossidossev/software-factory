@@ -1666,7 +1666,7 @@ runs it by itself after each change of a Task file (below); the user can always 
   - The prompt changes in three places: its second line says the Implementer does not start from
     the checkout but from the change of the tickets it builds on, and that the `<builds_on_task>`
     blocks are part of the plan; a `- Builds on:` line after the `- Codebase:` one says that what
-    a block's Task creates, changes or removes counts as code the Implementer starts from, a claim
+    a block's Task creates, changes or removes counts as part of what the Implementer starts from, a claim
     a block contradicts is a `contradiction` (the block's ticket and section in `where`), a name
     neither the repository nor a block introduces is `missing`, and a block's own Task gets no
     finding (with the sentence naming the Tasks left out, when there are any); and one
@@ -1696,10 +1696,10 @@ runs it by itself after each change of a Task file (below); the user can always 
     or skeleton Task file, a cycle, a chain too long) do not fail the check. Two lines of the prompt
     change: its second line says the checkout is at the commit the Implementer starts from, the
     change of that ticket as its job prepared it (the commit's first 12 hex), on top of the Task's
-    base, not merged yet; and a `- Builds on:` line after the `- Codebase:` one says that code is in
-    the checkout under the names its job gave it, to check this Task's claims about it against the
-    checkout, and that a `path:line` whose claim holds at another line (the code moved with that
-    change) is a `nit`, not a `contradiction`. A prepared commit the checkout does not have fails
+    base, not merged yet; and a `- Builds on:` line after the `- Codebase:` one says that what
+    that change creates, changes or removes is in the checkout under the names its job gave it, to
+    check this Task's claims about it against the checkout, and that a `path:line` from before that
+    change, whose claim holds at another line, is a `nit`, not a `contradiction`. A prepared commit the checkout does not have fails
     the check, and no session runs: "The check could not prepare its checkout: The prepared commit
     <commit> (sf/T-1) is not in the checkout." Every record of such a check, a failed one included,
     has `builds_on` `[{ticket, sha256, how: 'prepared', commit}]` (`sha256`: that ticket's Task
@@ -1892,8 +1892,8 @@ the Report, the Fix sections, the tools).
   and the `rules.json` of a job started before SF-325 gives its cut size and sha256 and its full
   size as `cut_from`. The files left out are named in a closing line `Not included, read them if
   relevant: …`. The block keeps the order repository, workspace, global.
-- **The block**: `<rules>`, the sentence "These are the repository's and the user's coding rules:
-  …", each file under `### <source>: <path>` (`repository` with its repository path, `workspace`
+- **The block**: `<rules>`, the sentence "These are the repository's and the user's rules for
+  the work, such as …", each file under `### <source>: <path>` (`repository` with its repository path, `workspace`
   as `rules/<workspace>.md`, `global` as `rules/global.md`), the closing line when files were left
   out, `</rules>`. No rule file found: no block, and every prompt is as before.
 - **When**: once at Start (and at Restart), at the job's first base commit. The block is stored as

@@ -67,8 +67,8 @@ test('CB-1: without a chain, or with an empty one, the prompt is as before', () 
   assert.equal(checkPrompt('T-1', task, '<rules>\nr\n</rules>', '<skill name="s">\nx\n</skill>', decisions, undefined), before);
   assert.equal(checkPrompt('T-1', task, '<rules>\nr\n</rules>', '<skill name="s">\nx\n</skill>', decisions, []), before);
   assert.ok(!before.includes('builds_on_task') && !before.includes('- Builds on:'));
-  // The second line as it was.
-  assert.equal(before.split('\n')[1], 'The current directory is a checkout of the repository the Task is about, at the Task\'s base: the code the Implementer starts from. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.');
+  // The second line without a chain.
+  assert.equal(before.split('\n')[1], 'The current directory is a checkout of the repository the Task is about, at the Task\'s base: what the Implementer starts from. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.');
 });
 
 test('CB-2: a chain of two sent and one left out: the second line, the Builds on line, the blocks in order before the Task file', () => {
@@ -80,9 +80,9 @@ test('CB-2: a chain of two sent and one left out: the second line, the Builds on
   ];
   const prompt = checkPrompt('T-4', task, '', '', undefined, chain);
   const lines = prompt.split('\n');
-  assert.equal(lines[1], 'The current directory is a checkout of the repository the Task is about, at the Task\'s base. The Implementer does not start from it: this Task builds on T-3, T-2, T-1 (`builds_on` in the front matter), whose change is not merged yet, and the Implementer starts from the code that change leaves. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below and the Task files it builds on (the <builds_on_task> blocks) are all you get of the plan.');
+  assert.equal(lines[1], 'The current directory is a checkout of the repository the Task is about, at the Task\'s base. The Implementer does not start from it: this Task builds on T-3, T-2, T-1 (`builds_on` in the front matter), whose change is not merged yet, and the Implementer starts from what that change leaves. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below and the Task files it builds on (the <builds_on_task> blocks) are all you get of the plan.');
   const codebase = lines.findIndex((line) => line.startsWith('- Codebase:'));
-  assert.equal(lines[codebase + 1], '- Builds on: what a <builds_on_task> block says its Task creates, changes or removes counts as code the Implementer starts from, under the names the block gives, though the repository does not hold it yet. Check this Task\'s claims about that code against the block, and its other claims against the repository. A claim a block contradicts is a `contradiction`, with the block\'s ticket and section in where. A name this Task relies on that neither the repository nor a block introduces is `missing`. The blocks are context: report no finding about a block\'s own Task, which has its own check. The Task files of T-2 did not fit here: take what this Task says they introduce as given.');
+  assert.equal(lines[codebase + 1], '- Builds on: what a <builds_on_task> block says its Task creates, changes or removes counts as part of what the Implementer starts from, under the names the block gives, though the repository does not hold it yet. Check this Task\'s claims about it against the block, and its other claims against the repository. A claim a block contradicts is a `contradiction`, with the block\'s ticket and section in where. A name this Task relies on that neither the repository nor a block introduces is `missing`. The blocks are context: report no finding about a block\'s own Task, which has its own check. The Task files of T-2 did not fit here: take what this Task says they introduce as given.');
   assert.ok(lines[codebase + 2]!.startsWith('- Zoom out:'));
   const blocks = [
     '<builds_on_task ticket="T-3" path=".software-factory/T-3.md">', taskText('T-3', 'T-2').trimEnd(), '</builds_on_task>', '',
@@ -304,7 +304,7 @@ test('PC-1: with a prepared commit the prompt has its second line and Builds on 
   const lines = prompt.split('\n');
   assert.equal(lines[1], 'The current directory is a checkout of the repository the Task is about, at the commit the Implementer starts from: the change of T-1, which this Task builds on (`builds_on` in the front matter), as its job prepared it (commit 1a2b3c4d5e6f), on top of the Task\'s base; that change is not merged yet. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.');
   const codebase = lines.findIndex((line) => line.startsWith('- Codebase:'));
-  assert.equal(lines[codebase + 1], '- Builds on: the code T-1\'s change creates, changes or removes is in this checkout, under the names its job gave it; check this Task\'s claims about that code against the checkout, as its other claims. A `path:line` this Task gives may be where the code was before that change: when the claim holds at another line, report the line as a `nit`, not a `contradiction`.');
+  assert.equal(lines[codebase + 1], '- Builds on: what T-1\'s change creates, changes or removes is in this checkout, under the names its job gave it; check this Task\'s claims about it against the checkout, as its other claims. A `path:line` this Task gives may be from before that change: when the claim holds at another line, report the line as a `nit`, not a `contradiction`.');
   assert.ok(lines[codebase + 2]!.startsWith('- Zoom out:'));
   assert.equal(lines.filter((line) => line.startsWith('- Builds on:')).length, 1);
   assert.ok(!prompt.includes('<builds_on_task'));

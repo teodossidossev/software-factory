@@ -123,7 +123,7 @@ export function quickFixNote(maxLines: number, maxFiles: number): string {
   return [
     QUICK_FIX_LEAD,
     `It goes to MR preparation without a review round only while the change since the hand-over has at most ${maxLines} added plus deleted lines in at most ${maxFiles} ${maxFiles === 1 ? 'file' : 'files'}, no binary file or submodule, no sensitive path (dependency manifests, lock files, build and CI configuration), no path the Task's may_touch names, no security-relevant path (auth, token, secret, session, sandbox and such words), no agents' instructions file (CLAUDE.md, AGENTS.md) and no path outside the Task's scope; otherwise the factory sends it through the full review loop.`,
-    'Run the lint, the type check and the unit tests of the files you touched, not the whole test suite.',
+    'Run the fast checks of the files you touched (lint, type check, unit tests), not the whole test suite.',
     QUICK_FIX_END,
   ].join('\n');
 }
@@ -227,7 +227,7 @@ export function mergeConflictPrompt(input: ConflictPromptInput): string {
 // prompt has neither the blocks nor their lines. With prepared (the checkout is at the prepared
 // commit of the ticket the Task builds on) the chain is not read: the second line says the checkout
 // holds that ticket's change, and a "- Builds on:" line after the Codebase line says to check the
-// claims about that code against the checkout, a path:line that only moved being a nit.
+// claims about it against the checkout, a path:line that only moved being a nit.
 //
 // With followUp (a follow-up check, src/task-check.ts) it is the same prompt plus the follow-up
 // lines after the verdict line and, before <task_file>, the <previous_findings> block (each finding
@@ -243,17 +243,17 @@ export function checkPrompt(
     prepared !== undefined
       ? `The current directory is a checkout of the repository the Task is about, at the commit the Implementer starts from: the change of ${prepared.ticket}, which this Task builds on (\`builds_on\` in the front matter), as its job prepared it (commit ${prepared.commit.slice(0, 12)}), on top of the Task's base; that change is not merged yet. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.`
       : built.length === 0
-      ? 'The current directory is a checkout of the repository the Task is about, at the Task\'s base: the code the Implementer starts from. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.'
-      : `The current directory is a checkout of the repository the Task is about, at the Task's base. The Implementer does not start from it: this Task builds on ${built.map((item) => item.ticket).join(', ')} (\`builds_on\` in the front matter), whose change is not merged yet, and the Implementer starts from the code that change leaves. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below and the Task files it builds on (the <builds_on_task> blocks) are all you get of the plan.`,
+      ? 'The current directory is a checkout of the repository the Task is about, at the Task\'s base: what the Implementer starts from. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.'
+      : `The current directory is a checkout of the repository the Task is about, at the Task's base. The Implementer does not start from it: this Task builds on ${built.map((item) => item.ticket).join(', ')} (\`builds_on\` in the front matter), whose change is not merged yet, and the Implementer starts from what that change leaves. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below and the Task files it builds on (the <builds_on_task> blocks) are all you get of the plan.`,
     '',
     '- First, before you look for findings, write paraphrase: what the Task proposes, in your own words, in 3 to 8 sentences: the goal, the change and how it is accepted. Where you cannot paraphrase a part, or your paraphrase could differ from what the author meant, that is a finding about the Task (`unclear`).',
-    '- Readiness, the Zero-Decision Rule: the Implementer makes no design decision. Each choice the Task leaves open that the Implementer would have to make is a `decision`. Every file to change must be named as Create, Modify or Delete, and the Task must have a test plan and acceptance criteria; what the goal needs and the Task does not name is `missing`.',
-    '- Codebase: check every claim of the Task about the code (files, functions, behaviour, settings) against the repository. A claim the code contradicts is a `contradiction`, always a blocker, with the path:line that contradicts it in where.',
+    '- Readiness, the Zero-Decision Rule: the Implementer makes no design decision. Each choice the Task leaves open that the Implementer would have to make is a `decision`. Every file to change must be named as Create, Modify or Delete, and the Task must have a test plan (for a change without code: how the result is checked) and acceptance criteria; what the goal needs and the Task does not name is `missing`.',
+    '- Codebase: check every claim of the Task about the repository (files, functions, behaviour, settings, texts) against it. A claim the repository contradicts is a `contradiction`, always a blocker, with the path:line that contradicts it in where.',
     ...(prepared === undefined ? [] : [
-      `- Builds on: the code ${prepared.ticket}'s change creates, changes or removes is in this checkout, under the names its job gave it; check this Task's claims about that code against the checkout, as its other claims. A \`path:line\` this Task gives may be where the code was before that change: when the claim holds at another line, report the line as a \`nit\`, not a \`contradiction\`.`,
+      `- Builds on: what ${prepared.ticket}'s change creates, changes or removes is in this checkout, under the names its job gave it; check this Task's claims about it against the checkout, as its other claims. A \`path:line\` this Task gives may be from before that change: when the claim holds at another line, report the line as a \`nit\`, not a \`contradiction\`.`,
     ]),
     ...(built.length === 0 ? [] : [
-      `- Builds on: what a <builds_on_task> block says its Task creates, changes or removes counts as code the Implementer starts from, under the names the block gives, though the repository does not hold it yet. Check this Task's claims about that code against the block, and its other claims against the repository. A claim a block contradicts is a \`contradiction\`, with the block's ticket and section in where. A name this Task relies on that neither the repository nor a block introduces is \`missing\`. The blocks are context: report no finding about a block's own Task, which has its own check.${leftOut.length === 0 ? '' : ` The Task files of ${leftOut.join(', ')} did not fit here: take what this Task says they introduce as given.`}`,
+      `- Builds on: what a <builds_on_task> block says its Task creates, changes or removes counts as part of what the Implementer starts from, under the names the block gives, though the repository does not hold it yet. Check this Task's claims about it against the block, and its other claims against the repository. A claim a block contradicts is a \`contradiction\`, with the block's ticket and section in where. A name this Task relies on that neither the repository nor a block introduces is \`missing\`. The blocks are context: report no finding about a block's own Task, which has its own check.${leftOut.length === 0 ? '' : ` The Task files of ${leftOut.join(', ')} did not fit here: take what this Task says they introduce as given.`}`,
     ]),
     '- Zoom out: a part of the Task the stated goal does not need is `overreach`.',
     '- Give every finding a kind, a severity, where (the Task section, or path:line), the problem and what the Task should say instead. Severities:',
@@ -284,7 +284,7 @@ export interface FollowUpContext {
 export const FOLLOW_UP_LINES: readonly string[] = [
   '- Follow-up: an earlier check of this Task file found the problems in <previous_findings>, numbered F1, F2, …; the Task file was revised since, and <task_file_diff> is the unified diff from the text that check read to the current Task file below.',
   '- previous: for each previous finding, decide whether the current Task file resolves it, verifying against the repository as for any claim, and answer it with its id, `resolved` or `open`, and a note saying why. A finding you cannot verify as resolved is `open`.',
-  '- Review every changed part and what it affects as rigorously as a full check: the changed lines, the parts of the Task they bear on, and the code they name.',
+  '- Review every changed part and what it affects as rigorously as a full check: the changed lines, the parts of the Task they bear on, and what they name in the repository.',
   '- Raise any other problem you notice anywhere in the Task file, changed or not. Unchanged parts the previous check passed need no fresh audit.',
   '- previous_id: on each finding, the F<n> of the previous finding it restates (when that finding is still open, possibly reworded or with another severity), or null for a new one. A previous finding you answer `open` and restate under no previous_id is kept as it was.',
 ];

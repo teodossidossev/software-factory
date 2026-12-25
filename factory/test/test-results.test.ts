@@ -765,8 +765,8 @@ test('through sf serve with test_merged and a moved target: the run on the merge
     // pwd printed the merge's worktree: the redaction's own, so not withheld.
     assert.match(log, /^merged run ok\n.*\/worktrees\/app\/\.tests-merge-T-1-[0-9a-f]{12}\n$/u);
     const text = await readFile(join(jobDir, 'mr.md'), 'utf8');
-    assert.match(text, /\n### Checks\n- `echo merged run ok; pwd`: passed in \d+ s\.\n/u);
-    assert.equal(/evidence|result-|output\.log/u.test(text), false, text);
+    assert.match(text, /\n### Checks\n- Tests: passed in \d+ s\.\n/u);
+    assert.equal(/echo merged run ok|evidence|result-|output\.log/u.test(text), false, text);
   } finally {
     await stop(served);
   }

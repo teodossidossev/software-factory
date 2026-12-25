@@ -559,6 +559,50 @@ Three things to know:
   read this plan. `check: required` in the plan's front matter makes the start from the queue wait for both.
 - **Start anyway** goes past the step as it goes past the plan check.
 
+### The form of a merge request
+
+A workspace can have its own title and its own headings for the text of its merge requests, which is also
+the message of the commit. A whole file:
+
+```yaml
+schema_version: 1
+extends: shared
+steps:
+  mr_text:
+    title: "{ticket} | {summary}"
+    template: |
+      ## What changes
+      One short paragraph for a colleague who does not know the ticket.
+
+      ## How it was checked
+      The checks by hand, if there were any.
+      {checks}
+```
+
+- **`title`** is one line of at most 128 characters. `{summary}` stands in it once. `{ticket}` and
+  `{type}` (`feat`, `fix`, `docs` and so on) may stand in it once each. Leave {ticket} in the title: the
+  factory finds a merge that somebody squashed by hand only when the commit's message names the ticket.
+- **`template`** is Markdown of at most 16 KiB with 1 to 16 different `##` headings. Say under each heading
+  what belongs there: the Implementer reads it and writes the text.
+- **`{checks}`** is the place where the factory lists the results of your `test_command` and your
+  `e2e_command`, as a part `### Checks` at the end of that section. It stands once, on a line of its own
+  under a `##` heading. Without that line the text has no such part, and the results stand only on the
+  job's page.
+
+Each of the two fields is taken from the workspace's file, else from the shared one, else from the factory
+(its workflow `classic` states neither). A workspace without a `template` keeps the
+[factory's headings](review-and-merge.md#editing-the-mr-text), with the results under `## Testing`.
+
+A text must then have:
+
+- a title of that form, with at most 72 characters and no period at the end;
+- exactly the `##` headings of your template, in their order, and no other. Under a heading
+  `## Testing` a line that claims a check by hand as done is refused, as in the factory's form.
+
+The Merge request screen, Save and the push check the text against the same form. A job keeps the form it
+started with, so a change of the file counts from the next job on. The form holds on the workflow engine; a
+job on the classic engine has the factory's.
+
 ## 4. Writing the Task file by hand
 
 The Task file is a plain Markdown file; write it with any editor, in the checkout:

@@ -130,9 +130,10 @@ sandbox, but with only the host ports the workspace lists reachable, one run at 
 machine: a failure becomes the next `## Fix N: E2E` (with the failing tests it names and the end
 of its output), at most twice per job, and then the job stops for the user; an E2E Fix does not
 count toward `SF_MAX_ITERATIONS` either. Then the Implementer writes the merge request text, the
-factory adds the results of both under `### Checks` of `## Testing`, and commits and rebases. It
-commits only the change the reviewers saw: when the worktree no longer matches the reviewed
-iteration (the test run, the e2e run or the MR text turn changed a file of the change), nothing
+factory adds the results of both in words, without the commands, as `### Checks` at the end of
+`## Testing` (with a template of the workspace's own, in the section that its line `{checks}` marks, or
+nowhere without that line), and commits and rebases. It commits only the change the reviewers saw: when
+the worktree no longer matches the reviewed iteration (the test run, the e2e run or the MR text turn changed a file of the change), nothing
 is committed and the worktree goes back to review as a new iteration. The user approves the push
 on the dashboard or in the terminal, and may have the factory open and merge the merge request on
 the Git host.

@@ -1077,7 +1077,7 @@ test('stream client (SF-128): a test run is one entry, running and then its resu
     'Tests accepted by you without passing (exit 1)', 'Tests could not run (the command was not found (exit 127))', 'Tests passed after 12 s', 'Tests timed out after 30 min',
   ]);
   act(page, 'Accept and prepare MR').click();
-  assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the MR text records it under ### Checks.');
+  assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the job records it, and so does the merge request\'s text where it lists the checks.');
   assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR');
 });
 
@@ -1097,7 +1097,7 @@ test('stream client (SF-550): an e2e run shows as a test run does, in its own wo
     ends.forEach((entry, index) => page.streams.at(-1)!.emit('entries', { line: 2 + index, entries: [entry] }));
     assert.deepEqual([nodes(page).length, text(page, '0'), text(page, '1')], [2, ['Tests failed (exit 1) after 2 min', 'npm test'], ['E2E specs passed after 12 min', 'bash e2e.sh']]);
     act(page, 'Accept and prepare MR').click();
-    assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the MR text records it under ### Checks.');
+    assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the job records it, and so does the merge request\'s text where it lists the checks.');
     // With Show everything the line opens the output's last lines, as text.
     assert.equal(entryOf(page, '1').querySelector('button.line'), null);
     showEverything(page);
@@ -1243,7 +1243,7 @@ test('stream client (SF-326): an e2e stop\'s Accept confirmation says without pa
     const row = stopped(code, { message });
     const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN })] }), []);
     act(page, 'Accept and prepare MR').click();
-    assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing e2e specs; the MR text records it under ### Checks.', code);
+    assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing e2e specs; the job records it, and so does the merge request\'s text where it lists the checks.', code);
     assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR', code);
   }
 });

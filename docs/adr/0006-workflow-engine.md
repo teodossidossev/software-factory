@@ -452,7 +452,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Who wins.** For each field on its own: the workspace's file, then the shared one, then the template, then the factory's form. A template is taken whole.
 > - **One form for all.** The Implementer is asked for that form, and its draft, the page's editor, Save, Approve and the push check against it. A text that follows a template has exactly its headings, in their order. The limit of 72 characters and no period at the end hold for every title.
 > - **What stays.** The factory's form for a workspace that states none, for the classic engine and the runs pinned to it. The commit's message is the text of the merge request. The commits that a person adds to a handed-over branch go out as they are.
-> - **Until SF-588.** The factory writes its `### Checks` into the section `## Testing` alone, so a text by a template without that heading carries no `### Checks` of the factory.
+> - **Where the results stand (SF-588).** A template marks the place of the factory's `### Checks` with `{checks}`: once, on a line of its own under a `## ` heading; every other use is refused. The part stands at the end of that section, and a text by a template without the line has none, also under a heading `## Testing`. Without a template it stands at the end of `## Testing`. Its lines name each check in words with its result, never the command or a reason, because colleagues read them in the commit; the job's page has both. The Implementer is told which checks ran and that the factory records them. A text that writes about them all the same is not refused.
 
 > Amendment 2026-12-25: A workspace's own step reads the plan before the start (SF-574).
 >

@@ -19,7 +19,7 @@
 // writable child, the run's own artifact folder (E2E_ARTIFACT_DIR, src/e2e-artifacts.ts), is
 // collected once the sandbox has exited and goes before it; a run of the job itself finds the job's
 // state there and may leave another (E2eRun.state). Also the run's record, the Fix section of a
-// failure, the MR text's ### Checks line and the e2e events.
+// failure and the e2e events.
 // A run at the target always has the forwarder, ports or not, which says on fd 3 how the command
 // ended (E2eResult's ending).
 // This module knows processes, sockets and text; it knows nothing about jobs or the host-wide lock.
@@ -34,7 +34,7 @@ import {
   collectArtifacts, E2E_ARTIFACT_ENV, type E2eArtifacts, makeArtifactFolder, mayLeaveState, readState, removeArtifactFolder, seedState, SETUP_FAILED, type StateRead,
 } from './e2e-artifacts.js';
 import {
-  type CommandGuard, durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
+  type CommandGuard, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
   unavailableExitReason, within,
 } from './test-command.js';
 
@@ -764,17 +764,4 @@ export function e2eFixContent(record: E2eRecord): string {
     '',
     ...fixOutput(record),
   ].join('\n');
-}
-
-// The ### Checks line of the e2e run: the command and its result only. An accepted run reads as the
-// run did (could not run, or failed).
-export function e2eChecksLine(record: E2eRecord): string {
-  const command = `${inlineCommand(record.command)} (e2e)`;
-  if (record.outcome === 'passed') {
-    return `- ${command}: passed in ${durationText(record.duration_ms)}.`;
-  }
-  if (record.outcome === 'unavailable' || (record.outcome === 'accepted_failing' && record.accepted_from === 'unavailable')) {
-    return `- ${command}: could not run (${record.reason ?? 'unknown reason'}).`;
-  }
-  return `- ${command}: failed (${failureText(record)}).`;
 }

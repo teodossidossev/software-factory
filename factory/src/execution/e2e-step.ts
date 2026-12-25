@@ -91,8 +91,8 @@ function changedPaths(meta: IterationMeta): string[] {
 }
 
 // Why a run could not be prepared, from an error: a FactoryError's message, else only the error's
-// code (its message may name a path of the host, and the reason reaches the MR text's ### Checks
-// line); the whole error goes to the runner's log.
+// code (its message may name a path of the host, and the job's page and the stop's message show the
+// reason); the whole error goes to the runner's log.
 function errorMessage(error: unknown): string {
   if (error instanceof FactoryError) {
     return error.message;

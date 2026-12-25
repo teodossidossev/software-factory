@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { sandboxSettings } from '../src/config.js';
 import { worktreeTree } from '../src/guard.js';
 import { commitAndRebase, commitPaths, continueRebase, filesWithMarkers, gitFailure, mergeRequestLink, mrMessage, mrProblems, mrTextProblem, pushBranch, pushProtection, rebaseInProgress, refuseGuardedLfs, submodulePaths, withChecks } from '../src/mr.js';
-import { DEFAULT_MR_FORM, headerProblem, type MrForm, mrHeadings, shownTitle, titleRule } from '../src/mr-form.js';
+import { DEFAULT_MR_FORM, headerProblem, type MrForm, mrFormOf, mrHeadings, shownTitle, TESTING_HEADING, titleRule } from '../src/mr-form.js';
 import { buildPatch } from '../src/patch.js';
 import { conflictPrompt, FACTORY_PROMPT_RULES, handbookSection, mrPrompt } from '../src/prompts.js';
 import { COMMIT_TYPES, DENIED_TOOLS, MR_READER_RULE, MR_REQUIRED_HEADINGS, MR_TESTING_RULE, processProblem, testingProblem } from '../src/rules.js';
@@ -201,7 +201,21 @@ test('the factory\'s own title accepts every type with the ticket as scope and r
 const OWN_TITLE = '{ticket} | {summary}';
 const TYPED_TITLE = '[{ticket}] {type} - {summary}';
 const OWN_TEMPLATE = '## What changes\nOne short paragraph.\n\n## How to check it\nThe steps by hand, numbered.\n';
-const own = (title: string = OWN_TITLE, template: string | null = OWN_TEMPLATE): MrForm => ({ title, headings: template === null ? MR_REQUIRED_HEADINGS : mrHeadings(template), template });
+const own = (title: string = OWN_TITLE, template: string | null = OWN_TEMPLATE): MrForm => mrFormOf({ title, template: template ?? undefined });
+
+test('mrFormOf: a step\'s title and template make the form; {checks} is the heading it stands under and is not in the template the writer gets; without the line there is no place, without a template ## Testing', () => {
+  const headings = ['## What changes', '## How it was checked'];
+  const template = '## What changes\nOne paragraph.\n\n## How it was checked\nThe checks by hand.\n{checks}\n';
+  const asked = '## What changes\nOne paragraph.\n\n## How it was checked\nThe checks by hand.\n';
+  assert.deepEqual(mrFormOf({ title: OWN_TITLE, template }), { title: OWN_TITLE, headings, template: asked, checks: '## How it was checked' });
+  assert.deepEqual(mrFormOf({ template: asked }), { title: DEFAULT_MR_FORM.title, headings, template: asked, checks: null });
+  // In the first section, between other lines, with white space around the word and at the heading's end, by CRLF.
+  assert.deepEqual(mrFormOf({ template: '# Ours\r\n## A \r\nx\r\n  {checks} \t\r\ny\r\n## B\r\n' }), { title: DEFAULT_MR_FORM.title, headings: ['## A', '## B'], template: '# Ours\r\n## A \r\nx\r\ny\r\n## B\r\n', checks: '## A' });
+  // A ## Testing in the template is no place by itself, and may be one.
+  assert.deepEqual(['## Testing\n', '## Testing\n{checks}'].map((text) => mrFormOf({ template: text }).checks), [null, '## Testing']);
+  assert.deepEqual([mrFormOf({}), mrFormOf({ title: OWN_TITLE })], [DEFAULT_MR_FORM, { ...DEFAULT_MR_FORM, title: OWN_TITLE }]);
+  assert.deepEqual([DEFAULT_MR_FORM.checks, DEFAULT_MR_FORM.template], ['## Testing', null]);
+});
 
 test('titleRule: a workspace\'s form is taken literally but for its words; the ticket, the type, 72 characters and no period at the end hold for every form', () => {
   // Every sign that means something in a regular expression, before, between and after the words.
@@ -273,12 +287,10 @@ test('the headings of a workspace\'s template: exactly those, in their order, ou
     assert.deepEqual(mrProblems('T-1', mrMessage(text(...body)), 'b', 'main', own()), []);
   }
   assert.deepEqual(mrHeadings('# One\r\n## Two  \r\n```sh\n## three\n```\n ## four\n##five\n## \n### six\n## Seven'), ['## Two', '## Seven']);
-  // A template with ## Testing keeps the rule on manual checks and takes the factory's ### Checks; one without it has neither.
+  // A template with ## Testing keeps the rule on manual checks; one without it does not.
   const tested = own(OWN_TITLE, '## What changes\n## Testing\n');
   assert.match(mrTextProblem('T-1', text('## What changes', 'x', '## Testing', '- By hand: opened it'), false, tested)!, /^its ## Testing line/);
-  assert.match(withChecks(text('## What changes', 'x', '## Testing', '- npm test: passed'), '- tests passed', 1), /- npm test: passed\n\n### Checks\n- tests passed$/);
-  const without = text('## What changes', '- By hand: opened it', '## How to check it', 'x');
-  assert.deepEqual([mrTextProblem('T-1', without, false, own()), withChecks(without, '- tests passed', 1)], [undefined, without]);
+  assert.equal(mrTextProblem('T-1', text('## What changes', '- By hand: opened it', '## How to check it', 'x'), false, own()), undefined);
   // An example of ## Testing in a code fence is no section: not in a template without the heading, nor before the real one of a template with it.
   const example = ['```markdown', '## Testing', '- By hand: open the page', '```'];
   const claims = (body: string[], form: MrForm): string[] => mrProblems('T-1', mrMessage(text(...body)), 'b', 'main', form).map(({ message }) => message.slice(0, 'Testing claim: the ## Testing line "- By hand: opened it"'.length));
@@ -303,14 +315,14 @@ test('a title that reads like a heading or a code fence is only a title: it open
   const [bare, tested] = [own('{summary}', '## What changes\n'), own('{summary}', '## What changes\n## Testing\n')];
   // The title "## Testing": what follows it is no section of it.
   const untested = text('## Testing', '- By hand: open the page', '## What changes', 'x');
-  assert.deepEqual([mrTextProblem('T-1', untested, false, bare), withChecks(untested, line, 1)], [undefined, untested]);
+  assert.deepEqual([mrTextProblem('T-1', untested, false, bare), withChecks(untested, TESTING_HEADING, line, 1)], [undefined, untested]);
   for (const title of ['## Testing', '```sh and its output']) {
     const valid = text(title, '- By hand: open the page', '## What changes', 'x', '## Testing', '- npm test: passed');
-    assert.deepEqual([mrTextProblem('T-1', valid, false, tested), withChecks(valid, line, 1)], [undefined, `${valid.trimEnd()}\n\n### Checks\n${line}`]);
+    assert.deepEqual([mrTextProblem('T-1', valid, false, tested), withChecks(valid, TESTING_HEADING, line, 1)], [undefined, `${valid.trimEnd()}\n\n### Checks\n${line}`]);
     assert.match(mrTextProblem('T-1', valid.replace('npm test: passed', 'By hand: opened it'), false, tested)!, /^its ## Testing line "- By hand: opened it"/);
     // The factory's headings under such a title.
     const eight = text(title, ...MR_REQUIRED_HEADINGS.flatMap((heading) => [heading, 'x']));
-    assert.deepEqual([mrTextProblem('T-1', eight, false, own('{summary}', null)), withChecks(eight, line, 1)], [undefined, eight.replace('\n## Testing\nx\n', `\n## Testing\nx\n\n### Checks\n${line}\n\n`)]);
+    assert.deepEqual([mrTextProblem('T-1', eight, false, own('{summary}', null)), withChecks(eight, TESTING_HEADING, line, 1)], [undefined, eight.replace('\n## Testing\nx\n', `\n## Testing\nx\n\n### Checks\n${line}\n\n`)]);
   }
 });
 
@@ -345,6 +357,16 @@ test('mrPrompt with a workspace\'s form: a template stands in the place of the H
   // A form with {type} names the types; a template with ## Testing keeps the rule about it.
   assert.ok(mrPrompt({ ...input, form: own(TYPED_TITLE) }).endsWith(`name: \`[T-1] <type> - <imperative summary>\`. At most 72 characters, no trailing period. \`<type>\` is one of ${COMMIT_TYPES.join(', ')}, chosen from what the Task file asks for.`));
   assert.ok(mrPrompt({ ...input, form: own(OWN_TITLE, '## Testing\n## Notes\n') }).includes(`${MR_READER_RULE}.\n${testing}${slice('## Testing')}Change no other file`));
+
+  // The checks that ran stand right after the reader rule, one or both, by every form; none leave the prompt as it is.
+  const [tests, e2e] = ['- Tests: passed in 1 min 15 s.', '- End-to-end tests: could not run.'];
+  const told = 'The factory ran these checks on this change and records them itself. Do not write about them, and do not name them as not checked:\n';
+  assert.equal(mrPrompt({ ...input, checks: [] }), factorys);
+  assert.equal(mrPrompt({ ...input, checks: [tests] }), prompt(`${told}${tests}\n${testing}${slice('## Special things to note')}`, section));
+  assert.equal(mrPrompt({ ...input, checks: [tests, e2e] }), prompt(`${told}${tests}\n${e2e}\n${testing}${slice('## Special things to note')}`, section));
+  // A template whose text has no place for them tells the writer too; one with a place does not show it the word.
+  assert.equal(mrPrompt({ ...input, form: own(DEFAULT_MR_FORM.title), checks: [e2e] }), prompt(`${told}${e2e}\n${slice('## What changes')}`, template));
+  assert.equal(mrPrompt({ ...input, form: own(DEFAULT_MR_FORM.title, `${OWN_TEMPLATE}{checks}\n`), checks: [e2e] }), prompt(`${told}${e2e}\n${slice('## What changes')}`, template));
 });
 
 test('mrTextProblem checks the title and every required heading but Screenshots', () => {
@@ -370,19 +392,58 @@ test('mergeRequestLink derives GitHub and GitLab pages from https and ssh origin
   }
 });
 
-test('withChecks puts the factory\'s ### Checks line at the end of ## Testing, replacing any ### Checks there; a lone "- None." stays (SF-128)', () => {
-  const text = (testing: string[]): string => ['feat(T-1): Change', '', '## Special things to note', '- None.', '## Testing', ...testing, '## Screenshots', 'N/A', ''].join('\n');
-  const line = '- `npm test`: passed in 4 min 12 s.';
-  assert.equal(withChecks(text(['npm run lint: passed', '']), line, 2), text(['npm run lint: passed', '', '### Checks', line, '']));
-  assert.equal(withChecks(text(['- None.']), line, 2), text(['- None.', '', '### Checks', line, '']));
-  // An earlier preparation's (or the user's own) ### Checks is replaced, the rest of ## Testing stays.
-  const earlier = text(['- Unit tests.', '', '### Checks', '- `npm test`: passed in 1 s.', '- an extra claim', '']);
-  assert.equal(withChecks(earlier, line, 2), text(['- Unit tests.', '', '### Checks', line, '']));
-  // The last section of the text.
-  assert.equal(withChecks('t\n\n## Testing\n- Unit tests.\n', line, 2), ['t', '', '## Testing', '- Unit tests.', '', '### Checks', line].join('\n'));
-  // Without ## Testing the text stays as it is.
-  assert.equal(withChecks('t\n\n## What\nx\n', line, 2), 't\n\n## What\nx\n');
-  assert.equal(mrTextProblem('T-1', withChecks(VALID_MR_TEXT, line, 2)), undefined);
+test('withChecks puts the factory\'s ### Checks line at the end of the section under the heading given, replacing any ### Checks there; a lone "- None." stays (SF-128)', () => {
+  const line = '- Tests: passed in 4 min 12 s.';
+  for (const heading of [TESTING_HEADING, '## How it was checked']) {
+    const text = (section: string[]): string => ['feat(T-1): Change', '', '## Special things to note', '- None.', heading, ...section, '## Screenshots', 'N/A', ''].join('\n');
+    const written = (body: string): string => withChecks(body, heading, line, 2);
+    assert.equal(written(text(['npm run lint: passed', ''])), text(['npm run lint: passed', '', '### Checks', line, '']));
+    assert.equal(written(text(['- None.'])), text(['- None.', '', '### Checks', line, '']));
+    // An earlier preparation's (or the user's own) ### Checks is replaced, the rest of the section stays; written anew, the text is the same.
+    const earlier = text(['- Unit tests.', '', '### Checks', '- `npm test`: passed in 1 s.', '- an extra claim', '']);
+    const once = written(earlier);
+    assert.deepEqual([once, written(once)], Array(2).fill(text(['- Unit tests.', '', '### Checks', line, ''])));
+    // The last section of the text, one with nothing in it, and one that a line "# " ends.
+    assert.equal(written(`t\n\n${heading}\n- Unit tests.\n`), ['t', '', heading, '- Unit tests.', '', '### Checks', line].join('\n'));
+    assert.equal(written(`t\n\n${heading}\n## Notes\nx\n`), ['t', '', heading, '### Checks', line, '', '## Notes', 'x', ''].join('\n'));
+    assert.equal(written(`t\n\n${heading}\nx\n# Notes\nx\n`), ['t', '', heading, 'x', '', '### Checks', line, '', '# Notes', 'x', ''].join('\n'));
+    // Without the heading the text stays as it is, also with the other one.
+    for (const other of ['## What', heading === TESTING_HEADING ? '## How it was checked' : TESTING_HEADING]) {
+      assert.equal(written(`t\n\n${other}\nx\n`), `t\n\n${other}\nx\n`);
+    }
+  }
+  assert.equal(mrTextProblem('T-1', withChecks(VALID_MR_TEXT, TESTING_HEADING, line, 2)), undefined);
+});
+
+test('withChecks reads code fences of every kind: an example of ### Checks or of a heading in a fence is text, which stays with everything after it, at the first preparation and at the next ones', () => {
+  const [first, second] = ['- Tests: passed in 4 min 12 s.', '- Tests: failed.'];
+  const examples: Array<[string, string[]]> = [
+    ['tildes', ['~~~markdown', '### Checks', 'example', '~~~']],
+    ['indented tildes that hold headings', ['   ~~~', '### Checks', '## B', '# One', '  ~~~']],
+    ['indented backticks', [' ```', '### Checks', 'example', '```']],
+    ['four backticks around three', ['````markdown', '```', '### Checks', '```', '## A', '````']],
+    ['tildes around backticks', ['~~~', '```', '### Checks', '~~~~']],
+    ['backticks with a word, which close none', ['```', '```sh', '### Checks', '```']],
+    // The last line of a fence in a list opens none.
+    ['a fence on the line of a list item', ['- ```sh', '  npm test', '  ```']],
+    ['a fence in a list in a list', ['1. - ~~~', '', '     ### Checks', '     ~~~']],
+    ['a fence in a list with a tab, and one with text at the line\'s start', ['- Run:', '  ```make', '\tnpm test', '  ```', '- Run:', '  ```', 'npm test', '  ```']],
+    ['a fence in a list that marks at the line\'s start close', ['- Run:', '  ```sh', '  npm test', '```']],
+    ['a fence in a list that nothing closes', ['- By hand:', '  - ```', '    npm test']],
+  ];
+  for (const [what, example] of examples) {
+    const text = (...checks: string[]): string => ['T', '', '## A', ...example, 'Keep this paragraph.', ...checks, '', '## B', 'x', '### Checks', 'not the factory\'s', ''].join('\n');
+    const once = withChecks(text(), '## A', first, 1);
+    assert.equal(once, text('', '### Checks', first), what);
+    assert.equal(withChecks(once, '## A', first, 1), once, what);
+    assert.equal(withChecks(once, '## A', second, 2), text('', '### Checks', second), what);
+    // The same example before the section and inside the part that is replaced.
+    const before = ['T', '', '## Z', ...example, 'Keep this paragraph.', '## A', 'x', '### Checks', ...example, '## B', 'x', ''].join('\n');
+    assert.equal(withChecks(before, '## A', first, 1), ['T', '', '## Z', ...example, 'Keep this paragraph.', '## A', 'x', '', '### Checks', first, '', '## B', 'x', ''].join('\n'), what);
+  }
+  // Marks that nothing closes hide no heading: the part stands in its section, and is found there again.
+  const unclosed = withChecks('T\n\n## A\n~~~\nx\n\n## B\nx\n', '## A', first, 1);
+  assert.deepEqual([unclosed, withChecks(unclosed, '## A', second, 2)], [first, second].map((line) => `T\n\n## A\n~~~\nx\n\n### Checks\n${line}\n\n## B\nx\n`));
 });
 
 test('mrMessage splits the MR text into a title and the whole body, normalised', () => {

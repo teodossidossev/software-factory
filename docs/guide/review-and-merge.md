@@ -199,10 +199,18 @@ write, and your action.
 The Implementer writes the MR text by the [MR template](../../factory/HANDBOOK.md#mr-template): the
 title `<type>(<ticket>): <summary>` (at most 72 characters, also the commit header), then `## What`,
 `## Why`, `## How`, `## Why the change`, `## Special things to note`, `## Change outline`,
-`## Testing`, `## Screenshots` and `## Checklist`. The factory adds only the results of the
-workspace's test command and e2e command, as `### Checks` under `## Testing`. A result taken over
-from an earlier run of the job on the same files says so: "passed in 14 min 58 s in an earlier run
-on the same tree; not run again". Its own notes (the
+`## Testing`, `## Screenshots` and `## Checklist`. A workspace can have
+[a title and headings of its own](planning.md#the-form-of-a-merge-request). The factory adds only the
+results of the workspace's test command and e2e command, as `### Checks` at the end of `## Testing`. With
+headings of its own, a workspace says where that part stands, or leaves it out. Each result is one line in
+words:
+
+- "Tests: passed in 1 min 15 s."
+- "End-to-end tests: failed." or "Tests: could not run.", when you accepted that.
+- "Tests: passed in 14 min 58 s in an earlier run on the same tree; not run again.", for a result taken
+  over from an earlier run of the job on the same files.
+
+The command and the reason of a failure stand on the job's page, never in these lines. The factory's own notes (the
 nits not applied, the review findings not fixed, an Accept over a stop and the simplifications you
 skipped) are shown under the text on the Merge request screen, and are never committed or pushed.
 

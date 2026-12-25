@@ -5,7 +5,7 @@
 // leaves alone): the inhibitor ends when sf serve stops and when it is SIGKILLed; SF_KEEP_AWAKE=off
 // starts none; an invalid value is invalid_config.
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -108,6 +108,35 @@ test('one inhibitor while jobs run, none when none run: started with idle:handle
   const last = (await fake.starts()).at(-1)!;
   await until(async () => !(await processAlive(last.pid)), 'stop() to end the inhibitor');
   assert.equal(lines.at(-1), 'letting the laptop sleep: sf serve stops');
+});
+
+test('the inhibitor gets the environment without the Git host tokens', async () => {
+  const fake = await fakeInhibit();
+  const seen = join(fake.dir, 'env.log');
+  const kept = { SF_NTFY_URL: 'https://ntfy.example/topic', SF_MODEL: 'm', OTHER_TOKEN: 'other' };
+  const set: Record<string, string> = { ...kept, SF_GITHUB_TOKEN: 'github-secret', SF_GITLAB_TOKEN: 'gitlab-secret' };
+  // Only these variables are recorded, as the rest of the environment may hold real secrets; before the pid is logged.
+  const record = [...Object.keys(set), 'PATH', 'HOME'].map((name) => `echo "${name}=\${${name}-(unset)}" >> '${seen}'\n`).join('');
+  await writeFile(fake.command, (await readFile(fake.command, 'utf8')).replace('#!/bin/sh\n', () => `#!/bin/sh\n${record}`));
+  const saved = Object.keys(set).map((name) => [name, process.env[name]] as const);
+  Object.assign(process.env, set);
+  const keepAwake = new KeepAwake({ intervalMs: 60_000, jobs: async () => [job('G-1', 'working')], command: fake.command, log: () => undefined });
+  try {
+    await keepAwake.check();
+    await until(async () => (await fake.starts()).length === 1, 'the inhibitor to start');
+    const expected = { ...kept, SF_GITHUB_TOKEN: '(unset)', SF_GITLAB_TOKEN: '(unset)', PATH: process.env.PATH, HOME: process.env.HOME };
+    assert.deepEqual((await readFile(seen, 'utf8')).trimEnd().split('\n'), Object.entries(expected).map(([name, value]) => `${name}=${value}`));
+  } finally {
+    keepAwake.stop();
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+    await rm(fake.dir, { recursive: true, force: true });
+  }
 });
 
 test('never two: checks at once start one inhibitor, and none starts while the previous one is still ending', async () => {

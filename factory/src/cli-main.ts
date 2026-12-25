@@ -1510,11 +1510,11 @@ async function update(args: string[]): Promise<void> {
 
 // The environment file as every command reads it, for sf guard: a file that cannot be read
 // or parsed is the guard's fail-closed guard_failed, naming the file only (parseEnvFile's message
-// quotes the line, which may hold a secret).
+// gives the line's number, not the file).
 function guardEnvFile(): string[] {
   try {
     return loadEnvFile();
-  } catch { // unreadable or malformed: guard_failed naming the file only, as parseEnvFile's message quotes the line
+  } catch { // unreadable or malformed: guard_failed naming the file, which parseEnvFile's message does not
     throw new FactoryError('guard_failed', `${basename(envFilePath() ?? 'auth.env')} could not be read for the secret check.`);
   }
 }
@@ -1528,7 +1528,7 @@ async function main(argv: string[]): Promise<void> {
     await plannerHookCommand(rest, () => {
       try {
         loadEnvFile();
-      } catch { // unreadable or malformed: named by the file only, as parseEnvFile's message quotes the line
+      } catch { // unreadable or malformed: named by the file, which parseEnvFile's message does not name
         throw new Error(`${basename(envFilePath() ?? 'auth.env')} could not be read.`);
       }
       return { env: process.env, configDir: configDir() };

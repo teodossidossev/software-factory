@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { serviceMemoryMax } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
-import { alertUnitText, type CommandOutput, type RunCommand, serviceCommand, type ServiceOptions, uncopiedSettings, unitDir, unitPath, unitText, updateService, watchdogTimerText, watchdogUnitText } from '../src/service.js';
+import { alertUnitText, type CommandOutput, type RunCommand, runCommand, serviceCommand, type ServiceOptions, uncopiedSettings, unitDir, unitPath, unitText, updateService, watchdogTimerText, watchdogUnitText } from '../src/service.js';
 import { callSocket } from '../src/ipc.js';
 import { newEnv, runCli, serve, stop, temp } from './support/harness.js';
 
@@ -43,6 +43,29 @@ function options(home: string, fake: Fake, extra: Partial<ServiceOptions> = {}):
     sf: '/opt/sf/factory/bin/sf', cores: 20, memoryMax: '75%', run: fake.run, serveAnswers: async () => false, print: (line) => lines.push(line), home, user: 'u', lines, ...extra,
   };
 }
+
+test('a system program (systemctl, prlimit, mkfifo) gets the environment without the Git host tokens', async () => {
+  const kept = { SF_NTFY_URL: 'https://ntfy.example/topic', SF_MODEL: 'm', OTHER_TOKEN: 'other' };
+  const set: Record<string, string> = { ...kept, SF_GITHUB_TOKEN: 'github-secret', SF_GITLAB_TOKEN: 'gitlab-secret' };
+  const saved = Object.keys(set).map((name) => [name, process.env[name]] as const);
+  Object.assign(process.env, set);
+  try {
+    // Every name, but only the values set here: a failure prints them, and the rest may hold real secrets.
+    const { code, stdout } = await runCommand(process.execPath, ['-p', `JSON.stringify([Object.keys(process.env), ${JSON.stringify(Object.keys(kept))}.map((name) => process.env[name])])`]);
+    assert.equal(code, 0);
+    const [names, values] = JSON.parse(stdout) as [string[], string[]];
+    assert.deepEqual(names.sort(), Object.keys(process.env).filter((name) => name !== 'SF_GITHUB_TOKEN' && name !== 'SF_GITLAB_TOKEN').sort());
+    assert.deepEqual(values, Object.values(kept));
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
+});
 
 test('sf service install writes the unit with KillMode=process, the PATH and the directory settings, and enables it', async () => {
   const home = join(temp, 'service-install');

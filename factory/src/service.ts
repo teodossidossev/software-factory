@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
+import { withoutHostTokens } from './forge.js';
 
 export const SERVICE_NAME = 'software-factory';
 export const UNIT_FILE = `${SERVICE_NAME}.service`;
@@ -59,8 +60,9 @@ export interface CommandOutput {
 
 export type RunCommand = (file: string, args: string[]) => Promise<CommandOutput>;
 
+// A program of the system (systemctl, loginctl, prlimit, mkfifo), without the Git hosts' tokens.
 export const runCommand: RunCommand = (file, args) => new Promise((resolve) => {
-  const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(file, args, { env: withoutHostTokens(), stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString('utf8')));

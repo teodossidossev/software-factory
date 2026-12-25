@@ -8,6 +8,7 @@
 // with an error by itself (polkit refusing the lock, say), is one log line; nothing more is tried
 // until sf serve restarts.
 import { type ChildProcess, spawn } from 'node:child_process';
+import { withoutHostTokens } from './forge.js';
 import { type Job, runningJobs } from './jobs.js';
 
 // How often sf serve looks at its jobs.
@@ -101,7 +102,7 @@ export class KeepAwake {
     const why = jobsRunning(running);
     const child = spawn(this.#options.command, ['--what=idle:handle-lid-switch', '--who=Software Factory', `--why=${why}`, '--mode=block', 'sh', '-c', 'read _'], {
       // Its own group: a Ctrl+C of sf up reaches sf serve, which ends it, not the child itself.
-      stdio: ['pipe', 'ignore', 'inherit'], detached: true,
+      env: withoutHostTokens(), stdio: ['pipe', 'ignore', 'inherit'], detached: true,
     });
     this.#child = child;
     // Logged once it runs: a command that cannot start logs only why.

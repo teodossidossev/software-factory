@@ -328,7 +328,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Order of the limits.** The workspace file's value comes first, then the shared file's value, the environment setting when it is set explicitly, the template's value and the factory's default. This replaces the order in "Limits" above. The job's snapshot freezes the chosen values, those of the shared file included.
 > - **What each workspace turns on itself.** The shared file cannot set the budget fuse (`limits.calibrated_budget`) or the managed preview (`steps.<id>.preview`), because each of them needs the approval of its own workspace (coordinator default).
 > - **The environment file.** The settings move from `auth.env` into these files. The old variables work for one more month with a warning, and then they go. A secret never goes into a workflow file.
-> - **Who edits.** Everyone may edit the settings of their workspace, in a form or as YAML. On the remote dashboard this holds for the logins in `SF_DASHBOARD_REMOTE_LOGINS` (SF-508).
+> - **Who edits.** Everyone may edit the settings of their workspace, in a form or as YAML. On the remote dashboard this holds for the logins in `SF_DASHBOARD_REMOTE_LOGINS` (SF-508). On 2026-12-25 the owner decided that the same people may edit the shared file on the Workflow page too, and with it the settings of all workspaces at once (SF-560). Every workspace that reads the file is checked before the Save.
 
 > Amendment 2026-12-23: Technical failures and Fix rounds.
 >

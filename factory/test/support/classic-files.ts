@@ -7,18 +7,6 @@
 
 // The workspace's test and e2e commands, and a runner killed in the middle of its work.
 const CHECKS: readonly string[] = [
-  'decision-records-flow',
-  'e2e-flow',
-  'ready-to-test',
-  'test-command',
-  'test-results',
-  'tests-flow',
-  'unreviewed-change',
-  'workflow-decision-flow',
-  'workflow-journal-guard',
-  'workflow-journal-kill',
-  'workflow-message-entry',
-  'workflow-preparation-retry',
 ];
 
 // Approve, the push and the merge request, the hand-over, the quick fix, the landing.

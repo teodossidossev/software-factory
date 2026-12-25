@@ -16,8 +16,10 @@ import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import { fetchRaw } from './support/dashboard-client.js';
-import { call, type Env, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { call, type Env, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
 import { exists, until } from './support/pause.js';
+
+wholeFlow();
 
 const CLEAN = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
 
@@ -60,7 +62,7 @@ async function guardWorld(env: Env, name: string): Promise<{ repo: string; regis
   git(pf, 'add', '.');
   git(pf, 'commit', '-q', '-m', 'task');
   const registry = async (guard: boolean): Promise<void> => {
-    await writeFile(join(env.config, 'workspaces.json'), `${JSON.stringify({ workspaces: { app: { read_checkout: repo, ...(guard ? { guard: true } : {}) }, 'product-frontend': { read_checkout: pf } } }, null, 2)}\n`);
+    await writeFile(join(env.config, 'workspaces.json'), `${JSON.stringify({ workspaces: { app: { read_checkout: repo, test_command: 'exit 0', ...(guard ? { guard: true } : {}) }, 'product-frontend': { read_checkout: pf } } }, null, 2)}\n`);
   };
   await registry(false);
   return { repo, registry };
@@ -139,7 +141,7 @@ test('an e2e stop\'s row names e2e-1.json with the sha256 it had at the stop', a
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'e2e_unavailable');
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'command_unavailable');
     const bytes = await readFile(join(jobDir(env, 'T-1'), 'e2e-1.json'));
     const last = (await rowsOf(env, 'T-1')).at(-1)!;
     assert.deepEqual([last.from, last.to, last.action, last.decided_by], ['preparing_mr', 'needs_human', 'tests', 'rule']);
@@ -213,10 +215,11 @@ test('a review Fix and the iteration-limit stop it ends in both name the round, 
     assert.deepEqual(rounds[0]!.capture.classic, { kind: 'fix', code: null, step: null });
     return [await ref(rounds[0]!.path), await ref(rounds[0]!.capture.children.claude_review.result_attempt!.path), await ref(`iterations/00${n}/review.json`)];
   };
-  const fixes = (await rowsOf(env, 'L-1')).filter((row) => row.action === 'fix');
-  assert.deepEqual(fixes.map((row) => [row.from, row.to, row.decided_by, row.results]), [
-    ['awaiting_review', 'working', 'rule', await originOf(1)],
-    ['awaiting_review', 'needs_human', 'rule', await originOf(2)],
+  // The refused Fix is a stop of the review round: its verdict.
+  const rounds = (await rowsOf(env, 'L-1')).filter((row) => row.from === 'awaiting_review');
+  assert.deepEqual(rounds.map((row) => [row.action, row.to, row.decided_by, row.results]), [
+    ['fix', 'working', 'rule', await originOf(1)],
+    ['verdict', 'needs_human', 'rule', await originOf(2)],
   ]);
   assert.deepEqual((await rowsOf(env, 'L-1')).map((row) => [row.from, row.to]), await statePairs(env, 'L-1'));
 });

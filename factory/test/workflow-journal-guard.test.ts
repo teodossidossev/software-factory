@@ -11,12 +11,15 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import type { JobStore } from '../src/jobs.js';
 import { liveOwner, tryLock } from '../src/pid-lock.js';
 import { lockPath } from '../src/runner.js';
 import { checkpointRedactor, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
-import { codexScript, fakeLog, runCli, script, serve, stop } from './support/harness.js';
+import { codexScript, fakeLog, runCli, script, serve, stop, wholeFlow } from './support/harness.js';
 import { checkpointOf, CLEAN, type Env, eventsOf, eventually, finalized, FIX, FIX_ITEM, gated, killedAndPickedUp, logs, moves, PARALLEL, PREPARED, settled, startedWith, stoppedAt, TIMEOUT } from './support/journal-world.js';
+
+wholeFlow();
 
 // The prepare branch the Accept's journal saved: its choice and the guard scan it was chosen on.
 async function savedPrepare(jobs: JobStore): Promise<{ choice: string; inputs?: { hits: Array<{ where: string; match: string }>; failed: { code: string; message: string } | null } }> {
@@ -173,11 +176,11 @@ describe('a Guard Fix of a clean round, killed', PARALLEL, () => ['guard:staged'
 }));
 
 // A review's own Fix, in a workspace without the guard, cut once it published working: no session knows
-// it, so the restart tells it whole to a new one, on a recorded claim whose Fix step resumes the
-// Implementer's session too.
+// it, so the restart tells it whole to a new one, although the claim's Fix step resumes the
+// Implementer's session.
 test('a Fix of a review whose runner is SIGKILLed right after its change to working: one prompt of its iteration, in a new session, with the whole Fix, ready; a second pickup adds nothing', TIMEOUT, async () => {
   const { env, jobs, mark, served } = await startedWith('kill-review-fix', 'state:awaiting_review>working', { test_command: 'echo all tests passed' },
-    [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | Done. |' }, PREPARED], [FIX, CLEAN], {}, 0, undefined, true);
+    [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | Done. |' }, PREPARED], [FIX, CLEAN]);
   await killedAndPickedUp(env, jobs, served, mark, undefined, (job) => job.state === 'ready_for_human_review');
   const job = (await jobs.read('app', 'K-1'))!;
   assert.deepEqual([job.iteration, job.workflow_superseded, (await checkpointOf(jobs)).superseded], [2, undefined, undefined]);
@@ -210,14 +213,14 @@ test('a Skip decision whose Guard Fix\'s runner is SIGKILLed before the turn is 
 });
 
 // The Accept's Guard Fix cut once its turn's keyed prompt was recorded, its journal not finalized: the
-// turn was cut off as any other, and goes on in the session the Fix was sent to (a recorded claim's,
-// whose Fix step resumes the Implementer's one).
+// turn was cut off as any other, and goes on in the session the Fix was sent to (the claim's Fix step
+// resumes the Implementer's one).
 test('a Guard Fix\'s turn cut after its keyed prompt: the turn goes on in its session, the journal finalized, ready; a second pickup adds nothing', TIMEOUT, async () => {
   const { env, jobs, mark, served } = await stoppedAt('kill-guard-prompted', 'launched', { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN, CLEAN], 'review_churn', gated(), 0,
     async (_repo, at) => {
       await codexScript(at, [FIX, CAUSED, CLEAN]);
       await writeFile(join(at.config, 'guard-terms.txt'), 'zebra\n');
-    }, true);
+    });
   await killedAndPickedUp(env, jobs, served, mark, ['accept', 'app', 'K-1'], (job) => job.state === 'ready_for_human_review' || job.error?.code === 'serve_restarted', 1, async () => {
     assert.equal((await jobs.read('app', 'K-1'))!.state, 'working');
     // The turns from here on, whether or not the turn cut off had taken its own.
@@ -319,28 +322,61 @@ test('an arbiter\'s Skip through the stock edge whose Guard Fix\'s runner is SIG
   assert.deepEqual(await logs(jobs), before, 'a second pickup adds nothing');
 });
 
+// Loaded into every sf process instead of fault.ts: the first read of the checkpoint inside a Guard Fix's
+// admission (WorkflowSteps.takesGuardFix) fails, once across the processes (the marker file). The guarded
+// Clean before it reads the checkpoint too: those reads pass.
+async function unreadAtAdmission(env: Env): Promise<void> {
+  const preload = join(env.home, 'unread-admission.mjs');
+  const source = (path: string): string => JSON.stringify(new URL(`../src/${path}`, import.meta.url).href);
+  await writeFile(preload, `import { AsyncLocalStorage } from 'node:async_hooks';
+import { existsSync, writeFileSync } from 'node:fs';
+import { FactoryError } from ${source('errors.js')};
+import { WorkflowSteps } from ${source('execution/workflow-dispatch-steps.js')};
+import { WorkflowCheckpointStore } from ${source('workflow-checkpoint.js')};
+const mark = process.env.SF_TEST_FAULT_MARK;
+const admission = new AsyncLocalStorage();
+const { takesGuardFix } = WorkflowSteps.prototype;
+WorkflowSteps.prototype.takesGuardFix = function (...args) {
+  return admission.run(true, () => takesGuardFix.apply(this, args));
+};
+const { load } = WorkflowCheckpointStore.prototype;
+WorkflowCheckpointStore.prototype.load = async function () {
+  if (admission.getStore() === true && !existsSync(mark)) {
+    writeFileSync(mark, '');
+    throw new FactoryError('checkpoint_unreadable', 'injected fault');
+  }
+  return load.apply(this);
+};
+`);
+  Object.assign(env.extra!, { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+}
+
 // The checkpoint's read of the Guard Fix's admission fails once: no Fix, the job at its stop; the
 // pickup's replay of the Accept then admits the Fix and goes on.
 test('a Guard Fix whose checkpoint cannot be read at its admission: nothing pinned, no Fix written; the Accept replayed at the restart enters the Fix step and reaches ready, never pinned', TIMEOUT, async () => {
-  const { env, jobs, repo, mark, served } = await stoppedAt('unread-guard-entry', 'unread:prepare', { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN, CLEAN], 'review_churn', { ...gated() }, 0,
+  const { env, jobs, repo, mark, served } = await stoppedAt('unread-guard-entry', 'none', { test_command: 'echo all tests passed', guard: true }, GUARDED_TURNS, [CLEAN, CLEAN, CLEAN], 'review_churn', gated(), 0,
     async (_repo, at) => {
-      Object.assign(at.extra!, { SF_TEST_FAULT_MODE: '' });
+      await unreadAtAdmission(at);
       await codexScript(at, [FIX, CAUSED, CLEAN]);
       await writeFile(join(at.config, 'guard-terms.txt'), 'zebra\n');
     });
   await killedAndPickedUp(env, jobs, served, mark, ['accept', 'app', 'K-1'], (job) => job.state === 'ready_for_human_review', 1, async () => {
+    // Clean ended with the guard's scan saved, its choice the Guard Fix that was then not admitted.
+    assert.equal((await savedPrepare(jobs)).choice, 'guard_fix');
     const job = (await jobs.read('app', 'K-1'))!;
     assert.deepEqual([job.state, job.error?.code, job.workflow_superseded, (await checkpointOf(jobs)).superseded], ['needs_human', 'review_churn', undefined, undefined]);
     assert.doesNotMatch(await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8'), /: Guard/);
     assert.equal(await jobs.readFix('app', 'K-1', { kind: 'iteration', n: 2 }), undefined);
+    // The Accept is still open, for the pickup to carry out.
+    assert.deepEqual(Object.values((await checkpointOf(jobs)).continuations!).filter((each) => each.action === 'accept').map((each) => each.continued_at), [null]);
   });
   await finalized(jobs, 'accept');
   await guardFixed(env, jobs, repo, ['claude', 'codex'], 'needs_human', false);
 });
 
-// A recorded workflow claim whose guarded Clean was refused, its infrastructure decision answered with
-// Retry: the Retry's Guard Fix cut right after its decision was applied, the cursor off the step the
-// Retry holds. The saved Fix goes on before that step is looked for.
+// A job whose guarded Clean was refused, its infrastructure decision answered with Retry: the Retry's
+// Guard Fix cut right after its decision was applied, the cursor off the step the Retry holds. The saved
+// Fix goes on before that step is looked for.
 test('a consumed Retry of a refused Clean builtin whose runner is SIGKILLed right after its Guard Fix\'s decision was applied: the first pickup completes the decision and the job reaches ready, never pinned; a second pickup adds nothing', TIMEOUT, async () => {
   const { env, jobs, repo, mark, served } = await stoppedAt('kill-refused-clean', 'guard:applied', { test_command: 'echo all tests passed', guard: true }, [{ write: { 'z.txt': 'zebra\n' }, text: 'iteration 1' }, { write: { 'z.txt': 'gone\n' }, text: 'Guard fixed.' }, PREPARED], [CLEAN, CLEAN], 'decision_requested', { SF_TEST_FAULT_REFUSE: 'clean' }, 0,
     async (_repo, at) => {
@@ -348,7 +384,7 @@ test('a consumed Retry of a refused Clean builtin whose runner is SIGKILLed righ
       await mkdir(join(at.config, 'workflows'), { recursive: true, mode: 0o700 });
       await writeFile(join(at.config, 'workflows', 'app.yaml'), ['schema_version: 1', 'extends: classic', 'bindings:', '  decisions:',
         '    infra: { category_handler: infrastructure_error, mode: human, rule_version: v1, actions: { retry: retry, stop: stop } }', ''].join('\n'));
-    }, true);
+    });
   const [request, entry] = Object.entries((await checkpointOf(jobs)).decision_requests!)[0]!;
   assert.equal(entry.request.stop_code, 'builtin_unavailable');
   await killedAndPickedUp(env, jobs, served, mark, ['decision', 'resolve', 'app', 'K-1', request, 'none', 'retry', 'none', 'Again.'], (job) => job.state === 'ready_for_human_review', 1, async () => {

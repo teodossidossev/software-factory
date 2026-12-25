@@ -13,8 +13,10 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
-import { call, codexScript, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop } from './support/harness.js';
+import { call, codexScript, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, STUCK, STUCK_SKIP, unstick, wholeFlow } from './support/harness.js';
 import { checkpointOf, CLEAN, eventsOf, eventually, finalized, FIX, FIX_ITEM, gated, killedAfter, killedAndPickedUp, logs, moves, MR_TEXT, PARALLEL, PREPARED, settled, stoppedAt, TIMEOUT } from './support/journal-world.js';
+
+wholeFlow();
 
 // Each write of the waiver's journal (its record, the accepted record, its mark), the publication's
 // state change recorded after the preparation gate applied its decision (the sidecar and the
@@ -26,7 +28,7 @@ const TWICE = ['record:job_write,record:event', 'record:job_write,write:preparin
 describe('an Accept over failed tests, killed', PARALLEL, () => ['record:check_waiver', 'tests:tests', 'effect:check_waiver', 'record:job_write', 'apply:accept', 'attempt', 'join', ...TWICE].forEach((writer, index) => {
   test(`an Accept over failed tests whose runner is SIGKILLed right after ${writer}: completed once from its journal (the waiver, its event, the publication); a second pickup adds nothing`, TIMEOUT, async () => {
     const { extra, mark } = await killedAfter(writer);
-    const env = await newEnv(`kill-waiver-${index}`, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', ...extra });
+    const env = await newEnv(`kill-waiver-${index}`, { SF_REVIEW: 'on', ...extra });
     const repo = await newRepo(env, `kill-waiver-${index}-repo`, false);
     await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
     await putTask(env, repo, 'K-1', 'Accept');
@@ -53,7 +55,7 @@ describe('an Accept over failed tests, killed', PARALLEL, () => ['record:check_w
 describe('a Simplify, killed', PARALLEL, () => ['record:fix', 'fixledger', 'fixbody', 'task', 'history:fix_added', 'record:launch'].forEach((writer, index) => {
   test(`a Simplify whose runner is SIGKILLed right after ${writer}: completed once from its journal (one Fix section, one fix_added, one event, the Fix turn); a second pickup adds nothing`, TIMEOUT, async () => {
     const { extra, mark } = await killedAfter(writer);
-    const env = await newEnv(`kill-simplify-${index}`, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_SIMPLIFY: 'on', ...extra });
+    const env = await newEnv(`kill-simplify-${index}`, { SF_REVIEW: 'on', SF_SIMPLIFY: 'on', ...extra });
     const repo = await newRepo(env, `kill-simplify-${index}-repo`, false);
     await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
     await putTask(env, repo, 'K-1', 'Greet the reader');
@@ -151,13 +153,20 @@ describe('an Accept over failed e2e specs, killed', PARALLEL, () => ['record:che
   });
 }));
 
-// A Retry of a check that could not run: its publication's job.json write and its launch (the
+// A Retry of a check that could not run (each run on the merge leaves a worktree that cannot be
+// removed; main moves while the first turn runs): its publication's job.json write and its launch (the
 // preparation admitted, the step's recovery runs the check again).
 for (const [index, [writer, skip]] of ([['write:preparing_mr', 1], ['record:launch', 0]] as const).entries()) {
-  test(`a Retry whose runner is SIGKILLed right after ${writer}: completed once (one preparation, its check run once more); a second pickup adds nothing`, TIMEOUT, async () => {
+  test(`a Retry whose runner is SIGKILLed right after ${writer}: completed once (one preparation, its check run once more); a second pickup adds nothing`, { ...TIMEOUT, skip: STUCK_SKIP }, async () => {
+    const moved = (repo: string): unknown[] => [{ write: { 'a.txt': '1\n' }, run: [['git', '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'chore: main moves']] }, PREPARED];
     // skip: the first MR preparation's job.json write passes; the Retry's is the cut.
-    const { env, jobs, mark, served } = await stoppedAt(`kill-retry-${index}`, writer, { test_command: 'exit 127' }, [{ write: { 'a.txt': '1\n' } }, PREPARED], [CLEAN], 'tests_unavailable', {}, skip);
-    await killedAndPickedUp(env, jobs, served, mark, ['retry', 'app', 'K-1'], (job) => job.state === 'needs_human' && job.error?.code === 'tests_unavailable' && job.mr_attempts === 2);
+    const { env, jobs, mark, served } = await stoppedAt(`kill-retry-${index}`, writer, { test_command: STUCK, test_merged: true }, moved, [CLEAN], 'tests_unavailable', {}, skip);
+    try {
+      unstick(env); // the next run removes what the last one left
+      await killedAndPickedUp(env, jobs, served, mark, ['retry', 'app', 'K-1'], (job) => job.state === 'needs_human' && job.error?.code === 'tests_unavailable' && job.mr_attempts === 2);
+    } finally {
+      unstick(env);
+    }
     await finalized(jobs, 'retry');
     const events = await eventsOf(jobs);
     assert.equal(moves(events, 'needs_human', 'preparing_mr'), 1);

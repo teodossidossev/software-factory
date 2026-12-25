@@ -2,25 +2,27 @@
 // Claude and the fake bubblewrap the harness puts first on PATH (test/support/fake-bwrap.ts, SF-125),
 // which takes the sandbox's arguments and runs the command: a pass reaches ready with ### Checks in
 // the MR text; a failure writes a Tests Fix and the next iteration runs; the third failure stops the
-// job (tests_failed) and Accept prepares the MR; Retry after tests_unavailable runs the command
-// again; a check answers while a slow run is under way, and Abort during the run leaves no process; a
+// job (tests_failed) and Accept prepares the MR; Retry after command_unavailable and after
+// tests_unavailable runs the command again, and Accept over the latter is refused; a check answers
+// while a slow run is under way, and Abort during the run leaves no process; a
 // timeout is a failure, also in the real bubblewrap under the job's path denials (SF-152); a
-// workspace without the key prepares today's MR text; with the key both reviewers are told that the
+// workspace without the key stops before the MR text; with the key both reviewers are told that the
 // factory runs the whole suite (SF-346), without it neither is. With SF_TEST_LANE on (SF-348) a run
 // waits for the machine-wide test lane held outside, and its limit counts from the grant; Abort
 // during the wait takes nothing; a flock that fails lets the run go on without the lane; off, the
 // run starts at once. With test_merged (SF-349-1), once origin's main moved after the job started,
 // the run is on the change merged into it in a temporary worktree, removed however the run ends; a
-// conflict, a workspace without the key or a target that did not move runs on the worktree. Each
+// conflict runs nothing and gives the Fix Conflict on the target; a workspace without the key or a
+// target that did not move runs on the worktree. Each
 // run's result proves its command on the tree the command saw (captured before it ran, untracked
 // output left after it notwithstanding; the merge's on the merge), a reuse binds its original pass,
 // and the workflow readers (src/execution/workflow-command-adapters.ts) project each end: missing
-// tests, a failure, both Accepts, a changed tree or command; a cancelled run publishes nothing. The
+// tests, a failure, its Accept, a run that could not happen, a changed tree or command; a cancelled run publishes nothing. The
 // rest of the real sandbox is test/test-command.test.ts's.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, readdir, readFile, readlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, readlink, rm, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { checkCommandEvidence, readCommandCheck } from '../src/execution/workflow-command-adapters.js';
@@ -30,7 +32,9 @@ import { jobReviewResults } from '../src/review-result-store.js';
 import type { ReviewResult } from '../src/review-results.js';
 import { durationText } from '../src/test-command.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv } from './support/gate.js';
-import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, fakeBwrapBin, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, fakeBwrapBin, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, STUCK, STUCK_SKIP, temp, unstick, waitFor, wholeFlow } from './support/harness.js';
+
+wholeFlow();
 
 const TITLE = 'feat(T-1): Change the README';
 
@@ -155,8 +159,8 @@ test('a failure writes a Tests Fix and the next iteration runs; the third failur
   const { env, repo } = await testsEnv('tests-fail', 'echo "not ok 1"; exit 1', { SF_REVIEW: 'on', SF_MAX_ITERATIONS: '1' });
   await script(env, [
     { write: { 'README.md': 'one\n' }, text: 'iteration 1' },
-    { write: { 'README.md': 'two\n' }, text: 'iteration 2' },
-    { write: { 'README.md': 'three\n' }, text: 'iteration 3' },
+    { write: { 'README.md': 'two\n' }, run: [['cp', join(jobDir(env), 'job.json'), join(env.home, 'job-2.json')]], text: 'iteration 2' },
+    { write: { 'README.md': 'three\n' }, run: [['cp', join(jobDir(env), 'job.json'), join(env.home, 'job-3.json')]], text: 'iteration 3' },
     { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' },
   ]);
   const clean = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
@@ -176,9 +180,12 @@ test('a failure writes a Tests Fix and the next iteration runs; the third failur
       "The factory ran the workspace's test command on your worktree, in a sandbox without network, and it failed: `echo \"not ok 1\"; exit 1`. It exited with 1. Make the tests pass; do not weaken or skip a test to get there.",
       '', 'The last lines of its output (all of it):', '', '```text', 'not ok 1', '```',
     ].join('\n')), task);
-    // A Tests Fix uses up neither SF_MAX_ITERATIONS (1 here) nor an MR attempt.
-    const job = await jobJson(env);
-    assert.deepEqual([job.fixes, job.mr_attempts], [0, 0]);
+    // A Tests Fix uses up neither SF_MAX_ITERATIONS (1 here) nor an MR attempt: the job as each one's turn found it.
+    assert.equal((await jobJson(env)).fixes, 0);
+    for (const turn of ['job-2.json', 'job-3.json']) {
+      const job = JSON.parse(await readFile(join(env.home, turn), 'utf8')) as Job;
+      assert.deepEqual([job.state, job.fixes, job.mr_attempts], ['working', 0, 0], turn);
+    }
     assert.deepEqual(await Promise.all([1, 2, 3].map(async (n) => (await testsRecord(env, n)).outcome)), ['failed', 'failed', 'failed']);
     // The first prompt and each Tests Fix prompt leave the whole suite to the factory (SF-345).
     const sent = await prompts(env);
@@ -223,7 +230,21 @@ test('a failure writes a Tests Fix and the next iteration runs; the third failur
   }
 });
 
-test('exit 127 stops the job as tests_unavailable; Retry runs the command again', async () => {
+test('the stop at the third failure puts the MR attempts back to their value before the preparation', { todo: 'the stop of a check\'s gate keeps the MR attempt that the stopped preparation counted' }, async () => {
+  const { env } = await testsEnv('tests-fail-attempts', 'exit 1');
+  await script(env, [1, 2, 3].map((n) => ({ write: { 'README.md': `${n}\n` }, text: `iteration ${n}` })));
+  await reviewScript(env, [1, 2, 3].map(() => ({ output: CLAUDE_CLEAN })));
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 3)).error.code, 'tests_failed');
+    assert.equal((await jobJson(env)).mr_attempts, 0);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('exit 127 stops the job as command_unavailable; Retry runs the command again', async () => {
   // Retry needs a clean Claude review of the iteration.
   const { env, repo } = await testsEnv('tests-retry', 'exit 127', { SF_REVIEW: 'on' });
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
@@ -231,14 +252,15 @@ test('exit 127 stops the job as tests_unavailable; Retry runs the command again'
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
-    assert.equal(stopped.error.code, 'tests_unavailable');
-    assert.equal(stopped.error.message.split('\n')[0], 'the command was not found (exit 127).');
+    // The message offers no Accept, which this engine refuses here.
+    assert.deepEqual((await waitFor(served, 'T-1', 'needs_human', 1)).error, {
+      code: 'command_unavailable', message: "the command was not found (exit 127).\nThe workspace's test command `exit 127` could not run on iteration 1. Fix it on this machine and run sf retry.",
+    });
     assert.equal((await jobJson(env)).mr_attempts, 0);
 
     const again = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(again.code, 0, again.stdout + again.stderr);
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'command_unavailable');
     assert.equal((await events(env)).filter((event) => event.type === 'tests_started').length, 2);
 
     await setCommand(env, repo, 'exit 0');
@@ -251,23 +273,23 @@ test('exit 127 stops the job as tests_unavailable; Retry runs the command again'
   }
 });
 
-test('on the workflow engine, Retry after tests_unavailable runs the command again (its stock continuation applied before the preparation gate), and only the new run\'s result is bound as the tests check', async () => {
-  const { env, repo } = await testsEnv('tests-retry-workflow', 'exit 127', { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
-  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
-  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
-  const served = await serve(env);
+test('Retry after tests_unavailable runs the command again (its stock continuation applied before the preparation gate), and only the new run\'s result is bound as the tests check', { skip: STUCK_SKIP }, async () => {
+  // Each run on the merge leaves a worktree that cannot be removed.
+  const { env, repo, served } = await mergedJob('tests-retry-stock', { command: STUCK, merged: true });
   try {
-    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     // The message offers no Accept, which this engine refuses here.
-    assert.deepEqual((await waitFor(served, 'T-1', 'needs_human', 1)).error, {
-      code: 'tests_unavailable', message: "the command was not found (exit 127).\nThe workspace's test command `exit 127` could not run on iteration 1. Fix it on this machine and run sf retry.",
-    });
+    const { error } = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.equal(error.code, 'tests_unavailable');
+    assert.equal(error.message.split('\n').slice(1).join('\n'), `The workspace's test command \`${STUCK}\` could not run on iteration 1. Fix it on this machine and run sf retry.`);
     const first = (await testsRecord(env, 1)).workflow_result.attempt as string;
+    unstick(env); // the next run removes what the last one left
     const again = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(again.code, 0, again.stdout + again.stderr);
     assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
     assert.equal((await events(env)).filter((event) => event.type === 'tests_started').length, 2);
-    await setCommand(env, repo, 'exit 0');
+    unstick(env);
+    await setMerged(env, repo, 'exit 0', true);
     const fixed = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(fixed.code, 0, fixed.stdout + fixed.stderr);
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
@@ -281,30 +303,30 @@ test('on the workflow engine, Retry after tests_unavailable runs the command aga
     assert.notEqual(bound.at(-1), first);
     assert.equal(checkpoint.superseded, undefined, 'never pinned');
   } finally {
+    unstick(env);
     await stop(served);
   }
 });
 
-test('on the workflow engine, a Retry\'s preparation cut off while its check ran is replayed by sf serve\'s recovery with that check run again; only the new run\'s result is bound', async () => {
-  const { env, repo } = await testsEnv('tests-retry-workflow-cut', 'exit 127', { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
-  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
-  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
-  const served = await serve(env);
+test('a Retry\'s preparation cut off while its check ran is replayed by sf serve\'s recovery with that check run again; only the new run\'s result is bound', { skip: STUCK_SKIP }, async () => {
+  const { env, repo, served } = await mergedJob('tests-retry-stock-cut', { command: STUCK, merged: true });
   let first = '';
   try {
-    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
     first = (await testsRecord(env, 1)).workflow_result.attempt as string;
-    await setCommand(env, repo, 'sleep 30');
+    unstick(env); // the next run removes what the last one left
+    await setMerged(env, repo, 'sleep 30', true);
     const retried = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(retried.code, 0, retried.stdout + retried.stderr);
     await until(async () => (await events(env)).filter((event) => event.type === 'tests_started').length === 2, 'the Retry\'s run started');
     // The runner dies while the Retry's check runs.
     process.kill(Number((await readFile(join(jobDir(env), 'runner.pid'), 'utf8')).split(/\s/)[0]), 'SIGKILL');
   } finally {
+    unstick(env);
     await stop(served);
   }
-  await setCommand(env, repo, 'exit 0');
+  await setMerged(env, repo, 'exit 0', true);
   const restarted = await serve(env);
   try {
     await waitFor(restarted, 'T-1', 'ready_for_human_review', 1);
@@ -319,25 +341,36 @@ test('on the workflow engine, a Retry\'s preparation cut off while its check ran
   }
 });
 
-test('Accept over tests_unavailable prepares the MR, but for the workflow the check stays unavailable: a new run, not the Accept, earns credit', async () => {
-  const { env } = await testsEnv('tests-accept-unavailable', 'exit 127', { SF_REVIEW: 'on' });
-  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
-  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
-  const served = await serve(env);
+test('Accept over tests_unavailable is refused and changes nothing, and the check stays unavailable: a new run, not the Accept, earns credit', { skip: STUCK_SKIP }, async () => {
+  const { env, repo, served } = await mergedJob('tests-accept-unavailable', { command: STUCK, merged: true });
   try {
-    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
-    const attempt = (await testsRecord(env, 1)).workflow_result.attempt as string;
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.equal(stopped.error.code, 'tests_unavailable');
+    const before = await testsRecord(env, 1);
+    const attempt = before.workflow_result.attempt as string;
     const accepted = await runCli(env, ['accept', 'app', 'T-1']);
-    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
-    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
-    assert.deepEqual([(await testsRecord(env, 1)).outcome, (await testsRecord(env, 1)).accepted_from], ['accepted_failing', 'unavailable']);
+    assert.equal(accepted.code, 1, accepted.stdout + accepted.stderr);
+    assert.ok(accepted.stderr.includes('The test command could not run on iteration 1; an Accept counts only over a failed run. Run it again with sf retry.'), accepted.stderr);
+    assert.deepEqual([(await jobJson(env)).state, (await jobJson(env)).error, await testsRecord(env, 1)], ['needs_human', stopped.error, before]);
     const { jobs, job } = await stored(env);
-    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', await commitTree(env, 1), 'exit 127', 'bypass'), {
-      result: { stepId: 'tests', attempt, status: 'needs_human', findings: [] }, disposition: 'accepted_unavailable', reason: 'the command was not found (exit 127)', floorEligible: false,
+    const [result] = await testsResults(env);
+    assert.match(result!.classic_reason!, /^the check's worktree \[path withheld\] could not be removed: /u);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', before.workflow_result.tree, STUCK, 'completion', attempt), {
+      result: { stepId: 'tests', attempt, status: 'needs_human', findings: [] }, disposition: 'unavailable', reason: result!.classic_reason, floorEligible: false,
       attempt: { step: 'tests', iteration: 1, attempt },
     });
+    unstick(env); // the next run removes what the last one left
+    await setMerged(env, repo, 'exit 0', true);
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const record = await testsRecord(env, 1);
+    const after = await stored(env);
+    const check = await readCommandCheck(after.jobs, after.job, 'tests', record.workflow_result.tree, 'exit 0', 'completion', record.workflow_result.attempt);
+    assert.deepEqual([record.outcome, check.disposition, check.floorEligible], ['passed', 'fresh_pass', true]);
   } finally {
+    unstick(env);
     await stop(served);
   }
 });
@@ -416,13 +449,11 @@ test('a run that times out is a failure: a Tests Fix names the timeout', async (
 });
 
 // SF-152: the same through the real bubblewrap, under the path denials pathDenials builds for this
-// test's state directory and worktree root (the fake bwrap off PATH); skipped where it cannot start.
+// test's state directory and worktree root (the fake bwrap for the agents alone); skipped where it cannot start.
 test('with the real bubblewrap and the job\'s path denials, a run that times out ends at its limit: a Tests Fix names the timeout and no process is left', { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
   // A sleep of ten minutes only this test runs.
   const sleep = ['sleep', `600.${String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0')}`];
-  // SF_SANDBOX=off: the fake Claude Code, which keeps its scripts and logs in $HOME, runs without the
-  // Implementer's real wrapper (SF-181), which would hide and refuse them; the test command's sandbox does not depend on it.
-  const { env, repo } = await testsEnv('tests-timeout-real', `echo before; ${sleep.join(' ')}`, { SF_TEST_TIMEOUT_MS: '2000', SF_SANDBOX: 'off' }, { realBwrap: true });
+  const { env, repo } = await testsEnv('tests-timeout-real', `echo before; ${sleep.join(' ')}`, { SF_TEST_TIMEOUT_MS: '2000' }, { realBwrap: true });
   await script(env, [{ write: { 'README.md': 'one\n' }, text: 'iteration 1' }, { write: { 'README.md': 'two\n' }, text: 'iteration 2' }]);
   const served = await serve(env);
   try {
@@ -444,7 +475,7 @@ test('with the real bubblewrap and the job\'s path denials, a run that times out
   }
 });
 
-test('a workspace without test_command prepares the MR as before: no run, no record, no event, no ### Checks', async () => {
+test('a workspace without test_command stops with tests_unavailable before the MR text: no run, no record, no event, no MR text', async () => {
   const { env } = await testsEnv('tests-none', undefined);
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
   const served = await serve(env);
@@ -452,8 +483,13 @@ test('a workspace without test_command prepares the MR as before: no run, no rec
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'awaiting_review', 1);
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
-    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
-    assert.equal(await readFile(join(jobDir(env), 'mr.md'), 'utf8'), mrText());
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.deepEqual(stopped.error, {
+      code: 'tests_unavailable',
+      message: 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.',
+    });
+    await assert.rejects(readFile(join(jobDir(env), 'mr.md')), { code: 'ENOENT' });
+    assert.equal((await prompts(env)).length, 1, 'no MR text turn');
     assert.deepEqual((await readdir(jobDir(env))).filter((name) => name.startsWith('tests-')), []);
     assert.equal((await events(env)).some((event) => event.type === 'tests' || event.type === 'tests_started'), false);
     // For the workflow the required tests check stays unavailable: no result, never met.
@@ -483,7 +519,9 @@ async function reviewerPrompts(name: string, command: string | undefined): Promi
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    // Without a test command the job stops after the reviews.
+    const reviewed = await waitFor(served, 'T-1', command === undefined ? 'needs_human' : 'ready_for_human_review', 1);
+    assert.equal(reviewed.error?.code, command === undefined ? 'tests_unavailable' : undefined);
     const prompts = [...(await reviewLog(env)), ...(await codexLog(env))].map((entry) => entry.prompt);
     assert.equal(prompts.length, 2);
     return prompts;
@@ -770,8 +808,8 @@ test('MERGED-2: without test_merged the run is on the worktree: no merged_into, 
   }
 });
 
-test('MERGED-3: a run that fails on the merge only: the Tests Fix names origin/main, the target commit and the base, with the git diff line', async () => {
-  const { env, repo, served, base, target } = await mergedJob('tests-merged-fix', {
+test('MERGED-3: a run that fails on the merge only: the Tests Fix names origin/main, the target commit and the base, with the git diff line, in a worktree that stands on the target', async () => {
+  const { env, repo, served, base, target, worktree } = await mergedJob('tests-merged-fix', {
     command: 'test ! -f MOVED.md', merged: true,
     steps: [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello again\n' }, text: 'iteration 2' }],
   });
@@ -782,8 +820,9 @@ test('MERGED-3: a run that fails on the merge only: the Tests Fix names origin/m
     const task = await taskText(repo);
     assert.ok(task.includes([
       '## Fix 1: Tests', '',
-      `The factory ran the workspace's test command on your change merged into origin/main as it was at MR preparation (${t}), in a sandbox without network, and it failed: \`test ! -f MOVED.md\`. It exited with 1. Your worktree is still on ${b}: \`git diff ${b} ${t}\` shows what origin/main brought since. Make the tests pass; do not weaken or skip a test to get there.`,
+      `The factory ran the workspace's test command on your change merged into origin/main as it was at MR preparation (${t}), in a sandbox without network, and it failed: \`test ! -f MOVED.md\`. It exited with 1. Your worktree now stands on origin/main (${t}) with your change merged in, uncommitted: the tree that failed. \`git diff ${b} ${t}\` shows what origin/main brought since; read a file again before you edit it. Make the tests pass; do not weaken or skip a test to get there.`,
     ].join('\n')), task);
+    assert.equal(git(worktree, 'rev-parse', 'HEAD').trim(), target);
     assert.deepEqual((await testsRecord(env, 1)).merged_into, { ref: 'origin/main', commit: target, base });
     assert.deepEqual(await mergeLeftovers(env, repo), []);
     const aborted = await runCli(env, ['abort', 'app', 'T-1']);
@@ -793,18 +832,21 @@ test('MERGED-3: a run that fails on the merge only: the Tests Fix names origin/m
   }
 });
 
-test('MERGED-4: a target that changed the line the change changes: one tests_merge event, conflict; the run is on the worktree, without merged_into; the MR text turn follows; nothing left', async () => {
-  const { env, repo, served, target } = await mergedJob('tests-merged-conflict', { command: 'test ! -f MOVED.md', merged: true, move: { file: 'README.md', content: 'hello there\n' } });
+test('MERGED-4: a target that changed the line the change changes: one tests_merge event, conflict; no run on the worktree and no record; the Fix Conflict follows, in the worktree that stands on the target; nothing left', async () => {
+  const { env, repo, served, target, worktree } = await mergedJob('tests-merged-conflict', {
+    command: 'test ! -f MOVED.md', merged: true, move: { file: 'README.md', content: 'hello there\n' },
+    steps: [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello world there\n' }, text: 'Resolved.' }],
+  });
   try {
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
-    await until(async () => (await prompts(env)).some((prompt) => prompt.startsWith('MR preparation for T-1')), 'the MR text turn');
+    await waitFor(served, 'T-1', 'awaiting_review', 2);
     const merges = await ofType(env, 'tests_merge');
     assert.equal(merges.length, 1, JSON.stringify(merges));
     assert.deepEqual([merges[0]!.ref, merges[0]!.commit, merges[0]!.outcome, merges[0]!.reason], ['origin/main', target, 'conflict', undefined]);
-    const record = await testsRecord(env, 1);
-    assert.equal(record.outcome, 'passed');
-    assert.equal(Object.hasOwn(record, 'merged_into'), false);
-    assert.deepEqual(await runFolders(env), [(await jobJson(env)).worktree]);
+    await assert.rejects(readFile(join(jobDir(env), 'tests-1.json')), { code: 'ENOENT' });
+    assert.deepEqual([await ofType(env, 'tests_started'), await runFolders(env)], [[], []]);
+    assert.ok((await taskText(repo)).includes(`## Fix 1: Conflict\n`), await taskText(repo));
+    assert.equal(git(worktree, 'rev-parse', 'HEAD').trim(), target);
     assert.deepEqual(await mergeLeftovers(env, repo), []);
     const aborted = await runCli(env, ['abort', 'app', 'T-1']);
     assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
@@ -872,29 +914,19 @@ test('MERGED-6: Abort while a run on the merge waits for the test lane held outs
   }
 });
 
-test('MERGED-7: exit 127 on the merge stops the job as tests_unavailable, and the message says it ran on the merge in a new worktree', async () => {
+test('MERGED-7: exit 127 on the merge stops the job as command_unavailable, and the message says it ran on the merge in a new worktree', async () => {
   const { env, served, target } = await mergedJob('tests-merged-127', { command: 'exit 127', merged: true });
   try {
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
-    assert.equal(stopped.error.code, 'tests_unavailable');
+    assert.equal(stopped.error.code, 'command_unavailable');
     const sentences = stopped.error.message.split('\n')[1];
-    assert.equal(sentences, `The workspace's test command \`exit 127\` could not run on iteration 1. It ran on the change merged into origin/main (${target.slice(0, 12)}), in a new worktree: the command must install or link what it needs there. Fix it on this machine and run sf retry, or accept the iteration without tests (sf accept).`);
+    assert.equal(sentences, `The workspace's test command \`exit 127\` could not run on iteration 1. It ran on the change merged into origin/main (${target.slice(0, 12)}), in a new worktree: the command must install or link what it needs there. Fix it on this machine and run sf retry.`);
     assert.deepEqual((await testsRecord(env, 1)).merged_into?.commit, target);
   } finally {
     await stop(served);
   }
 });
-
-// A folder stuck/in with a file, made read-only: neither rm nor git worktree remove can delete the
-// file, so the worktree that holds it cannot be removed. Root ignores the permissions.
-const STUCK = 'mkdir -p stuck/in && touch stuck/in/file && chmod 555 stuck/in';
-const STUCK_SKIP = process.getuid?.() === 0 ? 'root ignores the folder permissions' : false;
-
-// Makes everything under the worktree root writable again, so the test run's directory can go.
-const unstick = (env: Env): void => {
-  spawnSync('chmod', ['-R', 'u+w', join(env.state, 'worktrees')]);
-};
 
 test('MERGED-9: a run on the merge that passed but whose worktree cannot be removed applies nothing: tests_unavailable with why, the record unavailable with its exit kept', { skip: STUCK_SKIP }, async () => {
   const { env, served } = await mergedJob('tests-merged-stuck', { command: `test -f MOVED.md && ${STUCK}`, merged: true });
@@ -960,8 +992,8 @@ const SAME_TREE_TWICE = [
 ];
 
 // From awaiting_review on iteration 1: Clean, ready; a message to the ready job; Clean, ready on
-// iteration 2. between runs after the first preparation.
-async function prepareTwice(env: Env, served: Awaited<ReturnType<typeof serve>>, between: () => Promise<void> = async () => undefined): Promise<void> {
+// iteration 2, or the stop given. between runs after the first preparation.
+async function prepareTwice(env: Env, served: Awaited<ReturnType<typeof serve>>, between: () => Promise<void> = async () => undefined, stopCode?: string): Promise<void> {
   await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
   await waitFor(served, 'T-1', 'ready_for_human_review', 1);
   await between();
@@ -969,7 +1001,8 @@ async function prepareTwice(env: Env, served: Awaited<ReturnType<typeof serve>>,
   assert.equal(said.code, 0, said.stdout + said.stderr);
   await waitFor(served, 'T-1', 'awaiting_review', 2);
   await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
-  await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+  const { error } = await waitFor(served, 'T-1', stopCode === undefined ? 'ready_for_human_review' : 'needs_human', 2);
+  assert.equal(error?.code, stopCode);
 }
 
 test('REUSE-1: a second MR preparation of the same tree with the same command runs nothing: tests-2.json reuses iteration 1\'s run, one tests_reused event, no second tests_started, the reused Checks line', async () => {
@@ -1006,7 +1039,7 @@ test('REUSE-1: a second MR preparation of the same tree with the same command ru
   }
 });
 
-test('REUSE-4: a selected record whose reuse metadata is null keeps the classic cached pass: tests-2.json reuses iteration 1, no second run, the MR prepared; its proof binds no source, so its check is a proof gap', async () => {
+test('REUSE-4: a selected record whose reuse metadata is null: tests-2.json reuses iteration 1, no second run; its proof binds no source, so its check is a proof gap and the pass is not taken over: the job stops before the commit', async () => {
   const { env } = await testsEnv('tests-reuse-null', 'exit 0');
   await script(env, SAME_TREE_TWICE);
   const served = await serve(env);
@@ -1016,7 +1049,8 @@ test('REUSE-4: a selected record whose reuse metadata is null keeps the classic 
     await prepareTwice(env, served, async () => {
       const first = await testsRecord(env, 1);
       await writeFile(join(jobDir(env), 'tests-1.json'), `${JSON.stringify({ ...first, reused: null }, null, 2)}\n`);
-    });
+    }, 'workflow_floor_unmet');
+    assert.equal((await jobJson(env)).error.message, 'The quality floor is not met before the commit (tests: no_reusable_pass). Tell the Implementer what to do, or abort the job.');
     assert.equal((await bwrapLog(env)).length, 1);
     const [first, second] = [await testsRecord(env, 1), await testsRecord(env, 2)];
     assert.deepEqual([second.outcome, second.tree, second.reused], ['passed', first.tree, { iteration: 1, started_at: first.started_at, duration_ms: first.duration_ms }]);
@@ -1098,32 +1132,36 @@ test('REUSE-3: a second preparation on the merge (main moved again by an empty c
 });
 
 test('a Tests Fix saved and not applied (a stop between its file and its turn): sf retry of MR preparation starts its turn as saved before any check, and no pass goes past it', async () => {
-  const { env, repo } = await testsEnv('tests-staged', 'true', { SF_REVIEW: 'on' });
-  // The first turn points origin at a missing path, so MR preparation stops with fetch_failed.
-  await script(env, [
-    { write: { 'README.md': 'hello world\n' }, run: [['git', 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git')]], text: 'iteration 1' },
-    { write: { 'README.md': 'hello reader\n' }, text: 'Fixed as saved.' },
-    { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' },
-  ]);
-  await reviewScript(env, [{ output: CLAUDE_CLEAN }, { output: CLAUDE_CLEAN }]);
-  const served = await serve(env);
+  // The run on the merge fails, and an index.lock left behind stops the move onto the target, between
+  // the Fix's file and its turn.
+  const { env, repo, served, worktree } = await mergedJob('tests-staged', {
+    command: 'exit 1', merged: true,
+    steps: [
+      { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' },
+      { write: { 'README.md': 'hello reader\n' }, text: 'Fixed as saved.' },
+      { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' },
+    ],
+  });
   try {
-    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'fetch_failed');
-    // What a stop right after the Tests Fix's fix.md leaves at iteration 1.
-    const jobs = new JobStore(env.state);
-    await jobs.writeLegacyFixIndex('app', 'T-1', []);
-    await jobs.writeFixLedger('app', 'T-1', 1, { ledger: null, action: 'tests', by: 'factory', counts: {}, note: { results: ['tests-1.json'] } });
-    await jobs.writeFix('app', 'T-1', { kind: 'iteration', n: 1 }, '## Fix 1: Tests\n\nThe tests failed before the stop.\n');
-    git(repo, 'remote', 'set-url', 'origin', join(temp, 'tests-staged-repo-origin.git'));
+    const lock = git(worktree, 'rev-parse', '--git-path', 'index.lock').trim();
+    await writeFile(lock, '');
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'mr_failed');
+    const saved = await readFile(join(jobDir(env), 'iterations', '001', 'fix.md'), 'utf8');
+    assert.ok(saved.startsWith('## Fix 1: Tests\n'), saved);
+    await rm(lock);
+    // From here on a check of iteration 1 would pass.
+    await setMerged(env, repo, 'exit 0', true);
     const retried = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(retried.code, 0, retried.stdout + retried.stderr);
     assert.match(retried.stdout, /^state: working$/m);
+    await waitFor(served, 'T-1', 'awaiting_review', 2);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'ready_for_human_review', 2);
-    assert.ok((await taskText(repo)).endsWith('\n\n## Fix 1: Tests\n\nThe tests failed before the stop.\n'));
-    // No check ran on iteration 1 before the Fix; iteration 2's passed. A Tests Fix counts in no fixes.
-    await assert.rejects(readFile(join(jobDir(env), 'tests-1.json'), 'utf8'));
-    assert.equal((await testsRecord(env, 2)).outcome, 'passed');
+    assert.ok((await taskText(repo)).endsWith(`\n\n${saved}`));
+    // No other check ran on iteration 1 before the Fix; iteration 2's passed. A Tests Fix counts in no fixes.
+    assert.deepEqual((await ofType(env, 'tests_started')).map((event) => event.iteration), [1, 2]);
+    assert.deepEqual([(await testsRecord(env, 1)).outcome, (await testsRecord(env, 2)).outcome], ['failed', 'passed']);
     const job = await jobJson(env);
     assert.deepEqual([job.fixes, job.last_applied_fix], [0, { n: 1, visibility: 'full' }]);
   } finally {

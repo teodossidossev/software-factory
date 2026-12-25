@@ -4,8 +4,8 @@
 // the preparation an earlier Accept, Skip or Retry began, with the workspace's commands and the target as
 // they are by then; a preparation that had begun goes on at the evidence
 // check or at the last review, with no test run and no text turn again; a Retry cut after a write before
-// its state change leaves the stop, and the next one goes on; a refused one changes no file; a pinned run
-// keeps the classic Retry. The dashboard's screenshots and the last review alone
+// its state change leaves the stop, and the next one goes on; a refused one changes no file. The
+// dashboard's screenshots and the last review alone
 // are test/last-review-flow.test.ts's, the guard's stops test/guard-flow.test.ts's.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -21,8 +21,10 @@ import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-chec
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { killGroup } from './support/children.js';
 import { mrTurn } from './support/handoff.js';
-import { call, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewScript, runCli, runnerPids, script, serve, type Served, stop, temp } from './support/harness.js';
+import { call, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewScript, runCli, runnerPids, script, serve, type Served, stop, STUCK, STUCK_SKIP, temp, unstick, wholeFlow } from './support/harness.js';
 import { count, jobDir, until } from './support/pause.js';
+
+wholeFlow();
 
 const T = 'T-1';
 const TIMEOUT = { timeout: 120_000 };
@@ -48,8 +50,6 @@ interface Options {
   merged?: boolean;
   // The workspace has a last_review_skill.
   lastReview?: boolean;
-  // A recorded workflow claim (the production selector), which a workflow's hooks need.
-  recorded?: boolean;
   // More environment of every sf process.
   extra?: Record<string, string>;
   turns?: unknown[];
@@ -70,15 +70,9 @@ async function setWorkspace(w: Pick<World, 'env' | 'repo'>, options: Pick<Option
 
 // The job T-1 on the workflow engine, started.
 async function started(name: string, options: Options): Promise<World> {
-  const env = await newEnv(name, { SF_REVIEW: 'on', ...(options.recorded === true ? {} : { SF_TEST_ENGINE: 'workflow' }), ...options.extra });
+  const env = await newEnv(name, { SF_REVIEW: 'on', ...options.extra });
   const repo = await newRepo(env, `${name}-repo`, true);
   await setWorkspace({ env, repo }, options);
-  if (options.recorded === true) {
-    const engines = join(env.state, 'workspace-engines');
-    await mkdir(engines, { recursive: true, mode: 0o700 });
-    const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-    await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
-  }
   await putTask(env, repo, T, 'Prepared');
   await script(env, options.turns ?? [change(1), mrTurn(T)]);
   await reviewScript(env, options.reviews ?? [CLEAN]);
@@ -254,11 +248,16 @@ describe('Retry goes on from the step that failed', PARALLEL, () => {
     }
   });
 
-  test('a Retry at tests_unavailable whose fetch fails ends with that error; a second Retry goes on in the same preparation and runs the tests once, fresh', TIMEOUT, async () => {
-    const w = await started('prep-retry-unavailable', { command: 'exit 127' });
+  test('a Retry at tests_unavailable whose fetch fails ends with that error; a second Retry goes on in the same preparation and runs the tests once, fresh', { ...TIMEOUT, skip: STUCK_SKIP }, async () => {
+    // Its run on the merge cannot remove the merge's worktree.
+    const w = await started('prep-retry-unavailable', { command: STUCK, merged: true, reviews: [{ ...CLEAN, startFile: 'review-started', waitFile: 'review' }] });
     try {
+      await until('the review', async () => (await count(w.env, 'fake-review')) === 1, 60_000);
+      pushed(w, 'MOVED.md');
+      await writeFile(join(w.env.home, 'review'), '');
       await waits(w, 'tests_unavailable');
-      await setWorkspace(w, {});
+      unstick(w.env);
+      await setWorkspace(w, { merged: true });
       const runs = await testRuns(w);
       originGone(w);
       const failed = await runCli(w.env, ['retry', 'app', T]);
@@ -272,6 +271,7 @@ describe('Retry goes on from the step that failed', PARALLEL, () => {
       assert.equal((await checkpointOf(w)).results.mr_prep?.attempt, before.checkpoint.position.attempt, 'the same preparation');
       assert.deepEqual(await ran(w), { tests: runs + 1, reviews: 1, texts: 1 });
     } finally {
+      unstick(w.env);
       await stop(w.served);
     }
   });
@@ -279,7 +279,7 @@ describe('Retry goes on from the step that failed', PARALLEL, () => {
   for (const floor of ['met', 'unmet'] as const) {
     test(`mr_failed at the evidence check (the tests' output file is not readable): Retry runs the check and no text turn; the floor ${floor === 'met' ? 'met, the job is ready' : 'unmet, it stops before the commit'}`, TIMEOUT, async () => {
       const go = join(temp, `prep-retry-evidence-${floor}-go`);
-      const w = await started(`prep-retry-evidence-${floor}`, { recorded: true, beforeStart: ({ env }) => heldEvidence(env, go) });
+      const w = await started(`prep-retry-evidence-${floor}`, { beforeStart:({ env }) => heldEvidence(env, go) });
       const output = join(jobDir(w.env, T), 'tests-1.json');
       try {
         await pausedAtEvidence(w, go, () => chmod(output, 0o000));
@@ -304,7 +304,7 @@ describe('Retry goes on from the step that failed', PARALLEL, () => {
     const comment = { path: 'README.md', line: 1, text: 'Say which reader.', kind: 'question' };
     const triage = '  decisions:\n    comments: {category_handler: last_review_comments, mode: human, rule_version: v1, actions: {select_comments: select_comments, dismiss_comments: dismiss_comments}}';
     const w = await started('prep-retry-triage', {
-      recorded: true, lastReview: true, reviews: [CLEAN, lastReview('One.', [comment]), lastReview('Two.', [comment])], beforeStart: ({ env }) => heldEvidence(env, go, triage),
+      lastReview: true, reviews: [CLEAN, lastReview('One.', [comment]), lastReview('Two.', [comment])], beforeStart: ({ env }) => heldEvidence(env, go, triage),
     });
     try {
       await pausedAtEvidence(w, go, async () => {
@@ -704,7 +704,7 @@ describe('the workspace\'s commands changed between Clean\'s refusal and the Ret
     test(`a Retry at the quality floor whose fetch failed, given again: ${what}`, TIMEOUT, async () => {
       const go = join(temp, `prep-retry-output-${name}-go`);
       const e2e = 'echo every spec passed';
-      const w = await started(`prep-retry-output-${name}`, { recorded: true, extra: CUTTING, e2e, turns: [change(1), mrTurn(T), mrTurn(T)], beforeStart: ({ env }) => heldEvidence(env, go) });
+      const w = await started(`prep-retry-output-${name}`, { extra: CUTTING, e2e, turns: [change(1), mrTurn(T), mrTurn(T)], beforeStart: ({ env }) => heldEvidence(env, go) });
       try {
         let output = '';
         await pausedAtEvidence(w, go, async () => {
@@ -845,7 +845,7 @@ const REFUSALS: Record<string, { because: RegExp; changeFiles(w: World, stopped:
   },
 };
 
-describe('Retry refused, or the classic one', PARALLEL, () => {
+describe('Retry refused', PARALLEL, () => {
   for (const [index, [when, { because, changeFiles }]] of Object.entries(REFUSALS).entries()) {
     test(`Retry is refused ${when}: the job's files stay byte for byte the same`, TIMEOUT, async () => {
       const w = await failedReview(`prep-retry-refused-${index}`);
@@ -864,20 +864,4 @@ describe('Retry refused, or the classic one', PARALLEL, () => {
       }
     });
   }
-
-  // The run the new route leaves alone: the classic Retry writes the MR text again.
-  test('a run pinned to classic before keeps the classic Retry: the whole preparation again, pinned', TIMEOUT, async () => {
-    const w = await started('prep-retry-classic-pinned', { lastReview: true, turns: [change(1), mrTurn(T), mrTurn(T)], reviews: [CLEAN, BROKE, BROKE, lastReview('Fine.')] });
-    try {
-      const stopped = await waits(w, 'last_review_failed');
-      await restarted(w, async () => {
-        await writeCheckpoint(w, { ...(await checkpointOf(w)), superseded: 'command' });
-        await w.jobs.write({ ...stopped, workflow_superseded: 'command' });
-      });
-      await after(w, 'retry');
-      assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded, await mrTexts(w)], ['command', 'command', 2]);
-    } finally {
-      await stop(w.served);
-    }
-  });
 });

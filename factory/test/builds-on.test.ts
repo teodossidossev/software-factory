@@ -5,13 +5,15 @@
 // stops with builds_on_not_ready while that ticket is being changed, and Retry goes on once it is
 // ready again; Approve is refused while that ticket is not merged; a start by hand is refused
 // while it has no prepared commit; once it is merged the job starts from origin/<base>; and once it
-// is merged, Merged — archive moves a part waiting for review onto origin/<base> (its test command
-// run again), a conflict of the move taking the conflict turn; a handed-over part is taken back
-// from the checkout, moved and handed over again, unless the checkout changed since the hand-over.
+// is merged, Merged — archive moves a part waiting for review onto origin/<base>, a conflict of the
+// move being the Fix `Conflict`; a handed-over part is taken back from the checkout, moved and handed
+// over again, unless the checkout changed since the hand-over.
+// The move is one more MR preparation of the job's own workflow: a new MR text turn, the tests asked
+// again (a pass on the same files taken over), no pin to the classic engine; its refusals leave the
+// part as it was.
 // With test_merged, where a part's tests run: on the change merged into the target once that ticket is
-// merged, on the workflow engine alone, and on the job's worktree otherwise.
-// On the workflow engine the move is one more MR preparation of the job's own workflow: a new MR text
-// turn, the tests asked again, no pin to the classic engine; its refusals leave the part as it was.
+// merged, and on the job's worktree otherwise.
+// Some tests give the review's verdict by hand (wholeFlow); the others script the review or the gate.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -27,13 +29,15 @@ import { writeTask } from '../src/task-file.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { checkpointIn, preload } from './support/design-proof.js';
-import { call, codexLog, codexScript, type Env, fakeBwrapBin, fakeCodex, git, newEnv, newRepo, processEnv, refused, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeBwrapBin, fakeCodex, git, newEnv, newRepo, processEnv, refused, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor, wholeFlow } from './support/harness.js';
 import { mrText, remoteTip, rev } from './support/handoff.js';
 import { count, eventsOf, exists, until } from './support/pause.js';
 
 const PART_ONE = 'T-1-part-one';
 const PART_TWO = 'T-2-part-two';
 const TIMEOUT = { timeout: 120_000 };
+
+wholeFlow();
 
 function partTask(ticket: string, title: string, extra: string): string {
   return `---\nticket: ${ticket}\ntitle: ${title}\nbase: main\n${extra}---\n\n# ${ticket}: ${title}\n\nChange the README.\n`;
@@ -154,13 +158,14 @@ test('a part starts from the prepared commit of the part it builds on with its P
     assert.equal(git(p.repo, 'diff', '--name-only', second, PART_TWO).trim(), 'README.md');
     assert.equal(git(p.repo, 'show', `${PART_TWO}:part1.txt`), 'part one, changed\n');
 
-    // Approve and sf mr create are refused while part one is not merged; nothing is pushed.
+    // Approve and sf mr create are refused while part one is not merged, with the very commit they would send; nothing is pushed.
+    const push = ['app', 'T-2', '--commit', job.prepared_commit!];
     const message = 'T-2 builds on T-1, which is not merged yet: submit T-1 first.';
-    assert.deepEqual(await refusedSocket(p.env, 'approve', ['app', 'T-2']), { code: 'builds_on_not_merged', message });
-    const approved = await runCli(p.env, ['approve', 'app', 'T-2']);
+    assert.deepEqual(await refusedSocket(p.env, 'approve', push), { code: 'builds_on_not_merged', message });
+    const approved = await runCli(p.env, ['approve', ...push]);
     assert.equal(approved.code, 1, approved.stdout + approved.stderr);
     assert.ok(approved.stderr.includes(message), approved.stderr);
-    const created = await runCli(p.env, ['mr', 'create', 'app', 'T-2']);
+    const created = await runCli(p.env, ['mr', 'create', ...push]);
     assert.equal(created.code, 1, created.stdout + created.stderr);
     assert.ok(created.stderr.includes(message), created.stderr);
     assert.equal((await p.jobs.read('app', 'T-2'))!.state, 'ready_for_human_review');
@@ -170,8 +175,8 @@ test('a part starts from the prepared commit of the part it builds on with its P
     // Part one is pushed and merged: Approve is refused until part two is moved.
     await setPartOne(p, 'pushed', second, { mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged' } });
     const notMoved = 'T-2 is still built on T-1, which is merged: the factory moves T-2 onto main first and tells you when it is ready to submit.';
-    assert.deepEqual(await refusedSocket(p.env, 'approve', ['app', 'T-2']), { code: 'builds_on_not_moved', message: notMoved });
-    const createdOnPart = await runCli(p.env, ['mr', 'create', 'app', 'T-2']);
+    assert.deepEqual(await refusedSocket(p.env, 'approve', push), { code: 'builds_on_not_moved', message: notMoved });
+    const createdOnPart = await runCli(p.env, ['mr', 'create', ...push]);
     assert.equal(createdOnPart.code, 1, createdOnPart.stdout + createdOnPart.stderr);
     assert.ok(createdOnPart.stderr.includes(notMoved), createdOnPart.stderr);
     assert.equal((await p.jobs.read('app', 'T-2'))!.state, 'ready_for_human_review');
@@ -286,10 +291,10 @@ async function stateChanges(p: Parts, ticket: string): Promise<string[]> {
   return lines.flatMap((event) => (event.state?.from === undefined ? [] : [`${event.state.from} → ${event.state.to}`]));
 }
 
-test('once the part it builds on is merged, Merged — archive moves a part waiting for review onto origin/<base>, runs the test command on it and gives it back', TIMEOUT, async () => {
+test('once the part it builds on is merged, and not before, Merged — archive moves a part waiting for review onto origin/<base>, takes over the pass of its tests on the same files and gives it back, and Approve pushes the moved commit', TIMEOUT, async () => {
   const p = await parts('builds-on-move');
   await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: 'test -f part1.txt' } } }, p.env.config);
-  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } }]);
+  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, TEXT_TURN, TEXT_TURN]);
   const served = await serve(p.env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
@@ -308,9 +313,8 @@ test('once the part it builds on is merged, Merged — archive moves a part wait
     // T-1 is squash-merged on origin and pushed by its job; the user says it is merged.
     const merged = await squashOnOrigin(p, { 'part1.txt': 'part one\n' });
     await setPartOne(p, 'pushed', p.first);
-    const done = await runCli(p.env, ['handed-done', 'app', 'T-1', '--merged']);
-    assert.equal(done.code, 0, done.stdout + done.stderr);
-    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+    await sayMerged(p);
+    assert.equal((await movedOnto(p, merged)).state, 'ready_for_human_review');
 
     // Its one commit on origin/main, its own file alone changed; nothing pushed.
     assert.equal(rev(p.repo, `${PART_TWO}~1`), merged);
@@ -318,17 +322,15 @@ test('once the part it builds on is merged, Merged — archive moves a part wait
     const job = (await p.jobs.read('app', 'T-2'))!;
     assert.deepEqual([job.base_commit, job.target_commit, job.builds_on_commit, job.prepared_commit], [merged, merged, null, rev(p.repo, PART_TWO)]);
     const events = (await readFile(p.jobs.eventsPath('app', 'T-2'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type?: string });
-    assert.equal(events.filter((event) => event.type === 'tests_started').length, 2);
-    // The moved worktree is not the iteration's commit_tree (against the old base): its tree is
-    // not known, so the pass before the move is not taken over and the record names no tree.
-    assert.deepEqual(events.filter((event) => event.type === 'tests_reused'), []);
-    const record = JSON.parse(await readFile(join(p.jobs.dir('app', 'T-2'), 'tests-1.json'), 'utf8')) as Record<string, unknown>;
-    assert.deepEqual([record.outcome, Object.hasOwn(record, 'tree'), Object.hasOwn(record, 'reused')], ['passed', false, false]);
+    // Asked again before the move's commit, on the tree the iteration passed on: that pass is taken over, and the record names both.
+    assert.deepEqual(['tests_started', 'tests_reused'].map((type) => events.filter((event) => event.type === type).length), [1, 1]);
+    const record = (await p.jobs.readTests('app', 'T-2', 1))!;
+    assert.deepEqual([record.outcome, record.tree, record.reused?.iteration], ['passed', (await p.jobs.readMeta('app', 'T-2', 1)).commit_tree, 1]);
     assert.deepEqual((await stateChanges(p, 'T-2')).slice(-2), ['ready_for_human_review → preparing_mr', 'preparing_mr → ready_for_human_review']);
     assert.equal(remoteTip(p.origin, PART_TWO), undefined);
 
     // Moved onto its base: Approve pushes the moved tip.
-    const approved = await runCli(p.env, ['approve', 'app', 'T-2']);
+    const approved = await runCli(p.env, ['approve', 'app', 'T-2', '--commit', job.prepared_commit!]);
     assert.equal(approved.code, 0, approved.stdout + approved.stderr);
     assert.equal(remoteTip(p.origin, PART_TWO), rev(p.repo, PART_TWO));
   } finally {
@@ -409,6 +411,7 @@ test('a part on the workflow engine, with test_merged and part one squash-merged
     const job = (await p.jobs.read('app', 'T-2'))!;
     assert.deepEqual([job.builds_on_commit, job.target_commit, job.workflow_superseded], [null, target, undefined]);
     assert.deepEqual(await mergesOf(p), [{ ref: 'origin/main', commit: target, outcome: 'merged' }]);
+    assert.equal(await testsStarted(p), 1);
     const tree = rev(p.repo, `${PART_TWO}^{tree}`);
     const record = (await p.jobs.readTests('app', 'T-2', 1))!;
     assert.deepEqual([record.outcome, record.merged_into, record.tree], ['passed', { ref: 'origin/main', commit: target, base: p.first }, tree]);
@@ -753,41 +756,10 @@ test('a handed-over part on the workflow engine: a move asked of it there is ref
   });
 });
 
-test('MERGED-8: with test_merged, a part whose part one was merged before its MR preparation runs its tests on its worktree: no tests_merge event, a record without merged_into', TIMEOUT, async () => {
-  const p = await parts('builds-on-merged');
-  await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: 'test -f part1.txt', test_merged: true } } }, p.env.config);
-  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } }]);
-  const served = await serve(p.env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
-    await waitFor(served, 'T-2', 'awaiting_review', 1);
-    assert.equal((await p.jobs.read('app', 'T-2'))!.base_commit, p.first);
-    // T-1 is squash-merged on origin, pushed by its job with its merge request merged.
-    const merged = await squashOnOrigin(p, { 'part1.txt': 'part one\n' });
-    await setPartOne(p, 'pushed', p.first, { mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged' } });
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' });
-    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
-    const job = (await p.jobs.read('app', 'T-2'))!;
-    assert.equal(job.builds_on_commit, null);
-    assert.equal(job.target_commit, merged);
-    // The base it had at the run (the rebase then moves base_commit to the target).
-    assert.notEqual(job.target_commit, p.first);
-    const events = (await readFile(p.jobs.eventsPath('app', 'T-2'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type?: string });
-    assert.deepEqual(events.filter((event) => event.type === 'tests_merge'), []);
-    assert.equal(events.filter((event) => event.type === 'tests_started').length, 1);
-    const record = JSON.parse(await readFile(join(p.jobs.dir('app', 'T-2'), 'tests-1.json'), 'utf8')) as Record<string, unknown>;
-    assert.equal(record.outcome, 'passed');
-    assert.equal(Object.hasOwn(record, 'merged_into'), false);
-  } finally {
-    await stop(served);
-  }
-});
-
-test('a conflict while moving takes the conflict turn', TIMEOUT, async () => {
+test('a conflict while moving is the Fix Conflict, which names the file, and its resolution waits for a review of its own', TIMEOUT, async () => {
   const p = await parts('builds-on-move-conflict');
   await script(p.env, [
-    { write: { 'README.md': 'hello part two\n' } },
-    { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } },
+    { write: { 'README.md': 'hello part two\n' } }, TEXT_TURN, TEXT_TURN,
     { write: { 'README.md': 'hello main and part two\n' }, text: '# Report: T-2, conflict resolution\n\n## Done\nREADME.md: kept both changes.' },
   ]);
   const served = await serve(p.env);
@@ -803,8 +775,8 @@ test('a conflict while moving takes the conflict turn', TIMEOUT, async () => {
     assert.equal(done.code, 0, done.stdout + done.stderr);
     await waitFor(served, 'T-2', 'awaiting_review', 2);
 
-    const { report } = await p.jobs.readIteration('app', 'T-2', 2);
-    assert.ok(report.includes(`The rebase onto origin/main (${merged}) had conflicts in README.md, resolved by the Implementer.`), report);
+    const fix = (await readFile(join(p.repo, '.software-factory', 'T-2.md'), 'utf8')).split('## Fix 1: Conflict\n')[1]!;
+    assert.ok(fix.includes(`Your worktree now stands on origin/main (${merged.slice(0, 12)}) with your change merged in, uncommitted. Git says:\n\n- CONFLICT (content): Merge conflict in README.md\n\n`), fix);
     const job = (await p.jobs.read('app', 'T-2'))!;
     assert.deepEqual([job.base_commit, job.builds_on_commit, job.prepared_commit], [merged, null, null]);
     assert.doesNotMatch(await readFile(join(job.worktree!, 'README.md'), 'utf8'), /^(<<<<<<< |=======$|>>>>>>> )/m);
@@ -818,7 +790,7 @@ test('a conflict while moving takes the conflict turn', TIMEOUT, async () => {
 // squash-merged on origin (in a clone: the checkout holds T-2) and pushed by its job. Returns the
 // merge commit.
 async function handedOverPart(p: Parts, served: Served): Promise<string> {
-  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } }]);
+  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, TEXT_TURN, TEXT_TURN]);
   await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
   await waitFor(served, 'T-2', 'awaiting_review', 1);
   await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' });
@@ -835,17 +807,16 @@ test('a handed-over part is taken back, moved onto origin/<base> and handed over
   try {
     const merged = await handedOverPart(p, served);
     assert.equal((await p.jobs.read('app', 'T-2'))!.builds_on_commit, p.first);
-
-    const done = await runCli(p.env, ['handed-done', 'app', 'T-1', '--merged']);
-    assert.equal(done.code, 0, done.stdout + done.stderr);
-
+    await sayMerged(p);
+    await until('the second hand-over', async () => (await stateChanges(p, 'T-2')).filter((change) => change === 'preparing_mr → handed_over').length === 2, 60_000);
     const job = (await p.jobs.read('app', 'T-2'))!;
     assert.deepEqual([job.state, job.builds_on_commit, job.handover?.base], ['handed_over', null, merged]);
     assert.equal(git(p.repo, 'rev-parse', 'origin/main').trim(), merged);
     assert.equal(rev(p.repo, 'HEAD'), merged);
     assert.equal(git(p.repo, 'branch', '--show-current').trim(), PART_TWO);
     assert.match(git(p.repo, 'status', '--porcelain'), /README\.md/);
-    assert.deepEqual((await stateChanges(p, 'T-2')).slice(-2), ['handed_over → preparing_mr', 'preparing_mr → handed_over']);
+    // Taken back first, then one more MR preparation of the job's own.
+    assert.deepEqual((await stateChanges(p, 'T-2')).slice(-3), ['handed_over → ready_for_human_review', 'ready_for_human_review → preparing_mr', 'preparing_mr → handed_over']);
     assert.equal(remoteTip(p.origin, PART_TWO), undefined);
   } finally {
     await stop(served);

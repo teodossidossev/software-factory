@@ -1312,51 +1312,6 @@ const mrText = (header: string): string => [
   '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
 ].join('\n');
 
-test('sf settle fix reopens a risk the arbiter accepted at ready_for_human_review: the entry user_fix, its Fix runs at once, both settlements in the History; any other settlement there is refused', async () => {
-  const env = await newEnv('arbiter-reopen', { SF_REVIEW: 'on' });
-  const repo = await newRepo(env, 'arbiter-reopen-repo', false);
-  await putTask(env, repo, 'A-1', 'Greet the reader');
-  await script(env, [
-    { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
-    { write: { '.software-factory/A-1.mr.md': mrText('feat(A-1): Greet the reader') }, text: 'prepared' },
-    { write: { 'README.md': 'hello reader\n' }, text: '| R1 | fixed | The reader now. |' },
-    { write: { '.software-factory/A-1.mr.md': mrText('feat(A-1): Greet the reader') }, text: 'prepared again' },
-  ]);
-  const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
-  await reviewScript(env, [{ output: CLEAN }, { output: CLEAN }]);
-  const served = await serve(env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'A-1' });
-    await waitFor(served, 'A-1', 'ready_for_human_review', 1);
-    // A risk the arbiter accepted (as its notice's finishing writes it), and one the user accepted.
-    const jobs = new JobStore(env.state);
-    const by = { decision: 'accept' as const, note: 'Accepted over review_churn in iteration 1.', at: STARTED };
-    await jobs.writeLedger('app', 'A-1', [
-      ledgerEntry('R1', 'accepted_risk', 'major', { path: 'README.md', problem: 'It greets the world.', settled: { ...by, by: 'arbiter', reason: 'Only a rare edge.', resolution: 'f'.repeat(64) } }),
-      ledgerEntry('R2', 'accepted_risk', 'major', { settled: by }),
-    ]);
-    await jobs.appendEvent('app', 'A-1', { ts: STARTED, iteration: 1, type: 'workflow_arbitration', resolution_id: 'f'.repeat(64), request_id: 'e'.repeat(64), category: 'cap_reached', action: 'accept', waived_ids: ['R1'], reason: 'Only a rare edge.' });
-    const refused = await runCli(env, ['settle', 'app', 'A-1', 'R2', 'fix']);
-    assert.notEqual(refused.code, 0);
-    assert.match(refused.stderr + refused.stdout, /R2 is no risk the arbiter accepted/);
-    assert.notEqual((await runCli(env, ['settle', 'app', 'A-1', 'R1', 'accept'])).code, 0);
-    const settled = await runCli(env, ['settle', 'app', 'A-1', 'R1', 'fix', 'Greet', 'the', 'reader.']);
-    assert.equal(settled.code, 0, settled.stderr);
-    await waitFor(served, 'A-1', 'ready_for_human_review', 2);
-    const task = await readFile(join(repo, '.software-factory', 'A-1.md'), 'utf8');
-    // R1 was asked in this iteration's Fix already (asked 1): the reopened entry is carried all the same.
-    assert.match(task, /## Fix 1\n\nReview by the user: The user reopened R1, a risk the arbiter accepted, to fix\.\n\n1\. \[R1, major\] `README\.md`: It greets the world\..* The user decided: fix\. Greet the reader\./);
-    const ledger = await jobs.readLedger('app', 'A-1');
-    assert.deepEqual(ledger.map((each) => [each.id, each.status]), [['R1', 'fixed'], ['R2', 'accepted_risk']]);
-    // The History keeps the arbiter's Accept and the user's reopening.
-    const log = (await readFile(jobs.eventsPath('app', 'A-1'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
-    assert.deepEqual(log.filter((each) => each.type === 'workflow_arbitration').map((each) => each.waived_ids), [['R1']]);
-    assert.deepEqual(log.filter((each) => each.action === 'settle').map((each) => [each.id, each.decision]), [['R1', 'fix']]);
-  } finally {
-    await stop(served);
-  }
-});
-
 // A review's or a gate's verdict with these findings, each [path, more], and an Implementer turn that writes README.md.
 const found = (...items: Array<[string, Record<string, unknown>?]>) => ({
   output: { verdict: items.length === 0 ? 'clean' : 'fix', summary: 'Read.', items: items.map(([path, more]) => ({ path, problem: `${path} greets anyone.`, expected: 'Check the reader first.', severity: 'major', ...more })), accepted_sensitive: [] },
@@ -1417,7 +1372,7 @@ async function reopenedBy(current: Awaited<ReturnType<typeof acceptedOnWorkflow>
 const reopenedPrompt = (id: string, iteration: number): string =>
   `The user reopened ${id}, a risk the arbiter accepted, to fix.\n\nFix this finding, and answer it in the Report's \`## Fix ${iteration} items\` table, as for a Fix section:\n- [${id}, major] \`README.md\`: It greets the world.`;
 
-test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted at ready_for_human_review as a message: its turn has the finding with the note, the Report answers it and the job gets ready again; a risk the user accepted is refused', async () => {
+test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted at ready_for_human_review as a message: its turn has the finding with the note, the Report answers it and the job gets ready again; a fix of a risk the user accepted is refused, and so is any other settlement there', async () => {
   const current = await acceptedOnWorkflow('reopen-ready', 'A-1', 'R1', { turns: [turnOf('hello world'), drafted('A-1'), turnOf('hello reader', 'R1 | fixed | The reader now.'), drafted('A-1')], reviews: [found(), found()] });
   const { env, jobs, served } = current;
   try {
@@ -1426,6 +1381,9 @@ test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted 
     const refused = await runCli(env, ['settle', 'app', 'A-1', 'R2', 'fix']);
     assert.equal(refused.code, 1);
     assert.ok(refused.stderr.includes('R2 is no risk the arbiter accepted: sf settle needs needs_human; the job is ready_for_human_review.'), refused.stderr);
+    const accepting = await runCli(env, ['settle', 'app', 'A-1', 'R1', 'accept']);
+    assert.equal(accepting.code, 1);
+    assert.ok(accepting.stderr.includes('sf settle needs needs_human; the job is ready_for_human_review.'), accepting.stderr);
     const prompt = await reopenedBy(current, 'A-1', 'R1');
     assert.ok(prompt.startsWith(reopenedPrompt('R1', 1)), prompt);
     assert.match(prompt, /The user decided: fix\. Greet the reader\./);

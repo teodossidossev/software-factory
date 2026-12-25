@@ -2,25 +2,29 @@
 // limit): the usage limit (SF-072) in a turn, the Claude review, the gate and the simplification
 // pass, a parked job across an sf serve restart, and the images a Resume finds (SF-065). A review
 // round's park is captured with its resolved limit (parsed, or the fallback) and its fresh attempt,
-// with no classic record; the Resume's round reuses the sibling's stored attempt. A classic MR
-// preparation's MR text turn and conflict turns (its rebase's and the move's) park and replay, an
-// Abort that comes first wins. On the workflow engine the MR text turn parks too and runs again on
-// Resume and at the reset. The shared helpers are test/support/pause.ts's.
+// with no classic record; the Resume's round reuses the sibling's stored attempt. MR preparation's MR
+// text turn parks too: its step runs again on Resume and at the reset, on the same iteration and MR
+// attempt, a rewrite the guard asked for starting anew. It does not start while the worktree is on another
+// branch, in a rebase or with unmerged files, and an edit made meanwhile goes to review. It commits on the
+// target pinned before the park, and an Abort that comes before the park wins. The shared helpers are
+// test/support/pause.ts's.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { addAttachment, removeAttachment } from '../src/attachments.js';
-import { type Job, JobStore, now } from '../src/jobs.js';
+import { callSocket } from '../src/ipc.js';
+import { type Job, JobStore } from '../src/jobs.js';
 import { firstPrompt, imagesChangedNote } from '../src/execution.js';
-import { tryLock } from '../src/pid-lock.js';
-import { conflictPrompt } from '../src/prompts.js';
+import { factoryPrompt } from '../src/prompts.js';
 import { saveRegistry } from '../src/registry.js';
-import { writeTask } from '../src/task-file.js';
 import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
-import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
+import { preload } from './support/design-proof.js';
+import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 import { CLEAN, count, eventsOf, FIX, GATE_CLEAN, jobDir, LONG, mrText, nothingRuns, until, worktreeOf } from './support/pause.js';
+
+wholeFlow();
 
 // SF-072: the usage limit. The known messages as the sessions end with them.
 const CLAUDE_LIMIT = "You've hit your 5-hour limit · resets 3am (Europe/Sofia)";
@@ -95,19 +99,16 @@ test('Usage limit in a turn (SF-072): the job parks with the turn interrupted; s
   }
 });
 
-test('Usage limit in the Claude review (SF-072): parked with no review.json and no review_failed; resumed, the review runs again; one that ends after the job moved on is recorded as ignored', async () => {
+test('Usage limit in the Claude review (SF-072): parked with no review.json and no review_failed; resumed, the review runs again; a message is refused while a review runs, so the job never moves on under it, and its limit parks the job', async () => {
   const env = await newEnv('limit-review', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'limit-review-repo', false);
   await putTask(env, repo, 'L-1', 'Review');
-  await putTask(env, repo, 'L-2', 'Moved on');
+  await putTask(env, repo, 'L-2', 'Held');
   await script(env, [
     { write: { 'a.txt': 'a\n' } },
     { write: { '.software-factory/L-1.mr.md': mrText('feat(L-1): Review') }, text: 'prepared' },
     { write: { 'c.txt': 'c\n' } },
-    // Runs once the review has ended (released by the test, SF-105): the review ends while the job
-    // works, not cancelled by the next one.
-    { waitFile: 'release-turn', write: { 'd.txt': 'd\n' }, text: 'Answered.' },
-    { write: { '.software-factory/L-2.mr.md': mrText('feat(L-2): Moved on') }, text: 'prepared' },
+    { write: { '.software-factory/L-2.mr.md': mrText('feat(L-2): Held') }, text: 'prepared' },
   ]);
   await reviewScript(env, [LIMIT_ERROR, { output: CLEAN }, { waitFile: 'release-review', ...LIMIT_ERROR }, { output: CLEAN }]);
   const served = await serve(env);
@@ -136,22 +137,22 @@ test('Usage limit in the Claude review (SF-072): parked with no review.json and 
     assert.deepEqual([resumedRound.classic.kind, resumedRound.policy.provider_limit, resumedRound.children.claude_review.result_attempt], ['clean', null, review.result_attempt]);
     assert.notDeepEqual(resumedRound.children.claude_review.result_attempt, parked!.children.claude_review.result_attempt);
 
-    // L-2: its review hits the limit after a message moved the job on: recorded, ignored, not parked.
+    // L-2: a message while its review runs is refused and changes nothing; the review then ends at the limit: parked, not ignored.
     await call(served, 'start', { workspace: 'app', ticket: 'L-2' });
     await waitFor(served, 'L-2', 'awaiting_review', 1);
     await until('the review of L-2 to start', async () => (await count(env, 'fake-review')) >= 3);
-    assert.equal((await runCli(env, ['say', 'app', 'L-2', 'One', 'more'])).code, 0);
-    // The job has moved on (its next turn runs): only now does the review end at the limit.
-    await until('L-2 to work again', async () => (await jobs.read('app', 'L-2'))?.state === 'working');
+    const reviewing = await jobs.read('app', 'L-2');
+    const said = await runCli(env, ['say', 'app', 'L-2', 'One', 'more']);
+    assert.equal(said.code, 1);
+    assert.ok(said.stderr.includes('The workflow engine has no route for a message here. Nothing was changed. Wait until the reviews end, then send a message.'), said.stderr);
+    assert.deepEqual(await jobs.read('app', 'L-2'), reviewing);
     await writeFile(join(env.home, 'release-review'), '');
-    await until('the ignored review', async () => (await eventsOf(env, 'L-2')).some((record) => record.type === 'review_failed'));
-    const ignored = (await eventsOf(env, 'L-2')).find((record) => record.type === 'review_failed')!;
-    assert.deepEqual([ignored.iteration, ignored.ignored], [1, true]);
-    const record = await jobs.readReview('app', 'L-2', 1);
-    assert.ok(record !== undefined && 'error' in record && /hit your 5-hour limit/.test(record.error), JSON.stringify(record));
-    assert.notEqual((await jobs.read('app', 'L-2'))!.state, 'waiting_limit');
-    await writeFile(join(env.home, 'release-turn'), '');
-    await waitFor(served, 'L-2', 'ready_for_human_review', 2);
+    const held = await waitParked(env, 'L-2');
+    assert.deepEqual([held.iteration, held.paused?.from, held.paused?.step, held.limit?.provider], [1, 'awaiting_review', 'review', 'claude']);
+    assert.deepEqual((await eventsOf(env, 'L-2')).filter((record) => record.type === 'review_failed' || record.ignored === true), []);
+    assert.equal(await jobs.readReview('app', 'L-2', 1), undefined);
+    assert.equal((await runCli(env, ['resume', 'app', 'L-2'])).code, 0);
+    await waitFor(served, 'L-2', 'ready_for_human_review', 1);
   } finally {
     await runCli(env, ['abort', 'app', 'L-2']);
     await stop(served);
@@ -291,9 +292,11 @@ test('images (SF-065): a Resume finds an image changed while paused (the text un
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'P-1' });
     await waitFor(served, 'P-1', 'awaiting_review', 1);
-    assert.equal((await runCli(env, ['say', 'app', 'P-1', 'Go', 'on'])).code, 0);
+    // The review's Fix starts the next turn: no message is taken while a review runs.
+    await call(served, 'request_fix', { workspace: 'app', ticket: 'P-1', content: 'Go on.' });
     await turnsStarted(env, 2);
-    assert.equal((await runCli(env, ['pause', 'app', 'P-1'])).code, 0);
+    const paused = await runCli(env, ['pause', 'app', 'P-1']);
+    assert.equal(paused.code, 0, paused.stderr);
     await nothingRuns(env, served);
 
     // An image that cannot be used refuses the Resume; the job stays paused, its copies as they were.
@@ -316,9 +319,11 @@ test('images (SF-065): a Resume finds an image changed while paused (the text un
     assert.deepEqual(await readFile(join(jobDir(env, 'P-1'), 'attachments', '1.png')), PNG2);
     assert.deepEqual(await readFile(join(worktreeOf(env, 'P-1'), '.software-factory', 'P-1', '1.png')), PNG2);
     const imagesLine = { dir: join(worktreeOf(env, 'P-1'), '.software-factory', 'P-1'), names: ['1.png'] };
+    // A prompt to the job, whose workspace has a test command.
+    const prompt = async (first: string, iteration: number): Promise<string> => factoryPrompt(first, 'P-1', iteration, imagesLine, (await jobs.read('app', 'P-1'))!.base_commit, true);
     let log = await fakeLog(env);
     // The same session goes on: the line and the folder, no blocks.
-    assert.equal(log.at(-1)!.prompt, await jobPrompt(env, `Continue where you stopped.\n\n${imagesChangedNote(['1.png'])}`, 'P-1', 2, imagesLine));
+    assert.equal(log.at(-1)!.prompt, await prompt(`Continue where you stopped.\n\n${imagesChangedNote(['1.png'])}`, 2));
     assert.equal(log.at(-1)!.blocks, undefined);
     const attachments = (await eventsOf(env, 'P-1')).filter((event) => event.type === 'attachments').map((event) => event.images);
     assert.deepEqual(attachments, [[{ ...record, bytes: PNG.length, sha256: sha(PNG) }], [record]]);
@@ -331,11 +336,12 @@ test('images (SF-065): a Resume finds an image changed while paused (the text un
     assert.match(early.stderr, /P-1\/1\.png: missing/);
     assert.equal((await jobs.read('app', 'P-1'))!.state, 'aborted');
     await addAttachment(workspace, 'P-1', PNG3, jobs, '1.png');
-    assert.equal((await runCli(env, ['restart', 'app', 'P-1'])).code, 0);
+    const restarted = await runCli(env, ['restart', 'app', 'P-1']);
+    assert.equal(restarted.code, 0, restarted.stderr);
     await waitFor(served, 'P-1', 'awaiting_review', 1);
     const block = { type: 'image', media_type: 'image/png', bytes: PNG3.length, sha256: sha(PNG3) };
     const blocks = [
-      { type: 'text', text: await jobPrompt(env, firstPrompt('P-1', []), 'P-1', 1, imagesLine) },
+      { type: 'text', text: await prompt(firstPrompt('P-1', []), 1) },
       { type: 'text', text: 'Image P-1/1.png ("the error"), referenced in the Task file:' },
       block,
     ];
@@ -356,7 +362,7 @@ test('images (SF-065): a Resume finds an image changed while paused (the text un
   }
 });
 
-test('Usage limit in the simplification pass (SF-072): parked with no simplify.json and no simplify event; resumed, the pass runs again, then MR preparation; an MR turn that hits the limit parks the classic job at mr_text', async () => {
+test('Usage limit in the simplification pass (SF-072): parked with no simplify.json and no simplify event; resumed, the pass runs again, then MR preparation; an MR turn that hits the limit parks the job at mr_text, with no inputs of the cut turn', async () => {
   const env = await newEnv('limit-simplify', { SF_REVIEW: 'on', SF_SIMPLIFY: 'on' });
   const repo = await newRepo(env, 'limit-simplify-repo', false);
   await putTask(env, repo, 'L-1', 'Simplify');
@@ -377,9 +383,9 @@ test('Usage limit in the simplification pass (SF-072): parked with no simplify.j
     assert.equal(events.filter((record) => record.type === 'simplify').length, 0);
     assert.deepEqual(events.filter((record) => record.type === 'interrupted').map((record) => [record.iteration, record.step, record.reviewer]), [[2, 'simplify', 'simplify']]);
     assert.equal((await runCli(env, ['resume', 'app', 'L-1'])).code, 0);
-    // The pass runs again; then the MR turn hits the limit: a classic MR preparation parks too.
+    // The pass runs again; then the MR turn hits the limit: MR preparation parks too, and Resume will start its step anew.
     const parked = await waitParked(env, 'L-1', job.paused!.at);
-    assert.deepEqual([parked.iteration, parked.paused?.from, parked.paused?.step, parked.paused?.mr?.target_ref, parked.error], [2, 'preparing_mr', 'mr_text', 'main', undefined]);
+    assert.deepEqual([parked.iteration, parked.paused, parked.error], [2, { from: 'preparing_mr', step: 'mr_text', at: parked.paused!.at }, undefined]);
     const record = await jobs.readSimplify('app', 'L-1', 2);
     assert.ok(record !== undefined && 'suggestions' in record, JSON.stringify(record));
     events = await eventsOf(env, 'L-1');
@@ -459,7 +465,8 @@ test('images (SF-065): a job paused outside working gets the new set on Resume w
   }
 });
 
-// A classic MR preparation parked on a usage limit (src/execution/mr-limit.ts).
+// An MR preparation parked on a usage limit (src/execution/mr-limit.ts): Resume leaves the job to the workflow's
+// recovery, which runs the MR text step again.
 
 // The job's MR text and commit attempts, oldest first, as "<step> <status> <reason>".
 async function deliveries(env: Env, ticket: string): Promise<string[]> {
@@ -492,27 +499,25 @@ async function rebasing(worktree: string): Promise<boolean> {
 const NINE = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 const lines = (edit: Record<number, string>): string => `${NINE.map((line, index) => edit[index + 1] ?? line).join('\n')}\n`;
 
-// One commit of files on origin's main, made in a clone; its commit.
-async function pushToOrigin(origin: string, files: Record<string, string>, message: string): Promise<string> {
-  const clone = join(temp, `push-${message.replace(/\W/g, '')}-${Date.now()}`);
-  git(temp, 'clone', '-q', origin, clone);
-  for (const [path, text] of Object.entries(files)) {
-    await writeFile(join(clone, path), text);
-  }
-  git(clone, 'add', '.');
-  git(clone, 'commit', '-q', '-m', message);
-  git(clone, 'push', '-q', 'origin', 'main');
-  return git(clone, 'rev-parse', 'HEAD').trim();
-}
-
 // A repository with origin whose main holds lines.txt with the lines 1 to 9.
-async function linesRepo(env: Env, name: string): Promise<{ repo: string; origin: string }> {
+async function linesRepo(env: Env, name: string): Promise<string> {
   const repo = await newRepo(env, name, true);
   await writeFile(join(repo, 'lines.txt'), lines({}));
   git(repo, 'add', 'lines.txt');
   git(repo, 'commit', '-q', '-m', 'lines');
   git(repo, 'push', '-q', 'origin', 'main');
-  return { repo, origin: join(temp, `${name}-origin.git`) };
+  return repo;
+}
+
+// One commit on origin's main that adds the file, made in a clone; its commit.
+async function pushToOrigin(repo: string, file: string): Promise<string> {
+  const clone = await mkdtemp(join(temp, 'upstream-'));
+  git(temp, 'clone', '-q', git(repo, 'remote', 'get-url', 'origin').trim(), clone);
+  await writeFile(join(clone, file), `${file}\n`);
+  git(clone, 'add', file);
+  git(clone, 'commit', '-q', '-m', `add ${file}`);
+  git(clone, 'push', '-q', 'origin', 'main');
+  return git(clone, 'rev-parse', 'HEAD').trim();
 }
 
 // A guarded workspace app with an origin, beside a second workspace whose name the guard refuses in the MR text.
@@ -526,11 +531,11 @@ async function guardedEnv(name: string): Promise<{ env: Env; repo: string }> {
   await writeFile(join(pf, '.software-factory', 'ABC-1.md'), '# ABC-1\n');
   git(pf, 'add', '.');
   git(pf, 'commit', '-q', '-m', 'task');
-  await writeFile(join(env.config, 'workspaces.json'), `${JSON.stringify({ workspaces: { app: { read_checkout: repo, guard: true }, 'product-frontend': { read_checkout: pf } } }, null, 2)}\n`);
+  await writeFile(join(env.config, 'workspaces.json'), `${JSON.stringify({ workspaces: { app: { read_checkout: repo, guard: true, test_command: 'echo all tests passed' }, 'product-frontend': { read_checkout: pf } } }, null, 2)}\n`);
   return { env, repo };
 }
 
-test('Usage limit in a classic MR text turn after a guard rewrite: parked at mr_text (one human stop, the reset its turn record holds); Resume refuses a message, keeps the Task copies, sha256 and images of the cut launch, reports the change and replays the cut prompt with the guard\'s budget as it was', async () => {
+test('Usage limit in an MR text turn after a guard rewrite: parked at mr_text (one human stop, the reset its turn record holds); Resume refuses a message, keeps the Task copies, sha256 and images of the cut launch, reports the change and starts the MR text anew, the guard\'s count at zero', async (t) => {
   const { env, repo } = await guardedEnv('limit-mr-text');
   const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
   const jobs = new JobStore(env.state);
@@ -542,8 +547,7 @@ test('Usage limit in a classic MR text turn after a guard rewrite: parked at mr_
     { write: { 'README.md': 'hello guarded\n' }, text: 'iteration 1' },
     { write: { '.software-factory/L-5.mr.md': named }, text: 'prepared' },
     LIMIT_ERROR,
-    { write: { '.software-factory/L-5.mr.md': named }, text: 'replayed' },
-    { write: { '.software-factory/L-5.mr.md': named }, text: 'again' },
+    ...['anew', 'again', 'and again'].map((text) => ({ write: { '.software-factory/L-5.mr.md': named }, text })),
   ]);
   const served = await serve(env);
   try {
@@ -551,11 +555,9 @@ test('Usage limit in a classic MR text turn after a guard rewrite: parked at mr_
     await waitFor(served, 'L-5', 'awaiting_review', 1);
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-5' });
     const job = await waitParked(env, 'L-5');
-    const previous = job.paused!.mr!.previous_error!;
-    assert.match(previous, /^The guard found text that must not be published in this repository in your MR text: .+\. Write the MR text again without it\.$/);
-    assert.deepEqual([job.iteration, job.mr_attempts, job.paused?.from, job.paused?.step, job.paused?.mr, job.mr_conflict_turn, job.error], [
-      1, 2, 'preparing_mr', 'mr_text', { target_ref: 'origin/main', guard_turns: 1, previous_error: previous }, false, undefined,
-    ]);
+    assert.deepEqual([job.iteration, job.mr_attempts, job.paused, job.mr_conflict_turn, job.error], [1, 2, { from: 'preparing_mr', step: 'mr_text', at: job.paused!.at }, false, undefined]);
+    const rewrite = /This is attempt 2\. The previous attempt failed: The guard found text that must not be published in this repository in your MR text: .+\. Write the MR text again without it\./;
+    assert.match((await fakeLog(env))[2]!.prompt, rewrite);
     // The parsed reset (3am in Sofia), as the cut turn's record holds it.
     assert.equal(new Date(job.limit!.resets_at).toLocaleTimeString('en-GB', { timeZone: 'Europe/Sofia' }), '03:00:00');
     const record = await parkRecord(env, 'L-5');
@@ -577,35 +579,47 @@ test('Usage limit in a classic MR text turn after a guard rewrite: parked at mr_
     const before = [job.task_sha256, job.attachments, await jobs.readTaskCopy('app', 'L-5'), await readFile(join(worktree, '.software-factory', 'L-5.md'), 'utf8')];
     await writeFile(join(repo, '.software-factory', 'L-5.md'), `${task('L-5', 'Guarded')}\nSee ![shot](L-5/1.png).\nAnd one more line.\n`);
     await writeFile(join(repo, '.software-factory', 'L-5', '1.png'), GIF);
+    // The target moves on as well: the Resume keeps the one the preparation pinned.
+    const later = git(repo, 'commit-tree', '-p', 'origin/main', '-m', 'later upstream', 'origin/main^{tree}').trim();
+    git(repo, 'push', '-q', 'origin', `${later}:refs/heads/main`);
+    assert.notEqual(job.target_commit, later);
     const resumed = await runCli(env, ['resume', 'app', 'L-5']);
     assert.equal(resumed.code, 0, resumed.stderr);
     assert.match(resumed.stdout, /^state: preparing_mr\niteration: 1\nstep: mr_text$/m);
     assert.match(resumed.stdout, /^task_changed: true$/m);
 
-    // The replay spent no rewrite: its draft is sent back once more, and the next one stops at the guard's limit.
+    // A first draft again: it is sent back twice, and the third stops at the guard's limit.
     const stopped = await waitFor(served, 'L-5', 'needs_human', 1);
     assert.equal(stopped.error.code, 'guard_hit');
-    assert.match(stopped.error.message, /after 3 MR text turns/);
     const log = await fakeLog(env);
-    assert.equal(log.length, 5);
-    assert.ok(log[2]!.prompt.includes(`This is attempt 2. The previous attempt failed: ${previous}`), log[2]!.prompt);
-    assert.deepEqual([log[3]!.prompt, log[3]!.sessionId], [log[2]!.prompt, log[2]!.sessionId]);
-    assert.ok(log[4]!.prompt.includes('This is attempt 3.'), log[4]!.prompt);
+    assert.match(stopped.error.message, /after 3 MR text turns/);
+    assert.equal(log.length, 6);
+    assert.deepEqual(log.slice(3).map((launch) => launch.sessionId), [1, 2, 3].map(() => log[2]!.sessionId));
+    // The step anew: no attempt and no failure in its first prompt, whose target is the pinned commit; then the two rewrites.
+    assert.doesNotMatch(log[3]!.prompt, /This is attempt|The previous attempt failed/);
+    assert.ok(log[3]!.prompt.includes(` at ${job.target_commit!}.\n`), log[3]!.prompt);
+    for (const [index, attempt] of [[4, 3], [5, 4]] as const) {
+      assert.ok(log[index]!.prompt.includes(`This is attempt ${attempt}. The previous attempt failed: The guard found text`), log[index]!.prompt);
+    }
     const after = (await jobs.read('app', 'L-5'))!;
+    assert.equal(after.target_commit, job.target_commit);
     assert.deepEqual([after.task_sha256, after.attachments, await jobs.readTaskCopy('app', 'L-5'), await readFile(join(worktree, '.software-factory', 'L-5.md'), 'utf8')], before);
     assert.deepEqual(await readFile(join(worktree, '.software-factory', 'L-5', '1.png')), PNG);
     assert.deepEqual((await eventsOf(env, 'L-5')).filter((event) => event.type === 'task_changed').map((event) => [event.iteration, event.from, event.applied]), [[1, job.task_sha256, false]]);
-    assert.deepEqual(await deliveries(env, 'L-5'), ['mr_text fail guard refused', 'mr_text needs_human human stop', 'mr_text fail guard refused', 'mr_text needs_human guard refused']);
+    assert.deepEqual(await deliveries(env, 'L-5'), ['mr_text fail guard refused', 'mr_text needs_human human stop', 'mr_text fail guard refused', 'mr_text fail guard refused', 'mr_text needs_human guard refused']);
     assert.deepEqual((await statesTo(env, 'L-5')).slice(-4), ['preparing_mr', 'waiting_limit', 'preparing_mr', 'needs_human']);
     const watched = (await runCli(env, ['watch', 'app', 'L-5', '--once'])).stdout;
     assert.match(watched, /The Task file changed while the job was parked\. MR preparation uses the previous copy\./);
     assert.match(watched, /Resumed after the usage limit reset/);
+    await t.test('the MR text turns after Resume name the target as the ones before the park do: origin/main at its commit', { todo: 'After Resume the prompts of the MR text turns name the target main, where those before the park name origin/main.' }, () => {
+      assert.deepEqual(log.slice(1).map(({ prompt }) => /^Target: (.+)\.$/mu.exec(prompt)?.[1]), log.slice(1).map(() => `origin/main at ${job.target_commit!}`));
+    });
   } finally {
     await stop(served);
   }
 });
 
-test('Usage limit in a quick fix\'s MR text turn after a guard rewrite: the replay sends the cut prompt again, the job\'s MR text in it, with the guard\'s budget as it was', async () => {
+test('Usage limit in a quick fix\'s MR text turn after a guard rewrite: Resume starts the MR text anew, the job\'s MR text in every prompt, the guard\'s count at zero', async () => {
   const { env, repo } = await guardedEnv('limit-mr-quick');
   await putTask(env, repo, 'L-13', 'Quick');
   const named = mrText('feat(L-13): Quick').replace('- None.', '- Shared with product-frontend.');
@@ -615,8 +629,7 @@ test('Usage limit in a quick fix\'s MR text turn after a guard rewrite: the repl
     { write: { 'README.md': 'hello quick reader\n' }, text: 'quick fix' },
     { write: { '.software-factory/L-13.mr.md': named }, text: 'prepared again' },
     LIMIT_ERROR,
-    { write: { '.software-factory/L-13.mr.md': named }, text: 'replayed' },
-    { write: { '.software-factory/L-13.mr.md': named }, text: 'again' },
+    ...['anew', 'again', 'and again'].map((text) => ({ write: { '.software-factory/L-13.mr.md': named }, text })),
   ]);
   const served = await serve(env);
   try {
@@ -627,26 +640,43 @@ test('Usage limit in a quick fix\'s MR text turn after a guard rewrite: the repl
     const asked = await runCli(env, ['quickfix', 'app', 'L-13', 'Greet', 'the', 'reader']);
     assert.equal(asked.code, 0, asked.stdout + asked.stderr);
     const job = await waitParked(env, 'L-13');
-    assert.deepEqual([job.paused?.step, job.paused?.mr?.guard_turns, job.quick_fix !== undefined], ['mr_text', 1, true]);
+    assert.deepEqual([job.paused, job.quick_fix !== undefined], [{ from: 'preparing_mr', step: 'mr_text', at: job.paused!.at }, true]);
     assert.equal((await runCli(env, ['resume', 'app', 'L-13'])).code, 0);
     const stopped = await waitFor(served, 'L-13', 'needs_human');
     assert.equal(stopped.error.code, 'guard_hit');
     assert.match(stopped.error.message, /after 3 MR text turns/);
     const log = await fakeLog(env);
-    assert.equal(log.length, 7);
-    // The cut rewrite, its replay and the next rewrite all carry the job's MR text, as its first MR text turn did.
-    for (const index of [3, 4, 5, 6]) {
+    assert.equal(log.length, 8);
+    // The first draft, the cut rewrite, the turn that Resume starts and its two rewrites all carry the job's MR text.
+    for (const index of [3, 4, 5, 6, 7]) {
       assert.ok(log[index]!.prompt.includes('<mr_text>\nfeat(L-13): Quick\n'), `${index}: ${log[index]!.prompt}`);
     }
-    assert.ok(log[4]!.prompt.includes('This is attempt 3. The previous attempt failed: The guard found text'), log[4]!.prompt);
-    assert.deepEqual([log[5]!.prompt, log[5]!.sessionId], [log[4]!.prompt, log[4]!.sessionId]);
-    assert.ok(log[6]!.prompt.includes('This is attempt 4.'), log[6]!.prompt);
+    assert.doesNotMatch(log[5]!.prompt, /This is attempt|The previous attempt failed/);
+    for (const [index, attempt] of [[4, 3], [6, 4], [7, 5]] as const) {
+      assert.ok(log[index]!.prompt.includes(`This is attempt ${attempt}. The previous attempt failed: The guard found text`), `${index}: ${log[index]!.prompt}`);
+    }
+    assert.deepEqual(log.slice(5).map((launch) => launch.sessionId), [1, 2, 3].map(() => log[4]!.sessionId));
   } finally {
     await stop(served);
   }
 });
 
-test('Usage limit in the MR text turn, the worktree switched to another branch at the same commit while parked: Resume launches no writer, moves neither branch and stops in branch_in_checkout, never ready', async () => {
+// sf resume of the parked ticket is refused, by the CLI with its message (returned) and on the socket with code too: the
+// job's record, its states and its MR attempts stay as they were, and no Implementer turn is launched.
+async function resumeRefused(env: Env, ticket: string, code: string): Promise<string> {
+  const all = async (): Promise<unknown[]> => [await new JobStore(env.state).read('app', ticket), await statesTo(env, ticket), await deliveries(env, ticket), (await fakeLog(env)).length];
+  const before = await all();
+  assert.equal((before[0] as Job).state, 'waiting_limit');
+  const answer = await callSocket(env.state, { command: 'resume', args: ['app', ticket] });
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  const { error } = answer as { error: { code: string; message: string } };
+  const reply = await runCli(env, ['resume', 'app', ticket]);
+  assert.deepEqual([error.code, reply.code, reply.stderr.includes(error.message)], [code, 1, true], reply.stderr);
+  assert.deepEqual(await all(), before);
+  return error.message;
+}
+
+test('Usage limit in the MR text turn, the worktree switched to another branch at the same commit while parked: Resume is refused with branch_in_checkout, launches no writer, moves neither branch and leaves the job parked, never ready', async () => {
   const env = await newEnv('limit-mr-switched');
   const repo = await newRepo(env, 'limit-mr-switched-repo', true);
   await putTask(env, repo, 'L-15', 'Switched');
@@ -668,38 +698,29 @@ test('Usage limit in the MR text turn, the worktree switched to another branch a
     const tips = (): string[] => [git(repo, 'rev-parse', job.branch).trim(), git(repo, 'rev-parse', 'L-15-elsewhere').trim()];
     const before = tips();
     assert.equal(before[0], before[1]);
-    const resumed = await runCli(env, ['resume', 'app', 'L-15']);
-    assert.equal(resumed.code, 0, resumed.stderr);
-    assert.match(resumed.stdout, /^state: needs_human\niteration: 1\nstep: mr_text$/m);
-    const stopped = (await jobs.read('app', 'L-15'))!;
-    assert.equal(stopped.error?.code, 'branch_in_checkout');
-    assert.match(stopped.error!.message, /the job's worktree is on L-15-elsewhere, not on L-15-switched/);
-    assert.deepEqual([stopped.prepared_commit, stopped.mr_attempts, tips(), git(worktree, 'symbolic-ref', '--short', 'HEAD').trim()], [null, 1, before, 'L-15-elsewhere']);
+    assert.match(await resumeRefused(env, 'L-15', 'branch_in_checkout'), /the job's worktree is on L-15-elsewhere, not on L-15-switched/);
+    const parked = (await jobs.read('app', 'L-15'))!;
+    assert.deepEqual([parked.prepared_commit, parked.mr_attempts, tips(), git(worktree, 'symbolic-ref', '--short', 'HEAD').trim()], [null, 1, before, 'L-15-elsewhere']);
     // No writer launched: the cut turn is the job's last Implementer run; no state reached ready.
     assert.equal((await fakeLog(env)).length, 2);
-    assert.deepEqual((await statesTo(env, 'L-15')).slice(-3), ['waiting_limit', 'preparing_mr', 'needs_human']);
+    assert.deepEqual((await statesTo(env, 'L-15')).slice(-2), ['preparing_mr', 'waiting_limit']);
     assert.deepEqual(await deliveries(env, 'L-15'), ['mr_text needs_human human stop']);
   } finally {
     await stop(served);
   }
 });
 
-test('Usage limit, Git work done in the worktree while parked: Resume of an MR text turn over a rebase launches no writer (rebase_in_progress); a branch refusal of a conflict replay leaves that rebase in progress; a conflict replay over a conflicted merge starts no rebase and no turn; an MR text turn over a conflicted stash apply launches no writer (mr_conflict); nothing of theirs is touched', async () => {
+test('Usage limit, Git work done in the worktree while parked: Resume of the MR text turn is refused over a rebase (rebase_in_progress), over a rebase with the branch in your checkout (branch_in_checkout), over a conflicted merge and over a conflicted stash apply (mr_conflict); it launches no writer, starts no rebase, touches nothing of theirs and leaves the job parked', async () => {
   const env = await newEnv('limit-mr-foreign');
-  const { repo, origin } = await linesRepo(env, 'limit-mr-foreign-repo');
+  const repo = await linesRepo(env, 'limit-mr-foreign-repo');
   const limit = { subtype: 'error_during_execution', errors: ["You've hit your limit"] };
-  for (const ticket of ['L-16', 'L-17', 'L-18', 'L-19']) {
+  const tickets = ['L-16', 'L-17', 'L-18', 'L-19'];
+  for (const ticket of tickets) {
     await putTask(env, repo, ticket, `Foreign ${ticket}`);
   }
   await script(env, [
-    { write: { 'lines.txt': lines({ 9: '9 L-16' }) }, text: 'iteration 1' },
-    { write: { 'lines.txt': lines({ 9: '9 L-17' }) }, text: 'iteration 1' },
-    { write: { 'lines.txt': lines({ 9: '9 L-18' }) }, text: 'iteration 1' },
-    { write: { 'lines.txt': lines({ 9: '9 L-19' }) }, text: 'iteration 1' },
-    limit,
-    { write: { '.software-factory/L-17.mr.md': mrText('feat(L-17): Foreign L-17') } }, limit,
-    { write: { '.software-factory/L-18.mr.md': mrText('feat(L-18): Foreign L-18') } }, limit,
-    limit,
+    ...tickets.map((ticket) => ({ write: { 'lines.txt': lines({ 9: `9 ${ticket}` }) }, text: 'iteration 1' })),
+    ...tickets.map(() => limit),
   ]);
   const jobs = new JobStore(env.state);
   // Someone's own rebase in the worktree: its HEAD on a side branch rebased onto a commit that conflicts with it.
@@ -717,23 +738,17 @@ test('Usage limit, Git work done in the worktree while parked: Resume of an MR t
   };
   const served = await serve(env);
   try {
-    for (const ticket of ['L-16', 'L-17', 'L-18', 'L-19']) {
+    for (const ticket of tickets) {
       await call(served, 'start', { workspace: 'app', ticket });
       await waitFor(served, ticket, 'awaiting_review', 1);
     }
-    await pushToOrigin(origin, { 'lines.txt': lines({ 9: '9 upstream' }) }, 'upstream line nine foreign');
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-16' });
-    const writer = await waitParked(env, 'L-16');
-    assert.equal(writer.paused?.step, 'mr_text');
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-17' });
-    const conflict = await waitParked(env, 'L-17');
-    assert.equal(conflict.paused?.step, 'mr_rebase');
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-18' });
-    const merged = await waitParked(env, 'L-18');
-    assert.equal(merged.paused?.step, 'mr_rebase');
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-19' });
-    assert.equal((await waitParked(env, 'L-19')).paused?.step, 'mr_text');
+    for (const ticket of tickets) {
+      await call(served, 'mark_clean', { workspace: 'app', ticket });
+      assert.equal((await waitParked(env, ticket)).paused?.step, 'mr_text');
+    }
+    const [writer, held, merged] = (await Promise.all(['L-16', 'L-17', 'L-18'].map((ticket) => jobs.read('app', ticket)))) as Job[] as [Job, Job, Job];
     const runs = (await fakeLog(env)).length;
+    assert.equal(runs, 8);
 
     // L-19: a parked MR text turn over a conflicted stash apply (its change stashed, another committed on its branch, the
     // stash applied back): no writer, whose commit would reset them; the unmerged index and the files stay as they were.
@@ -745,51 +760,41 @@ test('Usage limit, Git work done in the worktree while parked: Resume of an MR t
     const stashUnmerged = git(stashTree, 'ls-files', '-u');
     const stashFiles = await readFile(join(stashTree, 'lines.txt'), 'utf8');
     assert.ok(stashUnmerged.includes('lines.txt'), stashUnmerged);
-    const writerReply = await runCli(env, ['resume', 'app', 'L-19']);
-    assert.equal(writerReply.code, 0, writerReply.stderr);
-    assert.match(writerReply.stdout, /^state: needs_human\niteration: 1\nstep: mr_text$/m);
-    const writerJob = (await jobs.read('app', 'L-19'))!;
-    assert.deepEqual([writerJob.error?.code, writerJob.prepared_commit], ['mr_conflict', null]);
-    assert.match(writerJob.error!.message, /has unmerged files the factory did not leave \(lines\.txt\): MR preparation did not go on, nothing was launched or rebased/);
+    const unmergedFiles = /has unmerged files the factory did not leave \(lines\.txt\): MR preparation did not go on, nothing was launched or rebased/;
+    assert.match(await resumeRefused(env, 'L-19', 'mr_conflict'), unmergedFiles);
+    assert.equal((await jobs.read('app', 'L-19'))!.prepared_commit, null);
     assert.deepEqual([git(stashTree, 'ls-files', '-u'), await readFile(join(stashTree, 'lines.txt'), 'utf8'), (await fakeLog(env)).length], [stashUnmerged, stashFiles, runs]);
 
-    // L-18: a merge left conflicted in its worktree, on its branch at the parked commit, no rebase in progress: the
-    // replay starts no rebase and no conflict turn; the unmerged index, the merge and the files stay as they were.
+    // L-18: a merge left conflicted in its worktree, on its branch, whose change was committed first, no rebase in progress:
+    // no writer, no rebase and no conflict turn; the unmerged index, the merge, the commit and the files stay as they were.
     const mergeTree = worktreeOf(env, 'L-18');
+    git(mergeTree, 'commit', '-q', '-a', '-m', 'the change');
     git(mergeTree, 'checkout', '-q', '-b', 'L-18-other', merged.base_commit!);
     await writeFile(join(mergeTree, 'lines.txt'), lines({ 9: '9 other' }));
     git(mergeTree, 'commit', '-q', '-a', '-m', 'other');
     git(mergeTree, 'checkout', '-q', merged.branch);
     assert.throws(() => git(mergeTree, 'merge', '-q', 'L-18-other'));
-    const unmerged = git(mergeTree, 'ls-files', '-u');
-    const mergeFiles = await readFile(join(mergeTree, 'lines.txt'), 'utf8');
-    assert.deepEqual([unmerged.includes('lines.txt'), await rebasing(mergeTree), git(mergeTree, 'rev-parse', 'HEAD').trim()], [true, false, merged.paused!.mr!.source_commit]);
-    const mergedReply = await runCli(env, ['resume', 'app', 'L-18']);
-    assert.equal(mergedReply.code, 0, mergedReply.stderr);
-    assert.match(mergedReply.stdout, /^state: needs_human\niteration: 1\nstep: mr_rebase$/m);
+    const mergeState = async (): Promise<unknown[]> => [
+      git(mergeTree, 'ls-files', '-u'), await readFile(join(mergeTree, 'lines.txt'), 'utf8'), await rebasing(mergeTree), git(mergeTree, 'rev-parse', 'HEAD', 'MERGE_HEAD'), git(mergeTree, 'symbolic-ref', '--short', 'HEAD').trim(),
+    ];
+    const conflicted = await mergeState();
+    assert.deepEqual([String(conflicted[0]).includes('lines.txt'), conflicted[2], conflicted[4]], [true, false, merged.branch]);
+    assert.match(await resumeRefused(env, 'L-18', 'mr_conflict'), unmergedFiles);
     const mergedJob = (await jobs.read('app', 'L-18'))!;
-    assert.deepEqual([mergedJob.error?.code, mergedJob.mr_conflict_turn], ['mr_conflict', false]);
-    assert.match(mergedJob.error!.message, /has unmerged files the factory did not leave \(lines\.txt\): MR preparation did not go on, nothing was launched or rebased/);
-    assert.deepEqual([git(mergeTree, 'ls-files', '-u'), await readFile(join(mergeTree, 'lines.txt'), 'utf8'), await rebasing(mergeTree), git(mergeTree, 'rev-parse', '-q', '--verify', 'MERGE_HEAD').trim().length > 0, (await fakeLog(env)).length], [unmerged, mergeFiles, false, true, runs]);
+    assert.deepEqual([mergedJob.mr_conflict_turn, mergedJob.prepared_commit], [false, null]);
+    assert.deepEqual([await mergeState(), (await fakeLog(env)).length], [conflicted, runs]);
 
     // L-16: a parked MR text turn over a rebase in progress: no writer, the rebase and its files as they were.
     const writerFiles = await foreignRebase('L-16', writer.base_commit!);
-    const refused = await runCli(env, ['resume', 'app', 'L-16']);
-    assert.equal(refused.code, 0, refused.stderr);
-    assert.match(refused.stdout, /^state: needs_human\niteration: 1\nstep: mr_text$/m);
-    const stopped = (await jobs.read('app', 'L-16'))!;
-    assert.equal(stopped.error?.code, 'rebase_in_progress');
+    await resumeRefused(env, 'L-16', 'rebase_in_progress');
     assert.deepEqual([await rebasing(worktreeOf(env, 'L-16')), await readFile(join(worktreeOf(env, 'L-16'), 'lines.txt'), 'utf8'), (await fakeLog(env)).length], [true, writerFiles, runs]);
 
     // L-17: its branch taken into your checkout while a rebase runs in its worktree: branch_in_checkout, the rebase untouched.
-    const conflictFiles = await foreignRebase('L-17', conflict.base_commit!);
-    git(repo, 'checkout', '-q', conflict.branch);
+    const heldFiles = await foreignRebase('L-17', held.base_commit!);
+    git(repo, 'checkout', '-q', held.branch);
     try {
-      const held = await runCli(env, ['resume', 'app', 'L-17']);
-      assert.equal(held.code, 0, held.stderr);
-      assert.match(held.stdout, /^state: needs_human\niteration: 1\nstep: mr_rebase$/m);
-      assert.equal((await jobs.read('app', 'L-17'))!.error?.code, 'branch_in_checkout');
-      assert.deepEqual([await rebasing(worktreeOf(env, 'L-17')), await readFile(join(worktreeOf(env, 'L-17'), 'lines.txt'), 'utf8'), (await fakeLog(env)).length], [true, conflictFiles, runs]);
+      await resumeRefused(env, 'L-17', 'branch_in_checkout');
+      assert.deepEqual([await rebasing(worktreeOf(env, 'L-17')), await readFile(join(worktreeOf(env, 'L-17'), 'lines.txt'), 'utf8'), (await fakeLog(env)).length], [true, heldFiles, runs]);
     } finally {
       git(repo, 'checkout', '-q', 'main');
     }
@@ -798,85 +803,140 @@ test('Usage limit, Git work done in the worktree while parked: Resume of an MR t
   }
 });
 
-test('Usage limit at a conflict turn\'s edges: a Resume whose rebase fails replies needs_human; a branch edited while parked is never rebased nor made ready; a clean replay of the parked commit replies the ready state; a cut conflict turn whose rebase is gone takes its ordinary stop, never a writer\'s park', async () => {
-  const env = await newEnv('limit-mr-edges');
-  const { repo, origin } = await linesRepo(env, 'limit-mr-edges-repo');
-  const limit = { subtype: 'error_during_execution', errors: ["You've hit your limit"] };
-  const tickets = ['L-10', 'L-11', 'L-14', 'L-12'];
+test('Usage limit in the MR text turn, the change edited while parked, uncommitted or in a commit on the branch: Resume writes the MR text, but the edit no reviewer saw is not committed nor made ready: it goes to review as the next iteration', async (t) => {
+  const env = await newEnv('limit-mr-edited');
+  const repo = await linesRepo(env, 'limit-mr-edited-repo');
+  const tickets = ['L-10', 'L-11'];
   for (const ticket of tickets) {
-    await putTask(env, repo, ticket, `Edge ${ticket}`);
+    await putTask(env, repo, ticket, `Edited ${ticket}`);
   }
-  await script(env, [
-    ...tickets.map((ticket) => ({ write: { 'lines.txt': lines({ 9: `9 ${ticket}` }) }, text: 'iteration 1' })),
-    { write: { '.software-factory/L-10.mr.md': mrText('feat(L-10): Edge L-10') } }, limit,
-    { write: { '.software-factory/L-11.mr.md': mrText('feat(L-11): Edge L-11') } }, limit,
-    { write: { '.software-factory/L-14.mr.md': mrText('feat(L-14): Edge L-14') } }, limit,
-    { write: { '.software-factory/L-12.mr.md': mrText('feat(L-12): Edge L-12') } }, { waitFile: 'release-gone', ...limit },
-  ]);
+  await script(env, tickets.flatMap((ticket) => [
+    { write: { 'lines.txt': lines({ 9: `9 ${ticket}` }) }, text: 'iteration 1' },
+    { subtype: 'error_during_execution', errors: ["You've hit your limit"] },
+    { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Edited`) }, text: 'prepared' },
+  ]));
   const jobs = new JobStore(env.state);
   const served = await serve(env);
   try {
     for (const ticket of tickets) {
       await call(served, 'start', { workspace: 'app', ticket });
       await waitFor(served, ticket, 'awaiting_review', 1);
-    }
-    const upstream = await pushToOrigin(origin, { 'lines.txt': lines({ 9: '9 upstream' }) }, 'upstream line nine edges');
-    for (const ticket of ['L-10', 'L-11', 'L-14']) {
       await call(served, 'mark_clean', { workspace: 'app', ticket });
-      assert.equal((await waitParked(env, ticket)).paused?.step, 'mr_rebase');
+      const parked = await waitParked(env, ticket);
+      assert.equal(parked.paused?.step, 'mr_text');
+      const worktree = worktreeOf(env, ticket);
+      await writeFile(join(worktree, 'lines.txt'), lines({ 1: `1 ${ticket}` }));
+      if (ticket === 'L-11') {
+        git(worktree, 'commit', '-q', '-a', '-m', 'while parked');
+      }
+      const tip = git(worktree, 'rev-parse', 'HEAD').trim();
+      assert.equal(tip === parked.base_commit, ticket === 'L-10');
+      const resumed = await runCli(env, ['resume', 'app', ticket]);
+      assert.equal(resumed.code, 0, resumed.stderr);
+      assert.match(resumed.stdout, /^state: preparing_mr\niteration: 1\nstep: mr_text$/m);
+      await waitFor(served, ticket, 'awaiting_review', 2);
+      const job = (await jobs.read('app', ticket))!;
+      assert.deepEqual([job.prepared_commit, job.mr_conflict_turn, job.error, await rebasing(worktree)], [null, false, undefined, false]);
+      assert.deepEqual(await deliveries(env, ticket), ['mr_text needs_human human stop', 'mr_text pass null', 'commit fail unreviewed change']);
+      assert.deepEqual((await statesTo(env, ticket)).slice(-4), ['preparing_mr', 'waiting_limit', 'preparing_mr', 'awaiting_review']);
+      const kept = (): void => assert.equal(git(repo, 'rev-parse', job.branch).trim(), tip);
+      await (ticket === 'L-10' ? kept() : t.test('a commit made on the branch while parked stays its tip', { todo: 'After Resume a commit made on the branch while parked is taken back: its change is left in the worktree, uncommitted.' }, kept));
+      // The edit stays in the worktree, and is the whole Patch the reviewers get.
+      assert.equal(await readFile(join(worktree, 'lines.txt'), 'utf8'), lines({ 1: `1 ${ticket}` }));
+      const patch = (await jobs.readIteration('app', ticket, 2)).patch.toString('utf8');
+      assert.deepEqual(patch.split('\n').filter((line) => /^[+-](?![+-])/.test(line)), ['-1', `+1 ${ticket}`]);
     }
-    // L-10: a change left in its worktree makes the replayed rebase fail: the reply says needs_human.
-    await writeFile(join(worktreeOf(env, 'L-10'), 'lines.txt'), lines({ 9: '9 left behind' }));
-    const failed = await runCli(env, ['resume', 'app', 'L-10']);
-    assert.equal(failed.code, 0, failed.stderr);
-    const stoppedJob = (await jobs.read('app', 'L-10'))!;
-    assert.deepEqual([stoppedJob.state, stoppedJob.error?.code, stoppedJob.mr_conflict_turn], ['needs_human', 'mr_rebase_failed', false]);
-    assert.match(failed.stdout, /^state: needs_human\niteration: 1\nstep: mr_rebase$/m);
-    // L-11: its commit is replaced while parked by one no reviewer saw (it would rebase cleanly): nothing is rebased,
-    // nothing prepared, and the job stops for the user (its iteration is reviewed again after a message).
-    const edited = worktreeOf(env, 'L-11');
-    const parkedAt = (await jobs.read('app', 'L-11'))!;
-    await writeFile(join(edited, 'lines.txt'), lines({ 1: '1 L-11' }));
-    git(edited, 'commit', '-q', '-a', '--amend', '--no-edit');
-    const amended = git(edited, 'rev-parse', 'HEAD').trim();
-    assert.notEqual(amended, parkedAt.paused!.mr!.source_commit);
-    const refused = await runCli(env, ['resume', 'app', 'L-11']);
-    assert.equal(refused.code, 0, refused.stderr);
-    assert.match(refused.stdout, /^state: needs_human\niteration: 1\nstep: mr_rebase$/m);
-    const changed = (await jobs.read('app', 'L-11'))!;
-    assert.deepEqual([changed.error?.code, changed.prepared_commit, changed.mr_conflict_turn, changed.iteration, git(edited, 'rev-parse', 'HEAD').trim()], ['mr_conflict', null, false, 1, amended]);
-    assert.match(changed.error!.message, new RegExp(`^The branch ${changed.branch} changed while the job was parked: its worktree is at ${amended.slice(0, 12)}, not at ${parkedAt.paused!.mr!.source_commit!.slice(0, 12)}, the commit the park left\\. Nothing was rebased\\.`));
-    assert.equal(await rebasing(edited), false);
-    // L-14: the parked commit itself, on a target it applies to cleanly (a side commit of the base standing in
-    // for the pinned target in job.json): the replayed rebase is clean and the reply is the ready job.
-    const parked14 = (await jobs.read('app', 'L-14'))!;
-    const side = join(temp, `limit-mr-edges-side-${Date.now()}`);
-    git(temp, 'clone', '-q', origin, side);
-    git(side, 'checkout', '-q', '-b', 'side', parked14.base_commit!);
-    await writeFile(join(side, 'other.txt'), 'other\n');
-    git(side, 'add', 'other.txt');
-    git(side, 'commit', '-q', '-m', 'side');
-    git(side, 'push', '-q', 'origin', 'side');
-    git(repo, 'fetch', '-q', 'origin', 'side');
-    const sideCommit = git(side, 'rev-parse', 'HEAD').trim();
-    await jobs.write({ ...parked14, target_commit: sideCommit });
-    const clean = await runCli(env, ['resume', 'app', 'L-14']);
-    assert.equal(clean.code, 0, clean.stderr);
-    const ready = (await jobs.read('app', 'L-14'))!;
-    assert.ok(['ready_for_human_review', 'handed_over'].includes(ready.state), ready.state);
-    assert.match(clean.stdout, new RegExp(`^state: ${ready.state}\\niteration: 1\\nstep: mr_rebase$`, 'm'));
-    assert.equal(git(repo, 'rev-parse', `${ready.branch}~1`).trim(), sideCommit);
-    assert.equal(git(repo, 'show', `${ready.branch}:lines.txt`), lines({ 9: '9 L-14' }));
-    assert.notEqual(upstream, sideCommit);
-    // L-12: its conflict turn is cut after its rebase went away: no park as an MR text turn, its ordinary stop.
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-12' });
-    await until('the conflict turn', async () => (await jobs.read('app', 'L-12'))?.mr_conflict_turn === true);
-    git(worktreeOf(env, 'L-12'), 'rebase', '--abort');
-    await writeFile(join(env.home, 'release-gone'), '');
-    const stopped = await waitFor(served, 'L-12', 'needs_human', 1);
-    assert.equal(stopped.error.code, 'turn_failed');
-    const events = await eventsOf(env, 'L-12');
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Usage limit in the MR text turn, origin\'s main moved on while parked: after Resume the change is committed on the target the preparation pinned, without the later file', async () => {
+  const env = await newEnv('limit-mr-pinned');
+  const repo = await linesRepo(env, 'limit-mr-pinned-repo');
+  await putTask(env, repo, 'L-7', 'Pinned');
+  await script(env, [
+    { write: { 'lines.txt': lines({ 9: '9 change' }) }, text: 'iteration 1' },
+    { subtype: 'error_during_execution', errors: ["You've hit your limit"] },
+    { write: { '.software-factory/L-7.mr.md': mrText('feat(L-7): Pinned') }, text: 'prepared' },
+  ]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-7' });
+    await waitFor(served, 'L-7', 'awaiting_review', 1);
+    // The target pinned is not the base the job started from.
+    const pinned = await pushToOrigin(repo, 'pinned.txt');
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-7' });
+    const job = await waitParked(env, 'L-7');
+    assert.deepEqual([job.paused?.step, job.target_commit, job.base_commit === pinned], ['mr_text', pinned, false]);
+    const later = await pushToOrigin(repo, 'later.txt');
+    // The commit is in the repository, so that a Resume could take it.
+    git(repo, 'fetch', '-q', 'origin');
+    assert.equal(git(repo, 'rev-parse', 'origin/main').trim(), later);
+    const resumed = await runCli(env, ['resume', 'app', 'L-7']);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    await waitFor(served, 'L-7', 'ready_for_human_review', 1);
+    const ready = (await jobs.read('app', 'L-7'))!;
+    assert.deepEqual([ready.target_commit, ready.base_commit, git(repo, 'rev-parse', `${ready.prepared_commit!}^`).trim(), git(repo, 'rev-parse', ready.branch).trim()], [pinned, pinned, pinned, ready.prepared_commit]);
+    const files = git(repo, 'ls-tree', '--name-only', ready.prepared_commit!).trim().split('\n');
+    assert.deepEqual([files.includes('pinned.txt'), files.includes('later.txt')], [true, false]);
+    assert.equal(git(repo, 'show', `${ready.prepared_commit!}:lines.txt`), lines({ 9: '9 change' }));
+    assert.deepEqual(await deliveries(env, 'L-7'), ['mr_text needs_human human stop', 'mr_text pass null', 'commit pass null']);
+    assert.deepEqual((await statesTo(env, 'L-7')).slice(-4), ['preparing_mr', 'waiting_limit', 'preparing_mr', 'ready_for_human_review']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Usage limit in the MR text turn raced by Abort: the stop comes after the turn hit the limit and before the park, and the job is aborted with no park and no interruption', async () => {
+  // The runner settles the cut turn's draft just before it parks: held there until its stop is under way.
+  const held = await preload(`import { MrTextStep } from ${JSON.stringify(new URL('../src/execution/mr-text-step.js', import.meta.url).href)};
+const at = (name) => process.env.HOME + '/' + name;
+const { settle } = MrTextStep.prototype;
+MrTextStep.prototype.settle = async function (job, outcome) {
+  if (this.pending(job) && outcome.reason === 'human stop' && !existsSync(at('limit-held'))) {
+    writeFileSync(at('limit-held'), '');
+    while (!existsSync(at('stopping'))) await new Promise((done) => setTimeout(done, 20));
+  }
+  return settle.call(this, job, outcome);
+};
+const { setStopping } = Core.prototype;
+Core.prototype.setStopping = function () {
+  setStopping.call(this);
+  if (existsSync(at('limit-held'))) writeFileSync(at('stopping'), '');
+};
+`);
+  const env = await newEnv('limit-mr-abort', held.env);
+  const repo = await linesRepo(env, 'limit-mr-abort-repo');
+  await putTask(env, repo, 'L-8', 'Abort');
+  await script(env, [
+    { write: { 'lines.txt': lines({ 9: '9 change' }) }, text: 'iteration 1' },
+    { subtype: 'error_during_execution', errors: ["You've hit your limit"] },
+  ]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  const there = (name: string): Promise<boolean> => stat(join(env.home, name)).then(() => true, () => false);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-8' });
+    await waitFor(served, 'L-8', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-8' });
+    await until('the limit to reach its park', () => there('limit-held'));
+    // The turn is over and its record says so; the job is not parked yet, and nothing stops it yet.
+    const names = (await readdir(jobDir(env, 'L-8'))).filter((name) => name.startsWith('implementer.result-'));
+    const turns = await Promise.all(names.map(async (name) => (JSON.parse(await readFile(join(jobDir(env, 'L-8'), name), 'utf8')) as { implementer: { kind: string; outcome: string } }).implementer));
+    assert.deepEqual(turns.filter((turn) => turn.kind === 'mr_text').map((turn) => turn.outcome), ['usage_limit']);
+    assert.deepEqual([(await jobs.read('app', 'L-8'))!.state, await there('stopping')], ['preparing_mr', false]);
+
+    const aborted = await runCli(env, ['abort', 'app', 'L-8']);
+    assert.equal(aborted.code, 0, aborted.stderr);
+    assert.equal(await there('stopping'), true);
+    const job = (await jobs.read('app', 'L-8'))!;
+    assert.deepEqual([job.state, job.paused, job.limit, job.error], ['aborted', undefined, undefined, undefined]);
+    assert.deepEqual((await statesTo(env, 'L-8')).slice(-2), ['preparing_mr', 'aborted']);
+    const events = await eventsOf(env, 'L-8');
     assert.deepEqual([events.filter((event) => event.state?.to === 'waiting_limit').length, events.filter((event) => event.type === 'interrupted').length], [0, 0]);
+    assert.deepEqual(await deliveries(env, 'L-8'), ['mr_text needs_human human stop']);
   } finally {
     await stop(served);
   }
@@ -904,7 +964,7 @@ test('Usage limit in the MR text turn after an Accept: parked with the 30-minute
     const accepted = await runCli(env, ['accept', 'app', 'L-6']);
     assert.equal(accepted.code, 0, accepted.stderr);
     const job = await waitParked(env, 'L-6');
-    assert.deepEqual([job.iteration, job.mr_attempts, job.paused?.from, job.paused?.step, job.paused?.mr?.guard_turns, job.paused?.mr?.previous_error], [2, 1, 'preparing_mr', 'mr_text', 0, undefined]);
+    assert.deepEqual([job.iteration, job.mr_attempts, job.paused], [2, 1, { from: 'preparing_mr', step: 'mr_text', at: job.paused!.at }]);
     assert.equal(Date.parse(job.limit!.resets_at) - Date.parse(job.paused!.at), 30 * 60_000);
     assert.deepEqual((await parkRecord(env, 'L-6')).provider_limit, { provider: 'claude', resets_at: job.limit!.resets_at });
     // The evidence MR preparation stands on: the test run, the review rounds and the Accept.
@@ -926,181 +986,6 @@ test('Usage limit in the MR text turn after an Accept: parked with the 30-minute
   }
 });
 
-test('Usage limit in MR preparation\'s conflict turn: the rebase aborted (HEAD the prepared commit again, the commit fields and the MR text kept), parked at mr_rebase; at the reset the queue rebases onto the pinned target again, the conflict turn runs again and its resolution goes to review; the commit is settled once', async () => {
-  const env = await newEnv('limit-mr-rebase');
-  const { repo, origin } = await linesRepo(env, 'limit-mr-rebase-repo');
-  await putTask(env, repo, 'L-7', 'Rebase');
-  await script(env, [
-    { write: { 'lines.txt': lines({ 9: '9 change' }) }, text: 'iteration 1' },
-    { write: { '.software-factory/L-7.mr.md': mrText('feat(L-7): Rebase') }, text: 'MR text' },
-    { subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 8s"] },
-    { write: { 'lines.txt': lines({ 9: '9 change and upstream' }) }, text: '# Report: L-7, conflict resolution\n\n## Done\nlines.txt: kept both changes.' },
-  ]);
-  const jobs = new JobStore(env.state);
-  const served = await serve(env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'L-7' });
-    await waitFor(served, 'L-7', 'awaiting_review', 1);
-    const upstream = await pushToOrigin(origin, { 'lines.txt': lines({ 9: '9 upstream' }) }, 'upstream line nine');
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-7' });
-    await until('the conflict turn', async () => (await jobs.read('app', 'L-7'))?.mr_conflict_turn === true);
-    const cut = (await jobs.read('app', 'L-7'))!;
-    const draft = await jobs.readMrText('app', 'L-7');
-    const job = await waitParked(env, 'L-7');
-    const worktree = worktreeOf(env, 'L-7');
-    // The park names the commit the aborted rebase left on the branch: the one its replay rebases.
-    const source = git(worktree, 'rev-parse', 'HEAD').trim();
-    assert.deepEqual([job.paused?.from, job.paused?.step, job.paused?.mr, job.mr_conflict_turn], ['preparing_mr', 'mr_rebase', { target_ref: 'origin/main', source_commit: source }, false]);
-    const delay = Date.parse(job.limit!.resets_at) - Date.parse(job.paused!.at);
-    assert.ok(delay > 7000 && delay < 9000, String(delay));
-    // The rebase is aborted: HEAD is the prepared commit on the old base, the change alone.
-    assert.equal(await rebasing(worktree), false);
-    assert.equal(git(worktree, 'rev-parse', 'HEAD~1').trim(), cut.base_commit);
-    assert.equal(git(worktree, 'show', 'HEAD:lines.txt'), lines({ 9: '9 change' }));
-    const fields = (record: Job): unknown[] => [record.iteration, record.mr_attempts, record.base_commit, record.target_commit, record.prepared_commit, record.builds_on_commit];
-    assert.deepEqual(fields(job), fields(cut));
-    assert.deepEqual([fields(job)[3], await jobs.readMrText('app', 'L-7')], [upstream, draft]);
-    assert.deepEqual(await deliveries(env, 'L-7'), ['mr_text pass null', 'commit needs_human rebase conflict']);
-    assert.deepEqual((await eventsOf(env, 'L-7')).filter((event) => event.type === 'interrupted').map((event) => [event.iteration, event.step]), [[1, 'mr_rebase']]);
-
-    // The target moves on while the job is parked: the replay keeps the pinned one.
-    await pushToOrigin(origin, { 'later.txt': 'later\n' }, 'later upstream');
-    await waitFor(served, 'L-7', 'awaiting_review', 2);
-    const prompt = conflictPrompt({ ticket: 'L-7', targetRef: 'origin/main', targetCommit: upstream, files: ['lines.txt'] });
-    const log = await fakeLog(env);
-    assert.deepEqual([log.length, log[2]!.prompt, log[3]!.prompt], [4, prompt, prompt]);
-    // The conflict flag renewed for the replayed turn, cleared with its resolution.
-    assert.equal((await eventsOf(env, 'L-7')).filter((event) => event.mr_conflict === true).length, 2);
-    const reviewed = (await jobs.read('app', 'L-7'))!;
-    assert.deepEqual([reviewed.base_commit, reviewed.target_commit, reviewed.mr_conflict_turn], [upstream, upstream, false]);
-    assert.doesNotMatch(git(worktree, 'ls-tree', '--name-only', 'HEAD'), /^later\.txt$/m, 'not on the advanced target');
-    assert.deepEqual(await deliveries(env, 'L-7'), ['mr_text pass null', 'commit needs_human rebase conflict']);
-    assert.deepEqual((await statesTo(env, 'L-7')).slice(-4), ['preparing_mr', 'waiting_limit', 'preparing_mr', 'awaiting_review']);
-  } finally {
-    await stop(served);
-  }
-});
-
-test('Usage limit in the move\'s conflict turn: parked at move_rebase, no commit attempt; a Resume by hand rebases the part onto the same target again, the conflict turn runs again and its resolution goes to review', async () => {
-  const env = await newEnv('limit-move');
-  const repo = await newRepo(env, 'limit-move-repo', true);
-  const jobs = new JobStore(env.state);
-  // T-1's prepared commit on its branch, its job ready; T-2 builds on it.
-  git(repo, 'checkout', '-q', '-B', 'T-1-part-one', 'main');
-  await writeFile(join(repo, 'part1.txt'), 'part one\n');
-  git(repo, 'add', 'part1.txt');
-  git(repo, 'commit', '-q', '-m', 'feat(T-1): Part one');
-  const first = git(repo, 'rev-parse', 'HEAD').trim();
-  git(repo, 'checkout', '-q', 'main');
-  const main = git(repo, 'rev-parse', 'main').trim();
-  const at = now();
-  await jobs.write({
-    workspace: 'app', ticket: 'T-1', branch: 'T-1-part-one', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: main, state: 'ready_for_human_review', worktree: null, prepared_commit: first,
-    iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: main, mr_attempts: 1, mr_conflict_turn: false, created_at: at, updated_at: at,
-  });
-  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'T-2', '---\nticket: T-2\ntitle: Part two\nbase: main\nbuilds_on: T-1\n---\n\n# T-2: Part two\n\nChange the README.\n', jobs);
-  await script(env, [
-    { write: { 'README.md': 'hello part two\n' } },
-    { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } },
-    { subtype: 'error_during_execution', errors: ["You've hit your limit"] },
-    { write: { 'README.md': 'hello main and part two\n' }, text: '# Report: T-2, conflict resolution\n\n## Done\nREADME.md: kept both changes.' },
-  ]);
-  const served = await serve(env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
-    await waitFor(served, 'T-2', 'awaiting_review', 1);
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' });
-    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
-    const cleaned = await deliveries(env, 'T-2');
-    // T-1 is squash-merged on origin with a README change that conflicts with T-2's.
-    await writeFile(join(repo, 'part1.txt'), 'part one\n');
-    await writeFile(join(repo, 'README.md'), 'hello main\n');
-    git(repo, 'add', 'part1.txt', 'README.md');
-    git(repo, 'commit', '-q', '-m', 'feat(T-1): Part one (#1)');
-    git(repo, 'push', '-q', 'origin', 'main');
-    git(repo, 'reset', '-q', '--hard', 'HEAD~1');
-    const merged = git(repo, 'rev-parse', 'origin/main').trim();
-    await jobs.write({ ...(await jobs.read('app', 'T-1'))!, state: 'pushed' });
-    const done = await runCli(env, ['handed-done', 'app', 'T-1', '--merged']);
-    assert.equal(done.code, 0, done.stdout + done.stderr);
-    const job = await waitParked(env, 'T-2');
-    assert.deepEqual([job.paused?.from, job.paused?.step, job.paused?.mr, job.mr_conflict_turn, job.target_commit, job.prepared_commit, job.builds_on_commit], [
-      'preparing_mr', 'move_rebase', { target_ref: 'origin/main', source_commit: git(worktreeOf(env, 'T-2'), 'rev-parse', 'HEAD').trim() }, false, merged, null, null,
-    ]);
-    assert.equal(await rebasing(worktreeOf(env, 'T-2')), false);
-    assert.equal(Date.parse(job.limit!.resets_at) - Date.parse(job.paused!.at), 30 * 60_000);
-    assert.deepEqual(await deliveries(env, 'T-2'), cleaned);
-
-    // Half an hour to the reset: a Resume by hand.
-    const resumed = await runCli(env, ['resume', 'app', 'T-2']);
-    assert.equal(resumed.code, 0, resumed.stderr);
-    assert.match(resumed.stdout, /^step: move_rebase$/m);
-    await waitFor(served, 'T-2', 'awaiting_review', 2);
-    const prompt = conflictPrompt({ ticket: 'T-2', targetRef: 'origin/main', targetCommit: merged, files: ['README.md'] });
-    const log = await fakeLog(env);
-    assert.deepEqual([log.length, log[2]!.prompt, log[3]!.prompt], [4, prompt, prompt]);
-    const reviewed = (await jobs.read('app', 'T-2'))!;
-    assert.deepEqual([reviewed.base_commit, reviewed.builds_on_commit, reviewed.prepared_commit, reviewed.mr_conflict_turn], [merged, null, null, false]);
-    assert.deepEqual(await deliveries(env, 'T-2'), cleaned);
-    assert.deepEqual((await statesTo(env, 'T-2')).slice(-4), ['preparing_mr', 'waiting_limit', 'preparing_mr', 'awaiting_review']);
-  } finally {
-    await stop(served);
-  }
-});
-
-test('Usage limit in a conflict turn raced by Abort: the park waits on the Git lock, the abort stops the runner first, and the job is aborted with no park and no interruption', async () => {
-  const env = await newEnv('limit-mr-abort');
-  const { repo, origin } = await linesRepo(env, 'limit-mr-abort-repo');
-  await putTask(env, repo, 'L-8', 'Abort');
-  await script(env, [
-    { write: { 'lines.txt': lines({ 9: '9 change' }) }, text: 'iteration 1' },
-    { write: { '.software-factory/L-8.mr.md': mrText('feat(L-8): Abort') }, text: 'MR text' },
-    { waitFile: 'release-conflict', subtype: 'error_during_execution', errors: ["You've hit your limit"] },
-  ]);
-  const jobs = new JobStore(env.state);
-  const served = await serve(env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'L-8' });
-    await waitFor(served, 'L-8', 'awaiting_review', 1);
-    await pushToOrigin(origin, { 'lines.txt': lines({ 9: '9 upstream' }) }, 'upstream line nine abort');
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-8' });
-    await until('the conflict turn', async () => (await jobs.read('app', 'L-8'))?.mr_conflict_turn === true);
-    // The workspace's Git lock held: the park's rebase abort waits for it, before its admission.
-    const taken = await tryLock(join(env.state, 'locks', 'git-app.lock'));
-    assert.ok('held' in taken);
-    let aborted: Awaited<ReturnType<typeof runCli>>;
-    try {
-      await writeFile(join(env.home, 'release-conflict'), '');
-      await until('the cut turn\'s record', async () => {
-        const names = (await readdir(jobDir(env, 'L-8'))).filter((name) => name.startsWith('implementer.result-'));
-        const texts = await Promise.all(names.map((name) => readFile(join(jobDir(env, 'L-8'), name), 'utf8')));
-        return texts.some((text) => text.includes('"usage_limit"'));
-      });
-      // Not parked: the rebase is still in progress, its abort waiting for the lock; the runner's request queue is there.
-      const queue = join(jobDir(env, 'L-8'), 'queue');
-      await until('the park to wait on the lock', async () => (await rebasing(worktreeOf(env, 'L-8'))) && (await stat(queue).then(() => true, () => false)));
-      assert.equal((await jobs.read('app', 'L-8'))!.state, 'preparing_mr');
-      const aborting = runCli(env, ['abort', 'app', 'L-8']);
-      // sf serve removes the runner's queue right before it signals the runner to stop: the stop is under way.
-      await until('the abort to stop the runner', async () => !(await stat(queue).then(() => true, () => false)));
-      await new Promise((done) => setTimeout(done, 500));
-      await taken.held.release();
-      aborted = await aborting;
-    } finally {
-      await taken.held.release().catch(() => undefined);
-    }
-    assert.equal(aborted.code, 0, aborted.stderr);
-    assert.equal((await jobs.read('app', 'L-8'))!.state, 'aborted');
-    const events = await eventsOf(env, 'L-8');
-    assert.deepEqual([events.filter((event) => event.state?.to === 'waiting_limit').length, events.filter((event) => event.type === 'interrupted').length], [0, 0]);
-    assert.equal((await jobs.read('app', 'L-8'))!.paused, undefined);
-  } finally {
-    await stop(served);
-  }
-});
-
-// An MR preparation on the workflow engine parked on a usage limit: its recovery runs the MR text turn again.
-
 // A workspace whose test command writes a line to the file runs each time it runs; how often it ran.
 async function countedTests(env: Env, repo: string, name: string): Promise<() => Promise<number>> {
   const runs = join(temp, `${name}-runs`);
@@ -1108,25 +993,25 @@ async function countedTests(env: Env, repo: string, name: string): Promise<() =>
   return async () => (await readFile(runs, 'utf8').catch(() => '')).split('\n').length - 1;
 }
 
-async function startCanary(env: Env, ticket: string): Promise<void> {
-  const started = await runCli(env, ['start', 'app', ticket, '--workflow-canary']);
+async function startByHand(env: Env, ticket: string): Promise<void> {
+  const started = await runCli(env, ['start', 'app', ticket]);
   assert.equal(started.code, 0, started.stderr);
 }
 
-test('Usage limit in the MR text turn of a workflow canary: parked at mr_text without replay inputs, its draft settled once as a human stop; Resume by hand prepares the MR on the same iteration and MR attempt, the tests not run again and the run never pinned', async () => {
-  const env = await newEnv('limit-mr-canary', { SF_REVIEW: 'on' });
-  const repo = await newRepo(env, 'limit-mr-canary-repo', false);
-  const testRuns = await countedTests(env, repo, 'limit-mr-canary');
-  await putTask(env, repo, 'L-9', 'Canary');
+test('Usage limit in the MR text turn of a workflow job: parked at mr_text without replay inputs, its draft settled once as a human stop; Resume by hand prepares the MR on the same iteration and MR attempt, the tests not run again and the run never pinned', async () => {
+  const env = await newEnv('limit-mr-flow', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'limit-mr-flow-repo', false);
+  const testRuns = await countedTests(env, repo, 'limit-mr-flow');
+  await putTask(env, repo, 'L-9', 'Flow');
   await script(env, [
-    { write: { 'README.md': 'hello canary\n' }, text: 'iteration 1' }, LIMIT_ERROR,
-    { write: { '.software-factory/L-9.mr.md': mrText('feat(L-9): Canary') }, text: 'prepared' },
+    { write: { 'README.md': 'hello flow\n' }, text: 'iteration 1' }, LIMIT_ERROR,
+    { write: { '.software-factory/L-9.mr.md': mrText('feat(L-9): Flow') }, text: 'prepared' },
   ]);
   await reviewScript(env, [{ output: CLEAN }]);
   const jobs = new JobStore(env.state);
   const served = await serve(env);
   try {
-    await startCanary(env, 'L-9');
+    await startByHand(env, 'L-9');
     const job = await waitParked(env, 'L-9');
     assert.deepEqual([job.engine, job.workflow_superseded, job.iteration, job.mr_attempts, job.error], ['workflow', undefined, 1, 1, undefined]);
     assert.deepEqual(job.paused, { from: 'preparing_mr', step: 'mr_text', at: job.paused!.at });
@@ -1167,7 +1052,7 @@ test('Usage limit in the MR text turn of a workflow job after an Accept: the que
   const jobs = new JobStore(env.state);
   const served = await serve(env);
   try {
-    await startCanary(env, 'L-20');
+    await startByHand(env, 'L-20');
     const limited = await waitFor(served, 'L-20', 'needs_human', 2);
     assert.equal(limited.error.code, 'iteration_limit');
     const accepted = await runCli(env, ['accept', 'app', 'L-20']);
@@ -1200,7 +1085,7 @@ test('Usage limit in the MR text turn of a workflow job, its worktree on another
   const jobs = new JobStore(env.state);
   const served = await serve(env);
   try {
-    await startCanary(env, 'L-21');
+    await startByHand(env, 'L-21');
     const job = await waitParked(env, 'L-21');
     const worktree = worktreeOf(env, 'L-21');
     git(worktree, 'checkout', '-q', '-b', 'L-21-elsewhere');

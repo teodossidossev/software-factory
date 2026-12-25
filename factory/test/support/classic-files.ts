@@ -31,11 +31,6 @@ const SETTINGS: readonly string[] = [
 
 // The parts of a ticket, the usage limits, the arbiter.
 const PARTS: readonly string[] = [
-  'builds-on',
-  'pause-limits',
-  'task-check-builds-on',
-  'workflow-arbiter',
-  'workflow-principles',
 ];
 
 // What is about both engines or the switch between them, and stays until the classic engine is gone.

@@ -6635,7 +6635,8 @@ naming the type, when a type of `web/types.d.ts` has neither.
   delegated click, input, change and key handlers.
 - `home.js`: the two main views (`showMain`, `back`) and the Home (section Home): its groups, the
   coordinator's connection, Today in the factory.
-- `ticket-page.js`: Markdown preview, the planned ticket page, a ticket's images.
+- `ticket-page.js`: Markdown preview, the planned ticket page.
+- `ticket-images.js`: a ticket's images, on the planned ticket page and in New ticket.
 - `planner.js`: the planned ticket page's Planning block: Plan, Open the conversation, the planner
   session's line, End, the prototypes, the folded first message, and the session's read every 10 s while it runs.
 - `reports.js`: the morning digest (its page and Repositories tab) and the Stats page.

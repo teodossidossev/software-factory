@@ -3,9 +3,11 @@
 // events.jsonl), the fallback to every workspace, the hourly cache, and the remaining range.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, symlink, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import { mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
 import { commitAndRebase } from '../src/mr.js';
 import { buildPatch } from '../src/patch.js';
@@ -26,9 +28,9 @@ function job(workspace: string, ticket: string, state: JobState, extra: Partial<
 
 // A finished job with one iteration: a working turn of work minutes, a Claude review and a gate of
 // review and gate minutes (none when null), and preparing_mr for mr minutes.
-// durationMs: meta.json's duration_ms (default null).
-async function finished(jobs: JobStore, workspace: string, ticket: string, minutes: { work: number; review: number | null; gate: number | null; mr: number }, durationMs: number | null = null): Promise<void> {
-  await jobs.write(job(workspace, ticket, 'pushed'));
+// durationMs: meta.json's duration_ms (default null); updated: the job's updated_at.
+async function finished(jobs: JobStore, workspace: string, ticket: string, minutes: { work: number; review: number | null; gate: number | null; mr: number }, durationMs: number | null = null, updated = at(0)): Promise<void> {
+  await jobs.write(job(workspace, ticket, 'pushed', { updated_at: updated }));
   await jobs.writeIteration(workspace, ticket, {
     report: '# Report', patch: Buffer.alloc(0),
     meta: { iteration: 1, started_at: at(0), ended_at: at(minutes.work), denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: durationMs },
@@ -205,4 +207,77 @@ test('History (SF-342): an iteration\'s working sample is its duration_ms when t
   await finished(jobs, 'w', 'P-3', { work: 30, review: null, gate: null, mr: 1 }, 0);
   const durations = await new History(jobs, () => NOW).of('w');
   assert.deepEqual(durations.working, { p25: 2.5 * MIN, median: 5 * MIN, p75: 7 * MIN });
+});
+
+// The event logs that work opens, sorted.
+async function openedLogs(work: () => Promise<unknown>): Promise<string[]> {
+  const opens = mock.method(fs.promises, 'open');
+  syncBuiltinESMExports();
+  try {
+    await work();
+    return opens.mock.calls.map((call) => String(call.arguments[0])).filter((path) => path.endsWith('events.jsonl')).sort();
+  } finally {
+    opens.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test('History: of 60 finished jobs the last 50 by updated_at count, then by the directory\'s name, and the logs of the others are not opened; each workspace has its own 50', async () => {
+  const jobs = new JobStore(join(temp, 'progress-last'));
+  const old = { work: 1000, review: 1000, gate: 1000, mr: 1000 };
+  // Nine jobs before the rest, their names among the others'; two at one time, of which Z is the 50th.
+  for (let index = 0; index < 9; index += 1) {
+    await finished(jobs, 'app', `J-${index}0`, old, null, at(index));
+  }
+  await finished(jobs, 'app', 'A-1', old, null, at(100));
+  await finished(jobs, 'app', 'Z-1', { work: 50, review: 2, gate: 4, mr: 3 }, null, at(100));
+  for (let index = 1; index < 50; index += 1) {
+    await finished(jobs, 'app', `J-${index}-new`, { work: index, review: 2, gate: 4, mr: 3 }, null, at(200 - index));
+  }
+  // Another workspace with 51, every one of them older than any of app's.
+  await finished(jobs, 'web', 'W-0', old, null, at(-200));
+  for (let index = 1; index <= 50; index += 1) {
+    await finished(jobs, 'web', `W-${index}`, { work: 10, review: 6, gate: 7, mr: 8 }, null, at(-index));
+  }
+  const history = new History(jobs, () => NOW);
+  let app: Durations | undefined;
+  let web: Durations | undefined;
+  const opened = await openedLogs(async () => {
+    app = await history.of('app');
+    web = await history.of('web');
+  });
+  // app: working turns of 1 to 50 minutes.
+  assert.deepEqual(app, { working: { p25: 13.25 * MIN, median: 25.5 * MIN, p75: 37.75 * MIN }, claude: 2 * MIN, codex: 4 * MIN, mr_text: 3 * MIN });
+  assert.deepEqual(web, { working: { p25: 10 * MIN, median: 10 * MIN, p75: 10 * MIN }, claude: 6 * MIN, codex: 7 * MIN, mr_text: 8 * MIN });
+  assert.deepEqual(opened, [
+    jobs.eventsPath('app', 'Z-1'), ...Array.from({ length: 49 }, (_, index) => jobs.eventsPath('app', `J-${index + 1}-new`)),
+    ...Array.from({ length: 50 }, (_, index) => jobs.eventsPath('web', `W-${index + 1}`)),
+  ].sort());
+});
+
+test('History: a log that is missing, a folder, a link or a pipe is passed over quietly; a long log and a cut line cost no span', { timeout: 60_000 }, async () => {
+  const jobs = new JobStore(join(temp, 'progress-logs'));
+  const other = { work: 10, review: 2, gate: 4, mr: 100 };
+  for (const ticket of ['MISSING', 'FOLDER', 'LINK', 'PIPE', 'LONG']) {
+    await finished(jobs, 'app', ticket, { ...other, mr: ticket === 'LONG' ? 3 : 100 });
+  }
+  const log = (ticket: string): string => jobs.eventsPath('app', ticket);
+  const text = await readFile(log('LONG'), 'utf8');
+  await rename(log('LINK'), `${log('LINK')}.target`);
+  await symlink(`${log('LINK')}.target`, log('LINK'));
+  for (const ticket of ['MISSING', 'FOLDER', 'PIPE']) {
+    await rm(log(ticket));
+  }
+  await mkdir(log('FOLDER'));
+  execFileSync('mkfifo', [log('PIPE')]);
+  // LONG: more than 2 MiB of other events before and between its state changes, one of them too long for a line, and a cut state change at the end.
+  const filler = '{"type":"text","text":"state"}\n'.repeat(40_000);
+  await writeFile(log('LONG'), [...text.split(/(?<=\n)/).flatMap((line) => [filler, line]), `{"type":"text","text":"${'x'.repeat(200_000)}"}\n`, `{"ts":"${at(900)}","state":{"from":"prep`].join(''));
+  const errors = mock.method(console, 'error', () => undefined);
+  try {
+    assert.deepEqual(await new History(jobs, () => NOW).of('app'), { working: { p25: 10 * MIN, median: 10 * MIN, p75: 10 * MIN }, claude: 2 * MIN, codex: 4 * MIN, mr_text: 3 * MIN });
+    assert.deepEqual(errors.mock.calls.map((call) => call.arguments), []);
+  } finally {
+    errors.mock.restore();
+  }
 });

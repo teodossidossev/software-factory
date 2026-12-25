@@ -5,10 +5,20 @@
 // null. Of a Task's landed runs the row shows the one merged last; a run without merged_at loses to
 // a dated one; on a tie, and among undated runs, the run created last wins.
 //
-// The job directories are listed at most every LANDINGS_READ_MS per job store (callers in between
-// share the in-flight or the last read), and each events.jsonl is read again only when its identity
-// (device, inode, size, modification time) changed. A directory whose log cannot be read is left
-// out with its error on the console; the rows of the others are still answered.
+// There are two listings of the job directories. The full one, for a search, looks at every log. The
+// one of the recent landings, which the first list of jobs waits for, leaves out unread every log
+// that changed more than CLOCK_MS before its window begins: a mark is written after the merge it
+// tells of, so such a log holds no landing of the window, and of a Task's runs the one merged last
+// is shown, so a run left out could not be the one to show. Each is made at most every
+// LANDINGS_READ_MS per job store (callers in between share the in-flight or the last one). A full
+// listing that is finished and at most that old serves recent too; while one still runs, recent uses
+// or starts its own. A listing of recent never serves a search.
+//
+// What a log told is kept, whichever listing read it, until the log's identity (device, inode, size,
+// modification time) changes or its directory is gone; until then the events.jsonl is not read again
+// (two listings that run at once may each read it; what the later look at it told is kept, whichever
+// ends last). A directory whose log a listing looks at and cannot read is left out with its error on
+// the console; the rows of the others are still answered.
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -25,6 +35,8 @@ import { MAX_TASK_BYTES, parseFrontMatter } from './task-file.js';
 export const LANDINGS_READ_MS = 60_000;
 // How far back the jobs payload's landings reach (merged_at at or after now minus this).
 export const LANDINGS_RECENT_MS = 72 * 60 * 60_000;
+// How far the clock of the host, which gives the merge times, may be ahead of this machine's.
+const CLOCK_MS = 5 * 60_000;
 // How many logs a listing reads at once.
 const LOGS_AT_ONCE = 16;
 
@@ -64,14 +76,26 @@ interface LandedRun {
   sha: string | null;
 }
 
-// An events.jsonl's identity and what its marks tell: landed (any mark) and the first dated mark.
+// An events.jsonl's identity and what its marks tell: landed (any mark) and the first dated mark;
+// look: which look at a log saw that identity (Landings counts them).
 interface Marks {
+  look: number;
   dev: number;
   ino: number;
   size: number;
   mtimeMs: number;
   landed: boolean;
   first: Landing | undefined;
+}
+
+// The two listings (see the top of the file).
+type ListingKind = 'full' | 'recent';
+
+// One listing: when it began, its landed runs, and whether it is finished.
+interface Listing {
+  at: number;
+  runs: Promise<LandedRun[]>;
+  finished: boolean;
 }
 
 type LandingsSetup = Pick<DashboardSetup, 'taskTitle' | 'archivedTickets'>;
@@ -121,8 +145,11 @@ export class Landings {
   readonly #jobs: JobStore;
   readonly #stateDir: string;
   readonly #now: () => number;
-  #read: { at: number; runs: Promise<LandedRun[]> } | undefined;
+  // The last listing of each kind.
+  readonly #listings: { [kind in ListingKind]?: Listing | undefined } = {};
   readonly #marks = new Map<string, Marks>();
+  // How many looks at a log began (#marksOf).
+  #looks = 0;
 
   // stateDir: the state directory of the automatic landing's records, by default the job store's
   // own; now: the clock of the listing's age and of the window.
@@ -137,7 +164,7 @@ export class Landings {
   // instead of reading their job.json again.
   async recent(setup: LandingsSetup, current?: readonly Job[]): Promise<LandingRow[]> {
     const cut = this.#now() - LANDINGS_RECENT_MS;
-    const runs = (await this.#runs(current)).filter((run) => parsed(run.merged_at) >= cut);
+    const runs = (await this.#runs('recent', current)).filter((run) => parsed(run.merged_at) >= cut);
     return (await this.#rows(runs, setup)).sort(newestFirst);
   }
 
@@ -154,7 +181,7 @@ export class Landings {
     const matches = (ws: string, ticket: string, title: string): boolean => (workspace === null || ws === workspace)
       && [ticket, `${ws}/${ticket}`, title].some((text) => text.toLowerCase().includes(needle));
     const cut = this.#now() - LANDINGS_RECENT_MS;
-    const runs = await this.#runs();
+    const runs = await this.#runs('full');
     const older = runs.filter((run) => (workspace === null || run.workspace === workspace) && !(parsed(run.merged_at) >= cut));
     const titled = await Promise.all(older.map(async (run) => ({ run, title: await this.#title(run, setup) })));
     const found = titled.filter(({ run, title }) => matches(run.workspace, run.ticket, title));
@@ -164,38 +191,57 @@ export class Landings {
     return { landings, archived };
   }
 
-  // The landed runs, one per Task, from a listing at most LANDINGS_READ_MS old; a failed listing
-  // answers none and is not kept.
-  async #runs(current?: readonly Job[]): Promise<LandedRun[]> {
+  // The landed runs, one per Task, from a listing of the kind at most LANDINGS_READ_MS old, for
+  // recent the finished full one unless its own is finished and newer; a failed listing answers none
+  // and is not kept.
+  async #runs(kind: ListingKind, current?: readonly Job[]): Promise<LandedRun[]> {
     const at = this.#now();
-    if (this.#read === undefined || at - this.#read.at >= LANDINGS_READ_MS) {
-      const read = { at, runs: this.#collect(current) };
-      this.#read = read;
-      read.runs.catch(() => {
-        if (this.#read === read) {
-          this.#read = undefined;
-        }
-      });
-    }
+    const fresh = (one: Listing | undefined): Listing | undefined => (one !== undefined && at - one.at < LANDINGS_READ_MS ? one : undefined);
+    const own = fresh(this.#listings[kind]);
+    const full = fresh(this.#listings.full);
+    const listing = (full?.finished === true && (own?.finished !== true || full.at > own.at) ? full : own) ?? this.#list(kind, at, current);
     try {
-      return await this.#read.runs;
+      return await listing.runs;
     } catch (error) {
       console.error(`warning: the landings could not be listed: ${message(error)}`);
       return [];
     }
   }
 
-  async #collect(current?: readonly Job[]): Promise<LandedRun[]> {
+  // Begins a listing of the kind, which takes the place of the last one.
+  #list(kind: ListingKind, at: number, current?: readonly Job[]): Listing {
+    const since = kind === 'full' ? -Infinity : at - LANDINGS_RECENT_MS - CLOCK_MS;
+    const listing: Listing = { at, runs: this.#collect(since, current), finished: false };
+    this.#listings[kind] = listing;
+    listing.runs.then(() => {
+      listing.finished = true;
+    }, () => {
+      if (this.#listings[kind] === listing) {
+        this.#listings[kind] = undefined;
+      }
+    });
+    return listing;
+  }
+
+  // The landed runs, one per Task, of the job directories whose log changed at or after since (ms).
+  async #collect(since: number, current?: readonly Job[]): Promise<LandedRun[]> {
     const shown = new Map<string, LandedRun>();
-    const seen = new Set<string>();
-    const dirs = (await this.#jobs.listAll(current)).flatMap((dir) => (dir.job === undefined ? [] : [{ ...dir, job: dir.job, path: this.#jobs.eventsPath(dir.workspace, dir.name) }]));
+    const before = [...this.#marks];
+    const listed = (await this.#jobs.listAll(current)).map((dir) => ({ ...dir, path: this.#jobs.eventsPath(dir.workspace, dir.name) }));
+    // What the logs of directories that are gone told is forgotten; what the other listing read meanwhile stays.
+    const paths = new Set(listed.map((dir) => dir.path));
+    for (const [path, marks] of before) {
+      if (!paths.has(path) && this.#marks.get(path) === marks) {
+        this.#marks.delete(path);
+      }
+    }
+    const dirs = listed.flatMap((dir) => (dir.job === undefined ? [] : [{ ...dir, job: dir.job }]));
     // The logs are read LOGS_AT_ONCE at a time; their rows are then taken in the listing's order.
     const read: Array<Pick<Marks, 'landed' | 'first'> | { failed: unknown }> = [];
     for (let start = 0; start < dirs.length; start += LOGS_AT_ONCE) {
-      read.push(...(await Promise.all(dirs.slice(start, start + LOGS_AT_ONCE).map((dir) => this.#marksOf(dir.path).catch((failed: unknown) => ({ failed }))))));
+      read.push(...(await Promise.all(dirs.slice(start, start + LOGS_AT_ONCE).map((dir) => this.#marksOf(dir.path, since).catch((failed: unknown) => ({ failed }))))));
     }
     for (const [index, dir] of dirs.entries()) {
-      seen.add(dir.path);
       const marks = read[index]!;
       if ('failed' in marks) {
         console.error(`warning: the landings of ${dir.workspace}/${dir.name} could not be read: ${message(marks.failed)}`);
@@ -214,25 +260,26 @@ export class Landings {
         shown.set(key, run);
       }
     }
-    for (const path of this.#marks.keys()) {
-      if (!seen.has(path)) {
-        this.#marks.delete(path);
-      }
-    }
     return [...shown.values()];
   }
 
-  // The marks of one log, kept while its identity holds. A missing log has none; a link or any
-  // other non-regular file, and a read that fails, throw; a log over readLandings' size limit counts
-  // as none (reported once per change of the file).
-  async #marksOf(path: string): Promise<Pick<Marks, 'landed' | 'first'>> {
+  // The marks of one log, kept while its identity holds. A missing log has none, and one that changed
+  // before since (ms) counts as none, whatever it is, unread; a link or any other non-regular file, and
+  // a read that fails, throw; a log over readLandings' size limit counts as none (reported when
+  // it is read).
+  async #marksOf(path: string, since: number): Promise<Pick<Marks, 'landed' | 'first'>> {
+    this.#looks += 1;
+    const look = this.#looks;
     const info = await lstat(path).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
     if (info === undefined) {
-      this.#marks.delete(path);
+      this.#keep(path, look, undefined);
+      return { landed: false, first: undefined };
+    }
+    if (info.mtimeMs < since) {
       return { landed: false, first: undefined };
     }
     if (!info.isFile()) {
-      this.#marks.delete(path);
+      this.#keep(path, look, undefined);
       throw new Error('events.jsonl is not a regular file');
     }
     const held = this.#marks.get(path);
@@ -241,16 +288,30 @@ export class Landings {
     }
     const read = await readLandings(path);
     if (read.status === 'unreadable') {
-      this.#marks.delete(path);
+      this.#keep(path, look, undefined);
       throw new Error('events.jsonl could not be read');
     }
     if (read.status === 'skipped') {
       console.error(`warning: ${path} is over the size the landings are read from; its landings are not shown`);
     }
     const first = firstLanding([{ created_at: '', dir: '', landings: read.landings }])?.landing;
-    const marks: Marks = { dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, landed: read.landings.length > 0 || read.undated, first };
-    this.#marks.set(path, marks);
+    const marks: Marks = { look, dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, landed: read.landings.length > 0 || read.undated, first };
+    this.#keep(path, look, marks);
     return marks;
+  }
+
+  // Keeps what a look at a log told, or forgets the log when it told nothing. What a later look told
+  // stays: the other listing may have read the changed log while this look still read.
+  #keep(path: string, look: number, marks: Marks | undefined): void {
+    const held = this.#marks.get(path);
+    if (held !== undefined && held.look > look) {
+      return;
+    }
+    if (marks === undefined) {
+      this.#marks.delete(path);
+    } else {
+      this.#marks.set(path, marks);
+    }
   }
 
   // The rows of runs, each with its title (from titles when given) and the status of the owning

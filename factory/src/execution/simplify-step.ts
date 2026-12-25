@@ -22,6 +22,7 @@ import type { JobStorePort, LivePort, SettingsPort } from './ports.js';
 import type { RunningReview } from './shared.js';
 import { simplifyInput } from './workflow-dispatch-adapters.js';
 import type { AgentLauncherOption } from './workflow-agent-launch.js';
+import { messagesUpTo } from './review-attempt-input.js';
 import type { ClaudeSettings } from './review-result-hooks.js';
 import { launchModel } from './workflow-step-model.js';
 
@@ -57,8 +58,8 @@ export async function runSimplifyAttempt(deps: SimplifyDeps, job: Job, running: 
       throw new Error('the job has no worktree');
     }
     const worktree = job.worktree;
-    // The pass's material (execution/workflow-dispatch-adapters.ts).
-    const input = await simplifyInput(deps.store.jobs, job);
+    // The pass's material (execution/workflow-dispatch-adapters.ts) and the user's messages, as the reviewers get them.
+    const input = { ...await simplifyInput(deps.store.jobs, job), userMessages: await messagesUpTo(deps.store.jobs, job) };
     const { config } = deps.settings;
     // The skills of the list the job recorded for the step, from its copies; one it has no copy of fails the pass.
     const { folder, steps: { simplify: skills = [] } } = await jobSkills(config.stateDir, deps.store.jobs.eventsPath(job.workspace, job.ticket));

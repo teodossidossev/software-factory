@@ -2772,7 +2772,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `query()` runs like the Claude review (its tools, the isolation of SF-050, the sandbox,
   `SF_REVIEW_MODEL`, `SF_REVIEW_MAX_TURNS`; its messages go to `events.jsonl` as `review_message`
   of reviewer `simplify`, redacted). It runs only with `SF_SIMPLIFY=on`. Its prompt holds the Task file
-  without its Fix sections (cut at the first `## Fix N` heading), the whole ledger, per Fix section
+  without its Fix sections (cut at the first `## Fix N` heading), the user's messages to the job up to
+  and including the clean iteration (when there are any; what they ask for is needed), the whole ledger, per Fix section
   N the files iteration N+1 changed (its Patch compared file by file with iteration N's), and the
   final Patch; it asks what in the change exists only to satisfy a review item and is not needed
   for the Task's goal, its acceptance or a blocker or major ledger entry still valid, and forbids
@@ -2844,7 +2845,9 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     method: a skill's `SKILL.md` without its front matter, then each other text file of the folder
     in a `<skill_file>` block, up to 64 KiB (a file left out is named); of a list, each skill in
     order, in a `<skill>` block, up to 64 KiB in all. It holds too the factory's copy of the
-    Task file and the clean iteration's Patch (the job's whole change, cut at 256 KiB). It answers
+    Task file, the user's messages to the job up to and including the clean iteration (when there are
+    any; where one and the Task file disagree, the message wins) and that iteration's Patch (the job's
+    whole change, cut at 256 KiB). It answers
     with a summary and comments (`path`, `line` on the change's side, `text`, `kind`: `change`,
     `question` or `follow_up`); the factory keeps the first 30, numbers them `C1`, `C2`, …, cuts a
     text at 1,000 characters and the summary at 2,000, and redacts them (`Redactor.output`). Its

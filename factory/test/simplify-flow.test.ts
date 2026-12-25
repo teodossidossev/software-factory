@@ -5,7 +5,7 @@
 // cannot ask for them back, and the pass never runs twice; Skip (sf accept, gate on) prepares the
 // MR with the suggestions listed on the Merge request screen; a failed run goes on to MR
 // preparation; the step's own list in a workflow file is in the pass's prompt, and a skill the job has
-// no copy of only fails the pass. SF-125: the suggestions are stored redacted.
+// no copy of only fails the pass; what the user told the job before the pass is in its prompt. SF-125: the suggestions are stored redacted.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -125,6 +125,32 @@ test('gate off, no suggestions: the pass runs after the clean Claude review on t
     assert.ok(failed !== undefined && 'error' in failed && /The simplification pass ended with error_during_execution: The pass broke\./.test(failed.error), JSON.stringify(failed));
     assert.match(String((await events(jobs, 'S-4')).find((event) => event.type === 'simplify')?.error), /The pass broke\./);
     assert.ok(!(await jobs.readMrText('app', 'S-4'))!.includes(SIMPLIFY_HEADING));
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a message sent before the pass is in its prompt, though the iteration it asked for was fixed once more', async () => {
+  const env = await newEnv('simplify-told', { SF_REVIEW: 'on', SF_SIMPLIFY: 'on' });
+  const repo = await newRepo(env, 'simplify-told-repo', false);
+  await putTask(env, repo, 'S-12', 'Greet the reader');
+  const prepared = { write: { '.software-factory/S-12.mr.md': mrText('feat(S-12): Greet the reader') }, text: 'prepared' };
+  // Clean at once, so no pass before the message; then the message's iteration 2 gets a Fix.
+  await script(env, [{ write: { 'README.md': 'hello there\n' }, text: 'Report of iteration 1' }, prepared, ...turns('S-12')]);
+  await reviewScript(env, [{ output: CLEAN }, { output: FIX }, { output: CLEAN }, { output: NONE }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'S-12' });
+    await waitFor(served, 'S-12', 'ready_for_human_review', 1);
+    const said = await runCli(env, ['say', 'app', 'S-12', 'Add', 'a guard.']);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    await waitFor(served, 'S-12', 'ready_for_human_review', 3);
+    const log = await reviewLog(env);
+    assert.equal(log.length, 4);
+    const { prompt } = log[3]!;
+    assert.match(prompt, /^Simplification pass of ticket S-12, .* the change of iteration 3 /);
+    assert.match(prompt, /\n<\/task_file>\n\n<user_decisions>\n<user_message iteration="2" at="[^"]+">\nAdd a guard\.\n<\/user_message>\n<\/user_decisions>\n\n<ledger>\n/);
+    assert.match(prompt, /\n- The user's messages to the job [^\n]* What a message asked for is needed: never propose removing it\.\n/);
   } finally {
     await stop(served);
   }

@@ -1,6 +1,6 @@
 // The last review: a fresh read-only Agent SDK query() (the review's tools, isolation and sandbox,
 // src/review.ts) that reads a change its reviewers found clean the way its skills say, with the Task
-// file, the Patch and the worktree as its input, and answers with a summary and comments that only
+// file, the user's messages to the job, the Patch and the worktree as its input, and answers with a summary and comments that only
 // advise. Its method is the text of the skills the workflow names at its step (skillsMethod, read from
 // the job's copies), else of the workspace's last_review_skill: that folder is copied (copySkill) and
 // hashed, so every run of a job can read one fixed copy, whose text the prompt takes (skillMethod).
@@ -13,6 +13,8 @@ import { lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/prom
 import { basename, dirname, join } from 'node:path';
 import * as z from 'zod/v4';
 import { FactoryError } from './errors.js';
+import type { UserMessage } from './job-stream.js';
+import { USER_DECISIONS_RULE, userDecisionLines } from './prompts.js';
 import { cutBuffer, MAX_REVIEW_PATCH_BYTES, type ReviewOptions, runStructuredSession, type StructuredOutcome } from './review.js';
 import type { ResultAttemptRef } from './review-result-store.js';
 import { MAX_SKILL_BLOCKS_BYTES, omittedLines } from './skills.js';
@@ -297,6 +299,9 @@ export interface LastReviewInput {
   // The text of the step's skills (skillsMethod) or of last_review_skill (skillMethod); for a pin-bearing launch, the number of its step's pinned skills
   // instead (their instructions come first in the prompt, workflow-skill-launch.ts's withSkills).
   method: { text: string; omitted: string[] } | { pinned: number };
+  // The user's messages to the job up to and including the iteration read (messagesUpTo of
+  // src/execution/review-attempt-input.ts); without one the prompt says nothing of them.
+  userMessages?: UserMessage[];
 }
 
 // How a pin-bearing last review reviews: by its pinned skills, or without any by the Task and the rules.
@@ -304,7 +309,7 @@ export const PINNED_REVIEW_LINE = 'Review the change the way the skills listed a
 export const NO_SKILL_REVIEW_LINE = 'Review the Patch and changed files against the Task and repository rules. Give concrete advice anchored to lines on the Patch\'s added side.';
 
 // The prompt of the last review: what it reads and answers, then the review method (none for a
-// pin-bearing launch), the Task file and the Patch.
+// pin-bearing launch), the Task file, the user's messages when there are any and the Patch.
 export function lastReviewPrompt(input: LastReviewInput): string {
   const { method } = input;
   return readingPrompt(input, {
@@ -347,12 +352,13 @@ function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { op
   if (input.patchTruncated) {
     notes.push('The published Patch was cut at its size limit. Read the changed files in the worktree for the rest.');
   }
-  const { method } = input;
+  const { method, userMessages = [] } = input;
   const omitted = 'omitted' in method ? method.omitted : [];
   return [
     opening,
     `The current directory is the job's worktree: it holds the change, not committed. ${moving} each line number from the Patch below (its + side), not from the files. Your tools are Read, Grep and Glob; nothing else is available.`,
     ...advice,
+    ...(userMessages.length > 0 ? [`${USER_DECISIONS_RULE} Never ask to undo what a message asked for. A message that the change does not follow is worth a comment.`] : []),
     `- Do not spawn sub-agents and ask nothing.${!('pinned' in method) ? ' Where the method says to run a command or to read a diff, read the Patch and the files instead.'
       : method.pinned > 0 ? ' Where a skill says to run a command or to read a diff, read the Patch and the files instead.' : ''}`,
     '- Each comment: the path, the line of the file as the change leaves it (1 for the whole file), the text, and its kind: change (ask for a change), question (ask why), follow_up (worth a later ticket, not this change).',
@@ -370,6 +376,7 @@ function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { op
     input.task.trimEnd(),
     '</task_file>',
     '',
+    ...(userMessages.length > 0 ? ['<user_decisions>', ...userDecisionLines(userMessages), '</user_decisions>', ''] : []),
     ...notes.map((note) => `Note: ${note}`),
     '<patch>',
     (cut ? cutBuffer(input.patch, MAX_REVIEW_PATCH_BYTES) : input.patch.toString('utf8')).trimEnd(),

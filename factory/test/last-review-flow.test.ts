@@ -6,7 +6,8 @@
 // and a second one (an error, a skill folder without SKILL.md) stops the job on last_review_failed
 // before the commit, whose Retry runs it again or, with last_review_skill removed, prepares the MR
 // without it; an Accept over a stop runs it before the commit, a quick fix none, and the end of a
-// move's conflict turn is not stopped for one; Abort leaves no record; a Tests Fix's new iteration replaces the earlier iteration's run with its own.
+// move's conflict turn is not stopped for one; Abort leaves no record; a Tests Fix's new iteration replaces the earlier iteration's run with its own;
+// what the user told the job is in the prompt of the iteration that followed it, not in an earlier one's.
 // Each session leaves one unified result in its run's iteration with what it measured: a failed one
 // and its retry, one whose stream failed after its result, and one cancelled by Abort, by a newer
 // iteration's run or by a reset (in the archived job, not the ticket's next one) as cancelled. On the
@@ -340,6 +341,32 @@ test('LR2-5: a job fixed once runs one last review, of its clean iteration 2', a
     assert.equal(await exists(lastReviewPath(env, 'L-4', 1)), false);
     assert.ok(await exists(lastReviewPath(env, 'L-4', 2)));
     assert.deepEqual((await lastReviewEvents(env, 'L-4')).map((event) => event.iteration), [2]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a message to the ready job: the last review of the next iteration has it in its prompt; the one before had none', async () => {
+  const { env, repo } = await lastReviewEnv('last-review-told');
+  await putTask(env, repo, 'L-12', 'Greet the reader');
+  await script(env, [
+    ...cleanTurns('L-12'),
+    { write: { 'README.md': 'No people yet\n' }, text: 'Report of iteration 2' },
+    { write: { '.software-factory/L-12.mr.md': mrText('L-12') }, text: 'prepared again' },
+  ]);
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }, { output: CLEAN }, { output: ANSWER }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-12' });
+    await waitFor(served, 'L-12', 'ready_for_human_review', 1);
+    const said = await runCli(env, ['say', 'app', 'L-12', 'Write', 'No people yet.']);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    await waitFor(served, 'L-12', 'ready_for_human_review', 2);
+    const prompts = (await reviewLog(env)).map((run) => run.prompt).filter((prompt) => prompt.startsWith('Last review of ticket L-12, '));
+    assert.deepEqual(prompts.map((prompt) => /iteration (\d+):/.exec(prompt)![1]), ['1', '2']);
+    assert.ok(!prompts[0]!.includes('user_decisions'), prompts[0]);
+    assert.match(prompts[1]!, /\n<\/task_file>\n\n<user_decisions>\n<user_message iteration="2" at="[^"]+">\nWrite No people yet\.\n<\/user_message>\n<\/user_decisions>\n\n<patch>\n/);
+    assert.match(prompts[1]!, /\n- The user's messages to the job [^\n]* Never ask to undo what a message asked for\. [^\n]*\n- Do not spawn sub-agents/);
   } finally {
     await stop(served);
   }

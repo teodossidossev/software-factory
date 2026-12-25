@@ -330,7 +330,7 @@ describe('what the step\'s answer leads to', { concurrency: 4 }, () => {
 });
 
 describe('when the step runs and what it gets', { concurrency: 4 }, () => {
-  test('a message at the gate\'s failure in the first round: Implement runs again, the step reads iteration 2, then the round', TIMEOUT, () => flow('gate', {
+  test('a message at the gate\'s failure in the first round: Implement runs again, the step reads iteration 2 with the message in its prompt, then the round', TIMEOUT, () => flow('gate', {
     turns: [FIRST, FIXED, PREPARED], reviews: [NOTHING, CLEAN, NOTHING, CLEAN], gates: [{ error: 'The gate broke.' }, { error: 'The gate broke.' }, CLEAN],
   }, async (w) => {
     await inState(w, 'needs_human', 'gate_failed');
@@ -340,6 +340,10 @@ describe('when the step runs and what it gets', { concurrency: 4 }, () => {
     await ready(w);
     assert.deepEqual([await sessionsOf(w), (await codexLog(w.env)).length - gates], [[`${STEP} 1`, 'review 1', `${STEP} 2`, 'review 2'], 1]);
     assert.deepEqual(attemptsOf(await checkpointOf(w)).map((each) => each.disposition), ['completed', 'completed']);
+    const [before, , after] = (await reviewLog(w.env)).map(({ prompt }) => prompt);
+    assert.ok(!before!.includes('user_decisions'), before);
+    assert.match(after!, /\n<\/task_file>\n\n<user_decisions>\n<user_message iteration="2" at="[^"]+">\nGreet the reader\.\n<\/user_message>\n<\/user_decisions>\n\n<patch>\n/);
+    assert.match(after!, /\n- The user's messages to the job [^\n]* Never ask to undo what a message asked for\. [^\n]*\n- Do not spawn sub-agents/);
   }));
 
   test('the session gets the step\'s model and effort, the whole folder of every skill it names, and the last review\'s tools and denials', TIMEOUT, () => flow('session', {

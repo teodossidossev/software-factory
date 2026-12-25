@@ -30,6 +30,7 @@ import { factoryTokens } from '../secrets.js';
 import { lastReviewHasSkill, type LastReviewSkills, lastReviewSkills } from '../skills.js';
 import { TASK_DIR } from '../task-file.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
+import { messagesUpTo } from './review-attempt-input.js';
 import { type ClaudeSettings, recordLastReview } from './review-result-hooks.js';
 import { launchModel } from './workflow-step-model.js';
 import { publishHold } from './agent-holds.js';
@@ -272,9 +273,9 @@ export class LastReviewStep {
     return false;
   }
 
-  // One session: the input (the factory's copy of the Task file, the iteration's Patch, the method:
-  // of the listed skills in the job's snapshot, else of last_review_skill's copy, made first), then the
-  // session (its step's model and the job's review turn cap on the
+  // One session: the input (the factory's copy of the Task file, the iteration's Patch, the user's
+  // messages up to that iteration, the method: of the listed skills in the job's snapshot, else of
+  // last_review_skill's copy, made first), then the session (its step's model and the job's review turn cap on the
   // workflow engine, else the settings: workflow-step-model.ts; the review's settings, the job's path denials; no live
   // messages; as images only the iteration's dashboard screenshots, #screenshots).
   // Any error before the session ends is a failed one.
@@ -301,13 +302,15 @@ export class LastReviewStep {
       if (task === undefined) {
         throw new Error(`the job has no copy of ${TASK_DIR}/${ticket}.md`);
       }
-      const [{ patch }, meta] = await Promise.all([this.#store.jobs.readIteration(workspace, ticket, iteration), this.#store.jobs.readMeta(workspace, ticket, iteration)]);
+      const [{ patch }, meta, userMessages] = await Promise.all([
+        this.#store.jobs.readIteration(workspace, ticket, iteration), this.#store.jobs.readMeta(workspace, ticket, iteration), messagesUpTo(this.#store.jobs, job),
+      ]);
       const method = pinned !== undefined ? { pinned: pinned.skills.length }
         : follows !== undefined && 'skills' in follows ? await skillsMethod(follows.folder, follows.skills) : await skillMethod(this.#store.jobs.lastReviewSkillDir(workspace, ticket));
       // A workflow step's own effort (workflow-dispatch-steps.ts), else SF_REVIEW_EFFORT.
       const effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
       const images = await this.#screenshots(job);
-      outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method }), {
+      outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method, userMessages }), {
         cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns, signal: run.controller.signal, images,
         pathDenials: (sessionTmp) => pathDenials({ session: 'job', workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, sessionTmp }),
         ...launch,

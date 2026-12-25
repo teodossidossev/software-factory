@@ -4,8 +4,8 @@
 // step the workflow stands on, or the one that ran last, with that step's effort as its --effort (none
 // without one in the file). A Claude reviewer's --effort and its result name its step's effort, else
 // SF_REVIEW_EFFORT's. Without literals each launch keeps the setting
-// its action binding names; a classic claim, a run pinned to the classic engine and a literal the loader
-// refuses now, in an older snapshot, use the settings. Some cases read the selection alone from the
+// its action binding names; a run pinned to the classic engine and a literal the loader refuses now, in
+// an older snapshot, use the settings. Some cases read the selection alone from the
 // files a job left or holds while it runs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -70,20 +70,9 @@ const CAPS = { SF_MAX_TURNS: '40', SF_TURN_LIMIT_CONTINUES: '2', SF_REVIEW_MAX_T
 
 interface World { env: Env; repo: string; jobs: JobStore }
 
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
-// Workspace app with tests, a last review and the overlay given (undefined: none), and its Task; its
-// jobs are claimed on the workflow engine unless classic.
-async function world(name: string, text: string | undefined, options: { env?: Record<string, string>; front?: string; guard?: boolean; classic?: boolean; test?: string } = {}): Promise<World> {
+// Workspace app with tests, a last review and the overlay given (undefined: none), and its Task.
+async function world(name: string, text: string | undefined, options: { env?: Record<string, string>; front?: string; guard?: boolean; test?: string } = {}): Promise<World> {
   const env = await newEnv(name, gateEnv({ SF_SIMPLIFY: 'on', ...SETTINGS, ...options.env }));
-  if (options.classic !== true) {
-    await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-    await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
-  }
   const repo = await newRepo(env, `${name}-repo`, false);
   const skill = join(env.home, 'team-review');
   await mkdir(skill, { recursive: true });
@@ -450,8 +439,8 @@ test('each kind of pin, on the job or in the checkpoint alone, leaves the launch
 });
 
 // One job through all seven agent steps, and what they were launched with; none of its turns gets an effort.
-async function sevenSteps(name: string, text: string | undefined, env: Record<string, string>, classic = false): Promise<{ w: World; turns: unknown[]; reviews: unknown[]; gates: unknown[] }> {
-  const w = await world(name, text, { env, classic });
+async function sevenSteps(name: string, text: string | undefined, env: Record<string, string>): Promise<{ w: World; turns: unknown[]; reviews: unknown[]; gates: unknown[] }> {
+  const w = await world(name, text, { env });
   await script(w.env, [turn('world'), turn('reader'), MR_TURN]);
   await reviewScript(w.env, [FIX, CLEAN, SIMPLE, LAST]);
   await serving(w.env, async (served) => {
@@ -465,21 +454,6 @@ async function sevenSteps(name: string, text: string | undefined, env: Record<st
 
 const FROM_SETTINGS = { turns: Array(3).fill('set-implementer'), reviews: Array(4).fill('set-review'), gates: ['set-codex'] };
 const NO_MODEL = { turns: Array(3).fill(undefined), reviews: Array(4).fill(undefined), gates: [undefined] };
-
-test('a job claimed on classic uses the settings, whatever the overlay says', TIMEOUT, async () => {
-  const { w, ...launched } = await sevenSteps('step-model-classic', overlay(literals('own'), [ALL_LIMITED, RULED], EFFORTS), CAPS, true);
-  assert.equal((await jobOf(w)).engine, 'classic');
-  assert.deepEqual(launched, FROM_SETTINGS);
-  assert.deepEqual(await caps(w), { turns: [40, 40, 40], reviews: [30, 30, 30, 30] });
-  assert.deepEqual([await reviewEfforts(w), await resultEfforts(w, 'simplify', 2)], [Array(4).fill('high'), ['high']]);
-  assert.deepEqual(await launchModel(ports(w), await jobOf(w), 'simplify'), { model: 'set-review', literal: false, maxTurns: 30 });
-  assert.equal(Object.hasOwn((await snapshotOf(w)).payload, 'resolved_limits'), false);
-  assert.deepEqual(await nextReviewLimits(w), FACTORY_REVIEW_LIMITS);
-  // A setting of 0 minutes gives the turn no watch; without any setting the defaults.
-  assert.deepEqual([await nextWork(w), await nextWork(w, { toolStallMin: 0 }), await nextWork(w, {})], [FACTORY_WORK, [{ maxLines: 30, maxFiles: 2 }], workOf(30, 2, 10)]);
-  // Its snapshot holds the section, and nothing goes by it.
-  assert.deepEqual([(await snapshotOf(w)).payload.workflow.reviews?.gate_level, await nextRules(w)], ['full', FACTORY_RULES]);
-});
 
 test('the review rules a settings file states hold for the rounds of a new runner after the file and the settings changed; one it does not state follows the setting', TIMEOUT, async () => {
   const w = await world('step-rules-frozen', limited('reviews: {gate_level: auto, sensitive_paths: [greetings/**]}'), { env: { SF_GATE_LEVEL: 'full' }, front: 'review: claude\n' });
@@ -673,7 +647,8 @@ test('a snapshot without resolved_limits leaves the launches and the reviews the
     await refreeze(w, (_workflow, payload) => void delete payload.resolved_limits);
     const legacy = await readFile(file);
     assert.deepEqual([(await snapshotOf(w)).payload.workflow.limits.implementer_max_turns, await nextLimits(w)], [9, FACTORY_LIMITS]);
-    assert.deepEqual([await nextReviewLimits(w), await nextWork(w)], [FACTORY_REVIEW_LIMITS, FACTORY_WORK]);
+    // A setting of 0 minutes gives the turn no watch; without any setting the defaults.
+    assert.deepEqual([await nextReviewLimits(w), await nextWork(w), await nextWork(w, { toolStallMin: 0 }), await nextWork(w, {})], [FACTORY_REVIEW_LIMITS, FACTORY_WORK, [{ maxLines: 30, maxFiles: 2 }], workOf(30, 2, 10)]);
     await release(w, 'world');
     await waitFor(served, T, 'ready_for_human_review', 1);
     assert.deepEqual(await readFile(file), legacy);

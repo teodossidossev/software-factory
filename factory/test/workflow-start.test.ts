@@ -4,9 +4,9 @@
 // retired; a blocked publication fails the Start with start_failed before launch and a retry
 // replaces the bytes a failed claim left; the tests slot stays without a test command, the e2e
 // step only with an e2e command; an overlay saved by the dashboard's editor is what the next manual
-// and queued claims freeze; the frozen reviewer flags match the classic engine's choice at the
-// claim, on the workflow engine also from the settings files' claude_review; where the workspace requires plan approval, every new claim (manual, queued, canary,
-// Restart with or without kept files) needs the approval of the exact text it read, and an edit after
+// and queued claims freeze; the frozen reviewer flags match the job's own choice at the claim, also
+// from the settings files' claude_review; where the workspace requires plan approval, every new claim
+// (manual, queued, Restart with or without kept files) needs the approval of the exact text it read, and an edit after
 // it reaches none of the first copies; a Task's design claim is admitted, approved, frozen and published at every claim,
 // and its Implement and Fix launches mount the pinned prototype (the section at the end). Those tests run a real Execution in this process (the fake Claude Code as the
 // Implementer, its turn held so no review starts) and abort their live jobs at the end. The last
@@ -31,14 +31,13 @@ import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { lockPath, runnerLauncher } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
-import { prepareWorkflowSnapshot, readVerifiedSnapshot, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { prepareWorkflowSnapshot, readVerifiedSnapshot, readWorkflowSnapshot, type SnapshotClaim, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { resolveWorkflowSkillPins, skillRegistryView } from '../src/workflow-skills.js';
 import { contentDigest, materializeSkillSource, openMirror, readSkillFiles } from '../src/skill-source-store.js';
 import { ControlPart } from '../src/execution/control.js';
 import { Core } from '../src/execution/core.js';
 import { discardRestartHold } from '../src/execution/restart-retirement.js';
-import { ClaimBudgets, prepareRestartClaim, restartClaimBytes } from '../src/execution/workflow-budget.js';
-import { inspectWorkspaceEngine, setWorkspaceEngine } from '../src/workspace-engine.js';
+import { prepareRestartClaim, restartClaimBytes } from '../src/execution/workflow-budget.js';
 import { RetirementError, removeOwnWorktree, restoreRetiredWorktree, retireWorktree } from '../src/worktree.js';
 import { FactoryError } from '../src/errors.js';
 import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
@@ -55,7 +54,6 @@ import { ACK_PREFIX, Acknowledgement, type AgentLaunch, prepareGuardedLaunch, re
 import { heldError } from '../src/execution/agent-holds.js';
 import { GuardRefusal } from '../src/protected-paths.js';
 import { withSkills } from '../src/execution/workflow-skill-launch.js';
-import { statusOf } from '../src/http.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
 import { Setup } from '../src/setup.js';
 import type { TurnError } from '../src/turn-failure.js';
@@ -117,6 +115,8 @@ async function putTask(world: World, ticket: string, ...lines: string[]): Promis
   return content;
 }
 
+// A claim's snapshot, prepared apart from the claim: the lists of the template need no installed skill.
+const CLAIM: SnapshotClaim = { members: async () => new Set(), workflow: true };
 const snapshotPath = (world: World, ticket: string): string => join(world.jobs.dir('app', ticket), 'workflow.snapshot.json');
 const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
 const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -155,7 +155,7 @@ test('manual and queued claims publish the snapshot before the first job.json: i
     for (const [ticket, content] of Object.entries(contents)) {
       const { bytes, digest, payload } = await readSnapshot(w, ticket);
       const workspace = await resolveWorkspace('app', w.env.config);
-      assert.deepEqual(bytes, await prepareWorkflowSnapshot(workspace, w.config, content, ticket === 'W-2' ? 'codex' : undefined, w.env.config));
+      assert.deepEqual(bytes, await prepareWorkflowSnapshot(workspace, w.config, content, ticket === 'W-2' ? 'codex' : undefined, w.env.config, CLAIM));
       assert.equal(digest, workflowSnapshotDigest(payload));
       assert.equal((await stat(snapshotPath(w, ticket))).mode & 0o777, 0o600);
       assert.equal((await stat(w.jobs.dir('app', ticket))).mode & 0o777, 0o700);
@@ -200,12 +200,18 @@ test('an invalid Task or overlay refuses manual and queued Starts with invalid_c
     }
     assert.equal(await exists(w.jobs.dir('app', 'W-4')), false);
     await nothingOf(w, 'W-4');
-    // The floor, refused the same way; with SF_REVIEW off (here) and another category missing, the
-    // review's gap is no longer allowed either.
+    // A step of a required check given another action: refused at that action.
     await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  evidence: {action: clean}\n');
     await assert.rejects(w.execution.start('app', 'W-4'), {
+      code: 'invalid_content', message: 'workflows/app.yaml:4:14: steps.evidence.action: No job can run the step evidence with this action: leave its action out.',
+    });
+    await nothingOf(w, 'W-4');
+    // The floor, refused the same way; with SF_REVIEW off (here) and another category missing, the
+    // review's gap is not allowed either.
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nbindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n');
+    await assert.rejects(w.execution.start('app', 'W-4'), {
       code: 'invalid_content',
-      message: 'classic.yaml: flow.children.8: Every route to a delivery step must run a review; one does not.\nworkflows/app.yaml: (root): Every route to a delivery step must run the evidence check; one does not.',
+      message: 'classic.yaml: flow.children.8: Every route to a delivery step must run a review; one does not.\nworkflows/app.yaml: (root): Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.',
     });
     await nothingOf(w, 'W-4');
   } finally {
@@ -213,13 +219,12 @@ test('an invalid Task or overlay refuses manual and queued Starts with invalid_c
   }
 });
 
-test('a workflow file whose steps stand where no job can go on: on the workflow engine a manual and a queued Start are refused with invalid_content and the sentence, and nothing is created; on the classic engine the same file starts a job', TIMEOUT, async () => {
+test('a workflow file whose steps stand where no job can go on: a manual and a queued Start are refused with invalid_content and the sentence, and nothing is created', TIMEOUT, async () => {
   const w = await world('wf-order');
   try {
     await putTask(w, 'W-5');
     await mkdir(join(w.env.config, 'workflows'));
     await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step:\n      id: proofread\n      executor: claude\n      action: claude_review\n');
-    await workflowWorkspace(w);
     for (const queued of [false, true]) {
       await assert.rejects(w.execution.start('app', 'W-5', { queued }), {
         code: 'invalid_content',
@@ -228,10 +233,6 @@ test('a workflow file whose steps stand where no job can go on: on the workflow 
       assert.equal(await exists(w.jobs.dir('app', 'W-5')), false);
       await nothingOf(w, 'W-5');
     }
-    await workflowWorkspace(w, 'classic');
-    await w.execution.start('app', 'W-5');
-    assert.equal((await w.jobs.read('app', 'W-5'))?.ticket, 'W-5');
-    assert.ok(stepIds((await readSnapshot(w, 'W-5')).payload.workflow.flow).includes('proofread'));
   } finally {
     await shutdown(w);
   }
@@ -250,7 +251,7 @@ test('a snapshot that cannot be published fails the Start with start_failed befo
     await writeFile(snapshotPath(w, 'W-6'), 'orphan');
     await w.execution.start('app', 'W-6');
     const { bytes } = await readSnapshot(w, 'W-6');
-    assert.deepEqual(bytes, await prepareWorkflowSnapshot(await resolveWorkspace('app', w.env.config), w.config, content, undefined, w.env.config));
+    assert.deepEqual(bytes, await prepareWorkflowSnapshot(await resolveWorkspace('app', w.env.config), w.config, content, undefined, w.env.config, CLAIM));
     assert.equal((await w.jobs.read('app', 'W-6'))?.state, 'working');
     // A link left at the path is replaced by the file, never followed.
     await putTask(w, 'W-11');
@@ -306,7 +307,7 @@ test('an overlay saved by the dashboard\'s editor (saveWorkflowOverlay) is what 
   }
 });
 
-test('the frozen reviewer flags match the classic engine\'s choice at the claim: review: claude both, review: codex the gate alone, no key under SF_CLAUDE_REVIEW=ticket the gate alone', TIMEOUT, async () => {
+test('the frozen reviewer flags match the job\'s claude_review at the claim: review: claude both, review: codex the gate alone, no key under SF_CLAUDE_REVIEW=ticket the gate alone', TIMEOUT, async () => {
   const w = await world('wf-reviewers', {}, { review: true, gate: { on: true, codexPath: fakeCodex }, claudeReview: 'ticket' });
   try {
     const cases = [['W-8', 'review: claude', true], ['W-9', 'review: codex', false], ['W-10', '', false]] as const;
@@ -319,7 +320,6 @@ test('the frozen reviewer flags match the classic engine\'s choice at the claim:
         const find = (node: Node): Node[] => (isGroup(node) ? node.children.flatMap(find) : node.id === id ? [node] : []);
         return (find(payload.workflow.flow)[0] as { enabled?: boolean } | undefined)?.enabled;
       };
-      // The classic engine runs the Claude review on job.claude_review and the gate whenever it is on.
       assert.deepEqual([job.claude_review, flag('claude_review'), flag('codex_gate')], [claude, claude, true], ticket);
       assert.deepEqual(payload.required_check_ids[0], { any_of: claude ? ['claude_review', 'codex_gate'] : ['codex_gate'] });
       assert.deepEqual(payload.floor_gaps, []);
@@ -392,14 +392,14 @@ test('plan approval (advisory): a Start needs none, without an overlay and with 
   }
 });
 
-test('plan approval (required): manual, queued and canary claims without an approval, with a stale one or with an unreadable History are refused before anything is created or a finished job archived; the approved revision starts', TIMEOUT, async () => {
+test('plan approval (required): manual and queued claims without an approval, with a stale one or with an unreadable History are refused before anything is created or a finished job archived; the approved revision starts', TIMEOUT, async () => {
   const w = await world('wf-approval-required');
   try {
     await requireApproval(w);
     const content = await putTask(w, 'P-3');
     await w.jobs.write(failedJob('P-3'));
     const refusedEverywhere = async (expected: { code: string; message: string | RegExp }): Promise<void> => {
-      for (const options of [{}, { queued: true }, { canary: true }]) {
+      for (const options of [{}, { queued: true }]) {
         await assert.rejects(w.execution.start('app', 'P-3', options), expected, JSON.stringify(options));
       }
       assert.equal((await w.jobs.read('app', 'P-3'))?.state, 'failed');
@@ -431,14 +431,6 @@ test('plan approval (required): manual, queued and canary claims without an appr
     await approve(w, 'P-4');
     await w.execution.start('app', 'P-4', { queued: true });
     assert.equal((await w.jobs.read('app', 'P-4'))?.task_sha256, sha(content4));
-    // A canary claim, approved, on the workflow engine.
-    const content6 = await putTask(w, 'P-6');
-    await assert.rejects(w.execution.start('app', 'P-6', { canary: true }), unapproved('P-6', sha(content6)));
-    await nothingOf(w, 'P-6');
-    await approve(w, 'P-6');
-    await w.execution.start('app', 'P-6', { canary: true });
-    const canary = (await w.jobs.read('app', 'P-6'))!;
-    assert.deepEqual([canary.engine, canary.task_sha256], ['workflow', sha(content6)]);
   } finally {
     await shutdown(w);
   }
@@ -457,7 +449,7 @@ test('plan approval (required): Restart and Restart --keep-files refused without
     await w.execution.start('app', 'P-5');
     assert.deepEqual(await firstCopies(w, 'P-5'), [approved, approved, approved, sha(approved)]);
     const workspace = await resolveWorkspace('app', w.env.config);
-    assert.deepEqual((await readSnapshot(w, 'P-5')).bytes, await prepareWorkflowSnapshot(workspace, w.config, approved, undefined, w.env.config));
+    assert.deepEqual((await readSnapshot(w, 'P-5')).bytes, await prepareWorkflowSnapshot(workspace, w.config, approved, undefined, w.env.config, CLAIM));
     assert.equal(await readFile(join(w.repo, '.software-factory', 'P-5.md'), 'utf8'), late);
     // The job ends; its text was edited after the approval.
     await w.execution.abort('app', 'P-5', false);
@@ -480,7 +472,7 @@ test('plan approval (required): Restart and Restart --keep-files refused without
     const restarted = await w.execution.restart('app', 'P-5', true);
     assert.deepEqual(restarted.kept, ['kept.txt']);
     assert.deepEqual(await firstCopies(w, 'P-5'), [late, late, late, sha(late)]);
-    assert.deepEqual((await readSnapshot(w, 'P-5')).bytes, await prepareWorkflowSnapshot(workspace, w.config, late, undefined, w.env.config));
+    assert.deepEqual((await readSnapshot(w, 'P-5')).bytes, await prepareWorkflowSnapshot(workspace, w.config, late, undefined, w.env.config, CLAIM));
   } finally {
     await shutdown(w);
   }
@@ -538,7 +530,7 @@ function mrText(ticket: string): string {
 // beside the frozen snapshot's reviewer flags, reviewer group and gaps.
 async function reviewRounds(name: string, extra: Record<string, string>, tickets: [string, string | undefined][]): Promise<Record<string, unknown[]>> {
   const env = await newEnv(name, { SF_CODEX: fakeCodex, SF_GATE_LEVEL: 'full', ...extra });
-  const repo = await newRepo(env, `${name}-repo`, false);
+  const repo = await newRepo(env, `${name}-repo`, false, 'echo all tests passed');
   const jobs = new JobStore(env.state);
   const reviewed = extra.SF_REVIEW === 'on';
   for (const [ticket, line] of tickets) {
@@ -572,7 +564,7 @@ async function reviewRounds(name: string, extra: Record<string, string>, tickets
   return found;
 }
 
-test('classic reviewer invocations match the frozen flags: the reviewers that ran each first round are the snapshot\'s enabled ones and its reviewer group', { timeout: 300_000 }, async () => {
+test('the reviewer invocations match the frozen flags: the reviewers that ran each first round are the snapshot\'s reviewer group; the gate\'s own flag is the workflow\'s word, on while the setting keeps the gate off', { timeout: 300_000 }, async () => {
   const both = (...ids: string[]): unknown[] => [{ any_of: ids }];
   // The review and the gate on, SF_CLAUDE_REVIEW=ticket: review: claude both, review: codex and no key the gate alone.
   assert.deepEqual(await reviewRounds('wf-rounds-ticket', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_CLAUDE_REVIEW: 'ticket' }, [['V-1', 'review: claude'], ['V-2', 'review: codex'], ['V-3', undefined]]), {
@@ -584,13 +576,13 @@ test('classic reviewer invocations match the frozen flags: the reviewers that ra
   assert.deepEqual(await reviewRounds('wf-rounds-always', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_CLAUDE_REVIEW: 'always' }, [['V-4', undefined]]), {
     'V-4': [['claude', 'codex'], true, true, both('claude_review', 'codex_gate'), []],
   });
-  // The gate off: Claude alone, even for review: codex.
+  // The gate off: Claude alone, even for review: codex. The gate's step keeps its enabled: every round reads the setting.
   assert.deepEqual(await reviewRounds('wf-rounds-gate-off', { SF_REVIEW: 'on', SF_GATE: 'off', SF_CLAUDE_REVIEW: 'ticket' }, [['V-5', 'review: codex']]), {
-    'V-5': [['claude'], true, false, both('claude_review'), []],
+    'V-5': [['claude'], true, true, both('claude_review'), []],
   });
   // The gate on but Codex missing (SF_CODEX names no executable file): Claude alone too.
   assert.deepEqual(await reviewRounds('wf-rounds-codex-missing', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_CODEX: '/nonexistent-sf-codex/codex', SF_CLAUDE_REVIEW: 'ticket' }, [['V-7', 'review: codex']]), {
-    'V-7': [['claude'], true, false, both('claude_review'), []],
+    'V-7': [['claude'], true, true, both('claude_review'), []],
   });
   // Both switches off and no last review: no reviewer runs, no group, the allowed gap.
   assert.deepEqual(await reviewRounds('wf-rounds-off', { SF_REVIEW: 'off', SF_GATE: 'off' }, [['V-6', 'review: claude']]), {
@@ -609,13 +601,12 @@ async function reviewSetup(world: World, ticket: string, ...lines: string[]): Pr
   return [job.claude_review, events.map((event) => [event.claude_review, event.reason]), stepsOf(workflow.flow).find(({ id }) => id === 'claude_review')!.enabled, workflow.reviews];
 }
 
-test('real starts on the workflow engine go by the settings files\' claude_review over SF_CLAUDE_REVIEW and under the Task\'s key, in job.json, the event and the snapshot alike; a changed file reaches only the jobs started after it', TIMEOUT, async () => {
+test('real starts go by the settings files\' claude_review over SF_CLAUDE_REVIEW and under the Task\'s key, in job.json, the event and the snapshot alike; a changed file reaches only the jobs started after it', TIMEOUT, async () => {
   const gate = { on: true as const, codexPath: fakeCodex };
   const says = (word: string): [string, boolean, string] => [word, word === 'always', `the job's workflow says claude_review: ${word}`];
   for (const [setting, word, other] of [['ticket', 'always', 'ticket'], ['always', 'ticket', 'always']] as const) {
     const w = await world(`wf-file-${word}`, {}, { review: true, gate, claudeReview: setting });
     try {
-      await workflowWorkspace(w);
       await mkdir(join(w.env.config, 'workflows'), { recursive: true });
       const save = (name: string, base: string, value: string): Promise<void> => writeFile(join(w.env.config, 'workflows', `${name}.yaml`), `schema_version: 1\nextends: ${base}\nreviews:\n  claude_review: ${value}\n`);
       await save('_shared', 'classic', word);
@@ -639,26 +630,15 @@ test('real starts on the workflow engine go by the settings files\' claude_revie
   }
 });
 
-test('the settings files\' claude_review with SF_REVIEW=off is the job\'s answer, both frozen reviews off; the classic engine goes by SF_CLAUDE_REVIEW although its snapshot holds the section', TIMEOUT, async () => {
-  const gate = { on: true as const, codexPath: fakeCodex };
-  for (const [name, settings, engine, expected] of [
-    ['wf-file-review-off', { review: false, gate, claudeReview: 'ticket' }, 'workflow', [true, [[true, 'the job\'s workflow says claude_review: always']], false]],
-    ['wf-file-classic-ticket', { review: true, gate, claudeReview: 'ticket' }, 'classic', [false, [[false, 'SF_CLAUDE_REVIEW=ticket']], false]],
-    ['wf-file-classic-always', { review: true, gate, claudeReview: 'always' }, 'classic', [true, [[true, 'SF_CLAUDE_REVIEW=always']], true]],
-  ] as const) {
-    const w = await world(name, {}, settings);
-    try {
-      if (engine === 'workflow') {
-        await workflowWorkspace(w);
-      }
-      const word = settings.claudeReview === 'ticket' ? 'always' : 'ticket';
-      await mkdir(join(w.env.config, 'workflows'), { recursive: true });
-      await writeFile(join(w.env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nreviews: {claude_review: ${word}}\n`);
-      assert.deepEqual(await reviewSetup(w, 'F-4'), [...expected, { claude_review: word }], name);
-      assert.equal((await w.jobs.read('app', 'F-4'))!.engine ?? 'classic', engine);
-    } finally {
-      await shutdown(w);
-    }
+test('the settings files\' claude_review with SF_REVIEW=off is the job\'s answer, both frozen reviews off', TIMEOUT, async () => {
+  const w = await world('wf-file-review-off', {}, { review: false, gate: { on: true, codexPath: fakeCodex }, claudeReview: 'ticket' });
+  try {
+    await mkdir(join(w.env.config, 'workflows'), { recursive: true });
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nreviews: {claude_review: always}\n');
+    assert.deepEqual(await reviewSetup(w, 'F-4'), [true, [[true, 'the job\'s workflow says claude_review: always']], false, { claude_review: 'always' }]);
+    assert.equal((await w.jobs.read('app', 'F-4'))!.engine, 'workflow');
+  } finally {
+    await shutdown(w);
   }
 });
 
@@ -695,17 +675,6 @@ async function skillSource(world: World, id: string, files: Record<string, strin
 
 async function writeSkillRegistry(world: World, sources: unknown[], revision = 1): Promise<void> {
   await writeFile(join(world.env.config, 'skill-sources.json'), JSON.stringify({ schema_version: 1, revision, sources }), { mode: 0o600 });
-}
-
-// The workspace switched to the workflow engine (its settings file as a recorded switch writes it).
-async function workflowWorkspace(world: World, mode: 'workflow' | 'classic' = 'workflow'): Promise<void> {
-  const dir = join(world.env.state, 'workspace-engines');
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  if (mode === 'classic') {
-    history.push({ mode: 'classic', revision: 2, at: '2026-12-14T11:00:00.000Z', actor: 'user', via: 'cli' } as never);
-  }
-  await writeFile(join(dir, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode, revision: history.length, history }), { mode: 0o600 });
 }
 
 const OVERLAY = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {skills: [tdd, implement]}\n  claude_review: {skills: [grilling]}\n';
@@ -770,23 +739,21 @@ async function recordedSkills(world: World, ticket: string): Promise<{ steps: un
 }
 const notInstalled = (place: string, skill: number): { code: string; message: string } => ({ code: 'invalid_content', message: `${place}: Skill ${skill} is not installed (sf skills lists the installed ones).` });
 
-test('skills: a claim by hand, a queued one and a classic one record the steps\' lists, an empty one included, and the template\'s where no file sets one; the snapshot has them and no pins, and no registry is read', TIMEOUT, async () => {
+test('skills: a claim by hand and a queued one record the steps\' lists, an empty one included, and the template\'s where no file sets one; the snapshot has them and no pins, and no registry is read', TIMEOUT, async () => {
   const w = await listedWorld('wf-skill-claims');
   try {
     await writeFile(join(w.env.config, 'skill-sources.json'), 'not json', { mode: 0o600 });
     const workspace = await resolveWorkspace('app', w.env.config);
     const steps = { ...TEMPLATE_LISTS, implement: ['tdd', 'implement'], claude_review: ['grilling'] };
-    for (const [ticket, mode, queued, line, expected] of [
-      ['K-1', 'workflow', false, 'overrides: fix:skills=implement, codex_gate:skills=[]', { ...steps, fix: ['implement'], codex_gate: [] }],
-      ['K-2', 'workflow', true, undefined, steps],
-      ['K-3', 'classic', false, 'overrides: fix:skills=implement', { ...steps, fix: ['implement'] }],
+    for (const [ticket, queued, line, expected] of [
+      ['K-1', false, 'overrides: fix:skills=implement, codex_gate:skills=[]', { ...steps, fix: ['implement'], codex_gate: [] }],
+      ['K-2', true, undefined, steps],
     ] as const) {
-      await workflowWorkspace(w, mode);
       const content = await putTask(w, ticket, ...(line === undefined ? [] : [line]));
       await w.execution.start('app', ticket, { queued });
       const { bytes, payload } = await readSnapshot(w, ticket);
       assert.equal(Object.hasOwn(payload, 'skill_pins'), false, ticket);
-      assert.deepEqual(bytes, await prepareWorkflowSnapshot(workspace, w.config, content, undefined, w.env.config, { members: async () => new Set(['tdd', 'implement', 'grilling']), workflow: mode === 'workflow' }), ticket);
+      assert.deepEqual(bytes, await prepareWorkflowSnapshot(workspace, w.config, content, undefined, w.env.config, { members: async () => new Set(['tdd', 'implement', 'grilling']), workflow: true }), ticket);
       const { steps: recorded, versions } = await recordedSkills(w, ticket);
       assert.deepEqual(recorded, expected, ticket);
       assert.ok(['tdd', 'implement', 'grilling'].every((skill) => versions.includes(skill)), versions.join(', '));
@@ -799,16 +766,13 @@ test('skills: a claim by hand, a queued one and a classic one record the steps\'
 test('skills: a claim refuses a skill that is not installed, and one at the Design review (invalid_content), before anything is created, by its place; the template\'s list at a step whose launch takes no skills is in neither the snapshot nor the event', TIMEOUT, async () => {
   const w = await listedWorld('wf-skill-refused');
   try {
-    for (const mode of ['workflow', 'classic'] as const) {
-      await workflowWorkspace(w, mode);
-      await putTask(w, 'K-4', 'overrides: implement:skills=tdd+nobody');
-      await assert.rejects(w.execution.start('app', 'K-4'), notInstalled('.software-factory/K-4.md: overrides entry 1', 2));
-      await nothingOf(w, 'K-4');
-      // An installed skill at a step whose launch uses none.
-      await putTask(w, 'K-5', 'overrides: design_review:skills=tdd');
-      await assert.rejects(w.execution.start('app', 'K-5'), { code: 'invalid_content', message: '.software-factory/K-5.md: overrides entry 1: This step\'s launch takes no skills.' });
-      await nothingOf(w, 'K-5');
-    }
+    await putTask(w, 'K-4', 'overrides: implement:skills=tdd+nobody');
+    await assert.rejects(w.execution.start('app', 'K-4'), notInstalled('.software-factory/K-4.md: overrides entry 1', 2));
+    await nothingOf(w, 'K-4');
+    // An installed skill at a step whose launch uses none.
+    await putTask(w, 'K-5', 'overrides: design_review:skills=tdd');
+    await assert.rejects(w.execution.start('app', 'K-5'), { code: 'invalid_content', message: '.software-factory/K-5.md: overrides entry 1: This step\'s launch takes no skills.' });
+    await nothingOf(w, 'K-5');
     // The gate given to an agent that takes no skills: its list from the template goes, the others stay.
     const bound = 'schema_version: 1\nextends: classic\nbindings:\n  executors:\n    gemini: {kind: agent, handler: gemini}\n  actions:\n    codex_gate: {executor: gemini, handler: codex_gate}\nsteps:\n  codex_gate: {executor: gemini}\n';
     await writeFile(join(w.env.config, 'workflows', 'app.yaml'), bound);
@@ -829,7 +793,6 @@ test('skills: Restart validates early before the runner stops (an invalid one ke
   const unknown = OVERLAY.replace('grilling', 'unknown-skill');
   const refusal = notInstalled(`workflows/app.yaml:5:19: steps.claude_review.skills`, 1);
   try {
-    await workflowWorkspace(w);
     await putTask(w, 'K-7');
     await w.execution.start('app', 'K-7');
     await w.execution.abort('app', 'K-7', false);
@@ -883,7 +846,6 @@ async function prompts(world: World, ticket: string): Promise<string[]> {
 test('skills: a claimed job keeps the lists it recorded across an edit of the workspace\'s file, on Resume and on a takeover of its folder; its Start prompt begins with /implement only when its Implement step\'s list holds it', TIMEOUT, async () => {
   const w = await listedWorld('wf-skill-frozen');
   try {
-    await workflowWorkspace(w);
     await putTask(w, 'K-9');
     await w.execution.start('app', 'K-9');
     const claimed = await readSnapshot(w, 'K-9');
@@ -920,7 +882,6 @@ test('skills: a claimed job keeps the lists it recorded across an edit of the wo
 test('skills: a job an earlier factory claimed with pins goes on with them, across an edit of the workspace\'s file and a bump of the source; its Restart claims without pins',TIMEOUT, async () => {
   const { w, pstack, ux } = await skillWorld('wf-skill-pinned');
   try {
-    await workflowWorkspace(w);
     await putTask(w, 'K-12');
     await w.execution.start('app', 'K-12');
     await prompts(w, 'K-12');
@@ -947,7 +908,6 @@ test('skills: a job an earlier factory claimed with pins goes on with them, acro
 test('skills: the turns and the review of a job with pins use its pins alone, not the lists its skills event holds: a Resume that opens a new session, its review and its Fix carry no /implement and no recorded skill', TIMEOUT, async () => {
   const { w } = await skillWorld('wf-skill-pinned-run', { SF_REVIEW: 'on' }, { review: true });
   try {
-    await workflowWorkspace(w);
     await putTask(w, 'K-13');
     // The first turn reports no session, so the Resume opens one; no turn's session has an implement skill.
     await script(w.env, [
@@ -990,32 +950,22 @@ async function hookScript(world: World, text: string | undefined): Promise<void>
   await mkdir(join(world.env.config, 'hooks'), { recursive: true });
   await (text === undefined ? rm(join(world.env.config, 'hooks', 'lint.sh'), { force: true }) : writeFile(join(world.env.config, 'hooks', 'lint.sh'), text));
 }
-// The workspace's engine as its recorded switches leave it: workflow, then (rolled back) classic.
-async function engineHistory(world: World, modes: Array<'workflow' | 'classic'>): Promise<void> {
-  const at = new Date().toISOString();
-  const history = modes.map((mode, index) => ({ mode, revision: index + 1, at, actor: 'user', via: 'cli', ...(mode === 'workflow' ? { canaries: [`C-1@${at}`, `C-2@${at}`] } : {}) }));
-  await mkdir(join(world.env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(world.env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: modes.at(-1), revision: modes.length, history }));
-}
 const missingHook = { code: 'invalid_content', message: 'hooks/lint.sh: bindings.hooks.lint: The hook\'s script is missing.' };
 const changedHook = { code: 'invalid_content', message: 'hooks/lint.sh: bindings.hooks.lint: The hook\'s script is not the registered one: its SHA-256 differs.' };
 
-test('hooks at the claim: a workflow Start and a canary are refused on a missing or changed script before anything is created; an invalid Restart keeps the old job, its branch and its worktree', TIMEOUT, async () => {
+test('hooks at the claim: a manual and a queued Start are refused on a missing or changed script before anything is created; an invalid Restart keeps the old job, its branch and its worktree', TIMEOUT, async () => {
   const w = await world('wf-hooks-claim');
   try {
     await hookOverlay(w);
     await putTask(w, 'H-1');
-    await hookScript(w, undefined);
-    await assert.rejects(w.execution.start('app', 'H-1', { canary: true }), missingHook);
-    await hookScript(w, `${HOOK_SCRIPT}# edited\n`);
-    await assert.rejects(w.execution.start('app', 'H-1', { canary: true }), changedHook);
-    await nothingOf(w, 'H-1');
-    await engineHistory(w, ['workflow']);
-    for (const queued of [false, true]) {
-      await assert.rejects(w.execution.start('app', 'H-1', { queued }), changedHook, String(queued));
+    for (const [text, refusal] of [[undefined, missingHook], [`${HOOK_SCRIPT}# edited\n`, changedHook]] as const) {
+      await hookScript(w, text);
+      for (const queued of [false, true]) {
+        await assert.rejects(w.execution.start('app', 'H-1', { queued }), refusal, String(queued));
+      }
+      await nothingOf(w, 'H-1');
     }
-    await nothingOf(w, 'H-1');
-    // The registered bytes: the workflow claim goes on.
+    // The registered bytes: the claim goes on.
     await hookScript(w, HOOK_SCRIPT);
     await w.execution.start('app', 'H-1');
     assert.equal((await w.jobs.read('app', 'H-1'))!.engine, 'workflow');
@@ -1081,34 +1031,12 @@ test('skills: both snapshot readers keep pinless snapshots as they were and refu
   }
 });
 
-test('hooks at the claim: after the rollback a classic manual and queued Start and a Restart read no script, missing or changed', TIMEOUT, async () => {
-  const w = await world('wf-hooks-classic');
-  try {
-    await hookOverlay(w);
-    await engineHistory(w, ['workflow', 'classic']);
-    await hookScript(w, undefined);
-    await putTask(w, 'H-2');
-    await putTask(w, 'H-3');
-    await w.execution.start('app', 'H-2');
-    await w.execution.start('app', 'H-3', { queued: true });
-    assert.deepEqual([(await w.jobs.read('app', 'H-2'))!.engine, (await w.jobs.read('app', 'H-3'))!.engine], ['classic', 'classic']);
-    await w.execution.abort('app', 'H-2', false);
-    await hookScript(w, `${HOOK_SCRIPT}# changed\n`);
-    const restarted = await w.execution.restart('app', 'H-2');
-    assert.equal(restarted.state === 'starting' || restarted.state === 'working', true);
-    assert.equal((await w.jobs.read('app', 'H-2'))!.engine, 'classic');
-  } finally {
-    await shutdown(w);
-  }
-});
-
 test('hooks at the claim: a script changed while Restart\'s runner drains is not read again once the old worktree and branch are retired; the claim keeps the snapshot its precheck verified, and the launch catches the change (hook_failed)', TIMEOUT, async () => {
   const w = await world('wf-hooks-drain');
   const original = ControlPart.prototype.endSession;
   try {
     await hookOverlay(w);
     await hookScript(w, HOOK_SCRIPT);
-    await engineHistory(w, ['workflow']);
     await putTask(w, 'H-4');
     await w.execution.start('app', 'H-4');
     await w.execution.abort('app', 'H-4', false);
@@ -1141,17 +1069,16 @@ test('hooks at the claim: a script changed while Restart\'s runner drains is not
 
 // The start_warning lines of the ticket's log.
 const startWarnings = async (world: World, ticket: string): Promise<EventLine[]> => (await eventLines(world, ticket)).filter(({ type }) => type === 'start_warning');
-// The one a claim writes on the workflow engine in a workspace without a test command.
+// The one a claim writes in a workspace without a test command.
 async function warnedOnce(world: World, ticket: string): Promise<void> {
   const job = (await world.jobs.read('app', ticket))!;
   assert.equal(job.engine, 'workflow', ticket);
   assert.deepEqual(await startWarnings(world, ticket), [{ ts: job.created_at, iteration: 0, type: 'start_warning', text: NO_TEST_COMMAND_WARNING }], ticket);
 }
 
-test('a claim on the workflow engine without a test command writes the warning once, before the skills: a Start by hand, one from the queue, a canary of a classic workspace and a Restart in its own new log; a refused Start or Restart writes none', TIMEOUT, async () => {
+test('a claim without a test command writes the warning once, before the skills: a Start by hand, one from the queue and a Restart in its own new log; a refused Start or Restart writes none', TIMEOUT, async () => {
   const w = await world('wf-start-warning');
   try {
-    await workflowWorkspace(w);
     await putTask(w, 'S-1');
     await putTask(w, 'S-2');
     assert.equal((await w.execution.start('app', 'S-1')).state, 'working');
@@ -1174,14 +1101,6 @@ test('a claim on the workflow engine without a test command writes the warning o
     assert.equal(again.state, 'working');
     assert.notEqual((await w.jobs.read('app', 'S-1'))!.created_at, first.created_at);
     await warnedOnce(w, 'S-1');
-    // The job's engine decides, not the workspace's: a canary warns, a classic job beside it does not.
-    await workflowWorkspace(w, 'classic');
-    await putTask(w, 'S-4');
-    await putTask(w, 'S-5');
-    await w.execution.start('app', 'S-4', { canary: true });
-    await warnedOnce(w, 'S-4');
-    await w.execution.start('app', 'S-5');
-    assert.deepEqual([(await w.jobs.read('app', 'S-5'))!.engine, await startWarnings(w, 'S-5')], ['classic', []]);
   } finally {
     await shutdown(w);
   }
@@ -1191,7 +1110,6 @@ test('a claim with a test command writes no warning, by hand, from the queue and
   const w = await world('wf-start-no-warning', { test_command: 'npm test' });
   const logged = mock.method(console, 'error', () => undefined);
   try {
-    await workflowWorkspace(w);
     await putTask(w, 'S-6');
     await putTask(w, 'S-7');
     await w.execution.start('app', 'S-6');
@@ -1219,20 +1137,18 @@ test('a claim with a test command writes no warning, by hand, from the queue and
   }
 });
 
-test('a claim writes the warning of a message after the merge without an address once, on each engine, after the one of a missing test command; with the address in the environment file it writes none', TIMEOUT, async () => {
+test('a claim writes the warning of a message after the merge without an address once, by hand and from the queue, after the one of a missing test command; with the address in the environment file it writes none', TIMEOUT, async () => {
   const w = await world('wf-start-message-warning');
   try {
     await mkdir(join(w.env.config, 'workflows'), { recursive: true });
     await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\ninsert_after:\n  - {after: merge, step: {id: tell_team, executor: builtin, action: message, to: SF_TEAM_SECRET, text: "{ticket} is merged"}}\n');
     const missing = noAddressWarning('tell_team', 'SF_TEAM_SECRET');
     const texts = async (ticket: string): Promise<unknown[]> => (await startWarnings(w, ticket)).map(({ text }) => text);
-    await putTask(w, 'S-9');
-    await w.execution.start('app', 'S-9');
-    assert.deepEqual([(await w.jobs.read('app', 'S-9'))!.engine, await texts('S-9')], ['classic', [missing]]);
-    await workflowWorkspace(w);
-    await putTask(w, 'S-10');
-    await w.execution.start('app', 'S-10', { queued: true });
-    assert.deepEqual([(await w.jobs.read('app', 'S-10'))!.engine, await texts('S-10')], ['workflow', [NO_TEST_COMMAND_WARNING, missing]]);
+    for (const [ticket, queued] of [['S-9', false], ['S-10', true]] as const) {
+      await putTask(w, ticket);
+      await w.execution.start('app', ticket, { queued });
+      assert.deepEqual([(await w.jobs.read('app', ticket))!.engine, await texts(ticket)], ['workflow', [NO_TEST_COMMAND_WARNING, missing]]);
+    }
     await writeFile(join(w.env.config, 'auth.env'), 'SF_TEAM_SECRET=https://chat.invalid/services/T0/B0\n', { mode: 0o600 });
     await putTask(w, 'S-11');
     await w.execution.start('app', 'S-11');
@@ -1244,10 +1160,9 @@ test('a claim writes the warning of a message after the merge without an address
 
 const BUDGET_OVERLAY = 'schema_version: 1\nextends: classic\nlimits: {calibrated_budget: true}\n';
 
-test('budget fuse at the claim: opted-in manual and queued workflow claims freeze their fuse at their created_at (sparse: no thresholds; unpointed: missing_points), silently; an opted-out and a classic claim freeze none; Restart recalibrates at its new run', TIMEOUT, async () => {
+test('budget fuse at the claim: opted-in manual and queued claims freeze their fuse at their created_at (sparse: no thresholds; unpointed: missing_points), silently; an opted-out claim freezes none; Restart recalibrates at its new run', TIMEOUT, async () => {
   const w = await world('wf-budget-claims');
   try {
-    await workflowWorkspace(w);
     // Opted out (no overlay): no fuse, the switch off.
     await putTask(w, 'F-0', 'points: 3');
     await w.execution.start('app', 'F-0');
@@ -1277,46 +1192,26 @@ test('budget fuse at the claim: opted-in manual and queued workflow claims freez
     const refrozen = (await readVerifiedSnapshot(w.jobs.dir('app', 'F-1'), 'workflow'))!.payload.budget_fuse!;
     assert.notEqual(again.created_at, first.created_at);
     assert.equal(refrozen.window_end, again.created_at);
-    // After the rollback a classic claim of the same overlay freezes no fuse and adds no note.
-    await workflowWorkspace(w, 'classic');
-    await putTask(w, 'F-3', 'points: 3');
-    await w.execution.start('app', 'F-3');
-    const classic = (await readSnapshot(w, 'F-3')).payload;
-    assert.deepEqual([Object.hasOwn(classic, 'budget_fuse'), classic.workflow.limits.calibrated_budget, (await w.jobs.read('app', 'F-3'))!.engine], [false, true, 'classic']);
-    assert.ok(!(await eventTypes(w, 'F-3')).includes('budget_calibration_off'));
   } finally {
     await shutdown(w);
   }
 });
 
-test('budget fuse at the claim: a Restart\'s claim prepared before the retirement: the selected engine must prepare; a workflow selection prepares the classic rollback best effort; a classic one prepares nothing of the workflow\'s', async () => {
-  const asked: string[] = [];
-  const prepare = (failing: 'classic' | 'workflow' | null) => async (engine: 'classic' | 'workflow'): Promise<Buffer> => {
-    asked.push(engine);
-    if (engine === failing) {
+test('budget fuse at the claim: a Restart\'s claim prepared before the retirement: its bytes are the ones the claim takes, and one that cannot be prepared refuses the Restart', async () => {
+  const prepare = (failing: boolean) => async (engine: 'classic' | 'workflow'): Promise<Buffer> => {
+    if (failing && engine === 'workflow') {
       throw new FactoryError('invalid_content', `${engine} does not validate`);
     }
     return Buffer.from(engine);
   };
-  const both = await prepareRestartClaim('workflow', prepare(null));
-  assert.deepEqual([restartClaimBytes(both, 'workflow').toString(), restartClaimBytes(both, 'classic').toString()], ['workflow', 'classic']);
-  // The rollback's claim failed: kept; a rollback during the retirement meets that failure.
-  const failedRollback = await prepareRestartClaim('workflow', prepare('classic'));
-  assert.throws(() => restartClaimBytes(failedRollback, 'classic'), { code: 'invalid_content', message: 'classic does not validate' });
-  // A classic selection reads nothing of the workflow's; a switch to it during the retirement refuses.
-  asked.length = 0;
-  const classic = await prepareRestartClaim('classic', prepare(null));
-  assert.deepEqual([asked, restartClaimBytes(classic, 'classic').toString()], [['classic'], 'classic']);
-  assert.throws(() => restartClaimBytes(classic, 'workflow'), { code: 'restart_failed' });
-  // The selected engine failed: the Restart is refused before anything is retired.
-  await assert.rejects(prepareRestartClaim('workflow', prepare('workflow')), { code: 'invalid_content' });
+  assert.equal(restartClaimBytes(await prepareRestartClaim('workflow', prepare(false)), 'workflow').toString(), 'workflow');
+  await assert.rejects(prepareRestartClaim('workflow', prepare(true)), { code: 'invalid_content', message: 'workflow does not validate' });
 });
 
 test('budget fuse at the claim: a Restart whose final claim breaks while its runner stops is refused once it drained, before the old worktree or branch is retired', TIMEOUT, async () => {
   const w = await world('wf-budget-restart-late');
   const original = ControlPart.prototype.endSession;
   try {
-    await workflowWorkspace(w);
     await mkdir(join(w.env.config, 'workflows'), { recursive: true });
     await writeFile(join(w.env.config, 'workflows', 'app.yaml'), BUDGET_OVERLAY);
     await putTask(w, 'F-6', 'points: 3');
@@ -1344,7 +1239,6 @@ test('budget fuse at the claim: a Restart whose final claim breaks while its run
 test('budget fuse at the claim: a Restart whose switch no longer validates is refused before anything is retired: the old run, its snapshot, worktree and branch stay', TIMEOUT, async () => {
   const w = await world('wf-budget-restart');
   try {
-    await workflowWorkspace(w);
     await mkdir(join(w.env.config, 'workflows'), { recursive: true });
     await writeFile(join(w.env.config, 'workflows', 'app.yaml'), BUDGET_OVERLAY);
     await putTask(w, 'F-5', 'points: 3');
@@ -1523,7 +1417,7 @@ async function oldRun(world: World, ticket: string, worktree: string): Promise<R
   };
 }
 
-// A started and aborted job of the ticket (the workspace's engine as it is).
+// A started and aborted job of the ticket.
 async function abortedJob(world: World, ticket: string): Promise<Job> {
   await putTask(world, ticket);
   await world.execution.start('app', ticket);
@@ -1539,7 +1433,6 @@ async function breakEngineSettings(world: World): Promise<void> {
 test('retirement: a Restart refused at its last check (the overlay broken while Git sets the branch aside: invalid_content) puts the old run back whole with --keep-files: job, snapshot, registration, HEAD, tip, staged, unstaged, untracked and ignored changes, no archive, no staging', TIMEOUT, async () => {
   const w = await world('wf-retire-routing');
   try {
-    await workflowWorkspace(w);
     const old = await abortedJob(w, 'V-1');
     await dirty(w, old.worktree!, { submodule: false });
     const before = await oldRun(w, 'V-1', old.worktree!);
@@ -1572,7 +1465,6 @@ test('a workflow file changed between the routing check and the snapshot, agains
   };
   const refusal = { code: 'workflow_routing_variant', message: 'A workflow claim runs the workspace\'s routing; the Task changes simplify:enabled (only model, effort and skills overrides are allowed).' };
   try {
-    await workflowWorkspace(w);
     await mkdir(join(w.env.config, 'workflows'), { recursive: true });
     await putTask(w, 'V-30', 'overrides: simplify:enabled=true');
     await turnedOffAt(1);
@@ -1611,87 +1503,19 @@ test('retirement: engine settings broken while Git sets the branch aside refuse 
   }
 });
 
-test('retirement: a recorded switch to classic while Git sets the branch aside archives the old run and launches classic at the same path and branch; the hold is dropped', TIMEOUT, async () => {
-  const w = await world('wf-retire-rollback');
+test('retirement: a Restart archives the old run and launches the new one at the same path and branch; the hold is dropped', TIMEOUT, async () => {
+  const w = await world('wf-retire-complete');
   try {
-    await workflowWorkspace(w);
     const old = await abortedJob(w, 'V-3');
-    const outcome = await pausedRestart(w, 'V-3', false, 'move', async () => {
-      const written = await setWorkspaceEngine('app', { mode: 'classic' }, 'cli', { root: w.env.state, configRoot: w.env.config });
-      assert.equal(written.changed, true);
-    });
-    assert.ok('result' in outcome, JSON.stringify(outcome));
-    const { result } = outcome;
+    const result = await w.execution.restart('app', 'V-3', false);
     assert.deepEqual([result.worktree, result.branch, result.branch_deleted, result.state], [old.worktree, old.branch, old.branch, 'working']);
     const job = (await w.jobs.read('app', 'V-3'))!;
-    assert.deepEqual([job.engine, job.created_at !== old.created_at], ['classic', true]);
+    assert.deepEqual([job.engine, job.created_at !== old.created_at], ['workflow', true]);
     assert.equal((await readdir(join(w.env.state, 'jobs', 'app'))).filter((name) => name.startsWith('V-3.')).length, 1);
     assert.deepEqual((await readdir(dirname(old.worktree!))).filter((name) => name.startsWith('.retired-')), []);
     assert.equal(git(w.repo, 'for-each-ref', 'refs/heads/sf-retired/'), '');
     assert.equal(git(old.worktree!, 'symbolic-ref', 'HEAD').trim(), `refs/heads/${old.branch}`);
     assert.doesNotMatch(git(w.repo, 'worktree', 'list', '--porcelain'), /locked/);
-  } finally {
-    await shutdown(w);
-  }
-});
-
-test('retirement: a switch to classic whose rollback claim could not be prepared refuses with that failure after the switch, and the old run is put back', TIMEOUT, async () => {
-  const w = await world('wf-retire-rollback-failed');
-  const original = ClaimBudgets.prototype.prepare;
-  let armed = false;
-  ClaimBudgets.prototype.prepare = async function (this: ClaimBudgets, ...args: Parameters<ClaimBudgets['prepare']>) {
-    if (armed && args[0] === 'classic') {
-      throw new FactoryError('budget_unavailable', 'The classic claim could not be prepared.');
-    }
-    return original.apply(this, args);
-  };
-  try {
-    await workflowWorkspace(w);
-    const old = await abortedJob(w, 'V-4');
-    const before = await oldRun(w, 'V-4', old.worktree!);
-    armed = true;
-    const refusal = refusalOf(await pausedRestart(w, 'V-4', false, 'move', async () => {
-      await setWorkspaceEngine('app', { mode: 'classic' }, 'cli', { root: w.env.state, configRoot: w.env.config });
-    }));
-    assert.deepEqual(refusal, { code: 'budget_unavailable', message: 'The classic claim could not be prepared.' });
-    assert.deepEqual(await oldRun(w, 'V-4', old.worktree!), before);
-  } finally {
-    ClaimBudgets.prototype.prepare = original;
-    await shutdown(w);
-  }
-});
-
-test('retirement: a recorded switch to workflow while Git sets the branch aside refuses a classic Restart (restart_failed) and the old run is put back', TIMEOUT, async () => {
-  const w = await world('wf-retire-activation');
-  try {
-    const factory = join(w.env.home, 'factory-checkout');
-    await mkdir(factory, { recursive: true });
-    await saveRegistry({ workspaces: { app: { read_checkout: w.repo, work_checkout: w.repo }, 'software-factory': { read_checkout: factory, work_checkout: factory } } }, w.env.config);
-    const at = '2026-12-12T10:00:00.000Z';
-    await mkdir(join(w.env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-    await writeFile(join(w.env.state, 'workspace-engines', 'software-factory.json'), JSON.stringify({
-      schema_version: 1, workspace: 'software-factory', mode: 'workflow', revision: 1, history: [{ mode: 'workflow', revision: 1, at, actor: 'user', via: 'cli', canaries: [`F-1@${at}`, `F-2@${at}`] }],
-    }), { mode: 0o600 });
-    const old = await abortedJob(w, 'V-5');
-    assert.equal(old.engine, 'classic');
-    // Two eligible canaries of app at its current classic revision (0).
-    for (const ticket of ['C-1', 'C-2']) {
-      await w.jobs.write({
-        workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null,
-        prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, state: 'ready_for_human_review', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
-        created_at: at, updated_at: at, mr: null, engine: 'workflow', canary_revision: 0,
-      } as Job);
-    }
-    const before = await oldRun(w, 'V-5', old.worktree!);
-    const options = { root: w.env.state, configRoot: w.env.config };
-    const refusal = refusalOf(await pausedRestart(w, 'V-5', false, 'move', async () => {
-      const digest = (await inspectWorkspaceEngine('app', ['C-1', 'C-2'], options)).inspection_sha256;
-      assert.ok(digest !== null);
-      const written = await setWorkspaceEngine('app', { mode: 'workflow', yes: true, canaries: [`C-1@${at}`, `C-2@${at}`], inspection_sha256: digest }, 'cli', options);
-      assert.deepEqual([written.mode, written.changed], ['workflow', true]);
-    }));
-    assert.deepEqual(refusal, { code: 'restart_failed', message: 'The workspace switched to the workflow engine while the old run was retired; restart the job again.' });
-    assert.deepEqual(await oldRun(w, 'V-5', old.worktree!), before);
   } finally {
     await shutdown(w);
   }
@@ -2066,28 +1890,6 @@ test('retirement: an old worktree directory Git does not know is refused (restar
       assert.equal(await readFile(join(old.worktree!, 'stray.txt'), 'utf8'), 'stray\n');
     }
   } finally {
-    await shutdown(w);
-  }
-});
-
-test('hooks at the claim: a workspace switched to workflow while Restart\'s runner stops has the fresh snapshot\'s hooks checked before anything is retired (invalid_content); the old run stays as it was', TIMEOUT, async () => {
-  const w = await world('wf-retire-hooks-switch');
-  const original = ControlPart.prototype.endSession;
-  try {
-    await hookOverlay(w);
-    await engineHistory(w, ['workflow', 'classic']);
-    await hookScript(w, undefined);
-    const old = await abortedJob(w, 'V-18');
-    assert.equal(old.engine, 'classic');
-    const before = await oldRun(w, 'V-18', old.worktree!);
-    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
-      await engineHistory(w, ['workflow', 'classic', 'workflow']);
-      return original.apply(this, args);
-    };
-    assert.deepEqual(refusalOf(await settle(w.execution.restart('app', 'V-18'))), missingHook);
-    assert.deepEqual(await oldRun(w, 'V-18', old.worktree!), before);
-  } finally {
-    ControlPart.prototype.endSession = original;
     await shutdown(w);
   }
 });
@@ -2689,7 +2491,6 @@ test('retirement: a discard whose Git lock taking fails after making the lock fi
 const PROTO = '<!doctype html>\n<title>flow</title>\n<p>The approved layout.</p>\n';
 const PROTO_NAME = 'flow.html';
 const invalidClaim = (key: string): { code: string; message: string } => ({ code: 'invalid_content', message: `Invalid design claim in ${key}.` });
-const NEEDS_WORKFLOW = { code: 'design_needs_workflow', message: 'The design principles need the workflow engine.' };
 const WAIVER_UNAPPROVED = { code: 'plan_approval_required', message: 'Approve the exact Task revision to use its principle exceptions.' };
 const SOURCE = {
   unchecked: 'The planning folder or source for prototype could not be checked.',
@@ -2739,7 +2540,7 @@ async function socketAt(path: string): Promise<Server> {
   }
 }
 
-test('design claims: every malformed key refuses manual, queued and canary Starts with invalid_content naming it, before the engine\'s refusals and before anything is created; a valid claim on classic is design_needs_workflow (HTTP 409) even when waived; the workflow canary refuses each unwaived review principle and an unapproved waiver', TIMEOUT, async () => {
+test('design claims: every malformed key refuses manual and queued Starts with invalid_content naming it, before anything is created; a valid claim is refused for each unwaived review principle and an unapproved waiver, and starts once approved', TIMEOUT, async () => {
   const w = await designWorld('wf-design-claims');
   try {
     const digest = await plannedPrototype(w, 'D-1');
@@ -2796,30 +2597,26 @@ test('design claims: every malformed key refuses manual, queued and canary Start
     ];
     for (const [key, lines] of cases) {
       await putTask(w, 'D-1', ...lines);
-      for (const options of [{}, { queued: true }, { canary: true }]) {
+      for (const options of [{}, { queued: true }]) {
         await assert.rejects(w.execution.start('app', 'D-1', options), invalidClaim(key), `${lines.join(' | ')} ${JSON.stringify(options)}`);
       }
       await nothingOf(w, 'D-1');
     }
-    // Valid claims on the classic engine: refused for the engine before their principles or approval are looked at.
-    for (const lines of [['plan_flags: [redesign]'], ['plan_flags: [ui]', proto], ['plan_flags: [nontrivial]', exceptionsLine({ build_the_lever: 'Unapproved.' })]]) {
+    // Valid claims: each unwaived review principle, then an unapproved waiver.
+    for (const [lines, refusal] of [
+      [['plan_flags: [redesign]'], { code: 'invalid_content', message: 'redesign_from_first_principles needs an enabled design review on every delivery route.' }],
+      [['plan_flags: [ui, nontrivial]', proto], { code: 'invalid_content', message: 'build_the_lever needs an enabled design review on every delivery route.' }],
+      [['plan_flags: [ui, nontrivial]', proto, exceptionsLine({ build_the_lever: 'Small.' })], WAIVER_UNAPPROVED],
+    ] as const) {
       await putTask(w, 'D-2', ...lines);
       for (const options of [{}, { queued: true }]) {
-        await assert.rejects(w.execution.start('app', 'D-2', options), NEEDS_WORKFLOW, lines.join(' | '));
+        await assert.rejects(w.execution.start('app', 'D-2', options), refusal, `${lines.join(' | ')} ${JSON.stringify(options)}`);
       }
+      await nothingOf(w, 'D-2');
     }
-    assert.equal(statusOf(NEEDS_WORKFLOW.code), 409);
-    // The canary claims on the workflow engine: each unwaived review principle, then an unapproved waiver.
-    await putTask(w, 'D-2', 'plan_flags: [redesign]');
-    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), { code: 'invalid_content', message: 'redesign_from_first_principles needs an enabled design review on every delivery route.' });
-    await putTask(w, 'D-2', 'plan_flags: [ui, nontrivial]', proto);
-    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), { code: 'invalid_content', message: 'build_the_lever needs an enabled design review on every delivery route.' });
-    await putTask(w, 'D-2', 'plan_flags: [ui, nontrivial]', proto, exceptionsLine({ build_the_lever: 'Small.' }));
-    await assert.rejects(w.execution.start('app', 'D-2', { canary: true }), WAIVER_UNAPPROVED);
-    await nothingOf(w, 'D-2');
-    // Approved, the canary claims it.
+    // Approved, the Start claims it.
     await approve(w, 'D-2');
-    await w.execution.start('app', 'D-2', { canary: true });
+    await w.execution.start('app', 'D-2');
     assert.deepEqual((await readSnapshot(w, 'D-2')).payload.design_principles?.flags, ['ui', 'nontrivial']);
   } finally {
     await shutdown(w);
@@ -2846,12 +2643,11 @@ test('design claims: the forms the grammar allows are taken as written: comments
   }
 });
 
-test('design claims: an empty claim starts on both engines as before (no design field in the snapshot, the checkpoint or job.json, no prototype folder); legacy snapshots read; a malformed, inconsistent or digest-mismatched policy is refused on read, and any policy on a classic job', TIMEOUT, async () => {
+test('design claims: an empty claim starts as a Task without one (no design field in the snapshot, the checkpoint or job.json, no prototype folder); legacy snapshots read; a malformed, inconsistent or digest-mismatched policy is refused on read', TIMEOUT, async () => {
   const w = await designWorld('wf-design-empty');
   try {
     await putTask(w, 'E-1', 'plan_flags: []');
     await w.execution.start('app', 'E-1');
-    await workflowWorkspace(w);
     await putTask(w, 'E-2', 'plan_flags: [] # nothing claimed');
     await w.execution.start('app', 'E-2');
     for (const ticket of ['E-1', 'E-2']) {
@@ -2862,7 +2658,7 @@ test('design claims: an empty claim starts on both engines as before (no design 
       }
       assert.equal(await exists(join(dir, 'prototype')), false);
     }
-    assert.deepEqual([(await w.jobs.read('app', 'E-1'))?.engine, (await w.jobs.read('app', 'E-2'))?.engine], ['classic', 'workflow']);
+    assert.deepEqual([(await w.jobs.read('app', 'E-1'))?.engine, (await w.jobs.read('app', 'E-2'))?.engine], ['workflow', 'workflow']);
     // The legacy snapshot (no field) reads on its engine.
     assert.ok((await readVerifiedSnapshot(w.jobs.dir('app', 'E-2'), 'workflow')) !== undefined);
     // Policies written into a copy of it, each with its digest computed over the payload.
@@ -2880,7 +2676,6 @@ test('design claims: an empty claim starts on both engines as before (no design 
     };
     const good = await written(policy);
     assert.deepEqual((await readVerifiedSnapshot(good, 'workflow'))?.payload.design_principles, policy);
-    await assert.rejects(readVerifiedSnapshot(good, 'classic'), { code: 'snapshot_malformed' });
     await assert.rejects(readVerifiedSnapshot(await written({ ...policy, flags: ['ui', 'nontrivial'] }, { ...payload, design_principles: policy })), { code: 'snapshot_mismatch' });
     const [first, second] = policy.principles;
     const broken: unknown[] = [
@@ -2913,7 +2708,6 @@ test('design claims: an empty claim starts on both engines as before (no design 
 test('design claims: a prototype claim publishes the verified bytes (0600 in a 0700 folder, an existing folder open to others made private first) before the snapshot and job record and freezes its exact policy; a blocked or linked publication fails the Start with start_failed and claims nothing', TIMEOUT, async () => {
   const w = await designWorld('wf-design-publish');
   try {
-    await workflowWorkspace(w);
     const digest = await plannedPrototype(w, 'F-1');
     await putTask(w, 'F-1', 'plan_flags: [ui]', prototypeLine(digest));
     const dir = w.jobs.dir('app', 'F-1');
@@ -2963,7 +2757,6 @@ test('design claims: a prototype claim publishes the verified bytes (0600 in a 0
 test('design claims: a prototype-only claim in a workspace without required approval keeps its admitted text: an edit after admission (a waiver added, another digest) reaches neither the worktree\'s Task file, task.md, review-task.md nor task_sha256, on Start and on Restart', TIMEOUT, async () => {
   const w = await designWorld('wf-design-admitted');
   try {
-    await workflowWorkspace(w);
     const digest = await plannedPrototype(w, 'P-1');
     const admitted = await putTask(w, 'P-1', 'plan_flags: [ui]', prototypeLine(digest));
     const edited = admitted.replace(prototypeLine(digest), `${prototypeLine('e'.repeat(64))}\n${exceptionsLine({ experience_first: 'Added after the check.' })}`);
@@ -2995,7 +2788,7 @@ test('design claims: a prototype-only claim in a workspace without required appr
   }
 });
 
-test('design claims: an unflagged Task in a workspace without required approval keeps an ordinary edit made at the claim, but an edit that adds a design claim (a waiver, a UI declaration) reaches no first copy, on both engines and on Restart: the worktree\'s Task file, task.md, review-task.md and task_sha256 are the admitted text, and the snapshot has no policy', TIMEOUT, async () => {
+test('design claims: an unflagged Task in a workspace without required approval keeps an ordinary edit made at the claim, but an edit that adds a design claim (a waiver, a UI declaration) reaches no first copy, on Start and on Restart: the worktree\'s Task file, task.md, review-task.md and task_sha256 are the admitted text, and the snapshot has no policy', TIMEOUT, async () => {
   const w = await designWorld('wf-design-unflagged');
   try {
     // The edit of each ticket lands once its claim was admitted and its record is being written, before the worktree's first copy.
@@ -3020,19 +2813,16 @@ test('design claims: an unflagged Task in a workspace without required approval 
       ui: `plan_flags: [ui]\n${prototypeLine('a'.repeat(64))}`,
     };
     let number = 0;
-    for (const engine of ['classic', 'workflow'] as const) {
-      await (engine === 'workflow' ? workflowWorkspace(w) : undefined);
-      for (const [label, lines] of Object.entries(added)) {
-        const ticket = `U-${++number}`;
-        const admitted = await putTask(w, ticket);
-        const edited = admitted.replace('---\n', `---\n${lines}\n`);
-        edits.set(ticket, { admitted, edited });
-        await w.execution.start('app', ticket);
-        const kept = label === 'ordinary' ? edited : admitted;
-        assert.deepEqual(await copies(ticket), [kept, kept, kept, sha(kept)], `${engine} ${label}`);
-        assert.equal((await w.jobs.read('app', ticket))?.engine, engine, `${engine} ${label}`);
-        assert.equal((await readSnapshot(w, ticket)).payload.design_principles, undefined, `${engine} ${label}`);
-      }
+    for (const [label, lines] of Object.entries(added)) {
+      const ticket = `U-${++number}`;
+      const admitted = await putTask(w, ticket);
+      const edited = admitted.replace('---\n', `---\n${lines}\n`);
+      edits.set(ticket, { admitted, edited });
+      await w.execution.start('app', ticket);
+      const kept = label === 'ordinary' ? edited : admitted;
+      assert.deepEqual(await copies(ticket), [kept, kept, kept, sha(kept)], label);
+      assert.equal((await w.jobs.read('app', ticket))?.engine, 'workflow', label);
+      assert.equal((await readSnapshot(w, ticket)).payload.design_principles, undefined, label);
     }
     // Restart: the same, from the text its checks admitted.
     const ticket = `U-${number}`;
@@ -3050,7 +2840,6 @@ test('design claims: an unflagged Task in a workspace without required approval 
 test('design claims: every source refusal of the prototype, with its message, on Start and on Restart\'s first check, before anything is created or the old run touched', TIMEOUT, async () => {
   const w = await designWorld('wf-design-source');
   try {
-    await workflowWorkspace(w);
     const old = await abortedJob(w, 'S-1');
     const digest = bytesSha(PROTO);
     await putTask(w, 'S-1', 'plan_flags: [ui]', prototypeLine(digest));
@@ -3142,11 +2931,10 @@ test('design claims: every source refusal of the prototype, with its message, on
   }
 });
 
-test('design claims: Restart checks the claim before the runner drains and prepares it again before the retirement: a source changed between the checks refuses with the old run kept; a switch to classic during the retirement refuses with design_needs_workflow and puts the old run back; then a Restart publishes the pinned bytes', TIMEOUT, async () => {
+test('design claims: Restart checks the claim before the runner drains and prepares it again before the retirement: a source changed between the checks refuses with the old run kept; then a Restart publishes the pinned bytes', TIMEOUT, async () => {
   const w = await designWorld('wf-design-restart');
   const original = ControlPart.prototype.endSession;
   try {
-    await workflowWorkspace(w);
     const old = await abortedJob(w, 'R-1');
     const digest = await plannedPrototype(w, 'R-1');
     await putTask(w, 'R-1', 'plan_flags: [ui]', prototypeLine(digest));
@@ -3160,14 +2948,7 @@ test('design claims: Restart checks the claim before the runner drains and prepa
     assert.deepEqual(await oldRun(w, 'R-1', old.worktree!), before);
     ControlPart.prototype.endSession = original;
     await plannedPrototype(w, 'R-1');
-    // A recorded switch to classic while Git sets the branch aside: the classic claim's refusal, carried to the final selection.
-    const refusal = refusalOf(await pausedRestart(w, 'R-1', false, 'move', async () => {
-      await setWorkspaceEngine('app', { mode: 'classic' }, 'cli', { root: w.env.state, configRoot: w.env.config });
-    }));
-    assert.deepEqual(refusal, NEEDS_WORKFLOW);
-    assert.deepEqual(await oldRun(w, 'R-1', old.worktree!), before);
-    // Back on workflow, with the source changed after the Restart's checks: the job keeps the pinned bytes.
-    await workflowWorkspace(w);
+    // The source changed after the Restart's checks: the job keeps the pinned bytes.
     await w.execution.restart('app', 'R-1');
     await writeFile(sourceOf(w, 'R-1'), 'changed after the Restart\n');
     assert.equal(await readFile(jobCopyOf(w, 'R-1'), 'utf8'), PROTO);
@@ -3178,14 +2959,10 @@ test('design claims: Restart checks the claim before the runner drains and prepa
   }
 });
 
-// The advisory workspace software-factory (the factory's own) on the workflow engine, alone in the registry.
+// The advisory workspace software-factory (the factory's own), alone in the registry.
 const SF = 'software-factory';
 async function factoryWorkspace(world: World): Promise<void> {
   await saveRegistry({ workspaces: { [SF]: { read_checkout: world.repo, work_checkout: world.repo } } }, world.env.config);
-  const dir = join(world.env.state, 'workspace-engines');
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(dir, `${SF}.json`), JSON.stringify({ schema_version: 1, workspace: SF, mode: 'workflow', revision: 1, history }), { mode: 0o600 });
 }
 async function factoryTask(world: World, ticket: string, ...lines: string[]): Promise<string> {
   const content = task(ticket, `Task ${ticket}`).replace('---\n', `---\n${lines.map((line) => `${line}\n`).join('')}`);
@@ -3254,7 +3031,7 @@ test('design claims (advisory software-factory): a waiver needs the approval of 
   }
 });
 
-test('design claims (required approval): the design claim is admitted before the workspace\'s approval on Start as on Restart: a waived claim missing, unreadable or of an earlier text is the waiver\'s own plan_approval_required on manual, queued and canary Start and on Restart, before anything is created or the old run touched; on classic it is design_needs_workflow; a Task without waivers keeps the workspace\'s diagnostic, before a snapshot check that fails (a missing hook); the approved text starts', TIMEOUT, async () => {
+test('design claims (required approval): the design claim is admitted before the workspace\'s approval on Start as on Restart: a waived claim missing, unreadable or of an earlier text is the waiver\'s own plan_approval_required on manual and queued Start and on Restart, before anything is created or the old run touched; a Task without waivers keeps the workspace\'s diagnostic, before a snapshot check that fails (a missing hook); the approved text starts', TIMEOUT, async () => {
   const w = await designWorld('wf-design-required');
   try {
     await requireApproval(w);
@@ -3268,12 +3045,6 @@ test('design claims (required approval): the design claim is admitted before the
       assert.equal(git(w.repo, 'branch', '--list', 'Q-1-*').trim(), '', label);
       assert.equal(await exists(join(w.env.state, 'worktrees', 'app', 'Q-1')), false, label);
     };
-    // Classic: the canary's workflow claim meets the waiver's approval; a classic claim refuses the claim itself.
-    await assert.rejects(w.execution.start('app', 'Q-1', { canary: true }), WAIVER_UNAPPROVED, 'canary');
-    await assert.rejects(w.execution.start('app', 'Q-1'), { code: 'design_needs_workflow', message: 'The design principles need the workflow engine.' }, 'classic');
-    await assert.rejects(w.execution.restart('app', 'Q-1'), { code: 'design_needs_workflow' }, 'classic restart');
-    await oldKept('classic');
-    await workflowWorkspace(w);
     const refused = async (label: string): Promise<void> => {
       for (const options of [{}, { queued: true }]) {
         await assert.rejects(w.execution.start('app', 'Q-1', options), WAIVER_UNAPPROVED, `${label} ${JSON.stringify(options)}`);
@@ -3441,7 +3212,6 @@ test('design claims: an Implementer launch uses the verified snapshot: the pinne
   // The runners' own turns refuse at once (no sandbox), so they never hold the Implementer's scratch.
   const w = await designWorld('wf-design-launch', { SF_SANDBOX: 'off' });
   try {
-    await workflowWorkspace(w);
     const digest = await plannedPrototype(w, 'L-1');
     await putTask(w, 'L-1', 'plan_flags: [ui, redesign]', prototypeLine(digest), exceptionsLine({ redesign_from_first_principles: 'Not this time.' }));
     await approve(w, 'L-1');
@@ -3482,7 +3252,6 @@ test('design claims (session): the Implementer session\'s file tools and command
   const fake = await runnerBwrap();
   const path = process.env.PATH;
   try {
-    await workflowWorkspace(w);
     const digest = await plannedPrototype(w, 'P-1');
     await putTask(w, 'P-1', 'plan_flags: [ui]', prototypeLine(digest));
     await w.execution.start('app', 'P-1');
@@ -3544,7 +3313,6 @@ test('design claims: a pin-bearing job\'s prompt has the skills block first, the
   const { w } = await skillWorld('wf-design-skills', { SF_SANDBOX: 'off' });
   try {
     process.env.SF_PLANNING_DIR = planningRoot(w);
-    await workflowWorkspace(w);
     const digest = await plannedPrototype(w, 'K-1');
     await putTask(w, 'K-1', 'plan_flags: [ui]', prototypeLine(digest));
     await w.execution.start('app', 'K-1');
@@ -3570,7 +3338,6 @@ test('design claims: a pin-bearing job\'s prompt has the skills block first, the
 test('design claims: a job copy tampered with, or a launch copy that is linked or inside a writable bind, refuses the launch before anything starts (mount_unsafe); an absent, malformed, stale or late acknowledgement is startup_failed and the provider never starts; a line after the deadline changes nothing', TIMEOUT, async () => {
   const w = await designWorld('wf-design-tamper', { SF_SANDBOX: 'off' });
   try {
-    await workflowWorkspace(w);
     const digest = await plannedPrototype(w, 'T-1');
     await putTask(w, 'T-1', 'plan_flags: [ui]', prototypeLine(digest));
     await w.execution.start('app', 'T-1');
@@ -3698,7 +3465,6 @@ async function bindInfra(world: World): Promise<void> {
 test('design claims: a prototype job\'s refusal that is not its mount\'s or acknowledgement\'s (a disabled sandbox) keeps its bound infrastructure decision: the runner\'s Implement turn stages the request (Retry and Stop) proved by its refusal record, as on any job', TIMEOUT, async () => {
   const w = await designWorld('wf-design-infra', { SF_SANDBOX: 'off' });
   try {
-    await workflowWorkspace(w);
     await bindInfra(w);
     const digest = await plannedPrototype(w, 'I-1');
     await putTask(w, 'I-1', 'plan_flags: [ui]', prototypeLine(digest));
@@ -3776,7 +3542,6 @@ test('design claims (end to end): the job\'s runner runs Implement, Fix and a pa
   const w = await world('wf-design-e2e', {}, { review: true }, { PATH: `${fake.bin}${delimiter}${process.env.PATH ?? ''}`, SF_REVIEW: 'on' });
   process.env.SF_PLANNING_DIR = planningRoot(w);
   try {
-    await workflowWorkspace(w);
     // Skills selected for Implement and Fix, and the infrastructure category bound for the user.
     await bindInfra(w);
     await writeFile(join(w.env.config, 'workflows', 'app.yaml'), `${await readFile(join(w.env.config, 'workflows', 'app.yaml'), 'utf8')}steps:\n  implement: {skills: [tdd]}\n  fix: {skills: [implement]}\n`);

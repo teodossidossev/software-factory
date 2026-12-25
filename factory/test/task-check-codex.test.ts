@@ -60,8 +60,9 @@ function record(claude: CheckOutput | null, codex?: CodexCheck): CheckRecord {
   };
 }
 
-function taskText(ticket: string, body = 'Greet the reader in README.md.'): string {
-  return `---\nticket: ${ticket}\ntitle: Greet the reader\nbase: main\n---\n\n# ${ticket}: Greet the reader\n\n${body}\n`;
+// front: the last line of the front matter; '' for a Task whose check is asked for an estimate.
+function taskText(ticket: string, body = 'Greet the reader in README.md.', front = 'points: 3\n'): string {
+  return `---\nticket: ${ticket}\ntitle: Greet the reader\nbase: main\n${front}---\n\n# ${ticket}: Greet the reader\n\n${body}\n`;
 }
 
 test('CC-1: codexCheckDue: the owner first, then the last write of the text in the history; queued_by_itself is no write; an unreadable history is none', async () => {
@@ -244,11 +245,11 @@ test('CC-10 (unit): runGate is runCodex with GATE_TASK; another task names its o
 });
 
 // A workspace with a Task file written outside the factory's tools (no history), the Codex check
-// on and the gate the fake Codex, unless extra says otherwise.
-async function codexEnv(name: string, ticket: string, extra: Record<string, string> = {}): Promise<{ env: Env; repo: string; content: string }> {
+// on and the gate the fake Codex, unless extra says otherwise. front: taskText's.
+async function codexEnv(name: string, ticket: string, extra: Record<string, string> = {}, front?: string): Promise<{ env: Env; repo: string; content: string }> {
   const env = await newEnv(name, { SF_REVIEW_MODEL: 'fake-checker', SF_TASK_CHECK_CODEX: 'auto', SF_GATE: 'codex', SF_CODEX: fakeCodex, ...extra });
   const repo = await newRepo(env, `${name}-repo`, false);
-  const content = taskText(ticket);
+  const content = taskText(ticket, undefined, front);
   await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, content, new JobStore(env.state));
   return { env, repo, content };
 }
@@ -314,13 +315,8 @@ test('CC-5: sf check-task with the Codex check: Codex runs once beside the Claud
   assert.equal(existsSync(folder), false);
 });
 
-test('SF-379: in a workflow workspace the Claude check estimates and Codex does not: Codex gets the full prompt without the instruction and the strict check output (an estimate of its own fails its part); the proposal is Claude\'s', async () => {
-  const { env, content } = await codexEnv('codex-points', 'X-9');
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
-    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
-  }));
+test('SF-379: for a Task without points the Claude check estimates and Codex does not: Codex gets the full prompt without the instruction and the strict check output (an estimate of its own fails its part); the proposal is Claude\'s', async () => {
+  const { env, content } = await codexEnv('codex-points', 'X-9', {}, '');
   const estimate = { points: 3, split: false, reason: 'One module.' };
   await reviewScript(env, [{ output: { ...CLAUDE, points_estimate: estimate } }, { output: { ...CLAUDE, points_estimate: estimate } }]);
   await codexScript(env, [{ output: CODEX }, { output: { ...CODEX, points_estimate: estimate } }]);
@@ -671,13 +667,8 @@ test('SF-412: a gate that is off fails Codex alone with the gate\'s reason (the 
   assert.deepEqual([pair.executor, pair.codex?.status, pair.codex?.reason, pair.codex?.error, recordVerdict(pair)], ['claude', 'failed', BOTH_REASON, 'Codex is not available (SF_GATE=off); the Claude check decides alone.', 'ready']);
 });
 
-test('SF-412: a settings change reaches the next check, the stored results and proposals stay; in a workflow workspace Codex alone estimates the points with the instruction and schema; approval refuses a stale text and a proposal a later check superseded', async () => {
-  const { env, repo, content } = await codexEnv('policy-points', 'P-7');
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
-    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
-  }));
+test('SF-412: a settings change reaches the next check, the stored results and proposals stay; for a Task without points Codex alone estimates them with the instruction and schema; approval refuses a stale text and a proposal a later check superseded', async () => {
+  const { env, repo, content } = await codexEnv('policy-points', 'P-7', {}, '');
   await policy(env, ['executor: codex']);
   await codexScript(env, [{ output: { ...CLAUDE, points_estimate: { points: 5, split: false, reason: 'Two modules.' } } }]);
   assert.equal((await runCli(env, ['check-task', 'app', 'P-7'])).code, 0);

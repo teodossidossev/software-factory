@@ -1,11 +1,12 @@
 // The skills a job's agents get (src/skills.ts's jobSkills, src/execution/start.ts's claim), with the
 // real sf serve, runner and CLI, the fake Claude and the fake Codex. Without a settings file: a Start by
 // hand and the run queue's record the template's lists once, never read the registry of skill sources or
-// an earlier skill-roles.json, and the job goes through a Fix to ready_for_human_review with them, on
-// both engines, also where one of the skills is not installed. Another template's lists at the
-// simplification pass, the last review and a step of its own do the same there; a skill
-// that is installed but cannot be read stops the last review. A step with a list in a settings file or the Task, an empty one included, uses that list on both engines, and every other step keeps the
-// template's; the job keeps the lists it recorded until a Restart records those of its time.
+// an earlier skill-roles.json, and the job goes through a Fix to ready_for_human_review with them,
+// also where one of the skills is not installed. Another template's lists at the simplification pass,
+// the last review and a step of its own do the same there; a skill that is installed but cannot be read
+// stops the last review. A step with a list in a settings file or the Task, an empty one included, uses
+// that list, and every other step keeps the template's; the job keeps the lists it recorded until a
+// Restart records those of its time.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -50,21 +51,13 @@ const prepared = (ticket: string): Fields => ({
   text: 'prepared',
 });
 
-// A workspace "app", on the workflow engine unless classic (its settings file as a recorded switch
-// writes it), with an earlier choice in skill-roles.json and no workflow file of its own.
-async function world(name: string, extra: Record<string, string> = {}, engine: 'workflow' | 'classic' = 'workflow'): Promise<World> {
+// A workspace "app" with an earlier choice in skill-roles.json and no workflow file of its own.
+async function world(name: string, extra: Record<string, string> = {}): Promise<World> {
   const env = await newEnv(`chosen-${name}`, extra);
   const repo = await newRepo(env, `chosen-${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
-  const at = '2026-12-14T10:00:00.000Z';
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  if (engine === 'workflow') {
-    await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
-      schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-      history: [{ mode: 'workflow', revision: 1, at, actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-    }), { mode: 0o600 });
-  }
   await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await mkdir(env.state, { recursive: true, mode: 0o700 });
   await writeFile(join(env.state, 'skill-roles.json'), JSON.stringify(EARLIER), { mode: 0o600 });
   return { env, repo, jobs: new JobStore(env.state) };
 }
@@ -94,16 +87,15 @@ const eventsOf = async (w: World, ticket: string): Promise<Fields[]> => (await r
 const recorded = async (w: World, ticket: string): Promise<unknown[]> => (await eventsOf(w, ticket)).filter((event) => event.type === 'skills').map((event) => [event.roles, event.steps]);
 // The first line of each prompt sent to the job's Implementer, a turn still held included.
 const commands = async (w: World, ticket: string): Promise<unknown[]> => (await eventsOf(w, ticket)).flatMap(({ prompt }) => (typeof prompt === 'string' ? [prompt.split('\n')[0]] : []));
-// A workflow job's record: no pins, and the steps' lists recorded once, without a role's.
+// The job's record: no pins, and the steps' lists recorded once, without a role's.
 async function onRecord(w: World, ticket: string, steps: StepSkills): Promise<void> {
   const snapshot = await snapshotOf(w, ticket);
   assert.deepEqual([snapshot.resolved_limits, Object.hasOwn(snapshot, 'skill_pins')], [LIMIT_NAMES, false], ticket);
   assert.deepEqual(await recorded(w, ticket), [[undefined, steps]], ticket);
 }
-// The skill folders each Implementer session was started with, in order: the runs with its scratch on
-// the workflow engine, with ~/.claude/skills on the classic one.
+// The skill folders each Implementer session was started with, in order: the runs with its scratch.
 const bound = async (w: World): Promise<string[][]> => (await bwrapLog(w.env, { implementer: true }))
-  .filter((run) => implementerRun(run) && run.argv.some((arg) => arg.includes('/agent-scratch/implementer-') || arg.endsWith('/.claude/skills')))
+  .filter((run) => implementerRun(run) && run.argv.some((arg) => arg.includes('/agent-scratch/implementer-')))
   .map(({ argv }) => Object.keys(FAKE_SKILLS).filter((skill) => argv.some((arg) => arg.endsWith(`/skills/${skill}`))));
 // The method and the other skills a reviewer's record of the iteration names (undefined: none).
 async function reviewedWith(w: World, ticket: string, iteration: number, file: 'review.json' | 'gate.json'): Promise<unknown[]> {
@@ -124,15 +116,13 @@ async function until(what: string, holds: () => boolean | Promise<boolean>): Pro
 }
 const begun = (w: World, file: string): Promise<void> => until(`${file}: the turn starts`, () => existsSync(join(w.env.home, file)));
 
-for (const [name, how, engine, lacking] of [
-  ['start', 'a Start by hand', 'workflow', undefined],
-  ['queue', 'the run queue\'s start', 'workflow', undefined],
-  ['classic', 'a Start by hand', 'classic', undefined],
-  ['lacking', 'a Start by hand, one of the skills not installed', 'workflow', 'grilling'],
-  ['lacking-classic', 'a Start by hand, one of the skills not installed', 'classic', 'grilling'],
+for (const [name, how, lacking] of [
+  ['start', 'a Start by hand', undefined],
+  ['queue', 'the run queue\'s start', undefined],
+  ['lacking', 'a Start by hand, one of the skills not installed', 'grilling'],
 ] as const) {
-  test(`no settings file, ${how}: the template's lists recorded and used through a Fix to ready_for_human_review, on the ${engine} engine; a registry of skill sources that is not JSON refuses nothing`, TIMEOUT, async () => {
-    const w = await world(name, { ...reviewed(), ...(lacking === undefined ? {} : { SF_SKILLS_DIR: await installationWithout(name, lacking) }) }, engine);
+  test(`no settings file, ${how}: the template's lists recorded and used through a Fix to ready_for_human_review; a registry of skill sources that is not JSON refuses nothing`, TIMEOUT, async () => {
+    const w = await world(name, { ...reviewed(), ...(lacking === undefined ? {} : { SF_SKILLS_DIR: await installationWithout(name, lacking) }) });
     await writeFile(join(w.env.config, 'skill-sources.json'), 'not json', { mode: 0o600 });
     await putTicket(w, 'F-1');
     await script(w.env, [FIRST, FIXED, prepared('F-1')]);
@@ -154,12 +144,10 @@ for (const [name, how, engine, lacking] of [
       const [event] = (await eventsOf(w, 'F-1')).filter(({ type }) => type === 'skills');
       assert.deepEqual([Object.keys(event!.versions as Fields), event!.missing], [held, lacking === undefined ? undefined : [lacking]]);
       const job = (await w.jobs.read('app', 'F-1'))!;
-      assert.equal(job.engine ?? 'classic', engine);
-      if (engine === 'workflow') {
-        await onRecord(w, 'F-1', TEMPLATE);
-        const checkpoint = JSON.parse(await readFile(join(w.jobs.dir('app', 'F-1'), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
-        assert.deepEqual([job.workflow_superseded, checkpoint.superseded], [undefined, undefined]);
-      }
+      assert.equal(job.engine, 'workflow');
+      await onRecord(w, 'F-1', TEMPLATE);
+      const checkpoint = JSON.parse(await readFile(join(w.jobs.dir('app', 'F-1'), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+      assert.deepEqual([job.workflow_superseded, checkpoint.superseded], [undefined, undefined]);
       const [first, fix] = (await fakeLog(w.env)).map((run) => run.prompt);
       assert.ok(first!.startsWith('/implement .software-factory/F-1.md\n'), first);
       assert.ok(fix!.startsWith('/implement .software-factory/F-1.md Fix 1\n'), fix);
@@ -201,41 +189,40 @@ async function otherTemplate(name: string, lists: { simplify: string; last_revie
 }
 
 // SF-566: a template's list at the launches that take their skills whole (the simplification pass, the
-// last review and a step of its own, on the workflow engine alone), with prototype, grilling and
-// constructor, a name every object inherits, not installed.
-for (const [engine, how, listed, sent] of [
-  ['workflow', 'one of two', '[prototype, tdd]', ['tdd']], ['classic', 'one of two', '[prototype, tdd]', ['tdd']],
-  ['workflow', 'every one', '[constructor, prototype]', []], ['classic', 'every one', '[constructor, prototype]', []],
+// last review and a step of its own), with prototype, grilling and constructor, a name every object
+// inherits, not installed.
+for (const [how, listed, sent] of [
+  ['one of two', '[prototype, tdd]', ['tdd']],
+  ['every one', '[constructor, prototype]', []],
 ] as const) {
-  test(`a template's lists at simplify, last_review and a step of its own, ${how} not installed: each session runs with the skills that are, and the record names the others: ${engine} engine`, TIMEOUT, async () => {
-    const name = `whole-${engine}-${sent.length}`;
-    const own = engine === 'workflow';
+  test(`a template's lists at simplify, last_review and a step of its own, ${how} not installed: each session runs with the skills that are, and the record names the others`, TIMEOUT, async () => {
+    const name = `whole-${sent.length}`;
     const dir = await installationWithout(name, 'prototype', 'grilling');
-    const w = await world(name, { SF_REVIEW: 'on', SF_SIMPLIFY: 'on', SF_SKILLS_DIR: dir, ...(await otherTemplate(name, { simplify: listed, last_review: listed, ...(own ? { own: listed } : {}) })) }, engine);
+    const w = await world(name, { SF_REVIEW: 'on', SF_SIMPLIFY: 'on', SF_SKILLS_DIR: dir, ...(await otherTemplate(name, { simplify: listed, last_review: listed, own: listed })) });
     await putTicket(w, 'W-1');
     await script(w.env, [FIRST, FIXED, prepared('W-1')]);
     const answer = { output: { summary: 'One note.', comments: [] } };
-    await reviewScript(w.env, [...(own ? [answer] : []), FOUND, verdict(), { output: { summary: 'All needed.', suggestions: [] } }, answer]);
+    await reviewScript(w.env, [answer, FOUND, verdict(), { output: { summary: 'All needed.', suggestions: [] } }, answer]);
     const served = await serve(w.env);
     try {
       await call(served, 'start', { workspace: 'app', ticket: 'W-1' });
       await waitFor(served, 'W-1', 'ready_for_human_review', 2);
       const list = listed.slice(1, -1).split(', ');
       const [event] = (await eventsOf(w, 'W-1')).filter(({ type }) => type === 'skills');
-      assert.deepEqual(event!.steps, { ...TEMPLATE, simplify: list, last_review: list, ...(own ? { human_review: list } : {}) });
+      assert.deepEqual(event!.steps, { ...TEMPLATE, simplify: list, last_review: list, human_review: list });
       assert.deepEqual([...(event!.missing as string[])].sort(), [...(list.includes('constructor') ? ['constructor'] : []), 'grilling', 'prototype']);
       const blocks = sent.map((skill) => `<skill name="${skill}">\n${FAKE_SKILLS[skill]}\n</skill>`).join('\n\n');
       const prompts = (await reviewLog(w.env)).map(({ prompt }) => prompt);
       const [reading, simplify, last] = [prompts[0]!, prompts.at(-2)!, prompts.at(-1)!];
-      assert.equal(prompts.length, own ? 5 : 4);
+      assert.equal(prompts.length, 5);
       assert.match(simplify, /^Simplification pass of ticket W-1/);
       assert.equal(simplify.includes(`${SKILL_BLOCKS_LINE}\n${blocks}\n\n<task_file `), sent.length > 0, simplify);
       assert.match(last, /^Last review of ticket W-1, iteration 2: /);
-      for (const prompt of [last, ...(own ? [reading] : [])]) {
+      for (const prompt of [last, reading]) {
         assert.equal(prompt.includes(`<review_method>\n${blocks}\n</review_method>\n`), sent.length > 0, prompt);
         assert.equal(prompt.includes(NO_SKILL_REVIEW_LINE) && !prompt.includes('review_method') && !prompt.includes('method below'), sent.length === 0, prompt);
       }
-      assert.ok(!own || reading.startsWith('Step human_review of ticket W-1, iteration 1: '), reading);
+      assert.ok(reading.startsWith('Step human_review of ticket W-1, iteration 1: '), reading);
       assert.ok([simplify, last].every((prompt) => prompt.split('<skill name=').length === sent.length + 1));
       assert.ok('suggestions' in (await w.jobs.readSimplify('app', 'W-1', 2))! && 'comments' in (await w.jobs.readLastReview('app', 'W-1', 2))!);
     } finally {
@@ -247,8 +234,8 @@ for (const [engine, how, listed, sent] of [
 const settings = (base: 'classic' | 'shared', ...steps: string[]): string => ['schema_version: 1', `extends: ${base}`, 'steps:', ...steps.map((step) => `  ${step}`), ''].join('\n');
 
 // prototype installed, with a dangling link beside its SKILL.md, so that it cannot be copied; grilling not installed.
-for (const [who, hashed, engine] of [['a settings file', false, 'workflow'], ['a settings file', true, 'classic'], ['the template', false, 'classic'], ['the template', true, 'workflow']] as const) {
-  test(`an installed skill that cannot be read, ${hashed ? 'with a hash' : 'without a hash'} in the lock file, in the list of ${who} at last_review: the job stops on last_review_failed, and only a skill that is not installed is passed over: ${engine} engine`, TIMEOUT, async () => {
+for (const [who, hashed] of [['a settings file', false], ['a settings file', true], ['the template', false], ['the template', true]] as const) {
+  test(`an installed skill that cannot be read, ${hashed ? 'with a hash' : 'without a hash'} in the lock file, in the list of ${who} at last_review: the job stops on last_review_failed, and only a skill that is not installed is passed over`, TIMEOUT, async () => {
     const name = `unreadable-${who === 'the template' ? 'template' : 'file'}-${hashed}`;
     const dir = await installationWithout(name, 'grilling');
     await symlink(join(dir, 'nowhere.md'), join(dir, 'prototype', 'gone.md'));
@@ -258,7 +245,7 @@ for (const [who, hashed, engine] of [['a settings file', false, 'workflow'], ['a
       await writeFile(path, JSON.stringify({ ...lock, skills: { ...lock.skills, prototype: {} } }));
     }
     const list = who === 'the template' ? ['grilling', 'prototype'] : ['prototype'];
-    const w = await world(name, { SF_REVIEW: 'on', SF_SKILLS_DIR: dir, ...(who === 'the template' ? await otherTemplate(name, { simplify: '[]', last_review: '[grilling, prototype]' }) : {}) }, engine);
+    const w = await world(name, { SF_REVIEW: 'on', SF_SKILLS_DIR: dir, ...(who === 'the template' ? await otherTemplate(name, { simplify: '[]', last_review: '[grilling, prototype]' }) : {}) });
     if (who === 'a settings file') {
       await writeFile(join(w.env.config, 'workflows', 'app.yaml'), settings('classic', 'last_review: {skills: [prototype]}'));
     }
@@ -282,72 +269,68 @@ for (const [who, hashed, engine] of [['a settings file', false, 'workflow'], ['a
   });
 }
 
-for (const engine of ['workflow', 'classic'] as const) {
-  test(`a step's own list, from the shared file, the workspace's or the Task, decides for that step alone, an empty one too; every other step keeps the template's: ${engine} engine`, TIMEOUT, async () => {
-    const w = await world(`listed-${engine}`, reviewed(), engine);
-    await writeFile(join(w.env.config, 'workflows', '_shared.yaml'), settings('classic', 'implement: {skills: [tdd]}', 'mr_text: {skills: [implement]}'));
-    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), settings('shared', 'mr_text: {skills: [prototype]}', 'claude_review: {skills: [tdd]}'));
-    await putTicket(w, 'L-1', 'overrides: codex_gate:skills=[]');
-    await putTicket(w, 'L-2', 'overrides: implement:skills=implement+grilling, fix:skills=grilling, claude_review:skills=code-review');
-    await script(w.env, [FIRST, FIXED, prepared('L-1'), FIRST, FIXED, prepared('L-2')]);
-    await reviewScript(w.env, [FOUND, verdict(), FOUND, verdict()]);
-    await codexScript(w.env, [verdict(), verdict(), verdict(), verdict()]);
-    const served = await serve(w.env);
-    try {
-      for (const [ticket, steps, folders, commands, review, gate] of [
-        ['L-1', { implement: ['tdd'], mr_text: ['prototype'], claude_review: ['tdd'], codex_gate: [] },
-          [['tdd'], IMPLEMENTER, ['prototype']], ['', '/implement '], ['none', ['tdd']], ['none', undefined]],
-        ['L-2', { implement: ['implement', 'grilling'], fix: ['grilling'], mr_text: ['prototype'], claude_review: ['code-review'] },
-          [['implement', 'grilling'], ['grilling'], ['prototype']], ['/implement ', ''], ['own', undefined], ['own', undefined]],
-      ] as const) {
-        await call(served, 'start', { workspace: 'app', ticket });
-        await waitFor(served, ticket, 'ready_for_human_review', 2);
-        assert.deepEqual(await recorded(w, ticket), [[undefined, { ...TEMPLATE, ...steps }]], ticket);
-        assert.equal((await w.jobs.read('app', ticket))!.engine ?? 'classic', engine);
-        assert.deepEqual((await bound(w)).slice(-3), folders, ticket);
-        const [first, fix] = (await fakeLog(w.env)).slice(-3).map((run) => run.prompt);
-        assert.ok(first!.startsWith(`${commands[0]}.software-factory/${ticket}.md\n`), first);
-        assert.ok(fix!.startsWith(`${commands[1]}.software-factory/${ticket}.md Fix 1\n`), fix);
-        const method = await ownReviewMethod(w.env, ticket);
-        for (const iteration of [1, 2]) {
-          for (const [file, [own, skills]] of [['review.json', review], ['gate.json', gate]] as const) {
-            assert.deepEqual(await reviewedWith(w, ticket, iteration, file), [own === 'own' ? method : 'none', skills], `${ticket}: ${file} of iteration ${iteration}`);
-          }
+test('a step\'s own list, from the shared file, the workspace\'s or the Task, decides for that step alone, an empty one too; every other step keeps the template\'s', TIMEOUT, async () => {
+  const w = await world('listed', reviewed());
+  await writeFile(join(w.env.config, 'workflows', '_shared.yaml'), settings('classic', 'implement: {skills: [tdd]}', 'mr_text: {skills: [implement]}'));
+  await writeFile(join(w.env.config, 'workflows', 'app.yaml'), settings('shared', 'mr_text: {skills: [prototype]}', 'claude_review: {skills: [tdd]}'));
+  await putTicket(w, 'L-1', 'overrides: codex_gate:skills=[]');
+  await putTicket(w, 'L-2', 'overrides: implement:skills=implement+grilling, fix:skills=grilling, claude_review:skills=code-review');
+  await script(w.env, [FIRST, FIXED, prepared('L-1'), FIRST, FIXED, prepared('L-2')]);
+  await reviewScript(w.env, [FOUND, verdict(), FOUND, verdict()]);
+  await codexScript(w.env, [verdict(), verdict(), verdict(), verdict()]);
+  const served = await serve(w.env);
+  try {
+    for (const [ticket, steps, folders, commands, review, gate] of [
+      ['L-1', { implement: ['tdd'], mr_text: ['prototype'], claude_review: ['tdd'], codex_gate: [] },
+        [['tdd'], IMPLEMENTER, ['prototype']], ['', '/implement '], ['none', ['tdd']], ['none', undefined]],
+      ['L-2', { implement: ['implement', 'grilling'], fix: ['grilling'], mr_text: ['prototype'], claude_review: ['code-review'] },
+        [['implement', 'grilling'], ['grilling'], ['prototype']], ['/implement ', ''], ['own', undefined], ['own', undefined]],
+    ] as const) {
+      await call(served, 'start', { workspace: 'app', ticket });
+      await waitFor(served, ticket, 'ready_for_human_review', 2);
+      assert.deepEqual(await recorded(w, ticket), [[undefined, { ...TEMPLATE, ...steps }]], ticket);
+      assert.equal((await w.jobs.read('app', ticket))!.engine, 'workflow');
+      assert.deepEqual((await bound(w)).slice(-3), folders, ticket);
+      const [first, fix] = (await fakeLog(w.env)).slice(-3).map((run) => run.prompt);
+      assert.ok(first!.startsWith(`${commands[0]}.software-factory/${ticket}.md\n`), first);
+      assert.ok(fix!.startsWith(`${commands[1]}.software-factory/${ticket}.md Fix 1\n`), fix);
+      const method = await ownReviewMethod(w.env, ticket);
+      for (const iteration of [1, 2]) {
+        for (const [file, [own, skills]] of [['review.json', review], ['gate.json', gate]] as const) {
+          assert.deepEqual(await reviewedWith(w, ticket, iteration, file), [own === 'own' ? method : 'none', skills], `${ticket}: ${file} of iteration ${iteration}`);
         }
       }
-    } finally {
-      await stop(served);
     }
-  });
-}
+  } finally {
+    await stop(served);
+  }
+});
 
-for (const engine of ['workflow', 'classic'] as const) {
-  test(`a message goes on with the skills of the step that wrote last: Implement's at a stop before any Fix, Fix's at one after it: ${engine} engine`, TIMEOUT, async () => {
-    const w = await world(`message-${engine}`, reviewed(), engine);
-    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), settings('classic', 'implement: {skills: [tdd]}', 'fix: {skills: [implement, grilling]}'));
-    await putTicket(w, 'M-1');
-    await script(w.env, [FIRST, FIRST, FIXED, { ...FIXED, startFile: 'last-started', waitFile: 'never' }]);
-    await reviewScript(w.env, [verdict(), FOUND, verdict()]);
-    // The gate gives no verdict on the first iteration and on the Fix's: each stops the job, and a message goes on.
-    await codexScript(w.env, [{ exitCode: 3 }, verdict(), { exitCode: 3 }]);
-    const served = await serve(w.env);
-    try {
-      await call(served, 'start', { workspace: 'app', ticket: 'M-1' });
-      await waitFor(served, 'M-1', 'needs_human', 1);
-      await cli(w, 'say', 'app', 'M-1', 'Greet the reader by name.');
-      await waitFor(served, 'M-1', 'needs_human', 3);
-      await cli(w, 'say', 'app', 'M-1', 'Keep it short.');
-      await begun(w, 'last-started');
-      assert.deepEqual(await bound(w), [['tdd'], ['tdd'], ['implement', 'grilling'], ['implement', 'grilling']]);
-      // Implement's list does not hold the implement skill: no turn of that step misses it.
-      assert.deepEqual((await eventsOf(w, 'M-1')).filter((event) => event.type === 'skill_missing'), []);
-      assert.equal((await w.jobs.read('app', 'M-1'))!.workflow_superseded, undefined);
-      await cli(w, 'abort', 'app', 'M-1');
-    } finally {
-      await stop(served);
-    }
-  });
-}
+test('a message goes on with the skills of the step that wrote last: Implement\'s at a stop before any Fix, Fix\'s at one after it', TIMEOUT, async () => {
+  const w = await world('message', reviewed());
+  await writeFile(join(w.env.config, 'workflows', 'app.yaml'), settings('classic', 'implement: {skills: [tdd]}', 'fix: {skills: [implement, grilling]}'));
+  await putTicket(w, 'M-1');
+  await script(w.env, [FIRST, FIRST, FIXED, { ...FIXED, startFile: 'last-started', waitFile: 'never' }]);
+  await reviewScript(w.env, [verdict(), FOUND, verdict()]);
+  // The gate gives no verdict on the first iteration and on the Fix's: each stops the job, and a message goes on.
+  await codexScript(w.env, [{ exitCode: 3 }, verdict(), { exitCode: 3 }]);
+  const served = await serve(w.env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'M-1' });
+    await waitFor(served, 'M-1', 'needs_human', 1);
+    await cli(w, 'say', 'app', 'M-1', 'Greet the reader by name.');
+    await waitFor(served, 'M-1', 'needs_human', 3);
+    await cli(w, 'say', 'app', 'M-1', 'Keep it short.');
+    await begun(w, 'last-started');
+    assert.deepEqual(await bound(w), [['tdd'], ['tdd'], ['implement', 'grilling'], ['implement', 'grilling']]);
+    // Implement's list does not hold the implement skill: no turn of that step misses it.
+    assert.deepEqual((await eventsOf(w, 'M-1')).filter((event) => event.type === 'skill_missing'), []);
+    assert.equal((await w.jobs.read('app', 'M-1'))!.workflow_superseded, undefined);
+    await cli(w, 'abort', 'app', 'M-1');
+  } finally {
+    await stop(served);
+  }
+});
 
 test('a job keeps the lists it recorded once they are gone from the workspace\'s file: at a Resume that opens a new session, in its review and its Fix; its Restart uses the template\'s', TIMEOUT, async () => {
   const w = await world('restart', reviewed());

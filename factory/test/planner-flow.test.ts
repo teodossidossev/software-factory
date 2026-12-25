@@ -7,9 +7,12 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { factoryPrompt } from '../src/prompts.js';
 import { act, fetchRaw, type Reply } from './support/dashboard-client.js';
-import { call, fakeLog, jobPrompt, putTask, script, stop, waitFor } from './support/harness.js';
+import { call, fakeLog, putTask, script, stop, waitFor, wholeFlow } from './support/harness.js';
 import { head, job, mrTurn, setup, worktreeOf } from './support/handoff.js';
+
+wholeFlow();
 
 const result = (reply: Reply): Record<string, any> => {
   assert.equal(reply.status, 200, reply.body);
@@ -64,7 +67,8 @@ test('no planner suggestion (SF-427): the payloads\' planner block has Discuss a
     await waitFor(s.served, 'P-1', 'awaiting_review', 2);
     const log = await fakeLog(s.env);
     assert.equal(log.length, turns + 1);
-    assert.equal(log.at(-1)!.prompt, await jobPrompt(s.env, note, 'P-1', 2));
+    // The workspace has a test command, which the prompt's tests line leaves to the factory.
+    assert.equal(log.at(-1)!.prompt, factoryPrompt(note, 'P-1', 2, undefined, (await job(s, 'P-1')).base_commit, true));
     assert.equal(log.at(-1)!.cwd, worktreeOf(s.env, 'P-1'));
     const events = (await readFile(s.jobs.eventsPath('app', 'P-1'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line));
     assert.ok(events.some((event) => event.state?.from === 'handed_over' && event.state?.to === 'working'), 'the Ask for changes transition');

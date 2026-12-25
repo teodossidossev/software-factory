@@ -93,19 +93,6 @@ const SETTLEMENTS: readonly string[] = [
 
 // The starts, the workflow files and their page, the plan check, a ticket from Jira.
 const SETTINGS: readonly string[] = [
-  'dashboard',
-  'issue-import',
-  'issue-import-route',
-  'planner-flow',
-  'task-check',
-  'task-check-codex',
-  'workflow-chosen-skills',
-  'workflow-overlay',
-  'workflow-shared',
-  'workflow-shared-page',
-  'workflow-start',
-  'workflow-step-model',
-  'workflow-steps-off',
 ];
 
 // The parts of a ticket, the usage limits, the arbiter.

@@ -1644,6 +1644,166 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
   }
 });
 
+test('dashboard: api/workflows?workspace=_shared answers the shared settings alone over their template: whether that file states each value and what holds without it, every workspace\'s part, the engine of those that read it, and what workspaces.json decides as each one\'s own; _other, and _shared without a workspace, are an empty 404', async () => {
+  await withConfigDir('dash-shared-view', async (config) => {
+    const stateRoot = join(temp, 'dash-shared-view-state');
+    const checkout = { read_checkout: join(temp, 'app-repo') };
+    await saveRegistry({ workspaces: { web: checkout, docs: { ...checkout, plan_revision: { rounds: 5, force_majors: true }, last_review_skill: join(temp, 'SENTINEL_SKILL'), test_merged: true, auto_queue: true }, app: checkout, blog: checkout, api: checkout, hollow: checkout } }, config);
+    await mkdir(join(config, 'workflows'));
+    const put = (name: string, text: string): Promise<void> => writeFile(join(config, 'workflows', `${name}.yaml`), text);
+    await put('_shared', `${STARTER}planning:\n  task_check:\n    executor: codex\nsteps:\n  implement:\n    effort: medium\n  claude_review:\n    model: null\n`);
+    await put('docs', 'schema_version: 1\nextends: shared\nplanning:\n  task_check: {executor: both, claude: {effort: low}}\nsteps:\n  implement: {effort: null, model: own, skills: []}\n');
+    await put('blog', `${STARTER}steps:\n  implement: {effort: low}\n`);
+    await put('api', 'steps: [');
+    await put('hollow', 'schema_version: 1\n');
+    const engine = async (name: string, mode: 'workflow' | 'classic'): Promise<void> => {
+      const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+      await mkdir(join(stateRoot, 'workspace-engines'), { recursive: true, mode: 0o700 });
+      await (mode === 'classic' ? rm(join(stateRoot, 'workspace-engines', `${name}.json`), { force: true })
+        : writeFile(join(stateRoot, 'workspace-engines', `${name}.json`), JSON.stringify({ schema_version: 1, workspace: name, mode, revision: 1, history }), { mode: 0o600 }));
+    };
+    await engine('app', 'workflow');
+    const store = await fixture('dash-shared-view-jobs');
+    const settings = loadConfig({ HOME: temp, SF_STATE_DIR: stateRoot, SF_REVIEW_EFFORT: 'high' });
+    const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), undefined, { workflowEditor: { config: settings, configRoot: config } });
+    try {
+      const get = async (name: string) => fetchRaw(new URL(`api/workflows?workspace=${name}`, dashboard.url));
+      const view = async (name = '_shared') => JSON.parse((await get(name)).body) as NonNullable<Awaited<ReturnType<typeof readWorkflowView>>>;
+      const answer = await view();
+      const { selection, form } = answer;
+      assert.ok(selection?.state === 'ok' && form !== undefined);
+      assert.deepEqual([answer.workspaces, answer.can_edit_overlay, selection.workspace, selection.shared, selection.overlay], [['api', 'app', 'blog', 'docs', 'hollow', 'web'], true, '_shared', true, false]);
+      const chosen = (at: string) => [selection.choices![at]!.own, selection.choices![at]!.below];
+      assert.deepEqual(chosen('steps.implement.effort'), [true, { value: null, from: 'default', setting: null }]);
+      assert.deepEqual(chosen('steps.claude_review.model'), [true, { value: null, from: 'default', setting: 'SF_REVIEW_MODEL' }], 'a null of the file is its own too');
+      assert.deepEqual(chosen('steps.claude_review.effort'), [false, { value: 'high', from: 'setting', setting: 'SF_REVIEW_EFFORT' }]);
+      assert.deepEqual(chosen('planning.task_check.executor'), [true, { value: null, from: 'default', setting: null }]);
+      for (const at of ['planning.plan_revision.enabled', 'planning.plan_revision.rounds']) {
+        assert.deepEqual(chosen(at), [false, { value: null, from: 'workspaces.json', setting: null }], at);
+      }
+      const implement = selection.nodes.find((node) => node.id === 'implement');
+      assert.deepEqual(implement?.type === 'step' && [implement.effort, implement.effort_in], ['medium', 'shared']);
+
+      const none: string[] = [];
+      assert.deepEqual(form.reach, [
+        { workspace: 'api', reads: null, engine: 'classic', own: none }, { workspace: 'app', reads: true, engine: 'workflow', own: none },
+        { workspace: 'blog', reads: false, engine: 'classic', own: ['steps.implement.effort'] },
+        { workspace: 'docs', reads: true, engine: 'classic', own: ['steps.implement.model', 'steps.implement.effort', 'planning.task_check.executor', 'planning.task_check.claude.effort'] },
+        { workspace: 'hollow', reads: null, engine: 'classic', own: none }, { workspace: 'web', reads: true, engine: 'classic', own: none },
+      ]);
+      assert.equal((await view('app')).form!.reach, undefined, 'for the shared settings alone');
+
+      // One reader on the new engine, then none, then no reader at all.
+      assert.equal(form.engine, 'workflow');
+      await engine('app', 'classic');
+      assert.equal((await view()).form!.engine, 'classic');
+      await put('_shared', 'steps: [');
+      const invalid = await view();
+      assert.deepEqual([invalid.engine, invalid.form], ['classic', undefined]);
+      assert.deepEqual(invalid.selection, { workspace: '_shared', state: 'invalid', diagnostic: {
+        message: 'The shared settings do not pass their checks. Run sf workflow validate with a workspace that reads them for the details.', file: 'workflows/_shared.yaml', line: 1, column: 9, problems: 1,
+      } });
+      for (const name of ['app', 'docs', 'web']) {
+        await put(name, STARTER);
+      }
+      assert.equal((await view()).engine, 'workflow');
+
+      // What workspaces.json decides, of which docs has nearly all.
+      const own = { value: null, source: 'workspaces.json' };
+      const stage = (of: typeof selection) => of.planning!.stages.find(({ id }) => id === 'plan_revision')!;
+      for (const [text, enabled, rounds, loop] of [
+        ['', own, own, [null, true]], ['    rounds: 2\n', own, { value: 2, source: 'shared' }, [2, true]], ['    enabled: true\n', { value: true, source: 'shared' }, own, [null, true]],
+        ['    enabled: false\n', { value: false, source: 'shared' }, own, [null, false]],
+      ] as const) {
+        await put('_shared', `${STARTER}${text === '' ? '' : `planning:\n  plan_revision:\n${text}`}`);
+        const { selection: now } = await view();
+        assert.ok(now?.state === 'ok');
+        const { revision_policy: policy, loop: { rounds: shown, enabled: runs } = { rounds: 0, enabled: false } } = stage(now) as { revision_policy: Record<string, unknown>; loop?: { rounds: number | null; enabled: boolean } };
+        assert.deepEqual([policy.enabled, policy.rounds, policy.force_majors, [shown, runs]], [enabled, rounds, own, loop], text);
+        const rows = Object.fromEntries(now.settings.map(({ name, value, source }) => [name, { value, source }]));
+        for (const name of ['plan_revision.rounds', 'plan_revision.force_majors', 'auto_queue', 'auto_planner', 'issue_import', 'test_merged', 'e2e_ports', 'last_review_skill', 'handoff']) {
+          assert.deepEqual(rows[name], own, name);
+        }
+        assert.ok(!JSON.stringify(now).includes('SENTINEL'));
+      }
+      for (const name of ['_other', '_shared.yaml', '_Shared', '__proto__']) {
+        const reply = await get(name);
+        assert.deepEqual([reply.status, reply.body], [404, ''], name);
+      }
+      await saveRegistry({ workspaces: {} }, config);
+      const gone = await get('_shared');
+      assert.deepEqual([gone.status, gone.body], [404, '']);
+    } finally {
+      await dashboard.close();
+    }
+  });
+});
+
+test('dashboard: a workspace that adds a step of the same name as the shared settings do states the values of its own entry of insert_after, a null too, in the page\'s read and for a draft; it still does not read them', async () => {
+  const { configRoot, dashboard } = await editorDashboard('dash-shared-inserted');
+  try {
+    const step = (id: string, fields: string): string => `  - after: implement\n    step: {id: ${id}, executor: claude, action: simplify, ${fields}}\n`;
+    const shared = (fields: string): string => `${STARTER}insert_after:\n${step('polish', fields)}`;
+    const put = (name: string, text: string): Promise<void> => writeFile(join(configRoot, 'workflows', `${name}.yaml`), text);
+    await put('_shared', shared('effort: high, optional: true'));
+    // The matching entry stands second; bad adds another step alone, and web says nothing of the switch.
+    await put('web', `${STARTER}insert_after:\n${step('tidy', 'effort: max')}${step('polish', 'effort: low, model: null')}steps:\n  implement: {effort: low}\n`);
+    await put('bad', `${STARTER}insert_after:\n${step('tidy', 'effort: low, model: null')}`);
+    const reach = [
+      { workspace: 'app', reads: true, engine: 'classic', own: [] }, { workspace: 'bad', reads: false, engine: 'classic', own: [] },
+      { workspace: 'web', reads: false, engine: 'classic', own: ['steps.implement.effort', 'steps.polish.effort', 'steps.polish.model'] },
+    ];
+    const sorted = (of: typeof reach) => of.map((entry) => ({ ...entry, own: [...entry.own].sort() }));
+    const view = async (name: string) => JSON.parse((await fetchRaw(new URL(`api/workflows?workspace=${name}`, dashboard.url))).body);
+    for (const name of ['web', 'bad']) {
+      assert.equal((await view(name)).selection.state, 'ok', name);
+    }
+    const { selection, form } = await view('_shared');
+    assert.deepEqual(['model', 'effort', 'enabled'].map((field) => selection.choices[`steps.polish.${field}`]?.own), [false, true, false]);
+    assert.deepEqual(sorted(form.reach), reach);
+    const checked = await act(dashboard.url, 'api/workspaces/_shared/workflow-overlay/validate', { content: shared('model: opus') });
+    const { result } = JSON.parse(checked.body);
+    assert.deepEqual([checked.status, result.valid, sorted(result.projection.reach)], [200, true, reach]);
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test('dashboard: the editor\'s three routes take _shared on both listeners, a change of one value included, with a workspace\'s bodies, answers and codes', async () => {
+  const { configRoot, dashboard, remote } = await editorDashboard('dash-editor-shared');
+  try {
+    const path = 'api/workspaces/_shared/workflow-overlay';
+    const digest = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+    const far = { host: 'pc.tail1234.ts.net', headers: { ...LOGIN, origin: REMOTE } };
+    let current: string | null = null;
+    // A step that the draft lacks is not named.
+    await writeFile(join(configRoot, 'workflows', 'web.yaml'), 'schema_version: 1\nextends: shared\nsteps:\n  implement: {effort: max}\n  sentinel_key: {effort: max}\n');
+    const reach = [['app', true, []], ['bad', false, []], ['web', true, ['steps.implement.effort']]].map(([workspace, reads, own]) => ({ workspace, reads, engine: 'classic', own }));
+    for (const [base, options, level] of [[dashboard.url, {}, 'low'], [remote, far, 'high']] as const) {
+      const read = await fetchRaw(new URL(path, base), options);
+      assert.deepEqual([read.status, JSON.parse(read.body)], [200, { content: current, sha256: current === null ? null : digest(current) }]);
+      const checked = await act(base, `${path}/validate`, { content: current ?? STARTER, change: { at: 'steps.implement.effort', value: level } }, options);
+      const { ok, result } = JSON.parse(checked.body);
+      const text = `${STARTER}steps:\n  implement:\n    effort: ${level}\n`;
+      assert.deepEqual([checked.status, ok, result.valid, result.content, result.projection.workspace, result.projection.reach], [200, true, true, text, '_shared', reach]);
+      const wrong = await act(base, `${path}/validate`, { content: `${STARTER}nope: 1\n` }, options);
+      assert.deepEqual([wrong.status, JSON.parse(wrong.body).result], [200, { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Unknown field.', line: 3, column: 1 } }]);
+      const refused = await act(base, path, { content: `${STARTER}steps:\n  claude_review: {enabled: false}\n`, sha256: current === null ? null : digest(current) }, options);
+      assert.deepEqual([refused.status, JSON.parse(refused.body).error], [400, { code: 'overlay_invalid', message: 'app would not pass its checks: Every route to a delivery step must run a review; one does not.' }]);
+      const saved = await act(base, path, { content: text, sha256: current === null ? null : digest(current) }, options);
+      assert.deepEqual([saved.status, JSON.parse(saved.body)], [200, { ok: true, result: { sha256: digest(text), projection: result.projection } }]);
+      const stale = await act(base, path, { content: STARTER, sha256: null }, options);
+      assert.deepEqual([stale.status, JSON.parse(stale.body).error.code], [409, 'overlay_changed']);
+      assert.equal(await readFile(join(configRoot, 'workflows', '_shared.yaml'), 'utf8'), text);
+      current = text;
+    }
+    // The name of no workspace beside it: the refusal of one that is not registered.
+    assert.deepEqual(JSON.parse((await act(dashboard.url, 'api/workspaces/_other/workflow-overlay', { content: STARTER, sha256: null })).body).error.code, 'workspace_invalid');
+  } finally {
+    await dashboard.close();
+  }
+});
+
 test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical row, the actions in order and every availability; the detail its settle_ids', async () => {
   await withDashboard('dash-stops', fakeActions(), async (dashboard, { jobs, job }) => {
     const base = dashboard.url;

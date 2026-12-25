@@ -96,6 +96,54 @@ test('selection: a workspace without a file inherits the shared one, a file that
   assert.equal(stepOf((await loadWorkflow('app', await settings(shared), undefined, { text: file('shared') })).workflow, 'implement').model, 'common');
 });
 
+test('the shared file alone, no workspace named: over its template, the template alone without the file, its faults with their place; the same from a supplied text while another one is saved', async () => {
+  const shared = file('classic', 'steps:', '  implement: {model: common}');
+  const layersOf = (loaded: Awaited<ReturnType<typeof loadWorkflow>>) => loaded.layers().map(({ layer, label }) => [layer, label]);
+  const alone = await loadWorkflow(undefined, await settings(shared, file('shared', 'steps:', '  implement: {model: own}')));
+  assert.deepEqual([alone.template, alone.shared, alone.overlay, stepOf(alone.workflow, 'implement').model], [CLASSIC, SHARED, undefined, 'common']);
+  assert.deepEqual(layersOf(alone), [['template', CLASSIC], ['shared', SHARED]]);
+  assert.equal(alone.setIn(pathOf(alone.workflow, 'implement', 'model')), SHARED);
+  const bare = await loadWorkflow(undefined, await settings(undefined, file('classic', 'steps:', '  implement: {model: own}')));
+  assert.deepEqual([bare.shared, bare.overlay, stepOf(bare.workflow, 'implement').model, layersOf(bare)], [undefined, undefined, null, [['template', CLASSIC]]]);
+
+  const members = async (): Promise<ReadonlySet<string>> => new Set(['tdd']);
+  const wrong = file('classic', 'steps:', '  implement: {escalate: 1}');
+  const skill = file('classic', 'steps:', '  implement: {skills: [nobody]}');
+  for (const [text, message] of [
+    ['steps: [', `${SHARED}:1:9: (root): Invalid YAML (BAD_INDENT).`], [file('nope'), `${at(SHARED, file('nope'), 'extends')}: extends: Unknown template.`],
+    [file('shared'), `${at(SHARED, file('shared'), 'extends')}: extends: The shared settings file must extend a template.`],
+    [wrong, `${at(SHARED, wrong, 'escalate')}: steps.implement.escalate: Expected boolean.`],
+    [skill, `${at(SHARED, skill, 'skills')}: steps.implement.skills: Skill 1 is not installed (sf skills lists the installed ones).`],
+  ] as const) {
+    for (const [saved, supplied] of [[text, undefined], [shared, { shared: text }]] as const) {
+      assert.deepEqual(await failure(async () => loadWorkflow(undefined, await settings(saved), undefined, supplied, undefined, members)), [message], text);
+    }
+  }
+  // A supplied text in the place of the saved one, of a broken one and of none.
+  for (const saved of [file('classic', 'steps:', '  implement: {model: saved}'), 'steps: [', undefined]) {
+    assert.equal(stepOf((await loadWorkflow(undefined, await settings(saved), undefined, { shared })).workflow, 'implement').model, 'common');
+  }
+  // No rule of one workspace: neither the revision's cap nor an approval that one keeps advisory.
+  await loadWorkflow(undefined, await settings(file('classic', 'planning: {plan_revision: {enabled: true}, approval: {mode: required}}')), undefined, undefined, 'registry');
+});
+
+test('a supplied shared text reaches a workspace without a file and one that extends the shared file, over what is saved, and not one that extends a template', async () => {
+  const saved = file('classic', 'steps:', '  implement: {model: saved}');
+  const supplied = { shared: file('classic', 'steps:', '  implement: {model: common}') };
+  const modelOf = async (common: string | undefined, own: string | undefined, texts: { text?: string; shared?: string }): Promise<unknown> => {
+    const loaded = await loadWorkflow('app', await settings(common, own), undefined, texts);
+    return [loaded.shared, stepOf(loaded.workflow, 'implement').model, stepOf(loaded.workflow, 'fix').model];
+  };
+  const extending = file('shared', 'steps:', '  fix: {model: own}');
+  const direct = file('classic', 'steps:', '  fix: {model: own}');
+  for (const common of [saved, 'steps: [', undefined]) {
+    assert.deepEqual(await modelOf(common, undefined, supplied), [SHARED, 'common', null]);
+    assert.deepEqual(await modelOf(common, extending, supplied), [SHARED, 'common', 'own']);
+    assert.deepEqual(await modelOf(common, direct, supplied), [undefined, null, 'own']);
+    assert.deepEqual(await modelOf(common, direct, { ...supplied, text: extending }), [SHARED, 'common', 'own']);
+  }
+});
+
 test('the merge: the workspace replaces a text, a limit and a list of the shared file, an empty list too, sets policies field by field and changes, or inserts after, a step the shared file inserted', async () => {
   const shared = file('classic', 'limits: {implementer_max_turns: 9, review_max_turns: 8}', 'planning:', '  task_check: {executor: both, claude: {model: common}}', 'steps:',
     '  implement: {model: common, effort: high}', '  claude_review: {skills: [tdd, implement]}', '  fix: {skills: [tdd]}',

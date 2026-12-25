@@ -557,8 +557,8 @@ export function taskLabel(content: string): string {
 // The workspace's effective workflow from the Task's text (content) and its review key, checked at
 // every layer, each layer settled and its quality floor validated: the loaded workflow, the settled
 // layers with their floor reports, and the floor gaps allowed. source: the settings folder
-// (configDir() by default), the overlay's text to check instead of its file's (loadWorkflow's
-// supplied), the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
+// (configDir() by default), the text of the overlay and that of the shared settings file to check
+// instead of their files' (loadWorkflow's supplied), the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
 // passes none), the installed skills' names (loadWorkflow's members: a claim's, the editor's), what
 // the Task asks, to take instead of its text's (a claim's, validateClaim), and whether it is checked for
 // the workflow engine (workflow: a claim's engine, the workspace's in the editor), which also has its
@@ -566,7 +566,7 @@ export function taskLabel(content: string): string {
 // WorkflowError carries the diagnostics (the file, the field or the Task's entry, the reason), never
 // a supplied value.
 export async function validateWorkflowLayers(
-  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow; workflow?: boolean },
+  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text?: string; shared?: string }; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow; workflow?: boolean },
 ): Promise<{ loaded: BuiltWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
   const task = source?.task ?? taskWorkflow(content, taskLabel(content));
   const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps, source?.members);

@@ -907,6 +907,72 @@ test('workflow client (SF-416): the workspace: the default read without a query,
   assert.match(body(empty).textContent, /api\/workflows: HTTP 404/);
 });
 
+test('workflow client: "All workspaces" is the list\'s first entry, never chosen by itself; it is remembered as a workspace is, and forgotten after a 404; no entry without a registered workspace', async () => {
+  const stored = new Map<string, string>();
+  const page = await openPage('#workflow', { localStorage: storageOf(stored) });
+  const options = (of: Page): string[] => root(of).querySelectorAll('.dg-pick option').map((option) => `${option.value}: ${option.textContent}`);
+  reads(page)[0]!.respond(200, answer(appSelection()));
+  await page.flush();
+  const list = ['_shared: All workspaces', 'app: app', 'web: web'];
+  assert.deepEqual([options(page), root(page).querySelector('select')!.value, stored.size], [list, 'app', 0]);
+  const pick = root(page).querySelector('select')!;
+  pick.value = '_shared';
+  pick.dispatch('change');
+  await page.flush();
+  assert.deepEqual([reads(page).at(-1)!.path, stored.get('sf-workflow-workspace')], ['api/workflows?workspace=_shared', '_shared']);
+  reads(page).at(-1)!.respond(200, answer({ ...appSelection(), workspace: '_shared' }));
+  await page.flush();
+  assert.deepEqual([options(page), root(page).querySelector('select')!.value], [list, '_shared']);
+
+  const next = await openPage('#workflow', { localStorage: storageOf(stored) });
+  assert.deepEqual(reads(next).map((request) => request.path), ['api/workflows?workspace=_shared']);
+  reads(next)[0]!.respond(404, '');
+  await next.flush();
+  assert.deepEqual([reads(next).map((request) => request.path), stored.has('sf-workflow-workspace')], [['api/workflows?workspace=_shared', 'api/workflows'], false]);
+  reads(next)[1]!.respond(200, { workspaces: [], selection: null });
+  await next.flush();
+  assert.deepEqual([options(next), root(next).querySelector('select')!.disabled], [[], true]);
+});
+
+test('workflow client: #workflow/_shared opens the page on "All workspaces", with :<step> or :plan:<stage> on its details; the address is not remembered, the page opened again shows the one that is, and a 404 of it leaves that one', async () => {
+  const shared = await classic('_shared');
+  for (const [hash, title] of [['#workflow/_shared', 'Where you act'], ['#workflow/_shared:implement', 'Implement'], ['#workflow/_shared:plan:task_check', 'Plan check'], ['#workflow/_shared:unknown', 'Where you act']] as const) {
+    const stored = new Map([['sf-workflow-workspace', 'web']]);
+    const page = await openPage(hash, { localStorage: storageOf(stored) });
+    assert.deepEqual([reads(page).map((request) => request.path), page.location.hash], [['api/workflows?workspace=_shared'], '#workflow'], hash);
+    assert.equal(root(page).querySelector('select')!.value, '_shared');
+    reads(page)[0]!.respond(200, answer(shared));
+    await page.flush();
+    assert.deepEqual([detailsTitle(page), root(page).querySelector('select')!.value, stored.get('sf-workflow-workspace')], [title, '_shared', 'web'], hash);
+    // Retry and another step's address stay with what each names; the page opened again goes back.
+    root(page).querySelector('[data-back]')!.click();
+    await openFromSettings(page);
+    assert.deepEqual([reads(page).at(-1)!.path, stored.get('sf-workflow-workspace')], ['api/workflows?workspace=web', 'web'], hash);
+    reads(page).at(-1)!.respond(200, answer(webSelection()));
+    await page.flush();
+    assert.deepEqual([detailsTitle(page), root(page).querySelector('select')!.value], ['Where you act', 'web'], hash);
+  }
+  // A workspace chosen while the address shows is remembered.
+  const stored = new Map([['sf-workflow-workspace', 'web']]);
+  const page = await openPage('#workflow/_shared', { localStorage: storageOf(stored) });
+  reads(page)[0]!.respond(200, answer(shared));
+  await page.flush();
+  const pick = root(page).querySelector('select')!;
+  pick.value = 'app';
+  pick.dispatch('change');
+  await page.flush();
+  assert.deepEqual([reads(page).at(-1)!.path, stored.get('sf-workflow-workspace')], ['api/workflows?workspace=app', 'app']);
+  // The address of nobody: the remembered one is read, and stays remembered.
+  const gone = await openPage('#workflow/_shared:implement', { localStorage: storageOf(stored) });
+  reads(gone)[0]!.respond(404, '');
+  await gone.flush();
+  assert.deepEqual([reads(gone).map((request) => request.path), stored.get('sf-workflow-workspace')], [['api/workflows?workspace=_shared', 'api/workflows?workspace=app'], 'app']);
+  // No such address: neither a step nor that name.
+  for (const hash of ['#workflow/_other', '#workflow/_shared:', '#workflow/_shared:Implement', '#workflow/_sharedx']) {
+    assert.deepEqual(reads(await openPage(hash)).map((request) => request.path), [], hash);
+  }
+});
+
 test('workflow client: a workspace change reads again and clears the rail and the details; an older answer, or one after the page was left, is dropped; the choice is kept', async () => {
   const page = await openWorkflow();
   stepButton(page, 'tests').click();
@@ -983,7 +1049,7 @@ test('workflow client: loading, empty, failed and invalid states; Retry reads ag
   await page.flush();
   assert.match(body(page).textContent, /^The workflow does not pass its checks\. Run sf workflow validate with the workspace for the details\.First problem at workflows\/bad\.yaml:5:7\. 2 problems\.Retry$/);
   const pick = root(page).querySelector('select')!;
-  assert.deepEqual([pick.value, pick.disabled, pick.querySelectorAll('option').map((option) => option.textContent)], ['bad', false, ['app', 'bad']]);
+  assert.deepEqual([pick.value, pick.disabled, pick.querySelectorAll('option').map((option) => option.textContent)], ['bad', false, ['All workspaces', 'app', 'bad']]);
   assert.equal(control(page, 'yaml'), undefined);
   root(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
   await page.flush();

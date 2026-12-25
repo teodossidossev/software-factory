@@ -341,8 +341,12 @@ Reload.
 
 To set the plan check, the plan revision, the approval, the plan source, the budget of the rule files
 ([`rules_max_bytes`](configuration.md#coding-rules)), a step's model or a limit once for all
-workspaces, create `workflows/_shared.yaml` in the settings folder
-(`~/.config/software-factory`) with any editor. It extends a template and takes the fields of a
+workspaces, choose **All workspaces**, the first entry in the Workflow page's list of workspaces. Its
+buttons, **Edit** and **Save** work as for one workspace. The page says before Save which workspaces a
+value reaches, and refuses a value that would break one of them.
+
+The page writes `workflows/_shared.yaml` in the settings folder (`~/.config/software-factory`), which
+you can also change by hand with any editor. The file extends a template and takes the fields of a
 workspace's own file, except `limits.calibrated_budget`, a step's `preview` and `run_on` ([the tests on
 GitHub's machines](tests-on-github.md)), which each workspace sets itself:
 
@@ -365,10 +369,11 @@ steps:
   shared file then reaches that workspace.
 
 A change takes effect without a restart: the planning settings the next time they are read (the
-planner's skills in a planning copy at its next `sf planner setup`), the steps and the limits with the next job started on the workflow engine. A running job keeps the ones
-it started with. The Workflow page names the file each value comes from, except for the limits, and
-`sf workflow validate <workspace>` checks the result. A mistake in the shared file stops every
-workspace that uses it, so validate one after each change.
+planner's skills in a planning copy at its next `sf planner setup`), the steps and the limits with the
+next job started on the workflow engine. A running job keeps the ones it started with. The Workflow
+page names the file each value comes from, except for the limits. A mistake in the shared file stops
+every workspace that uses it. The page checks each of them before it saves. After a change by hand,
+check them with `sf workflow validate <workspace>`.
 
 ### Skills for the plan check, the revision and the planner
 

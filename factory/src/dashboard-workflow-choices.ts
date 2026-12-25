@@ -1,26 +1,29 @@
 // What the Workflow page's form needs beside the workflow it shows (src/dashboard-workflow.ts). In a
-// projection, choices: each value of the form that a workspace's own file can set, by its place in that
+// projection, choices: each value of the form that the file the page changes can set (a workspace's own,
+// or the shared settings file where that is shown alone), by its place in that
 // file (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN): a model or an effort with the agent that takes
 // it, a value of VALUES with the allowed ones, each with whether that file states it and what holds
 // without that file. In the page's read, form: the workspace's engine, the
-// model names in use and each agent's effort levels. Every name passes the page's filters
+// model names in use and each agent's effort levels, and with the shared settings file which workspaces
+// its values reach. Every name passes the page's filters
 // (modelOrNull, plainOrNull); of a model's name they leave out, only a mark goes (markOf).
 import { createHmac, randomBytes } from 'node:crypto';
 import {
   modelOrNull, NOT_SHOWN, type WorkflowViewCheckPolicy, type WorkflowViewNode, type WorkflowViewPlanning, type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy, type WorkflowViewSetting,
   type WorkflowViewStep,
 } from './dashboard-workflow.js';
-import { MAX_REVISION_ROUNDS } from './registry.js';
+import { MAX_REVISION_ROUNDS, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, resolveWorkflowModel, takesModel } from './workflow-agent.js';
 import type { WorkflowValue } from './workflow-edit.js';
 import { type Path, place } from './workflow-graph.js';
 import { PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
-import { parseSource, readOverlay, settingsLabel, SHARED_FILE } from './workflow-source.js';
+import { parseSource, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 import { readWorkspaceEngine, type WorkspaceEngine } from './workspace-engine.js';
 
 export type WorkflowViewAgent = 'claude' | 'codex';
-// What holds without the workspace's own file, of the kind that the file holds: the shared file's value,
-// else the one of workspaces.json, else the template's own (default, without a setting), else the one
+// What holds without the changed file, of the kind that the file holds: the shared file's value (under a
+// workspace's own), else the one of workspaces.json (null under the shared file: each workspace has its
+// own), else the template's own (default, without a setting), else the one
 // of the setting named, else none (null: the agent's own default decides, or the default rule, or no
 // rounds are set).
 export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json'; setting: string | null };
@@ -30,9 +33,14 @@ export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowVie
 // a model whose name is left out of the answer (NOT_SHOWN), the one that holds and below's, what tells
 // it from another such name.
 export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowValue[]; own: boolean; below: WorkflowViewBelow; mark?: string; below_mark?: string };
-// engine: which engine the workspace's next job runs on; models: the names in use, sorted, under the
-// agent that runs each; efforts: each agent's levels, ascending.
-export type WorkflowViewForm = { engine: 'classic' | 'workflow'; models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]> };
+// One registered workspace's part in the values of the shared settings file: whether its own file lets
+// that file take part (SettingsFile's reads), its engine, and the places of the choices shown that its own
+// file states, a null too.
+export type WorkflowViewReach = { workspace: string; reads: boolean | null; engine: 'classic' | 'workflow'; own: string[] };
+// engine: which engine the workspace's next job runs on (of the shared settings file alone: sharedEngine);
+// models: the names in use, sorted, under the agent that runs each; efforts: each agent's levels,
+// ascending; reach: with the shared settings file alone, every registered workspace in the list's order.
+export type WorkflowViewForm = { engine: 'classic' | 'workflow'; models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]>; reach?: WorkflowViewReach[] };
 
 // The parts of a projection that hold the values: of the workflow shown, and of the layer under the
 // file that is changed, each with its workflow.
@@ -194,38 +202,96 @@ export function choicesOf(
 
 const mapping = (value: unknown): Json => (typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Json : {});
 
-// The model names a settings file gives, each with the agent that runs it: the step's executor as
-// the file says it, else as in the workflow shown; none from a file that is missing, cannot be read
-// or is no YAML the loader takes.
-async function namesIn(configRoot: string, file: string, steps: readonly WorkflowViewStep[]): Promise<Array<[WorkflowViewAgent | undefined, unknown]>> {
-  let root: Json;
+// A settings file as it is written, not checked as a workflow (empty: missing or broken), and whether it
+// lets the shared settings file take part, as the loader goes by it: a missing one and one that extends
+// it do, one that extends a template does not; null for one that cannot be read, is no YAML the loader
+// takes or names nothing that it extends.
+type SettingsFile = { root: Json; reads: boolean | null };
+async function settingsFile(configRoot: string, file: string): Promise<SettingsFile> {
   try {
     const text = await readOverlay(configRoot, file);
-    root = text === undefined ? {} : mapping(parseSource(settingsLabel(file), text).value);
-  } catch { // a broken file adds no names; the page shows its problem where that workspace is chosen
-    return [];
+    if (text === undefined) {
+      return { root: {}, reads: true };
+    }
+    const root = mapping(parseSource(settingsLabel(file), text).value);
+    return { root, reads: root.extends === SHARED_BASE ? true : typeof root.extends === 'string' && root.extends !== '' ? false : null };
+  } catch { // a broken file: not known, and the page shows its problem where that workspace is chosen
+    return { root: {}, reads: null };
   }
+}
+
+// The registered workspaces in the order of the page's list.
+export const workspaceNames = (workspaces: object): string[] => Object.keys(workspaces).filter((name) => WORKSPACE_NAME_PATTERN.test(name)).sort();
+
+// Whether a workspace takes the shared settings file (SettingsFile's reads).
+export const readsShared = async (configRoot: string, workspace: string): Promise<boolean | null> => (await settingsFile(configRoot, workspace)).reads;
+
+// The engine that the values of the shared settings file are for: the old one when some workspace reads
+// that file and every one that does runs on it, else the new one.
+function sharedEngine(workspaces: ReadonlyArray<{ reads: boolean | null; engine: WorkspaceEngine }>): WorkspaceEngine {
+  const readers = workspaces.filter(({ reads }) => reads === true);
+  return readers.length > 0 && readers.every(({ engine }) => engine === 'classic') ? 'classic' : 'workflow';
+}
+
+// The engine of a workspace, or of SHARED_FILE (sharedEngine), where no form goes out.
+export async function engineOf(workspace: string, workspaces: readonly string[], configRoot: string, stateRoot: string): Promise<WorkspaceEngine> {
+  return workspace !== SHARED_FILE ? readWorkspaceEngine(workspace, stateRoot)
+    : sharedEngine(await Promise.all(workspaces.map(async (name) => ({ reads: await readsShared(configRoot, name), engine: await readWorkspaceEngine(name, stateRoot) }))));
+}
+
+// The steps that a settings file adds, as its entries of insert_after write them.
+const insertedIn = (root: Json): Json[] => (Array.isArray(root.insert_after) ? root.insert_after : []).map((entry) => mapping(mapping(entry).step));
+
+// Whether a settings file states the value at a place, a null too: a step's under steps, or in the entry
+// of insert_after that adds the step.
+function statesValue(root: Json, at: string): boolean {
+  const keys = at.split('.');
+  const field = keys.at(-1)!;
+  return Object.hasOwn(keys.slice(0, -1).reduce<Json>((value, key) => mapping(value[key]), root), field)
+    || (keys[0] === 'steps' && insertedIn(root).some((step) => step.id === keys[1] && Object.hasOwn(step, field)));
+}
+
+// Every registered workspace's part in the values of the shared settings shown (choices), by its file as
+// it is now, whether those are saved or a draft's; files: those files, where they are read already.
+export async function reachOf(
+  { choices = {} }: { choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string, stateRoot: string, files?: readonly SettingsFile[],
+): Promise<WorkflowViewReach[]> {
+  return Promise.all(workspaces.map(async (name, index) => {
+    const { root, reads } = files?.[index] ?? await settingsFile(configRoot, name);
+    return { workspace: name, reads, engine: await readWorkspaceEngine(name, stateRoot), own: Object.keys(choices).filter((at) => statesValue(root, at)) };
+  }));
+}
+
+// The model names a settings file gives, each with the agent that runs it: the step's executor as
+// the file says it, else as in the workflow shown; none from a file that is missing or broken.
+function namesIn({ root }: SettingsFile, steps: readonly WorkflowViewStep[]): Array<[WorkflowViewAgent | undefined, unknown]> {
   const bound = mapping(mapping(root.bindings).executors);
   const agent = (executor: unknown): WorkflowViewAgent | undefined => (typeof executor !== 'string' ? undefined
     : agentOf(Object.hasOwn(bound, executor) ? mapping(bound[executor]).handler : steps.find((step) => step.executor === executor)?.executor_handler));
-  const inserted = (Array.isArray(root.insert_after) ? root.insert_after : []).map((entry) => mapping(mapping(entry).step));
   const patched = Object.entries(mapping(root.steps)).map(([id, patch]) => {
     const own = mapping(patch);
     return { executor: steps.find((step) => step.id === id)?.executor, ...own };
   });
   const { task_check: check, plan_revision: revision } = mapping(root.planning);
   return [
-    ...[...inserted, ...patched].map((step): [WorkflowViewAgent | undefined, unknown] => [agent(step.executor), (step as Json).model]),
+    ...[...insertedIn(root), ...patched].map((step): [WorkflowViewAgent | undefined, unknown] => [agent(step.executor), (step as Json).model]),
     ['claude', mapping(mapping(check).claude).model], ['codex', mapping(mapping(check).codex).model], ['codex', mapping(revision).model],
   ];
 }
 
-// The form's part of the page's read, for a workspace whose workflow is shown (nodes). workspaces:
-// the registered ones, whose files' names are in use; stateRoot: where the engines are.
-export async function formOf(workspace: string, nodes: readonly WorkflowViewNode[], workspaces: readonly string[], configRoot: string, stateRoot: string, config: ModelSettings): Promise<WorkflowViewForm> {
-  const steps = stepsIn(nodes);
-  const [engine, ...found] = await Promise.all([readWorkspaceEngine(workspace, stateRoot), ...[SHARED_FILE, ...workspaces].map((file) => namesIn(configRoot, file, steps))]);
-  const named: Array<[WorkflowViewAgent | undefined, unknown]> = [['claude', config.model], ['claude', config.reviewModel], ['codex', config.codexModel], ...found.flat()];
+// The form's part of the page's read, for a workspace whose workflow is shown (view), or for SHARED_FILE,
+// which also gets each workspace's part in the shared values (reach). workspaces: the registered ones,
+// whose files' names are in use; stateRoot: where the engines are.
+export async function formOf(
+  workspace: string, view: { nodes: readonly WorkflowViewNode[]; choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string, stateRoot: string, config: ModelSettings,
+): Promise<WorkflowViewForm> {
+  const steps = stepsIn(view.nodes);
+  const [common, ...files] = await Promise.all([SHARED_FILE, ...workspaces].map((file) => settingsFile(configRoot, file)));
+  const reach = workspace !== SHARED_FILE ? undefined : await reachOf(view, workspaces, configRoot, stateRoot, files);
+  const engine = reach === undefined ? await readWorkspaceEngine(workspace, stateRoot) : sharedEngine(reach);
+  const named: Array<[WorkflowViewAgent | undefined, unknown]> = [['claude', config.model], ['claude', config.reviewModel], ['codex', config.codexModel], ...[common!, ...files].flatMap((file) => namesIn(file, steps))];
   const models = (agent: WorkflowViewAgent): string[] => [...new Set(named.flatMap(([of, name]) => (of === agent && typeof name === 'string' && modelOrNull(name) !== NOT_SHOWN ? [name] : [])))].sort();
-  return { engine, models: { claude: models('claude'), codex: models('codex') }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] } };
+  return {
+    engine, models: { claude: models('claude'), codex: models('codex') }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] }, ...(reach === undefined ? {} : { reach }),
+  };
 }

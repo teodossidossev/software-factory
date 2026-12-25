@@ -605,6 +605,9 @@ function build(templateId: string, templateText: string, { shared, overlay }: Ov
   if (overlay !== undefined && own!.extends !== (shared === undefined ? templateId : SHARED_BASE)) {
     throw new WorkflowError([diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')]);
   }
+  if (shared !== undefined && common!.extends !== templateId) {
+    throw new WorkflowError([diagnostic({ source: shared, path: ['extends'] }, 'Unknown template.')]);
+  }
   // The factory's own workspace keeps the plan approval advisory: required as its effective mode is
   // refused, saved or supplied, at the file that set it.
   const approving = own?.planning?.approval?.mode === undefined ? { source: shared, mode: common?.planning?.approval?.mode } : { source: overlay, mode: own.planning.approval.mode };
@@ -622,11 +625,12 @@ function build(templateId: string, templateText: string, { shared, overlay }: Ov
   };
 }
 
-// The effective workflow from texts: a template (its file <templateId>.yaml), an optional
-// workspace overlay and the Task's overrides, without the shared settings file; a WorkflowError
-// carries the diagnostics.
+// The effective workflow from texts: a template (its file <templateId>.yaml), an optional settings
+// file (a workspace's overlay, or with SHARED_FILE as its workspace the shared settings file alone)
+// and the Task's overrides; a WorkflowError carries the diagnostics.
 export function buildWorkflow(templateId: string, templateText: string, overlay?: { workspace: string; text: string }, task?: TaskWorkflow): BuiltWorkflow {
-  return build(templateId, templateText, { overlay: overlay === undefined ? undefined : parseSource(settingsLabel(overlay.workspace), overlay.text) }, task, overlay?.workspace);
+  const source = overlay === undefined ? undefined : parseSource(settingsLabel(overlay.workspace), overlay.text);
+  return overlay?.workspace === SHARED_FILE ? build(templateId, templateText, { shared: source }, task, undefined) : build(templateId, templateText, { overlay: source }, task, overlay?.workspace);
 }
 
 // The installed skills' names a membership check reads (src/skills.ts's skillMembers).
@@ -686,9 +690,9 @@ async function checkRevisionCap({ shared, overlay }: Overlays, workspace: string
 // resolve to (label: the Task file's; shared: whether the shared settings file names the template).
 export const otherTemplate = (label: string, shared: boolean): WorkflowError => new WorkflowError([{ file: label, path: 'workflow', message: `The workflow must be the template the ${shared ? 'shared settings' : 'workspace'} file extends.` }]);
 
-// The shared settings file, parsed; undefined when it does not exist.
-async function readShared(configRoot: string): Promise<Source | undefined> {
-  const text = await readOverlay(configRoot, SHARED_FILE);
+// The shared settings file, parsed, or the text supplied in its place; undefined when it does not exist.
+async function readShared(configRoot: string, supplied?: string): Promise<Source | undefined> {
+  const text = supplied ?? await readOverlay(configRoot, SHARED_FILE);
   return text === undefined ? undefined : parseSource(SHARED_LABEL, text);
 }
 
@@ -696,22 +700,23 @@ async function readShared(configRoot: string): Promise<Source | undefined> {
 // the shared settings file takes part when the workspace has no file of its own or its file extends
 // it, and is not even read when the workspace's file extends a template. The template is the one
 // these files resolve to, which a Task's workflow must name too, else the Task's, else
-// classic. supplied: the overlay's text to check instead of the file's (the dashboard's editor), read
-// as the file would be, whatever the settings folder holds at the overlay's path. caps: the plan
+// classic. workspace undefined (the Workflow page's "All workspaces", and ChatGPT's planning, which knows
+// no workspace): the shared settings file alone over its template, no workspace's own file and no rule
+// of one workspace (the cap, an approval that must stay advisory). supplied: a text to check instead of
+// a file's (the dashboard's editor), read as the file would be, whatever the settings folder holds at
+// its path: text, the overlay's; shared, the shared settings file's, where it takes part. caps: the plan
 // revision's cap checked too (checkRevisionCap); without it the checks are structural only (a job's
 // snapshot, the engine's routing). members: the installed skills' names (a claim's, Save's and sf
 // workflow validate's opt-in), read once and only when a layer names a skill, each layer's skills
-// checked against them before the next layer replaces them. Without a workspace (undefined: ChatGPT's
-// planning, which knows none): the template with the shared file, no overlay and no caps. A
-// WorkflowError carries the diagnostics.
-export async function loadWorkflow(workspace: string | undefined, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }, caps?: CapCheck, members?: SkillMembers): Promise<BuiltWorkflow> {
+// checked against them before the next layer replaces them. A WorkflowError carries the diagnostics.
+export async function loadWorkflow(workspace: string | undefined, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text?: string; shared?: string }, caps?: CapCheck, members?: SkillMembers): Promise<BuiltWorkflow> {
   if (workspace !== undefined && !WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('bad_request', 'The workspace name is not valid.');
   }
-  const text = workspace === undefined ? undefined : supplied !== undefined ? supplied.text : await readOverlay(configRoot, workspace);
+  const text = workspace === undefined ? undefined : supplied?.text ?? await readOverlay(configRoot, workspace);
   const overlay = text === undefined ? undefined : parseSource(settingsLabel(workspace!), text);
   const base = overlay === undefined ? undefined : checkOverlay(overlay).extends;
-  const shared = base === undefined || base === SHARED_BASE ? await readShared(configRoot) : undefined;
+  const shared = base === undefined || base === SHARED_BASE ? await readShared(configRoot, supplied?.shared) : undefined;
   if (base === SHARED_BASE && shared === undefined) {
     throw new WorkflowError([diagnostic({ source: overlay!, path: ['extends'] }, `The shared settings file ${SHARED_LABEL} does not exist.`)]);
   }

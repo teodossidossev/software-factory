@@ -136,15 +136,21 @@ export function declaredRevision(planning: Planning | undefined): Definition | u
 
 // The plan revision's policy of the plan_revision stage for the workspace (sourcedRevisionPolicy:
 // the settings files' patch over the entry's plan_revision, model and effort over sf serve's settings;
-// without them, the default), a model through modelOrNull and an effort through plainOrNull.
-function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry, settings: WorkflowCheckSettings, statedIn: StatedIn): WorkflowViewRevisionPolicy {
-  const registered = entry.plan_revision;
+// without them, the default), a model through modelOrNull and an effort through plainOrNull. Without an
+// entry (the shared settings file alone) what an entry decides is each workspace's own: null, from
+// workspaces.json.
+function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings, statedIn: StatedIn): WorkflowViewRevisionPolicy {
+  const registered = entry?.plan_revision;
+  const eachOwn = { value: null, source: 'workspaces.json' } as const;
   const stated = PLAN_REVISION_POLICY_FIELDS.filter((field) => stage[field] !== undefined);
   const patch = Object.fromEntries(stated.map((field) => [field, stage[field]])) as PlanRevisionPatch;
   const policy = sourcedRevisionPolicy(patch, registered === undefined ? undefined : { rounds: registered.rounds, ...(registered.force_majors !== undefined ? { forceMajors: registered.force_majors } : {}) }, {
     model: settings.codexModel, effort: settings.codexEffort,
   }, stated.filter((field) => statedIn(field) === 'shared'));
-  return { ...policy, model: { ...policy.model, value: modelOrNull(policy.model.value) ?? null }, effort: { ...policy.effort, value: plainOrNull(policy.effort.value) ?? null } };
+  return {
+    ...policy, model: { ...policy.model, value: modelOrNull(policy.model.value) ?? null }, effort: { ...policy.effort, value: plainOrNull(policy.effort.value) ?? null },
+    ...(entry !== undefined ? {} : { ...(stage.enabled === undefined ? { enabled: eachOwn } : {}), ...(stage.rounds === undefined ? { rounds: eachOwn } : {}), force_majors: eachOwn }),
+  };
 }
 
 // The template's planning copied field by field, each loop's cap resolved for the workspace:
@@ -155,9 +161,12 @@ function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry, 
 // approval stage the plan approval's mode and the request stage the plan source (each a settings
 // file's, else the default), each with its overlay paths, and each stage its agents' skills (stageSkillsOf,
 // from roles and the shared settings file's list for the planner). fileOf: the settings file that set
-// the value at a path of the effective workflow. The planning is described only: nothing here runs it.
+// the value at a path of the effective workflow. Without an entry (the shared settings file alone) the
+// revision's loop is off only where that file turns the revision off, and its rounds are null (each
+// workspace's own) where that file sets none. ChatGPT's list is then the planner's of the planning given,
+// so that of an unsaved draft too. The planning is described only: nothing here runs it.
 export function planningOf(
-  planning: Planning, entry: WorkspaceEntry, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null, roles: RoleSkills, sharedSkills?: readonly string[],
+  planning: Planning, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null, roles: RoleSkills, sharedSkills?: readonly string[],
 ): WorkflowViewPlanning {
   const statingFile = (...path: Path): WorkflowViewFile => (fileOf(['planning', ...path]) === 'shared' ? 'shared' : 'overlay');
   const statedAt = (index: number): StatedIn => (...field) => statingFile('stages', index, ...field);
@@ -166,8 +175,8 @@ export function planningOf(
   const revisionAt = planning.stages.findIndex((stage) => stage.id === PLAN_REVISION_STAGE);
   const revision = revisionAt < 0 ? undefined : revisionPolicyOf(planning.stages[revisionAt]!, entry, settings, statedAt(revisionAt));
   const loopOf = (loop: NonNullable<EffectivePlanningStage['loop']>): NonNullable<WorkflowViewPlanningStage['loop']> => {
-    const rounds = loop.cap === 'plan_revision.rounds' ? revision?.rounds.value ?? entry.plan_revision?.rounds ?? null : null;
-    const enabled = loop.cap === 'plan_revision.rounds' && revision !== undefined ? revision.enabled.value && rounds !== null : rounds !== null;
+    const rounds = loop.cap === 'plan_revision.rounds' ? revision?.rounds.value ?? entry?.plan_revision?.rounds ?? null : null;
+    const enabled = loop.cap !== 'plan_revision.rounds' || revision === undefined ? rounds !== null : entry === undefined ? revision.enabled.value !== false : revision.enabled.value === true && rounds !== null;
     return { to: loop.to, cap: loop.cap, rounds, enabled };
   };
   // A stage's one policy value: the settings files', else the default.
@@ -189,7 +198,7 @@ export function planningOf(
       revision_policy: stage.id === PLAN_REVISION_STAGE ? revision! : null,
       approval_mode: stage.id === APPROVAL_STAGE ? choice(index, 'mode', DEFAULT_APPROVAL_MODE) : null,
       planning_source: stage.id === REQUEST_STAGE ? choice(index, 'planning_source', DEFAULT_PLANNING_SOURCE) : null,
-      skills: stageSkillsOf(stage, roles, sharedSkills, (...field) => fileOf(['planning', 'stages', index, ...field])),
+      skills: stageSkillsOf(stage, roles, entry === undefined ? stage.skills : sharedSkills, (...field) => fileOf(['planning', 'stages', index, ...field])),
     })),
   };
 }

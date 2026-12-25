@@ -32,6 +32,7 @@ import { pageScripts, readinessScript } from '../src/dashboard-capture.js';
 import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
 import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
+import type { WorkflowViewPayload } from '../src/dashboard-workflow.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
 import { type IterationMeta, JobStore } from '../src/jobs.js';
 import { type DashboardShot, MAX_DASHBOARD_ATTEMPT_BYTES, saveDashboardScreenshots } from '../src/result-evidence.js';
@@ -72,8 +73,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const cases: Array<[string, string[]]> = [
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
-    // The rows of the form's values and their controls: the pages of one step and of the plan check.
-    ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check']],
+    // The rows of the form's values and their controls: the pages of one step, of the plan check and of
+    // that step's values for all workspaces.
+    ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
@@ -1051,10 +1053,18 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     [none, none, null],
   ]);
   assert.equal(goals.overview.weeks.slice(2).every((week) => week.factory.completed + week.product.completed === 0), true);
-  const workflow = jsonOf('/api/workflows') as { selection: { nodes: Array<{ id: string }> } };
+  const workflow = jsonOf('/api/workflows') as WorkflowViewPayload;
+  assert.ok(workflow.selection?.state === 'ok');
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);
-  // The page of one step comes right after the whole page, then the plan check's.
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 3), ['#workflow', '#workflow/implement', '#workflow/plan:task_check']);
+  // The settings of all workspaces: their file sets Implement's effort, which the first of the two takes.
+  const all = jsonOf('/api/workflows', 'workspace=_shared') as WorkflowViewPayload;
+  assert.ok(all.selection?.state === 'ok');
+  assert.deepEqual([workflow.workspaces, workflow.selection.workspace, workflow.form?.reach], [['fixture', 'software-factory'], 'fixture', undefined]);
+  assert.deepEqual([all.workspaces, all.selection.workspace, all.selection.shared, all.selection.overlay, all.can_edit_overlay], [workflow.workspaces, '_shared', true, false, true]);
+  assert.deepEqual(all.selection.choices?.['steps.implement.effort'], { agent: 'claude', own: true, below: { value: null, from: 'default', setting: null } });
+  assert.deepEqual(all.form?.reach, [{ workspace: 'fixture', reads: true, engine: 'workflow', own: [] }, { workspace: 'software-factory', reads: true, engine: 'workflow', own: ['steps.implement.effort'] }]);
+  // The page of one step comes right after the whole page, then the plan check's and that step's for all workspaces.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 4), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });

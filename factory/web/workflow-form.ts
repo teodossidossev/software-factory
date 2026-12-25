@@ -1,6 +1,7 @@
 // workflow-form.js, the dashboard's script right after workflow-editor.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-form.ts into dist/web/: the Workflow page's form, which
-// chooses a value of the workspace shown in its own file: a model or an effort, whether a step, the
+// chooses a value of the workspace shown in its own file, or of all workspaces in the one they share
+// (wpAll), here "the workspace's file" too: a model or an effort, whether a step, the
 // plan check or the plan revision runs, who checks a plan and in how many rounds it is revised. The
 // values it knows are the projection's choices, each by its place in that file
 // ("steps.implement.effort"). In the details a value's row has its controls under it: the allowed
@@ -39,12 +40,13 @@ const fm: {
   returning: boolean;
 } = { run: 0, busy: null, note: null, typed: new Map(), saved: null, returning: false };
 
-// The choice under way and why the last one was not taken are dropped; the bar goes on saying that a
-// Save was done.
+// The choice under way, why the last one was not taken and a focus that waits are dropped; the bar goes
+// on saying that a Save was done.
 function fmStop(): void {
   fm.run += 1;
   fm.busy = null;
   fm.note = null;
+  fm.returning = false;
 }
 // The same, and the bar's word of the Save.
 function fmDrop(): void {
@@ -93,7 +95,8 @@ function fmMark(shown: WfShown, at: string): { own: boolean; mark: string } {
   const saved = draft?.check?.valid === true && draft.check.projection === shown ? fmSavedView(draft) : null;
   const before = saved === null ? undefined : fmPlace(saved, at);
   const unsaved = saved !== null && place !== undefined && (before === undefined || !fmSame(place, before));
-  const own = place?.own === true;
+  // What the settings of all workspaces set is in no workspace alone.
+  const own = place?.own === true && !wpAll();
   return { own, mark: [...(own ? ['only here'] : []), ...(unsaved ? ['not saved'] : [])].join(', ') };
 }
 
@@ -107,8 +110,16 @@ function fmEditable(shown: WfShown): boolean {
 const fmTaken = (at: string): boolean => !(wpOldEngine() && at.startsWith('steps.'));
 const fmChoosable = (shown: WfShown, at: string): boolean => fmEditable(shown) && Object.hasOwn(shown.choices!, at) && fmTaken(at);
 // Whether the controls and the bar's buttons are off for now: a choice or a Save is under way, also
-// the Save of a draft without unsaved changes (a first file saved as the editor began it).
-const fmWaits = (): boolean => fm.busy !== null || (ed.workspace === wf.workspace && edDraft()?.saving === true);
+// the Save of a draft without unsaved changes (a first file saved as the editor began it), or what
+// fmFirstShared says.
+const fmWaits = (): boolean => fm.busy !== null || (ed.workspace === wf.workspace && edDraft()?.saving === true) || fmFirstShared();
+// Whether the first shared settings file is being saved while a workspace without a file and without
+// unsaved changes shows: that Save decides which text its first change begins from. After it a choice
+// reads that text by itself (fmChange).
+function fmFirstShared(): boolean {
+  const shared = ed.drafts.get(WP_ALL);
+  return shared?.saving === true && shared.saved === null && !wpAll() && fmDraft() === undefined && wf.selection?.state === 'ok' && !wf.selection.overlay;
+}
 
 const fmIsField = (node: Element | null): node is HTMLInputElement => node?.tagName === 'INPUT';
 
@@ -173,8 +184,8 @@ function fmTyped(at: string): HTMLElement[] {
 }
 
 // The controls under a value's row: the allowed values, the levels or the names, the one in force
-// pressed, another name for a model, the button that gives the own value back, and what became of the
-// last choice.
+// pressed, another name for a model, the button that gives the own value back, and what they wait for
+// or what became of the last choice.
 function fmControls(shown: WfShown, at: string): HTMLElement[] {
   const place = fmPlace(shown, at);
   if (place === undefined || !fmChoosable(shown, at)) {
@@ -200,22 +211,24 @@ function fmControls(shown: WfShown, at: string): HTMLElement[] {
   box.append(group, ...(field === 'model' ? fmTyped(at) : []));
   if (place.own) {
     const whose = below.from === 'workspaces.json' ? 'value from workspaces.json' : below.from === 'shared' ? 'shared value' : 'factory\'s value';
-    const back = button('btn small fm-back', `Use the ${whose}: ${wpValueWords(codex, field, below.value)}`, { wf: `fm:${at}:back` });
+    const words = wpEachOwn(below.value, below.from) ? `Use ${WP_EACH_OWN} value` : `Use the ${whose}: ${wpValueWords(codex, field, below.value)}`;
+    const back = button('btn small fm-back', words, { wf: `fm:${at}:back` });
     back.addEventListener('click', () => void fmChoose(at, null, back.dataset.wf!));
     fmSwitch(back);
     box.append(back);
   }
-  const busy = fm.busy?.at === at;
-  const note = el('p', `fm-note${busy ? ' muted' : ' err-text'}`, busy ? 'Checking your choice…' : fm.note?.at === at ? fm.note.text : '');
+  const waits = fm.busy?.at === at ? 'Checking your choice…' : fmFirstShared() ? edHeld() : null;
+  const note = el('p', `fm-note${waits !== null ? ' muted' : ' err-text'}`, waits ?? (fm.note?.at === at ? fm.note.text : ''));
   note.setAttribute('role', 'status');
   box.append(note);
   return [box];
 }
 
 // The rows of what is selected: a value the workspace's file can set in an element of its own, what
-// it means (wpMeaning) and its controls under it, and a name for the rail's click (fmGo); and three
-// sentences where the page's form does not reach: a step's or a planning stage's skills, a model its launch does not take,
-// and an added step without a switch. All go by the row's place, never by its name.
+// it means (wpMeaning), its controls and, for all workspaces, who gets it (wpReach) under it, and a name
+// for the rail's click (fmGo); and three sentences where the page's form does not reach: a step's or a
+// planning stage's skills, a model its launch does not take, and an added step without a switch. All go
+// by the row's place, never by its name.
 function fmRows(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): HTMLElement {
   const step = found.kind === 'step' ? found.step : null;
   const list = el('dl', 'wf-dl');
@@ -227,7 +240,8 @@ function fmRows(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
     if (at !== undefined && shown.choices !== undefined && Object.hasOwn(shown.choices, at)) {
       row.dataset.wf = `row:${at}`;
       row.setAttribute('tabindex', '-1');
-      row.append(el('span', 'wf-value', text), ...meaning, ...fmControls(shown, at));
+      const reach = fmTaken(at) ? wpReach(shown, at) : null;
+      row.append(el('span', 'wf-value', text), ...meaning, ...fmControls(shown, at), ...(reach === null ? [] : [el('p', 'muted fs12', reach)]));
     } else {
       row.textContent = text;
       row.append(...meaning);
@@ -370,6 +384,14 @@ async function fmChange(workspace: string, at: string, value: WpItem['value'], r
   // The value that holds without the own one gives the own one back.
   let next = place?.own === true && choice?.below.value === value ? null : value;
   let answer = await ask(next);
+  if (next !== value && typeof answer !== 'string' && fmPlace(answer.projection, at)?.value.item.value !== value) {
+    // The file underneath has another value by now: the one chosen is stated.
+    if (dropped()) {
+      return undefined;
+    }
+    next = value;
+    answer = await ask(next);
+  }
   if (typeof answer === 'string') {
     return answer;
   }
@@ -383,10 +405,14 @@ async function fmChange(workspace: string, at: string, value: WpItem['value'], r
     if (dropped()) {
       return undefined;
     }
-    next = null;
-    answer = await ask(next);
-    if (typeof answer === 'string') {
-      return answer;
+    const back = await ask(null);
+    if (typeof back === 'string') {
+      return back;
+    }
+    // As above: only while that name is the one underneath.
+    if (fmPlace(back.projection, at)?.mark === mark) {
+      next = null;
+      answer = back;
     }
   }
   return answer.content === draft.text ? taken(null) : taken(answer, next === null);
@@ -480,6 +506,7 @@ async function fmChoose(at: string, value: WpItem['value'], used: string, typed 
   if (!again) {
     fm.busy = null;
     fmDraw();
+    void edFollow();
   }
   if (moved) {
     return;
@@ -501,17 +528,17 @@ async function fmChoose(at: string, value: WpItem['value'], used: string, typed 
 }
 
 // A value with its origin as the bar says it: no setting's name and no file of Codex's. Where the
-// workspace's file states a null, the value is another's, and the words say that the file asks for it.
+// file changed states a null, the value is another's, and the words say that the file asks for it.
 function fmBarWords({ own, value: { codex, field, item } }: FmPlace): string {
-  const words = wpValueWords(codex, field, item.value);
-  const from = item.value === null ? null : item.from === 'setting' ? WF_FACTORY_SET : item.from === 'default' ? WF_FACTORY_OWN : item.from === 'workspaces.json' ? 'from workspaces.json' : WF_FILES[item.from];
-  return `${from === null ? words : `${words} · ${from}`}${own && item.from !== ED_TARGET.source ? ', as this workspace\'s file says' : ''}`;
+  const words = wpItemWords(codex, field, item);
+  const from = item.value === null ? null : item.from === 'setting' ? WF_FACTORY_SET : item.from === 'default' ? WF_FACTORY_OWN : item.from === 'workspaces.json' ? 'from workspaces.json' : wfFileWords(item.from);
+  return `${from === null ? words : `${words} · ${from}`}${own && item.from !== ED_TARGET.source ? `, as ${wpAll() ? 'the shared' : 'this workspace\'s'} file says` : ''}`;
 }
 
 // A line for each value that differs between the saved file and the draft, the planning's first as
 // on the rail; none for a step that only one of them has, nor for any step on the old engine, whose
 // rail shows no value of the file either. Two names that are not shown read alike: the new one is
-// then "another".
+// then "another". For all workspaces the line ends with who gets the value (wpReach).
 function fmChanges(before: WfShown, now: WfShown): string[] {
   const places = Object.keys(now.choices ?? {}).filter(fmTaken);
   return [...places.filter((at) => at.startsWith('planning.')), ...places.filter((at) => !at.startsWith('planning.'))].flatMap((at) => {
@@ -519,8 +546,8 @@ function fmChanges(before: WfShown, now: WfShown): string[] {
     if (old === undefined || next === undefined || fmSame(old, next)) {
       return [];
     }
-    const [from, to] = [fmBarWords(old), fmBarWords(next)];
-    return [`${next.name}, ${next.value.label}: ${from} → ${from === to ? 'another ' : ''}${to}`];
+    const [from, to, reach] = [fmBarWords(old), fmBarWords(next), wpReach(now, at)];
+    return [`${next.name}, ${next.value.label}: ${from} → ${from === to ? 'another ' : ''}${to}${reach === null ? '' : `. ${reach}`}`];
   });
 }
 
@@ -540,7 +567,12 @@ function fmUndo(which: EdArmable): void {
   }
 }
 
+// The focus that waits on Back goes to the name of the step selected, once the page is read and, where
+// only a draft has that step, checked (wf.wanted); where the person moved it, it stays.
 function fmReturn(): void {
+  if (wf.step === null && wf.wanted !== null) {
+    return;
+  }
   const active = document.activeElement;
   if (fm.returning && wf.step !== null && active !== null && hasDataset(active) && active.dataset?.wf === 'back') {
     wfStepButton(wf.step)?.focus({ preventScroll: true });
@@ -597,7 +629,8 @@ function fmBar(): HTMLElement[] {
 
 // A Save's answer taken over by the page: its projection is the file's now (a read under way may
 // still have the file from before, so it starts again; so does the page after an invalid file, whose
-// answer had no form), and in the steps the draft goes and the bar says it is saved.
+// answer had no form), and in the steps the draft goes and the bar says it is saved. Another entry that
+// is shown follows by a read of its own (edFollow).
 function fmSaved(workspace: string, draft: EdDraft, projection: WfShown): void {
   if (ui.screen !== 'workflow' || wf.workspace !== workspace) {
     return;

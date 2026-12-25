@@ -8,7 +8,7 @@ import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sa
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
-import { checkStagedState, type FixStage, hasStagedFix, headingTitle, sameTaskBase, stagedFix, withoutPointerSuffixes } from '../fix-history.js';
+import { checkStagedState, type FixStage, hasStagedFix, headingTitle, type Onto, sameTaskBase, stagedFix, withoutPointerSuffixes } from '../fix-history.js';
 import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
 import { attachWorktree, branchFree, checkBranchFree, isAncestor } from '../handoff.js';
@@ -46,6 +46,7 @@ import { goOnChoice, journaledChoice, journaledLaunch, journaledLedger, journale
 import { recordBatchSettles } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 import { holdOf, publishHold } from './agent-holds.js';
+import { CONFLICT_TITLE, markersLeft, mergedBaseline, moveOnto } from './onto-target.js';
 import { unsentFix } from './own-step.js';
 import { settledBeforeStop } from './workflow-budget.js';
 import { UserTurns } from './user-turns.js';
@@ -58,6 +59,10 @@ type Success = Extract<IdleOutcome, { ok: true }>;
 export function iterationLimitMessage(stalled: number, max: number, round: RoundProgress, iteration: number): string {
   return `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${max}): each left no fewer open blocker and major findings than the fewest before, or reopened a fixed or left one. Open blocker or major findings: ${round.open} (${round.raised} raised by the last review, ${round.reopened} of them reopened; ${round.open - round.raised} carried from earlier rounds). The user decides how to go on: sf accept takes iteration ${iteration} as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.`;
 }
+
+// Whether a Fix of this title enters the frozen workflow's Fix step itself (workflow-guard-fix.ts): no
+// gate and no edge led there. A Guard's from Clean, and a merge's Conflict from the checks.
+const entersFixStep = (title: string | null | undefined): boolean => title === 'Guard' || title === CONFLICT_TITLE;
 
 // The round again needs the job's worktree on disk (goOn, and its admission).
 async function worktreeOnDisk(job: Job): Promise<void> {
@@ -235,6 +240,19 @@ export class TurnsPart {
         return;
       }
       try {
+        // The Fix of a merge's conflict, or a message after it: with a marker left in a file of the conflict nothing
+        // is published, nor when that cannot be told (publish_failed below).
+        const onto = job.last_applied_fix?.n === job.iteration ? await this.#savedOnto(job, job.iteration) : undefined;
+        const marked = onto?.files === undefined ? [] : await markersLeft(live.cwd, onto, await worktreeTree(live.cwd, job.base_commit!));
+        if (marked.length > 0) {
+          if (await settledBeforeStop(this.#holdPorts(), job)) {
+            return;
+          }
+          const message = `The change conflicts with origin/${targetBranch(job)}: the merge had conflicts in ${onto!.files!.join(', ')}; conflict markers are left in ${marked.join(', ')}.`;
+          // from: working (#idle: preparing_mr went to mrIdle)
+          await this.#store.transition(job, 'needs_human', 'publish', { code: 'mr_conflict', message: message.slice(0, 1000) }, undefined, note);
+          return;
+        }
         // Already rebased onto the target: measured against it, and back to review (as conflictIdle).
         const onTarget = job.target_commit !== null && job.target_commit !== job.base_commit && (await isAncestor(live.cwd, job.target_commit, 'HEAD'));
         const rebased = onTarget ? { ...job, base_commit: job.target_commit, mr_conflict_turn: false } : job;
@@ -327,15 +345,25 @@ export class TurnsPart {
     return marksOf(declared, scope, this.#settings.config.sensitivePaths);
   }
 
+  // Where the saved Fix of iteration n took the worktree before its turn (fix-history.ts's Onto);
+  // undefined for a Fix that did not move it, and for one that cannot be read, which is logged.
+  #savedOnto(job: Job, n: number): Promise<Onto | undefined> {
+    return this.#store.jobs.readFixLedger(job.workspace, job.ticket, n).then((stage) => stage?.onto, (error: unknown) => void console.error(error));
+  }
+
   // Writes the next iteration (Report, Patch, the file list and commit_tree, the tree the
   // factory's commit of the worktree would have against the job's base, and after a clean round
   // its delta from that round, src/review-delta.ts) and returns the job with its iteration counted.
+  // When the clean iteration's Fix took the worktree onto the target the job still stands on, by a
+  // merge without a conflict, the delta is from that merge's tree: what the target brought is no part
+  // of it. After a conflict there is none (the base changed), so the round is reviewed whole.
   async publish(job: Job, live: Live, outcome: Success, built: Patch, extraSections: string[]): Promise<{ job: Job; changes: FileChange[] }> {
     const { workspace: workspaceName, ticket } = job;
     const number = job.iteration + 1;
     const total = outcome.result.total_cost_usd ?? null;
     const previous = number > 1 ? await this.#store.jobs.readMeta(workspaceName, ticket, number - 1) : undefined;
-    const changes = await fileChanges(live.cwd, job.base_commit!, built.files, await this.#marks(live.workspace, ticket));
+    const marks = await this.#marks(live.workspace, ticket);
+    const changes = await fileChanges(live.cwd, job.base_commit!, built.files, marks);
     const commitTree = await worktreeTree(live.cwd, job.base_commit!);
     // The workspace's rule checks on the iteration's change (src/rule-checks.ts; a cut Patch's added lines counted on the whole change): a section of the Report after the file list, and meta.json's rule_checks.
     const checked = await checkIteration({ workspace: live.workspace, ticket, configDir: configDir(), files: changes, patch: built.patch, truncated: built.truncated, previous, earlier: (n) => this.#store.jobs.readMeta(workspaceName, ticket, n), counts: (paths) => treeChanges(live.cwd, job.base_commit!, commitTree, paths) });
@@ -345,7 +373,14 @@ export class TurnsPart {
       console.error(error);
       return undefined;
     });
-    const delta = clean === undefined ? {} : { delta: await iterationDelta(live.cwd, clean, baseline, { tree: commitTree, truncated: built.truncated, files: changes, base_commit: job.base_commit! }) };
+    const onto = clean === undefined ? undefined : await this.#savedOnto(job, clean);
+    // Without the merged change's files (Git could not list them) the baseline keeps its old base, so the round is reviewed whole.
+    const from = baseline !== undefined && onto !== undefined && onto.files === undefined && onto.target === job.base_commit
+      ? await mergedBaseline(live.cwd, baseline, onto, marks).catch((error: unknown) => {
+        console.error(error);
+        return baseline;
+      }) : baseline;
+    const delta = clean === undefined ? {} : { delta: await iterationDelta(live.cwd, clean, from, { tree: commitTree, truncated: built.truncated, files: changes, base_commit: job.base_commit! }) };
     const sections = [outcome.text.trim() || '(The Implementer wrote no report text.)', ...extraSections, changedFilesSection(built.files, built.truncated, changes), ...(checked.section === undefined ? [] : [checked.section])];
     if (outcome.denials.length > 0) {
       sections.push(['## Denied actions', '', ...outcome.denials.map((tool) => `- ${tool}`)].join('\n'));
@@ -470,7 +505,9 @@ export class TurnsPart {
   // fromStop: the Fix of the user's settlement or Simplify, from needs_human.
   // title: the section's title after its number (## Fix N: Simplify).
   // overLimit: never judged, so never refused (Simplify, once per job, and a workspace's own step, once each time Implement ran).
-  // fromTests: the Tests Fix of a failed test run, from preparing_mr.
+  // fromTests: the Tests Fix of a failed test run, or the Conflict of its merge, from preparing_mr.
+  // onto: where the worktree goes once the Fix is saved, before its turn (onto-target.ts's moveOnto);
+  // saved with it, so a Fix that goes on as saved makes or finishes the move first.
   // byUser: the Fix of the user's Must fix on a resuming settle, never judged, so never refused.
   // note: the Fix's decision row: who decided (undefined: unknown) and the result files it came from; its refusal is the limit's rule.
   // A Fix saved at the job's iteration and not applied yet (src/fix-history.ts) goes on as saved:
@@ -521,9 +558,9 @@ export class TurnsPart {
     // No turn while the user's checkout holds the branch; nothing is written before.
     const free = job;
     await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
-    // Fresh: the workflow Fix step's session setting (freshAt before a Guard Fix's entry), else fix_session or a released scratch; its images are checked before any write.
-    const guard = (staged === undefined ? title : headingTitle(((await this.#store.jobs.readFix(workspaceName, ticket, { kind: 'iteration', n: job.iteration })) ?? '').split('\n')[0]!)) === 'Guard';
-    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (guard ? await this.#settings.steps?.freshAt?.(job) : undefined) ?? (job.fix_session === 'fresh' || (await sessionReleased(this.#store.jobs, job)));
+    // Fresh: the workflow Fix step's session setting (freshAt before the entry of a Guard's or a Conflict's Fix), else fix_session or a released scratch; its images are checked before any write.
+    const enters = entersFixStep(staged === undefined ? title : headingTitle(((await this.#store.jobs.readFix(workspaceName, ticket, { kind: 'iteration', n: job.iteration })) ?? '').split('\n')[0]!));
+    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (enters ? await this.#settings.steps?.freshAt?.(job) : undefined) ?? (job.fix_session === 'fresh' || (await sessionReleased(this.#store.jobs, job)));
     const images = fresh ? await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket)) : undefined;
     if (job.state === 'ready_for_human_review') {
       job = await this.#reopen(job, workspace);
@@ -536,10 +573,13 @@ export class TurnsPart {
     const change = changed !== undefined && staged !== undefined && (await sameTaskBase(this.#store.jobs, job, await readTask(workspace, ticket))) ? undefined : changed;
     // The inputs the transition applies, staged before the Fix's file: the decision note whole, with the workspace settings the decision used (the Guard's), so a resumed Fix
     // records those (the saved note, never a retry's regenerated one); a batch's Settle is recorded once its ledger is written (src/user-actions.ts recordBatchSettles).
-    const stage: FixStage = staged ?? { ledger: ledger ?? null, action: fromTests ? 'tests' : 'fix', by: byUser ? 'you' : 'factory', counts: { ...counts, ...judged }, ...(note === undefined ? {} : { note }) };
+    const stage: FixStage = staged ?? { ledger: ledger ?? null, action: fromTests ? 'tests' : 'fix', by: byUser ? 'you' : 'factory', counts: { ...counts, ...judged }, ...(note === undefined ? {} : { note }), ...(options.onto === undefined ? {} : { onto: options.onto }) };
     const appended = await appendKeyedFix(workspace, this.#store.jobs, this.#history, job, fix, content, title, stage);
-    if (headingTitle(appended.fullFix.split('\n')[0]!) === 'Guard') await this.#settings.steps?.enterGuardFix?.(job); // saved: a workflow run enters its Fix step
+    if (entersFixStep(headingTitle(appended.fullFix.split('\n')[0]!))) await this.#settings.steps?.enterGuardFix?.(job); // saved: a workflow run enters its Fix step
     const applied = (await this.#store.jobs.readFixLedger(workspaceName, ticket, fix)) ?? stage;
+    if (applied.onto !== undefined) {
+      job = await moveOnto({ store: this.#store, settings: this.#settings, locks: this.#locks }, job, applied.onto);
+    }
     if (applied.ledger !== null) {
       await journaledLedger(this.#store.jobs, job, 'fix', () => ({ ledger: applied.ledger! }));
       await recordBatchSettles(this.#store.jobs, workspaceName, ticket, job.iteration, applied.ledger);

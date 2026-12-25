@@ -2059,11 +2059,13 @@ const mergedRegistry = (env: Awaited<ReturnType<typeof newEnv>>, repo: string, t
   saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: testCommand, test_merged: true, e2e_command: FAILING_E2E } } }, env.config);
 
 // SF-449: a workflow job with test_merged whose e2e specs fail on every run. origin's main moves
-// (MOVED.md: first) after the job's base, before its first turn; its tests fail on the first
-// testsFail iterations (two Tests Fix rounds: the Fix allowance used up; the marker tests-ok, which
-// the test command may need, is created as the next turn starts), then pass on the merge into first
-// while the e2e specs fail, until e2e_failed (two E2E Fix rounds). Then main moves again (MOVED2.md:
-// second, a new target and merge tree), before the Accept's preparation of the same iteration.
+// (MOVED.md: first) after the job's base, before its first turn; its tests pass on the merge into first
+// while the e2e specs fail, until e2e_failed (two E2E Fix rounds). With testsFail the tests fail on the
+// first testsFail iterations (two Tests Fix rounds: the Fix allowance used up), and main moves to first
+// only once those runs are over, as the next turn starts, before the marker tests-ok, which the test
+// command may need, is created: a Tests Fix of a run on the merge would put the job onto first, and no
+// later run would be on a merge. Then main moves again (MOVED2.md: second, a new target and merge tree),
+// before the Accept's preparation of the same iteration.
 async function e2eFailedOnMovedTarget(name: string, testCommand: (home: string) => string, testsFail: 0 | 2 = 0) {
   const env = await newEnv(name, { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
   const repo = await newRepo(env, `${name}-repo`, true);
@@ -2079,10 +2081,11 @@ async function e2eFailedOnMovedTarget(name: string, testCommand: (home: string) 
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    const first = moveMain(repo, 'MOVED.md');
+    let first = testsFail > 0 ? '' : moveMain(repo, 'MOVED.md');
     await writeFile(join(env.home, 'moved'), '');
     if (testsFail > 0) {
       await until('the turn after the failing tests', () => exists(join(env.home, 'passing-started')), 120_000);
+      first = moveMain(repo, 'MOVED.md');
       await writeFile(join(env.home, 'tests-ok'), '');
       await writeFile(join(env.home, 'passing'), '');
     }

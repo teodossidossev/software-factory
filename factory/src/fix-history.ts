@@ -24,17 +24,26 @@ export const FIX_VISIBILITIES = ['full', 'cut', 'omitted'] as const;
 export type FixVisibility = (typeof FIX_VISIBILITIES)[number];
 
 const count = z.number().int().min(0);
+const objectId = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u);
+// Where the job's worktree goes before the turn of a Fix (src/execution/onto-target.ts's moveOnto):
+// the target's commit and the tree of the files it gets, both full object ids; files: the files in
+// conflict, at least one, in the Fix of a merge that conflicts, and absent in a failed run's Fix.
+export const ontoSchema = z.strictObject({ target: objectId, tree: objectId, files: z.array(z.string().min(1)).min(1).optional() });
+export type Onto = z.output<typeof ontoSchema>;
+
 // fix-ledger.json: what the Fix's transition to working applies, staged before fix.md is written.
 // ledger: the findings ledger written with it (null: none); action: fix, or tests for the Tests and
-// E2E Fixes; by: who the ticket's history records it for; counts: the job's counters it sets; note:
-// its decision row's note, whole: with the workspace settings the decision used when it names them
-// (the Guard's), replayed as they were. Like job.json's worktree, the file stays in the job directory.
+// E2E Fixes and a merge's Conflict; by: who the ticket's history records it for; counts: the job's
+// counters it sets; note: its decision row's note, whole: with the workspace settings the decision
+// used when it names them (the Guard's), replayed as they were; onto: where the worktree goes before
+// the turn, only in a Fix that moves it. Like job.json's worktree, the file stays in the job directory.
 export const fixStageSchema = z.strictObject({
   ledger: ledgerSchema.nullable(),
   action: z.enum(['fix', 'tests']),
   by: z.enum(['you', 'factory']),
   counts: z.strictObject({ gate_fixes: count.optional(), gate_stalled: count.optional(), stalled_fixes: count.optional(), least_open: count.optional() }),
   note: z.custom<DecisionNote>((value) => value !== null && typeof value === 'object' && !Array.isArray(value)).optional(),
+  onto: ontoSchema.optional(),
 });
 export type FixStage = z.output<typeof fixStageSchema>;
 

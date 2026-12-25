@@ -290,8 +290,8 @@ export class Execution implements RunnerWork {
       republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
       // A check's Fix decision applied, its turn never sent: the Fix of the failed run (src/execution/e2e-baseline.ts's replayCheckFix:
       // the compared E2E Fix of an opted-in e2e failure's verified fixable comparison, else the guarded recovery stop; otherwise the
-      // classic Tests or E2E Fix).
-      replayCheckFix: (job: Job) => replayCheckFix({ store, locks, settings }, job, (fixed, content, fixOptions, note) => turns.fix(fixed, content, fixOptions, note)),
+      // classic Tests or E2E Fix), or, with no failed run, the Fix a merge's conflict saved.
+      replayCheckFix: (job: Job) => replayCheckFix({ store, locks, settings }, job, (fixed, content, fixOptions, note) => turns.fix(fixed, content, fixOptions, note), (saved) => turns.resumeFix(saved)),
     };
     const side = new WorkflowRecovery({ store, locks, settings }, () => runner.runnerJob(), () => control.apply({ kind: 'resume', message: '' }), (job, request) => control.checkRequest(job, request), adapters);
     // The arbiter runs in a job's runner only (src/execution/workflow-arbiter.ts); the classic part's

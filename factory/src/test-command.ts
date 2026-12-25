@@ -158,7 +158,8 @@ export type TestsResult = { aborted: false; record: TestsRecord } | { aborted: t
 // The test step's events of a job (run: the step's start, which all the run's events share, or the
 // moment a try on GitHub ended without a record, for the events after it): the
 // merge a run on the merge tried (test_merged: ref and commit of the target, how it ended, and the
-// first line of a failure's reason; the run then goes on the worktree unless merged), waiting for
+// first line of a failure's reason; the run then goes on the worktree unless merged; with files,
+// the files in conflict, nothing runs and a Fix asks the Implementer to resolve them), waiting for
 // the test lane (holder: its holder), for a job that lands first or for GitHub (holder: GitHub),
 // running without the lane (reason: why it could not be taken), running on this machine although the
 // workspace's tests go to GitHub (reason: why), the run started (at the lane's grant, or as GitHub's
@@ -167,7 +168,7 @@ export type TestsResult = { aborted: false; record: TestsRecord } | { aborted: t
 // took over, reusableRun). A try on GitHub that gave no result, and a pass there that no longer
 // counts, end unavailable with github, and the step goes on.
 export type TestsEvent =
-  | { type: 'tests_merge'; run: string; ref: string; commit: string; outcome: TestsMergeOutcome; reason?: string }
+  | { type: 'tests_merge'; run: string; ref: string; commit: string; outcome: TestsMergeOutcome; reason?: string; files?: string[] }
   | { type: 'tests_reused'; run: string; command: string; tree: string; reused: ReusedRun }
   | { type: 'tests_waiting'; run: string; holder: string }
   | { type: 'tests_lane_skipped'; run: string; reason: string }
@@ -668,14 +669,18 @@ export function inlineCommand(command: string): string {
 }
 
 // The Fix section of a failed run (titled Tests): the command, how it ended and the output's last
-// lines in a fence. A run on the merge names the target it merged into and the worktree's base; a run
-// on GitHub the jobs that failed and its address.
-export function testsFixContent(record: TestsRecord): string {
+// lines in a fence. A run on the merge names the target it merged into and the worktree's base, or,
+// with moved, that the worktree stands on that target now; a run on GitHub the jobs that failed and
+// its address.
+export function testsFixContent(record: TestsRecord, moved = false): string {
   const { merged_into: merged, github } = record;
   const where = merged !== undefined ? `on your change merged into ${merged.ref} as it was at MR preparation (${merged.commit.slice(0, 12)})` : github !== undefined ? 'on your change' : 'on your worktree';
   const machine = github === undefined ? 'in a sandbox without network' : 'on GitHub\'s machines';
   const ending = github === undefined ? fixEnding(record) : `${failureText(record)} (${github.url}).`;
-  const since = merged === undefined ? '' : ` Your worktree is still on ${merged.base.slice(0, 12)}: \`git diff ${merged.base.slice(0, 12)} ${merged.commit.slice(0, 12)}\` shows what ${merged.ref} brought since.`;
+  const diff = merged === undefined ? '' : `\`git diff ${merged.base.slice(0, 12)} ${merged.commit.slice(0, 12)}\` shows what ${merged.ref} brought since`;
+  const since = merged === undefined ? ''
+    : moved ? ` Your worktree now stands on ${merged.ref} (${merged.commit.slice(0, 12)}) with your change merged in, uncommitted: the tree that failed. ${diff}; read a file again before you edit it.`
+      : ` Your worktree is still on ${merged.base.slice(0, 12)}: ${diff}.`;
   return [
     `The factory ran the workspace's test command ${where}, ${machine}, and it failed: ${inlineCommand(record.command)}. ${ending}${since} Make the tests pass; do not weaken or skip a test to get there.`,
     '',

@@ -323,7 +323,11 @@ refused), and the factory's test command passed in a sandbox without network on 
   gates the round at level full; a marked path whose mark changed since the clean round is judged
   again, by the reviewers, `sf accept` and MR preparation alike. A delta exists only on the clean
   round's base: once the base moved (a rebase of MR preparation, whose conflict turn could undo a
-  change of the target, or one made outside the job), the round is reviewed and gated whole.
+  change of the target, or one made outside the job), the round is reviewed and gated whole. The one
+  exception is a worktree that the factory itself put onto the target by a merge without a conflict,
+  before the Fix of a test run that failed on that merge: the delta is then measured from the merge's
+  tree, so it holds everything the Fix changed, a change of the target that it undid included. The
+  round after a conflict is reviewed and gated whole.
 - **The Codex gate runs in a read-denying wrapper.** It sees no secrets and no other jobs. Secrets
   in its findings are masked. The wrapper refuses new Unix sockets, so the gate cannot reach your
   X server, session bus or other local services through one. On a classic claim it shares your

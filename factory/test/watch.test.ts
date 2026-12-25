@@ -226,6 +226,21 @@ test('the tests_merge event (SF-349-1): merged, conflict and failed, each on one
   assert.deepEqual(formatEvent(merge({ outcome: 'failed', reason: 'the worktree could not be created: git worktree failed' })), ['10:11:12 [2] tests: the merge with origin/release-2 (0123456789ab) could not be built (the worktree could not be created: git worktree failed); on the worktree']);
 });
 
+test('the tests_merge event of a conflict that ends the run (SF-538): the files in conflict, at most ten, the list cut by itself', () => {
+  const line = (files: unknown): string[] => formatEvent(JSON.stringify({ ts: TS, iteration: 1, type: 'tests_merge', run: '2026-12-25T09:00:00.000Z', ref: 'origin/main', commit: '0123456789abcdef0123456789abcdef01234567', outcome: 'conflict', files }));
+  const said = (files: string): string[] => [`10:11:12 [1] tests: not run, because the change conflicts with origin/main (0123456789ab) in ${files}; a Fix asks the Implementer to resolve it`];
+  assert.deepEqual(line(['src/a.ts']), said('src/a.ts'));
+  assert.deepEqual(line(['src/a.ts', 'src/b.ts']), said('src/a.ts, src/b.ts'));
+  const twelve = Array.from({ length: 12 }, (_, index) => `src/${index + 1}.ts`);
+  assert.deepEqual(line(twelve), said(`${twelve.slice(0, 10).join(', ')} and 2 more`));
+  // Long names: the list is cut, the sentence is whole. A name with a line break stays on the line.
+  const long = Array.from({ length: 12 }, (_, index) => `src/${'x'.repeat(40)}/${index + 1}.ts`);
+  assert.deepEqual(line(long), said(`${long.join(', ').slice(0, 199)}… and 2 more`));
+  assert.deepEqual(line(['src/a\nb.ts']), said('src/a b.ts'));
+  // No file named: today's line.
+  assert.deepEqual(line([]), ['10:11:12 [1] tests: the change does not merge cleanly into origin/main (0123456789ab); on the worktree']);
+});
+
 test('the test lane\'s events (SF-348): a test step\'s and a merge check\'s wait with its holder, and their runs without the lane with the reason, each on one line', () => {
   const run = '2026-12-04T09:00:00.000Z';
   const holder = 'app/T-2 merge check (pid 4321) since 2026-12-04T09:12:00.000Z';

@@ -97,7 +97,7 @@ export type BaseMerge = { kind: 'unchanged' } | { kind: 'merged'; commit: string
 // changed since the merge base), in a folder where the base has a file, or as a file where it has a folder.
 // Asked before the merge: Git refuses over a new file, but overwrites an ignored one without a word, with
 // --no-overwrite-ignore too (its merge strategy does not heed it). Lists that cannot be read are a reason too. Undefined: none is lost.
-async function ignoredInTheWay(cwd: string, baseCommit: string): Promise<string | undefined> {
+export async function ignoredInTheWay(cwd: string, baseCommit: string): Promise<string | undefined> {
   const list = async (args: string[]): Promise<string[] | undefined> => {
     const listed = await runGit(cwd, args, 64 * 1024 * 1024, 60_000);
     return listed.code === 0 ? listed.stdout.toString('utf8').split('\0').filter((path) => path !== '') : undefined;

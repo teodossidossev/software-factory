@@ -20,6 +20,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import type { Browser } from 'playwright';
 import { stringify } from 'yaml';
 import { loadConfig } from '../src/config.js';
 import { type RunningDashboard, startDashboard } from '../src/dashboard.js';
@@ -52,6 +53,14 @@ const chrome = await chromePath({}).catch(() => undefined);
 // Chrome's own socket stands in the temporary folder; a Unix socket's path has at most 107 bytes.
 const chromeSkip = chrome === undefined ? 'no Chrome or Chromium is installed here'
   : join(tmpdir(), 'com.google.Chrome.XXXXXX', 'SingletonSocket').length > 107 ? 'the temporary folder\'s path is too long for Chrome\'s socket (set a shorter TMPDIR)' : false;
+// Starts it with a home of its own: Chrome ends at once where it cannot write its settings folder,
+// and the sandbox of a test run has the user's home read-only.
+async function openChrome(): Promise<Browser> {
+  const { chromium } = await import('playwright');
+  const home = await mkdtemp(join(tmpdir(), 'sf-shared-page-chrome-'));
+  after(() => rm(home, { recursive: true, force: true, maxRetries: 5 }));
+  return chromium.launch({ executablePath: chrome!, env: { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache') } });
+}
 
 type Ok = Extract<WorkflowViewSelection, { state: 'ok' }>;
 type Body = Record<string, unknown>;
@@ -1700,8 +1709,7 @@ test('Ctrl+S from the field "Another name", in both views: off during the Save, 
 test('in a real browser: Ctrl+S from the field "Another name" gives it the focus and its selection back once the Save is answered, in both views', { skip: chromeSkip, timeout: 120_000 }, async () => {
   await withSite(async (site) => {
     await site.put(HEAD, over('low'));
-    const { chromium } = await import('playwright');
-    const browser = await chromium.launch({ executablePath: chrome! });
+    const browser = await openChrome();
     try {
       for (const [hash, level] of [['#workflow/implement', 'high'], ['#workflow?ws=app&view=yaml', 'max']] as const) {
         const page = await browser.newPage();
@@ -2675,8 +2683,7 @@ test('in a real browser: the pictures\' ten patterns, and one long name without 
   const full = [...patterns, `src/${'w'.repeat(90)}/**`];
   await withSite(async (site) => {
     await site.put(undefined, file('classic', { reviews: { gate_level: 'full', gate_full_paths: full } }));
-    const { chromium } = await import('playwright');
-    const browser = await chromium.launch({ executablePath: chrome! });
+    const browser = await openChrome();
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
       await page.goto(new URL('#workflow/codex_gate', site.dashboard.url).href);
@@ -3535,8 +3542,7 @@ test('in a real browser: the longest workspace name, without a hyphen, wraps on 
   await withSite(async (site) => {
     await site.put(HEAD);
     await writeFile(site.path(long), file('shared', { insert_after: [adds('tidy', 'clean')] }));
-    const { chromium } = await import('playwright');
-    const browser = await chromium.launch({ executablePath: chrome! });
+    const browser = await openChrome();
     try {
       const page = await browser.newPage();
       // At each width and in each theme: every line of the texts inside the box that would cut it off (the

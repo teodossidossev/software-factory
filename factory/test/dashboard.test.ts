@@ -2807,7 +2807,7 @@ test('dashboard end to end: a fake cycle, the stream across mark_clean (the bran
     assert.equal(unnamed.code, 1, unnamed.stdout);
     assert.ok(unnamed.stderr.includes(`(sf approve --commit ${prepared})`), unnamed.stderr);
     const approved = await runCli(env, ['approve', 'app', 'T-1', '--commit', prepared]);
-    assert.equal(approved.code, 0,approved.stdout + approved.stderr);
+    assert.equal(approved.code, 0, approved.stdout + approved.stderr);
     assert.equal(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body).job.state, 'pushed');
   } finally {
     await stop(served);

@@ -3693,7 +3693,7 @@ test('plan revision (SF-413): with the checks on and the revision off, a watched
   assert.deepEqual([rig.revises.length, rig.asked.length], [0, 0]);
 });
 
-test('plan revision: the list of skills of a settings file, through the real gate and the real run, is in the prompt of the next revision and its names on the attempt; an empty list writes the empty pair; without a list the attempt has no such key', async () => {
+test('plan revision: the list of skills of a settings file, through the real gate and the real run, is in the prompt of the next revision and its names on the attempt; an empty list writes the empty pair; without a list the attempt has no such key', async (t) => {
   const lists: Array<[ticket: string, base: string, skills: string | undefined, names: unknown[]]> = [
     ['L-1', 'shared', undefined, [['tdd'], []]],
     ['L-2', 'shared', '[]', [[], []]],
@@ -3701,6 +3701,17 @@ test('plan revision: the list of skills of a settings file, through the real gat
     ['L-4', 'classic', undefined, [undefined, undefined]],
   ];
   const rig = await revisionRig('rev-skills', { rounds: 1 });
+  // The real run's sandbox reads the Claude settings of the home: the test's own, not the user's,
+  // which the sandbox of a test run hides.
+  const { HOME } = process.env;
+  t.after(() => {
+    if (HOME === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = HOME;
+    }
+  });
+  process.env.HOME = rig.env.home;
   const read = gateReader(rig.env.config);
   await mkdir(join(rig.env.config, 'workflows'), { recursive: true });
   await writeFile(join(rig.env.config, 'workflows', '_shared.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  plan_revision:\n    skills: [tdd]\n');

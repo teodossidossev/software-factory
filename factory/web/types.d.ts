@@ -1505,7 +1505,7 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // says enabled, null at every other; added_in: the one that adds the step, null for the template's;
 // overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
 // with the setting it reads, its value in the selection's settings; launch_settings: the settings an
-// agent step's launch takes its model and effort from on each engine where no file states them, null
+// agent step's launch takes its model and effort from where no file states them, null
 // for the agent's own default and for any other step; findings: what becomes of what a step with the
 // action handler skill finds, a fix (also where no file says it) or comments, with the settings file
 // that set it (findings_in), both null at every other step. skills_from, skills_in, enabled_in,
@@ -1525,7 +1525,7 @@ interface WorkflowViewStep {
   action: string;
   action_handler: string | null;
   action_settings?: Array<{ field: string; setting: string }>;
-  launch_settings?: Record<'classic' | 'workflow', { model: string | null; effort: string | null }> | null;
+  launch_settings?: { model: string | null; effort: string | null } | null;
   model: string | null;
   model_from: WorkflowViewSource;
   model_in: 'shared' | 'overlay' | null;
@@ -1566,7 +1566,7 @@ interface WorkflowViewGroup {
 type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
 
 // An explicit transition: src/dashboard-workflow.ts WorkflowViewTransition (resolved_cap: the
-// cap's number, for one that names a setting the new engine's; null without a cap; answer and stop: the user's answer and the
+// cap's number, for one that names a setting the one the next job gets; null without a cap; answer and stop: the user's answer and the
 // stop it answers at, null when its condition names none; command: a command edge).
 interface WorkflowViewTransition {
   id: string;
@@ -1695,11 +1695,11 @@ interface WorkflowViewPlanning {
 // alone: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
 // flow in depth-first child order, the flow's own group first; planning: null without one;
 // settings: the settings referenced, with their values and sources; job_limits: the limits the
-// workspace's next job gets on each engine, with where each comes from as a WorkflowViewPolicyValue
+// workspace's next job gets, with where each comes from as a WorkflowViewPolicyValue
 // says it and its setting's name, absent from an older server, or there without the limits it does not
 // know; job_reviews: the same for which Tasks get the Claude review (every: that job has no Codex gate),
 // when the gate runs in full and which more paths make a change full or sensitive, absent from an older
-// server; overlay and shared: whether the
+// server, or there without these values; overlay and shared: whether the
 // workspace's own file and the shared settings file take part; choices: each value the form can set,
 // by its place in the workspace's file: a model or an effort with the agent that takes it, any other
 // with its allowed values in the order of the buttons, each with whether that file states it (a null
@@ -1713,15 +1713,15 @@ type WorkflowViewSelection =
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
     planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
-    job_limits?: Record<'classic' | 'workflow', Record<
+    job_limits?: Record<
       | 'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget'
       | 'quick_fix_max_lines' | 'quick_fix_max_files' | 'tool_stall_minutes',
       { value: number | { tokens_per_block: number; changed_lines_per_block: number }; from: 'overlay' | 'shared' | 'setting' | 'default'; setting: string }
-    >>;
-    job_reviews?: Record<'classic' | 'workflow', Record<
+    >;
+    job_reviews?: Record<
       'claude_review' | 'gate_level' | 'gate_full_paths' | 'sensitive_paths',
       { value: string | string[]; from: 'overlay' | 'shared' | 'setting' | 'default'; setting: string }
-    >>;
+    >;
     settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
     choices?: Record<string, {
@@ -1729,31 +1729,29 @@ type WorkflowViewSelection =
       below: { value: string | number | boolean | null; from: 'overlay' | 'shared' | 'setting' | 'default' | 'workspaces.json'; setting: string | null };
       mark?: string; below_mark?: string;
     }>;
-    reach?: Array<{ workspace: string; reads: boolean | null; engine: 'classic' | 'workflow'; own: string[] }>;
+    reach?: Array<{ workspace: string; reads: boolean | null; own: string[] }>;
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
 // The payload: src/dashboard-workflow.ts WorkflowViewPayload (can_edit_overlay: the editor's routes
 // answer on this listener; codex_defaults: what Codex's config.toml gives, each value with the
 // profile it comes from, null for the top level or no value; absent without a valid selection and
-// from an older server; form: the workspace's engine, the model names in use and the effort levels,
+// from an older server; form: the model names in use and the effort levels,
 // each under its agent, absent as codex_defaults, own_step: whether a step by which Claude reads the
 // change runs or not, because the reviews are off, own_step_places: the IDs of the steps right after
 // which one can stand, in the flow's order (both absent from an older server), and with the shared settings alone (_shared) reach:
 // every registered workspace in the list's order, whether its own file lets the shared settings take
-// part (null: that file cannot be read or names nothing it extends), its engine and the places of
-// choices that its own file states; engine: the engine alone, with an invalid selection
-// only, for a draft that repairs the file).
+// part (null: that file cannot be read or names nothing it extends), and the places of
+// choices that its own file states).
 interface WorkflowViewPayload {
   workspaces: string[];
   selection: WorkflowViewSelection | null;
   can_edit_overlay: boolean;
   form?: {
-    engine: 'classic' | 'workflow'; models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] };
+    models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] };
     own_step?: 'runs' | 'reviews_off'; own_step_places?: string[];
-    reach?: Array<{ workspace: string; reads: boolean | null; engine: 'classic' | 'workflow'; own: string[] }>;
+    reach?: Array<{ workspace: string; reads: boolean | null; own: string[] }>;
   };
-  engine?: 'classic' | 'workflow';
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 }
 

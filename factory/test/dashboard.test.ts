@@ -58,6 +58,7 @@ import { place, STOCK_EDGES } from '../src/workflow-graph.js';
 import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import type { OverlayPreview } from '../src/workflow-overlay.js';
 import type { Predicate, Step } from '../src/workflow-schema.js';
+import { readWorkspaceEngine } from '../src/workspace-engine.js';
 import { tryLock } from '../src/pid-lock.js';
 import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
@@ -820,13 +821,11 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         assert.ok(!withoutPlanningSettings(first.body).includes(secret), secret);
         assert.ok(secret.startsWith('SF_') || (!webReply.body.includes(secret) && !first.body.includes(secret)), secret);
       }
-      // The settings of the reviews are named in job_reviews alone, on both engines.
+      // The settings of the reviews are named in job_reviews alone.
       for (const { body } of [first, webReply]) {
         const { selection: { job_reviews: reviews, ...rest }, ...payload } = JSON.parse(body);
         const names = ['SF_CLAUDE_REVIEW', 'SF_GATE_LEVEL', 'SF_GATE_FULL_PATHS', 'SF_SENSITIVE_PATHS'];
-        for (const engine of ['classic', 'workflow']) {
-          assert.deepEqual(Object.values<{ setting: string }>(reviews[engine]).map(({ setting }) => setting), names, engine);
-        }
+        assert.deepEqual(Object.values<{ setting: string }>(reviews).map(({ setting }) => setting), names);
         for (const name of names) {
           assert.ok(!JSON.stringify({ ...payload, selection: rest }).includes(name), name);
         }
@@ -842,7 +841,6 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         selection: { workspace: 'bad', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.', file: 'workflows/bad.yaml', line: 5, column: 5, problems: 2 } },
         // Without the editor configured, it says no editing.
         can_edit_overlay: false,
-        engine: 'workflow',
       });
       for (const secret of [...WORKFLOW_SECRETS, temp, 'Expected boolean', 'Unknown field', 'escalate']) {
         assert.ok(!badReply.body.includes(secret), secret);
@@ -914,7 +912,7 @@ test('dashboard (SF-416): the settings a workflow references, with values and so
     assert.deepEqual(rows.SF_PLANNING_DIR, ['set', 'environment']);
     // A setting of the reviews that an action binds: only as set or not set, its value in job_reviews.
     assert.deepEqual([rows.SF_GATE_FULL_PATHS, rows.SF_GATE_LEVEL], [['set', 'environment'], ['not set', 'default']]);
-    assert.deepEqual(payload.selection.job_reviews.workflow.gate_full_paths, { value: [NOT_SHOWN, 'src/**'], from: 'setting', setting: 'SF_GATE_FULL_PATHS' });
+    assert.deepEqual(payload.selection.job_reviews.gate_full_paths, { value: [NOT_SHOWN, 'src/**'], from: 'setting', setting: 'SF_GATE_FULL_PATHS' });
     assert.deepEqual(rows.SF_CODEX_MODEL, [NOT_SHOWN, 'environment']);
     assert.deepEqual([rows['plan_revision.rounds'], rows['plan_revision.force_majors'], rows.test_merged, rows.auto_queue], [[3, 'workspaces.json'], [true, 'workspaces.json'], [true, 'workspaces.json'], [false, 'default']]);
     assert.deepEqual(rows.last_review_skill, ['set', 'workspaces.json']);
@@ -1030,7 +1028,61 @@ test('dashboard: a model\'s name is shown with one suffix in square brackets at 
   });
 });
 
-test('dashboard: what the Workflow page\'s form offers: the engine, the efforts and the model names in use, each once under the agent that runs it, none of a broken file or of one that may be a path; choices: each model and effort a workspace can choose, with what holds without its own file, none without layers', async () => {
+test('dashboard: api/workflows answers the same whatever the engine file of the workspace says, for one workspace, for all and with an invalid file, and names no engine; each launch setting, limit and review is there once, with its source: the workspace\'s file, the shared one, the environment, the factory\'s own', async () => {
+  await withConfigDir('dash-workflows-engine', async (config) => {
+    const checkout = { read_checkout: join(temp, 'app-repo') };
+    await saveRegistry({ workspaces: { app: checkout, bad: checkout, web: checkout } }, config);
+    await mkdir(join(config, 'workflows'));
+    const put = (name: string, text: string): Promise<void> => writeFile(join(config, 'workflows', `${name}.yaml`), text);
+    await put('_shared', `${STARTER}steps: {codex_gate: {effort: high}}\nlimits: {review_max_turns: 90}\nreviews: {gate_level: full}\n`);
+    await put('app', 'schema_version: 1\nextends: shared\nsteps: {implement: {model: own-model}}\nlimits: {implementer_max_turns: 300}\nreviews: {claude_review: always}\n');
+    await put('bad', 'steps: [');
+    const store = await fixture('dash-workflows-engine-state');
+    const settings = loadConfig({ HOME: temp, SF_STATE_DIR: store.state, SF_MODEL: 'set-model', SF_MAX_ITERATIONS: '8', SF_GATE_FULL_PATHS: 'src/**' });
+    const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), undefined, { workflowEditor: { config: settings, configRoot: config } });
+    try {
+      const names = ['app', '_shared', 'bad'];
+      const answers = () => Promise.all(names.map(async (name) => (await fetchRaw(new URL(`api/workflows?workspace=${name}`, dashboard.url))).body));
+      const before = await answers();
+      const engines = join(store.state, 'workspace-engines');
+      await mkdir(engines, { mode: 0o700 });
+      const switched = { mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] };
+      for (const history of [[], [switched]]) {
+        const mode = history.length === 0 ? 'classic' : 'workflow';
+        for (const workspace of ['app', 'bad', 'web']) {
+          await writeFile(join(engines, `${workspace}.json`), JSON.stringify({ schema_version: 1, workspace, mode, revision: history.length, history }), { mode: 0o600 });
+        }
+        assert.equal(await readWorkspaceEngine('app', store.state), mode);
+        assert.deepEqual(await answers(), before, mode);
+      }
+      for (const body of before) {
+        assert.doesNotMatch(body, /"engine":|(?:old|classic) engine/i);
+      }
+      const [app, , bad] = before.map((body) => JSON.parse(body));
+      assert.deepEqual(Object.keys(bad), ['workspaces', 'selection', 'can_edit_overlay']);
+      const { nodes, settings: rows, job_limits: limits, job_reviews: reviews } = app.selection;
+      const step = (id: string) => nodes.find((node: { id: string }) => node.id === id);
+      const sourceOf = (name: string) => rows.find((row: { name: string }) => row.name === name)?.source;
+      assert.deepEqual([step('implement').launch_settings, step('fix').launch_settings, step('claude_review').launch_settings, step('codex_gate').launch_settings, step('tests').launch_settings], [
+        { model: 'SF_MODEL', effort: null }, { model: 'SF_MODEL', effort: null }, { model: 'SF_REVIEW_MODEL', effort: 'SF_REVIEW_EFFORT' }, { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' }, null,
+      ]);
+      assert.deepEqual([step('implement').model_in, step('codex_gate').effort_in, step('fix').model_in, sourceOf('SF_MODEL'), sourceOf('SF_REVIEW_EFFORT')], ['overlay', 'shared', null, 'environment', 'default']);
+      const picked = (of: Record<string, unknown>, ...fields: string[]) => Object.fromEntries(fields.map((field) => [field, of[field]]));
+      assert.deepEqual(picked(limits, 'implementer_max_turns', 'review_max_turns', 'stalled_review_rounds', 'stalled_gate_rounds'), {
+        implementer_max_turns: { value: 300, from: 'overlay', setting: 'SF_MAX_TURNS' }, review_max_turns: { value: 90, from: 'shared', setting: 'SF_REVIEW_MAX_TURNS' },
+        stalled_review_rounds: { value: 8, from: 'setting', setting: 'SF_MAX_ITERATIONS' }, stalled_gate_rounds: { value: 5, from: 'default', setting: 'SF_GATE_MAX_ROUNDS' },
+      });
+      assert.deepEqual(reviews, {
+        claude_review: { value: settings.gate.on ? 'always' : 'every', from: 'overlay', setting: 'SF_CLAUDE_REVIEW' }, gate_level: { value: 'full', from: 'shared', setting: 'SF_GATE_LEVEL' },
+        gate_full_paths: { value: ['src/**'], from: 'setting', setting: 'SF_GATE_FULL_PATHS' }, sensitive_paths: { value: [], from: 'default', setting: 'SF_SENSITIVE_PATHS' },
+      });
+    } finally {
+      await dashboard.close();
+    }
+  });
+});
+
+test('dashboard: what the Workflow page\'s form offers: the efforts and the model names in use, each once under the agent that runs it, none of a broken file or of one that may be a path; choices: each model and effort a workspace can choose, with what holds without its own file, none without layers', async () => {
   await withConfigDir('dash-workflows-form', async (config) => {
     await saveRegistry({ workspaces: Object.fromEntries(['app', 'bad', 'web'].map((name) => [name, { read_checkout: join(temp, `${name}-repo`) }])) }, config);
     await mkdir(join(config, 'workflows'));
@@ -1047,7 +1099,7 @@ test('dashboard: what the Workflow page\'s form offers: the engine, the efforts 
     const efforts = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh'] };
     const models = { claude: ['app-check', 'app-fix', 'app-polish', 'claude-opus-5-5', 'claude-sonnet-5-1', 'shared-fix', 'web-gate'], codex: ['gpt-check', 'gpt-factory', 'gpt-revise', 'gpt-shared', 'gpt-web'] };
     const app = await view();
-    assert.deepEqual(app.form, { engine: 'workflow', models, efforts, own_step: 'runs', own_step_places: ['implement'] });
+    assert.deepEqual(app.form, { models, efforts, own_step: 'runs', own_step_places: ['implement'] });
     // Whether a step of the user's own runs, and after which steps one can stand: one that is there already
     // takes no place away, and a step that implements inside a group gives none.
     const off = (await readWorkflowView('app', config, true, loadConfig({ HOME: temp, SF_STATE_DIR: stateRoot, SF_REVIEW: 'off' })))!;
@@ -1060,10 +1112,10 @@ test('dashboard: what the Workflow page\'s form offers: the engine, the efforts 
     const root = nodes.find((node) => node.parent === null)!;
     const inside = nodes.find((node) => node.type === 'group' && node.parent === root.id)!;
     const more = [...nodes, { ...implement, id: 'second', parent: root.id }, { ...implement, id: 'reads', parent: root.id, action_handler: 'skill' }, { ...implement, id: 'third', parent: inside.id }];
-    assert.deepEqual((await formOf('app', { nodes: more }, ['app'], config, stateRoot, settings)).own_step_places, ['implement', 'second']);
+    assert.deepEqual((await formOf('app', { nodes: more }, ['app'], config, settings)).own_step_places, ['implement', 'second']);
     const invalid = await view('bad');
-    // An invalid file has no form; the engine, which a draft that repairs the file needs, stands alone.
-    assert.deepEqual([invalid.selection!.state, Object.hasOwn(invalid, 'form'), invalid.engine, Object.hasOwn(app, 'engine')], ['invalid', false, 'workflow', false]);
+    // An invalid file has no form.
+    assert.deepEqual([invalid.selection!.state, Object.hasOwn(invalid, 'form')], ['invalid', false]);
 
     assert.ok(app.selection?.state === 'ok');
     const { choices } = app.selection;
@@ -1216,7 +1268,7 @@ test('dashboard: whether Simplify and an added step with its action run and who 
   assert.deepEqual([step.enabled, step.enabled_setting], [false, { name: 'SF_SIMPLIFY', value: 'off', source: null }]);
 });
 
-test('dashboard: the settings each step\'s launch takes where no file states its model or effort, with the bindings changed: on the old engine the factory\'s whatever the action binds; on the new one the model setting the action binds, or none, and the effort a launch has without one, as the launches resolve them', async () => {
+test('dashboard: the settings each step\'s launch takes where no file states its model or effort, with the bindings changed: the model setting the action binds, or none, and the effort a launch has without one, as the launches resolve them', async () => {
   const text = [
     'schema_version: 1', 'extends: classic', 'steps: {design_review: {enabled: true}}', 'bindings:', '  actions:',
     '    implement: {executor: claude, handler: implement}', '    mr_text: {executor: claude, handler: mr_text, settings: {model: SF_REVIEW_EFFORT}}',
@@ -1228,15 +1280,14 @@ test('dashboard: the settings each step\'s launch takes where no file states its
   const settings = loadConfig({ HOME: temp, SF_MODEL: 'set-implementer', SF_REVIEW_MODEL: 'set-review', SF_REVIEW_EFFORT: 'medium', SF_CODEX_MODEL: 'set-codex', SF_CODEX_EFFORT: 'low' });
   const { nodes, choices, settings: rows } = projectWorkflowView('app', loaded, { read_checkout: temp }, settings);
   const agents = nodes.filter((node) => node.type === 'step').filter((step) => step.executor_kind === 'agent');
-  const [TURN, REVIEW, GATE] = [['SF_MODEL', null], ['SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT'], ['SF_CODEX_MODEL', 'SF_CODEX_EFFORT']];
-  assert.deepEqual(Object.fromEntries(agents.map(({ id, launch_settings: taken }) => [id, [taken!.classic, taken!.workflow].map(({ model, effort }) => [model, effort])])), {
-    implement: [TURN, [null, null]], mr_text: [TURN, [null, null]], fix: [TURN, ['SF_REVIEW_MODEL', null]], claude_review: [REVIEW, [null, 'SF_REVIEW_EFFORT']], codex_gate: [GATE, [null, 'SF_CODEX_EFFORT']],
-    simplify: [REVIEW, ['SF_MODEL', 'SF_REVIEW_EFFORT']], last_review: [REVIEW, REVIEW], design_review: [REVIEW, REVIEW],
+  assert.deepEqual(Object.fromEntries(agents.map(({ id, launch_settings: taken }) => [id, [taken!.model, taken!.effort]])), {
+    implement: [null, null], mr_text: [null, null], fix: ['SF_REVIEW_MODEL', null], claude_review: [null, 'SF_REVIEW_EFFORT'], codex_gate: [null, 'SF_CODEX_EFFORT'],
+    simplify: ['SF_MODEL', 'SF_REVIEW_EFFORT'], last_review: ['SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT'], design_review: ['SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT'],
   });
   assert.ok(nodes.every((node) => node.type !== 'step' || node.executor_kind === 'agent' || node.launch_settings === null));
-  // SF_MODEL and Codex's among the rows even where nothing binds them.
-  assert.deepEqual(['SF_MODEL', 'SF_CODEX_MODEL', 'SF_CODEX_EFFORT'].map((name) => rows.find((row) => row.name === name)?.value), ['set-implementer', 'set-codex', 'low']);
-  // What holds under each choice is what the launch on the new engine resolves.
+  // The settings of the launches among the rows.
+  assert.deepEqual(['SF_MODEL', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_CODEX_EFFORT'].map((name) => rows.find((row) => row.name === name)?.value), ['set-implementer', 'set-review', 'medium', 'low']);
+  // What holds under each choice is what the launch resolves.
   const steps = new Map(place(loaded.workflow.flow).map(({ node }) => [node.id, node as Step]));
   for (const { id, action } of agents) {
     const launch = resolveAgent(settings, { session_id: null } as Job, loaded.workflow, { attempts: {}, results: {}, sessions: {} } as unknown as WorkflowCheckpointV1, id);
@@ -1769,7 +1820,7 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
   }
 });
 
-test('dashboard: api/workflows?workspace=_shared answers the shared settings alone over their template: whether that file states each value and what holds without it, every workspace\'s part, the engine of those that read it, and what workspaces.json decides as each one\'s own; _other, and _shared without a workspace, are an empty 404', async () => {
+test('dashboard: api/workflows?workspace=_shared answers the shared settings alone over their template: whether that file states each value and what holds without it, every workspace\'s part, and what workspaces.json decides as each one\'s own; _other, and _shared without a workspace, are an empty 404', async () => {
   await withConfigDir('dash-shared-view', async (config) => {
     const stateRoot = join(temp, 'dash-shared-view-state');
     const checkout = { read_checkout: join(temp, 'app-repo') };
@@ -1807,25 +1858,20 @@ test('dashboard: api/workflows?workspace=_shared answers the shared settings alo
 
       const none: string[] = [];
       assert.deepEqual(form.reach, [
-        { workspace: 'api', reads: null, engine: 'workflow', own: none }, { workspace: 'app', reads: true, engine: 'workflow', own: none },
-        { workspace: 'blog', reads: false, engine: 'workflow', own: ['steps.implement.effort'] },
-        { workspace: 'docs', reads: true, engine: 'workflow', own: ['steps.implement.model', 'steps.implement.effort', 'planning.task_check.executor', 'planning.task_check.claude.effort'] },
-        { workspace: 'hollow', reads: null, engine: 'workflow', own: none }, { workspace: 'web', reads: true, engine: 'workflow', own: none },
+        { workspace: 'api', reads: null, own: none }, { workspace: 'app', reads: true, own: none },
+        { workspace: 'blog', reads: false, own: ['steps.implement.effort'] },
+        { workspace: 'docs', reads: true, own: ['steps.implement.model', 'steps.implement.effort', 'planning.task_check.executor', 'planning.task_check.claude.effort'] },
+        { workspace: 'hollow', reads: null, own: none }, { workspace: 'web', reads: true, own: none },
       ]);
       assert.equal((await view('app')).form!.reach, undefined, 'for the shared settings alone');
 
-      // The engine of the readers, beside a shared file that does not read too, then with no reader at all.
-      assert.equal(form.engine, 'workflow');
+      // A shared file that does not read has no form.
       await put('_shared', 'steps: [');
       const invalid = await view();
-      assert.deepEqual([invalid.engine, invalid.form], ['workflow', undefined]);
+      assert.equal(invalid.form, undefined);
       assert.deepEqual(invalid.selection, { workspace: '_shared', state: 'invalid', diagnostic: {
         message: 'The shared settings do not pass their checks. Run sf workflow validate with a workspace that reads them for the details.', file: 'workflows/_shared.yaml', line: 1, column: 9, problems: 1,
       } });
-      for (const name of ['app', 'docs', 'web']) {
-        await put(name, STARTER);
-      }
-      assert.equal((await view()).engine, 'workflow');
 
       // What workspaces.json decides, of which docs has nearly all.
       const own = { value: null, source: 'workspaces.json' };
@@ -1869,8 +1915,8 @@ test('dashboard: a workspace that adds a step of the same name as the shared set
     await put('web', `${STARTER}insert_after:\n${step('tidy', 'effort: max')}${step('polish', 'effort: low, model: null')}steps:\n  implement: {effort: low}\n`);
     await put('bad', `${STARTER}insert_after:\n${step('tidy', 'effort: low, model: null')}`);
     const reach = [
-      { workspace: 'app', reads: true, engine: 'workflow', own: [] }, { workspace: 'bad', reads: false, engine: 'workflow', own: [] },
-      { workspace: 'web', reads: false, engine: 'workflow', own: ['steps.implement.effort', 'steps.polish.effort', 'steps.polish.model'] },
+      { workspace: 'app', reads: true, own: [] }, { workspace: 'bad', reads: false, own: [] },
+      { workspace: 'web', reads: false, own: ['steps.implement.effort', 'steps.polish.effort', 'steps.polish.model'] },
     ];
     const sorted = (of: typeof reach) => of.map((entry) => ({ ...entry, own: [...entry.own].sort() }));
     const view = async (name: string) => JSON.parse((await fetchRaw(new URL(`api/workflows?workspace=${name}`, dashboard.url))).body);
@@ -1897,7 +1943,7 @@ test('dashboard: the editor\'s three routes take _shared on both listeners, a ch
     let current: string | null = null;
     // A step that the draft lacks is not named.
     await writeFile(join(configRoot, 'workflows', 'web.yaml'), 'schema_version: 1\nextends: shared\nsteps:\n  implement: {effort: max}\n  sentinel_key: {effort: max}\n');
-    const reach = [['app', true, []], ['bad', false, []], ['web', true, ['steps.implement.effort']]].map(([workspace, reads, own]) => ({ workspace, reads, engine: 'workflow', own }));
+    const reach = [['app', true, []], ['bad', false, []], ['web', true, ['steps.implement.effort']]].map(([workspace, reads, own]) => ({ workspace, reads, own }));
     for (const [base, options, level] of [[dashboard.url, {}, 'low'], [remote, far, 'high']] as const) {
       const read = await fetchRaw(new URL(path, base), options);
       const asRead: OverlayPreview = JSON.parse((await act(base, `${path}/validate`, { content: current ?? STARTER }, options)).body).result;

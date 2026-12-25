@@ -1160,8 +1160,6 @@ pre.raw.doc .heading { font-weight: 700; }
 .wp-value.wp-here { border-color: var(--accent); background: var(--selected); }
 .wp-value:hover { border-color: var(--accent); }
 .wp-mark { color: var(--accent); }
-.wp-engine { font-size: 13px; }
-.wp-band > .wp-engine { margin: 8px 0 0; padding-left: calc(var(--wp-x) + 22px); max-width: calc(72ch + var(--wp-x) + 22px); }
 .wp-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 8px; max-width: 760px; }
 .wp-card { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--wp-c); border-radius: var(--radius-sm); padding: 6px 10px; min-width: 0; }
 .wp-cardhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }

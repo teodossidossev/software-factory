@@ -11,8 +11,9 @@
 // file's whatever is at its path. Last, the settings all workspaces share by the name _shared: read,
 // checked and saved as a workspace's, checked alone and then under each workspace that reads them, a
 // refusal by the workspace's name, what does not hold a Save back, and two Saves that only together
-// would break a workspace; and who reviews the next job and how closely, with who set it. Among them a
-// draft checked with a step to add or to remove.
+// would break a workspace; who reviews the next job and how closely, with who set it; and that the
+// check is the same whatever engine the workspace's jobs start on. Among them a draft checked with a
+// step to add or to remove.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -29,6 +30,7 @@ import { tryLock } from '../src/pid-lock.js';
 import { saveRegistry, type WorkspaceEntry } from '../src/registry.js';
 import { loadWorkflow, workflowOverlayPath } from '../src/workflow.js';
 import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, OVERLAY_UNDECODABLE, openWorkflowOverlay, type OverlayPreview, type OverlayService, previewWorkflowOverlay, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
+import { readWorkspaceEngine } from '../src/workspace-engine.js';
 import { newEnv, newRepo } from './support/harness.js';
 
 const CONFIG: Config = {
@@ -195,9 +197,9 @@ test('SF-416: GET, Preview and Save answer the same projection: the policy, a no
   }
 });
 
-test('the limits of the next job: GET, Preview and Save answer the same job_limits for a draft with limits: its numbers over the settings\' on the new engine, the settings alone on the old one, a cap by the first', async () => {
+test('the limits of the next job: GET, Preview and Save answer the same job_limits for a draft with limits: its numbers over the settings\', a setting\'s where it says nothing, the factory\'s own without one, a cap by the same number', async () => {
   const { root } = await settings('ov-limits');
-  const config: Config = { ...CONFIG, maxTurns: 40, maxIterations: 7, sources: { ...settingSources({}), SF_MAX_TURNS: 'environment', SF_MAX_ITERATIONS: 'environment' } };
+  const config: Config = { ...CONFIG, maxTurns: 40, maxIterations: 7, reviewMaxTurns: 70, sources: { ...settingSources({}), SF_MAX_TURNS: 'environment', SF_MAX_ITERATIONS: 'environment', SF_REVIEW_MAX_TURNS: 'environment' } };
   const service: OverlayService = { config, configRoot: root };
   const draft = `${STARTER}limits: {implementer_max_turns: 300, stalled_review_rounds: 2, gate_token_budget: {tokens_per_block: 600, changed_lines_per_block: 100}}\n`;
   const preview = await previewWorkflowOverlay('app', draft, service);
@@ -207,14 +209,11 @@ test('the limits of the next job: GET, Preview and Save answer the same job_limi
   assert.ok(selection?.state === 'ok');
   assert.deepEqual(preview.projection, selection);
   assert.deepEqual(saved.projection, selection);
-  const { workflow, classic } = selection.job_limits;
-  assert.deepEqual([workflow.implementer_max_turns, workflow.stalled_review_rounds, workflow.gate_token_budget, workflow.review_max_turns], [
+  const limits = selection.job_limits;
+  assert.deepEqual([limits.implementer_max_turns, limits.stalled_review_rounds, limits.gate_token_budget, limits.review_max_turns, limits.implementer_turn_limit_continues], [
     { value: 300, from: 'overlay', setting: 'SF_MAX_TURNS' }, { value: 2, from: 'overlay', setting: 'SF_MAX_ITERATIONS' },
-    { value: { tokens_per_block: 600, changed_lines_per_block: 100 }, from: 'overlay', setting: 'SF_GATE_MAX_TOKENS' }, { value: 60, from: 'default', setting: 'SF_REVIEW_MAX_TURNS' },
-  ]);
-  assert.deepEqual([classic.implementer_max_turns, classic.stalled_review_rounds, classic.gate_token_budget], [
-    { value: 40, from: 'setting', setting: 'SF_MAX_TURNS' }, { value: 7, from: 'setting', setting: 'SF_MAX_ITERATIONS' },
-    { value: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 }, from: 'default', setting: 'SF_GATE_MAX_TOKENS' },
+    { value: { tokens_per_block: 600, changed_lines_per_block: 100 }, from: 'overlay', setting: 'SF_GATE_MAX_TOKENS' }, { value: 70, from: 'setting', setting: 'SF_REVIEW_MAX_TURNS' },
+    { value: 1, from: 'default', setting: 'SF_TURN_LIMIT_CONTINUES' },
   ]);
   assert.equal(selection.transitions.find(({ id }) => id === 'review_fix')!.resolved_cap, 2);
 });
@@ -589,7 +588,7 @@ test('_shared is read, checked and saved as a workspace\'s file: the digest, the
 
 // ---------- The reviews of the next job ----------
 
-type Reviews = NonNullable<Extract<Awaited<ReturnType<typeof saveWorkflowOverlay>>['projection'], { state: 'ok' }>['job_reviews']>['workflow'];
+type Reviews = NonNullable<Extract<Awaited<ReturnType<typeof saveWorkflowOverlay>>['projection'], { state: 'ok' }>['job_reviews']>;
 const REVIEW_SETTINGS = { claude_review: 'SF_CLAUDE_REVIEW', gate_level: 'SF_GATE_LEVEL', gate_full_paths: 'SF_GATE_FULL_PATHS', sensitive_paths: 'SF_SENSITIVE_PATHS' } as const;
 // The four values as [value, from], in the section's order, each with its setting's name.
 const reviewsAs = (...values: Array<[value: string | string[], from: Reviews['gate_level']['from']]>): unknown =>
@@ -608,7 +607,7 @@ async function selected(site: { root: string; service: OverlayService }, workspa
   return selection;
 }
 
-test('the reviews of the next job: GET, Preview and Save answer the same job_reviews and the same YAML for a draft with the section: its values over the settings\' on the new engine, the settings\' alone on the old one', async () => {
+test('the reviews of the next job: GET, Preview and Save answer the same job_reviews and the same YAML for a draft with the section, its values over the settings\', and the settings\' for a draft without it', async () => {
   const site = await sharing('ov-job-reviews', { app: {} });
   Object.assign(site.service.config, REVIEW_ENV);
   const draft = `${STARTER}reviews:\n  sensitive_paths: [src/keys/**, "*.pem"]\n  claude_review: ticket\n  gate_full_paths: [migrations/**]\n  gate_level: auto\n`;
@@ -618,16 +617,16 @@ test('the reviews of the next job: GET, Preview and Save answer the same job_rev
   const selection = await selected(site);
   assert.deepEqual(preview.projection, selection);
   assert.deepEqual(saved.projection, selection);
-  assert.deepEqual(selection.job_reviews, { classic: OF_ENV, workflow: reviewsAs(['ticket', 'overlay'], ['auto', 'overlay'], [['migrations/**'], 'overlay'], [['src/keys/**', '*.pem'], 'overlay']) });
+  assert.deepEqual(selection.job_reviews, reviewsAs(['ticket', 'overlay'], ['auto', 'overlay'], [['migrations/**'], 'overlay'], [['src/keys/**', '*.pem'], 'overlay']));
   // The section stands right after the limits.
   assert.match(selection.yaml, /\nlimits:\n(?: {2}.*\n)+reviews:\n {2}claude_review: ticket\n {2}gate_level: auto\n {2}gate_full_paths:\n {4}- migrations\/\*\*\n {2}sensitive_paths:\n {4}- src\/keys\/\*\*\n {4}- "\*\.pem"\nplanning:\n/);
   // No control for them, and no setting of theirs among the rows.
   assert.ok(Object.keys(selection.choices ?? {}).every((at) => !at.startsWith('reviews')));
-  // Without the section: none in the YAML, and the settings' values on both engines.
+  // Without the section: none in the YAML, and the settings' values.
   await saveWorkflowOverlay('app', STARTER, saved.sha256, site.service);
   const without = await selected(site);
   assert.doesNotMatch(without.yaml, /^reviews:/m);
-  assert.deepEqual(without.job_reviews, { classic: OF_ENV, workflow: OF_ENV });
+  assert.deepEqual(without.job_reviews, OF_ENV);
 });
 
 test('who set each of the four, by itself: the workspace\'s file, the shared one, the environment, nobody; an empty list of a file is a value over a setting\'s; the shared settings alone, and a workspace that does not take them', async () => {
@@ -636,45 +635,43 @@ test('who set each of the four, by itself: the workspace\'s file, the shared one
   const site = await sharing('ov-job-reviews-origin', { app: {}, web: {}, docs: {} }, { _shared: shared, app: own, web: STARTER });
   // Nobody sets the setting of the sensitive paths.
   Object.assign(site.service.config, REVIEW_ENV, { sensitivePaths: [], sources: { ...REVIEW_ENV.sources, SF_SENSITIVE_PATHS: 'default' } });
-  const classic = reviewsAs(['always', 'setting'], ['full', 'setting'], [['env/full/**'], 'setting'], [[], 'default']);
-  assert.deepEqual((await selected(site)).job_reviews, { classic, workflow: reviewsAs(['ticket', 'shared'], ['auto', 'overlay'], [[], 'overlay'], [[], 'default']) });
+  assert.deepEqual((await selected(site)).job_reviews, reviewsAs(['ticket', 'shared'], ['auto', 'overlay'], [[], 'overlay'], [[], 'default']));
   assert.match((await selected(site)).yaml, /\nreviews:\n {2}claude_review: ticket\n {2}gate_level: auto\n {2}gate_full_paths: \[\]\nplanning:\n/);
   // web's file extends the template: the shared section is not its own.
-  assert.deepEqual((await selected(site, 'web')).job_reviews, { classic, workflow: classic });
+  assert.deepEqual((await selected(site, 'web')).job_reviews, reviewsAs(['always', 'setting'], ['full', 'setting'], [['env/full/**'], 'setting'], [[], 'default']));
   assert.doesNotMatch((await selected(site, 'web')).yaml, /^reviews:/m);
   // docs has no file, and the shared settings alone have the same values.
-  const ofShared = { classic, workflow: reviewsAs(['ticket', 'shared'], ['full', 'shared'], [['shared/**'], 'shared'], [[], 'default']) };
+  const ofShared = reviewsAs(['ticket', 'shared'], ['full', 'shared'], [['shared/**'], 'shared'], [[], 'default']);
   for (const workspace of ['docs', '_shared']) {
     assert.deepEqual((await selected(site, workspace)).job_reviews, ofShared, workspace);
   }
   // A shared draft's before it is saved.
   const draft = await previewWorkflowOverlay('_shared', `${STARTER}reviews:\n  sensitive_paths: [draft/**]\n`, site.service);
-  assert.deepEqual(draft.valid && draft.projection.job_reviews.workflow, reviewsAs(['always', 'setting'], ['full', 'setting'], [['env/full/**'], 'setting'], [['draft/**'], 'shared']));
+  assert.deepEqual(draft.valid && draft.projection.job_reviews, reviewsAs(['always', 'setting'], ['full', 'setting'], [['env/full/**'], 'setting'], [['draft/**'], 'shared']));
   // Nothing anywhere: nobody, also with a Config made by hand, which has no word for the Claude review.
   Object.assign(site.service.config, { claudeReview: 'ticket', gateLevel: 'auto', gateFullPaths: [], sources: settingSources({}) });
-  assert.deepEqual((await selected(site, 'web')).job_reviews, { classic: OF_NOBODY, workflow: OF_NOBODY });
+  assert.deepEqual((await selected(site, 'web')).job_reviews, OF_NOBODY);
   delete site.service.config.claudeReview;
   delete site.service.config.sources;
-  assert.deepEqual((await selected(site, 'web')).job_reviews.classic.claude_review, { value: 'always', from: 'default', setting: 'SF_CLAUDE_REVIEW' });
+  assert.deepEqual((await selected(site, 'web')).job_reviews.claude_review, { value: 'always', from: 'default', setting: 'SF_CLAUDE_REVIEW' });
 });
 
-test('every: a gate that a draft turns off leaves Claude every Task on the new engine alone, with the setting\'s word on the old one; a gate that is off in the configuration, also because Codex is not there, on both; who set the word stays', async () => {
+test('every: a gate that a draft turns off, or that is off in the configuration, also because Codex is not there, leaves Claude every Task; who set the word stays', async () => {
   const site = await sharing('ov-job-reviews-every', { app: {} });
   const word = (value: string, from: string): unknown => ({ value, from, setting: 'SF_CLAUDE_REVIEW' });
-  const words = ({ classic, workflow }: { classic: Reviews; workflow: Reviews }): unknown[] => [classic.claude_review, workflow.claude_review];
-  const preview = async (text: string): Promise<unknown[]> => {
+  const preview = async (text: string): Promise<unknown> => {
     const answer = await previewWorkflowOverlay('app', text, site.service);
     assert.ok(answer.valid, JSON.stringify(answer));
-    return words(answer.projection.job_reviews);
+    return answer.projection.job_reviews.claude_review;
   };
   const says = `${STARTER}reviews: {claude_review: ticket}\n`;
-  assert.deepEqual(await preview(says), [word('ticket', 'default'), word('ticket', 'overlay')]);
-  assert.deepEqual(await preview(`${says}${GATE_OFF}`), [word('ticket', 'default'), word('every', 'overlay')]);
-  assert.deepEqual(await preview(`${STARTER}${GATE_OFF}`), [word('ticket', 'default'), word('every', 'default')]);
+  assert.deepEqual(await preview(says), word('ticket', 'overlay'));
+  assert.deepEqual(await preview(`${says}${GATE_OFF}`), word('every', 'overlay'));
+  assert.deepEqual(await preview(`${STARTER}${GATE_OFF}`), word('every', 'default'));
   for (const gate of [{ on: false, reason: 'SF_GATE=off' }, { on: false, reason: 'no codex on PATH; set SF_CODEX', missing: true }] as const) {
     site.service.config.gate = gate;
-    assert.deepEqual(await preview(says), [word('every', 'default'), word('every', 'overlay')], gate.reason);
-    assert.deepEqual(words((await selected(site)).job_reviews), [word('every', 'default'), word('every', 'default')], gate.reason);
+    assert.deepEqual(await preview(says), word('every', 'overlay'), gate.reason);
+    assert.deepEqual((await selected(site)).job_reviews.claude_review, word('every', 'default'), gate.reason);
   }
 });
 
@@ -688,8 +685,9 @@ test('a pattern that may be a path of the machine is not shown, of a file and of
   const draft = `${STARTER}reviews:\n  sensitive_paths: ${JSON.stringify(list)}\n`;
   const preview = await previewWorkflowOverlay('app', draft, site.service);
   assert.ok(preview.valid);
-  const { classic, workflow } = preview.projection.job_reviews;
-  assert.deepEqual([workflow.sensitive_paths.value, workflow.gate_full_paths.value, classic.gate_full_paths.value, classic.sensitive_paths.value], [shown, shown, shown, [NOT_SHOWN, 'a/**']]);
+  const ofFile = preview.projection.job_reviews;
+  const ofSettings = (await selected(site)).job_reviews;
+  assert.deepEqual([ofFile.sensitive_paths.value, ofFile.gate_full_paths.value, ofSettings.gate_full_paths.value, ofSettings.sensitive_paths.value], [shown, shown, shown, [NOT_SHOWN, 'a/**']]);
   const { reviews } = parse(preview.projection.yaml) as { reviews: unknown };
   assert.deepEqual(reviews, { sensitive_paths: shown });
   assert.ok(!JSON.stringify(preview.projection).includes('SENTINEL'));
@@ -712,6 +710,35 @@ test('a shared draft that breaks a workspace is refused by its name: the first o
   // A step of the shared file that app's own file changes goes: the fault stands in that file.
   await writeFile(overlay(root), `${EXTENDS_SHARED}steps:\n  implement: {effort: low}\n  polish: {effort: low}\n`);
   await refusedBoth(site, STARTER, 'app would not pass its checks (workflows/app.yaml, line 5): Unknown template step.');
+});
+
+test('Preview and Save refuse a draft that no job could follow whatever engine the workspace\'s jobs start on: both reviews off, a step where no job can go on; a refused Save leaves the file; a shared draft is refused by the first workspace that would break, by name', async () => {
+  const unknownOrder = 'insert_after:\n  - after: clean\n    step:\n      id: proofread\n      executor: claude\n      action: claude_review\n';
+  const noOrder = 'No job can run the step proofread here: to have the finished change read once more, name the skill at steps.last_review.skills.';
+  for (const engine of ['no file', 'classic', 'workflow'] as const) {
+    const site = await sharing(`ov-any-engine-${engine.replace(' ', '-')}`, { app: {}, own: {}, web: {} }, { _shared: STARTER, app: STARTER, own: STARTER });
+    const { root, service } = site;
+    if (engine !== 'no file') {
+      const folder = join(service.config.stateDir, 'workspace-engines');
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      const switched = { mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] };
+      const history = engine === 'workflow' ? [switched] : [];
+      for (const workspace of ['app', 'own', 'web']) {
+        await writeFile(join(folder, `${workspace}.json`), JSON.stringify({ schema_version: 1, workspace, mode: engine, revision: history.length, history }), { mode: 0o600 });
+        assert.equal(await readWorkspaceEngine(workspace, service.config.stateDir), engine);
+      }
+    }
+    for (const [body, message, place] of [[BOTH_OFF, NO_REVIEW, []], [unknownOrder, noOrder, [8, 7]]] as Array<[string, string, number[]]>) {
+      const draft = STARTER + body;
+      const own = message.replace('_shared.yaml', 'app.yaml');
+      assert.deepEqual(await previewWorkflowOverlay('app', draft, service), refused(own, ...place), engine);
+      await assert.rejects(saveWorkflowOverlay('app', draft, sha(STARTER), service), refusal('overlay_invalid', own), engine);
+      assert.equal(await textOf(root, 'app'), STARTER, engine);
+      // app and own have files of their own: web is the one that reads the shared settings.
+      await refusedBoth(site, draft, `web would not pass its checks: ${message}`, ...place);
+    }
+    assert.deepEqual((await readdir(join(root, 'workflows'))).sort(), ['_shared.yaml', 'app.yaml', 'own.yaml'], engine);
+  }
 });
 
 // The step that reads the change by the skill tdd, as an addition writes it (id: another ID than the skill's).

@@ -8,7 +8,7 @@
 // ("steps.implement.effort"). In the details a value's row has its controls under it: the allowed
 // values, the effort levels or the model names in use as buttons, a field for another name, and the
 // button that gives the workspace's own value back; only where the page's answer says
-// can_edit_overlay and has form and choices, and not at a step on the old engine. They are the same in
+// can_edit_overlay and has form and choices. They are the same in
 // both views of the page: beside the steps, and beside the text for the step at its cursor. Where
 // wpMeaning has a sentence on a value, it stands under it, for whoever cannot edit too.
 //
@@ -116,9 +116,7 @@ function fmEditable(shown: WfShown): boolean {
   return wf.canEdit && wf.form !== null && shown.choices !== undefined
     && (draft === undefined ? !edOpen() : draft.check?.valid === true || (edOpen() && draft.check === null && draft.seen === shown));
 }
-// Whether the workspace's next job takes this value from the file: a step's not on the old engine.
-const fmTaken = (at: string): boolean => !(wpOldEngine() && at.startsWith('steps.'));
-const fmChoosable = (shown: WfShown, at: string): boolean => fmEditable(shown) && Object.hasOwn(shown.choices!, at) && fmTaken(at);
+const fmChoosable = (shown: WfShown, at: string): boolean => fmEditable(shown) && Object.hasOwn(shown.choices!, at);
 // Whether a choice or the Save of the draft shown is under way, or what fmFirstShared says.
 const fmWaits = (): boolean => fm.busy !== null || (ed.workspace === wf.workspace && edDraft()?.saving === true) || fmFirstShared();
 // Whether the controls are off for now: that, or beside the text its check is under way or it takes no
@@ -258,7 +256,7 @@ function fmRows(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
     if (at !== undefined && shown.choices !== undefined && Object.hasOwn(shown.choices, at)) {
       row.dataset.wf = `row:${at}`;
       row.setAttribute('tabindex', '-1');
-      const reach = fmTaken(at) ? wpReach(shown, at) : null;
+      const reach = wpReach(shown, at);
       row.append(el('span', 'wf-value', text), ...meaning, ...fmControls(shown, at), ...(reach === null ? [] : [el('p', 'muted fs12', reach)]));
     } else {
       row.textContent = text;
@@ -266,7 +264,7 @@ function fmRows(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
       if (ofStep('model') && fmChoosable(shown, `steps.${step!.id}.effort`)) {
         row.append(el('p', 'muted fs12', 'This step always takes the factory\'s model.'));
       }
-      const without = ofStep('enabled') && fmEditable(shown) && fmTaken(at!) ? wpNoSwitch(shown, step!) : null;
+      const without = ofStep('enabled') && fmEditable(shown) ? wpNoSwitch(shown, step!) : null;
       if (without !== null) {
         row.append(el('p', 'muted fs12', without));
       }
@@ -284,7 +282,7 @@ function fmRows(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
 // nothing where none of them could be changed anyway.
 function fmLocked(shown: WfShown, rows: readonly WfSettingRow[]): HTMLElement[] {
   const check = edOpen() ? undefined : fmDraft()?.check;
-  if (check?.valid !== false || !rows.some(([, , at]) => at !== undefined && shown.choices !== undefined && Object.hasOwn(shown.choices, at) && fmTaken(at))) {
+  if (check?.valid !== false || !rows.some(([, , at]) => at !== undefined && shown.choices !== undefined && Object.hasOwn(shown.choices, at))) {
     return [];
   }
   const { line } = check.diagnostic;
@@ -590,11 +588,10 @@ function fmBarWords({ own, value: { codex, field, item } }: FmPlace): string {
 
 // A line for each value that differs between the saved file and the draft, the planning's first as
 // on the rail, then one for each step that only one of them has, without its values, then the other
-// steps' values, but none of these on the old engine, whose rail shows no value of the file either.
-// Two names that are not shown read alike: the new one is then "another". For all workspaces a value's
+// steps' values. Two names that are not shown read alike: the new one is then "another". For all workspaces a value's
 // line ends with who gets it (wpReach).
 function fmChanges(before: WfShown, now: WfShown): string[] {
-  const places = Object.keys(now.choices ?? {}).filter(fmTaken);
+  const places = Object.keys(now.choices ?? {});
   const values = (of: readonly string[]): string[] => of.flatMap((at) => {
     const [old, next] = [fmPlace(before, at), fmPlace(now, at)];
     if (old === undefined || next === undefined || fmSame(old, next)) {

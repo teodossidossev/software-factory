@@ -40,9 +40,7 @@ const WF_WORKSPACE_KEY = 'sf-workflow-workspace';
 // shown last while all are (null: none yet), the registered workspaces as last read, the selection read (null while a read runs), a read's error, the read
 // under way, the step selected (its key: a job step's ID, "plan:<id>" for a planning stage),
 // whether its details are open, the view, Codex's own model and effort of the last answer
-// (nulls without them), what its form offers (null without one) and its engine (null without a
-// workspace and from an older server), with which a draft is drawn too where that answer was about
-// the draft's workspace (known: the one it was about, null before the first), and the step whose
+// (nulls without them), what its form offers (null without one), and the step whose
 // details are to open (its key: an address's, or the open one when the page is read with an unsaved
 // draft) until the projection that decides came (wfArrive), whether a Save of another entry changed a
 // file that the one shown goes by since its read began (due: to be read again; reading: that is under
@@ -64,15 +62,13 @@ const wf: {
   canEdit: boolean;
   codex: WpCodexDefaults;
   form: NonNullable<WorkflowViewPayload['form']> | null;
-  engine: NonNullable<WorkflowViewPayload['engine']> | null;
-  known: string | null;
   wanted: string | null;
   stale: 'due' | 'reading' | null;
   follow: number;
   off: WfFocus | null;
 } = {
   workspace: null, chosen: undefined, visiting: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, view: 'steps', canEdit: false, codex: WP_NO_CODEX,
-  form: null, engine: null, known: null, wanted: null, stale: null, follow: 0, off: null,
+  form: null, wanted: null, stale: null, follow: 0, off: null,
 };
 
 type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
@@ -173,9 +169,7 @@ function wfTake(data: WorkflowViewPayload, drafts: ReadonlySet<EdDraft>): void {
   wf.canEdit = data.can_edit_overlay;
   wf.codex = data.codex_defaults ?? WP_NO_CODEX;
   wf.form = data.form ?? null;
-  wf.engine = data.form?.engine ?? data.engine ?? null;
   wf.workspace = data.selection?.workspace ?? null;
-  wf.known = wf.workspace;
   if (!wpAll()) {
     wf.before = wf.workspace;
   }

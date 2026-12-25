@@ -2678,7 +2678,7 @@ test('the reviews of which no file says a word: the settings\' values in the row
 test('in a real browser: the pictures\' ten patterns, and one long name without a break, wrap in the Codex gate\'s details, whole and inside the panel, and nothing scrolls sideways at 1280 px, in light and in dark', { skip: chromeSkip, timeout: 120_000 }, async () => {
   const { selection } = workflowView('fixture', ['fixture', 'other']);
   assert.ok(selection?.state === 'ok');
-  const patterns = selection.job_reviews!.workflow.gate_full_paths.value as string[];
+  const patterns = selection.job_reviews!.gate_full_paths.value as string[];
   assert.equal(patterns.length, 10);
   const full = [...patterns, `src/${'w'.repeat(90)}/**`];
   await withSite(async (site) => {
@@ -2825,6 +2825,10 @@ test('who gets a shared value: each workspace once, by its file, for one and for
       request.respond(200, { ...JSON.parse((await fetchRaw(new URL(request.path, site.dashboard.url))).body), can_edit_overlay: false });
       await reader.flush();
       assert.deepEqual([told(reader), root(reader).querySelectorAll('.fm').length], [[says, says], 0]);
+      // The unsaved draft's line says the same.
+      const drafting = await openForm(site, '#workflow/_shared:implement');
+      await choose(drafting, IMPLEMENT_EFFORT, 'max');
+      assert.deepEqual([barLines(drafting.page), reached(drafting.page, 'Effort')], [[`Implement, Effort: Claude Code default → max · set for all workspaces. ${says}`], says]);
       // A workspace's own view says nothing of it.
       enter(page, 'app');
       await form.settle();

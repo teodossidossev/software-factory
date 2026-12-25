@@ -40,19 +40,8 @@ function wpRouteText(kind: WpRouteKind, target: string, cap: number | null, shar
   return kind === 'go' ? head : `${head}, no round limit`;
 }
 
-// The rounds a transition may run in the workspace's next job, null without a cap: the cap's number,
-// but on the old engine, where the cap names a setting, that setting's own (its limit in job_limits,
-// which an older projection lacks).
-function wpRounds(shown: WfShown, { cap, resolved_cap: resolved }: WorkflowViewTransition): number | null {
-  if (!wpOldEngine() || cap === null || typeof cap === 'number') {
-    return resolved;
-  }
-  const own = Object.values(wpJobLimits(shown) ?? {}).find(({ setting }) => setting === cap.setting)?.value;
-  return typeof own === 'number' ? own : resolved;
-}
-
 // Whether a transition's cap counts the rounds without progress alone: a return on findings under the
-// setting SF_MAX_ITERATIONS, on both engines. A cap that is a number counts every round.
+// setting SF_MAX_ITERATIONS. A cap that is a number counts every round.
 const wpStalled = ({ direction, status, cap }: WorkflowViewTransition): boolean => direction === 'backward' && status === 'findings' && cap !== null && typeof cap === 'object' && cap.setting === 'SF_MAX_ITERATIONS';
 
 // A transition placed: the row it leaves and the row it enters, whether it stays inside one row
@@ -69,7 +58,7 @@ function wpRouteOf(shown: WfShown, rows: readonly WpRow[], anchors: ReadonlyMap<
   const inner = from === to && edge.from !== edge.to;
   const kind: WpRouteKind = edge.from === edge.to ? 'repeat' : edge.direction !== 'backward' ? 'go' : edge.status === 'findings' ? 'findings' : edge.status === 'fail' ? 'failure' : 'back';
   const target = kind === 'go' && !inner ? rows[to]!.name : wpNodeName(shown, edge.to, rows);
-  return { from, to, inner, label: wpRouteText(kind, target, wpRounds(shown, edge), shared, wpStalled(edge)) };
+  return { from, to, inner, label: wpRouteText(kind, target, edge.resolved_cap, shared, wpStalled(edge)) };
 }
 
 // A return inside a row: its words beside the node it leaves, the routes it stands for and the token
@@ -166,7 +155,7 @@ function wpByItself(shown: WfShown, nodes: ReadonlySet<string>): string[] {
       return [];
     }
     const target = route.inner ? wpNodeName(shown, edge.to, rows) : rows[route.to]!.name;
-    const rounds = wpRounds(shown, edge);
+    const rounds = edge.resolved_cap;
     const cap = rounds === null ? '' : `, up to ${rounds} round${rounds === 1 ? '' : 's'}`;
     return [`${drawn.get(edge.id) ?? `${WP_FORWARD[edge.status]}: goes on to ${target}${cap}`}.`];
   });

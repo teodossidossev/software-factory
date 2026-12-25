@@ -12,11 +12,11 @@
 // to one byte past the bound. (A job's claim reads the overlay through src/workflow.ts readOverlay,
 // which keeps taking a hard-linked file.)
 //
-// Preview and Save check the draft as a job's claim would (src/workflow-snapshot.ts
+// Preview and Save check the draft as a job's claim on the workflow engine would (src/workflow-snapshot.ts
 // validateWorkflowLayers: every layer settled under the service's Config, an empty Task without a
-// review key, for the workspace's engine (readWorkspaceEngine: on the workflow engine a draft that leaves
+// review key; in every workspace a draft that leaves
 // the review round without a reviewer is refused, and so is one whose steps stand where no job can go on,
-// src/workflow-order.ts), the quality floor at each layer, the registry's commands for the floor's facts), with
+// src/workflow-order.ts; the quality floor at each layer, the registry's commands for the floor's facts), with
 // the plan revision's cap checked against the registered entry (loadWorkflow's caps) and each
 // layer's skills against the installed ones (its members), and answer the declared effective
 // workflow's projection (src/dashboard-workflow.ts projectWorkflowView, with the workspace's registry
@@ -68,7 +68,6 @@ import { insertPlace } from './workflow-places.js';
 import { MESSAGE_HANDLER } from './workflow-schema.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
-import { readWorkspaceEngine } from './workspace-engine.js';
 
 // The largest overlay source the editor reads, checks or writes, in UTF-8 bytes.
 export const MAX_OVERLAY_BYTES = 65_536;
@@ -304,17 +303,17 @@ function checkRemoved(name: string, { workflow }: BuiltWorkflow, removed: Remove
   }
 }
 
-// The check of a workspace's Save, on its files with the texts supplied in the place of theirs. The
-// registered entry checks the plan revision's cap. added: the step that an addition put into one of the
-// texts, checked before the order of the steps, whose refusal would not name the binding.
+// The check of a workspace's Save, on its files with the texts supplied in the place of theirs, by the
+// rules for the workflow engine whatever engine the workspace's jobs start on. The registered entry
+// checks the plan revision's cap. added: the step that an addition put into one of the texts, checked
+// before the order of the steps, whose refusal would not name the binding.
 async function checkLayers(resolved: Workspace, entry: WorkspaceEntry, supplied: { text?: string; shared?: string }, { config, configRoot }: OverlayService, added?: string): Promise<BuiltWorkflow> {
   const caps = { rounds: entry.plan_revision?.rounds };
   const members = (): ReturnType<typeof skillMembers> => skillMembers();
   if (added !== undefined) {
     checkAdded(resolved.name, await loadWorkflow(resolved.name, configRoot, undefined, supplied, caps, members), added);
   }
-  const workflow = (await readWorkspaceEngine(resolved.name, config.stateDir)) === 'workflow';
-  return (await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: supplied, caps, members, workflow })).loaded;
+  return (await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: supplied, caps, members, workflow: true })).loaded;
 }
 
 // A shared settings text alone over its template: its form, its graph and its skills, no rule of one
@@ -392,7 +391,7 @@ async function checkDraft(workspace: string, content: string, service: OverlaySe
     await checkReaders(content, loaded.workflow.id, service, added);
     const projection = projectWorkflowView(workspace, loaded, undefined, config);
     // Of the draft's own values, which may be of a step that no saved file has.
-    return { ...projection, reach: await reachOf(projection, workspaceNames((await loadRegistry(configRoot)).workspaces), configRoot, config.stateDir) };
+    return { ...projection, reach: await reachOf(projection, workspaceNames((await loadRegistry(configRoot)).workspaces), configRoot) };
   }
   const resolved = await floorWorkspace(workspace, configRoot);
   const { workspaces } = await loadRegistry(configRoot);

@@ -27,12 +27,13 @@ import { type HiddenMount, hiddenMounts, within } from './test-command.js';
 import { PNG_SIGNATURE } from './e2e-artifacts.js';
 import { PAGES, SHARED, THEMES, WEB_PAGES } from './dashboard-fixtures.js';
 import type { FixtureMapping } from './dashboard-capture.js';
-import { FACTORY_WORKSPACE } from './workspace-engine.js';
+import { screenshotsApply } from './workspace-engine.js';
 
 // The stop of a capture that did not give every screenshot (an alias of mr_failed, src/stops.ts).
 export const DASHBOARD_SCREENSHOTS_MISSING = 'dashboard_screenshots_missing';
 
 export { PAGE_TIMEOUT_MS, type PageReadiness, PAGES, type Readiness, THEMES, type Theme } from './dashboard-fixtures.js';
+export { screenshotsApply } from './workspace-engine.js';
 
 // The installed fixture's mapping.
 export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
@@ -88,12 +89,6 @@ export function dashboardHashes(paths: readonly string[], mapping: FixtureMappin
 // The labels of the screenshots of the pages, each page in each theme: "#board [light]".
 export function dashboardLabels(hashes: readonly string[]): string[] {
   return hashes.flatMap((hash) => THEMES.map((theme) => `${hash} [${theme}]`));
-}
-
-// Whether a workspace's dashboard changes carry screenshots: the factory's own, unless it is
-// registered as a product.
-export function screenshotsApply(workspace: Pick<Workspace, 'name' | 'product'>): boolean {
-  return workspace.name === FACTORY_WORKSPACE && workspace.product !== true;
 }
 
 // The changed paths of the job's iteration that call for screenshots: those of its meta.json

@@ -25,11 +25,12 @@ export type WorkflowViewAgent = 'claude' | 'codex';
 // workspace's own), else the one of workspaces.json (null under the shared file: each workspace has its
 // own), else the template's own (default, without a setting), else the one
 // of the setting named, else none (null: the agent's own default decides, or the default rule, or no
-// rounds are set).
-export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json'; setting: string | null };
+// rounds are set). A model or an effort of a step that reads the plan has the plan check's Claude's under
+// that file (task_check), as the workflow shown gives it.
+export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json' | 'task_check'; setting: string | null };
 // agent: the one that takes a model or an effort; values: any other value's allowed ones, in the order
 // of the page's buttons; each entry has one of the two. own: whether the workspace's own file states
-// the value, a null too (it takes a step's value away, so the setting's holds). mark and below_mark: for
+// the value, a null too (it takes a step's value away, so what lies under it holds). mark and below_mark: for
 // a model whose name is left out of the answer (NOT_SHOWN), the one that holds and below's, what tells
 // it from another such name.
 export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowValue[]; own: boolean; below: WorkflowViewBelow; mark?: string; below_mark?: string };
@@ -38,7 +39,7 @@ export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowV
 // file states, a null too.
 export type WorkflowViewReach = { workspace: string; reads: boolean | null; own: string[] };
 // models: the names in use, sorted, under the agent that runs each; efforts: each agent's levels,
-// ascending; own_step: whether a workspace's own step (OWN_STEP_HANDLER) runs, or not because the
+// ascending; own_step: whether a workspace's own step of the job (OWN_STEP_HANDLER) runs, or not because the
 // reviews are off (SF_REVIEW=off); own_step_places: the IDs of the steps right after which such a step
 // can stand (ownStep in src/workflow-graph.ts), in the flow's order, whether one stands there or not;
 // reach: with the shared settings file alone, every registered workspace in the list's order.
@@ -59,6 +60,8 @@ const VALUES = {
 } as const satisfies Record<string, readonly WorkflowValue[]>;
 const agentOf = (handler: unknown): WorkflowViewAgent | undefined => (handler === 'claude' || handler === 'codex' ? handler : undefined);
 const stepsIn = (nodes: readonly WorkflowViewNode[]): WorkflowViewStep[] => nodes.filter((node) => node.type === 'step');
+// Every step of a workflow: those that read the plan, then the job's.
+const allSteps = ({ planning, nodes }: Pick<Values, 'nodes'> & Partial<Values>): WorkflowViewStep[] => [...planning?.steps ?? [], ...stepsIn(nodes)];
 
 // A step's bindings in the workflow (undefined when not bound) and whether its launch takes a model:
 // what the projection says a file may set on it (overlay_paths) and what can be chosen here.
@@ -89,13 +92,17 @@ export function launchSettingsOf(action: ActionBinding): WorkflowViewLaunchSetti
   return Object.hasOwn(MODEL_LAUNCHES, action.handler) ? { ...settings, model: resolveWorkflowModel({ model: null }, action, MODEL_NAMES) ?? null } : settings;
 }
 
-// A step's value without the changed file: its own in the layer under it, else the setting's its
-// launch takes, else none. A setting's value that the environment does not give is
-// the factory's own, as in the policies.
-function stepBelow(step: WorkflowViewStep, under: WorkflowViewStep | undefined, field: (typeof FIELDS)[number], setting: (name: string) => WorkflowViewSetting | undefined): WorkflowViewPolicyValue {
-  const literal = under?.[field] ?? null;
-  if (literal !== null) {
-    return { value: literal, from: under![`${field}_in`] ?? 'default', setting: null };
+// A step's value without the changed file: its own in the layer under it, else at a step that reads the
+// plan the plan check's Claude's (check), else the setting's its launch takes, else none. A setting's
+// value that the environment does not give is the factory's own, as in the policies.
+function stepBelow(
+  step: WorkflowViewStep, under: WorkflowViewStep | undefined, field: (typeof FIELDS)[number], setting: (name: string) => WorkflowViewSetting | undefined, check: WorkflowViewCheckPolicy['claude'] | undefined,
+): WorkflowViewBelow {
+  if (under?.[`${field}_from`] === 'step') {
+    return { value: under[field], from: under[`${field}_in`] ?? 'default', setting: null };
+  }
+  if (step.parent === TASK_CHECK_STAGE) {
+    return { value: check?.[field].value ?? null, from: 'task_check', setting: null };
   }
   const name = step.launch_settings?.[field] ?? null;
   if (name === null) {
@@ -141,7 +148,8 @@ function pathIn(workflow: Template, at: string): Path | undefined {
   const [kind, id, ...field] = at.split('.');
   if (kind === 'steps') {
     const step = place(workflow.flow).find(({ node }) => !('children' in node) && node.id === id);
-    return step === undefined ? undefined : [...step.path, ...field];
+    const reads = workflow.planning?.steps?.findIndex((item) => item.id === id) ?? -1;
+    return step !== undefined ? [...step.path, ...field] : reads < 0 ? undefined : ['planning', 'steps', reads, ...field];
   }
   const index = workflow.planning?.stages.findIndex((stage) => stage.id === id) ?? -1;
   return index < 0 ? undefined : ['planning', 'stages', index, ...field];
@@ -172,16 +180,20 @@ const PLANNING_ACTIONS: Readonly<Record<WorkflowViewAgent, ActionBinding>> = {
 export function choicesOf(
   shown: Values, under: Values, own: (path: Path) => boolean, setting: (name: string) => WorkflowViewSetting | undefined, config: ModelSettings,
 ): Record<string, WorkflowViewChoice> {
-  const steps = new Map(stepsIn(under.nodes).map((step) => [step.id, step]));
-  // action: what names the setting that gives the model where no file does.
+  const steps = new Map(allSteps(under).map((step) => [step.id, step]));
+  const check = shown.planning?.stages.find(({ id }) => id === TASK_CHECK_STAGE)?.policy?.claude;
+  // action: what names the setting that gives the model where no file does; none at a step that reads the
+  // plan.
   const rows: Array<{ at: string; of: Pick<WorkflowViewChoice, 'agent' | 'values'>; below: WorkflowViewBelow; action?: ActionBinding | undefined }> = [];
   const chosen = (stage: string, field: keyof typeof VALUES, below: WorkflowViewBelow): void => void rows.push({ at: `${stage}.${field}`, of: { values: [...VALUES[field]] }, below });
-  for (const step of stepsIn(shown.nodes)) {
+  for (const step of allSteps(shown)) {
     const agent = step.executor_kind === 'agent' ? agentOf(step.executor_handler) : undefined;
     if (agent !== undefined) {
       const { action, modelled } = launchOf(shown.workflow, step);
       // Its launch takes every effort.
-      rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({ at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting), action })));
+      rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({
+        at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting, check), action: step.parent === TASK_CHECK_STAGE ? undefined : action,
+      })));
     }
     if (step.optional) {
       chosen(`steps.${step.id}`, 'enabled', switchBelow(step, steps.get(step.id)));
@@ -211,7 +223,9 @@ export function choicesOf(
   }
   return Object.fromEntries(rows.map(({ at, of, below, action }): [string, WorkflowViewChoice] => {
     const path = pathIn(shown.workflow, at);
-    const [mark, belowMark] = at.endsWith('.model') ? [shown, under].map(({ workflow }) => markOf(modelIn(workflow, at, action, config))) : [];
+    // The plan check's model, as the workflow shown gives it, for a step that reads the plan.
+    const inherited = path?.[1] === 'steps' ? modelIn(shown.workflow, `planning.${TASK_CHECK_STAGE}.claude.model`, PLANNING_ACTIONS.claude, config) : undefined;
+    const [mark, belowMark] = at.endsWith('.model') ? [shown, under].map(({ workflow }) => markOf(modelIn(workflow, at, action, config) ?? inherited)) : [];
     return [at, { ...of, own: path !== undefined && own(path), below, ...(mark === undefined ? {} : { mark }), ...(belowMark === undefined ? {} : { below_mark: belowMark }) }];
   }));
 }
@@ -293,10 +307,10 @@ function placesOf(nodes: readonly WorkflowViewNode[]): string[] {
 // which also gets each workspace's part in the shared values (reach). workspaces: the registered ones,
 // whose files' names are in use.
 export async function formOf(
-  workspace: string, view: { nodes: readonly WorkflowViewNode[]; choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string,
+  workspace: string, view: Pick<Values, 'nodes'> & Partial<Pick<Values, 'planning'>> & { choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string,
   config: ModelSettings & Partial<Pick<Config, 'review'>>,
 ): Promise<WorkflowViewForm> {
-  const steps = stepsIn(view.nodes);
+  const steps = allSteps(view);
   const [common, ...files] = await Promise.all([SHARED_FILE, ...workspaces].map((file) => settingsFile(configRoot, file)));
   const reach = workspace !== SHARED_FILE ? undefined : await reachOf(view, workspaces, configRoot, files);
   const named: Array<[WorkflowViewAgent | undefined, unknown]> = [['claude', config.model], ['claude', config.reviewModel], ['codex', config.codexModel], ...[common!, ...files].flatMap((file) => namesIn(file, steps))];

@@ -7,14 +7,15 @@
 import { isAbsolute } from 'node:path';
 import { loadConfig } from './config.js';
 import { COORDINATOR, type CoordinatorColumn, coordinatorForClients, type CoordinatorSkills, coordinatorSkills } from './coordinator-skills.js';
-import { selection, type WorkflowViewCheckPolicy, type WorkflowViewConfig, type WorkflowViewPlanningStage, type WorkflowViewProjection } from './dashboard-workflow.js';
+import { selection, type WorkflowViewCheckPolicy, type WorkflowViewConfig, type WorkflowViewNode, type WorkflowViewPlanningStage, type WorkflowViewProjection } from './dashboard-workflow.js';
 import { workspaceNames } from './dashboard-workflow-choices.js';
 import { configDir, loadRegistry } from './registry.js';
 import { type InstalledSkill, installedSkills } from './skills.js';
 import { TASK_CHECK_STAGE } from './workflow-schema.js';
 
 // A step that uses a skill. step: its key on the Workflow page, plan:<id> for a place of the planning,
-// else the step's ID; label: a planning stage's label, null at a job's step, whose name the page knows.
+// else the step's ID; label: a planning stage's label, null at a job's step and at one that reads the
+// plan, whose names the page knows.
 // agent: whose list it is, always at the plan check, at the planner session only where ChatGPT's list
 // differs from the planning copy's (claude), else null.
 export interface SkillPlace {
@@ -71,14 +72,19 @@ function stageLists(stage: WorkflowViewPlanningStage, check: WorkflowViewCheckPo
   return stage.skills.map(({ agent, skills }) => at(stage.skills.length > 1 ? agent : null, skills));
 }
 
+// A step's list, but none of one that is off.
+const stepList = (node: WorkflowViewNode): Listed[] => (node.type === 'step' && node.enabled ? [{ place: { step: node.id, label: null, agent: null }, skills: node.skills }] : []);
+
 // A workspace's lists in force, in the order in which the Workflow page draws their steps: the planning,
-// each stage with its sub-stages under it, then the job's steps but those that are off.
+// each stage with the steps that read the plan beside it and its sub-stages under it, then the job's
+// steps.
 function placesOf({ planning, nodes }: WorkflowViewProjection): Listed[] {
   const stages = planning?.stages ?? [];
   const check = stages.find(({ policy }) => policy !== null)?.policy ?? undefined;
+  const listsOf = (stage: WorkflowViewPlanningStage): Listed[] => [...stageLists(stage, check), ...(planning?.steps ?? []).filter(({ parent }) => parent === stage.id).flatMap(stepList)];
   return [
-    ...stages.filter(({ within }) => within === null).flatMap((stage) => [stage, ...stages.filter(({ within }) => within === stage.id)]).flatMap((stage) => stageLists(stage, check)),
-    ...nodes.flatMap((node) => (node.type === 'step' && node.enabled ? [{ place: { step: node.id, label: null, agent: null }, skills: node.skills }] : [])),
+    ...stages.filter(({ within }) => within === null).flatMap((stage) => [stage, ...stages.filter(({ within }) => within === stage.id)]).flatMap(listsOf),
+    ...nodes.flatMap(stepList),
   ];
 }
 
@@ -137,7 +143,7 @@ export const skillsForClients = (view: SkillsView): Omit<SkillsView, 'coordinato
   ...view, skills: view.skills.map((skill) => ({ ...skill, source: sourceForClients(skill.source) })), coordinator: coordinatorForClients(view.coordinator),
 });
 
-// A place as a person writes it: a job's step by its ID, a place of the planning by its key in the
+// A place as a person writes it: a job's step and one that reads the plan by its ID, a place of the planning by its key in the
 // settings file.
 function writtenPlace({ step, agent }: SkillPlace): string {
   if (!step.startsWith('plan:')) {

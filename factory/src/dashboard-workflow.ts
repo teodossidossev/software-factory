@@ -39,7 +39,7 @@ import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } 
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
-  type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, type Template,
+  type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
 import { settingsLabel, SHARED_FILE } from './workflow-source.js';
@@ -52,15 +52,16 @@ export type WorkflowViewGroup = { type: 'group'; id: string; kind: 'sequential' 
 // Where a step's model or effort comes from: the step's own literal (step); the step leaves it to
 // its action's bound setting, which the action declares (setting: the setting's name and value are
 // not sent); the step declares null and the action binds no such setting, so the executor's default
-// (default); neither the step nor the action declares it (undeclared).
-export type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
+// (default); neither the step nor the action declares it (undeclared); a step that reads the plan
+// leaves it to the plan check's Claude (task_check: that value is sent).
+export type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared' | 'task_check';
 
 // The settings file a value comes from: the shared settings file (workflows/_shared.yaml) or the
 // workspace's own, its overlay.
 export type WorkflowViewFile = 'shared' | 'overlay';
 
-// A step as the page shows it. model and effort: the step's literal, or null, with where each comes
-// from (WorkflowViewSource); model_in and effort_in: the settings file that set the step's own value,
+// A step as the page shows it. model and effort: the step's literal, or null (at a step that reads the
+// plan the plan check's), with where each comes from (WorkflowViewSource); model_in and effort_in: the settings file that set the step's own value,
 // null for the template's and for a step without one; skills: what the step's launch uses, its list (skills_from
 // step, skills_in the settings file that set it, null for the template's); null and no skill for a step
 // without a list and for one whose launch uses none (takesSkills); an effort or a lock
@@ -77,8 +78,8 @@ export type WorkflowViewFile = 'shared' | 'overlay';
 // template runs always), so a changed condition shows; overlay_paths: what a workspace overlay may
 // set on the step (overlayPaths); executor_handler and action_handler: the
 // effective bindings' handlers (null when not bound); action_settings: the action's settings, each
-// field with the setting it reads by name (through plainOrNull), its value in the selection's settings;
-// a last review with a list leaves out the field skill (last_review_skill), which the list wins over;
+// field with the setting it reads by name (through plainOrNull), its value in the selection's settings
+// (none at a step that reads the plan); a last review with a list leaves out the field skill (last_review_skill), which the list wins over;
 // launch_settings: the settings an agent step's launch takes its model and effort from where no file
 // states them, which need not be the bound ones (launchSettingsOf), else null.
 export type WorkflowViewStep = {
@@ -202,7 +203,10 @@ export type WorkflowViewRevisionPolicy = {
   effort: { value: string | null; source: WorkflowViewRevisionSource };
   force_majors: { value: boolean | null; source: WorkflowViewRevisionSource };
 };
-export type WorkflowViewPlanning = { note: string; stages: WorkflowViewPlanningStage[] };
+// steps: the steps of a settings file that read the plan beside the plan check (planning.steps), in the
+// workflow's order, one that is off too, each with task_check as its parent (planningWithSteps); absent
+// without one.
+export type WorkflowViewPlanning = { note: string; stages: WorkflowViewPlanningStage[]; steps?: WorkflowViewStep[] };
 
 // One value of the plan check's policy as it holds for the workspace, and where it comes from:
 // overlay (the workspace's overlay states it), shared (the shared settings file does), setting
@@ -438,6 +442,19 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   };
 }
 
+// The steps that read the plan beside the plan check (WorkflowViewPlanning), each as one of the job.
+// The plan check's Claude gives a model or an effort that a step leaves out, so nothing that its action
+// binds applies to it. planning: the stages as they are shown, with that policy.
+function planningWithSteps(planning: WorkflowViewPlanning, projected: Projected): WorkflowViewPlanning {
+  const claude = planning.stages.find(({ id }) => id === TASK_CHECK_STAGE)?.policy?.claude;
+  const steps = (projected.workflow.planning?.steps ?? []).map((value, index): WorkflowViewStep => ({
+    ...stepView(value, ['planning', 'steps', index], TASK_CHECK_STAGE, projected), action_settings: [], launch_settings: null,
+    ...(typeof value.model === 'string' ? {} : { model: claude?.model.value ?? null, model_from: 'task_check' }),
+    ...(typeof value.effort === 'string' ? {} : { effort: claude?.effort.value ?? null, effort_from: 'task_check' }),
+  }));
+  return steps.length === 0 ? planning : { ...planning, steps };
+}
+
 // The flow's nodes in depth-first child order, each after its group; path: the node's in the workflow.
 function nodesOf(node: Node, path: Path, parent: string | null, projected: Projected, into: WorkflowViewNode[] = []): WorkflowViewNode[] {
   if (!isGroup(node)) {
@@ -642,7 +659,7 @@ export function projectWorkflowView(
   const yaml = stringify(definition(drawn, edges, shownLimits), { indent: 2, lineWidth: 0 });
   const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), simplify: settingOf('SF_SIMPLIFY', entry, config)! };
   const valuesOf = (of: Projected): Pick<WorkflowViewProjection, 'nodes' | 'planning'> => ({
-    planning: of.workflow.planning === undefined ? null : planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, chatGpt),
+    planning: of.workflow.planning === undefined ? null : planningWithSteps(planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, chatGpt), of),
     nodes: nodesOf(of.workflow.flow, ['flow'], null, of).filter((node) => captures || !isCapture(node)),
   });
   const values = valuesOf(projected);

@@ -239,7 +239,7 @@ async function wsAdd(skill: string): Promise<void> {
   if (place === null || shown === null) {
     return;
   }
-  const taken = new Set(shown.nodes.map((node) => node.id));
+  const taken = new Set([...shown.nodes, ...wpSteps(shown)].map((node) => node.id));
   let id = skill;
   for (let number = 2; taken.has(id); number += 1) {
     id = `${skill}-${number}`;

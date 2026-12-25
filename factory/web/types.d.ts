@@ -1494,7 +1494,7 @@ interface BudgetCalibration {
 
 // The Workflow page's payload, api/workflows: src/dashboard-workflow.ts WorkflowViewPayload and its
 // parts. Where a step's model or effort comes from: src/dashboard-workflow.ts WorkflowViewSource.
-type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
+type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared' | 'task_check';
 
 // A step: src/dashboard-workflow.ts WorkflowViewStep (when and template_when: the effective and the
 // template's condition in words; origin: the template's step or one an overlay inserted; model_in
@@ -1504,9 +1504,10 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // the template's or none; enabled_setting: at a Simplify step the setting that decides while no file
 // says enabled, null at every other; added_in: the one that adds the step, null for the template's;
 // overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
-// with the setting it reads, its value in the selection's settings; launch_settings: the settings an
-// agent step's launch takes its model and effort from where no file states them, null
-// for the agent's own default and for any other step; findings: what becomes of what a step with the
+// with the setting it reads, its value in the selection's settings, empty at a step that reads the
+// plan; launch_settings: the settings an agent step's launch takes its model and effort from where no
+// file states them, null for the agent's own default, for a step that reads the plan and for any other
+// step; findings: what becomes of what a step with the
 // action handler skill finds, a fix (also where no file says it) or comments, with the settings file
 // that set it (findings_in), both null at every other step. skills_from, skills_in, enabled_in,
 // enabled_setting, findings, findings_in, added_in, action_settings and launch_settings are absent in an older projection, one of a server from before
@@ -1685,10 +1686,13 @@ interface WorkflowViewCheckPolicy {
   rules_max_bytes?: WorkflowViewPolicyValue;
 }
 
-// The template's planning: src/dashboard-workflow.ts WorkflowViewPlanning.
+// The template's planning: src/dashboard-workflow.ts WorkflowViewPlanning. steps: those that read the
+// plan beside the plan check, each with task_check as its parent and the plan check's model and effort
+// where it has none; absent without one.
 interface WorkflowViewPlanning {
   note: string;
   stages: WorkflowViewPlanningStage[];
+  steps?: WorkflowViewStep[];
 }
 
 // The selected workspace's workflow, or with _shared as its workspace the one of the shared settings
@@ -1726,7 +1730,7 @@ type WorkflowViewSelection =
     yaml: string; lines: Record<string, { start: number; end: number }>;
     choices?: Record<string, {
       agent?: 'claude' | 'codex'; values?: Array<string | number | boolean>; own: boolean;
-      below: { value: string | number | boolean | null; from: 'overlay' | 'shared' | 'setting' | 'default' | 'workspaces.json'; setting: string | null };
+      below: { value: string | number | boolean | null; from: 'overlay' | 'shared' | 'setting' | 'default' | 'workspaces.json' | 'task_check'; setting: string | null };
       mark?: string; below_mark?: string;
     }>;
     reach?: Array<{ workspace: string; reads: boolean | null; own: string[] }>;

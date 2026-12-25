@@ -38,7 +38,7 @@ const WF_WORKSPACE_KEY = 'sf-workflow-workspace';
 // by name; null: the server's default; undefined until read from the store), the one an address named,
 // shown in its place until another is chosen or the page is opened again (null: none), the workspace
 // shown last while all are (null: none yet), the registered workspaces as last read, the selection read (null while a read runs), a read's error, the read
-// under way, the step selected (its key: a job step's ID, "plan:<id>" for a planning stage),
+// under way, the step selected (its key: a step's ID, "plan:<id>" for a planning stage),
 // whether its details are open, the view, Codex's own model and effort of the last answer
 // (nulls without them), what its form offers (null without one), and the step whose
 // details are to open (its key: an address's, or the open one when the page is read with an unsaved
@@ -112,7 +112,7 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
   byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
 }
 
-// #workflow/<step>, a job step's ID (ID_PATTERN in src/workflow-schema.ts) or plan:<id>: the page
+// #workflow/<step>, a step's ID (ID_PATTERN in src/workflow-schema.ts) or plan:<id>: the page
 // with that step's details; #workflow/<workspace>:<step> (a name of the registry, but plan, which is
 // the planning's word there) with them in that workspace's workflow, #workflow/_shared:<step> in what all
 // workspaces share, and #workflow/_shared with nothing selected there. The history entry takes the page's
@@ -293,13 +293,18 @@ function wfShown(): WfShown | null {
   return draft?.check?.valid === true ? draft.check.projection : (edOpen() ? draft?.seen : null) ?? (wf.selection.state === 'ok' ? wf.selection : null);
 }
 
-// What a key selects: a planning stage, or a job step with the groups around it (outermost first).
+// What a key selects: a planning stage, or by its ID alone a job step with the groups around it
+// (outermost first) or a step that reads the plan, which stands in none.
 type WfFound = { kind: 'stage'; stage: WorkflowViewPlanningStage } | { kind: 'step'; step: WorkflowViewStep; groups: WorkflowViewGroup[] };
 
 function wfFind(shown: WfShown, key: string): WfFound | undefined {
   if (key.startsWith('plan:')) {
     const stage = shown.planning?.stages.find((item) => `plan:${item.id}` === key && !WP_FOLDED.has(item.id));
     return stage === undefined ? undefined : { kind: 'stage', stage };
+  }
+  const reads = shown.planning?.steps?.find((step) => step.id === key);
+  if (reads !== undefined) {
+    return { kind: 'step', step: reads, groups: [] };
   }
   const tree = wpTree(shown.nodes);
   const walk = (node: WpTree, around: WorkflowViewGroup[]): WfFound | undefined => {

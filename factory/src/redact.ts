@@ -6,6 +6,7 @@
 // redacted too, before anything stores or sends it (output).
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { PUBLIC_HOOK_NAMES } from './test-hooks.js';
 
 // What a withheld command output or tool result becomes.
 export const WITHHELD = '[withheld: it may hold the environment or a file outside the worktree]';
@@ -36,6 +37,7 @@ const PUBLIC_NAMES = new Set([
   'SF_TURN_LIMIT_CONTINUES', 'SF_TOOL_STALL_MIN', 'SF_WORKTREE_ROOT',
   // The test runner's settings on GitHub's machines (.github/workflows/whole-test.yml).
   'SF_TEST_PART', 'SF_TEST_CONCURRENCY', 'SF_TEST_BUSY_LOAD', 'SF_TEST_NICE', 'SF_TEST_FILE_TIMEOUT_MS',
+  ...PUBLIC_HOOK_NAMES,
 ]);
 // LC_*, XDG_* and npm's package and lifecycle metadata (npm_config_* may hold a registry token).
 const PUBLIC_PREFIX = /^(?:LC_|XDG_|npm_package_|npm_lifecycle_)/;

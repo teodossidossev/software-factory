@@ -1,7 +1,7 @@
 // A workspace's engine (ADR 0006's switch): <state>/workspace-engines/<workspace>.json, strict JSON
 // {schema_version: 1, workspace, mode, revision, history}. A missing file is the classic engine at
-// revision 0; a file that is not a regular file of its own (a link, at the file or at its folder),
-// not JSON or not that shape is refused (engine_settings_invalid), never read as classic, except by
+// revision 0 (under the test hook defaultEngine, the workflow engine); a file that is not a regular
+// file of its own (a link, at the file or at its folder), not JSON or not that shape is refused (engine_settings_invalid), never read as classic, except by
 // the advisory readWorkspaceEngine, which never answers workflow for it. Each write raises the revision by one and appends the switch to
 // the history (mode, revision, UTC time, the user as actor, CLI or dashboard, a workflow switch's
 // exact canary references), written whole to a 0600 file in a 0700 folder. The history is never cut,
@@ -36,6 +36,7 @@ import type { ReviewResult } from './review-results.js';
 // Read only inside functions: task-file.ts imports this module too.
 import { TICKET_PATTERN } from './task-file.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
+import { type TestHooks, testHooks } from './test-hooks.js';
 import type { EffectiveWorkflow } from './workflow.js';
 
 export type WorkspaceEngine = 'classic' | 'workflow';
@@ -98,12 +99,13 @@ function consistent(settings: EngineSettings): boolean {
 }
 
 // The workspace's settings, strictly (the file's header); the classic engine at revision 0 when
-// there is no file. root: the state directory.
-export async function readEngineSettings(workspace: string, root = stateDir()): Promise<EngineSettings> {
+// there is no file, or the engine of the test hook defaultEngine (src/test-hooks.ts), at revision 0
+// too. root: the state directory.
+export async function readEngineSettings(workspace: string, root = stateDir(), hooks: Pick<TestHooks, 'defaultEngine'> = testHooks()): Promise<EngineSettings> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
   }
-  const missing: EngineSettings = { schema_version: 1, workspace, mode: 'classic', revision: 0, history: [] };
+  const missing: EngineSettings = { schema_version: 1, workspace, mode: hooks.defaultEngine ?? 'classic', revision: 0, history: [] };
   const dir = join(root, WORKSPACE_ENGINES_DIR);
   let text: string;
   try {
@@ -140,9 +142,9 @@ export async function readEngineSettings(workspace: string, root = stateDir()): 
 
 // The workspace's engine, advisory (the Task check's, the plan's and the issue import's wording):
 // the strict settings' mode (readEngineSettings), classic for a name that fails
-// WORKSPACE_NAME_PATTERN (before any file is touched) and for settings that are missing or refused
-// (a link, not a regular file, not JSON, not the schema), so it never answers workflow where a claim
-// would refuse the file.
+// WORKSPACE_NAME_PATTERN (before any file is touched) and for settings that are refused (a link, not
+// a regular file, not JSON, not the schema), so it never answers workflow where a claim would refuse
+// the file.
 export async function readWorkspaceEngine(workspace: string, root = stateDir()): Promise<WorkspaceEngine> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     return 'classic';

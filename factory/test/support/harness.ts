@@ -6,28 +6,63 @@
 // MCP client and the job steps through the socket of sf serve: start as sf start sends it, and with
 // SF_TEST_HOOKS=on check and a reviewer's verdict without a review session (fix, clean). Importing it registers the before/after hooks
 // that create and remove the temp dir, and stop every sf process the tests started
-// (test/support/children.ts, SF-114).
+// (test/support/children.ts, SF-114). The jobs of a test file start on the workflow engine in a
+// workspace without an engine file, in this process and in every sf process of processEnv, except in
+// the files of test/support/classic-files.ts; a file whose jobs go the whole way calls wholeFlow().
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve as resolvePath } from 'node:path';
 import { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { dashboardUrl, readToken } from '../../src/dashboard.js';
 import { callSocket } from '../../src/ipc.js';
-import { JobStore, refusedTransitions } from '../../src/jobs.js';
+import { type Job, JobStore, refusedTransitions, type ReviewRecord } from '../../src/jobs.js';
 import { factoryPrompt } from '../../src/prompts.js';
 import { saveRegistry } from '../../src/registry.js';
+import type { ReviewOutput } from '../../src/review.js';
 import { MCP_TOKEN_FILE } from '../../src/server.js';
 import { cliRuleList, FACTORY_MCP_SERVER } from '../../src/sandbox-denials.js';
 import { jobSkills } from '../../src/skills.js';
 import { RULES_SENTENCE, rulesBlock } from '../../src/rules-docs.js';
 import { CheckStore, taskSha256 } from '../../src/task-check.js';
 import { writeTask } from '../../src/task-file.js';
+import { testHooks } from '../../src/test-hooks.js';
 import { checkChildren, isServe, killGroup, REFUSAL_MS, removeOnExit, stopChild, trackChild } from './children.js';
+import { classicFiles } from './classic-files.js';
+
+// The name of the top-level test file a process runs (its process.argv[1], relative or absolute):
+// <name> of dist/test/<name>.test.js; undefined for any other program, a browser suite and a helper
+// of test/support/ among them.
+export function testFileName(entry: string | undefined): string | undefined {
+  return entry === undefined ? undefined : /\/dist\/test\/([^/]+)\.test\.js$/.exec(resolvePath(entry))?.[1];
+}
+
+// Whether this test file's jobs start on the workflow engine in a workspace without an engine file.
+const fileName = testFileName(process.argv[1]);
+const workflowByDefault = fileName !== undefined && !classicFiles.includes(fileName);
+// The test hook of that default for sf processes (src/test-hooks.ts defaultEngine).
+const DEFAULT_ENGINE = { SF_TEST_HOOKS: 'on', SF_TEST_DEFAULT_ENGINE: 'workflow' };
+
+// This process's own hooks: testHooks() keeps what it reads on its first call, so the variables are set
+// for that call alone; then the default is unset and SF_TEST_HOOKS as it was, so a process the test
+// starts with this environment does not inherit the default.
+delete process.env.SF_TEST_DEFAULT_ENGINE;
+if (workflowByDefault) {
+  const own = process.env.SF_TEST_HOOKS;
+  Object.assign(process.env, DEFAULT_ENGINE);
+  testHooks();
+  delete process.env.SF_TEST_DEFAULT_ENGINE;
+  if (own === undefined) {
+    delete process.env.SF_TEST_HOOKS;
+  } else {
+    process.env.SF_TEST_HOOKS = own;
+  }
+}
 
 export const CLI = fileURLToPath(new URL('../../src/cli.js', import.meta.url));
 export const FAKE = fileURLToPath(new URL('./fake-claude.js', import.meta.url));
@@ -82,7 +117,26 @@ export interface Served {
   dashboard: URL | undefined;
   // The state directory, for the socket.
   state: string;
+  // The HOME of its processes, where the fake Claude's reviews wait for a verdict (wholeFlow).
+  home: string;
 }
+
+// Whether this test file called wholeFlow().
+let whole = false;
+
+// Called once at the top of a test file whose jobs go the whole way on the workflow engine, which
+// stops a job at its tests when the workspace has no test_command and takes a reviewer's verdict only
+// from a review. In such a file newRepo registers a test command that passes, the Claude review is on
+// (a job on the classic engine that gets its verdict from call() sets SF_REVIEW=off), the fake
+// Claude's code review waits for its verdict while the test wrote no reviewScript, and call() gives it with
+// mark_clean and request_fix.
+export function wholeFlow(): void {
+  whole = true;
+}
+
+// The folder of the test's HOME that makes the fake Claude's code reviews wait, and where each writes
+// itself down (test/support/fake-claude.ts).
+const REVIEW_WAITS = 'fake-review-waits';
 
 // The probe of the real bubblewrap and its skip reason live with the fake (test/support/fake-bwrap.ts).
 export { BWRAP_CANNOT_START, bubblewrapStarts } from './fake-bwrap.js';
@@ -108,8 +162,8 @@ export function processEnv(env: Env): NodeJS.ProcessEnv {
     SF_TUNNEL: 'off',
     SF_TUNNEL_HEALTH: '127.0.0.1:1',
     SF_TUNNEL_SCRIPT: join(temp, 'no-such-tunnel.sh'),
-    // No Claude review unless the test turns it on (test/review.test.ts).
-    SF_REVIEW: 'off',
+    // No Claude review unless the test turns it on (test/review.test.ts) or its file called wholeFlow().
+    SF_REVIEW: whole ? 'on' : 'off',
     // No gate unless the test turns it on (test/gate.test.ts).
     SF_GATE: 'off',
     // The Claude review on every ticket and five Fix sections (SF-131), so the tests keep the flow
@@ -139,6 +193,7 @@ export function processEnv(env: Env): NodeJS.ProcessEnv {
     SF_TEST_LANE: 'off',
     // The job steps of call() and refused() through the socket.
     SF_TEST_HOOKS: 'on',
+    ...(workflowByDefault ? DEFAULT_ENGINE : {}),
     // The config lock check scans this fake /proc, not the machine's (SF-105).
     ...(env.proc !== undefined ? { SF_TEST_PROC_DIR: env.proc } : {}),
     // Temporary directories (the Task check's worktree, SF-054, under its parent sf-task-checks-<uid>,
@@ -196,6 +251,9 @@ export async function newEnv(name: string, extra: Record<string, string> = {}, o
   const env = { config: join(root, 'config'), state: join(root, 'state'), home: join(root, 'home'), proc: join(root, 'proc'), extra, ...options };
   await mkdir(env.home, { recursive: true });
   await mkdir(env.proc, { recursive: true });
+  if (whole) {
+    await mkdir(join(env.home, REVIEW_WAITS), { recursive: true });
+  }
   // The factory commits at Clean with the user's Git identity. No automatic gc or maintenance
   // (SF-152): the tiny repositories of a test never need them, and each would start git processes
   // after the factory's commits and fetches.
@@ -304,8 +362,10 @@ export async function codexLog(env: Env): Promise<Array<{ argv: string[]; cwd: s
   return (await readFile(join(env.home, 'fake-codex.log'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
 }
 
-// A repository with one commit on main; with origin, the work checkout is a clone of a bare repo.
-export async function newRepo(env: Env, name: string, withOrigin: boolean): Promise<string> {
+// A repository with one commit on main, registered as the workspace "app"; with origin, the work
+// checkout is a clone of a bare repo. testCommand: the workspace's test_command, null for none; by
+// default one that passes in a file that called wholeFlow(), and none in any other.
+export async function newRepo(env: Env, name: string, withOrigin: boolean, testCommand: string | null = whole ? 'echo all tests passed' : null): Promise<string> {
   const seed = join(temp, `${name}-seed`);
   await mkdir(seed);
   git(seed, 'init', '-q', '-b', 'main');
@@ -320,7 +380,7 @@ export async function newRepo(env: Env, name: string, withOrigin: boolean): Prom
     repo = join(temp, name);
     execFileSync('git', ['clone', '-q', bare, repo]);
   }
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo } } }, env.config);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, ...(testCommand === null ? {} : { test_command: testCommand }) } } }, env.config);
   return repo;
 }
 
@@ -443,7 +503,7 @@ export async function serve(env: Env, args: string[] = ['serve']): Promise<Serve
     await stopChild(child);
     throw err;
   }
-  return { child, client, url: withToken, output, dashboard, state: env.state };
+  return { child, client, url: withToken, output, dashboard, state: env.state, home: env.home };
 }
 
 export async function stop(served: Served, signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
@@ -487,7 +547,129 @@ async function step(served: Served, name: string, args: Record<string, unknown>)
   return { ok: true, result: result.structuredContent as Record<string, any> };
 }
 
-export async function call(served: Served, name: string, args: Record<string, unknown>): Promise<Record<string, any>> {
+// A code review of the fake Claude that waits for its verdict, as it wrote itself down.
+interface WaitingReview { token: string; worktree: string; pid: number }
+
+// The reviews that wait in the worktree. One whose process is gone (killed before it could remove its
+// file) waits no more: its file is removed.
+async function waitingReviews(dir: string, worktree: string | null): Promise<WaitingReview[]> {
+  const found: WaitingReview[] = [];
+  for (const file of (await readdir(dir)).filter((entry) => entry.endsWith('.json'))) {
+    const text = await readFile(join(dir, file), 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') {
+        return undefined; // it ended since the folder was read
+      }
+      throw error;
+    });
+    const review = text === undefined ? undefined : JSON.parse(text) as WaitingReview;
+    if (review === undefined || review.worktree !== worktree) {
+      continue;
+    }
+    if (await running(review.pid)) {
+      found.push(review);
+    } else {
+      await rm(join(dir, file), { force: true });
+    }
+  }
+  return found;
+}
+
+// Whether the process runs: neither gone nor a zombie.
+async function running(pid: number): Promise<boolean> {
+  const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined);
+  return stat !== undefined && stat.slice(stat.lastIndexOf(')') + 2)[0] !== 'Z';
+}
+
+// The launches that hold or took a call's answer: no other call answers them.
+const answered = new Set<string>();
+
+// The verdict of mark_clean or request_fix as the answer of the launch with the token: its summary
+// names the token, so review.json, which keeps the summary, tells whose verdict it holds.
+const verdictOf = (name: string, args: Record<string, unknown>, token: string): ReviewOutput => (name === 'mark_clean'
+  ? { verdict: 'clean', summary: `Looks right (review ${token}).`, items: [], accepted_sensitive: (args.sensitive as string[] | undefined) ?? [] }
+  : { verdict: 'fix', summary: `One change is needed (review ${token}).`, items: [{ path: 'README.md', problem: String(args.content), expected: 'As asked.', severity: 'major' }], accepted_sensitive: [] });
+
+// Gives the verdict to the waiting code review of a job on the workflow engine in awaiting_review and
+// resolves true once the job took it: the iteration's review.json holds this very answer, and the job
+// left awaiting_review or has a later iteration. False, and nothing given, for any other job, whose
+// verdict is the socket's. The call answers one launch and no other: when that one ends without its
+// verdict recorded, the call fails, and a review launched after it waits for a call of its own. Fails too
+// when no review waits within reviewMs, when the job does not take the answer within WAIT_MS (what is
+// seen only after that time does not count), and when the job goes on without the verdict.
+async function givenToReview(served: Served, name: string, args: Record<string, unknown>, reviewMs: number): Promise<boolean> {
+  const { workspace, ticket } = args as { workspace: string; ticket: string };
+  const jobs = new JobStore(served.state);
+  const checked = await step(served, 'check', { workspace, ticket });
+  const job = checked.ok && checked.result.state === 'awaiting_review' ? await jobs.read(workspace, ticket) : undefined;
+  if (job === undefined || job.engine !== 'workflow' || job.state !== 'awaiting_review') {
+    return false;
+  }
+  const dir = join(served.home, REVIEW_WAITS);
+  const answerOf = (token: string): string => join(dir, `${token}.answer`);
+  // The launch this call answered, and its answer.
+  let given: (WaitingReview & { output: ReviewOutput }) | undefined;
+  let deadline = Date.now() + reviewMs;
+  try {
+    for (;;) {
+      // In this order: a review seen before the job still awaited this iteration's verdict is this iteration's.
+      const waiting = await waitingReviews(dir, job.worktree);
+      const current: Job | undefined = await jobs.read(workspace, ticket);
+      const record: ReviewRecord | undefined = await jobs.readReview(workspace, ticket, job.iteration);
+      const recorded = record !== undefined && 'verdict' in record ? record : undefined;
+      if (current?.created_at !== job.created_at) {
+        assert.fail(`${workspace}/${ticket} did not take the verdict: the job was ${current === undefined ? 'removed' : 'replaced'}`);
+      }
+      const took = given !== undefined && recorded?.verdict === given.output.verdict && recorded.summary === given.output.summary;
+      const left = current.state !== 'awaiting_review' || current.iteration !== job.iteration;
+      if (left && !took) {
+        assert.fail(`${workspace}/${ticket} did not take the verdict: the job is ${current.state} at iteration ${current.iteration}, ${JSON.stringify(current.error)}`);
+      }
+      if (given !== undefined && !took) {
+        const { token, pid } = given;
+        // Another review's verdict stands, another one waits, or this one is gone and left its answer (read
+        // in this order: once it is gone nothing takes the answer).
+        if (recorded !== undefined || waiting.some((review) => review.token !== token) || (!(await running(pid)) && existsSync(answerOf(token)))) {
+          assert.fail(`${workspace}/${ticket} did not take the verdict: its review ended without it`);
+        }
+      }
+      // Before a success and before an answer: neither counts after the time is over.
+      if (Date.now() > deadline) {
+        assert.fail(given === undefined ? `Timed out waiting for the Claude review of ${workspace}/${ticket}.` : `Timed out waiting for ${workspace}/${ticket} to take the verdict: ${JSON.stringify({ state: current.state, verdict: recorded?.verdict })}`);
+      }
+      if (left) {
+        return true;
+      }
+      const next = given === undefined && recorded === undefined ? waiting.find(({ token }) => !answered.has(token)) : undefined;
+      if (next !== undefined) {
+        // With no await since the look at the clock and at answered.
+        answered.add(next.token);
+        given = { ...next, output: verdictOf(name, args, next.token) };
+        writeFileSync(join(dir, `${next.token}.tmp`), JSON.stringify(given.output));
+        renameSync(join(dir, `${next.token}.tmp`), answerOf(next.token));
+        deadline = Date.now() + WAIT_MS;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  } finally {
+    if (given !== undefined) {
+      // An answer that is still there was not taken: withdrawn, so another call may answer the launch.
+      if (existsSync(answerOf(given.token))) {
+        rmSync(answerOf(given.token), { force: true });
+        answered.delete(given.token);
+      }
+      await waitingReviews(dir, job.worktree); // removes the file of a review that was killed
+    }
+  }
+}
+
+// One step that must succeed: its result. In a file that called wholeFlow(), the verdict of mark_clean
+// and request_fix for a job on the workflow engine in awaiting_review goes through its waiting code
+// review (givenToReview), and the result is check's; options.reviewMs: how long that review may take to
+// start waiting.
+export async function call(served: Served, name: string, args: Record<string, unknown>, options: { reviewMs?: number } = {}): Promise<Record<string, any>> {
+  if (whole && (name === 'mark_clean' || name === 'request_fix') && (await givenToReview(served, name, args, options.reviewMs ?? WAIT_MS))) {
+    return call(served, 'check', { workspace: args.workspace, ticket: args.ticket });
+  }
   const outcome = await step(served, name, args);
   assert.equal(outcome.ok, true, JSON.stringify(outcome));
   return (outcome as { result: Record<string, any> }).result;

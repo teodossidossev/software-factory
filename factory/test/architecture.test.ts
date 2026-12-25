@@ -4,16 +4,19 @@
 // imports are left to review, not checked here. The job lifecycle's parts take narrow ports, not
 // the whole Core (SF-143): no part names Core or reaches through .parts., each part's constructor
 // takes only the ports of execution/ports.ts and interfaces declared next to it, and Core has no
-// parts field. The checks are tried on sources of their own first.
+// parts field. The checks are tried on sources of their own first. Last, the list of the test files
+// whose jobs start on the classic engine (test/support/classic-files.ts).
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, normalize } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readTestHooks } from '../src/test-hooks.js';
+import { classicFiles } from './support/classic-files.js';
 
 // The tests run from dist/test; the sources are those of the checkout.
 const SRC = fileURLToPath(new URL('../../src/', import.meta.url));
+const TESTS = fileURLToPath(new URL('../../test/', import.meta.url));
 // The modules src/execution/ must not import, relative to src/: the dashboard's (SF-188), the MCP
 // server, the run queue and the CLI.
 const DASHBOARD_MODULES: readonly string[] = ['dashboard.ts', 'dashboard-context.ts', 'dashboard-payloads.ts', 'dashboard-changes.ts', 'dashboard-reads.ts', 'dashboard-posts.ts'];
@@ -22,7 +25,7 @@ const ABOVE_EXECUTION: readonly string[] = [...DASHBOARD_MODULES, 'server.ts', '
 const DASHBOARD_PARTS: readonly string[] = ['dashboard-changes.ts', 'dashboard-reads.ts', 'dashboard-posts.ts'];
 const isDashboardModule = (file: string): boolean => /^dashboard(-[a-z]+)?\.ts$/.test(file);
 // The settings only src/test-hooks.ts reads.
-const HOOK_SETTINGS: readonly string[] = ['SF_TEST_HOOKS', 'SF_TEST_TASK_CHECK_DELAY_MS', 'SF_TEST_MARKER_POLL_MS', 'SF_TEST_PROC_DIR', 'SF_TEST_ENGINE', 'SF_TEST_JUDGEMENT_WAIT', 'SF_TEST_JUDGEMENT_REPLY'];
+const HOOK_SETTINGS: readonly string[] = ['SF_TEST_HOOKS', 'SF_TEST_TASK_CHECK_DELAY_MS', 'SF_TEST_MARKER_POLL_MS', 'SF_TEST_PROC_DIR', 'SF_TEST_ENGINE', 'SF_TEST_DEFAULT_ENGINE', 'SF_TEST_JUDGEMENT_WAIT', 'SF_TEST_JUDGEMENT_REPLY'];
 const HOOKS_MODULE = 'test-hooks.ts';
 
 // The source without its whole-line // comments, which name settings and modules freely (the
@@ -294,7 +297,13 @@ test("no module under src/execution/ imports the dashboard's modules, server.ts,
   assert.deepEqual(found, []);
 });
 
-test('only src/test-hooks.ts reads SF_TEST_HOOKS, SF_TEST_TASK_CHECK_DELAY_MS, SF_TEST_MARKER_POLL_MS and SF_TEST_PROC_DIR', async () => {
+test('the list of the test files on the classic engine: each name is a test file, stands once and in order', async () => {
+  assert.deepEqual(classicFiles, [...new Set(classicFiles)].sort());
+  const files = await readdir(TESTS);
+  assert.deepEqual(classicFiles.filter((name) => !files.includes(`${name}.test.ts`)), []);
+});
+
+test('only src/test-hooks.ts reads the settings of the test hooks', async () => {
   const all = await sources();
   assert.deepEqual(hookNames(all.find(({ file }) => file === HOOKS_MODULE)!.source), HOOK_SETTINGS);
   const found = all.filter(({ file }) => file !== HOOKS_MODULE).flatMap(({ file, source }) => hookNames(source).map((name) => `src/${file} reads ${name}`));
@@ -302,14 +311,17 @@ test('only src/test-hooks.ts reads SF_TEST_HOOKS, SF_TEST_TASK_CHECK_DELAY_MS, S
 });
 
 test('every test hook is off unless SF_TEST_HOOKS=on; a delay that is not a whole number and an empty directory count as unset', () => {
-  const settings = { SF_TEST_TASK_CHECK_DELAY_MS: '300', SF_TEST_MARKER_POLL_MS: '200', SF_TEST_PROC_DIR: '/tmp/proc', SF_TEST_ENGINE: 'workflow', SF_TEST_JUDGEMENT_WAIT: '/tmp/go', SF_TEST_JUDGEMENT_REPLY: '{"verdicts":[]}' };
-  const off = { socketCommands: false, taskCheckDelayMs: undefined, markerPollMs: undefined, procDir: undefined, engine: undefined, judgement: undefined };
+  const settings = { SF_TEST_TASK_CHECK_DELAY_MS: '300', SF_TEST_MARKER_POLL_MS: '200', SF_TEST_PROC_DIR: '/tmp/proc', SF_TEST_ENGINE: 'workflow', SF_TEST_DEFAULT_ENGINE: 'workflow', SF_TEST_JUDGEMENT_WAIT: '/tmp/go', SF_TEST_JUDGEMENT_REPLY: '{"verdicts":[]}' };
+  const off = { socketCommands: false, taskCheckDelayMs: undefined, markerPollMs: undefined, procDir: undefined, engine: undefined, defaultEngine: undefined, judgement: undefined };
   for (const value of [undefined, '', 'off', 'ON', '1', 'true', ' on']) {
     assert.deepEqual(readTestHooks({ ...settings, ...(value !== undefined ? { SF_TEST_HOOKS: value } : {}) }), off, `SF_TEST_HOOKS=${value}`);
   }
   const on = readTestHooks({ ...settings, SF_TEST_HOOKS: 'on' });
-  assert.deepEqual(on, { socketCommands: true, taskCheckDelayMs: 300, markerPollMs: 200, procDir: '/tmp/proc', engine: 'workflow', judgement: { wait: '/tmp/go', reply: '{"verdicts":[]}' } });
+  assert.deepEqual(on, { socketCommands: true, taskCheckDelayMs: 300, markerPollMs: 200, procDir: '/tmp/proc', engine: 'workflow', defaultEngine: 'workflow', judgement: { wait: '/tmp/go', reply: '{"verdicts":[]}' } });
   assert.equal(readTestHooks({ SF_TEST_HOOKS: 'on', SF_TEST_ENGINE: 'classic' }).engine, undefined);
+  for (const value of ['', 'classic', 'on', 'WORKFLOW', ' workflow']) {
+    assert.equal(readTestHooks({ SF_TEST_HOOKS: 'on', SF_TEST_DEFAULT_ENGINE: value }).defaultEngine, undefined, `SF_TEST_DEFAULT_ENGINE=${value}`);
+  }
   assert.ok(Object.isFrozen(on));
   assert.deepEqual(readTestHooks({ SF_TEST_HOOKS: 'on', SF_TEST_TASK_CHECK_DELAY_MS: '1.5', SF_TEST_MARKER_POLL_MS: '-1', SF_TEST_PROC_DIR: '' }), { ...off, socketCommands: true });
   assert.deepEqual(readTestHooks({ SF_TEST_HOOKS: 'on' }), { ...off, socketCommands: true });

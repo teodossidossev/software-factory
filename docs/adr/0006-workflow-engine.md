@@ -278,7 +278,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 - Turning Part 3 on for the factory follows the same rule: a successful canary and the user's yes (coordinator default).
 - Last-review triage and ready-to-test hand-over precede design-principle work.
 - Recorded CLI or dashboard rollback immediately routes new workspace claims to classic, while active jobs can finish on workflow or reset and restart on classic.
-- `sf smoke` exercises both engines after each factory landing, except an automatic landing with `auto_land_update` false: `sf smoke` runs inside the updater, so that landing gets its smoke at the next `sf update`. A health warning flags 24 hours without a passing classic job or smoke.
+- `sf smoke` exercises both engines after each installation of the factory, by hand or by the factory itself. A health warning flags 24 hours without a passing classic job or smoke.
 - Goals shows each Task’s engine and weekly measures by engine for weekly coordinator review.
 
 > Amendment 2026-12-13 (SF-411): Planning is part of the workflow. Workflow definitions describe the stages before `implement`, and the Workflow page draws them above it. The first release describes existing behaviour and its settings. Later releases let workspaces configure the planning stages (SF-412 to SF-414) and choose a planner session or a Jira issue as the plan source (SF-415).
@@ -359,6 +359,13 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **A change of `.github`.** It is tested on this machine, because it could change what the run on GitHub does and may do.
 > - **GitHub never stops a job.** Without a result, the tests run on this machine as they do without the line, and an event says why.
 > - **What stays on this machine.** The merge check, the e2e command, a Move's test, a run on the classic engine, and a test step with hooks.
+
+> Amendment 2026-12-25: The factory installs what it has landed (SF-557, coordinator default).
+>
+> - **A landing ends with its archive.** The installation is no step of the landing any more. The next landing waits for an installation only while one really runs.
+> - **When it installs.** At once when no job is at work, else from an hour after the oldest landing that is not installed. Then it waits until no job prepares its merge request, or, within five minutes after a landing, until every such job still has its whole test before it, because a landing makes the other runs stale. It never starts while the run queue is held, while other work of `sf serve` runs that a restart would cut off, or less than ten minutes after a planner's last activity. The planner's minutes have no upper limit.
+> - **One update at a time.** `sf update` holds a lock from its first look to the end of its smoke, by hand too. Its fetch and its pull end after five minutes each.
+> - **What it does differently from `sf update` by hand.** It runs only while `sf serve` is the active service. It pauses no job in MR preparation whose whole test is on record or that runs on the classic engine or in another workspace, because its commit may be next. A failed smoke runs once more. A failure holds the run queue and notifies the user, and the released queue is the way to go on.
 
 ## Consequences
 

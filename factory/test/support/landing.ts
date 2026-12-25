@@ -12,7 +12,7 @@ import { loadConfig } from '../../src/config.js';
 import { Execution } from '../../src/execution.js';
 import { type AutoLand, landingId, type LandingRecord, readLanding } from '../../src/execution/auto-land.js';
 import type { Job, JobStore } from '../../src/jobs.js';
-import { landingUpdatesOff, loadRegistry, resolveWorkspace, saveRegistry } from '../../src/registry.js';
+import { resolveWorkspace, saveRegistry } from '../../src/registry.js';
 import { runnerLauncher } from '../../src/runner.js';
 import { writeTask } from '../../src/task-file.js';
 import type { TestsRecord } from '../../src/test-command.js';
@@ -53,10 +53,9 @@ export function open(site: Site, extra: Record<string, string> = {}): World {
   const execution = new Execution(loadConfig(own), (name) => resolveWorkspace(name, site.env.config), () => undefined, '', { launch: runnerLauncher({ ...own, ...extra }) });
   const notes: string[] = [];
   const land = execution.autoLand({
-    dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'merged' as const })), updating: () => false, queueHeld: async () => false, holdIfFree: async () => 'taken', releaseIfOwn: async () => false,
-    replaceHoldIfOwn: async () => 'taken', holdReason: async () => null, plannerActivity: async () => undefined, spawnUpdater: () => undefined, updaterAlive: () => true,
+    dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'merged' as const })), updating: () => false, queueHeld: async () => false,
     notify: (_workspace, _ticket, action, detail) => void notes.push(`${action}: ${detail}`), archiveTask: async () => undefined, log: (line: string) => void notes.push(line),
-    load: () => 0, parallelism: () => 1, updatesOff: async () => landingUpdatesOff(await loadRegistry(site.env.config)),
+    load: () => 0, parallelism: () => 1,
   });
   return { ...site, execution, jobs: execution.jobs, land, notes };
 }

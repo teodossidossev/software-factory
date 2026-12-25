@@ -41,8 +41,8 @@ JobStore.prototype.write = async function (job) {
 };
 const execution = new Execution(loadConfig(process.env), (name) => resolveWorkspace(name, process.env.SF_CONFIG_DIR), () => undefined, '', { launch: runnerLauncher(process.env) });
 ${approve !== undefined ? `await execution.approve('${WS}', '${T}', false, { commit: '${approve}' });` : `await execution.autoLand({
-  dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'merged' })), updating: () => false, queueHeld: async () => false, holdIfFree: async () => 'taken', releaseIfOwn: async () => false,
-  replaceHoldIfOwn: async () => 'taken', holdReason: async () => null, plannerActivity: async () => undefined, spawnUpdater: () => undefined, updaterAlive: () => true, notify: () => undefined, archiveTask: async () => undefined,
+  dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'merged' })), updating: () => false, queueHeld: async () => false,
+  notify: () => undefined, archiveTask: async () => undefined,
 }).pass();`}
 `;
 };
@@ -107,7 +107,7 @@ for (const [name, title, cut, retargeted] of [
       mergesIntoMain(w, ready.prepared_commit!);
       const later = await restarted(w);
       const record = await recordOf(w, landingOf(ready));
-      assert.deepEqual([record.status, record.result?.code], ['finished', retargeted ? 'landing_recovery_mismatch' : 'auto_land_update_off'], later.notes.join('\n'));
+      assert.deepEqual([record.status, record.result?.code], ['finished', retargeted ? 'landing_recovery_mismatch' : 'landed'], later.notes.join('\n'));
       assert.deepEqual(changes(w), retargeted ? [] : ['PUT']);
       assert.deepEqual(w.fake.mrs.map((mr) => [mr.number, mr.state]), [[1, retargeted ? 'open' : 'merged']]);
       if (retargeted) {
@@ -156,7 +156,7 @@ for (const [name, title, byHand, state, again, unrecorded] of [
         mergesIntoMain(w, ready.prepared_commit!);
         await later.land.pass();
         const record = await recordOf(w, landingOf(ready));
-        assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_update_off'], later.notes.join('\n'));
+        assert.deepEqual([record.status, record.result?.code], ['finished', 'landed'], later.notes.join('\n'));
         const { job, checkpoint } = await archivedJob(w, record);
         assert.deepEqual([job.workflow_superseded, checkpoint.superseded], [undefined, undefined]);
       } else {
@@ -200,7 +200,7 @@ for (const [name, title, again] of [
         mergesIntoMain(w, ready.prepared_commit!);
         await later.land.pass();
         const record = await recordOf(w, landingOf(ready));
-        assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_update_off'], later.notes.join('\n'));
+        assert.deepEqual([record.status, record.result?.code], ['finished', 'landed'], later.notes.join('\n'));
         const { job, checkpoint } = await archivedJob(w, record);
         assert.deepEqual([job.workflow_superseded, checkpoint.superseded, changes(w)], [undefined, undefined, ['PUT']]);
       } else {
@@ -262,7 +262,7 @@ for (const [name, title, cut, byHand] of [
       // The archive of the landed job ended the runner.
       await advice.ended;
       const record = await recordOf(w, landingOf(ready));
-      assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_update_off'], later.notes.join('\n'));
+      assert.deepEqual([record.status, record.result?.code], ['finished', 'landed'], later.notes.join('\n'));
       const { job, checkpoint } = await archivedJob(w, record);
       assert.deepEqual([job.workflow_superseded, checkpoint.superseded, changes(w), w.fake.mrs.map((mr) => [mr.number, mr.state])], [undefined, undefined, ['PUT'], [[1, 'merged']]]);
     });
@@ -332,7 +332,7 @@ const mergedOnHost = (w: World, base: string): void => void Object.assign(w.fake
 // The recovered landing as it ended: landed, its request the host's merged one; or refused, the job still pushed.
 async function assertEnd(w: World, ready: Job, landed: boolean, sent: string[], code = 'landing_recovery_mismatch'): Promise<void> {
   const record = await recordOf(w, landingOf(ready));
-  assert.deepEqual([record.status, record.result?.code, changes(w), w.fake.mrs.length], ['finished', landed ? 'auto_land_update_off' : code, sent, 1], w.notes.join('\n'));
+  assert.deepEqual([record.status, record.result?.code, changes(w), w.fake.mrs.length], ['finished', landed ? 'landed' : code, sent, 1], w.notes.join('\n'));
   if (landed) {
     const { job, events } = await archivedJob(w, record);
     assert.deepEqual([job.mr?.state, job.mr?.merge_commit, record.merge_commit], ['merged', 'a'.repeat(40), 'a'.repeat(40)]);
@@ -443,7 +443,7 @@ for (const [name, title, cut] of [
       mergedInBare(w, ready.prepared_commit!);
       const later = await restarted(w);
       const record = await recordOf(w, landingOf(ready));
-      assert.deepEqual([record.status, record.result?.code], ['finished', 'auto_land_update_off'], later.notes.join('\n'));
+      assert.deepEqual([record.status, record.result?.code], ['finished', 'landed'], later.notes.join('\n'));
       const { job, checkpoint, events } = await archivedJob(w, record);
       assert.deepEqual([job.workflow_superseded, checkpoint.superseded, job.mr?.state, job.mr?.merge_commit], [undefined, undefined, 'merged', w.fake.mrs[0]!.merge_commit]);
       assert.equal(events.filter((event) => event.type === 'merged_on_target').length, 1);

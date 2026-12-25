@@ -286,7 +286,7 @@ export class RunQueue {
     this.#resetTimer = undefined;
   }
 
-  // A change of the queue, then a pass (pass false: none) and onQueueChanged (it never throws: sf serve's wake of the plan revision); changeHold: the automatic landing's compare-and-change of the hold (src/execution/auto-land-holds.ts).
+  // A change of the queue, then a pass (pass false: none) and onQueueChanged (it never throws: sf serve's wake of the plan revision); changeHold: a compare-and-change of the hold in one step (src/commands.ts queueHoldFree, src/auto-land-serve.ts releaseOldHold).
   changeHold<T>(step: (hold: { held: boolean; hold_reason: string | null }) => T, pass = true): Promise<T> { return this.#change(step, pass); }
   #change<T>(work: (queue: QueueFile) => Promise<T> | T, pass = true): Promise<T> {
     const result = this.#serial(async () => {

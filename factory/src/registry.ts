@@ -35,8 +35,8 @@
 // serve lands the workspace's ready jobs by itself; only the workspace software-factory without
 // product may set it (autoLandEligible), by editing the file or with the dashboard's Edit of the
 // workspace, which saves handoff "off" with it; absent: false) and an optional `auto_land_update`
-// (src/execution/auto-land.ts: false lands without the sf update after each landing, read only while
-// auto_land is on; the same workspace alone may set it, true or false, by editing the file; absent: true).
+// (src/auto-update.ts: whether sf serve installs by itself what it has landed, read only while auto_land
+// is on; the same workspace alone may set it, true or false, by editing the file; absent: true).
 // The registry's optional top-level `worklog` sets the daily worklog (worklogSettings; absent or
 // off: no runs).
 import { mkdir, readFile, realpath } from 'node:fs/promises';
@@ -261,11 +261,11 @@ export function autoLandEligible(name: string, entry: { product?: boolean | unde
   return name === AUTO_LAND_WORKSPACE && entry.product !== true;
 }
 
-// Whether the automatic landings of a registry go on without updating the install: the landing
-// workspace has auto_land on and auto_land_update false.
-export function landingUpdatesOff(registry: Registry): boolean {
+// Whether sf serve installs by itself what it has landed (src/auto-update.ts): off with auto_land_update
+// false, on with true or without it; undefined: the landing workspace does not land by itself (auto_land).
+export function landingUpdates(registry: Registry): 'on' | 'off' | undefined {
   const entry = Object.hasOwn(registry.workspaces, AUTO_LAND_WORKSPACE) ? registry.workspaces[AUTO_LAND_WORKSPACE] : undefined;
-  return entry?.auto_land === true && entry.auto_land_update === false;
+  return entry?.auto_land !== true ? undefined : entry.auto_land_update === false ? 'off' : 'on';
 }
 
 export type Registry = z.infer<typeof registrySchema>;
@@ -498,7 +498,7 @@ export interface Workspace {
   planRevision?: PlanRevisionSettings;
   // "auto_land": true in workspaces.json (only software-factory without product, registrySchema); absent otherwise.
   autoLand?: boolean;
-  // The workspace's auto_land_update as set: false lands without the update after each landing; absent as true.
+  // The workspace's auto_land_update as set: false, sf serve does not install by itself what it has landed; absent as true.
   autoLandUpdate?: boolean;
 }
 

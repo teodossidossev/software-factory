@@ -389,7 +389,7 @@ const LANDING_DELIVERY: DeliveryView = {
     LANDING_STEP('Tests passed', 'done'), LANDING_STEP('The merge request text is written', 'done'),
     LANDING_STEP('Rebase on main', 'current', `main moved on while the job ran. The rebase stopped with conflicts in ${LANDING_CONFLICTS.length} files; the agent resolves them in the stream.`),
     LANDING_STEP('Push the branch and open the merge request', 'waiting'), LANDING_STEP('Merge when the checks pass', 'waiting'),
-    LANDING_STEP('Archive the job and its Task', 'waiting'), LANDING_STEP('Update the factory', 'waiting', 'Pull, build, restart and the smoke test.'),
+    LANDING_STEP('Archive the job and its Task', 'waiting'),
   ],
 };
 // The landed and archived earlier run of the landing job's ticket: merged, archived and the install updated.

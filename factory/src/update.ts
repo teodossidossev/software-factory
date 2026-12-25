@@ -10,26 +10,30 @@
 // skips (the run queue's pass, the automatic Task checks, the hand-over after config_locked); the
 // skipped automatic checks are recorded in update-skipped-checks.json for the catch-up. Every path
 // that resumes the recorded jobs reads the list, removes the marker, then resumes them.
+// One update runs at a time: it holds <state dir>/update.lock from before its first look to its end,
+// the smoke included, so only the lock's holder writes a marker where there is none (updateOwner: who it is).
+// sf update --auto (auto) is the update sf serve starts by itself (src/auto-update.ts): only with sf serve as
+// the active service, no pause to a job that may be at its commit (testAhead), a failed smoke run once more.
 // This module holds the marker's reading and writing, the gates' helpers, what sf serve does with
 // the marker (at start and on a poll), and the update itself (runUpdate), with its seams (the
 // server, npm, the service and the smoke) injected so that the tests use fakes.
-import { spawn } from 'node:child_process';
-import { closeSync, constants, existsSync, openSync } from 'node:fs';
-import { appendFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
 import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
-import { runGit } from './git.js';
+import { GIT_KILL_AFTER_MS, type GitResult, runGit } from './git.js';
 import type { IpcResponse } from './ipc.js';
 import { type Job, type JobState, JobStore, now, PAUSABLE_STATES, statesWith, TERMINAL_STATES } from './jobs.js';
-import { liveOwner, ownerAlive, startTime } from './pid-lock.js';
+import { liveOwner, ownerAlive, startTime, tryLock } from './pid-lock.js';
+import { AUTO_LAND_WORKSPACE, loadRegistry } from './registry.js';
+import { descendants } from './run-tests.js';
 import { lockPath } from './runner.js';
 import { JOURNAL_HINT, SERVICE_NAME } from './service.js';
-import { LANDING_ID, landingPath, readLanding, writeLanding } from './execution/auto-land.js';
-import { claimUpdaterStart } from './execution/auto-land-start.js';
 
 export const UPDATE_MARKER_FILE = 'updating';
+export const UPDATE_LOCK_FILE = 'update.lock';
 export const SKIPPED_CHECKS_FILE = 'update-skipped-checks.json';
 export const UPDATE_LOG_FILE = 'update.log';
 
@@ -39,10 +43,10 @@ export type UpdatePhase = (typeof UPDATE_PHASES)[number];
 // The drain's steps 2-5 share one timeout; the new sf serve has this long to answer.
 export const DRAIN_TIMEOUT_MS = 10 * 60_000;
 export const SERVE_START_TIMEOUT_MS = 60_000;
+const GIT_NETWORK_TIMEOUT_MS = 5 * 60_000; // the limit of the update's fetch and of its pull
 // How often sf serve looks at the marker while it runs.
 export const MARKER_POLL_MS = 5_000;
-// How long sf update waits for a running sf serve to take over the marker of an update that died
-// while it drained.
+// How long sf update waits for a running sf serve to take over the marker of an update that died while it drained.
 const TAKEOVER_WAIT_MS = 3 * MARKER_POLL_MS;
 
 export interface JobRef {
@@ -159,31 +163,61 @@ const INTERRUPTED_HINT = 'check the install, then sf update --abandon';
 // rollback_failed.
 const interrupted = (marker: UpdateMarker): boolean => marker.phase === 'rollback_failed' || (marker.phase === 'building' && !updaterAlive(marker));
 
-// sf status: the marker, its phase, and the guidance when the update was interrupted.
-export async function markerLines(stateDir: string): Promise<string[]> {
+// The marker, and what a person must do about it: the line of sf status and of the notification
+// (src/auto-update.ts) for a marker that waits for a person: interrupted, restart_pending with its
+// updater dead, or one that cannot be read (invalid, or its read failed). help undefined: nobody has to act.
+export async function markerHelp(stateDir: string): Promise<{ marker: UpdateMarker | undefined; help: string | undefined }> {
   let marker: UpdateMarker | undefined;
   try {
     marker = await readMarker(stateDir);
-  } catch (error) {
-    if (error instanceof FactoryError && error.code === 'update_marker_invalid') {
-      return [`update: the updating marker cannot be read; ${INTERRUPTED_HINT}`];
-    }
-    throw error;
+  } catch { // invalid or unreadable: the line says so
+    return { marker: undefined, help: `update: the updating marker cannot be read; ${INTERRUPTED_HINT}` };
   }
+  if (marker !== undefined && interrupted(marker)) {
+    return { marker, help: `update interrupted (${marker.phase}): the install started from ${marker.start_commit}; ${INTERRUPTED_HINT}` };
+  }
+  if (marker?.phase === 'restart_pending' && !updaterAlive(marker)) {
+    return { marker, help: `update built: restart sf serve (systemctl --user restart ${SERVICE_NAME}, or by hand); it resumes the paused jobs` };
+  }
+  return { marker, help: undefined };
+}
+
+// sf status: the marker, its phase, and the guidance when the update waits for a person.
+export async function markerLines(stateDir: string): Promise<string[]> {
+  const { marker, help } = await markerHelp(stateDir);
   if (marker === undefined) {
-    return [];
+    return help === undefined ? [] : [help];
   }
-  const alive = updaterAlive(marker);
   const paused = marker.paused.length === 0 ? 'none' : marker.paused.map(refText).join(', ');
-  const lines = [`update: ${marker.phase} (sf update pid ${marker.pid}, ${alive ? 'running' : 'ended'}; from ${marker.start_commit.slice(0, 12)}; paused by it: ${paused})`];
-  if (interrupted(marker)) {
-    lines.push(`update interrupted (${marker.phase}): the install started from ${marker.start_commit}; ${INTERRUPTED_HINT}`);
-  } else if (marker.phase === 'restart_pending' && !alive) {
-    lines.push(`update built: restart sf serve (systemctl --user restart ${SERVICE_NAME}, or by hand); it resumes the paused jobs`);
-  } else {
-    lines.push('while it runs, sf serve refuses the commands that change something (update_in_progress)');
+  return [
+    `update: ${marker.phase} (sf update pid ${marker.pid}, ${updaterAlive(marker) ? 'running' : 'ended'}; from ${marker.start_commit.slice(0, 12)}; paused by it: ${paused})`,
+    help ?? 'while it runs, sf serve refuses the commands that change something (update_in_progress)',
+  ];
+}
+
+// The pid of the sf update that runs now, its smoke included (the live holder of update.lock);
+// undefined when none runs, a lock whose process has ended included.
+export function updateOwner(stateDir: string): Promise<number | undefined> {
+  return liveOwner(join(stateDir, UPDATE_LOCK_FILE));
+}
+
+// Whether a job in MR preparation still has its whole test before it, so that a pause costs a test run at most: a job
+// of the factory's own workspace with a test_command, on the workflow engine, whose test record of the current iteration
+// is neither passed nor accepted_failing. A registry or a record that cannot be read, or does not say its outcome: false.
+export async function testAhead(jobs: Pick<JobStore, 'readTests'>, job: Job): Promise<boolean> {
+  if (job.workspace !== AUTO_LAND_WORKSPACE || job.engine !== 'workflow' || job.workflow_superseded !== undefined) {
+    return false;
   }
-  return lines;
+  try {
+    const { workspaces } = await loadRegistry();
+    if (!Object.hasOwn(workspaces, job.workspace) || workspaces[job.workspace]!.test_command === undefined) {
+      return false;
+    }
+    const record = await jobs.readTests(job.workspace, job.ticket, job.iteration);
+    return record === undefined || record.outcome === 'failed' || record.outcome === 'unavailable';
+  } catch { // what is on record is not known: the commit may be next
+    return false;
+  }
 }
 
 // What sf serve does with the marker at its start. resume: the recorded jobs to resume once it
@@ -340,6 +374,7 @@ export interface UpdateServer {
 export interface UpdateService {
   installed(): Promise<boolean>;
   active(): Promise<boolean>;
+  ownsServe(): Promise<boolean>; // whether the sf serve that answers is the installed, active service's own process
   restart(): Promise<void>;
   start(): Promise<void>;
 }
@@ -367,9 +402,9 @@ export interface UpdateOptions {
   drainTimeoutMs?: number;
   serveStartMs?: number;
   pollMs?: number;
-  // Told each step's exit code as it ends (null: it did not run to an end): the build's steps by
-  // their command, restart and smoke (the automatic landing's updater records them). onRestartAsked: before it asks for a restart by hand.
-  onStep?: (name: string, code: number | null) => void | Promise<void>; onRestartAsked?: () => Promise<void>;
+  gitTimeoutMs?: number; // the limit of the fetch and of the pull (GIT_NETWORK_TIMEOUT_MS)
+  descendants?: (pid: number) => number[]; // the processes below one (src/run-tests.ts: none without /proc)
+  auto?: true; // sf update --auto (see the top of this file); absent: by hand
 }
 
 // The job states the drain asks a Pause of; one refused (a delivery step, a classic MR preparation) is asked again at the next look.
@@ -393,9 +428,11 @@ class DrainTimeout extends Error {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+// The refusal of --auto without sf serve as the active service.
+const notActive = (): FactoryError => new FactoryError('service_not_active', 'service_not_active: sf serve does not run as the active service, so the factory does not update itself. Nothing was changed.');
+const notStarted = (why: string): FactoryError => new FactoryError('serve_not_started', `serve_not_started: ${why}. The smoke was skipped and the marker stays (restart_pending): the first sf serve that starts resumes the paused jobs. See ${JOURNAL_HINT}.`);
 
-// One update run (see the top of this file); returns the exit code. A refusal throws its
-// FactoryError, its code in its message.
+// One update run (see the top of this file): its exit code. A refusal throws its FactoryError, its code in its message.
 export async function runUpdate(options: UpdateOptions): Promise<number> {
   return new Updater(options).run();
 }
@@ -421,12 +458,51 @@ class Updater {
     return { code: result.code, out: result.stdout.toString('utf8').trim(), err: result.stderr.trim() };
   }
 
+  // A Git command that uses the network. One that reaches its limit has failed (code null), whatever its exit code. runGit's timeout ends Git
+  // itself; what Git started (a pull's fetch, its ssh) and would hold its pipes open is looked up and ended too, and a process that was not
+  // found (no /proc, or it left Git) is waited for no longer than twice GIT_KILL_AFTER_MS. Git stays in this process's session: by hand, ssh
+  // can still ask in the terminal and Ctrl-C reaches Git.
+  async #gitNetwork(args: string[]): Promise<GitResult> {
+    const [limit, below] = [this.#o.gitTimeoutMs ?? GIT_NETWORK_TIMEOUT_MS, this.#o.descendants ?? descendants];
+    const [before, started] = [new Set(below(process.pid)), new Set<number>()];
+    let late = false;
+    const end = (name: NodeJS.Signals): void => {
+      late = true;
+      below(process.pid).filter((pid) => !before.has(pid)).forEach((pid) => started.add(pid));
+      started.forEach((pid) => { try { process.kill(pid, name); } catch { /* it has ended already */ } });
+    };
+    const timers: NodeJS.Timeout[] = [];
+    const givenUp = new Promise<GitResult>((resolve) => {
+      // Set before runGit's timer of the same length: the lookup finds what Git started only while Git lives.
+      timers.push(setTimeout(() => end('SIGTERM'), limit), setTimeout(() => end('SIGKILL'), limit + GIT_KILL_AFTER_MS));
+      timers.push(setTimeout(() => resolve({ code: null, stdout: Buffer.alloc(0), stderr: '', truncated: false }), limit + 2 * GIT_KILL_AFTER_MS));
+    });
+    const result = await Promise.race([runGit(this.#o.install, args, undefined, limit), givenUp]).finally(() => timers.forEach((timer) => clearTimeout(timer)));
+    return late ? { ...result, code: null, stderr: `${result.stderr}it did not end within ${Math.round(limit / 1000)} s and was stopped` } : result;
+  }
+
   async run(): Promise<number> {
     if (this.#o.mode === 'abandon') {
       return this.#abandon();
     }
     if (this.#o.mode === 'check') {
       return this.#check();
+    }
+    const lock = await tryLock(join(this.#o.stateDir, UPDATE_LOCK_FILE));
+    if ('owner' in lock) {
+      throw new FactoryError(UPDATE_IN_PROGRESS, `update_in_progress: another sf update (pid ${lock.owner}) runs; wait for it to end.`);
+    }
+    try {
+      return await this.#update();
+    } finally {
+      await lock.held.release();
+    }
+  }
+
+  // The update, under update.lock.
+  async #update(): Promise<number> {
+    if (this.#o.auto === true && !(await this.#o.service.ownsServe())) {
+      throw notActive();
     }
     // The refusals, before any job is touched or anything written.
     await this.#refuseMarker();
@@ -436,7 +512,10 @@ class Updater {
       return 0;
     }
     this.#print(`Updating the install ${this.#o.install} from ${start.head.slice(0, 12)}: ${start.behind} commit(s) behind origin/main (newest: ${start.subject}).`);
-    if (!(await this.#o.server.answers())) {
+    if (!(await (this.#o.auto === true ? this.#o.service.ownsServe() : this.#o.server.answers()))) {
+      if (this.#o.auto === true) {
+        throw notActive(); // it stopped during the fetch: the way without a running sf serve is by hand only
+      }
       return this.#direct(start.head);
     }
     return this.#withServer(start.head);
@@ -495,9 +574,9 @@ class Updater {
 
   async #look(): Promise<{ head: string; behind: number; subject: string; problems: FactoryError[] }> {
     const install = this.#o.install;
-    const fetched = await this.#git(['fetch', '--quiet', 'origin', 'main']);
+    const fetched = await this.#gitNetwork(['fetch', '--quiet', 'origin', 'main']);
     if (fetched.code !== 0) {
-      throw new FactoryError('fetch_failed', `fetch_failed: git fetch origin main failed in the install: ${fetched.err.slice(0, 500)}`);
+      throw new FactoryError('fetch_failed', `fetch_failed: git fetch origin main failed in the install: ${fetched.stderr.trim().slice(0, 500)}`);
     }
     const head = (await this.#git(['rev-parse', 'HEAD'])).out;
     const remote = (await this.#git(['rev-parse', 'origin/main'])).out;
@@ -644,7 +723,6 @@ class Updater {
       return this.#afterRestart();
     }
     await removeMarker(this.#o.stateDir);
-    await this.#o.onRestartAsked?.(); // as in #restart: the boundary persisted before the ask
     this.#print('The install is updated. Start sf serve (the service is not installed: sf service install, or sf serve by hand).');
     return 0;
   }
@@ -714,8 +792,9 @@ class Updater {
     for (;;) {
       // 3-4. Every job idle, pausing any that is pausable.
       await this.#until(deadline, async () => {
-        for (const job of await this.#jobs.list()) {
-          if (PAUSABLE.includes(job.state)) {
+        for (const listed of await this.#jobs.list()) {
+          const job = await this.#toPause(listed);
+          if (job !== undefined) {
             await this.#pause(job);
           }
         }
@@ -747,9 +826,20 @@ class Updater {
     }
   }
 
-  // One pause, recorded in the marker before it is sent; the job read again after it.
-  async #pause(job: Job): Promise<void> {
-    const ref = { workspace: job.workspace, ticket: job.ticket };
+  // The job when a pause goes to it now. With auto it is read again, as the pauses go out one after the other and each is recorded first:
+  // one in preparing_mr gets none unless its whole test is still ahead (testAhead); it is waited for like any job that is not idle.
+  async #toPause(listed: Job): Promise<Job | undefined> {
+    const job = this.#o.auto === true ? await this.#jobs.read(listed.workspace, listed.ticket) : listed;
+    if (job === undefined || !PAUSABLE.includes(job.state)) {
+      return undefined;
+    }
+    return this.#o.auto === true && job.state === 'preparing_mr' && !(await testAhead(this.#jobs, job)) ? undefined : job;
+  }
+
+  // One pause, recorded in the marker before it is sent; the job read again after it. With auto the record goes
+  // again, and nothing is sent, when the job must not be paused any more once it is written (#toPause).
+  async #pause(listed: Job): Promise<void> {
+    const ref = { workspace: listed.workspace, ticket: listed.ticket };
     const drop = async (): Promise<void> => {
       this.#marker = { ...this.#marker!, paused: this.#marker!.paused.filter((other) => !sameRef(other, ref)) };
       await this.#writeMarker();
@@ -757,6 +847,10 @@ class Updater {
     if (!this.#marker!.paused.some((other) => sameRef(other, ref))) {
       this.#marker = { ...this.#marker!, paused: [...this.#marker!.paused, ref] };
       await this.#writeMarker();
+    }
+    const job = await this.#toPause(listed);
+    if (job === undefined) {
+      return drop();
     }
     const response = await this.#o.server.request('pause', [job.workspace, job.ticket]).catch((error: unknown): IpcResponse => ({
       ok: false, error: { code: 'pause_failed', message: error instanceof Error ? error.message : String(error) },
@@ -799,7 +893,6 @@ class Updater {
     const result = await work().catch((error: unknown): CommandResult => ({ code: null, output: error instanceof Error ? error.message : String(error) }));
     await this.#log(result.output);
     await this.#log(`[${name}: exit ${result.code ?? 'none'}]`);
-    await this.#o.onStep?.(name, result.code);
     if (result.code !== 0) {
       this.#print(`${name} failed`);
       return false;
@@ -808,8 +901,8 @@ class Updater {
     return true;
   }
 
-  async #gitStep(args: string[]): Promise<CommandResult> {
-    const result = await runGit(this.#o.install, args);
+  async #gitStep(git: Promise<GitResult>): Promise<CommandResult> {
+    const result = await git;
     return { code: result.code, output: `${result.stdout.toString('utf8')}${result.stderr}` };
   }
 
@@ -822,7 +915,7 @@ class Updater {
     const pkg = join(this.#o.install, this.#o.packageDir);
     const lockFile = `${this.#o.packageDir === '' ? '' : `${this.#o.packageDir}/`}package-lock.json`;
     let lockChanged = false;
-    let ok = await this.#step('git pull --ff-only origin main', () => this.#gitStep(['pull', '--ff-only', '--quiet', 'origin', 'main']));
+    let ok = await this.#step('git pull --ff-only origin main', () => this.#gitStep(this.#gitNetwork(['pull', '--ff-only', '--quiet', 'origin', 'main'])));
     if (ok) {
       lockChanged = (await runGit(this.#o.install, ['diff', '--quiet', start, 'HEAD', '--', lockFile])).code !== 0;
       const rest: Array<[string, string[]]> = [...(lockChanged ? [['npm ci', ['ci']] as [string, string[]]] : []), ['npm run build', ['run', 'build']], ['npm run typecheck', ['run', 'typecheck']]];
@@ -841,7 +934,7 @@ class Updater {
     const tail = await this.#logTail();
     this.#print(`The update failed; rolling back to ${start.slice(0, 12)}.`);
     // The tree was clean (checked before the drain), so the reset loses nothing.
-    const back = await this.#step(`git reset --hard ${start.slice(0, 12)}`, () => this.#gitStep(['reset', '--hard', '--quiet', start]))
+    const back = await this.#step(`git reset --hard ${start.slice(0, 12)}`, () => this.#gitStep(runGit(this.#o.install, ['reset', '--hard', '--quiet', start])))
       && (!lockChanged || (await this.#step('npm ci', () => this.#o.npm(['ci'], pkg))))
       && (await this.#step('npm run build', () => this.#o.npm(['run', 'build'], pkg)));
     if (!back) {
@@ -853,26 +946,29 @@ class Updater {
     }
     this.#print(`Rolled back to ${start.slice(0, 12)} and rebuilt; resuming the jobs the update paused on the old code.`);
     await this.#handBack();
-    throw new FactoryError('update_failed', `update_failed: a step of the update failed; the install is back at ${start.slice(0, 12)}. See update.log in the state directory; its last lines:\n${tail}`);
+    throw new FactoryError('update_failed', `update_failed: a step of the update failed; the install is back at ${start.slice(0, 12)}. See update.log in the state directory.\nIts last lines:\n${tail}`);
   }
 
   // After a good build with a running sf serve: the restart.
   async #restart(): Promise<number> {
     await this.#setPhase('restart_pending');
     const service = this.#o.service;
-    if (await service.installed()) {
-      if (await service.active()) {
-        this.#print(`Restarting the service: systemctl --user restart ${SERVICE_NAME}`);
-        await this.#serviceStep(() => service.restart());
-        return this.#afterRestart();
-      }
-      if (!(await this.#o.server.answers())) {
-        this.#print(`Starting the service: systemctl --user start ${SERVICE_NAME}`);
-        await this.#serviceStep(() => service.start());
-        return this.#afterRestart();
-      }
+    const auto = this.#o.auto === true;
+    // With auto only the active service's own sf serve is restarted. One that was stopped during the build stays stopped, and beside another
+    // sf serve nothing is restarted: its answer would pass for the new one's (#afterRestart). Exit code 0 would say that nothing was due.
+    if (auto && !(await service.ownsServe())) {
+      throw notStarted('sf serve does not run as the active service any more, so it was not restarted');
     }
-    await this.#o.onRestartAsked?.(); // the boundary a restart by hand is told by, persisted before the ask (smokeAfterRestart)
+    if (auto || ((await service.installed()) && (await service.active()))) {
+      this.#print(`Restarting the service: systemctl --user restart ${SERVICE_NAME}`);
+      await this.#serviceStep(() => service.restart());
+      return this.#afterRestart();
+    }
+    if ((await service.installed()) && !(await this.#o.server.answers())) {
+      this.#print(`Starting the service: systemctl --user start ${SERVICE_NAME}`);
+      await this.#serviceStep(() => service.start());
+      return this.#afterRestart();
+    }
     this.#print('The install is built. Restart sf serve now (it was started by hand): the new one finishes the update and resumes the jobs the update paused. Until then sf serve refuses changes.');
     return 0;
   }
@@ -881,13 +977,8 @@ class Updater {
   async #serviceStep(step: () => Promise<void>): Promise<void> {
     try {
       await step();
-      await this.#o.onStep?.('restart', 0);
     } catch (error) {
-      await this.#o.onStep?.('restart', null);
-      throw new FactoryError(
-        'serve_not_started',
-        `serve_not_started: ${error instanceof Error ? error.message : String(error)}. The smoke was skipped and the marker stays (restart_pending): the first sf serve that starts resumes the paused jobs. See ${JOURNAL_HINT}.`,
-      );
+      throw notStarted(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -896,10 +987,7 @@ class Updater {
     const deadline = Date.now() + (this.#o.serveStartMs ?? SERVE_START_TIMEOUT_MS);
     while (!(await this.#o.server.answers())) {
       if (Date.now() >= deadline) {
-        throw new FactoryError(
-          'serve_not_started',
-          `serve_not_started: the new sf serve did not answer within ${Math.round((this.#o.serveStartMs ?? SERVE_START_TIMEOUT_MS) / 1000)} s; the smoke was skipped and the marker stays (restart_pending): the first sf serve that starts resumes the paused jobs. See ${JOURNAL_HINT}.`,
-        );
+        throw new FactoryError('serve_not_started', `serve_not_started: the new sf serve did not answer within ${Math.round((this.#o.serveStartMs ?? SERVE_START_TIMEOUT_MS) / 1000)} s; the smoke was skipped and the marker stays (restart_pending): the first sf serve that starts resumes the paused jobs. See ${JOURNAL_HINT}.`);
       }
       await sleep(this.#poll);
     }
@@ -908,110 +996,21 @@ class Updater {
       this.#print('smoke: skipped (--no-smoke)');
       return 0;
     }
-    const passed = await this.#o.runSmoke();
-    await this.#o.onStep?.('smoke', passed ? 0 : 1);
-    this.#print(`smoke: ${passed ? 'PASS' : 'FAIL (nothing is rolled back)'}`);
-    return passed ? 0 : 1;
+    const smoke = async (): Promise<boolean> => {
+      const passed = await this.#o.runSmoke();
+      this.#print(`smoke: ${passed ? 'PASS' : 'FAIL (nothing is rolled back)'}`);
+      return passed;
+    };
+    if (await smoke()) {
+      return 0;
+    }
+    if (this.#o.auto !== true) {
+      return 1;
+    }
+    this.#print('The smoke runs once more.');
+    if (await smoke()) {
+      return 0;
+    }
+    throw new FactoryError('smoke_failed', 'smoke_failed: the smoke test of the updated install failed twice; nothing was rolled back.');
   }
-}
-
-// sf update --landing <id>: the automatic landing's updater (src/execution/auto-land.ts), started
-// detached by sf serve after the landed job was archived (the service's KillMode=process keeps it
-// through the restart). Its record goes from archiving (or planner_wait) to updating with this
-// process's pid and start before any gate; then runUpdate as sf update runs it (the cross-workspace
-// drain, pull, npm ci when the lockfile changed, build, typecheck, restart, the installed smoke and
-// the rollback), each step's exit code and the outcome written into the record as they come:
-// updated (restarted, the installed smoke passed), up_to_date (nothing to pull), restart_pending (built,
-// the restart left to the user: the landing stays updating, the queue held, until a restarted sf serve's
-// smoke passed, smokeAfterRestart), smoke_failed, or the refusal's code (update_failed, drain_timeout,
-// ...). sf serve holds the run queue on a failed build or rollback, a failed smoke, a restart not come
-// back, and an updater that ended without an outcome (auto-land.ts HOLD_CODES). Returns runUpdate's exit
-// code; a refusal is recorded and thrown.
-export async function runLandingUpdate(options: UpdateOptions, landingId: string, updater: { pid: number; start: string } = { pid: process.pid, start: startTime(process.pid) ?? '' }): Promise<number> {
-  const { stateDir } = options;
-  const record = LANDING_ID.test(landingId) ? await readLanding(stateDir, landingId) : undefined;
-  if (record === undefined) {
-    throw new FactoryError('landing_not_found', 'There is no landing record of that id.');
-  }
-  if ((record.status !== 'archiving' && record.status !== 'planner_wait') || record.archive_dir === null) {
-    throw new FactoryError('landing_not_updatable', `The landing is ${record.status}; only an archived landing is updated.`);
-  }
-  await claimUpdaterStart(landingPath(stateDir, landingId), updater); // exclusive of the pass's "did not start" (auto-land-start.ts)
-  await writeLanding(stateDir, landingId, { ...record, status: 'updating', updater, update_started_at: record.update_started_at ?? now() });
-  let steps = 0;
-  let smoke: number | null | undefined;
-  const onStep = async (name: string, code: number | null): Promise<void> => {
-    steps += 1;
-    smoke = name === 'smoke' ? code : smoke;
-    await recordUpdate(stateDir, landingId, { step: { name, code } });
-    await options.onStep?.(name, code);
-  };
-  let code: number;
-  try {
-    code = await runUpdate({ ...options, mode: 'update', onStep, onRestartAsked: () => recordUpdate(stateDir, landingId, { restartAskedAt: now() }) });
-  } catch (error) {
-    const reason = (error instanceof Error ? error.message : String(error)).split('\n')[0]!.slice(0, 500);
-    await recordUpdate(stateDir, landingId, { result: { code: error instanceof FactoryError ? error.code : 'update_failed', reason } });
-    throw error;
-  }
-  // Updated only once the restarted sf serve answered and the installed smoke passed; a build left for a restart by hand (sf serve
-  // started by hand, or no service) is restart_pending: neither the restart nor the smoke happened, so the run queue is held.
-  const result = smoke !== undefined && smoke !== 0 ? { code: 'smoke_failed', reason: 'The smoke of the updated install failed (nothing was rolled back).' }
-    : code !== 0 ? { code: 'update_failed', reason: `sf update ended with exit code ${code}.` }
-      : steps === 0 ? { code: 'up_to_date', reason: 'The install was up to date.' }
-        : smoke === 0 ? { code: 'updated', reason: 'The install is updated, sf serve restarted and its smoke passed.' }
-          : { code: 'restart_pending', reason: 'The install is built but sf serve was not restarted by the update (started by hand, or no service): restart it; the installed smoke has not run.' };
-  await recordUpdate(stateDir, landingId, { result });
-  return code;
-}
-
-// A landing update left at restart_pending: once an sf serve started (startedAt, ms) after the updater asked for the restart (restart_asked_at,
-// written before the ask; none: the record's last write), the installed smoke runs and its step and outcome (updated, smoke_failed) are
-// recorded; 'waiting' while the build's sf serve still runs. A smoke cut off by a restart leaves restart_pending: the next sf serve runs it.
-export async function smokeAfterRestart(stateDir: string, id: string, startedAt: number, runSmoke: () => Promise<boolean>): Promise<'waiting' | 'updated' | 'smoke_failed'> {
-  const asked = (await readLanding(stateDir, id).catch(() => undefined))?.restart_asked_at;
-  if (startedAt <= (asked !== undefined ? Date.parse(asked) : await lstat(landingPath(stateDir, id)).then((found) => found.mtimeMs, () => Number.POSITIVE_INFINITY))) {
-    return 'waiting';
-  }
-  const passed = await runSmoke();
-  await recordUpdate(stateDir, id, {
-    step: { name: 'smoke', code: passed ? 0 : 1 },
-    result: passed ? { code: 'updated', reason: 'sf serve was restarted by hand and the installed smoke passed.' } : { code: 'smoke_failed', reason: 'The installed smoke failed after sf serve was restarted by hand.' },
-  });
-  return passed ? 'updated' : 'smoke_failed';
-}
-
-// A step's exit code or the outcome written into an updating landing record (atomically, a new record).
-async function recordUpdate(stateDir: string, id: string, change: { step?: { name: string; code: number | null }; result?: { code: string; reason: string }; restartAskedAt?: string }): Promise<void> {
-  const record = await readLanding(stateDir, id);
-  if (record?.status === 'updating') {
-    const steps = change.step !== undefined ? { steps: { ...record.steps, [change.step.name]: change.step.code } } : {};
-    const asked = change.restartAskedAt !== undefined ? { restart_asked_at: change.restartAskedAt } : {};
-    await writeLanding(stateDir, id, { ...record, ...steps, ...asked, ...(change.result !== undefined ? { result: change.result } : {}) });
-  }
-}
-
-// sf serve's start of the updater: sf update --landing <id> (cli: the sf entry point), detached in a
-// process group of its own, its output appended to update-landing.log in the state directory (never through a link).
-export function spawnLandingUpdater(stateDir: string, id: string, cli: string): void {
-  const out = openSync(join(stateDir, 'update-landing.log'), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-  try {
-    const child = spawn(process.execPath, [cli, 'update', '--landing', id], { detached: true, stdio: ['ignore', out, out] });
-    child.on('error', (error) => console.error(`the automatic landing's updater could not start: ${error.message}`));
-    child.unref();
-  } finally {
-    closeSync(out);
-  }
-}
-
-// The default npm: npm with stdout and stderr together.
-export function runCommand(file: string, args: string[], cwd: string): Promise<CommandResult> {
-  return new Promise((resolve) => {
-    const child = spawn(file, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
-    let output = '';
-    child.stdout.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')));
-    child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString('utf8')));
-    child.once('error', (error) => resolve({ code: null, output: `${output}${error.message}` }));
-    child.once('close', (code) => resolve({ code, output }));
-  });
 }

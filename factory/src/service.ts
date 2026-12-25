@@ -267,17 +267,23 @@ class Service {
     return shown.code === 0 && Number.isInteger(pid) && pid > 0 ? pid : undefined;
   }
 
-  // While an sf serve answers, install goes on only when it is the service's own (its pid from
-  // ping is the service's MainPID) and nothing runs inside it that a restart would cut off.
-  // Every doubt about the pid is a hand-started sf serve. Returns that pid, or undefined when no
-  // sf serve answers.
+  // The pid of the sf serve that answers when it is the service's own: its pid from ping is the
+  // service's MainPID. Undefined when none answers, and on every doubt about the pid.
+  async ownPid(): Promise<number | undefined> {
+    const pid = await (this.#o.servePid ?? (async () => undefined))();
+    const mainPid = await this.#mainPid();
+    return pid === mainPid ? pid : undefined;
+  }
+
+  // While an sf serve answers, install goes on only when it is the service's own (ownPid) and
+  // nothing runs inside it that a restart would cut off; any other is a hand-started sf serve.
+  // Returns its pid, or undefined when no sf serve answers.
   async #ownServe(): Promise<number | undefined> {
     if (!(await this.#o.serveAnswers())) {
       return undefined;
     }
-    const pid = await (this.#o.servePid ?? (async () => undefined))();
-    const mainPid = await this.#mainPid();
-    if (pid === undefined || mainPid === undefined || pid !== mainPid) {
+    const pid = await this.ownPid();
+    if (pid === undefined) {
       throw new FactoryError(
         'serve_running',
         'serve_running: an sf serve started by hand answers on the socket, and the service would fail against it at every start. Stop that sf serve first (its jobs keep running: their runners are detached), then run sf service install again.',
@@ -438,8 +444,9 @@ export async function serviceCommand(command: string | undefined, options: Servi
 // The service as sf update uses it (src/update.ts): installed means its unit file exists. restart
 // and start (after a good build) first rewrite the memory drop-in and reload systemd, so the new
 // code's limit applies from that restart on; without options.memoryMax they refuse (invalid_config)
-// before either.
-export function updateService(options: ServiceOptions): { installed(): Promise<boolean>; active(): Promise<boolean>; restart(): Promise<void>; start(): Promise<void> } {
+// before either. ownsServe: the service is installed and active, and the sf serve that answers is its own
+// (needs options.servePid).
+export function updateService(options: ServiceOptions): { installed(): Promise<boolean>; active(): Promise<boolean>; ownsServe(): Promise<boolean>; restart(): Promise<void>; start(): Promise<void> } {
   const service = new Service(options);
   const afterRefresh = (action: () => Promise<void>) => async (): Promise<void> => {
     await service.refreshMemoryDropin(service.memoryMax());
@@ -448,6 +455,7 @@ export function updateService(options: ServiceOptions): { installed(): Promise<b
   return {
     installed: async () => service.installed(),
     active: () => service.active(),
+    ownsServe: async () => service.installed() && (await service.active()) && (await service.ownPid()) !== undefined,
     restart: afterRefresh(() => service.restart()),
     start: afterRefresh(() => service.start()),
   };

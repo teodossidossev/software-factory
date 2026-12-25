@@ -215,6 +215,11 @@ export class PlanRevisions {
     }
   }
 
+  // Whether a revision is at work: its run and the write of its outcome.
+  get running(): boolean {
+    return this.#running !== undefined;
+  }
+
   // sf serve stops: no pass any more, the running revision is cancelled (nothing counted), no timer.
   close(): void {
     this.#closed = true;

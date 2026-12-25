@@ -87,8 +87,8 @@ export function sessionFile(stateDir: string, workspace: string, ticket: string)
 // The last activity of a removed session record, kept in a marker of its own ticket beside the
 // records (<ticket>.activity: the time as ISO UTC), so plannerActivity still sees it. Each ticket has
 // its own marker: removals of different tickets never write the same file, and nothing is shared or
-// locked. A marker older than MARKER_KEEP_MS (the automatic landing's two-hour cap, UPDATE_CAP_MS of
-// src/execution/auto-land.ts) no longer counts.
+// locked. A marker older than MARKER_KEEP_MS no longer counts: far more than the ten quiet planner
+// minutes the automatic update waits for (src/auto-update.ts).
 export const activityFile = (stateDir: string, workspace: string, ticket: string): string => join(stateDir, 'planner', workspace, `${ticket}.activity`);
 const MARKER_KEEP_MS = 2 * 60 * 60_000;
 
@@ -714,7 +714,7 @@ export async function recordLink(workspace: string, deps: { env: NodeJS.ProcessE
           await writeRecord(file, { ...again, link });
         } else {
           // The same link: its record's time says the planner waited for the user just now
-          // (plannerActivity, the automatic landing's quiet planner minutes).
+          // (plannerActivity, the automatic update's quiet planner minutes).
           const at = new Date();
           await lutimes(file, at, at); // never through a link
         }

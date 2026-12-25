@@ -1315,11 +1315,13 @@ In this order:
 1. **Checks** (before any job is touched or anything written). It fetches `origin main` and
    refuses an install with uncommitted changes (`install_not_clean`), one not on branch `main`
    (`install_not_on_main`) and one that cannot fast-forward to `origin/main` (`install_diverged`),
-   each naming what to fix. An install already at `origin/main` is reported, exit 0. An `updating`
-   marker that exists is never overwritten: a live `sf update` refuses with `update_in_progress`;
-   one that ended in `building`, or `rollback_failed`, with `update_interrupted` (check the
-   install, then `sf update --abandon`); one that ended in `draining` is taken over by a running
-   `sf serve` (below), and without one it is `update_interrupted` too.
+   each naming what to fix. An install already at `origin/main` is reported, exit 0. A second
+   `sf update` is refused with `update_in_progress` as long as the first runs, its smoke included
+   (the lock `update.lock` in the state directory). An `updating` marker that exists is never
+   overwritten: one whose `sf update` still lives refuses with `update_in_progress` too; one that
+   ended in `building`, or `rollback_failed`, with `update_interrupted` (check the install, then
+   `sf update --abandon`); one that ended in `draining` is taken over by a running `sf serve`
+   (below), and without one it is `update_interrupted` too.
 2. **The marker** `updating` in the state directory (JSON, written atomically): the phase, the pid
    of `sf update`, the start commit and the jobs it paused. Phases: `draining` (first, with the
    start commit), `building` (just before the pull), `restart_pending` (after a good build),
@@ -6891,8 +6893,8 @@ user, grouped by the action it needs. It is a view beside the board, under the s
   Review and In your checkout in the workspaces the filter shows. The lede under it names the
   oldest of those waits, then one sentence: "N jobs are stopped until you decide." while Decide
   holds any, else "The queue is on hold." while the user holds the run queue (the tickets payload's
-  `queue.manual_hold`: not the usage limit reset's hold nor an automatic landing's), else "Nothing
-  waits on you to go on.".
+  `queue.manual_hold`: not the usage limit reset's hold nor a failed automatic update's), else
+  "Nothing waits on you to go on.".
 - **The groups**, each the oldest wait first (by the time of the last state change, a tie by key):
   - *Decide*: every stop (`needs_human`) and every job aborted at most 7 days ago; empty, "Nothing
     to decide.". A card's button is the board's: *Open the decision* at the stop or the message

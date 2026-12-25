@@ -1718,7 +1718,6 @@ test('dashboard (SF-423): home_user_only marks the stops only the user decides, 
 
 test('dashboard (SF-423): the workspaces payload carries auto_land only for the opted-in factory workspace, read from the registry at each call; the tickets payload\'s manual_hold is true only for the user\'s hold, limit_hold apart', async () => {
   const { Setup } = await import('../src/setup.js');
-  const { ownHold } = await import('../src/execution/auto-land-holds.js');
   const { LIMIT_RESET_HOLD_REASON } = await import('../src/queue.js');
   const { ticketsPayload, workspacesPayload } = await import('../src/dashboard-payloads.js');
   await withConfigDir('dash-auto-land-row', async (config) => {
@@ -1734,10 +1733,10 @@ test('dashboard (SF-423): the workspaces payload carries auto_land only for the 
     assert.deepEqual(await flags(), [['app', 'absent'], ['software-factory', 'absent']]);
   });
   const view = { max_running: 2, running: 0, on_limit: 'resume-then-queue' as const, entries: [], errors: [], next: null };
-  const own = ownHold({ key: { workspace: 'software-factory', ticket: 'SF-1', iteration: 1, created_at: '2026-12-01T10:00:00.000Z' } } as never, 'a'.repeat(40));
+  const failed = 'auto_land: the update failed: smoke_failed: the smoke test of the updated install failed twice; nothing was rolled back.';
   const cases: Array<[boolean, string | null, boolean]> = [
     [false, null, false], [true, null, true], [true, 'Wait for the release', true], [true, LIMIT_RESET_HOLD_REASON, false],
-    [true, own, false], [true, 'auto_land:software-factory/SF-1 The update failed: smoke_failed', false], [true, 'auto_landing later', true],
+    [true, failed, false], [true, 'auto_land:software-factory/SF-1 The update failed: smoke_failed', false], [true, 'auto_landing later', true],
   ];
   const limit = { parked: 2, resets_at: '2026-12-01T12:00:00.000Z' };
   for (const [held, reason, manual] of cases) {
@@ -3511,7 +3510,6 @@ test('dashboard: the detail\'s delivery: manual with the current exclusion over 
   assert.deepEqual(railOf(view), later(
     ['No tests to run', 'done', 'No test command applies to this run.'], ['The merge request text is written', 'done', null], ['Rebase on main', 'done', null],
     ['Push the branch and open the merge request', 'current', null], ['Merge when the checks pass', 'waiting', null], ['Archive the job and its Task', 'waiting', null],
-    ['Update the factory', 'waiting', UPDATE_DETAIL],
   ));
   // Without the MR text and with the base still to prepare (the rebase in its conflict turn), the text is the current step.
   await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:06:30.000Z', iteration: 1, type: 'base_preparation', method: 'rebase', state: 'failed', landing_id: null, conflict_files: [] });
@@ -3521,20 +3519,27 @@ test('dashboard: the detail\'s delivery: manual with the current exclusion over 
   view = await deliveryOf(landing, true);
   assert.deepEqual(view.conflict_files, ['a.ts', 'b c.ts']);
   assert.deepEqual(railOf(view)[2], ['Rebase on main', 'failed', 'main moved on while the job ran. The rebase stopped with conflicts in 2 files.']);
-  // The latest base event sets the step: the recovery's merge done (resolving x.ts); then archived and
-  // waiting for the update. The files once in conflict stay listed; another landing's are not this one's.
+  // The latest base event sets the step: the recovery's merge done (resolving x.ts); then archived, where
+  // the rail ends. The files once in conflict stay listed; another landing's are not this one's.
   await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:07:30.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'failed', landing_id: 'f'.repeat(64), conflict_files: ['other.ts'] });
   await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:08:00.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'done', landing_id: landingId(owning.key), conflict_files: ['a.ts', 'x.ts'] });
   await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:08:30.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'done', landing_id: landingId(owning.key), conflict_files: [] });
   // A later preparation of another landing sets neither the step nor the files.
   await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:08:45.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'failed', landing_id: 'e'.repeat(64), conflict_files: ['late.ts'] });
-  await writeLanding(state, landingId(owning.key), { ...owning, status: 'planner_wait', archive_dir: 'jobs/app/T-1.20261101T110000Z' });
+  const archived = { ...owning, status: 'planner_wait' as const, archive_dir: 'jobs/app/T-1.20261101T110000Z' };
+  await writeLanding(state, landingId(owning.key), archived);
   view = await deliveryOf(landing, true);
-  assert.deepEqual([view.mode, view.update_pending, view.conflict_files], ['automatic', true, ['a.ts', 'b c.ts', 'x.ts']]);
-  assert.deepEqual(railOf(view).slice(2), later(
+  assert.deepEqual([view.mode, view.update_pending, view.conflict_files], ['automatic', false, ['a.ts', 'b c.ts', 'x.ts']]);
+  const landed = later(
     ['Merge main into the branch', 'done', null], ['Push the branch and open the merge request', 'done', null], ['Merge when the checks pass', 'done', null],
-    ['Archive the job and its Task', 'done', null], ['Update the factory', 'current', UPDATE_DETAIL],
-  ));
+    ['Archive the job and its Task', 'done', null],
+  );
+  assert.deepEqual(railOf(view).slice(2), landed);
+  // A landing of before, whose own update began: the rail goes on with it.
+  await writeLanding(state, landingId(owning.key), { ...archived, status: 'updating', update_started_at: '2026-11-01T11:00:00.000Z' });
+  view = await deliveryOf(landing, true);
+  assert.equal(view.update_pending, true);
+  assert.deepEqual(railOf(view).slice(2), [...landed, ['Update the factory', 'current', 'Pull running, build waiting, restart waiting, smoke test waiting.']]);
 });
 
 test('dashboard: the delivery\'s proof: tests and e2e not required without a command or a record, missing without a proved pass; a pass proved on the reviewed tree with its end, on a proved reuse the original pass\'s end', async () => {
@@ -3750,8 +3755,8 @@ test('dashboard: GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> answers
       workspace: 'app', ticket: 'T-7', created_at: run, branch: 'T-7-landed', base: 'main', notes: '', text: 'feat(T-7): Land it\n\n## What\nIt lands.\n', mr,
       delivery: { auto_land: false, update_pending: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: ['x.ts'], steps: [], evidence: null },
     });
-    // The automatic landing of the run, matched by its archive_dir: the update pending, then done, then failed.
-    const record = landingOfRun(landed, 'updating', { archive_dir: `jobs/app/${name}`, mr: { host: 'github', number: 9, url: mr.url } });
+    // The automatic landing of the run, matched by its archive_dir, of the version whose landings updated the factory: the update pending, then done, then failed.
+    const record = landingOfRun(landed, 'updating', { archive_dir: `jobs/app/${name}`, mr: { host: 'github', number: 9, url: mr.url }, update_started_at: run });
     await writeLanding(state, landingId(record.key), record);
     let delivery = ((await read(ask)).body as ArchivedMrView).delivery;
     assert.deepEqual([delivery.mode, delivery.update_pending, railOf(delivery).at(-1), railOf(delivery).at(-2)],
@@ -3776,6 +3781,12 @@ test('dashboard: GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> answers
     });
     assert.deepEqual(railOf(((await read(ask)).body as ArchivedMrView).delivery).at(-1),
       ['Update the factory', 'failed', 'The build failed; the install is back at its start. Pull done, build failed, restart waiting, smoke test waiting, rolled back.']);
+    // Finished as landed, with an update begun or without one: the rail ends with the archive.
+    for (const update_started_at of [run, null]) {
+      await writeLanding(state, landingId(record.key), { ...record, update_started_at, status: 'finished', result: { code: 'landed', reason: 'Merged and archived.' } });
+      const done = ((await read(ask)).body as ArchivedMrView).delivery;
+      assert.deepEqual([done.mode, done.update_pending, railOf(done).at(-1)], ['automatic', false, ['Archive the job and its Task', 'done', null]]);
+    }
     // A record of another archive or run is not this run's.
     await writeLanding(state, landingId(record.key), { ...record, archive_dir: 'jobs/app/T-7.20260101T000000Z' });
     assert.equal(((await read(ask)).body as ArchivedMrView).delivery.mode, 'manual');

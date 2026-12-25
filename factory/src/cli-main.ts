@@ -16,7 +16,7 @@
 // and `sf workflow engine` (a workspace's engine switch, src/workflow-cli.ts: after the environment file is read).
 // The help is src/cli-usage.ts's.
 // Exit codes: 0 ok, 1 error, 2 usage.
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -43,8 +43,7 @@ import { holdable, PlanRevisions, prepareRevision } from './plan-revision.js';
 import { checkTerms, commitsToCheck, type CommitSpec, type GuardHit, hitReport, installHook, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from './guard.js';
 import { existsSync } from 'node:fs';
 import { writeFileAtomic } from './atomic.js';
-import type { AutoLand } from './execution/auto-land.js';
-import { settleLandingHolds, startAutoLand } from './auto-land-serve.js';
+import { startAutoLand } from './auto-land-serve.js';
 import { updateCommand } from './update-command.js';
 import { callSocket, listenSocket, requestSender, socketPath } from './ipc.js';
 import { type Job, type JobState, JobStore } from './jobs.js';
@@ -113,8 +112,8 @@ import {
 
 const dashboardOn = (): boolean => process.env.SF_DASHBOARD !== 'off';
 
-// options.tunnel: sf up --no-tunnel's off, over SF_TUNNEL.
-async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL | undefined }> {
+// options.tunnel: sf up --no-tunnel's off, over SF_TUNNEL; fromEnvFile: the settings that auth.env gave (sf serve).
+async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] } = {}): Promise<{ dashboard: URL | undefined }> {
   const port = parsePort('SF_PORT', DEFAULT_PORT);
   const dashboardPort = parsePort('SF_DASHBOARD_PORT', DEFAULT_DASHBOARD_PORT);
   // SF_DASHBOARD_REMOTE_ORIGINS: an invalid value stops the start; not read with the dashboard off.
@@ -148,7 +147,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const { notify, settled: notified } = retriedNotifier(stateNotifier(notifyConfig(), jobs, workspaceNotifyMode), jobs, config);
   // The dashboard starts after recovery; until then its listener is a no-op. So does the run queue's scheduler.
   let dashboard: RunningDashboard | undefined;
-  let scheduling = false, landingHolds = false;
+  let scheduling = false;
   const reschedule = (job: Job, from: JobState | null): void => {
     if (scheduling && passWanted(job, from)) {
       void runQueue.schedule();
@@ -157,9 +156,9 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   };
   // A job of the ticket that runs (non-terminal, not paused) cancels its automatic Task checks.
   let autoChecks: AutoChecks | undefined;
-  // The automatic landing (src/execution/auto-land.ts), made after the recovery: a pass on every ready or pushed job.
-  let autoLand: AutoLand | undefined;
-  const landingPass = (job: Job): void => void (job.state === 'ready_for_human_review' || job.state === 'pushed' ? autoLand?.pass() : undefined);
+  // The automatic landing and the automatic update (src/auto-land-serve.ts), made after the recovery: a pass of the landing on every ready or pushed job.
+  let landing: ReturnType<typeof startAutoLand> | undefined;
+  const landingPass = (job: Job): void => void (job.state === 'ready_for_human_review' || job.state === 'pushed' ? landing?.autoLand.pass() : undefined);
   const onStateChange: StateListener = (job, from, lines) => {
     autoChecks?.jobChanged(job);
     notify(job, from, lines);
@@ -201,8 +200,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     onQueueChanged: () => void revisions.wake(),
     onAdded: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
     onUnchecked: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
-    // The updating marker: no start or limit reset while sf update drains or builds, nor before the landings' holds are settled (serveStartHolds, below).
-    updating: () => !landingHolds || updateMarked(config.stateDir),
+    // The updating marker: no start or limit reset while sf update drains or builds.
+    updating: () => updateMarked(config.stateDir),
     // A ticket queued by itself (auto_queue) is recorded in its history.
     history,
     // No queued start while the machine is busy (SF_QUEUE_MAX_LOAD, SF_QUEUE_MIN_MEMORY_GB, SF_QUEUE_MIN_DISK_GB).
@@ -272,7 +271,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   let boundMcpPort: number | undefined;
   // The socket first: it refuses a second sf serve on the same state before recovery touches it.
   const socket = await listenSocket(config.stateDir, socketHandler({
-    execution, queue: runQueue, checks, digests, worklog: timers.worklog, setup, mcpPort: () => boundMcpPort,
+    execution, queue: runQueue, checks, digests, worklog: timers.worklog, setup, mcpPort: () => boundMcpPort, toInstall: async () => landing?.updates.waiting(),
     stateDir: config.stateDir, testHooks: tests, onQueueChange: () => dashboard?.refreshSetup(), onCoordinatorChange: () => dashboard?.coordinatorChanged(),
     // The plan's waiting mark is on the tickets payload: the open pages get the tickets again.
     onPlannerChanged: (workspace, ticket) => dashboard?.refreshSetup([workspace, ticket]),
@@ -293,7 +292,6 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     }
     atStart = await markerAtServeStart(config.stateDir);
     await execution.recover({ startRunners: !atStart.gated });
-    landingHolds = (await settleLandingHolds({ stateDir: config.stateDir, queueStore, runQueue }), true); // before any start of the run queue
     server = await startServer(port, config.stateDir, handbook, await packageVersion(), execution, checks, history, runQueue, autoChecks);
     boundMcpPort = server.port;
   } catch (error) {
@@ -381,9 +379,10 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   scheduling = true;
   void runQueue.schedule();
   void revisions.wake();
-  // The automatic landing (src/auto-land-serve.ts): a pass now, after the recovery, on every ready or pushed state change and every PASS_EVERY_MS.
-  const landing = startAutoLand(execution, { stateDir: config.stateDir, queueStore, runQueue, setup, sf: join(PACKAGE_ROOT, 'bin', 'sf'), cli: fileURLToPath(new URL('./cli.js', import.meta.url)) });
-  autoLand = landing.autoLand;
+  // A pass of the landing now, after the recovery, on every ready or pushed state change and every PASS_EVERY_MS; a look of the update after the timer's.
+  // The updater reads the memory limit of auth.env anew: a value corrected there holds without a restart of sf serve.
+  const updaterEnv = shellEnv((options.fromEnvFile ?? []).filter((name) => name === 'SF_SERVICE_MEMORY_MAX'));
+  landing = startAutoLand(execution, { stateDir: config.stateDir, queueStore, runQueue, setup, checks, revisions, digests, worklog: timers.worklog, packageRoot: PACKAGE_ROOT, updaterEnv, cli: fileURLToPath(new URL('./cli.js', import.meta.url)) });
   timers.start();
   // The updating marker while sf serve runs: its poll; the catch-up once the marker is gone
   // (what the gates held back), the resume of the jobs of an update that finished or died.
@@ -441,7 +440,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     upkept.close();
     keepAwake?.stop();
     passTimers.forEach((timer) => clearTimeout(timer));
-    landing.stop();
+    landing?.stop();
     findingsRefresh?.close();
     // The waits of sf coordinator wait-request end first: their open connections would hold the socket's close. The factory's own attempts and their notifications are waited for even when another close fails.
     endRequestWaits();
@@ -1503,9 +1502,10 @@ async function service(args: string[], fromEnvFile: readonly string[]): Promise<
 // This package's root (factory/): dist/src/cli-main.js is two levels below it.
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
-// sf update (src/update-command.ts): the install is the Git top level of this package's root.
-async function update(args: string[], fromEnvFile: readonly string[]): Promise<void> {
-  await updateCommand(args, { env: shellEnv(fromEnvFile), serveAnswers, packageRoot: PACKAGE_ROOT });
+// sf update (src/update-command.ts): the install is the Git top level of this package's root. It loads
+// the environment file itself, as sf update --auto tells the user of one that cannot be read.
+async function update(args: string[]): Promise<void> {
+  await updateCommand(args, { loadEnv: () => shellEnv(loadEnvFile()), serveAnswers, servePid, packageRoot: PACKAGE_ROOT });
 }
 
 // The environment file as every command reads it, for sf guard: a file that cannot be read
@@ -1544,15 +1544,15 @@ async function main(argv: string[]): Promise<void> {
     process.exitCode = await (await import('./workflow-cli.js')).workflowCommand(rest);
     return;
   }
-  // SF_* settings from the environment file (auth.env), for every command alike; sf guard's own
+  if (command === 'update') {
+    await update(rest);
+    return;
+  }
+  // SF_* settings from the environment file (auth.env), for every command below alike; sf guard's own
   // failure never quotes the file's line.
   const fromEnvFile = command === 'guard' ? guardEnvFile() : loadEnvFile();
   if (command === 'service') {
     await service(rest, fromEnvFile);
-    return;
-  }
-  if (command === 'update') {
-    await update(rest, fromEnvFile);
     return;
   }
   if (command === 'planner') {
@@ -1638,7 +1638,7 @@ async function main(argv: string[]): Promise<void> {
     process.exit(0);
   }
   if (command === 'serve' && rest.length === 0) {
-    await serve();
+    await serve({ fromEnvFile });
     return;
   }
   if (command === 'up') {

@@ -520,8 +520,8 @@ async function plannerWaitingSince(planner: DashboardPlanner | undefined, row: T
 }
 
 // Whether the user holds the run queue: held, with a reason that is not the usage limit reset's
-// (queue.ts LIMIT_RESET_HOLD_REASON) nor an automatic landing's ("auto_land:", its own hold or a
-// failure's: src/execution/auto-land-holds.ts). Home's lede says the queue is on hold only then.
+// (queue.ts LIMIT_RESET_HOLD_REASON) nor a failed automatic update's ("auto_land:":
+// src/auto-update.ts). Home's lede says the queue is on hold only then.
 function manualHold(view: { held: boolean; hold_reason: string | null }): boolean {
   return view.held && view.hold_reason !== LIMIT_RESET_HOLD_REASON && !(view.hold_reason ?? '').startsWith('auto_land:');
 }

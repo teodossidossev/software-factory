@@ -4265,7 +4265,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      timeout, and the last 150 lines of the output, at most 12 KiB, in a fence; no ledger entries)
      and the job goes to `working` (action `tests`) for the usual iteration, its reviews and Clean.
      A Tests Fix does not count in `fixes` and never uses up `SF_MAX_ITERATIONS`. One more failure
-     stops the job: `needs_human` with `tests_failed`, naming the command and the exit code. bwrap
+     stops the job: `needs_human` with `tests_failed`, naming the command and the exit code (or the
+     timeout, or the jobs that failed on GitHub). bwrap
      missing, a sandbox that does not start, a spawn error, and exit 126 or 127 are
      `tests_unavailable`. A step that does not pass puts `mr_attempts` back to its value before the
      preparation (no MR text turn ran), so the next MR text turn is not told the test failure.
@@ -4510,7 +4511,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `guard_hit` | the guard found text that must not be published: in the change after two Guard fixes (step 0), or in the MR text after three MR text turns (step 3); the message names the places only (section Guard) |
    | `guard_terms_invalid` | `guard-terms.txt` could not be read or has an invalid line (its number in the message) |
    | `guard_failed` | a scan of the guard failed: a Git command, a diff over 16 MiB, or an environment or token file that could not be read for the secret check; at the push of a workspace with `"guard": true`, also LFS files in the pushed range (the guard cannot read their content; section Approve) |
-   | `tests_failed` | the workspace's tests still failed after `TEST_FIX_ROUNDS` (2) Tests Fixes (SF-128): the command and the exit code (or the timeout) in the message; Accept, or `sf say` |
+   | `tests_failed` | the workspace's tests still failed after `TEST_FIX_ROUNDS` (2) Tests Fixes (SF-128): the command and the exit code (or the timeout, or the jobs that failed on GitHub) in the message; Accept, or `sf say` |
    | `tests_unavailable` | the workspace's tests could not run (SF-128): bwrap missing, the sandbox did not start, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept (on the classic engine only), or `sf say` |
    | `e2e_failed` | the workspace's e2e specs still failed after `E2E_FIX_ROUNDS` (2) E2E Fixes (SF-326): the command and the exit code (or the timeout) in the message; Accept, or `sf say` |
    | `e2e_unavailable` | the workspace's e2e specs could not run (SF-326): a listed port that did not answer before the run or stopped answering in a failed run, the e2e lock or the sandbox that failed, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept (on the classic engine only), or `sf say` |

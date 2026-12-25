@@ -341,8 +341,8 @@ Reload.
 To set the plan check, the plan revision, the approval, the plan source, a step's model or a limit
 once for all workspaces, create `workflows/_shared.yaml` in the settings folder
 (`~/.config/software-factory`) with any editor. It extends a template and takes the fields of a
-workspace's own file, except `limits.calibrated_budget` and a step's `preview`, which each workspace
-sets itself:
+workspace's own file, except `limits.calibrated_budget`, a step's `preview` and `run_on` ([the tests on
+GitHub's machines](tests-on-github.md)), which each workspace sets itself:
 
 ```yaml
 schema_version: 1

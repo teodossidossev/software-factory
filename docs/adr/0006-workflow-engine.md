@@ -340,7 +340,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Pause.** A job of the workflow engine can be paused in MR preparation, except while its commit is made or it is handed over. The step under way ends without a result. A test run is given up, and so is a wait for the test lane.
 > - **Resume.** The preparation goes on from the first step without a result. It takes no message. Checks, screenshots and an MR text that passed are not made again. A rewrite of the MR text that the guard asked for starts anew, with its count at zero.
 > - **A changed Task file.** The preparation goes on with the copy of the Task file that it began with. Resume reports the change.
-> - **What it is for.** `sf update` pauses such a job instead of waiting for it. It still waits for a commit, for a job of the classic engine in MR preparation and for a landing's own check.
+> - **What it is for.** `sf update` pauses such a job instead of waiting for it. It still waits for a commit and for a job of the classic engine in MR preparation. A landing's own check is cut off by the restart and begins again.
 
 > Amendment 2026-12-24: A workspace's own step after Implement (SF-529).
 >

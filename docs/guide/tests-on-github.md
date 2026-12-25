@@ -1,6 +1,6 @@
 # The whole test on GitHub's machines
 
-A push to a branch `sf-tests/<a name>` of this repository runs the factory's whole test on ten of
+A push to a branch `sf-tests/<a name>` of this repository runs the factory's whole test on twenty of
 GitHub's machines at once, each with its own part of the test files. The workflow file is
 [.github/workflows/whole-test.yml](../../.github/workflows/whole-test.yml). The factory pushes such
 branches itself for a workspace that turns it on; you can also push one by hand.
@@ -33,7 +33,7 @@ workspace has [`test_merged`](configuration.md#the-workspace-registry-workspaces
 commit to a branch `sf-tests/<ticket>-<12 digits>`, waits for the run `Whole test`, takes its result
 and deletes the branch. Meanwhile the test lane of this machine stays free. A failure goes back to the
 Implementer as any test failure does, with the end of the failed step's log and the run's address.
-`sf watch` shows the address too.
+The job's Stream links to the run, and `sf watch` shows its address.
 
 GitHub never stops a job. The tests run on this machine all the same, and the Stream says why:
 

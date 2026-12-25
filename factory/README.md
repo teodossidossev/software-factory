@@ -793,7 +793,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_CLAUDE` | bundled binary | Absolute path of the Claude Code executable (`pathToClaudeCodeExecutable`). |
 | `SF_MODEL` | unset | Model of every Implementer turn, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
 | `SF_REVIEW` | on | `off` runs no Claude review (nor the gate): a published iteration stays in `awaiting_review` until the user goes on with `sf say` or aborts. |
-| `SF_CLAUDE_REVIEW` | `ticket` | Which jobs get the Claude review (SF-131): `ticket` only those whose Task file says `review: claude`; `always` every job but those that say `review: codex`; any other value is `invalid_config`. Decided at Start; without it the Codex gate is the job's only review. With the gate off (`SF_GATE=off`, or no Codex), Claude reviews every job. |
+| `SF_CLAUDE_REVIEW` | `ticket` | Which jobs get the Claude review (SF-131): `ticket` only those whose Task file says `review: claude`; `always` every job but those that say `review: codex`; any other value is `invalid_config`. Decided at Start; without it the Codex gate is the job's only review. With the gate off (`SF_GATE=off`, no Codex, or, on the workflow engine, the job's workflow), Claude reviews every job; a Claude review that the job's workflow turns off does not run (section Workflow engine switch). |
 | `SF_REVIEW_MODEL` | unset | Model of the Claude review, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
 | `SF_REVIEW_EFFORT` | `high` | Reasoning effort of the Claude sessions that judge a job's code: the Claude review, the simplification pass, the last review and the Claude Task check, passed as the `effort` option of `query()`. One of `low`, `medium`, `high`, `xhigh`, `max`; unset or empty gives `high`, any other value stops the factory at start. The Implementer keeps the user's `effortLevel`, unless the workflow file sets an effort for the step (`implement`, `fix`, `mr_text`). |
 | `SF_REVIEW_MAX_TURNS` | `60` | `maxTurns` of the Claude review. |
@@ -906,6 +906,23 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
   comments that cannot start stops the job there too, and both then send that Fix; so does a failed
   write of the checkpoint once the answer is recorded, and both then go on from that answer.
+- **A review, Simplify or the hand-over turned off.** On the workflow engine `claude_review`,
+  `codex_gate`, `simplify` and `handover` do not run where the job's frozen workflow has them
+  `enabled: false`, whoever turned them off; the classic engine reads no `enabled`. *Claude review:*
+  `claude_review` in `job.json` is false, and the gate reviews every round alone at level `full`.
+  *Codex gate:* Claude reviews every job and every round alone, and each iteration's gate level is
+  `none` (`ran: false`, `files` and `lines` `null`, reason `the job's workflow turns it off`;
+  with `SF_GATE=off` too, no level is recorded).
+  *Simplify:* no pass and no offer, whatever `SF_SIMPLIFY` says. *Hand-over:* the job stays in
+  `ready_for_human_review` with `handoff_off`; `sf handover` works, and a quick fix of a handed-over
+  job is handed over again. With the reviews on, a claim is refused (`invalid_content`) when the
+  Task's `review:` names a review that the workflow turns off, and when the workflow turns the Claude
+  review off and the gate is off too, by the workflow or by a setting, also with a last review;
+  Preview and Save of the Workflow page refuse the second. The frozen `enabled` of the gate is the
+  workflow's word alone: `SF_GATE` is read in every round. A claim with `SF_REVIEW=off` freezes both
+  reviews as off, whatever the workflow says; such a job meets neither refusal, and when the reviews
+  come back, the settings and the Task's `review:` alone decide who reviews it. When a setting turns the gate off after the claim of a job without the Claude review,
+  its next round stops at `gate_failed`. A run that cannot be read is logged, and the settings decide.
 - **Skill selection.** The steps whose launch uses skills (`implement`, `fix`, `mr_text`,
   `claude_review`, `codex_gate`, `simplify`, `last_review`, and a workspace's own step, which needs one) may name an ordered list
   of installed skills (`skills:`, the names `sf skills` lists; ADR 0006 Part 4B): the template's list, the shared settings file's, an overlay's
@@ -2180,9 +2197,10 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   the Claude review and the gate together (the joint round, SF-214).
 - The **review setting** (SF-131): at Start the factory decides once whether the job gets the
   Claude review and stores it as `claude_review` in `job.json`, with a `review_setup` event that
-  gives the reason (`claudeReviewDecision` in `src/config.ts`): with the gate off, always; else the
+  gives the reason (`claudeReviewDecision` in `src/config.ts`): with the gate off (by a setting or,
+  on the workflow engine, by the job's workflow), always; else the
   Task file's `review: claude` or `review: codex`; else `SF_CLAUDE_REVIEW` (`ticket`: no, `always`:
-  yes). A job without the field (started before) counts as `true`. With `claude_review` false the
+  yes); never where the job's workflow turns the Claude review off (section Workflow engine switch). A job without the field (started before) counts as `true`. With `claude_review` false the
   gate is the review: `startReview` starts the gate (at level `full`, `gate_level` reasons `no
   Claude review`), its prompt says it is the only reviewer, its fix verdict is the next Fix section
   (`SF_GATE_MAX_ROUNDS` does not apply; `SF_MAX_ITERATIONS` does), its clean verdict goes to Clean
@@ -2615,7 +2633,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
 - The **gate level** (SF-092, `src/gate-level.ts`): as each round starts with the gate on, before
   either review and before the gate's budget check, the iteration gets a level: on a job without
   the Claude review always `full` (reason `no Claude review`: the gate is its only reviewer); on a
-  job with it, from the job's whole change at that iteration (its `meta.json` `files`), or in a
+  job with it whose workflow turns the gate off, always `none` (reason `the job's workflow turns it
+  off`, `files` and `lines` `null`); on any other, from the job's whole change at that iteration (its `meta.json` `files`), or in a
   delta round from its delta (below):
   - `full` (the gate's rounds, up to `SF_GATE_MAX_ROUNDS`) when `SF_GATE_LEVEL=full`; or a changed
     path (a rename's old path too, by `SENSITIVE_PATHS` and `SF_SENSITIVE_PATHS`) is sensitive
@@ -2776,7 +2795,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   a fresh read-only Agent SDK
   `query()` runs like the Claude review (its tools, the isolation of SF-050, the sandbox,
   `SF_REVIEW_MODEL`, `SF_REVIEW_MAX_TURNS`; its messages go to `events.jsonl` as `review_message`
-  of reviewer `simplify`, redacted). It runs only with `SF_SIMPLIFY=on`. Its prompt holds the Task file
+  of reviewer `simplify`, redacted). It runs only with `SF_SIMPLIFY=on`, and not
+  where the job's workflow turns it off (section Workflow engine switch). Its prompt holds the Task file
   without its Fix sections (cut at the first `## Fix N` heading), the user's messages to the job up to
   and including the clean iteration (when there are any; what they ask for is needed), the whole ledger, per Fix section
   N the files iteration N+1 changed (its Patch compared file by file with iteration N's), and the
@@ -4996,8 +5016,10 @@ with `handover_failed` and Git's message ("could not lock config file ... File e
 `sf workspace add --handoff`, the dashboard's workspace form) wins over `SF_HANDOFF` for its jobs;
 without it `SF_HANDOFF` applies (default `checkout`). The registry is read when the job is ready, so
 an edit applies to running jobs too. Hand-over off leaves the job in `ready_for_human_review` with
-`handoff_skipped` code `handoff_off`, whose message names the setting that decided: "hand-over off
-for this workspace (handoff "off" in workspaces.json)" or "hand-over off (SF_HANDOFF=off)".
+`handoff_skipped` code `handoff_off`, whose message names what decided: "hand-over off
+for this workspace (handoff "off" in workspaces.json)", "hand-over off (SF_HANDOFF=off)" or, with
+both on and the step `handover` off in the workflow of a job on the workflow engine, "hand-over off
+(the job's workflow turns it off)".
 `sf status` and the board show it; the notification leaves it out (a setting is not news) and keeps
 the MR title and the file lines. `sf handover` still hands the job over by hand. On the job's page
 the setting also picks a ready job's first action (SF-286): *Hand over to my checkout* when it is

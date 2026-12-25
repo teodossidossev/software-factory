@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { sitsOnPart } from '../builds-on.js';
-import { handoffOffNotice } from '../config.js';
+import { handoffOffByWorkflow, handoffOffNotice } from '../config.js';
 import { readOwnBytes, readOwnEvidence } from '../decision-settings.js';
 import { FactoryError } from '../errors.js';
 import { simplifyFixRows } from '../fix-history.js';
@@ -56,6 +56,7 @@ import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import { completeHooked, completion } from './workflow-dispatch-hooks.js';
 import { publishHalted } from './workflow-hook-holds.js';
 import type { WorkflowSteps } from './workflow-dispatch-steps.js';
+import { stepOff } from './workflow-step-model.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 
 // The material of the simplification pass: the factory's copy of the Task file, the final Patch, the
@@ -120,10 +121,10 @@ export interface ReadyPorts {
 // The branch holds the one commit on top of the target. With hand-over on (the workspace's
 // handoff in workspaces.json, else SF_HANDOFF) the factory hands it over to the workspace's
 // checkout at once (handed_over); a refusal leaves it in ready_for_human_review with the reason
-// (handoff_skipped), and so do hand-over off, naming the setting, and a change to a file the
+// (handoff_skipped), and so do hand-over off, naming the setting or the job's frozen workflow (stepOff), and a change to a file the
 // user's IDE or tools run (handoff_sensitive), which a person hands over; for a part on a part,
 // counted from the protected base, so the parts below count too. The worktree stays.
-// A quick fix's record goes here, either way; one from handed_over hands over again whatever those settings say: the user had this change in the checkout, and the fix added no sensitive path.
+// A quick fix's record goes here, either way; one from handed_over hands over again whatever those settings and the workflow say: the user had this change in the checkout, and the fix added no sensitive path.
 // A branch the automatic landing recovers (landing_recovery) is never handed over: it is ready again,
 // with a fresh readiness, for the landing's next pass (handoff_skipped landing_recovery).
 export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, workspace: Workspace, mrText: string): Promise<void> {
@@ -144,11 +145,12 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
   // The registry as it is now (its handoff may have changed while the job ran); when it cannot be
   // read, the setting from the job's start (the hand-over then answers the checkout's problem).
   const own = (await settings.resolve(job.workspace).catch(() => workspace)).handoff;
+  const off = await stepOff(ports, job, 'handover');
   // A branch the automatic landing recovers is ready for its next landing, fresh, never handed over
   // (src/execution/auto-land-recovery.ts): its push goes on top of what was pushed.
   const skip = job.landing_recovery !== undefined ? { code: 'landing_recovery', message: 'The automatic landing pushes the recovered branch; it is not handed over.' }
     : job.quick_fix?.from === 'handed_over' ? undefined
-    : handoffOffNotice(own, settings.config.handoff, job.ticket) ?? (sitsOnPart(job) ? await partHandoffSensitive(cwd, targetBranch(job), tip, settings.config.sensitivePaths)
+    : handoffOffNotice(own, settings.config.handoff, job.ticket) ?? (off ? handoffOffByWorkflow(job.ticket) : undefined) ?? (sitsOnPart(job) ? await partHandoffSensitive(cwd, targetBranch(job), tip, settings.config.sensitivePaths)
       : await handoffSensitive(cwd, job.target_commit!, tip, settings.config.sensitivePaths));
   // A workflow job's gate: the commit settled, the hand-over begun when due (its attempt recorded by it).
   const committed = await ports.steps?.gate(job, 'commit', { status: 'pass' }, { handoverDue: skip === undefined, expect: ['handover'] });
@@ -160,8 +162,9 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
     // The hand-over's outcome: a pass ends the flow; a refusal or a failure goes the classic way. The
     // classic outcome stands whatever the gate answers (ADR 0006's delivery exception): the classic state
     // change below publishes it on the job as the hand-over left it. A guarded builtin's refusal
-    // (builtinRefusalStop) settles no gate: it stops the job at its own stop, below.
-    await (!outcome.ok && builtinRefusalStop(outcome.error) ? undefined : ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status }));
+    // (builtinRefusalStop) settles no gate: it stops the job at its own stop, below. Nor does a quick fix
+    // handed over again where the workflow has the step off: its run ended at the commit.
+    await (off || (!outcome.ok && builtinRefusalStop(outcome.error)) ? undefined : ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status }));
     if (outcome.ok) {
       // from: preparing_mr (mrIdle; handOver writes the job in the same state)
       await core.transition(outcome.job, 'handed_over', 'ready', undefined, lines);

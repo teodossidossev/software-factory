@@ -31,7 +31,7 @@ import { claimWriteGrant } from '../protected-paths.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, taskFixSession, taskImportant, taskPoints, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import { WorkflowError } from '../workflow.js';
 import { claimsDesign, DesignFreeze, touchesDesign } from '../workflow-principles.js';
-import { designSnapshotBytes, parseSnapshot, prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
+import { designSnapshotBytes, parseSnapshot, prepareWorkflowSnapshot, reviewsOff, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { addWorktree, removeOwnWorktree } from '../worktree.js';
 import { type ClaimEngine, withClaimEngine } from '../workspace-engine.js';
 import { ClaimBudgets, publishClaimNote } from './workflow-budget.js';
@@ -345,7 +345,9 @@ export class StartPart {
   async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine, snapshot: Buffer, created: string, designs: DesignFreeze): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
-    const setup = claudeReviewDecision(this.#settings.config, plan.review);
+    // A workflow claim's reviewers as its snapshot was settled: by what the workflow turns off, which a snapshot frozen with SF_REVIEW=off does not tell.
+    const frozen = parseSnapshot(snapshot).payload.workflow;
+    const setup = claudeReviewDecision(this.#settings.config, plan.review, engine.engine === 'workflow' && this.#settings.config.review ? reviewsOff(frozen) : undefined);
     const fixSession = fixSessionDecision(this.#settings.config, plan.fixSession, workspace.name, ticket);
     // A Restart's claim releases the earlier run's agent scratch for good (agent-scratch.ts). A workflow claim of the approved text freezes its write grant (the approved ## Files); a classic or unapproved claim has none.
     await releaseAllAgentScratch(this.#store.jobs.dir(workspace.name, ticket)).catch((error: unknown) => console.error(error));
@@ -378,7 +380,7 @@ export class StartPart {
     await publishClaimNote(this.#store.jobs, job, snapshot); // a failed calibration's one Stream note (src/execution/workflow-budget.ts)
     // The steps' own lists are the snapshot's.
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
-      job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(parseSnapshot(snapshot).payload.workflow),
+      job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(frozen),
     });
     return { workspace, ticket, base, continues, buildsOn, branch, worktree, images };
   }

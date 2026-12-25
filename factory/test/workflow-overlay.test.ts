@@ -253,6 +253,39 @@ test('Save: refused drafts are overlay_invalid with the message only and keep th
   }
 });
 
+test('Preview and Save check the reviews a draft turns off as a claim on the workspace\'s engine would: on the workflow engine the gate off is taken and both off are refused, also beside a last review; on the classic engine both get the quality floor\'s answer', async () => {
+  const { root, service, repo } = await settings('ov-reviews');
+  // Claude reviews only where the gate is off or a Task asks for it, so that the gate counts.
+  const config: Config = { ...service.config, stateDir: join(root, 'state'), gate: { on: true, codexPath: 'codex' }, claudeReview: 'ticket' };
+  const at: OverlayService = { ...service, config };
+  const gateOff = `${STARTER}steps:\n  codex_gate: {enabled: false}\n`;
+  const bothOff = `${gateOff}  claude_review: {enabled: false}\n`;
+  const invalid = (message: string) => ({ valid: false, diagnostic: { code: 'overlay_invalid', message } });
+  const FLOOR = 'Every route to a delivery step must run a review; one does not.';
+  const NONE = 'No review is left: the Claude review is off here, and the Codex gate is off too (workflows/app.yaml: steps.codex_gate.enabled). The last review does not replace them.';
+  const skill = join(root, 'team-review');
+  await mkdir(skill);
+  await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\nRead every changed line.\n');
+  const lastReview = (on: boolean): Promise<void> => saveRegistry({ workspaces: { app: { read_checkout: repo, ...(on ? { last_review_skill: skill } : {}) } } }, root);
+
+  // No settings of its own: the classic engine.
+  assert.deepEqual(await previewWorkflowOverlay('app', gateOff, at), invalid(FLOOR));
+  assert.deepEqual(await previewWorkflowOverlay('app', bothOff, at), invalid(FLOOR));
+  await lastReview(true);
+  assert.equal((await previewWorkflowOverlay('app', bothOff, at)).valid, true);
+
+  await mkdir(join(config.stateDir, 'workspace-engines'), { recursive: true, mode: 0o700 });
+  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
+  await writeFile(join(config.stateDir, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
+  assert.deepEqual(await previewWorkflowOverlay('app', bothOff, at), invalid(NONE), 'beside a last review');
+  await lastReview(false);
+  assert.deepEqual(await previewWorkflowOverlay('app', bothOff, at), invalid(NONE));
+  await assert.rejects(saveWorkflowOverlay('app', bothOff, null, at), refusal('overlay_invalid', NONE));
+  assert.equal((await previewWorkflowOverlay('app', gateOff, at)).valid, true);
+  await saveWorkflowOverlay('app', gateOff, null, at);
+  assert.equal(await readFile(overlay(root), 'utf8'), gateOff);
+});
+
 test('Save compares the digest under the lock: a file created, changed or removed since it was read is overlay_changed and stays as it is', async () => {
   const { root, service } = await settings('ov-conflicts');
   await mkdir(join(root, 'workflows'), { mode: 0o700 });

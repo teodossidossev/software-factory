@@ -427,13 +427,27 @@ export function claudeReviewSetting(env: NodeJS.ProcessEnv = process.env): NonNu
   return mode;
 }
 
+// Why a step does not run that the job's frozen workflow has off (enabled: false), whoever turned it
+// off: a settings file or the Task's own override.
+export const OFF_BY_WORKFLOW = 'the job\'s workflow turns it off';
+
+// Which of the two reviews a job's workflow turns off.
+export interface ReviewsOff { claude: boolean; codex: boolean }
+
 // Whether the Claude review runs on a job, decided at Start from the setting, the Task
-// file's review (taskReview) and the gate, with the reason for the job's review_setup event. With
-// the gate off Claude reviews every job; otherwise review: claude and review: codex win, and
-// without them SF_CLAUDE_REVIEW decides (absent: always).
-export function claudeReviewDecision(config: Pick<Config, 'claudeReview' | 'gate'>, review: TaskReview | undefined): { claude_review: boolean; reason: string } {
-  if (!config.gate.on) {
-    return { claude_review: true, reason: `the gate is off (${config.gate.reason})` };
+// file's review (taskReview), the gate and, on the workflow engine, what the job's workflow turns off
+// (off), with the reason for the job's review_setup event. With the gate off, by its setting or by the
+// workflow, Claude reviews every job; otherwise review: claude and review: codex win, and without them
+// SF_CLAUDE_REVIEW decides (absent: always). Never yes for a Claude review that off turns off.
+export function claudeReviewDecision(config: Pick<Config, 'claudeReview' | 'gate'>, review: TaskReview | undefined, off?: ReviewsOff): { claude_review: boolean; reason: string } {
+  const chosen = claudeReviewChoice(config, review, off?.codex === true);
+  return chosen.claude_review && off?.claude === true ? { claude_review: false, reason: 'the job\'s workflow turns the Claude review off' } : chosen;
+}
+
+// The choice of claudeReviewDecision before the workflow's word on the Claude review itself.
+function claudeReviewChoice(config: Pick<Config, 'claudeReview' | 'gate'>, review: TaskReview | undefined, gateOff: boolean): { claude_review: boolean; reason: string } {
+  if (gateOff || !config.gate.on) {
+    return { claude_review: true, reason: `the gate is off (${gateOff || config.gate.on ? OFF_BY_WORKFLOW : config.gate.reason})` };
   }
   if (review !== undefined) {
     return { claude_review: review === 'claude', reason: `the Task file says review: ${review}` };
@@ -666,8 +680,8 @@ export function handoffSetting(env: NodeJS.ProcessEnv = process.env): Config['ha
   return mode;
 }
 
-// Whether a job of a workspace is handed over at ready: the workspace's handoff in
-// workspaces.json wins over SF_HANDOFF. undefined: hand it over; else the notice that names the
+// Whether the settings hand a job of a workspace over at ready: the workspace's handoff in
+// workspaces.json wins over SF_HANDOFF. undefined: they do; else the notice that names the
 // setting which turned it off (the job's handoff_skipped, shown by sf status and the dashboard).
 export function handoffOffNotice(own: HandoffMode | undefined, global: HandoffMode, ticket: string): NonNullable<Job['handoff_skipped']> | undefined {
   if ((own ?? global) === 'checkout') {
@@ -678,6 +692,9 @@ export function handoffOffNotice(own: HandoffMode | undefined, global: HandoffMo
     message: own === 'off' ? `${ticket}: ready; hand-over off for this workspace (handoff "off" in workspaces.json)` : `${ticket}: ready; hand-over off (SF_HANDOFF=off)`,
   };
 }
+
+// The notice of a job whose workflow turns the hand-over off, where handoffOffNotice has none.
+export const handoffOffByWorkflow = (ticket: string): NonNullable<Job['handoff_skipped']> => ({ code: HANDOFF_OFF_CODE, message: `${ticket}: ready; hand-over off (${OFF_BY_WORKFLOW})` });
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const claudePath = env.SF_CLAUDE || undefined;

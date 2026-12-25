@@ -49,7 +49,7 @@ export async function stepsFacts(jobs: JobStore, job: Job, read: { gate: boolean
     tests: await checkFact(jobs, job, 'tests', read.results, preparing && seen.open.tests.size > 0),
     e2e: await checkFact(jobs, job, 'e2e', read.results, preparing && seen.open.e2e.size > 0),
   };
-  const steps: StripSteps = runEngine(jobEngine, job) === 'workflow' ? await workflowSteps(jobs, job)
+  const steps: StripSteps = runEngine(jobEngine, job) === 'workflow' ? await workflowSteps(jobs, job, read.gate)
     : await classicSteps(job, read.gate, read.configRoot, read.progress, checks, seen.mrPrompt);
   // A gate level that cannot be read leaves whether the gate runs unknown.
   steps.enabled = gateLevel === 'failed' ? { ...steps.enabled, codex_gate: null } : steps.enabled;
@@ -172,10 +172,11 @@ async function classicSteps(job: Job, gate: boolean, configRoot: string, progres
 }
 
 // The workflow engine's steps, from the job's frozen snapshot (a handler enabled when a step bound
-// to it is enabled with all its ancestors) and its checkpoint (the handlers of the active cursor and
+// to it is enabled with all its ancestors; the Codex gate only while it is on in sf serve too (gate),
+// since the frozen step holds the workflow's word alone) and its checkpoint (the handlers of the active cursor and
 // parallel child attempts). A snapshot or checkpoint that cannot be read is logged: every step unknown
 // (which one runs is not known either), none active.
-async function workflowSteps(jobs: JobStore, job: Job): Promise<StripSteps> {
+async function workflowSteps(jobs: JobStore, job: Job, gate: boolean): Promise<StripSteps> {
   const dir = jobs.dir(job.workspace, job.ticket);
   const snapshot = await factRead(job, 'the workflow snapshot', () => readWorkflowSnapshot(dir));
   const checkpoint = await factRead(job, 'the workflow checkpoint', () => new WorkflowCheckpointStore(dir, job, NO_SCRUB).load());
@@ -191,5 +192,5 @@ async function workflowSteps(jobs: JobStore, job: Job): Promise<StripSteps> {
   const steps = new Map(placed.flatMap(({ node }) => (isGroup(node) ? [] : [[node.id, node] as const])));
   const live = checkpoint === undefined ? [] : [...activeAttempts(checkpoint)].map((attempt) => checkpoint.attempts[attempt]);
   const handlers = live.map((record) => (record?.disposition === 'active' ? steps.get(record.stepId) : undefined)).map((step) => (step === undefined ? undefined : handlerOf(step)));
-  return { enabled, active: [...new Set(handlers.filter((handler) => handler !== undefined))] };
+  return { enabled: { ...enabled, codex_gate: enabled.codex_gate && gate }, active: [...new Set(handlers.filter((handler) => handler !== undefined))] };
 }

@@ -12,6 +12,7 @@ import { MAX_TASK_BYTES } from '../../src/task-file.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE } from '../../src/workflow-snapshot.js';
 import { killGroup } from './children.js';
+import { rowWritten } from './decision-rows.js';
 import { call, codexScript, type Env, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewScript, runCli, runnerPids, script, serve, type Served, stop } from './harness.js';
 
 export const TIMEOUT = { timeout: 240_000 };
@@ -197,7 +198,10 @@ export async function restarted(w: World, change: () => Promise<void>): Promise<
 }
 
 // What a refused settlement must leave as it was.
-export const recorded = (w: World): Promise<string[]> => Promise.all(['ledger.json', 'events.jsonl', CHECKPOINT_FILE, 'job.json', 'decisions.jsonl'].map((name) => readFile(fileOf(w, name), 'utf8').catch(() => 'none')));
+export async function recorded(w: World): Promise<string[]> {
+  await rowWritten(w.jobs.dir('app', T));
+  return Promise.all(['ledger.json', 'events.jsonl', CHECKPOINT_FILE, 'job.json', 'decisions.jsonl'].map((name) => readFile(fileOf(w, name), 'utf8').catch(() => 'none')));
+}
 
 // The one pending request's ID, and an answer of the user's to it.
 export async function requestOf(w: World): Promise<string> {

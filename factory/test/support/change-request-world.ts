@@ -10,6 +10,7 @@ import { saveRegistry } from '../../src/registry.js';
 import { lockPath } from '../../src/runner.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE, type WorkflowSnapshotV1 } from '../../src/workflow-snapshot.js';
+import { rowWritten } from './decision-rows.js';
 import { eventsOf, exists, mrText, until } from './gate.js';
 import { call, type Env, git, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, type Served, stop, waitFor } from './harness.js';
 
@@ -188,6 +189,7 @@ export async function pickedUp(w: World, at: At): Promise<void> {
   await assertToldOnce(w, 1);
   assert.equal(begunSince(at.checkpoint, await checkpointOf(w)).filter((step) => step === 'commit').length, 1);
   const logs = async (): Promise<string[]> => [...await Promise.all(['events.jsonl', 'decisions.jsonl', CHECKPOINT_FILE].map((name) => readFile(join(w.dir, name), 'utf8'))), ...await readdir(join(w.dir, 'queue'))];
+  await rowWritten(w.dir);
   const before = await logs();
   await restart(w);
   await new Promise((resolve) => setTimeout(resolve, 1_500));

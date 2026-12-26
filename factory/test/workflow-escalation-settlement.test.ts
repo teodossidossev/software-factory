@@ -21,6 +21,7 @@ import { requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decis
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { killGroup } from './support/children.js';
 import { act } from './support/dashboard-client.js';
+import { rowWritten } from './support/decision-rows.js';
 import { call, type Env, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, stop } from './support/harness.js';
 
 const TIMEOUT = { timeout: 240_000 };
@@ -111,7 +112,10 @@ const statuses = async (w: World): Promise<string[]> => (await w.jobs.readLedger
 // The saved Fix sections, by the iteration each was sent at (src/fix-history.ts).
 const fixesOf = async (w: World): Promise<number[]> => (await Promise.all([1, 2, 3, 4].map((n) => readFile(join(w.jobs.iterationDir('app', T, n), 'fix.md')).then(() => [n], () => [])))).flat();
 // What a refused settlement must leave as it was.
-const recorded = (w: World): Promise<string[]> => Promise.all(['ledger.json', 'events.jsonl', CHECKPOINT_FILE, 'job.json', 'decisions.jsonl'].map((name) => readFile(fileOf(w, name), 'utf8')));
+async function recorded(w: World): Promise<string[]> {
+  await rowWritten(w.jobs.dir('app', T));
+  return Promise.all(['ledger.json', 'events.jsonl', CHECKPOINT_FILE, 'job.json', 'decisions.jsonl'].map((name) => readFile(fileOf(w, name), 'utf8')));
+}
 // The same but the log, to which a restart of sf serve adds its own events.
 const carried = async (w: World): Promise<string[]> => (await recorded(w)).toSpliced(1, 1);
 

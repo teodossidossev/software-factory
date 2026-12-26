@@ -89,11 +89,11 @@ test('an Accept needs a failed run: the workflow engine refuses an unavailable o
   const failed = { command: 'npm test', started_at: '2026-12-04T00:00:00.000Z', ended_at: '2026-12-04T00:01:00.000Z', outcome: 'failed' } as TestsRecord;
   const unavailable = { ...failed, outcome: 'unavailable', reason: 'the backend is down' } as TestsRecord;
   const refused = (record: TestsRecord | undefined, kind: 'tests' | 'e2e', message: RegExp): void => assert.throws(
-    () => checkAcceptable(record, kind, 3, true),
+    () => checkAcceptable(record, kind, 3),
     (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && message.test(error.message),
   );
-  assert.doesNotThrow(() => checkAcceptable(failed, 'tests', 3, true));
-  assert.doesNotThrow(() => checkAcceptable(failed, 'e2e', 3, true));
+  assert.doesNotThrow(() => checkAcceptable(failed, 'tests', 3));
+  assert.doesNotThrow(() => checkAcceptable(failed, 'e2e', 3));
   refused(undefined, 'tests', /^sf accept needs a failed run of the test command on the last iteration \(3\); it has none\.$/u);
   refused({ ...failed, outcome: 'passed' }, 'e2e', /e2e command .* its run says passed\.$/u);
   refused({ ...failed, outcome: 'accepted_failing', accepted_from: 'failed' } as TestsRecord, 'tests', /its run says accepted_failing\.$/u);

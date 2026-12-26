@@ -327,11 +327,10 @@ test('runGuardedHook: /bin/sh with the verified script and its stdin, raw output
   assert.deepEqual(await readdir(f.tmpRoot), []);
 });
 
-test('commandGuardFor: none for a classic claim; a workflow claim whose launch cannot be built gets a guard that refuses every run (fail closed), never the classic sandbox', async () => {
+test('commandGuardFor: a workflow claim whose launch cannot be built gets a guard that refuses every run (fail closed)', async () => {
   const job = { workspace: 'app', ticket: 'T-1', created_at: '2026-12-14T09:00:00.000Z', engine: 'workflow', worktree: '/wt' } as unknown as Job;
   // Ports whose store cannot be read: building the launch throws.
   const broken = { store: {}, locks: {}, settings: { config: {} } } as unknown as WorkflowPorts;
-  assert.equal(await commandGuardFor(broken, { ...job, engine: 'classic' } as Job, 'tests'), undefined);
   const original = console.error;
   console.error = () => undefined;
   let guard: GuardedCommand | undefined;

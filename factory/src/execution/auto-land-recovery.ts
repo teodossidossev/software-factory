@@ -9,9 +9,9 @@
 // Under the operation lock and the workspace's Git lock the run (created_at), the iteration, the open
 // merge request's identity (the record's, the host's status) and both branch tips (the local branch,
 // origin's) are checked to be the attempted commit before the worktree is attached again. The route is
-// chosen before Git changes (workflow-landing-recovery.ts): a run on the workflow engine goes back to its
-// Implementer step, for a merge conflict turn too, or the recovery is refused; a classic one recovers the
-// classic way. The prepared commit is cleared. The base is fetched
+// chosen before Git changes (workflow-landing-recovery.ts): the run goes back to its
+// Implementer step, for a merge conflict turn too, or the recovery is refused.
+// The prepared commit is cleared. The base is fetched
 // (resolveTarget) and, when it moved, merged into the branch in the worktree (`git merge --no-ff
 // origin/<base>`). A clean merge, or a base already in the branch, goes straight to the Fix; a
 // conflict is the merge conflict turn first (the merge left in progress, MERGE_HEAD), whose end
@@ -21,7 +21,7 @@
 // records the landing, the pushed commit, the base, the commit the Clean commit sits on (fix_parent_sha:
 // after a conflict only the write that applies the Fix sets it) and the merge request. The Fix is sent
 // once per landing (a second request of the same id is refused); a failure before the job works puts the
-// branch and the job back, local changes kept (putBack), and for a workflow run its checkpoint and the
+// branch and the job back, local changes kept (putBack), and the run's checkpoint and the
 // worktree, removed when the take-back made it and nothing in it would be lost (landing_rollback_failed
 // when a part of it fails or is left out for that, the others done all the same). MR preparation then
 // prepares against that base (MrPart's #target), commits one Clean
@@ -56,7 +56,7 @@ import { mergeConflictTurn, readJobFindings, sessionBlocks } from './prompts.js'
 import type { FixOptions, Live } from './shared.js';
 import { budgetStopNow, settledBeforeStop } from './workflow-budget.js';
 import { checkpointStore, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { checkNotStarted, enterFix, landingRoute, leaveFix, onWorkflow, RECOVER_STARTED } from './workflow-landing-recovery.js';
+import { checkNotStarted, enterFix, landingRoute, leaveFix, RECOVER_STARTED } from './workflow-landing-recovery.js';
 
 // The Fix's text kept in the job's directory while the merge conflict turn runs.
 export const LANDING_FIX_FILE = 'landing-fix.md';
@@ -170,7 +170,7 @@ export async function abortMerge(cwd: string): Promise<void> {
   }
 }
 
-// Refuses (landing_worktree_changed) a take-back on the workflow engine into a worktree still there (its
+// Refuses (landing_worktree_changed) a take-back into a worktree still there (its
 // removal failed at the push) that holds changes of tracked files or a merge in progress, is on a branch
 // other than the job's, or cannot be read: the merge, the Fix or a rollback would take the changes, or
 // leave it off that branch. Untracked files are no reason: a merge that would take one is refused (mergeBase). Else the commit it is detached at,
@@ -332,7 +332,7 @@ export async function recoveryRequest(forge: Forge, job: Job, merged = false): P
 
 // The checks of a recovered branch's push (MrPart's #approve, before the plain push): commit's sole
 // parent is fix_parent_sha; the pushed commit and the base are in it; the job's merge request is the
-// landing's and open on the host, with exact (a recovery on the workflow engine) from the pushed branch
+// landing's and open on the host, with exact (landsRecovered) from the pushed branch
 // into the base too (recoveryRequest); origin's branch is still the pushed commit, or commit already: an
 // earlier push of it that origin took and that was cut off before the job was saved as pushed, which the
 // plain push then finds up to date. landing_recovery_mismatch otherwise.
@@ -430,13 +430,13 @@ export class LandingRecovery {
   // with an open merge request, not recovering from this landing already.
   // A pushed job that already holds this landing's record was cut off before its Fix went out (the state change to working is
   // the dispatch): it is taken up again (recoverInRunner).
-  // The request of a run on the workflow engine may be recorded closed or merged here (a status refresh): whether its take-back was
+  // The request of a pushed job may be recorded closed or merged here (a status refresh): whether the take-back was
   // cut off, on the landing's record, is asked first (recoverInRunner, checkNotStarted), then that it is open.
   check(job: Job, landingId: string): void {
     if (job.landing_recovery?.landing_id === landingId && job.state !== 'pushed') {
       throw new FactoryError('landing_recovered', `${job.workspace}/${job.ticket} recovers from this landing already.`);
     }
-    if (job.state !== 'pushed' || job.mr === null || !onWorkflow({ settings: this.#settings }, job)) {
+    if (job.state !== 'pushed' || job.mr === null) {
       this.#checkOpen(job);
     }
   }
@@ -472,7 +472,7 @@ export class LandingRecovery {
         throw mismatch(job, 'its merge request is not the landing\'s');
       }
       const ports = this.#ports();
-      checkNotStarted(ports, job, record);
+      checkNotStarted(record);
       this.#checkOpen(job);
       const sha = record.key.sha;
       const workspace = await this.#settings.resolve(workspaceName);
@@ -490,7 +490,7 @@ export class LandingRecovery {
       let before = job;
       let undo = false; // whether a failure has something to roll back
       let attached = false;
-      // The worktree before the take-back, on the workflow route: made by it (nothing stood at its path), or there on a
+      // The worktree before the take-back: made by it (nothing stood at its path), or there on a
       // detached commit.
       let made = false;
       let detached: string | undefined;
@@ -514,12 +514,10 @@ export class LandingRecovery {
             throw mismatch(job, `the branch tips (local ${local === '' ? 'missing' : local}, origin ${remote === '' ? 'not readable' : remote}) are not the attempted ${sha}`);
           }
           before = job;
-          if (route !== undefined) {
-            detached = await checkUnchanged(job, worktree);
-            made = !existsSync(worktree);
-            await this.#markStarted(job, request.landing_id);
-            undo = true;
-          }
+          detached = await checkUnchanged(job, worktree);
+          made = !existsSync(worktree);
+          await this.#markStarted(job, request.landing_id);
+          undo = true;
           await attachWorktree(checkout, worktree, branch);
           attached = true;
         });
@@ -531,27 +529,24 @@ export class LandingRecovery {
         if (merged.kind === 'failed') {
           throw new FactoryError(merged.failure.code, merged.failure.message);
         }
-        undo = true;
         // Written with the state change to working (the dispatch), not before: a job still pushed never counts as recovered.
         const parent = merged.kind === 'conflict' ? null : merged.kind === 'merged' ? merged.commit : sha;
         job = { ...job, worktree, prepared_commit: null, base_commit: target.commit, landing_recovery: { landing_id: request.landing_id, pushed_sha: sha, base_sha: target.commit, fix_parent_sha: parent, mr: record.mr } };
-        if (route !== undefined) {
-          await enterFix(ports, route, job, request.landing_id);
-        }
+        await enterFix(ports, route, job, request.landing_id);
         if (merged.kind !== 'conflict') {
           // from: pushed (check): recover_landing
           const sent = await this.#peers().fix(job, request.fix, { fromLanding: true }, RECOVERY_NOTE);
           return { state: 'working' as const, iteration: sent.iteration - 1 };
         }
         await writeFileAtomic(this.#fixPath(job), Buffer.from(request.fix));
-        if (route !== undefined && (await ownedImplementerSession(this.#store.jobs.dir(workspaceName, ticket), job).catch(() => undefined)) !== job.session_id) {
+        if ((await ownedImplementerSession(this.#store.jobs.dir(workspaceName, ticket), job).catch(() => undefined)) !== job.session_id) {
           job = { ...job, session_id: null }; // its scratch was released: the turn starts a new session
         }
         // from: pushed (check)
         working = await this.#store.transition(job, 'working', 'recover_landing', undefined, undefined, RECOVERY_NOTE);
       } catch (error) {
         // Dispatched once the job works: its attempt is the pickup's to run again.
-        if (route !== undefined && (await this.#store.jobs.read(workspaceName, ticket))?.state === 'working') {
+        if ((await this.#store.jobs.read(workspaceName, ticket))?.state === 'working') {
           throw error;
         }
         if (undo) {
@@ -572,10 +567,10 @@ export class LandingRecovery {
               return undefined;
             })],
             [`the file ${LANDING_FIX_FILE} could not be removed`, () => rm(this.#fixPath(job), { force: true })],
-            ['the workflow\'s checkpoint could not be put back', async () => (route === undefined ? undefined : leaveFix(ports, route, job))],
+            ['the workflow\'s checkpoint could not be put back', () => leaveFix(ports, route, job)],
           ]);
           // Not all back: said on the job and as the landing's end, never passed off as restored.
-          const kept = route === undefined || (made && existsSync(worktree));
+          const kept = made && existsSync(worktree);
           const failure = (): { code: string; message: string } => ({
             code: 'landing_rollback_failed',
             message: `The automatic landing's recovery failed (${said(error).slice(0, 300)}) and was not all undone: ${failures.join('; ')}.${kept ? ` Its worktree is ${worktree}.` : ''}`.slice(0, 1000),
@@ -593,7 +588,7 @@ export class LandingRecovery {
     });
   }
 
-  // The workflow route's take-back about to begin, on the landing's record as it is now: still recovering, else refused.
+  // The take-back about to begin, on the landing's record as it is now: still recovering, else refused.
   async #markStarted(job: Job, landingId: string): Promise<void> {
     const { stateDir } = this.#settings.config;
     const record = await readLanding(stateDir, landingId);
@@ -615,7 +610,7 @@ export class LandingRecovery {
     const stop = async (message: string, files: string[] = []): Promise<void> => {
       await recordBasePreparation(this.#store.jobs, job, 'merge', { state: 'failed', files }, recovery.landing_id);
       const { job: left, stuck } = await this.#aborted(job, cwd);
-      // A workflow run's finished sessions settled first: past the cap its budget stop is the stop. It is published on the
+      // The run's finished sessions settled first: past the cap its budget stop is the stop. It is published on the
       // stored job, so the aborted merge's fields are written before it: a cut in between keeps them.
       if (await this.#overBudget(left)) {
         await this.#store.jobs.write(left);
@@ -667,11 +662,7 @@ export class LandingRecovery {
 
   // Whether the run's frozen budget stops it now, its finished sessions counted (what settledBeforeStop will find).
   async #overBudget(job: Job): Promise<boolean> {
-    const ports = this.#ports();
-    if (!onWorkflow(ports, job)) {
-      return false;
-    }
-    const store = await checkpointStore(ports, job);
+    const store = await checkpointStore(this.#ports(), job);
     const snapshot = await store.snapshot().catch(() => undefined); // data the recovery has to judge, as settledBeforeStop
     const checkpoint = snapshot === undefined ? undefined : await store.load().catch(() => undefined);
     return snapshot !== undefined && (await budgetStopNow(this.#store.jobs, job, snapshot, checkpoint))?.code === 'cost_cap';

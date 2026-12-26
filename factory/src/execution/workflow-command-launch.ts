@@ -1,10 +1,9 @@
-// The guarded launch of a workflow claim's command steps (ADR 0006, "Guards and protected paths"):
+// The guarded launch of a run's command steps (ADR 0006, "Guards and protected paths"):
 // the workspace's test and e2e commands (runGuardedCommand, through runTestCommand's guard) and the
-// workflow's hooks (runGuardedHook). Selected by the job's frozen claim (jobEngine: job.engine
-// workflow, whatever the step's command binding is, a registered shell binding included); a classic
-// claim keeps the classic sandbox of src/test-command.ts exactly as it is.
+// workflow's hooks (runGuardedHook), whatever the step's command binding is, a registered shell
+// binding included.
 //
-// A guarded run is the classic run's bubblewrap sandbox (bwrapArgs: the system read-only, the job's
+// A guarded run is the bubblewrap sandbox of src/test-command.ts (bwrapArgs: the system read-only, the job's
 // path denials hidden, the worktree and the e2e run directory bound) with the protected path policy
 // of src/protected-paths.ts on top, built for the run's actual folder (the job's worktree, or the
 // detached worktree of a run on the merge): after the worktree and e2e binds, the run's private
@@ -113,9 +112,8 @@ export interface WorkflowCommandLaunch {
   hooks?: AttemptHooks | undefined;
 }
 
-// The guard of a workflow claim's command step (commandLaunchFor), or none for a classic claim. A
-// launch that cannot be built for a workflow claim fails closed: a guard that refuses every run
-// (preparation_failed), never the classic sandbox.
+// The guard of a job's command step (commandLaunchFor), or none for a job without a worktree. A
+// launch that cannot be built fails closed: a guard that refuses every run (preparation_failed).
 export async function commandGuardFor(ports: WorkflowPorts, job: Job, handler: CommandHandler, resolvedPorts: readonly number[] = []): Promise<GuardedCommand | undefined> {
   try {
     const launch = await commandLaunchFor(ports, job, handler, resolvedPorts);
@@ -152,12 +150,12 @@ export function commandPosition(checkpoint: WorkflowCheckpointV1 | undefined, wo
   return child === undefined ? { stepId: step.id, attempt: null } : { stepId: child[0], attempt: child[1] };
 }
 
-// The guarded launch of a job's command step: none for a classic claim; for a workflow claim, the
+// The guarded launch of a job's command step: none for a job without a worktree; else that of the
 // step the frozen workflow runs the handler as (the paired screenshots' visual too,
 // src/execution/workflow-visual.ts), its binding, lock and ports. Recovery data that does
 // not verify still launches guarded: the policy refuses without a verified snapshot (fail closed).
 export async function commandLaunchFor(ports: WorkflowPorts, job: Job, handler: CommandHandler | 'visual', resolvedPorts: readonly number[] = []): Promise<WorkflowCommandLaunch | undefined> {
-  if (job.engine !== 'workflow' || job.worktree === null) {
+  if (job.worktree === null) {
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => {

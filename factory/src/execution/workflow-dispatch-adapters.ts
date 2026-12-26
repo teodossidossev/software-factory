@@ -1,4 +1,4 @@
-// The classic steps both engines run as they are, shared by the classic parts and the workflow's dispatch:
+// The classic steps the workflow runs as they are, shared by the classic parts and the workflow's dispatch:
 // the simplification pass's material (simplifyInput, ReviewsPart's) and the end of MR preparation, the
 // branch ready for the user's review (readyStep, MrPart's). Each does exactly what the classic step did; the
 // classic parts call them where the step was. The step helpers both sides read (stepHandler, isDeliveryStep, usageKeysOf).
@@ -30,7 +30,6 @@ import type { TestsRecord } from '../test-command.js';
 import type { AcceptRecord, AttemptRecord, BoundResultRef, ContinuationAction, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { pendingRequests } from '../workflow-decision-records.js';
 import { type CommandKind, evaluateCommand, evaluateSequential, isCommandEdge, type Transition, type WorkflowContext, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { isStockTransition, OWNERSHIP_FACTS, place, STOCK_EDGES } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
@@ -193,7 +192,7 @@ export const RESULT_STEP: Readonly<Record<string, BoundResultRef['step']>> = {
   skill: 'skill',
 };
 
-// The delivery builtins that go the classic way on both engines (ADR 0006): commit, hand-over, push.
+// The delivery builtins that go the classic way (ADR 0006): commit, hand-over, push.
 const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover', 'push'];
 
 // Whether a node is a delivery step: its action's handler is one of the delivery builtins.
@@ -461,10 +460,10 @@ export async function roundJoin(jobs: JobStore, job: Job): Promise<{ results: Ma
 // read back verified) and completed at needs_human; the stock edges at simplify (Skip, Simplify, Say)
 // take it. Each completion after its after hooks (completeHooked); a hook that stopped the run (its
 // durable stop, its sandbox's hold, or a run that moved on while the lock was given up) is published
-// here (publishHalted) and true returned: the offer is not. Nothing for an old run,
-// without a published result, or a cursor elsewhere. Only under the operation lock, in the runner.
+// here (publishHalted) and true returned: the offer is not. Nothing
+// without a published result, or with the cursor elsewhere. Only under the operation lock, in the runner.
 export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: { id: string; path: string } | undefined): Promise<boolean> {
-  if (ref === undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  if (ref === undefined) {
     return false;
   }
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);

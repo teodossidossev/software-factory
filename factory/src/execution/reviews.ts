@@ -1,7 +1,7 @@
 // The review and gate pipeline: the Claude review of an iteration, the Codex gate at the
 // iteration's gate level, the ledger of findings (settle), the user's retry of a failed review and
 // override of a stopped gate, the simplification pass after a clean verdict, and the last review
-// that starts with the MR preparation after it (execution/last-review-step.ts).
+// that MR preparation waits for once dispatch reaches it (execution/last-review-step.ts).
 // The gate runs inside the wrapper of the sessions' read denials, and every reviewer's
 // output is redacted (Redactor.output) right after its session ends, before it is stored or used.
 import { readFile } from 'node:fs/promises';
@@ -14,7 +14,7 @@ import { FactoryError } from '../errors.js';
 import type { GateDecision } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
-import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, oldRun, type PauseStep, type SimplifyRecord } from '../jobs.js';
+import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type SimplifyRecord } from '../jobs.js';
 import { acceptUnapplied, checkBatch, overrideUnapplied, settleBatch, type StopBatch } from '../stop-findings.js';
 import { isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
@@ -25,7 +25,7 @@ import { USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { gateSandboxFor, type GateSandbox } from '../sandbox-restart.js';
 import { guardSuggestions, offerMessage, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput } from '../simplify.js';
 import { checkAcceptable } from './test-step.js';
-import { continuationScope, jobEngine, runEngine } from './workflow-dispatch.js';
+import { continuationScope, jobEngine, refuseOldRun } from './workflow-dispatch.js';
 import { hasContinuationFix } from './continuation-effects.js';
 import { judgedByGate } from './settled-round-evidence.js';
 import { settleSimplifyOffer } from './workflow-dispatch-adapters.js';
@@ -123,11 +123,11 @@ export class ReviewsPart {
   readonly #stop: StopPort;
   // The parts it calls (src/execution.ts wires them).
   readonly #peers: ReviewsPeers;
-  // The last review after a clean round, beside MR preparation.
+  // The last review of a clean round's change, at its step of the workflow in MR preparation.
   readonly #lastReview: LastReviewStep;
   // A workspace's own step after Implement, before the round.
   readonly #ownStep: OwnStep;
-  // The decision of a quick fix, before any round; on a workflow run the turn that publishes it asks (TurnsPart).
+  // The judgement of a quick fix, which the turn that publishes its iteration asks for (TurnsPart), and the end of its round (startReview).
   readonly quickFix: QuickFixStep;
   // What a round's preparation and capture read of the job (execution/review-round.ts).
   readonly #roundDeps: RoundDeps;
@@ -165,17 +165,19 @@ export class ReviewsPart {
   // both); with every verdict stored the outcome applies at once. A job without the Claude review gets the gate alone, which is then its review; one
   // whose gate runs used up the gate budget gets no gate. A review still running for the job is cancelled. Nothing with SF_REVIEW=off. Every caller
   // (the publish, the go-on after a settlement, the end of a conflict turn, the retry, the pick-up of a runner) goes through here. Only under the lock.
-  // A saved, unapplied Fix of the iteration starts its turn first, before any round or limit (TurnsPart.resumeFix). A job with quick_fix meets the
-  // quick fix's decision first, whatever SF_REVIEW says (QuickFixStep): quick goes on to MR preparation with no round; full goes on below. Then a job
+  // A saved, unapplied Fix of the iteration starts its turn first, before any round or limit (TurnsPart.resumeFix). A job with quick_fix, whose
+  // change was judged small as it was published, goes on to MR preparation with no round, whatever SF_REVIEW says (QuickFixStep.decide). A job
   // whose workflow stands on a workspace's own step runs that step (OwnStep.start), whose end starts the round, or the Fix it asks for.
-  async startReview(given: Job): Promise<void> {
+  async startReview(job: Job): Promise<void> {
     this.#runner.runnerJob();
     const { config } = this.#settings;
-    if (this.#stop.isStopping() || (await this.#peers.turns.resumeFix?.(given)) === true) {
+    if (this.#stop.isStopping() || (await this.#peers.turns.resumeFix?.(job)) === true) {
       return;
     }
-    const job = given.quick_fix === undefined ? given : await this.quickFix.decide(given);
-    if (job === undefined || !config.review || (await this.#ownStep.start(job))) {
+    if (job.quick_fix !== undefined) {
+      return this.quickFix.decide(job);
+    }
+    if (!config.review || (await this.#ownStep.start(job))) {
       return;
     }
     const { workspace, ticket, iteration } = job;
@@ -209,7 +211,7 @@ export class ReviewsPart {
     const review = claudeReviews(job) ? await this.#store.jobs.readReview(job.workspace, job.ticket, job.iteration) : undefined;
     const gate = await this.#store.jobs.readGate(job.workspace, job.ticket, job.iteration);
     const stored = { claude: review !== undefined && 'verdict' in review, gate: gate !== undefined && 'verdict' in gate };
-    const kept = stored.gate && !oldRun(job) && (await judgedByGate(this.#store.jobs, job, gate)); // the verdict of a gate that judged the saved round on a frozen workflow counts with the gate turned off since
+    const kept = stored.gate && (await judgedByGate(this.#store.jobs, job, gate)); // the verdict of a gate that judged the saved round on a frozen workflow counts with the gate turned off since
     const level = kept || !claudeReviews(job) || this.#settings.config.gate.on ? await this.#gateRuns(job, record) : undefined;
     const limit = await roundBudget(this.#holdPorts, job);
     const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns: level?.ran === true, stored: stored.gate, tokens: countedTokens(job), maxTokens: limit.budget });
@@ -407,9 +409,9 @@ export class ReviewsPart {
   async #acceptTests(job: Job, accepted: string[], gate: GateRecord | undefined, kind: 'tests' | 'e2e'): Promise<{ state: JobState; iteration: number; branch: string }> {
     const { workspace: workspaceName, ticket, iteration } = job;
     const record = await this.#store.jobs.readTests(workspaceName, ticket, iteration, kind);
-    // On the workflow engine only a proved failure is accepted (test-step.ts); a journal's replay stands on the waiver it saved.
+    // Only a proved failure is accepted (test-step.ts); a journal's replay stands on the waiver it saved.
     const saved = await savedWaiver(job, kind);
-    if (saved === undefined || record === undefined) checkAcceptable(record, kind, iteration, runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow');
+    if (saved === undefined || record === undefined) checkAcceptable(record, kind, iteration);
     const overridden = (await this.#store.jobs.readGateOverride(workspaceName, ticket, iteration)) !== undefined;
     const gateAccepted = claudeReviews(job) && !overridden && gate !== undefined && 'verdict' in gate && actedVerdict(withoutDropped(gate)) === 'clean' ? gate.accepted_sensitive : [];
     const from = saved?.accepted_from ?? record!.outcome;
@@ -421,10 +423,10 @@ export class ReviewsPart {
   // it accepted_risk, fix user_fix. Once an escalated or review_disputed stop has no escalated entry and no disputed contest left, the job goes on by
   // itself: a Fix section with the fixes the user decided, or else the review that was stopped runs again; after review_churn the settlement is only
   // recorded (sf say goes on). fix of a risk the arbiter accepted, at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at
-  // once. A batch (the dashboard's stop card) settles the stop's offered findings at once (src/stop-findings.ts settleBatch). A run on its frozen
-  // workflow settles in workflow-dispute-settlement.ts instead, but for a reopened arbiter's risk: that goes as the user's message (its checks, its
+  // once. A batch (the dashboard's stop card) settles the stop's offered findings at once (src/stop-findings.ts settleBatch). The run
+  // settles in workflow-dispute-settlement.ts instead, but for a reopened arbiter's risk: that goes as the user's message (its checks, its
   // journal), whose turn starts with the ledger written (UserTurns). The answer has the entry as it is after the reply: still accepted_risk where the
-  // workflow answered the message with a stop of its own.
+  // workflow answered the message with a stop of its own. A fix on an old run is refused before any of it (refuseOldRun); the runner's door refuses the rest.
   settle(workspaceName: string, ticket: string, id: string, decision: Decision, note?: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
   settle(workspaceName: string, ticket: string, batch: StopBatch): Promise<{ state: JobState }>;
   async settle(workspaceName: string, ticket: string, first: string | StopBatch, decision: Decision = 'accept', note = ''): Promise<unknown> {
@@ -434,7 +436,8 @@ export class ReviewsPart {
     }
     const request = { kind: 'settle', id: first, decision, note } as const;
     const job = decision === 'fix' ? await this.#store.job(workspaceName, ticket) : undefined;
-    if (job !== undefined && runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow') {
+    if (job !== undefined) {
+      refuseOldRun(this.#settings.engine ?? jobEngine, job);
       this.checkSettle(job, request);
       if (reopensArbiterRisk(await this.#store.jobs.readLedger(workspaceName, ticket), first, job.state)) {
         const { state } = await send({ kind: 'say', message: reopenedMessage(first), reopens: { id: first, note } }) as { state: JobState };
@@ -471,7 +474,7 @@ export class ReviewsPart {
   settleInRunner(workspaceName: string, ticket: string, request: Extract<RunnerRequest, { kind: 'settle' }>): Promise<unknown> {
     const read = (): Promise<Job> => this.#store.job(workspaceName, ticket);
     if ('offer_id' in request) {
-      const engine = (job: Job): 'classic' | 'workflow' => runEngine(this.#settings.engine ?? jobEngine, job);
+      const engine = () => 'workflow' as const;
       return lockedJob(this.#locks, { workspace: workspaceName, ticket }, () => settleBatch({ jobs: this.#store.jobs, job: read, engine, turns: this.#peers.turns }, request, new Date()));
     }
     const { id, decision, note } = request;
@@ -499,8 +502,7 @@ export class ReviewsPart {
     });
   }
 
-  // The ports a hold is published with, and the guarded launch of a workflow job's reviewer
-  // (workflow-agent-launch.ts's agentLaunchFor: none on a classic claim).
+  // The ports a hold is published with, and the guarded launch of a reviewer (workflow-agent-launch.ts's agentLaunchFor).
   get #holdPorts(): WorkflowPorts {
     return { store: this.#store, locks: this.#locks, settings: this.#settings };
   }
@@ -765,8 +767,7 @@ export class ReviewsPart {
   }
 
   // After the deciding clean verdict: the simplification pass when it is due, else MR
-  // preparation with the accepted paths (sensitive), and with it the iteration's last review
-  // (#prepare). A pass that already ended on this iteration (its runner stopped before the outcome
+  // preparation with the accepted paths (sensitive). A pass that already ended on this iteration (its runner stopped before the outcome
   // applied) applies its record; one that started on it and never ended (its runner stopped while
   // it ran) is recorded as failed and goes on, as a failed run does. First the iteration becomes
   // the baseline of later delta rounds (job.json's clean, src/review-delta.ts), written at once; a
@@ -796,18 +797,13 @@ export class ReviewsPart {
     }
   }
 
-  // MR preparation after a clean round (afterClean, the pass's outcome and its Skip): once it is
-  // under way, the iteration's last review starts beside it (LastReviewStep). Only under the lock.
+  // MR preparation after a clean round (afterClean, the pass's outcome and its Skip). Only under the lock.
   async #prepare(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void>; note?: import('../decision-records.js').DecisionNote }): Promise<{ state: JobState; iteration: number; branch: string }> {
-    const answer = await this.#peers.mr.prepareMr(job, sensitive, options);
-    if (answer.state === 'preparing_mr') {
-      await this.#lastReview.start(await this.#store.job(job.workspace, job.ticket));
-    }
-    return answer;
+    return this.#peers.mr.prepareMr(job, sensitive, options);
   }
 
   // Whether the MR preparation of the job waits for its iteration's last review, which then calls
-  // resume at its end; with startRun, one its preparation did not start starts (LastReviewStep.holds; reached: dispatch at the workflow's last_review step).
+  // resume at its end; with startRun and reached (dispatch at the workflow's last_review step) it starts first (LastReviewStep.holds).
   holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean, reached?: string): Promise<boolean> {
     return this.#lastReview.holds(job, resume, startRun, reached);
   }

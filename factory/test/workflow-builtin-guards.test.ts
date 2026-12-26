@@ -12,8 +12,6 @@ import {
   ALL_CAPABILITIES, BUILTIN_CAPABILITIES, BUILTIN_HANDLERS, type BuiltinBindings, type BuiltinCapability, type BuiltinInvocation, resolveBuiltin, runGuardedBuiltin,
 } from '../src/execution/workflow-builtin-guards.js';
 import { checkPushApproval, type CleanOutcome } from '../src/execution/mr-guards.js';
-import { runLiveBuiltin } from '../src/execution/workflow-builtin-guards.js';
-import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { FactoryError } from '../src/errors.js';
 import { WORKFLOW_BUILTIN_STOP } from '../src/execution/workflow-guarded-decisions.js';
 import type { Job } from '../src/jobs.js';
@@ -124,7 +122,7 @@ test('receipt reuse: a builtin attempt whose effect was recorded is not entered 
   assert.deepEqual(calls, ['commit /wt'], 'the commit ran once');
 });
 
-test('checkPushApproval (MrPart\'s #prepareApprovedPush): a workflow push needs the request\'s approval of its run and of the exact commit sent, whatever the push (a tip as it is, a handed-over branch\'s commit); a classic claim is not checked', () => {
+test('checkPushApproval (MrPart\'s #prepareApprovedPush): a workflow push needs the request\'s approval of its run and of the exact commit sent, whatever the push (a tip as it is, a handed-over branch\'s commit)', () => {
   const refused = (error: unknown): boolean => error instanceof FactoryError && error.code === 'push_approval_required';
   const workflowJob = { ...JOB, engine: 'workflow' } as Job;
   const tip = 'e'.repeat(40);
@@ -135,21 +133,11 @@ test('checkPushApproval (MrPart\'s #prepareApprovedPush): a workflow push needs 
   assert.doesNotThrow(() => checkPushApproval(workflowJob, tip, { run: JOB.created_at, oid: tip }), 'the tip itself approved');
   assert.throws(() => checkPushApproval({ ...workflowJob, state: 'handed_over' } as Job, tip, { run: JOB.created_at, oid: COMMIT }), refused, 'a handed-over branch\'s commit is compared too');
   assert.throws(() => checkPushApproval(workflowJob, 'f'.repeat(64), { run: JOB.created_at, oid: 'f'.repeat(40) }), refused, 'a full OID, never a prefix');
-  assert.doesNotThrow(() => checkPushApproval({ ...JOB, engine: 'classic' } as Job, COMMIT, undefined), 'a classic claim goes on as before');
-  assert.doesNotThrow(() => checkPushApproval({ ...JOB, engine: 'classic' } as Job, COMMIT, { run: 'x', oid: tip }), 'a classic claim ignores an approval');
   try {
     checkPushApproval(workflowJob, tip, undefined);
   } catch (error) {
     assert.match((error as Error).message, new RegExp(`sf approve --commit ${tip}`), 'the refusal names the commit to approve');
   }
-});
-
-test('runLiveBuiltin: a classic claim and a run pinned to classic go the classic way, unguarded', async () => {
-  const ports = { store: {}, locks: {}, settings: {} } as unknown as WorkflowPorts;
-  const { bindings, calls } = recording();
-  assert.deepEqual(await runLiveBuiltin(ports, { ...JOB, engine: 'classic' } as Job, 'evidence', bindings, INPUTS.evidence), { kind: 'classic' });
-  assert.deepEqual(await runLiveBuiltin(ports, { ...JOB, engine: 'workflow', workflow_superseded: { at: JOB.created_at } } as unknown as Job, 'evidence', bindings, INPUTS.evidence), { kind: 'classic' });
-  assert.deepEqual(calls, []);
 });
 
 test('the push builtin needs the request\'s approval of this run and a full commit OID before it is entered; the exact commit is compared with the one sent (checkPushApproval)', async () => {

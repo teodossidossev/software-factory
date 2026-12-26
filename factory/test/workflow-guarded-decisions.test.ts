@@ -292,22 +292,18 @@ test('floor credit: a guarded run\'s typed stop is an unavailable check that ear
     assert.deepEqual([check.disposition, check.floorEligible, check.reason, check.result?.status], ['unavailable', false, stop, 'needs_human'], stop);
     assert.equal(await current.core.jobs.failedTests('app', 'T-1'), 0, `${stop}: no failure counted, so no Fix`);
     const read = await current.core.jobs.readTests('app', 'T-1', 2);
-    assert.throws(() => checkAcceptable(read, 'tests', 2, true), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state', `${stop}: no Accept on the workflow engine`);
+    assert.throws(() => checkAcceptable(read, 'tests', 2), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state', `${stop}: no Accept on the workflow engine`);
     const evidence = await checkCommandEvidence(current.core.jobs, current.job, [check]);
     assert.equal(evidence.status, 'needs_human', `${stop}: no evidence for the floor`);
   }
 });
 
-test('classic parity: a classic claim gets no guard with or without a snapshot; a run without a guard keeps the classic record (no typed stop)', async () => {
+test('missing recovery data refuses a guarded launch; the unguarded command records its outcome', async () => {
   const current = await world();
-  const classic = { ...current.job, engine: 'classic' } as Job;
-  assert.equal(await commandGuardFor(current.ports, classic, 'tests'), undefined, 'with a snapshot');
   const bare = await world();
   await rm(join(bare.dir, 'workflow.snapshot.json'));
-  assert.equal(await commandGuardFor(bare.ports, { ...bare.job, engine: 'classic' } as Job, 'tests'), undefined, 'without a snapshot');
-  // A workflow claim without a snapshot is guarded and refuses (fail closed), never classic.
   assert.equal((await commandGuardFor(bare.ports, bare.job, 'tests'))?.launch.refused, 'preparation_failed');
-  // The classic sandbox's record of the same exits, through a fake bwrap that runs the command: no stop_code anywhere.
+  // The record of a command run without a guard, through a fake bwrap that runs it: no stop_code anywhere.
   const bin = join(current.dir, '..', 'fake-bin');
   await mkdir(bin, { recursive: true });
   await writeFile(join(bin, 'bwrap'), '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
@@ -415,7 +411,6 @@ test('commandLaunchFor: the frozen step, binding and position of a workflow clai
   const current = await world();
   const launch = (await commandLaunchFor(current.ports, current.job, 'tests'))!;
   assert.deepEqual([launch.refused, launch.context.step_id, launch.context.attempt, launch.context.executor, launch.credentials, launch.lock, launch.ports], [undefined, 'run_tests', null, { kind: 'command', handler: 'tests' }, [], null, []]);
-  assert.equal(await commandLaunchFor(current.ports, { ...current.job, engine: 'classic' } as Job, 'tests'), undefined);
   const broken = await world();
   await rm(join(broken.dir, 'workflow.snapshot.json'));
   assert.equal((await commandLaunchFor(broken.ports, broken.job, 'tests'))?.refused, 'preparation_failed');
@@ -458,14 +453,11 @@ test('the guarded words and the schema: the stop messages, the request prefix, t
   assert.equal(cause({ ...base, phase: 'running' }), false);
   assert.equal(cause({ ...base, reason: 'whatever' }), false);
   assert.equal(cause({ ...base, code: 'sandbox_unavailable' }), false);
-  const job = (code: string, message: string, extra: Partial<Job> = {}): Job => ({ state: 'needs_human', error: { code, message }, engine: 'workflow', ...extra }) as unknown as Job;
+  const job = (code: string, message: string): Job => ({ state: 'needs_human', error: { code, message }, engine: 'workflow' }) as unknown as Job;
   assert.equal(atGuardedStop(job('sandbox_unavailable', WORKFLOW_COMMAND_SANDBOX_STOP)), true);
   assert.equal(atGuardedStop(job('sandbox_unavailable', 'The workflow agent sandbox could not start: x.')), false);
   for (const code of ['sandbox_integrity_changed', 'command_unavailable', 'builtin_unavailable']) {
     assert.equal(atGuardedStop(job(code, 'x')), true, code);
-    assert.equal(atGuardedStop(job(code, 'x', { engine: 'classic' } as Partial<Job>)), false, `${code} classic`);
-    // A run pinned to classic since still runs its commands guarded: its guarded stops take the guarded Retry.
-    assert.equal(atGuardedStop(job(code, 'x', { workflow_superseded: {} } as unknown as Partial<Job>)), true, `${code} pinned`);
   }
 });
 

@@ -1058,7 +1058,7 @@ test('budget fuse: a wake is denied by the calibrated cap: an auto reset over 3Ã
   assert.deepEqual([released.kind, (released as { decision: { reason: unknown } }).decision.reason], ['cost_stop', calibratedCost(3.5)]);
 });
 
-test('budget fuse: a stock launch is admitted under the checkpoint\'s ownership and recorded on its attempt; past a cap it is refused, its attempt settled once as a proven zero; a classic or pinned run, and data the recovery has to judge, launch as before', async () => {
+test('budget fuse: a stock launch is admitted under the checkpoint\'s ownership and recorded on its attempt; past a cap it is refused, its attempt settled once as a proven zero; data the recovery has to judge is left to it', async () => {
   const { store, dir } = await fusedJob(grouped());
   const job = { ...FUSED_JOB, worktree: null } as unknown as Job;
   const ports = { store: { jobs: { dir: () => dir } as unknown as JobStore }, settings: {} };
@@ -1080,9 +1080,6 @@ test('budget fuse: a stock launch is admitted under the checkpoint\'s ownership 
   const before = await bytesOf(store);
   await assert.rejects(admitStockLaunch(ports, job, 'gate'), BudgetRefusal);
   assert.equal(await bytesOf(store), before);
-  // Classic (the selector, or a run pinned to classic): no admission.
-  await admitStockLaunch({ ...ports, settings: { engine: () => 'classic' } }, job, 'gate');
-  await admitStockLaunch(ports, { ...job, workflow_superseded: 'quick_fix' } as Job, 'gate');
   // A job whose data the recovery refuses (another run's created_at) is left to it.
   await admitStockLaunch(ports, { ...job, created_at: '2026-12-12T09:30:00.000Z' } as Job, 'gate');
 });

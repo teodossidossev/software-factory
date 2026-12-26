@@ -3,8 +3,8 @@
 // merged tree of the workflow frozen at the claim reach the real command, on the first preparation, a
 // Retry and a recovery, and the E2E comparison gets the same limit from its own start; the e2e ports
 // stay the registry's. Through the two steps alone, on a small workflow whose cursor stands on the
-// second step of the handler: which launches keep the existing settings (classic ones, pinned ones,
-// stock bindings, unusable values, a workflow that cannot be read), and what is logged.
+// second step of the handler: which launches keep the existing settings (stock bindings, unusable
+// values, a workflow that cannot be read), and what is logged.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -397,9 +397,6 @@ interface Launch {
   settings?: Record<string, string>;
   // Its run_on in the frozen snapshot, whatever the file's check says of it.
   runOn?: string | undefined;
-  classic?: 'claim';
-  // A run pinned to classic in job.json.
-  pinned?: true;
   // The snapshot's bytes replaced before the launch.
   snapshot?: string;
   // The command (default: one that hangs) and the registry's e2e ports (default: none).
@@ -437,9 +434,9 @@ async function launch(given: Launch): Promise<Launched> {
     const job = {
       workspace: 'app', ticket: T, branch: 'T-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: 'b'.repeat(40), target_commit: 'c'.repeat(40), worktree,
       prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false, state: 'preparing_mr', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
-      created_at: '2026-12-15T09:00:00.000Z', updated_at: '2026-12-15T09:00:00.000Z', mr: null, engine: given.classic === 'claim' ? 'classic' : 'workflow',
+      created_at: '2026-12-15T09:00:00.000Z', updated_at: '2026-12-15T09:00:00.000Z', mr: null, engine: 'workflow',
     } as unknown as Job;
-    await core.jobs.write({ ...job, ...(given.pinned === true ? { workflow_superseded: 'command' } : {}) });
+    await core.jobs.write(job);
     const dir = core.jobs.dir('app', T);
     const step = { executor: 'command', command: kind, lock: null, ports: [] };
     const template = {
@@ -457,15 +454,13 @@ async function launch(given: Launch): Promise<Launched> {
       second.settings = { ...second.settings, run_on: given.runOn };
     }
     await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
-    if (given.classic !== 'claim') {
-      const taken = await tryLock(lockPath(dir));
-      assert.ok('held' in taken);
-      try {
-        const ports = { store: core, locks: core, settings: core } as unknown as WorkflowPorts;
-        await (await checkpointStore(ports, job)).initialize({ stepId: 'two', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
-      } finally {
-        await taken.held.release();
-      }
+    const taken = await tryLock(lockPath(dir));
+    assert.ok('held' in taken);
+    try {
+      const workflowPorts = { store: core, locks: core, settings: core } as unknown as WorkflowPorts;
+      await (await checkpointStore(workflowPorts, job)).initialize({ stepId: 'two', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+    } finally {
+      await taken.held.release();
     }
     if (given.snapshot !== undefined) {
       await writeFile(join(dir, SNAPSHOT_FILE), given.snapshot);
@@ -494,7 +489,6 @@ async function launch(given: Launch): Promise<Launched> {
       stop: { isStopping: () => false, setStopping: () => undefined }, fix: async () => ended({ fixed: true }),
     } as unknown as TestStepPorts;
     console.error = (...args: unknown[]): void => void logged.push(args.map(String).join(' '));
-    // The caller's copy of the job knows of no pin.
     const context = { attempts: 1, passed: () => assert.fail('the command hangs') };
     if (kind === 'tests') {
       new TestStep(ports).start(job, workspace, command, context);
@@ -532,16 +526,6 @@ test('the launch takes the settings of the step the guard selected, the second o
   assert.deepEqual([off.lane, off.registryReads], [false, 0]);
 });
 
-test('a classic claim and a run pinned in job.json keep the existing settings, silently', LANE, async () => {
-  const literals = { own: LONG, lane: false, settings: { lane: 'on', merged: 'true' } };
-  for (const kind of ['tests', 'e2e'] as const) {
-    for (const each of [{ classic: 'claim' }, { pinned: true }] as const) {
-      const ran = await stopsShort(`${kind} ${JSON.stringify(each)}`, { kind, setting: SHORT, ...literals, ...(kind === 'tests' ? { runOn: 'github' } : {}), ...each });
-      assert.deepEqual([ran.lane, ran.registryReads, ran.skipped], [false, kind === 'tests' ? 1 : 0, []], JSON.stringify(each));
-    }
-  }
-});
-
 test('run_on: github goes to GitHub, and without an origin the tests run here and an event says why; here, no line and an unusable value, which is logged, never ask', TIMEOUT, async () => {
   const github = await stopsShort('github', { kind: 'tests', setting: LONG, own: SHORT, runOn: 'github' });
   assert.deepEqual(github.skipped, ['the origin URL of the checkout names no GitHub or GitLab repository']);
@@ -550,19 +534,14 @@ test('run_on: github goes to GitHub, and without an origin the tests run here an
   }
 });
 
-test('a command that cannot run: a run pinned to classic, whose commands still run guarded, stops at command_unavailable without the Accept, as the workflow engine\'s; a classic claim keeps its stop and its text', TIMEOUT, async () => {
+test('a command that cannot run stops at command_unavailable without the Accept', TIMEOUT, async () => {
   const sentence = {
-    tests: ["The workspace's test command `exit 127` could not run on iteration 1. Fix it on this machine and run sf retry", ', or accept the iteration without tests (sf accept)'],
-    e2e: ["The workspace's e2e command `exit 127` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry", ', or accept the iteration without e2e specs (sf accept)'],
-  } as const;
+    tests: "The workspace's test command `exit 127` could not run on iteration 1. Fix it on this machine and run sf retry.",
+    e2e: "The workspace's e2e command `exit 127` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.",
+  };
   for (const kind of ['tests', 'e2e'] as const) {
-    const [text, accept] = sentence[kind];
-    for (const pinned of [{}, { pinned: true }] as const) {
-      const ran = await launch({ kind, setting: LONG, command: 'exit 127', ...pinned });
-      assert.deepEqual([ran.stop, ran.message], ['command_unavailable', `${NOT_FOUND}\n${text}.`], `${kind} ${JSON.stringify(pinned)}`);
-    }
-    const classic = await launch({ kind, setting: LONG, command: 'exit 127', classic: 'claim' });
-    assert.deepEqual([classic.stop, classic.message], [`${kind}_unavailable`, `${NOT_FOUND}\n${text}${accept}.`], kind);
+    const ran = await launch({ kind, setting: LONG, command: 'exit 127' });
+    assert.deepEqual([ran.stop, ran.message], ['command_unavailable', `${NOT_FOUND}\n${sentence[kind]}`], kind);
   }
 });
 

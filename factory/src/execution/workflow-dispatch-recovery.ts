@@ -318,9 +318,9 @@ export class WorkflowRecovery implements WorkflowSide {
       return;
     }
     const now = Date.now();
-    // A recorded session is usable while the job's own (sessionUsable) and, on a workflow claim, this run's scratch owns it (ownedImplementerSession).
-    const owned = job.engine === 'workflow' ? await ownedImplementerSession(this.#store.jobs.dir(job.workspace, job.ticket), job) : undefined;
-    const usable = (of: Job, reference: string | null): boolean => sessionUsable(of, reference) && (of.engine !== 'workflow' || reference === owned);
+    // A recorded session is usable while the job's own (sessionUsable) and this run's scratch owns it (ownedImplementerSession).
+    const owned = await ownedImplementerSession(this.#store.jobs.dir(job.workspace, job.ticket), job);
+    const usable = (of: Job, reference: string | null): boolean => sessionUsable(of, reference) && reference === owned;
     const outcome = await recoverWorkflow(recovery.store, {
       now, worktree: job.worktree ?? '', usageKeys: (stepId) => usageKeysOf(workflow, stepId), ownedElsewhere: true,
       // The recorded session probed by the classic Go on's check and the owned state (usable); the replay

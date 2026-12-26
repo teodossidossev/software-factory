@@ -20,9 +20,8 @@
 // (src/execution/workflow-budget.ts's publishBudgetStop): the budget stop applied under
 // budget:<attempt> and published as the Stop-only cap_reached request.
 //
-// A launch of a run that is not on the workflow engine (runEngine) is not refused here. A job without
-// a snapshot or a checkpoint, or whose data cannot be read, is left to the recovery's validation,
-// which stops it (workflow_recovery_invalid): the launch is not refused here for it.
+// A job without a snapshot or a checkpoint, or whose data cannot be read, is left to the recovery's
+// validation, which stops it (workflow_recovery_invalid): the launch is not refused here for it.
 import { FactoryError } from '../errors.js';
 import { type Job, now } from '../jobs.js';
 import { BudgetRefusal, budgetOf, READ_ONLY_SCRUB, settleRefused } from '../workflow-checkpoint-budget.js';
@@ -31,7 +30,7 @@ import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoin
 import { dispatchBudgetStop, type StopReason } from '../workflow-evaluator.js';
 import type { JobStorePort } from './ports.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
-import { type EngineSelector, jobEngine, runEngine } from './workflow-dispatch.js';
+import type { EngineSelector } from './workflow-dispatch.js';
 import { publishBudgetStop, publishBudgetWarning } from './workflow-budget.js';
 import { attemptSessions, type Session, settleSessions } from './workflow-sessions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -39,7 +38,7 @@ import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 // The workflow handlers whose steps run the Implementer's turns (a turn's chain is admitted as theirs).
 export const TURN_HANDLERS = ['implement', 'fix', 'mr_text'] as const;
 
-// What the admission reads: the job store, and the engine selector (production's: jobEngine).
+// What the admission reads: the job store. The callers give the engine selector with their settings.
 export interface StockLaunchPorts {
   store: Pick<JobStorePort, 'jobs'>;
   settings: { engine?: EngineSelector };
@@ -49,9 +48,6 @@ export interface StockLaunchPorts {
 // resolves when the launch may go on.
 export async function admitStockLaunch(ports: StockLaunchPorts, job: Job, handler: string | readonly string[]): Promise<void> {
   const handlers: readonly string[] = typeof handler === 'string' ? [handler] : handler;
-  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
-    return;
-  }
   // The production warning publisher: a first warning this change commits goes out now (workflow-budget.ts).
   const store = new WorkflowCheckpointStore(ports.store.jobs.dir(job.workspace, job.ticket), job, READ_ONLY_SCRUB, (warning) => publishBudgetWarning(ports.store.jobs, job, warning, { detach: true }));
   let snapshot;

@@ -42,13 +42,12 @@ import { budgetOf } from '../workflow-checkpoint-budget.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { evaluateCommand, type WorkflowDecision } from '../workflow-evaluator.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import { type Job, oldRun } from '../jobs.js';
+import type { Job } from '../jobs.js';
 import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, removeCheckWorktree, removeLeftovers } from '../merge-check.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { configFingerprint, firstChange } from '../test-command.js';
 import { failedRunFix } from './onto-target.js';
 import { GuardedCommand } from './workflow-command-launch.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { contextOf, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { commandFacts, comparisonRetryFrom, stepHandler, stockEdge, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { positionOf } from '../workflow-checkpoint.js';
@@ -104,14 +103,11 @@ function loggedCode(error: unknown): string {
   return typeof code === 'string' ? code : 'an error inside the factory';
 }
 
-// Whether the job's frozen workflow opts its e2e command into the comparison: a run that is no old one
-// (oldRun), whose verified snapshot's e2e step (stepId when given, else the one the job's e2e run
+// Whether the job's frozen workflow opts its e2e command into the comparison: its verified snapshot's
+// e2e step (stepId when given, else the one the job's e2e run
 // belongs to: e2eStepOf, the running or stopped one of several) names a command binding of the
 // registry's e2e_command with baseline frozen_target (stepOptsIn). False whenever that cannot be read.
 export async function baselineOptIn(ports: WorkflowPorts, job: Job, stepId?: string): Promise<boolean> {
-  if (oldRun(job)) {
-    return false;
-  }
   try {
     const recovery = await validateRecovery(ports, job);
     const workflow = recovery.snapshot.payload.workflow;
@@ -122,15 +118,15 @@ export async function baselineOptIn(ports: WorkflowPorts, job: Job, stepId?: str
   }
 }
 
-// The stored target an e2e Retry prepares on (MrPart.prepareMr's pin): for a workflow claim stopped at
+// The stored target an e2e Retry prepares on (MrPart.prepareMr's pin): for a job stopped at
 // e2e_unavailable that opts into the comparison (baselineOptIn), the target its last Clean resolved
 // (its ref, commit and whether it is a part's prepared commit), so its new run and its comparison run
-// at the same commit. Undefined for every other Retry (classic, and a claim that does not opt in).
+// at the same commit. Undefined for every other Retry, which resolves its target anew.
 // An opted-in Retry whose stored pin is gone, or differs from the target its stop's comparison ran at
 // (the e2e attempt the cursor's stop originates from), is refused (invalid_state) before any target
 // is resolved: only a new Clean repins.
 export async function e2eRetryPin(ports: WorkflowPorts, job: Job): Promise<MrTarget | undefined> {
-  if (job.engine !== 'workflow' || job.error?.code !== E2E_UNAVAILABLE || !(await baselineOptIn(ports, job))) {
+  if (job.error?.code !== E2E_UNAVAILABLE || !(await baselineOptIn(ports, job))) {
     return undefined;
   }
   const compared = await stopComparisonTarget(ports, job);
@@ -191,7 +187,7 @@ export async function recoveredE2eStop(ports: WorkflowPorts, job: Job, decision:
     return undefined;
   }
   const run = await ports.store.jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e').catch(() => undefined);
-  return run?.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailableMessage(run, job.iteration, runEngine(ports.settings.engine ?? jobEngine, job)) } : undefined;
+  return run?.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailableMessage(run, job.iteration) } : undefined;
 }
 
 // The refusal of an opted-in e2e step's Retry the workflow routes by no declared edge (WorkflowRecovery.command).

@@ -52,7 +52,7 @@
 // members were consumed (replayConfirmed, before any hold), each member's own checks first, the last
 // one's admission among them.
 import { FactoryError } from '../errors.js';
-import { type Job, now, TERMINAL_STATES } from '../jobs.js';
+import { type Job, now, oldRun, TERMINAL_STATES } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import type { RunnerRequest } from '../runner.js';
 import { ARBITER_HANDLERS, ARBITER_RULES_VERSION, arbiterAuthority, checkCandidate, currentProposal } from '../workflow-arbiter.js';
@@ -170,11 +170,11 @@ function batchOf(job: Job, checkpoint: WorkflowCheckpointV1, kind: WorkflowDecis
   return { schema_version: 1, id: batchId(fields), ...fields, frozen_at: now(), receipt: null };
 }
 
-// The job as its runner reads it at its decision stop on the workflow engine, with its recovery data;
-// undefined anywhere else (another run included).
+// The job as its runner reads it at its decision stop, with its recovery data; undefined anywhere else
+// (another run and an old run, oldRun, included).
 async function atDecisionStop(ports: WorkflowPorts, given: Pick<Job, 'workspace' | 'ticket' | 'created_at'>): Promise<{ job: Job; recovery: Recovered } | undefined> {
   const job = await ports.store.jobs.read(given.workspace, given.ticket);
-  if (job === undefined || job.created_at !== given.created_at || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' || job.state !== 'needs_human' || job.error?.code !== DECISION_REQUESTED) {
+  if (job === undefined || job.created_at !== given.created_at || oldRun(job) || job.state !== 'needs_human' || job.error?.code !== DECISION_REQUESTED) {
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch(() => undefined);

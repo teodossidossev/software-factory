@@ -1,8 +1,8 @@
-// The settings of one launch of a workspace's test or e2e command, while the job's run is on the
-// workflow engine: its step's in the workflow frozen at the claim, read once as the launch starts. The
+// The settings of one launch of a workspace's test or e2e command: its step's in the workflow frozen
+// at the claim, read once as the launch starts. The
 // step is the one the guarded launch selected (src/execution/workflow-command-launch.ts), never looked
-// up again. Everywhere else the existing settings: a launch without a guard (a classic claim, a Move's
-// test), a run pinned to the classic engine and a run that cannot be read.
+// up again. Everywhere else the existing settings: a launch without a guard (a Move's test) and a run
+// that cannot be read.
 //
 // Timeout: the step's timeout_ms when it is a whole number the factory setting would accept; else the
 // factory setting the action's settings.timeout_ms names (SF_TEST_TIMEOUT_MS, SF_E2E_TIMEOUT_MS).
@@ -119,7 +119,7 @@ function floorRetried(checkpoint: WorkflowCheckpointV1 | undefined): boolean {
     .some((each) => each.action === 'retry' && each.route === 'workflow' && each.destination_attempt === attempt && each.original_stop.code === FLOOR_UNMET);
 }
 
-// The settings of a test run's launch; guard: its guarded launch, undefined for a classic one.
+// The settings of a test run's launch; guard: its guarded launch, undefined for a launch without one.
 export async function testLaunchSettings(ports: StepModelPorts, job: Job, guard: GuardedCommand | undefined): Promise<TestLaunchSettings> {
   const { config } = ports.settings;
   const command = await frozenCommand(ports, job, 'tests', guard);

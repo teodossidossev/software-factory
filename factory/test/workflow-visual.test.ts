@@ -428,8 +428,8 @@ async function judgements(w: World): Promise<Array<Record<string, unknown>>> {
 
 // The visual step's ports with a recording gate in place of the workflow's: each gate call, and a
 // promise of the step's end (its gate, or its stop).
-// extra: the engine selector of the runner (ExecutionOptions.engine), and the job store in place of the world's.
-function stepPorts(w: World, go = false, extra: { engine?: (job: Job) => 'classic' | 'workflow'; jobs?: Core['jobs'] } = {}) {
+// extra: a job store in place of the world's.
+function stepPorts(w: World, go = false, extra: { jobs?: Core['jobs'] } = {}) {
   const gates: Array<{ boundary: string; outcome: Record<string, unknown> }> = [];
   let ended!: () => void;
   const done = new Promise<void>((resolve) => (ended = resolve));
@@ -443,7 +443,6 @@ function stepPorts(w: World, go = false, extra: { engine?: (job: Job) => 'classi
   };
   const settings = Object.assign(Object.create(w.core) as Core, {
     steps: { gate: async (job: Job, boundary: string, outcome: Record<string, unknown>) => (gates.push({ boundary, outcome }), ended(), { go, job }), override: async () => undefined },
-    ...(extra.engine !== undefined ? { engine: extra.engine } : {}),
   });
   const reviews = new Map();
   return { gates, done, reviews, ports: { store, locks: w.core, sessions: { reviews, live: new Map() }, runner: { runnerJob: () => ({ workspace: 'app', ticket: 'T-1' }) }, settings, stop: { isStopping: () => false } } as never };
@@ -554,15 +553,11 @@ test('the visual gate: the exact attempt\'s published result bound, the evidence
   assert.equal((await w.core.jobs.read('app', 'T-1'))!.error?.code, 'workflow_result_mismatch');
 });
 
-test('the MR text\'s gate at the visual cursor with nothing published waits for the capture (wait: visual, its attempt); a classic claim runs the classic continuation and never captures', async () => {
+test('the MR text\'s gate at the visual cursor with nothing published waits for the capture (wait: visual, its attempt)', async () => {
   const w = await world();
   const attempt = await cursor(w);
   const answer = await asRunner(w.dir, () => new WorkflowSteps(w.ports).gate(w.job, 'mr_text', { status: 'pass' }, { expect: ['commit'] }));
   assert.deepEqual([answer.go, answer.wait, answer.attempt?.id], [false, 'visual', attempt]);
-  // Rolled back to classic: the gate lets the classic continuation run, and no capture starts.
-  const classic = await world(mini(), { job: { engine: 'classic' } as Partial<Job> });
-  assert.equal((await new WorkflowSteps(classic.ports).gate(classic.job, 'mr_text', { status: 'pass' })).go, true);
-  assert.deepEqual(await runWorkflowVisual(classic.ports, { job: classic.job, workspace: classic.workspace, attempt: await cursor(classic), signal: new AbortController().signal }), { kind: 'cancelled' });
 });
 
 test('pickup: a published capture is replayed without capturing again; an interrupted one is replaced and captured again; neither writes the MR draft again', async () => {
@@ -688,22 +683,15 @@ const EQUAL = [
   `printf '%s' '${JSON.stringify({ schema_version: 1, profile_sha256: 'a'.repeat(64), cases: [{ id: 'board', label: 'Board', status: 'equal', base: 'b1.png', change: 'c1.png' }] })}' > "$a/visual.json"`, 'exit 0', '',
 ].join('\n');
 
-test('judgement: none for a classic or superseded run or a capture without differences; a pickup that settles a published capture never judges it', async () => {
-  const cases: Array<[string, () => Promise<World>, Parameters<typeof stepPorts>[2]]> = [
-    ['classic', () => world(), { engine: () => 'classic' }],
-    ['superseded', () => world(mini(), { job: { workflow_superseded: 'delivery' } as Partial<Job> }), {}],
-    ['equal', () => world(mini(), { capture: EQUAL }), {}],
-  ];
-  for (const [name, make, extra] of cases) {
-    const w = await make();
-    await approve(w);
-    const judge = deferredJudge();
-    const { step, attempt, gates } = await judgedCapture(w, judge.judge, extra);
-    assert.equal(gates.length, 1, name);
-    assert.notEqual(await readCommandAttempt(w.core.jobs, w.job, 'visual', 1, attempt), undefined, name);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.deepEqual([judge.calls.length, step.judging()], [0, false], name);
-  }
+test('judgement: none for a capture without differences; a pickup that settles a published capture never judges it', async () => {
+  const equal = await world(mini(), { capture: EQUAL });
+  await approve(equal);
+  const judge = deferredJudge();
+  const captured = await judgedCapture(equal, judge.judge);
+  assert.equal(captured.gates.length, 1);
+  assert.notEqual(await readCommandAttempt(equal.core.jobs, equal.job, 'visual', 1, captured.attempt), undefined);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual([judge.calls.length, captured.step.judging()], [0, false]);
   // Pickup: the MR text's gate settles the published capture (what the replay's mrIdle runs) and walks on; no judgement.
   const w = await world();
   await approve(w);

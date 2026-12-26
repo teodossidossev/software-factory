@@ -26,8 +26,6 @@
 // kept anywhere) and is the run's durable stop: its receipt recorded, with the hook_failed request a
 // bound infrastructure_error stages in the same replacement (hookRequest: the first local Stop, its
 // payload null); the job stops at hook_failed (Restart or Abort). A cancelled hook leaves no receipt.
-//
-// A classic claim runs no hook and reads no script (verifyClaimHooks is a workflow claim's alone).
 import { constants } from 'node:fs';
 import { existsSync } from 'node:fs';
 import { type FileHandle, open } from 'node:fs/promises';
@@ -36,7 +34,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { FactoryError } from '../errors.js';
 import { findBwrap } from '../gate.js';
-import { type Job, oldRun } from '../jobs.js';
+import type { Job } from '../jobs.js';
 import { configDir } from '../registry.js';
 import { evidenceBytes } from '../result-evidence.js';
 import { RESULT_SEVERITIES, type ResultEvidence, type ReviewResult } from '../review-results.js';
@@ -444,11 +442,11 @@ async function hookDenials(ports: WorkflowPorts, job: Job): Promise<readonly str
 }
 
 // The site of a step's hooks for the job's attempt at a position (the recovery data read now): none
-// for an old run (oldRun), a job without a worktree or recovery data that does not verify
+// for a job without a worktree or recovery data that does not verify
 // (its own checks stop the job), a prelaunch position, or a step without hooks of the triggers given.
 // root: the settings folder (default configDir()).
 export async function hookSiteFor(ports: WorkflowPorts, job: Job, position: { stepId: string; attempt: string | null }, triggers: readonly HookTrigger[], signal: AbortSignal, root: string = configDir()): Promise<HookSite | undefined> {
-  if (oldRun(job) || job.worktree === null || position.attempt === null) {
+  if (job.worktree === null || position.attempt === null) {
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => {

@@ -2,7 +2,7 @@
 // and each Implementer turn (turnModel, with the watch of its commands), the limits of its reviews
 // (reviewLimits: the rounds without progress and the gate's token budget), their rules (reviewRules:
 // when the gate runs in full and which paths are sensitive), the size of its quick fixes
-// (quickFixLimits) and the form of its merge request (mrForm), while its run is on the workflow engine.
+// (quickFixLimits) and the form of its merge request (mrForm).
 // The model: its step's in the workflow frozen at the claim (src/workflow-agent.ts's resolveWorkflowModel: the literal, else
 // the setting the action binding names); the factory setting for a launch whose step is not found. An
 // Implementer turn and a reviewer's launch also get the effort of the step the model comes from, raised
@@ -12,8 +12,7 @@
 // the job's and not a step's: each the value the claim froze when the snapshot's resolved_limits names
 // it (frozenLimit, which the code that holds a verified snapshot asks too), else the factory setting.
 // The rules, the job's too: each as the frozen workflow's reviews section states it, else the setting.
-// For an old run (runEngine: a classic claim, or a pin in the stored job.json) the factory settings, and no
-// effort.
+// For an old run (oldRun, asked of the stored job.json) the factory settings, and no effort.
 //
 // The run is read from the job's folder as the launch or the round starts, as a Fix or a quick fix is
 // judged, as a quick fix's turn is written or as a rule or the form is asked for, never from the
@@ -29,7 +28,7 @@
 import type { ReviewEffort } from '../config.js';
 import { type ActionBinding, type ExecutorBinding, type ModelLaunch, resolveWorkflowEffort, resolveWorkflowModel, takesModel } from '../workflow-agent.js';
 import type { ReviewRules } from '../gate-level.js';
-import type { Job } from '../jobs.js';
+import { type Job, oldRun } from '../jobs.js';
 import { type MrForm, mrFormOf } from '../mr-form.js';
 import type { JobLimit, ReviewLimits } from '../round.js';
 import type { ToolStallOptions } from '../tool-stall.js';
@@ -43,9 +42,8 @@ import { readVerifiedSnapshot, stateError } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
 import { failedAttempts } from './workflow-agent-session.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 
-// What the selection reads: the job's files, the engine selector and the factory's model settings.
+// What the selection reads: the job's files and the factory's model settings.
 export interface StepModelPorts {
   store: Pick<JobStorePort, 'jobs'>;
   settings: Pick<SettingsPort, 'config' | 'engine'>;
@@ -82,17 +80,17 @@ function settingOf(ports: StepModelPorts, handler: ModelLaunch): StepModel {
   return { model: handler === 'codex_gate' ? config.codexModel : TURN_HANDLERS.includes(handler) ? config.model : config.reviewModel, literal: false };
 }
 
-// The job's run while it is on the workflow engine (the file's header); undefined otherwise.
+// The job's frozen run (the file's header); undefined for an old run and for one that cannot be read.
 // unreadable: logs a run that cannot be read in place of the agent launches' own line.
 export async function frozenRun(ports: StepModelPorts, given: Job, unreadable?: (error: unknown) => void): Promise<FrozenRun | undefined> {
   const { workspace, ticket } = given;
   try {
     const job = await ports.store.jobs.read(workspace, ticket);
-    if (job === undefined || job.created_at !== given.created_at || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+    if (job === undefined || job.created_at !== given.created_at || oldRun(job)) {
       return undefined;
     }
     const dir = ports.store.jobs.dir(workspace, ticket);
-    const snapshot = await readVerifiedSnapshot(dir, jobEngine(job));
+    const snapshot = await readVerifiedSnapshot(dir, 'workflow');
     const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
     if (snapshot === undefined) {
       return undefined;
@@ -249,8 +247,8 @@ export async function mrForm(ports: StepModelPorts, job: Job): Promise<MrForm> {
 }
 
 // The enabled of each step of a handler in the job's frozen run, as it is written (undefined: no word).
-// Empty without a run on the workflow engine (frozenRun): the settings alone decide then, as they do
-// for a run that cannot be read, which is logged.
+// Empty without a frozen run (frozenRun: an old run, or one that cannot be read, which is logged): the
+// settings alone decide then.
 async function enabledWords(ports: StepModelPorts, job: Job): Promise<(handler: string) => Array<boolean | undefined>> {
   const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the step runs as the settings say:`, error));
   return (handler) => (run?.steps ?? []).filter((each) => each.handler === handler).map(({ step }) => step.enabled);

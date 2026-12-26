@@ -11,6 +11,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { after, test } from 'node:test';
+import { IMPLEMENTER_SCRATCH_KEY, IMPLEMENTER_SESSION, prepareAgentScratch, recordScratchSession } from '../src/agent-scratch.js';
 import { type Config, loadConfig } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { GATE_REVIEWER } from '../src/gate.js';
@@ -35,6 +36,7 @@ import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
 import { commandClassic, recordDeliveryResult, recordPublishedResult, writeResult } from '../src/review-result-store.js';
 import { attemptId, commandResult, deliveryResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
 import { receiptKey } from '../src/workflow-hook-checkpoint.js';
+import { hookRequest } from '../src/execution/workflow-hooks.js';
 import { guardedStopMessage } from '../src/execution/workflow-guarded-decisions.js';
 import { heldAt, rerunHeldRound } from '../src/execution/agent-holds.js';
 import { rerunRound } from '../src/execution/workflow-dispatch-hooks.js';
@@ -810,7 +812,7 @@ test('sf serve marks a workflow job\'s interrupted delivery step (the commit) un
   const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
   // A job whose cursor is at the step given, its attempt begun.
   const at = async (ticket: string, stepId: string): Promise<Job> => {
-    const preparing = job(ticket, { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
+    const preparing = job(ticket, { engine: 'workflow', state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
     await jobs.write(preparing);
     await frozen(jobs, ticket);
     const held = await tryLock(lockPath(jobs.dir('app', ticket)));
@@ -926,7 +928,7 @@ test('a successful hand-over whose result cannot be bound: the classic outcome s
 
 test('the runner\'s pickup republishes a turn\'s applied decision whose publication was cut off: the review round begun, the job still working', async () => {
   const { jobs, ports } = await workflowPorts(workflowAll);
-  const working = job('U-2', { state: 'working', iteration: 1, worktree: '/work/app' });
+  const working = job('U-2', { engine: 'workflow', state: 'working', iteration: 1, worktree: '/work/app' });
   await jobs.write(working);
   await frozen(jobs, 'U-2');
   const held = await tryLock(lockPath(jobs.dir('app', 'U-2')));
@@ -1488,21 +1490,33 @@ test('the route check: a step the evaluator selects that the classic continuatio
   }
 });
 
-test('the replay of an interrupted turn probes the recorded session as classic Go on does: the job\'s own session resumes; another one, or none at all, starts fresh', async () => {
+test('the replay of an interrupted turn resumes only a session owned by the run', async () => {
   const { jobs, ports } = await workflowPorts(workflowAll);
   const cases: Array<[string, string | null, string | undefined, 'resume' | 'fresh']> = [
     ['P-1', 'session-1', 'session-1', 'resume'],
     ['P-2', 'session-1', 'session-old', 'fresh'],
     ['P-3', 'session-1', undefined, 'resume'],
     ['P-4', null, undefined, 'fresh'],
+    // The job and the attempt name the same session, and no scratch owns it.
+    ['P-5', 'session-1', 'session-1', 'fresh'],
   ];
   for (const [ticket, sessionId, recorded, expected] of cases) {
-    const working = job(ticket, { state: 'working', iteration: 0, worktree: '/work/app', session_id: sessionId });
+    const working = job(ticket, { engine: 'workflow', state: 'working', iteration: 0, worktree: '/work/app', session_id: sessionId });
     await jobs.write(working);
     await frozen(jobs, ticket);
     const held = await tryLock(lockPath(jobs.dir('app', ticket)));
     assert.ok('held' in held);
     try {
+      if (sessionId !== null && ticket !== 'P-5') {
+        const jobDir = jobs.dir('app', ticket);
+        const owner = { workspace: 'app', ticket, created_at: working.created_at, vendor: 'claude' as const, step_id: IMPLEMENTER_SESSION };
+        const scratch = await prepareAgentScratch({ jobDir, key: IMPLEMENTER_SCRATCH_KEY, owner });
+        try {
+          await recordScratchSession(jobDir, scratch.key, owner, sessionId);
+        } finally {
+          await scratch.end();
+        }
+      }
       const store = await checkpointStore(ports, working);
       const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
       const position = { stepId: 'implement', attempt: null, iterations: 0, edgeUses: {} };
@@ -1528,7 +1542,7 @@ test('the replay of an interrupted turn probes the recorded session as classic G
 
 test('a check\'s Fix decision applied, its Fix turn never sent: sf serve hands the job to its runner, whose pickup sends the classic Fix', async () => {
   const { jobs, ports } = await workflowPorts(workflowAll);
-  const preparing = job('X-3', { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
+  const preparing = job('X-3', { engine: 'workflow', state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
   await jobs.write(preparing);
   await frozen(jobs, 'X-3');
   const held = await tryLock(lockPath(jobs.dir('app', 'X-3')));
@@ -1708,7 +1722,7 @@ async function untouched(jobs: JobStore, ticket: string): Promise<unknown[]> {
 // The job's record on disk as the kind of old run left it, written past the store (which keeps a pin).
 const writeRecord = (jobs: JobStore, record: Job): Promise<void> => writeFile(join(jobs.dir('app', record.ticket), 'job.json'), `${JSON.stringify(record, null, 2)}\n`);
 
-test('sf serve refuses an old run of each kind say, retry, accept, resume, approve, mr create, mr merge and the hand-over in the same words: job.json, the event log and the queue stay byte for byte, no runner starts and nothing is pushed; Archive and Reset work on a finished one', { timeout: 180_000 }, async () => {
+test('sf serve refuses an old run of each kind say, retry, accept, settle, resume, approve, mr create, mr merge and the hand-over in the same words: job.json, the event log and the queue stay byte for byte, no runner starts and nothing is pushed; Archive and Reset work on a finished one', { timeout: 180_000 }, async () => {
   const env = await newEnv('old-run-refused', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'old-run-refused-repo', true, 'echo all tests passed');
   const origin = join(temp, 'old-run-refused-repo-origin.git');
@@ -1729,11 +1743,11 @@ test('sf serve refuses an old run of each kind say, retry, accept, resume, appro
     const stoppedAt = (code: string): Job => ({ ...ready, state: 'needs_human', error: { code, message: 'm' } });
     const pushed: Job = { ...ready, state: 'pushed', mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'open' } };
     const cases: Array<[record: Job, commands: Array<[command: string, args?: string[]]>]> = [
-      [ready, [['say', ['Go on.']], ['retry'], ['accept'], ['resume'], ['approve', commit], ['approve'], ['mr-create', commit], ['handover']]],
+      [ready, [['say', ['Go on.']], ['retry'], ['accept'], ['settle', ['R1', 'fix', 'Again.']], ['resume'], ['approve', commit], ['approve'], ['mr-create', commit], ['handover']]],
       [pushed, [['mr-create'], ['mr-merge']]],
       [stoppedAt('mr_push_failed'), [['retry'], ['approve', commit], ['mr-create', commit]]],
       // Whatever it stopped at, the refusal is the same: no pending decision and no failed hook speaks first.
-      [stoppedAt('decision_requested'), [['say', ['Go on.']], ['accept'], ['approve', commit]]],
+      [stoppedAt('decision_requested'), [['say', ['Go on.']], ['accept'], ['settle', ['R1', 'accept', '']], ['settle', ['R1', 'fix', 'Again.']], ['approve', commit]]],
       [stoppedAt('hook_failed'), [['say', ['Go on.']], ['retry'], ['mr-create', commit]]],
     ];
     // A message its last runner took and never delivered lies in the queue for every command; a request that still waits there, for
@@ -1911,6 +1925,66 @@ test('a restart of sf serve starts no runner for an old run: one that needs you,
   } finally {
     await stop(served);
   }
+});
+
+// A run on the workflow engine stopped at the implementation's failed before hook, the hook's request (it offers Stop) staged and unanswered.
+async function atHookRequest(ports: WorkflowPorts, jobs: JobStore, ticket: string): Promise<Job> {
+  const current = job(ticket, { engine: 'workflow', state: 'needs_human', iteration: 1, error: { code: 'hook_failed', message: 'A workflow hook failed.' } });
+  await jobs.write(current);
+  const base = (await loadWorkflow('app', await mkdtemp(join(tmpdir(), 'sf-execution-config-')))).workflow;
+  const infra = { category_handler: 'infrastructure_error', mode: 'human', rule_version: 'v1', actions: { retry: 'retry', stop: 'stop' } };
+  const flow = JSON.parse(JSON.stringify(base.flow)) as { children: Array<{ id: string; hooks?: unknown }> };
+  flow.children.find((node) => node.id === 'implement')!.hooks = { before: ['gone'] };
+  const workflow = { ...base, flow, bindings: { ...base.bindings, hooks: { gone: { script: 'gone-hook', sha256: '0'.repeat(64), timeout_ms: 1000 } }, decisions: { infra } } } as unknown as typeof base;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } };
+  const digest = workflowSnapshotDigest(payload);
+  await writeWorkflowSnapshot(jobs.dir('app', ticket), Buffer.from(JSON.stringify({ digest, payload })));
+  const held = await tryLock(lockPath(jobs.dir('app', ticket)));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, current);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const start = { stepId: 'implement', attempt: null, iterations: 1, edgeUses: {} };
+    await store.initialize(start, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const attempt = (await store.beginAttempt(start, '2026-11-08T11:00:00.000Z', ['claude'])).position.attempt!;
+    const at = '2026-11-08T11:00:01.000Z';
+    const receipt = { schema_version: 1 as const, key: receiptKey(attempt, 'before', null, 'gone'), attempt, step_id: 'implement', trigger: 'before' as const, event: null, hook_id: 'gone', started_at: at, ended_at: at, outcome: 'failed' as const, reason: 'script_missing' as const, additions: null };
+    const request = hookRequest(workflow, digest, current, receipt, 1);
+    assert.ok(request !== undefined);
+    await store.recordHookReceipt(receipt, request);
+    await store.completeAttempt({ stepId: 'implement', attempt, status: 'needs_human', findings: [] }, { claude: 0 });
+  } finally {
+    await held.held.release();
+  }
+  return current;
+}
+
+test('Abort of an old run of each kind at a failed hook succeeds and leaves the hook\'s outstanding request as it is, neither resolved nor consumed; on the workflow engine the same Abort answers it with Stop', async () => {
+  const { root, jobs, ports } = await workflowPorts();
+  const workCheckout = join(root, 'checkout');
+  execFileSync('git', ['init', '--quiet', workCheckout]);
+  const execution = new Execution({ stateDir: root } as Config, async () => ({ workCheckout }) as Workspace);
+  const requestOf = async (ticket: string) => {
+    const checkpoint = JSON.parse(await readFile(join(jobs.dir('app', ticket), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+    const entries = Object.values(checkpoint.decision_requests ?? {});
+    assert.equal(entries.length, 1, ticket);
+    return entries[0]!;
+  };
+  for (const [index, [kind, old]] of OLD_RUNS.entries()) {
+    const ticket = `H-${index}`;
+    await writeRecord(jobs, old(await atHookRequest(ports, jobs, ticket)));
+    const path = join(jobs.dir('app', ticket), CHECKPOINT_FILE);
+    const before = await readFile(path, 'utf8');
+    assert.equal((await execution.abort('app', ticket, false)).state, 'aborted', kind);
+    assert.equal((await jobs.read('app', ticket))!.state, 'aborted', kind);
+    assert.equal(await readFile(path, 'utf8'), before, kind);
+    const entry = await requestOf(ticket);
+    assert.deepEqual([entry.resolutions.length, entry.consumed, entry.continued], [0, null, false], kind);
+  }
+  await atHookRequest(ports, jobs, 'H-9');
+  assert.equal((await execution.abort('app', 'H-9', false)).state, 'aborted');
+  const answered = await requestOf('H-9');
+  assert.deepEqual([answered.resolutions.map((resolution) => resolution.action), answered.consumed !== null, answered.continued], [['stop'], true, true]);
 });
 
 test('the dismissal of a last review\'s comment is recorded for an old run of each kind at a failed hook\'s stop, which refuses it for a run on the workflow engine', async () => {

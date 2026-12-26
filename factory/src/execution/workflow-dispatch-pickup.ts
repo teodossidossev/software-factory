@@ -8,7 +8,7 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { checkBranchFree } from '../handoff.js';
-import { type Job, now } from '../jobs.js';
+import { type Job, now, oldRun } from '../jobs.js';
 import { abortRebase } from '../mr.js';
 import { tryLock } from '../pid-lock.js';
 import { lockPath } from '../runner.js';
@@ -19,7 +19,7 @@ import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { readVerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { MR_RETRY_CODES } from './errors.js';
-import { jobEngine, phaseOf, runEngine } from './workflow-dispatch.js';
+import { phaseOf } from './workflow-dispatch.js';
 import { isDeliveryStep, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { endsHere } from './workflow-dispatch-ends.js';
 import { closeCursor, withdrawStaged } from './workflow-command.js';
@@ -131,8 +131,7 @@ async function pickupRecovery(ports: WorkflowPorts, job: Job): Promise<Recovery>
 // A workflow job's delivery step (a commit, a hand-over, a push) that was cut off with no runner running it:
 // under the job's runner lock, taken for the change (a runner that holds it owns the job), the checkpoint's
 // active delivery attempt marked interrupted, before the classic recovery (mr_serve_restarted, the
-// hand-over's repair) goes on with the job. The job as it was given. Only under the operation lock, for a run
-// on the workflow engine.
+// hand-over's repair) goes on with the job. The job as it was given. Only under the operation lock.
 async function interruptDelivery(ports: WorkflowPorts, job: Job): Promise<Job> {
   const taken = await tryLock(lockPath(ports.store.jobs.dir(job.workspace, job.ticket)));
   if ('owner' in taken) {
@@ -154,8 +153,8 @@ async function interruptDelivery(ports: WorkflowPorts, job: Job): Promise<Job> {
 }
 
 // sf serve's pickup of a workflow job at its start or catch-up (StartPart's recover and
-// ensureResumable), before the classic handling: a job a live runner owns is left alone, and so is an
-// old run, a paused or parked one (validated on Resume or the reset) and one not running; a
+// ensureResumable, which take the old runs out before it), before the classic handling: a job a live
+// runner owns is left alone, and so is a paused or parked one (validated on Resume or the reset) and one not running; a
 // running one whose recovery data is invalid (pickupRecovery) stops (undefined: handled). Otherwise the
 // job the classic handling goes on with, since the classic parts run the steps: a failed hook's durable
 // stop is published (a hold staged with it, or the native hook_failed) before anything else is replayed; a commit's or a
@@ -164,7 +163,7 @@ async function interruptDelivery(ports: WorkflowPorts, job: Job): Promise<Job> {
 // (serve_restarted); a job awaiting review gets a runner, which recovers the workflow when it takes
 // the lock, under startRunners false at the catch-up. Only under the operation lock.
 export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean): Promise<Job | undefined> {
-  if (owned || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  if (owned) {
     return job;
   }
   if (job.handover !== undefined && job.handover.step !== null) {
@@ -200,7 +199,7 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
 }
 
 // Whether sf serve hands a working or preparing_mr job with no runner to a runner that replays it,
-// instead of the classic serve_restarted or mr_serve_restarted: a workflow run whose
+// instead of the classic serve_restarted or mr_serve_restarted: never an old run (oldRun); a run whose
 // recovery data is valid and whose cursor's attempt did not complete: an Implementer step (implement
 // or fix), the review round a turn's applied decision began (its publication cut off), MR
 // preparation's group (a check or the MR text turn); or the initial run whose first turn still waits
@@ -208,7 +207,7 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
 // never replayed (servePickup marks it), nor a run a failed hook stopped (servePickup publishes its stop).
 // Only under the operation lock.
 export async function workflowReplay(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  if ((job.state !== 'working' && job.state !== 'preparing_mr') || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  if (oldRun(job) || (job.state !== 'working' && job.state !== 'preparing_mr')) {
     return false;
   }
   const recovery = await validateRecovery(ports, job).catch(() => undefined);

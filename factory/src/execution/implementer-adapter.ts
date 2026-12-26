@@ -9,17 +9,17 @@
 // (mrTurnParks; its absolute reset, shared with the park), and the receipt removed (a fused run's stamped turn
 // whose record could not be written settled as unknown: settleUnrecordedTurn);
 // the SDK messages go to events.jsonl scrubbed of the login's secrets; the first one that answers a
-// workflow continuation's prompt closes that continuation (#closeContinuation). A run on the workflow
-// engine gives the session the messages that wait for the working job (working-messages.ts): each is
+// workflow continuation's prompt closes that continuation (#closeContinuation). The session
+// is given the messages that wait for the working job (working-messages.ts): each is
 // recorded as a prompt of the user once the session has it, and its file goes at the first answer after
 // it (#told, #message); an outcome gets the earlier texts of its iteration that a cut kept from
 // publication (#withUnpublished). A record or a
-// receipt that cannot be written is logged as one line and changes nothing of the classic routing.
+// receipt that cannot be written is logged as one line and changes nothing of the turn.
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { readFile, stat } from 'node:fs/promises';
 import { type ImageRef, withoutImageData } from '../attachments.js';
 import { clearReceipt, recordImplementerResult, type TurnKind, turnResult, writeReceipt } from '../implementer-results.js';
-import { type Job, now, oldRun } from '../jobs.js';
+import { type Job, now } from '../jobs.js';
 import { rebaseInProgress } from '../mr.js';
 import { Redactor, scrubCredentials } from '../redact.js';
 import type { Workspace } from '../registry.js';
@@ -45,23 +45,21 @@ import { readVerifiedSnapshot } from '../workflow-snapshot.js';
 import { finalizeJournals } from './continuation-effects.js';
 import { withoutRefused } from './workflow-decision-continue.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, validateRecovery } from './workflow-dispatch-recovery.js';
 import { attemptSessions, settleSessions } from './workflow-sessions.js';
 import { turnModel, type TurnSelection } from './workflow-step-model.js';
 import { messageAnswered, unpublishedTexts, waitingMessages } from './working-messages.js';
 import { joinedTexts, type WaitingMessage } from '../turn-input.js';
 
-// A workflow job's turn that ended with its chain going on (a continuation after the turn limit, a
+// A turn that ended with its chain going on (a continuation after the turn limit, a
 // stall's resend): the next paid turn passes the final admission first (admittedLaunch: this turn's
 // session settled, from its record, or unknown when its record is missing), mandatory. The refusal the
 // session's chain fails with (SettledTurn.refused, src/session.ts): the budget's, its stop published;
 // or, when the admission or the publication itself fails, workflow_admission_failed, so no next turn
-// starts unadmitted. Undefined: the chain may go on, or the turn's chain does not go on, or the job
-// is not a workflow run.
+// starts unadmitted. Undefined: the chain may go on, or the turn's chain does not go on.
 export async function chainAdmission(ports: AdapterPorts, job: Job, end: TurnEnd): Promise<SettledTurn['refused']> {
   const goesOn = (end.kind === 'turn_limit' && end.continued) || (end.kind === 'stall' && end.resent);
-  if (!goesOn || job.engine !== 'workflow') {
+  if (!goesOn) {
     return undefined;
   }
   try {
@@ -83,16 +81,13 @@ const STAMPED: Readonly<Record<LiveTurnKind, readonly string[]>> = { implementat
 // (ADR 0006, "Budget fuse"): in one change of the checkpoint, the attempt's earlier sessions settled
 // (an earlier stamped turn that ended without its record: unknown cost, src/execution/workflow-sessions.ts),
 // then the turn's id in admitted_turn and its start in admitted_at. Once the turn ended without a
-// readable record of that id, its cost is unknown. The same turn again changes nothing. A job not on the
-// workflow engine, or whose snapshot is missing, unverifiable or unfused, is left unstamped and the
+// readable record of that id, its cost is unknown. The same turn again changes nothing. A job
+// whose snapshot is missing, unverifiable or unfused is left unstamped and the
 // call resolves; a checkpoint that cannot be read or changed (checkpoint_conflict too), or no single
 // attempt to stamp, rejects: the caller logs the gap and the turn runs unstamped. Budget checks stay
 // at the stock admission, chainAdmission and the dispatch.
 export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: LiveTurnKind, started: StartedTurn): Promise<void> {
-  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
-    return;
-  }
-  const snapshot = await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket), jobEngine(job)).catch(() => undefined); // the recovery's validation judges it
+  const snapshot = await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket), 'workflow').catch(() => undefined); // the recovery's validation judges it
   if (snapshot?.payload.budget_fuse === undefined) {
     return;
   }
@@ -130,12 +125,9 @@ export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: 
 // A fused workflow run's stamped turn that ended with no record of its own (its publication failed),
 // settled at once: the active attempt stamped with turn has its sessions settled in ended mode, each
 // once, that turn's unknown keyed by its id (src/execution/workflow-sessions.ts). Otherwise only the
-// budget's pending view would hold it, and an Abort from a park would drop it. Not a workflow run, an
+// budget's pending view would hold it, and an Abort from a park would drop it. An
 // unfused snapshot or no attempt stamped with turn: nothing. A read or a change that fails rejects.
 export async function settleUnrecordedTurn(ports: AdapterPorts, job: Job, turn: string): Promise<void> {
-  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
-    return;
-  }
   const store = await checkpointStore(ports, job);
   const snapshot = await store.snapshot();
   const read = snapshot?.payload.budget_fuse === undefined ? undefined : await store.load();
@@ -196,17 +188,16 @@ export function loginRecovery(failure: Failure, job: Job | undefined, at: string
   return kept.length >= LOGIN_RETRY_BUDGET ? { kind: 'exhausted' } : { kind: 'park', limit, retries: [...kept, at] };
 }
 
-// Whether a usage limit that cuts a turn of kind in the job's MR preparation parks it: the MR text turn of
-// a run on the workflow engine alone. No turn of an old run (oldRun) parks, and no conflict turn.
-export function mrTurnParks(job: Job, kind: TurnKind | undefined): boolean {
-  return kind === 'mr_text' && !oldRun(job);
+// Whether a usage limit that cuts a turn of kind in MR preparation parks its job: the MR text turn alone.
+function mrTurnParks(kind: TurnKind | undefined): boolean {
+  return kind === 'mr_text';
 }
 
 // Whether a usage limit may park a failed turn of MR preparation: its MR text turn where that parks
 // (mrTurnParks; kind as the turn's dequeue recorded it), failed with session_failed or turn_failed. An
 // expired login does not.
 export function mrLimitParkable(failure: Failure, job: Job | undefined, kind: TurnKind | undefined): job is Job {
-  return job?.state === 'preparing_mr' && mrTurnParks(job, kind) && (failure.code === 'session_failed' || failure.code === 'turn_failed');
+  return job?.state === 'preparing_mr' && mrTurnParks(kind) && (failure.code === 'session_failed' || failure.code === 'turn_failed');
 }
 
 // The limit a failed turn reports, seen at at, with its absolute reset: a working job's usage limit
@@ -244,7 +235,7 @@ function scrubbed(value: unknown): unknown {
 }
 
 // The job's session with its worktree as cwd; idle: the end of its queue (TurnsPart's #idle).
-// The guarded launch of an Implementer turn of kind (agentLaunchFor in its role; none for a classic claim). An Implement or Fix
+// The guarded launch of an Implementer turn of kind (agentLaunchFor in its role). An Implement or Fix
 // turn's (an implementation, a resumed one too) carries the run's frozen design policy from the snapshot its recovery verified and
 // bound to the checkpoint, the one its context names (design: null without one; unbound or unverified without that recovery, and
 // the launch then refuses, mount_unsafe). Without the step's hooks after MR preparation published a change that no reviewer saw
@@ -258,7 +249,7 @@ export async function implementerLaunch(ports: AdapterPorts, job: Job, kind: Liv
   return hookless ? { ...agentLaunch, hooks: undefined } : agentLaunch;
 }
 
-// The system prompt of every Implementer session of a job, on either engine and whatever turn opens it: the <rules> block
+// The system prompt of every Implementer session of a job, whatever turn opens it: the <rules> block
 // stored at the job's Start, as it is, so jobs with the same rule files share one cached prefix; '' for a job without rules.
 // A rules.md that is there and cannot be read fails the turn: a session without its rules would run and nothing would say so.
 async function jobSystemPrompt(jobDir: string): Promise<string> {
@@ -308,7 +299,6 @@ class ImplementerAdapter {
     const { config } = ports.settings;
     const { jobs } = ports.store;
     const [name, ticket, cwd] = [this.#name, this.#ticket, this.#cwd];
-    const workflow = runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow';
     const probe = config.smokeProbeAllow;
     this.session = new ImplementerSession(
       {
@@ -332,13 +322,13 @@ class ImplementerAdapter {
           session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: cwd, sessionTmp, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot,
           wrappedSkills: config.sandbox !== undefined, mounted,
         }),
-        // A workflow claim's guarded launch of each turn, in the turn's role (turnKind), from the job as
-        // it is then (the claim's job when it can no longer be read: never the classic wrapper).
-        ...(job.engine === 'workflow' ? { agentLaunch: () => this.#agentLaunch(job) } : {}),
+        // The guarded launch of each turn, in the turn's role (turnKind), from the job as
+        // it is then (the claim's job when it can no longer be read).
+        agentLaunch: () => this.#agentLaunch(job),
       },
       {
         turnStarted: async (turn) => {
-          this.#unpublished ??= workflow ? { texts: await this.#readUnpublished() } : undefined;
+          this.#unpublished ??= { texts: await this.#readUnpublished() };
           await this.#turnStarted(turn);
         },
         turnFinished: (turn) => this.#turnFinished(turn),
@@ -353,10 +343,10 @@ class ImplementerAdapter {
         // A turn's sandbox failed to start on a denied entry gone since and starts again: one event each.
         sandboxRestarted: (restart) => jobs.appendEvent(name, ticket, { ts: now(), iteration: this.#iteration, type: 'sandbox_restarted', ...restart }),
         message: (message, attempt) => this.#message(message, attempt),
-        // The user's messages to the working job: a run on the workflow engine only (a classic or pinned one queues them as turns).
-        ...(workflow
-          ? { waiting: () => this.#waiting(), told: (message: WaitingMessage, attempt: string) => this.#told(message, attempt), idle: (outcome: IdleOutcome) => idle(this.#withUnpublished(outcome)) }
-          : { idle }),
+        // The user's messages to the working job.
+        waiting: () => this.#waiting(),
+        told: (message, attempt) => this.#told(message, attempt),
+        idle: (outcome) => idle(this.#withUnpublished(outcome)),
       },
     );
   }
@@ -527,7 +517,7 @@ class ImplementerAdapter {
   #closeContinuation(): Promise<void> {
     return this.#ports.locks.locked(async () => {
       const job = await this.#ports.store.jobs.read(this.#name, this.#ticket);
-      if (job?.created_at !== this.#createdAt || (this.#ports.settings.engine ?? jobEngine)(job) !== 'workflow') {
+      if (job?.created_at !== this.#createdAt) {
         return;
       }
       const { checkpoint } = await validateRecovery(this.#ports, job);
@@ -607,8 +597,8 @@ class ImplementerAdapter {
       if (job !== undefined && job.session_id !== sessionId) {
         await jobs.write({ ...job, session_id: sessionId });
       }
-      // A workflow claim's verified session: its opaque handle saved with its scratch's reference.
-      if (job?.engine === 'workflow' && job.created_at === this.#createdAt) {
+      // The run's verified session: its opaque handle saved with its scratch's reference.
+      if (job?.created_at === this.#createdAt) {
         const owner = { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, vendor: 'claude' as const, step_id: IMPLEMENTER_SESSION };
         await recordScratchSession(this.#dir, scratchKey(IMPLEMENTER_SESSION, IMPLEMENTER_SESSION), owner, sessionId).catch((error: unknown) => console.error(error));
       }

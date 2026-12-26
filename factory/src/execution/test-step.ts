@@ -7,10 +7,10 @@
 // job's base (the tree and parent of the commit the factory will make), merged as the merge check
 // merges (src/merge-check.ts) in a temporary detached worktree at the target's commit
 // (<worktreeRoot>/<workspace>/.tests-merge-<ticket>-<random>), removed however the run ends and
-// before its end applies. A part (a job that builds on another ticket) runs there on the workflow engine
-// alone, once it targets its base branch, and its worktree is at a commit of the merge that mergeTreeAt
+// before its end applies. A part (a job that builds on another ticket) runs there
+// once it targets its base branch, and its worktree is at a commit of the merge that mergeTreeAt
 // (onto-target.ts) makes with the part's base. A conflict is the result of the run where the worktree may
-// go onto the target (onto-target.ts's movesOnto: the workflow engine alone): no test runs, and its Fix
+// go onto the target (onto-target.ts's movesOnto): no test runs, and its Fix
 // asks the Implementer to resolve it there; the Fix of a run on the merge that failed takes the worktree onto the
 // target too. Any other conflict, and any other failure to build the merge, runs on the worktree,
 // as does the quality floor's Retry (TestsContext.onWorktree). Where jobs land by themselves the run
@@ -43,7 +43,6 @@ import { awaitLandings, GIT_LOCK_WAIT_MS, gitLockWithin, landingBefore, landsNex
 import { reusedSource } from './workflow-command-adapters.js';
 import { commandGuardFor, type GuardedCommand, launchRefusal } from './workflow-command-launch.js';
 import { type TestLaunchSettings, testLaunchSettings } from './workflow-command-settings.js';
-import { type Engine, jobEngine, runEngine } from './workflow-dispatch.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
@@ -86,13 +85,12 @@ function commandInMessage(command: string): string {
 
 // The stop of a test run that could not happen (tests_unavailable, or a guarded run's
 // command_unavailable): its reason first, on a line of its own (the dashboard's sentence quotes the
-// first line); a run on the merge says where it ran. engine: the job's run's; only a classic run
-// offers the Accept, and never at a typed stop (record.stop_code).
-function unavailableMessage(record: TestsRecord, iteration: number, engine: Engine): string {
+// first line); a run on the merge says where it ran. It offers the
+// Retry alone: an Accept counts only over a failed run (checkAcceptable).
+function unavailableMessage(record: TestsRecord, iteration: number): string {
   const merged = record.merged_into;
   const where = merged === undefined ? '' : ` It ran on the change merged into ${merged.ref} (${merged.commit.slice(0, 12)}), in a new worktree: the command must install or link what it needs there.`;
-  const accept = engine === 'classic' && record.stop_code === undefined ? ', or accept the iteration without tests (sf accept)' : '';
-  return `${record.reason ?? 'the command could not run'}.\nThe workspace's test command ${commandInMessage(record.command)} could not run on iteration ${iteration}.${where} Fix it on this machine and run sf retry${accept}.`;
+  return `${record.reason ?? 'the command could not run'}.\nThe workspace's test command ${commandInMessage(record.command)} could not run on iteration ${iteration}.${where} Fix it on this machine and run sf retry.`;
 }
 
 // The folder name of a run on the merge's worktree starts with this, then the ticket, "-" and 12 hex
@@ -167,16 +165,15 @@ function failedMessage(record: TestsRecord, iteration: number): string {
 }
 
 // The Accept of a stop of the test or e2e step needs a failed run of its command on the iteration
-// (invalid_state otherwise). On the classic engine a run that could not happen may be accepted too;
-// on the workflow engine an Accept counts only over a proved failure: an unavailable run (an e2e
+// (invalid_state otherwise). It counts only over a proved failure: an unavailable run (an e2e
 // timeout the port probe reclassified as unavailable included) earns credit only from a new run,
 // so its Accept is refused (sf retry runs it again).
-export function checkAcceptable(record: TestsRecord | undefined, kind: 'tests' | 'e2e', iteration: number, workflow: boolean): asserts record is TestsRecord & { outcome: 'failed' | 'unavailable' } {
+export function checkAcceptable(record: TestsRecord | undefined, kind: 'tests' | 'e2e', iteration: number): asserts record is TestsRecord & { outcome: 'failed' } {
   const what = kind === 'e2e' ? 'e2e command' : 'test command';
   if (record === undefined || (record.outcome !== 'failed' && record.outcome !== 'unavailable')) {
     throw new FactoryError('invalid_state', `sf accept needs a failed run of the ${what} on the last iteration (${iteration}); ${record === undefined ? 'it has none' : `its run says ${record.outcome}`}.`);
   }
-  if (workflow && record.outcome === 'unavailable') {
+  if (record.outcome === 'unavailable') {
     throw new FactoryError('invalid_state', `The ${what} could not run on iteration ${iteration}${record.timed_out === true ? ' (its timeout was found to be the environment\'s)' : ''}; an Accept counts only over a failed run. Run it again with sf retry.`);
   }
 }
@@ -236,8 +233,8 @@ export class TestStep {
       const value = await end;
       return this.#tested(job, running, steps.id, value, context, shadow, lane, guard);
     })), { once: true });
-    // A workflow claim's guarded launch (src/execution/workflow-command-launch.ts), selected by the
-    // frozen claim; its prelaunch refusal comes before any reuse, lane or spawn.
+    // The run's guarded launch (src/execution/workflow-command-launch.ts); its prelaunch refusal
+    // comes before any reuse, lane or spawn.
     const guard = await commandGuardFor(this.#workflowPorts(), job, 'tests');
     const refused = guard !== undefined && launchRefusal(guard.launch) !== undefined;
     // The run's limit, lane and merged-tree choice, selected once for the guard's step (never throws).
@@ -518,7 +515,7 @@ export class TestStep {
   // without), its target moved since its base and the iteration has a commit_tree built against that
   // very base (#tree's rule: after a rebase onto a newer commit of the ticket a part builds on, a merge of
   // the older tree would take back what that ticket changed since); a part (a job that
-  // builds on another ticket) only on the workflow engine, and once it no longer sits on that ticket's
+  // builds on another ticket) only once it no longer sits on that ticket's
   // commit (sitsOnPart). The leftovers of earlier runs on the merge are removed and the change is made a
   // commit (changeCommit); then a detached worktree at the target's commit and the merge of that commit in
   // it, as the merge check builds its own. A part's base is the other ticket's commit, which the target may
@@ -538,7 +535,7 @@ export class TestStep {
     const { workspace: name, ticket, iteration, base_commit: base, target_commit: target } = job;
     const onWorktree: RunPlace = { kind: 'run', cwd: job.worktree! };
     const part = job.builds_on !== null;
-    if (base === null || target === null || target === base || (part && (sitsOnPart(job) || runEngine(settings.engine ?? jobEngine, job) !== 'workflow'))) {
+    if (base === null || target === null || target === base || (part && sitsOnPart(job))) {
       return onWorktree;
     }
     if ((launch.merged ??(await settings.resolve(name).catch(() => undefined))?.testMerged) !== true) {
@@ -740,7 +737,7 @@ export class TestStep {
         ? { ts: now(), iteration, type: 'tests_reused', run, command: record.command, tree, reused }
         : testsEvent(iteration, run, record));
       await lane.letGo();
-      const unavailable = unavailableMessage(record, iteration, runEngine(settings.engine ?? jobEngine, back));
+      const unavailable = unavailableMessage(record, iteration);
       if (record.stop_code !== undefined) {
         const words = { reason: record.reason, message: unavailable };
         // A refusal that proves no request (stale to the checkpoint) still stops the job, at its native stop: the step never hangs.

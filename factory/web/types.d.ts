@@ -41,6 +41,10 @@ interface JobSummary {
   error: { code: string; message: string } | null;
   worktree: string | null;
   prepared_commit: string | null;
+  // What a workflow that ended without a delivery says about its end.
+  completion_note?: string;
+  // The job stands at a workflow step before the first published change, so nobody reads a message.
+  early_step?: true;
   fixes: number;
   gate_fixes: number;
   gate_tokens: number;

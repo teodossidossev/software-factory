@@ -8,6 +8,7 @@ import { acceptedBy } from './accepted-findings.js';
 import { writeFileAtomic } from './atomic.js';
 import { MAX_MODEL_INPUT_CHARS } from './digest.js';
 import { digestSessionOptions } from './digest-run.js';
+import { atEarlyOwnStep } from './execution/workflow-step-control.js';
 import { jobUserMessages } from './job-stream.js';
 import { claudeReviews, type Job, type JobStore, oldRun } from './jobs.js';
 import { DECISIONS, type LedgerEntry, unsettled } from './ledger.js';
@@ -123,7 +124,7 @@ export interface StopAnswer {
   command: string;
 }
 
-export type StopFacts = Pick<JobFacts, 'ledger' | 'review'>;
+export type StopFacts = Pick<JobFacts, 'ledger' | 'review' | 'earlyStep'>;
 
 export function actionCommand(job: Pick<Job, 'workspace' | 'ticket'>, action: ActionId): string {
   const args = action === 'goon' ? ['say', '"Go on."'] : action === 'say' ? ['say', '"<message>"'] : [action];
@@ -143,7 +144,9 @@ export function stopAnswers(job: Job, facts: StopFacts, now = new Date()): StopA
     .map((shown) => answer(shown.label.replace(/…$/u, ''), actionCommand(job, shown.action)));
   const settle = settleEntries(job, facts.ledger, now).flatMap((entry) => DECISIONS.map((decision) => (
     answer(`${SETTLE_LABELS[decision]} (${entry.id})`, `${actionCommand(job, 'settle')} ${entry.id} ${decision}`))));
-  return [...actions, ...settle, answer('Send a message', actionCommand(job, 'say')), answer('Abort', actionCommand(job, 'abort'))];
+  // Before the first published change there is no Implementer to read a message.
+  const send = facts.earlyStep === true ? [] : [answer('Send a message', actionCommand(job, 'say'))];
+  return [...actions, ...settle, ...send, answer('Abort', actionCommand(job, 'abort'))];
 }
 
 export interface ExplainInput {
@@ -217,7 +220,7 @@ export async function explainInput(jobs: JobStore, job: Job, now = new Date()): 
     })),
     report: reportSections(report),
     your_messages: await userMessages(jobs, job),
-    answers: stopAnswers(job, { ledger, review }, now),
+    answers: stopAnswers(job, { ledger, review, earlyStep: await atEarlyOwnStep(jobs, job) }, now),
   };
 }
 

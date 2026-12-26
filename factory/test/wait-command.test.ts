@@ -206,6 +206,29 @@ test('ready: ready_for_human_review and handed_over at invocation; a job that go
   assert.deepEqual(later, { code: 0, stdout: `ready app/R-3\tapp/R-3\thanded_over\t${LATER}\n`, stderr: [], polls: 2, ended: 2 * POLL });
 });
 
+test('completed: the current run that is completed already or at the next look, with its updated_at; another state, an archived run and a run completed and archived between two looks stay open until the time limit', async () => {
+  const { env, jobs } = await world('completed');
+  await jobs.write(job('C-1', 'completed', { iteration: 0 }));
+  assert.deepEqual(await wait(env, ['completed', 'app/C-1']), { code: 0, stdout: `completed app/C-1\tapp/C-1\tcompleted\t${UPDATED}\n`, stderr: [], polls: 0, ended: 0 });
+  await jobs.write(job('C-2', 'running_step', { iteration: 0 }));
+  assert.deepEqual(await wait(env, ['completed', 'app/C-2'], [() => jobs.write(job('C-2', 'completed', { iteration: 0, updated_at: LATER }))]), {
+    code: 0, stdout: `completed app/C-2\tapp/C-2\tcompleted\t${LATER}\n`, stderr: [], polls: 1, ended: POLL,
+  });
+
+  // C-1 becomes an archived run without a current one; C-3 is completed and archived within one sleep.
+  await jobs.archive('app', 'C-1');
+  await jobs.write(job('C-3', 'running_step', { iteration: 0 }));
+  await jobs.write(job('C-4', 'pushed'));
+  const open = ['C-1', 'C-3', 'C-4'];
+  const archived = async (): Promise<void> => {
+    await jobs.write(job('C-3', 'completed', { iteration: 0, updated_at: LATER }));
+    await jobs.archive('app', 'C-3');
+  };
+  assert.deepEqual(await wait(env, [...open.flatMap((ticket) => ['completed', `app/${ticket}`]), '--timeout', '0.004'], [archived], { maxPolls: 3 }), {
+    code: 3, stdout: open.map((ticket) => `completed app/${ticket}\tapp/${ticket}\topen\t${at(240)}\n`).join(''), stderr: [], polls: 3, ended: 240,
+  });
+});
+
 test('landed: a recorded merged MR, dated landing marks of a current or archived run, the earliest mark first; an open MR alone stays open', async () => {
   const { env, jobs } = await world('landed');
   // A merged MR recorded with an offset merge time, and one without a merge time (the observation time).
@@ -721,6 +744,7 @@ test('malformed conditions and timeouts, an unregistered workspace and a missing
   assert.equal(parseWait(['ready', 'app/T-1']).timeoutMin, undefined);
   const bad = [
     [], ['--timeout', '1'], ['nope'], ['stopped'], ['ready', 'any'], ['landed', 'app'], ['idle', 'app/T-1/x'], ['idle', 'App/T-1'], ['idle', 'app/-T'], ['idle', '/T-1'],
+    ['completed'], ['completed', 'any'], ['completed', 'app'], ['completed', 'app/T-1/x'],
     ['held', 'extra'], ['updated', 'app/T-1'], ['checked', 'app/'], ['held', '--timeout'], ['held', '--timeout', '0'], ['held', '--timeout', '-1'], ['held', '--timeout', 'abc'],
     ['held', '--timeout', '1e3'], ['held', '--timeout', ''], ['held', '--timeout', '1', '--timeout', '2'], ['held', '--wait'], ['held', '-t', '1'], ['stopped app/T-1'],
   ];
@@ -733,8 +757,9 @@ test('malformed conditions and timeouts, an unregistered workspace and a missing
   const help = await runCli(w.env, ['help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /^ {2}sf watch <workspace> <ticket> \[--once\] +Show the session live \(Ctrl\+C stops\)$/m);
-  assert.match(help.stdout, /^ {2}sf wait <condition>\.\.\. \[--timeout <minutes>\] +Wait until any condition holds/m);
-  for (const args of [['wait'], ['wait', 'stopped', 'app'], ['wait', 'held', '--timeout', '0'], ['wait', 'ready', 'ghost/T-1'], ['wait', 'checked', 'app/T-2'], ['wait', 'ready', 'app/T-1', 'idle', 'ghost/T-1']]) {
+  assert.match(help.stdout, /^ {2}sf wait <condition>\.\.\. \[--timeout <minutes>\] +Wait until any condition holds.*, completed <workspace>\/<ticket> \(/m);
+  for (const args of [['wait'], ['wait', 'stopped', 'app'], ['wait', 'held', '--timeout', '0'], ['wait', 'ready', 'ghost/T-1'], ['wait', 'checked', 'app/T-2'], ['wait', 'ready', 'app/T-1', 'idle', 'ghost/T-1'],
+    ['wait', 'completed', 'any'], ['wait', 'completed', 'ghost/T-1']]) {
     const result = await runCli(w.env, args);
     assert.equal(result.code, 2, `${args.join(' ')}: ${result.stdout}${result.stderr}`);
     assert.equal(result.stdout, '');

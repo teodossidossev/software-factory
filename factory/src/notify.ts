@@ -98,7 +98,7 @@ export function jobNotification(job: Job, extra: string[] = [], lastReview?: str
     };
   }
   if (job.state === 'paused') {
-    const step = job.paused?.step;
+    const step = job.paused?.from === 'running_step' || job.paused?.step === 'workflow_step' ? 'workflow step' : job.paused?.step;
     return {
       title: `${job.ticket}: paused`,
       body: [`branch: ${job.branch}`, step !== undefined && step !== null ? `Paused during the ${step}; Resume goes on from there.` : 'Paused; Resume goes on from there.', ...lines].slice(0, 3).join('\n'),
@@ -122,6 +122,14 @@ export function jobNotification(job: Job, extra: string[] = [], lastReview?: str
       body: [withNote(`in your checkout on ${job.branch}`), ...(job.error !== undefined ? [`${job.error.code}: ${job.error.message}`] : []), ...lines].slice(0, 3).join('\n'),
       priority: jobPriority(job.state),
       tags: 'eyes',
+    };
+  }
+  if (job.state === 'completed') {
+    return {
+      title: `${job.ticket}: workflow completed`,
+      body: job.completion_note ?? 'The results are on the job page.',
+      priority: jobPriority(job.state),
+      tags: 'white_check_mark',
     };
   }
   // Omit the reason when hand-over is disabled to leave room for file details in the body.

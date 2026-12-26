@@ -943,6 +943,14 @@ async function dashboardStatusUrl(): Promise<string | undefined> {
   }
 }
 
+// A note can have several lines. Return them apart so the list of all jobs can name the job on each.
+function workflowLines(job: Job): string[] {
+  if (job.state === 'running_step') {
+    return ['Running a workflow step.'];
+  }
+  return job.state === 'completed' ? ['Workflow completed.', ...(job.completion_note?.split(/\r?\n/) ?? [])] : [];
+}
+
 async function status(args: string[]): Promise<void> {
   const jobs = new JobStore(stateDir());
   // Use one clock reading so the status rows agree on elapsed times.
@@ -954,9 +962,9 @@ async function status(args: string[]): Promise<void> {
     }
     const all = await jobs.list();
     console.log(all.length === 0 ? 'No jobs.' : table(await statusRows(jobs, all, now)));
-    const turnLimits = all.flatMap((job) => [turnLimitLine(job), limitLine(job)].flatMap((line) => (line === undefined ? [] : [`${job.workspace}/${job.ticket}: ${line}`])));
-    if (turnLimits.length > 0) {
-      console.log(`\n${turnLimits.join('\n')}`);
+    const notes = all.flatMap((job) => [...workflowLines(job), turnLimitLine(job), limitLine(job)].flatMap((line) => (line === undefined ? [] : [`${job.workspace}/${job.ticket}: ${line}`])));
+    if (notes.length > 0) {
+      console.log(`\n${notes.join('\n')}`);
     }
     const dashboard = await dashboardStatusUrl();
     if (dashboard !== undefined) {
@@ -976,6 +984,10 @@ async function status(args: string[]): Promise<void> {
     console.log(`${update.join('\n')}\n`);
   }
   console.log(table(await statusRows(jobs, [job], now)));
+  const workflow = workflowLines(job);
+  if (workflow.length > 0) {
+    console.log(`\n${workflow.join('\n')}`);
+  }
   if (job.error !== undefined) {
     console.log(`\n${job.error.code}: ${job.error.message}`);
   }

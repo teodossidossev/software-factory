@@ -116,6 +116,10 @@ const STOPS = {
     reason: 'Claude review could not run', button: () => 'Retry review',
     sentence: (job: JobRow) => `The Claude review of iteration ${shownIteration(job)} could not run. Retry it.`,
   },
+  own_step_failed: {
+    reason: 'Workflow step failed', button: () => 'Retry',
+    sentence: (job: JobRow) => firstLine(job.error?.message) || 'The workflow step failed. Retry it, or abort the job.',
+  },
   serve_restarted: {
     reason: 'Interrupted by a restart', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `sf serve restarted while iteration ${shownIteration(job)} ran. Tell the Implementer to go on.`,

@@ -22,7 +22,7 @@ export interface DigestInProgress {
 
 const PROGRESS_GROUPS: ReadonlyArray<readonly JobState[]> = [
   ['needs_human', 'ready_for_human_review', 'handed_over'],
-  ['starting', 'working', 'awaiting_review', 'preparing_mr'],
+  ['starting', 'working', 'running_step', 'awaiting_review', 'preparing_mr'],
   ['paused', 'waiting_limit'],
 ];
 const progressGroup = (state: JobState): number => PROGRESS_GROUPS.findIndex((group) => group.includes(state));

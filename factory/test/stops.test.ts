@@ -165,6 +165,53 @@ test('a job at work: working offers Send first and primary (SF-535), its goon of
   assert.deepEqual([shown(paused)[0], reason(paused, 'resume'), reason(paused, 'say')], ['*resume:Resume', '', 'the job is paused: Resume sends the message.']);
 });
 
+test('a workflow step before the first published change: what each state and stop offers and why the rest is not; the same sign-in after Implement keeps its row; a completed workflow offers Archive alone', () => {
+  const early = { earlyStep: true };
+  const paused = { from: 'running_step', step: 'workflow_step', at: T0 } as const;
+  const step = (code: string): Job => stopped(code, { iteration: 0 });
+  const running = 'the workflow step is running.';
+  const controls = 'use the workflow step’s controls.';
+  const stepRetry = 'only after a workflow step failed, or its sign-in or sandbox stopped it.';
+  const mrRetry = 'only after a transient MR preparation failure.';
+  const noRestart = 'only for a paused, waiting for limits, aborted, failed or needs_human job.';
+  const ended = 'messages need working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is completed.';
+  const retry = ['*retry:Retry', '!abort:Abort…'];
+  const restart = ['*restart:Restart…', '!abort:Abort…'];
+  const resume = ['*resume:Resume', 'restart:Restart…', '!abort:Abort…'];
+  // The job, its facts, what is offered, then why not: a message and Go on, Retry, Restart.
+  const table: Array<[string, Job, Partial<JobFacts>, string[], string, string, string]> = [
+    ['running', job('running_step', { iteration: 0 }), early, ['*pause:Pause', '!abort:Abort…'], running, stepRetry, noRestart],
+    ['running, without the fact', job('running_step', { iteration: 0 }), {}, ['*pause:Pause', '!abort:Abort…'], running, stepRetry, noRestart],
+    ['paused', job('paused', { iteration: 0, paused }), early, resume, controls, stepRetry, ''],
+    ['paused, without the fact', job('paused', { iteration: 0, paused: { ...paused, step: null } }), {}, resume, controls, stepRetry, ''],
+    ['parked', job('waiting_limit', { iteration: 0, paused, limit: { provider: 'claude', resets_at: T0 } }), early, ['*resume:Resume now', '!abort:Abort…'], controls, stepRetry, ''],
+    // Restart is possible at the three stops with Retry, and is not offered.
+    ['failed', step('own_step_failed'), early, retry, controls, '', ''],
+    ['the sign-in', step('workflow_auth_refresh_required'), early, retry, controls, '', ''],
+    ['the sandbox', step('sandbox_unavailable'), early, retry, controls, '', ''],
+    ['a used-up edge', step('workflow_edge_cap'), early, restart, controls, stepRetry, ''],
+    ['a stop whose row has Go on alone', step('publish_failed'), early, restart, controls, stepRetry, ''],
+    ['a stop whose row has Retry', step('fetch_failed'), early, restart, controls, stepRetry, ''],
+    ['a pending decision', step('decision_requested'), early, ['!abort:Abort…'], controls, stepRetry, ''],
+    ['the sign-in after Implement', stopped('workflow_auth_refresh_required'), {}, ['*goon:Tell it to go on', '!abort:Abort…'], '', mrRetry, ''],
+    ['completed', job('completed', { iteration: 0, completion_note: 'Read.' }), {}, ['archive:Archive'], ended, mrRetry, noRestart],
+  ];
+  for (const [label, subject, facts, actions, say, noRetry, restartOff] of table) {
+    assert.deepEqual(shown(subject, facts), actions, label);
+    assert.deepEqual((['say', 'goon', 'retry', 'restart'] as const).map((id) => reason(subject, id, facts)), [say, say, noRetry, restartOff], label);
+  }
+  // The other actions keep their own reasons at such a stop.
+  for (const id of ['review', 'settle', 'accept', 'simplify', 'approve', 'archive'] as const) {
+    assert.equal(reason(step('own_step_failed'), id, early), reason(step('own_step_failed'), id), id);
+    assert.notEqual(reason(step('own_step_failed'), id, early), '', id);
+  }
+  assert.deepEqual([reason(job('completed'), 'archive'), reason(job('completed'), 'archive', { landing: 'unresolved' }) === ''], ['', false]);
+  const { kind, aliases, group, settle, fix } = STOPS.own_step_failed;
+  assert.deepEqual({ kind, aliases, group, settle, fix }, { kind: 'error', aliases: [], group: null, settle: null, fix: false });
+  // A caller without the fact gets Retry and Abort from the row.
+  assert.deepEqual(shown(step('own_step_failed')), retry);
+});
+
 test('hook_failed: an ungrouped error row of exactly Restart (primary) then Abort; say, goon, retry and accept unavailable', () => {
   assert.equal(canonicalStop('hook_failed', 'A workflow hook failed.', NOW), 'hook_failed');
   assert.deepEqual([STOPS.hook_failed.kind, STOPS.hook_failed.group, STOPS.hook_failed.settle, STOPS.hook_failed.fix], ['error', null, null, false]);
@@ -378,8 +425,8 @@ test('the derived lists: settleCodes, codesWith and the Execution\'s constants a
   // after last_review_failed and dashboard_screenshots_missing, the aliases of mr_failed that come
   // last in their row's order.
   assert.deepEqual(MR_RETRY_CODES, ['fetch_failed', 'mr_serve_restarted', 'mr_interrupted', 'mr_commit_failed', 'mr_rebase_failed', 'mr_failed', 'guard_hit', 'guard_terms_invalid', 'guard_failed', 'tests_unavailable', 'builds_on_not_ready', 'last_review_failed', 'dashboard_screenshots_missing', 'e2e_unavailable']);
-  // Every Retry row's codes but the guarded workflow stops, whose Retry is the workflow's own.
-  assert.deepEqual([...MR_RETRY_CODES].sort(), STOP_CODES.filter((code) => STOPS[code].actions.some((candidate) => candidate.id === 'retry')).flatMap((code) => [code, ...STOPS[code].aliases]).filter((code) => !GUARDED_RETRY_STOPS.includes(code)).sort());
+  // Every Retry row's codes but the guarded workflow stops and a failed workflow step, whose Retry is the workflow's own.
+  assert.deepEqual([...MR_RETRY_CODES].sort(), STOP_CODES.filter((code) => STOPS[code].actions.some((candidate) => candidate.id === 'retry')).flatMap((code) => [code, ...STOPS[code].aliases]).filter((code) => code !== 'own_step_failed' && !GUARDED_RETRY_STOPS.includes(code)).sort());
   assert.deepEqual([...GUARDED_RETRY_STOPS], ['workflow_sandbox_unavailable', 'sandbox_integrity_changed', 'command_unavailable', 'builtin_unavailable']);
   for (const code of GUARDED_RETRY_STOPS) {
     assert.ok(!MR_RETRY_CODES.includes(code), code);

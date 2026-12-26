@@ -12,6 +12,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
+import { atEarlyOwnStep } from '../src/execution/workflow-step-control.js';
+import type { Job } from '../src/jobs.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { recordDeliveryResult } from '../src/review-result-store.js';
@@ -170,6 +172,55 @@ test('the checkpoint round trip: initialize, begin, complete; load returns what 
   await mkdir(bare);
   await asRunner(bare, () => refuses(new WorkflowCheckpointStore(bare, JOB, plain).initialize(at('a'), context()), 'snapshot_mismatch', MESSAGES.mismatch));
   assert.equal(await new WorkflowCheckpointStore(bare, JOB, plain).load(), undefined);
+});
+
+// The one place the loader allows for an own step: right after implement.
+function withOwnStep(): EffectiveWorkflow {
+  return buildWorkflow('own', JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { ...BINDINGS, actions: { ...BINDINGS.actions, implement: { executor: 'claude', handler: 'implement' }, skill: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children: [
+      { id: 'implement', executor: 'claude', action: 'implement' },
+      { id: 'read_feedback', executor: 'claude', action: 'skill', skills: ['feedback'], findings: 'comments' },
+      { id: 'b', executor: 'command', action: 'run', command: 'tests', lock: null, ports: [] },
+    ] },
+  })).workflow;
+}
+
+test('atEarlyOwnStep: a step that runs, is paused or parked, or failed, from job.json alone; a held job in iteration 0 whose saved position is an own step; not at implement, after a change, or with a checkpoint or snapshot that is missing or unreadable', async () => {
+  const held = { ...JOB, engine: 'workflow', iteration: 0, state: 'needs_human', error: { code: 'workflow_auth_refresh_required', message: 'Sign in.' } } as Job;
+  const ask = (dir: string, extra: Partial<Job> = {}): Promise<boolean> => atEarlyOwnStep({ dir: () => dir }, { ...held, ...extra });
+
+  // No saved workflow is needed for these.
+  const none = join(root, 'no-such-job');
+  const paused = { from: 'running_step', step: 'workflow_step', at: STARTED } as const;
+  for (const extra of [{ state: 'running_step' }, { state: 'paused', paused }, { state: 'waiting_limit', paused: { ...paused, step: null } }, { error: { code: 'own_step_failed', message: 'It failed.' } }] satisfies Partial<Job>[]) {
+    assert.equal(await ask(none, extra), true, JSON.stringify(extra));
+  }
+  for (const extra of [{}, { state: 'working' }, { state: 'completed' }, { state: 'paused', paused: { ...paused, from: 'working', step: 'turn' } }] satisfies Partial<Job>[]) {
+    assert.equal(await ask(none, extra), false, JSON.stringify(extra));
+  }
+
+  const saved = async (stepId: string): Promise<string> => {
+    const dir = await jobDir(payloadOf(withOwnStep()));
+    await asRunner(dir, () => new WorkflowCheckpointStore(dir, held, plain).initialize(at(stepId), context()));
+    return dir;
+  };
+  assert.equal(await ask(await saved('implement')), false);
+  const dir = await saved('read_feedback');
+  assert.equal(await ask(dir), true);
+  assert.equal(await ask(dir, { iteration: 1 }), false, 'after a published change');
+  assert.equal(await ask(dir, { state: 'aborted' }), false, 'not held');
+  assert.equal(await ask(dir, { created_at: STARTED }), false, 'the checkpoint of another run');
+  for (const file of [CHECKPOINT_FILE, SNAPSHOT_FILE]) {
+    const bytes = await readFile(join(dir, file));
+    await rm(join(dir, file));
+    assert.equal(await ask(dir), false, `${file} missing`);
+    await writeFile(join(dir, file), '{');
+    assert.equal(await ask(dir), false, `${file} unreadable`);
+    await writeFile(join(dir, file), bytes);
+    assert.equal(await ask(dir), true, `${file} restored`);
+  }
 });
 
 // A job folder with a checkpoint at an active attempt of a, and its bytes.

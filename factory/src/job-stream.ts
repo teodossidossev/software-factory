@@ -651,8 +651,10 @@ function lineRecord(raw: string): Record<string, unknown> | undefined {
 }
 
 async function recordEntries(raw: string, record: Record<string, unknown>, line: number, ctx: StreamContext): Promise<StreamEntry[]> {
-  // Only an own step can read the tree before the first change.
-  const it = Math.max(record.type === 'own_step' ? 0 : 1, typeof record.iteration === 'number' ? record.iteration : 1);
+  // Only an own step can run before the first change, so only its entries can belong to iteration 0.
+  const { from, to } = asRecord(record.state);
+  const ownStep = record.type === 'own_step' || from === 'running_step' || to === 'running_step' || (record.type === 'interrupted' && record.step === 'workflow_step');
+  const it = Math.max(ownStep ? 0 : 1, typeof record.iteration === 'number' ? record.iteration : 1);
   const ts = typeof record.ts === 'string' ? record.ts : null;
   const entries = await drafts(raw, record, it, ctx);
   return entries.map((entry, index) => ({ ...entry, k: entries.length === 1 ? String(line) : `${line}.${index}`, ts, it }));

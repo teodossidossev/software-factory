@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdir, rename, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { answerLines, COMMANDS } from '../src/commands.js';
 import { type CostEntry, costSum, type JobCost, jobCosts, keptJobCosts } from '../src/job-cost.js';
 import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
 import { jobNotification, limitResetNotification, NOTIFIED_STATES } from '../src/notify.js';
@@ -503,6 +504,41 @@ test('sf status: EST_USD and ELAPSED columns for all jobs and for one job, archi
   assert.equal((await runCli(env, ['status', 'app', 'S-6'])).code, 1);
 });
 
+test('sf status explains a running step and a completed workflow without a server', async () => {
+  const env = await newEnv('status-workflow');
+  const jobs = new JobStore(env.state);
+  await jobs.write({ ...base, ticket: 'S-1', branch: 'S-1-read', state: 'running_step' });
+  await jobs.write({ ...base, ticket: 'S-2', branch: 'S-2-read', state: 'completed', completion_note: 'Check the worktree.\nIt has local changes.' });
+  await jobs.write({ ...base, ticket: 'S-3', branch: 'S-3-read', state: 'completed' });
+  const all = await runCli(env, ['status']);
+  assert.equal(all.code, 0, all.stderr);
+  const [table, notes] = all.stdout.split('\n\n');
+  assert.deepEqual(table!.split('\n').map((line) => line.split(/ {2,}/).slice(1, 4)), [
+    ['TICKET', 'STATE', 'ITER'], ['S-1', 'running_step', '0'], ['S-2', 'completed', '0'], ['S-3', 'completed', '0'],
+  ]);
+  assert.equal(notes!.trimEnd(), [
+    'app/S-1: Running a workflow step.', 'app/S-2: Workflow completed.', 'app/S-2: Check the worktree.', 'app/S-2: It has local changes.', 'app/S-3: Workflow completed.',
+  ].join('\n'));
+  for (const [ticket, said] of [['S-1', 'Running a workflow step.'], ['S-2', 'Workflow completed.\nCheck the worktree.\nIt has local changes.'], ['S-3', 'Workflow completed.']] as const) {
+    const one = await runCli(env, ['status', 'app', ticket]);
+    assert.equal(one.code, 0, one.stderr);
+    assert.equal(one.stdout.split('\n\n')[1]!.trimEnd(), said, ticket);
+  }
+});
+
+test('the lines of sf reset: a completed workflow was archived, with its note among the fields, also when the checkout is gone; an ordinary job\'s as before', () => {
+  const lines = (extra: Record<string, unknown>): string[] => answerLines(COMMANDS.reset, { archived: 'S-1.20261226T100000Z', branch: 'S-1-read', ...extra }, {}).lines;
+  const fields = ['archived: S-1.20261226T100000Z', 'branch: S-1-read'];
+  const done = { completed: true, completion_note: 'It has local changes.' };
+  const said = ['completed: true', 'completion_note: It has local changes.', 'The completed workflow was archived.'];
+  assert.deepEqual(lines(done), [...fields, ...said]);
+  assert.deepEqual(lines({ checkout: 'unavailable', ...done }), [...fields, 'checkout: unavailable', ...said]);
+  assert.deepEqual(lines({}), [...fields, 'The worktree is removed; the branch is untouched.']);
+  assert.deepEqual(lines({ checkout: 'unavailable' }), [
+    ...fields, 'checkout: unavailable', 'The workspace is not registered (or its checkout is gone): only the job record was archived; nothing in Git was touched.',
+  ]);
+});
+
 test('sf help documents the EST_USD (an estimate) and ELAPSED columns and dashboard --open', async () => {
   const help = await runCli(await newEnv('status-help'), ['help']);
   assert.equal(help.code, 0, help.stderr);
@@ -514,7 +550,7 @@ test('sf help documents the EST_USD (an estimate) and ELAPSED columns and dashbo
            >= before the number: the cost of at least one session is not known; unknown: of none of them; 0.0000 before the first one ended. Not in it: the running session, the plan checks and the Codex gate.
   SINCE:`), help.stdout);
   assert.doesNotMatch(help.stdout, /COST_USD/);
-  assert.match(help.stdout, /ELAPSED: wall-clock time since the job was created, waiting included; stops at the last state change once pushed, aborted or failed/);
+  assert.match(help.stdout, /ELAPSED: wall-clock time since the job was created, waiting included; stops at the last state change once pushed, completed, aborted or failed/);
   assert.match(help.stdout, /dashboard --open: Linux with xdg-open; waits for the launcher at most 10 s; on a launcher failure exits 1 and leaves the printed URL to open by hand/);
 });
 

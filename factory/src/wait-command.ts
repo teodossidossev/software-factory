@@ -29,7 +29,7 @@ export const POLL_MS = 5_000;
 export const PING_MS = 1_000;
 export const WAIT_TIMEOUT_EXIT = 3;
 
-const TICKET_VERBS = ['stopped', 'ready', 'landed', 'checked', 'idle'] as const;
+const TICKET_VERBS = ['stopped', 'ready', 'landed', 'checked', 'idle', 'completed'] as const;
 const BARE_VERBS = ['held', 'updated'] as const;
 type TicketVerb = (typeof TICKET_VERBS)[number];
 type BareVerb = (typeof BARE_VERBS)[number];
@@ -562,6 +562,8 @@ class Looker {
         return this.#inStates(workspace, ticket, READY, undefined);
       case 'idle':
         return this.#inStates(workspace, ticket, IDLE, at);
+      case 'completed':
+        return this.#inStates(workspace, ticket, ['completed'], undefined);
       case 'landed':
         return this.#landed(workspace, ticket, at);
       case 'checked':

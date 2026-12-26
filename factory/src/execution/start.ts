@@ -107,7 +107,7 @@ export class StartPart {
   readonly #settings: SettingsPort;
   // The parts it calls (src/execution.ts wires them).
   readonly #peers: StartPeers;
-  readonly #budgets: ClaimBudgets; // a workflow claim's budget fuse, its own records kept across claims
+  readonly #budgets: ClaimBudgets; // a claim's budget fuse, its own records kept across claims
 
   constructor(store: JobStorePort, locks: LockPort, runner: RunnerPort, settings: SettingsPort, peers: StartPeers) {
     this.#store = store;
@@ -258,7 +258,7 @@ export class StartPart {
       const created = now(); // the claim's created_at, before the archive: the record's and the budget calibration's
       const designs = this.#designs(workspace.name, ticket);
       await checkRoutingNow(workspace.name, plan.content, configDir());
-      const snapshot = await this.#budgets.prepare('workflow', await this.#snapshot(workspace, plan, designs), workspace.name, plan.points, created); // before the archive and the claim
+      const snapshot = await this.#budgets.prepare(await this.#snapshot(workspace, plan, designs), workspace.name, plan.points, created); // before the archive and the claim
       await verifyClaimHooks(snapshot); // the hooks, checked on the exact snapshot before anything is archived
       const approved = early ?? (await checks());
       // The claim validated: a runner an ended run left (its screenshot judgement's advice still running after a push) is
@@ -298,7 +298,7 @@ export class StartPart {
 
   // The claim's workflow snapshot (src/workflow-snapshot.ts): the Task's design claim admitted first, its waivers' approval and prototype checked (src/workflow-principles.ts, designs holding the verified bytes), its policy frozen in and every delivery route of the result checked for its Design review;
   // every layer's skills checked against the installed ones; invalid_content when either does not validate.
-  #snapshot = (workspace: Workspace, plan: Plan, designs: DesignFreeze): Promise<Buffer> => designs.prepare(plan.content, 'workflow').then((design) => prepareWorkflowSnapshot(workspace, this.#settings.config, plan.content, plan.review, configDir(), { members: () => skillMembers(), workflow: true })
+  #snapshot = (workspace: Workspace, plan: Plan, designs: DesignFreeze): Promise<Buffer> => designs.prepare(plan.content).then((design) => prepareWorkflowSnapshot(workspace, this.#settings.config, plan.content, plan.review, configDir(), { members: () => skillMembers() })
     .then((bytes) => (design === undefined ? bytes : designs.routes(designSnapshotBytes(bytes, design.policy))), (error: unknown) => Promise.reject(error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error)));
   // One Start's or Restart's design claim checks (#snapshot's designs), with the ticket's History and the configured planning folder.
   #designs = (workspace: string, ticket: string): DesignFreeze => new DesignFreeze({ workspace, ticket, history: new TicketHistory(this.#settings.config.stateDir), planningDir: () => planningDir() });
@@ -352,7 +352,7 @@ export class StartPart {
     // A Restart's claim releases the earlier run's agent scratch for good (agent-scratch.ts). A claim of the approved text freezes its write grant (the approved ## Files); an unapproved claim has none.
     await releaseAllAgentScratch(this.#store.jobs.dir(workspace.name, ticket)).catch((error: unknown) => console.error(error));
     const history = new TicketHistory(this.#settings.config.stateDir);
-    const grant = await claimWriteGrant('workflow', plan.content, (sha256) => history.approvedAt(workspace.name, ticket, sha256)).then((frozen) => (frozen === undefined ? {} : { workflow_write_grant: frozen }));
+    const grant = await claimWriteGrant(plan.content, (sha256) => history.approvedAt(workspace.name, ticket, sha256)).then((frozen) => (frozen === undefined ? {} : { workflow_write_grant: frozen }));
     const job: Job = {
       workspace: workspace.name, ticket, branch, base, continues, builds_on: buildsOn.ticket, builds_on_commit: buildsOn.commit, base_commit: null, state: 'starting', worktree, prepared_commit: null,
       iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, created_at: created, updated_at: created, claude_review: setup.claude_review,
@@ -378,7 +378,7 @@ export class StartPart {
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
     await publishClaimNote(this.#store.jobs, job, snapshot); // a failed calibration's one Stream note (src/execution/workflow-budget.ts)
-    await publishStartWarnings(this.#store.jobs, job, workspace, 'workflow', configDir()); // what the workspace's settings make the job meet later
+    await publishStartWarnings(this.#store.jobs, job, workspace, configDir()); // what the workspace's settings make the job meet later
     // The steps' lists are the snapshot's.
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
       job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(frozen),
@@ -656,7 +656,7 @@ export class StartPart {
       const done = await retireAndClaim({
         ports: { store: this.#store, locks: this.#locks, settings: this.#settings }, old, checkout, worktree: old.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket), keepFiles, checkRouting, branchCheck,
         // A fresh snapshot only shows that the claim is still valid: the claim's bytes are the early probe's, whose hooks were verified, with the budget fuse at this run's created_at.
-        prepare: () => this.#snapshot(workspace, plan, designs).then(() => this.#budgets.prepare('workflow', hooked, workspaceName, plan.points, created)),
+        prepare: () => this.#snapshot(workspace, plan, designs).then(() => this.#budgets.prepare(hooked, workspaceName, plan.points, created)),
         claimWith: async (snapshot) => ({ ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, snapshot, created, designs)), ...approved }),
       });
       return { claimed: done.claim, kept: done.saved, earlierBase: old.base_commit, archived: done.archived, retired: done.retired };

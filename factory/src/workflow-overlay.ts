@@ -12,7 +12,7 @@
 // to one byte past the bound. (A job's claim reads the overlay through src/workflow.ts readOverlay,
 // which keeps taking a hard-linked file.)
 //
-// Preview and Save check the draft as a job's claim on the workflow engine would (src/workflow-snapshot.ts
+// Preview and Save check the draft as a job's claim would (src/workflow-snapshot.ts
 // validateWorkflowLayers: every layer settled under the service's Config, an empty Task without a
 // review key; in every workspace a draft that leaves
 // the review round without a reviewer is refused, and so is one whose steps stand where no job can go on,
@@ -293,8 +293,7 @@ function checkRemoved(name: string, { workflow }: BuiltWorkflow, removed: string
 }
 
 // The check of a workspace's Save, on its files with the texts supplied in the place of theirs, by the
-// rules for the workflow engine whatever engine the workspace's jobs start on. The registered entry
-// checks the plan revision's cap. added: the step that an addition put into one of the texts, checked
+// rules of a job's claim. The registered entry checks the plan revision's cap. added: the step that an addition put into one of the texts, checked
 // before the order of the steps, whose refusal would not name the binding.
 async function checkLayers(resolved: Workspace, entry: WorkspaceEntry, supplied: { text?: string; shared?: string }, { config, configRoot }: OverlayService, added?: string): Promise<BuiltWorkflow> {
   const caps = { rounds: entry.plan_revision?.rounds };
@@ -302,7 +301,7 @@ async function checkLayers(resolved: Workspace, entry: WorkspaceEntry, supplied:
   if (added !== undefined) {
     checkAdded(resolved.name, await loadWorkflow(resolved.name, configRoot, undefined, supplied, caps, members), added);
   }
-  return (await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: supplied, caps, members, workflow: true })).loaded;
+  return (await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: supplied, caps, members })).loaded;
 }
 
 // A shared settings text alone over its template: its form, its graph and its skills, no rule of one

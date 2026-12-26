@@ -322,7 +322,7 @@ test('a shape, reference or graph fault is refused in the file that holds it, th
 
 const WORKSPACE = { name: 'app', readCheckout: '/repo', workCheckout: '/repo', testCommand: 'npm test' };
 const CONFIG = { review: true, gate: { on: true, codexPath: '/usr/bin/codex' }, maxTurns: 40, turnLimitContinues: 3, reviewMaxTurns: 30, sources: {} } as unknown as Config;
-const CLAIM: SnapshotClaim = { members: async () => new Set(), workflow: true };
+const CLAIM: SnapshotClaim = { members: async () => new Set() };
 const prepare = (root: string, lines: string[] = [], config = CONFIG, claim = CLAIM): Promise<Buffer> => prepareWorkflowSnapshot(WORKSPACE, config, taskText(...lines), undefined, root, claim);
 
 test('the reviews, the quality floor and the skills are checked with the shared file alone too: files that leave no review are refused where each review was turned off, the shared file\'s gap and its unknown skill are cited there, also when the workspace\'s file or the Task mends them', async () => {
@@ -346,7 +346,7 @@ test('the reviews, the quality floor and the skills are checked with the shared 
   const unknown = file('classic', 'steps:', '  implement: {skills: [tdd, nobody]}');
   const cited = [`${at(SHARED, unknown, 'skills')}: steps.implement.skills: Skill 2 is not installed (sf skills lists the installed ones).`];
   for (const own of [undefined, file('shared', 'steps:', '  implement: {skills: []}')]) {
-    assert.deepEqual(await failure(async () => prepare(await settings(unknown, own), [], CONFIG, { members, workflow: true })), cited);
+    assert.deepEqual(await failure(async () => prepare(await settings(unknown, own), [], CONFIG, { members })), cited);
   }
 });
 
@@ -405,7 +405,7 @@ test('the planning\'s skills are among the installed ones: a wrong name is refus
     assert.deepEqual(await failure(() => load(holding('classic', '[tdd]'), own)), [`${at(OWN, own, 'skills')}: ${field}: ${message(1)}`], field);
     await load(holding('classic', '[tdd]'), holding('shared', '[]'));
     // At a claim too, and never at a read without the installed names.
-    assert.deepEqual(await failure(async () => prepare(await settings(wrong), [], CONFIG, { members: installed, workflow: true })), [`${at(SHARED, wrong, 'skills')}: ${field}: ${message(2)}`], field);
+    assert.deepEqual(await failure(async () => prepare(await settings(wrong), [], CONFIG, { members: installed })), [`${at(SHARED, wrong, 'skills')}: ${field}: ${message(2)}`], field);
     assert.equal((await resolveTaskCheckPolicy('app', await settings(wrong))).enabled, true);
     // A repeated name is the schema's to refuse, as at a step.
     const twice = holding('classic', '[tdd, tdd]');
@@ -615,7 +615,7 @@ test('the frozen Claude review follows the files\' claude_review, under the Task
   }
   // Each layer by its own word; with the gate's step off, Claude reviews whatever the word.
   const root = await settings(file('classic', 'reviews: {claude_review: always}'), file('shared', 'reviews: {claude_review: ticket}'));
-  const { settled } = await validateWorkflowLayers(WORKSPACE, { ...CONFIG, claudeReview: 'ticket' }, taskText(), undefined, { configRoot: root, workflow: true });
+  const { settled } = await validateWorkflowLayers(WORKSPACE, { ...CONFIG, claudeReview: 'ticket' }, taskText(), undefined, { configRoot: root });
   assert.deepEqual(settled.layers.map(({ layer, workflow }) => [layer, stepOf(workflow, 'claude_review').enabled]), [['template', false], ['shared', true], ['overlay', false]]);
   const gateOff = await settings(file('classic', 'reviews: {claude_review: ticket}', 'steps:', '  codex_gate: {enabled: false}'));
   assert.equal(stepOf(parseSnapshot(await prepare(gateOff, [], CONFIG, CLAIM), 'workflow').payload.workflow, 'claude_review').enabled, true);

@@ -88,7 +88,7 @@ async function claim(workspace: Workspace, configRoot: string, header: string, b
   const content = task('K-1', 'Claim me').replace('---\n', `---\n${header}\n`);
   await checkRoutingNow(workspace.name, content, configRoot);
   await between();
-  return parseSnapshot(await prepareWorkflowSnapshot(workspace, BASE, content, undefined, configRoot, { members: () => skillMembers(), workflow: true }), 'workflow').payload.workflow;
+  return parseSnapshot(await prepareWorkflowSnapshot(workspace, BASE, content, undefined, configRoot, { members: () => skillMembers() }), 'workflow').payload.workflow;
 }
 
 // A workspace over a folder of its own, its settings folder, and the write of its workflow file with the steps given.

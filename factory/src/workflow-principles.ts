@@ -13,8 +13,7 @@
 // rawHeaderKeys: such a key is refused, never read as absent; a reason may still hold them as JSON escapes). A design claim is a nonempty flag list or
 // either other key; anything else claims nothing and the job runs as it always did.
 //
-// Admission, in order: a malformed key (invalid_content naming it), a valid claim on the classic
-// engine (design_needs_workflow). Then each waiver
+// Admission, in order: a malformed key is refused (invalid_content naming it). Then each waiver
 // needs a plan_approved entry of the ticket's History for the exact Task text's SHA-256, in every
 // workspace (plan_approval_required). The prototype is read from the planning folder and checked
 // against its declared SHA-256 (src/prototypes.ts's readClaimPrototype), and the verified bytes
@@ -42,7 +41,6 @@ const FLAGS = Object.keys(PRINCIPLE_OF) as PlanFlag[];
 const PRINCIPLES = Object.values(PRINCIPLE_OF) as PrincipleId[];
 // The principles a fresh Design review judges.
 export const REVIEW_PRINCIPLES: readonly PrincipleId[] = ['redesign_from_first_principles', 'build_the_lever'];
-export const DESIGN_NEEDS_WORKFLOW = 'design_needs_workflow';
 export const MAX_REASON_CHARS = 500;
 // The refusal of a waiver without the approval of the exact Task text.
 export const WAIVER_APPROVAL_MESSAGE = 'Approve the exact Task revision to use its principle exceptions.';
@@ -194,16 +192,10 @@ export function designClaim(content: string): DesignClaim | undefined {
   return { flags, prototype, exceptions };
 }
 
-// The claim the engine admits (the file's header, its refusals in order); undefined for none.
-export function admitDesign(content: string, engine: 'classic' | 'workflow'): DesignClaim | undefined {
-  const claim = designClaim(content);
-  if (claim === undefined) {
-    return undefined;
-  }
-  if (engine === 'classic') {
-    throw new FactoryError(DESIGN_NEEDS_WORKFLOW, 'The design principles need the workflow engine.');
-  }
-  return claim;
+// The design claim a new job is admitted with (the file's header: a malformed key is refused); undefined
+// for none.
+export function admitDesign(content: string): DesignClaim | undefined {
+  return designClaim(content);
 }
 
 // The principles of a frozen policy a fresh review must judge: the unwaived review principles, in
@@ -262,10 +254,10 @@ export interface PreparedDesign {
   prototype?: Buffer;
 }
 
-// The design claim of content admitted under engine, its waivers' approval checked and its
-// prototype read and verified; undefined for no claim.
-export async function prepareDesign(content: string, engine: 'classic' | 'workflow', context: DesignContext): Promise<PreparedDesign | undefined> {
-  const claim = admitDesign(content, engine);
+// The design claim of content admitted, its waivers' approval checked and its prototype read and
+// verified; undefined for no claim.
+export async function prepareDesign(content: string, context: DesignContext): Promise<PreparedDesign | undefined> {
+  const claim = admitDesign(content);
   if (claim === undefined) {
     return undefined;
   }
@@ -292,8 +284,8 @@ export class DesignFreeze {
   constructor(readonly context: DesignContext) {}
 
   // prepareDesign, its prototype's bytes held for publish.
-  async prepare(content: string, engine: 'classic' | 'workflow'): Promise<PreparedDesign | undefined> {
-    const prepared = await prepareDesign(content, engine, this.context);
+  async prepare(content: string): Promise<PreparedDesign | undefined> {
+    const prepared = await prepareDesign(content, this.context);
     if (prepared?.prototype !== undefined) {
       this.#verified.set(prepared.policy.prototype!.sha256, prepared.prototype);
     }

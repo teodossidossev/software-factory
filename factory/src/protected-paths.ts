@@ -62,12 +62,12 @@ export interface WorkflowWriteGrant {
   paths: string[];
 }
 
-// The grant a claim freezes (src/execution/start.ts's #claim): only a workflow claim of the exact Task
-// text the user approved (approvedAt of its sha256, the ticket's History) gets one; a classic claim, a
-// permitted unapproved one and one whose approval is of another text get none.
-export async function claimWriteGrant(engine: string | undefined, content: string, approvedAt: (sha256: string) => Promise<string | undefined>): Promise<WorkflowWriteGrant | undefined> {
+// The grant a claim freezes (src/execution/start.ts's #claim): only a claim of the exact Task text the
+// user approved (approvedAt of its sha256, the ticket's History) gets one; a permitted unapproved claim
+// and one whose approval is of another text get none. An error of the lookup is thrown.
+export async function claimWriteGrant(content: string, approvedAt: (sha256: string) => Promise<string | undefined>): Promise<WorkflowWriteGrant | undefined> {
   const sha256 = taskSha256(content);
-  return engine === 'workflow' && (await approvedAt(sha256)) !== undefined ? { task_sha256: sha256, paths: taskWriteFiles(content) } : undefined;
+  return (await approvedAt(sha256)) !== undefined ? { task_sha256: sha256, paths: taskWriteFiles(content) } : undefined;
 }
 
 // What a policy is built from: the job's workspace, worktree and folder, the state and settings

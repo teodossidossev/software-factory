@@ -30,10 +30,10 @@ after(async () => {
   await rm(temp, { recursive: true, force: true });
 });
 
-type Options = { workspace?: Workspace; review?: boolean; shared?: string; workflow?: boolean };
+type Options = { workspace?: Workspace; review?: boolean; shared?: string };
 
-// The lines that the check of these files gives on the workflow engine; none when they pass.
-async function lines(own: string | undefined, { workspace = WORKSPACE, review = true, shared, workflow = true }: Options = {}): Promise<string[]> {
+// The lines that the check of these files gives; none when they pass.
+async function lines(own: string | undefined, { workspace = WORKSPACE, review = true, shared }: Options = {}): Promise<string[]> {
   const root = join(temp, `config-${counter++}`);
   await mkdir(join(root, 'workflows'), { recursive: true });
   for (const [name, text] of [['demo', own], ['_shared', shared]] as const) {
@@ -42,7 +42,7 @@ async function lines(own: string | undefined, { workspace = WORKSPACE, review = 
     }
   }
   try {
-    await validateWorkflowLayers(workspace, configWith(review), '', undefined, { configRoot: root, workflow });
+    await validateWorkflowLayers(workspace, configWith(review), '', undefined, { configRoot: root });
     return [];
   } catch (error) {
     if (error instanceof WorkflowError) {
@@ -159,8 +159,6 @@ test('an added step where no job can go on gives one line at its action, with wh
     const text = adding([[anchor, `id: added, ${step}`]], more);
     const expected = [`workflows/demo.yaml:${at(text, 'action:')}: insert_after.0.step.action: No job can run the step added here: ${instead}`];
     assert.deepEqual(await lines(text, workspace === undefined ? {} : { workspace }), expected, text);
-    // On the classic engine, which runs no added step, nothing of the order is refused.
-    assert.deepEqual((await lines(text, { workflow: false, ...(workspace === undefined ? {} : { workspace }) })).filter((line) => line.includes('No job can run')), [], text);
   }
 });
 

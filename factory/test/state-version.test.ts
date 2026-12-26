@@ -778,7 +778,7 @@ test('the migration 30 → 31 (the reviews section in a frozen workflow) rewrite
     const jobDir = jobs.dir('app', 'B-1');
     // A workflow claim's snapshot where no settings file says anything: as version 30 wrote it.
     const config = { review: true, gate: { on: true, codexPath: '/bin/codex' }, claudeReview: 'always', sources: {} } as unknown as Config;
-    const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, join(dir, 'no-settings'), { members: async () => new Set(), workflow: true });
+    const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, join(dir, 'no-settings'), { members: async () => new Set() });
     await writeWorkflowSnapshot(jobDir, bytes);
     await writeFile(join(dir, STATE_VERSION_FILE), '30\n');
     assert.deepEqual(await checkStateVersion(dir), { found: 30, version: 34, migrated: [30, 31, 32, 33] });
@@ -804,7 +804,7 @@ test('the migration 31 → 32 (the review rules in the reviews section of a froz
     // A workflow claim's snapshot whose settings file says which Tasks get the Claude review: as version 31 wrote it.
     await writeFile(join(settings, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nreviews: {claude_review: always}\n');
     const config = { review: true, gate: { on: true, codexPath: '/bin/codex' }, claudeReview: 'ticket', sources: {} } as unknown as Config;
-    const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, settings, { members: async () => new Set(), workflow: true });
+    const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, settings, { members: async () => new Set() });
     await writeWorkflowSnapshot(jobDir, bytes);
     await writeFile(join(dir, STATE_VERSION_FILE), '31\n');
     assert.deepEqual(await checkStateVersion(dir), { found: 31, version: 34, migrated: [31, 32, 33] });
@@ -827,7 +827,7 @@ test('the migration 32 → 33 (a quick fix\'s size and the hung command\'s minut
     await mkdir(jobDir, { recursive: true });
     // A workflow claim's snapshot without the three: as version 32 wrote it.
     const config = { review: true, gate: { on: true, codexPath: '/bin/codex' }, claudeReview: 'ticket', sources: {} } as unknown as Config;
-    const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, join(dir, 'no-settings'), { members: async () => new Set(), workflow: true });
+    const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, join(dir, 'no-settings'), { members: async () => new Set() });
     const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
     const { quick_fix_max_lines: _lines, quick_fix_max_files: _files, tool_stall_minutes: _minutes, ...limits } = payload.workflow.limits;
     payload.workflow.limits = limits;
@@ -855,7 +855,7 @@ test('the migration 33 → 34 (the form of the merge request in a snapshot\'s st
     await mkdir(jobDir, { recursive: true });
     await mkdir(join(settings, 'workflows'), { recursive: true });
     const config = { review: true, gate: { on: true, codexPath: '/bin/codex' }, claudeReview: 'ticket', sources: {} } as unknown as Config;
-    const claimed = (): Promise<Buffer> => prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, settings, { members: async () => new Set(), workflow: true });
+    const claimed = (): Promise<Buffer> => prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, settings, { members: async () => new Set() });
     // A workflow claim's snapshot of a workspace that states no form: as version 33 wrote it.
     const old = await claimed();
     assert.doesNotMatch(old.toString('utf8'), /"(?:title|template)":/);

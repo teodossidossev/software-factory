@@ -4,11 +4,11 @@ This is where the factory is going, not a list of what it already does.
 
 ## What it is
 
-The factory is an orchestrator. It helps one developer carry several tasks at the same time. They plan a task and at the end look at what came out, as code and as a working product. Agents do everything between those two points.
+The factory is an orchestrator. It helps one person carry several tasks at the same time. They plan a task and at the end look at the result. Agents do everything between those two points.
 
 ## Who it is for
 
-One developer, on their own machine. Every colleague can run their own. It is not a shared service for a team.
+One person, on their own machine. Every colleague can run their own. It is not a shared service for a team.
 
 ## Who does what
 
@@ -36,9 +36,9 @@ From the dashboard or by talking. The agent in the conversation is one more user
 - It does not send code to a team's repository without the person's explicit yes.
 - It does not replace the review by colleagues.
 
-## Beyond programming
+## Any kind of task
 
-The promise is software. Still, the factory takes neither the language nor the kind of product for granted. With another workflow and other skills it can do other work too, as long as the result is files and it has a way to check them by itself.
+Once a workflow is described, the factory does the task by itself, whatever it is: code, text, a picture, music, or a series of actions that leaves no file behind. Software is only one of these workflows, the first one. How the result is checked is also written in the workflow.
 
 ## How we see whether it works
 

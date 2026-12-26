@@ -24,7 +24,7 @@ import { designReviewPrompt, DESIGN_REVIEW_TIMEOUT_MS, MAX_DESIGN_INPUT_BYTES, N
 import { worktreeTree } from '../src/guard.js';
 import { type ImplementerResult, recordImplementerResult } from '../src/implementer-results.js';
 import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
-import { abortRebase, continueRebase, rebaseInProgress, rebaseOnto } from '../src/mr.js';
+import { abortRebase, rebaseInProgress, rebaseOnto } from '../src/mr.js';
 import type { Workspace } from '../src/registry.js';
 import { type BoundRef, deliveryResultRef, readBoundResult, writeResultAt } from '../src/review-result-store.js';
 import type { ReviewResult } from '../src/review-results.js';
@@ -1235,7 +1235,7 @@ test('a rebase that moves only its own branch never begins over an uncommitted c
   assert.deepEqual([git(repo, 'rev-parse', 'HEAD^').trim(), await readFile(join(repo, 'a.txt'), 'utf8'), git(repo, 'status', '--porcelain')], [target, 'edited\n', ' M a.txt\n']);
 });
 
-test('a rebase that moves only its own branch leaves another branch at the same commit where it is, also with rebase.updateRefs: a clean one, one continued after a conflict and one aborted; any other rebase follows the setting', async () => {
+test('a rebase that moves only its own branch leaves another branch at the same commit where it is, also with rebase.updateRefs: a clean one and one aborted after a conflict; any other rebase follows the setting', async () => {
   const root = await realpath(await mkdtemp(join(temp, 'update-refs-')));
   const repo = join(root, 'repo');
   execFileSync('git', ['init', '-q', '-b', 'main', repo]);
@@ -1254,11 +1254,6 @@ test('a rebase that moves only its own branch leaves another branch at the same 
 
   assert.deepEqual(await rebaseOnto(repo, target, undefined, ownCommits(root, repo, 'main', head).rebase()), { kind: 'ready' });
   assert.deepEqual(refs(), [target, head], 'clean');
-  git(repo, 'reset', '-q', '--hard', head);
-  assert.deepEqual(await own(), { kind: 'conflict', files: ['a.txt'] });
-  await writeFile(join(repo, 'a.txt'), 'both\n');
-  assert.equal(await continueRebase(repo, { files: ['a.txt'], targetCommit: clash, save: async () => assert.fail('not saved') }), undefined);
-  assert.deepEqual(refs(), [clash, head], 'continued');
   git(repo, 'reset', '-q', '--hard', head);
   assert.deepEqual(await own(), { kind: 'conflict', files: ['a.txt'] });
   assert.equal(await abortRebase(repo), true);

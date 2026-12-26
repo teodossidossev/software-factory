@@ -3545,7 +3545,7 @@ test('budget fuse: a fused Implementer turn\'s stamp settles the attempt\'s earl
     const first = startedTurn(later(1000));
     await stampImplementerTurn(fused.ports as never, fused.job, 'implementation', first);
     const second = startedTurn(later(2000));
-    await stampImplementerTurn(fused.ports as never, fused.job, 'rebase', second);
+    await stampImplementerTurn(fused.ports as never, fused.job, 'implementation', second);
     const after = (await store.load())!;
     const record = after.attempts[attempt]!;
     assert.deepEqual([record.admitted_turn, record.admitted_at, record.settled_sessions], [second.attempt, second.startedAt, [first.attempt]]);

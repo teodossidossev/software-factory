@@ -1,21 +1,20 @@
 // Unit tests for the MR preparation rules: the title and the headings by the factory's form and a
 // workspace's own (src/mr-form.ts), the MR text and the commit message, the merge request link, the factory's commit (paths, submodules, conflict markers), the push
-// protection, the Handbook section extraction, the MR and conflict prompts, the deny list and the
+// protection, the Handbook section extraction, the MR prompt, the deny list and the
 // sandbox settings.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { chmod, type FileHandle, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { sandboxSettings } from '../src/config.js';
 import { worktreeTree } from '../src/guard.js';
-import { commitAndRebase, commitPaths, continueRebase, filesWithMarkers, gitFailure, mergeRequestLink, mrMessage, mrProblems, mrTextProblem, pushBranch, pushProtection, rebaseInProgress, refuseGuardedLfs, submodulePaths, withChecks } from '../src/mr.js';
+import { commitAndRebase, commitPaths, filesWithMarkers, gitFailure, mergeRequestLink, mrMessage, mrProblems, mrTextProblem, pushBranch, pushProtection, rebaseInProgress, refuseGuardedLfs, submodulePaths, withChecks } from '../src/mr.js';
 import { DEFAULT_MR_FORM, headerProblem, type MrForm, mrFormOf, mrHeadings, shownTitle, TESTING_HEADING, titleRule } from '../src/mr-form.js';
 import { buildPatch } from '../src/patch.js';
-import { conflictPrompt, FACTORY_PROMPT_RULES, handbookSection, mrPrompt } from '../src/prompts.js';
+import { FACTORY_PROMPT_RULES, handbookSection, mrPrompt } from '../src/prompts.js';
 import { COMMIT_TYPES, DENIED_TOOLS, MR_READER_RULE, MR_REQUIRED_HEADINGS, MR_TESTING_RULE, processProblem, testingProblem } from '../src/rules.js';
 
 const HANDBOOK = fileURLToPath(new URL('../../HANDBOOK.md', import.meta.url));
@@ -653,100 +652,6 @@ test('rebaseInProgress answers only what Git and the file system confirm: a Git 
   }
 });
 
-test('continueRebase stages every change of the conflict turn, not only the conflicted files, and commits them all', async () => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'sf-continue-')));
-  try {
-    const { repo, sh, target } = await stoppedRebase(dir);
-    // The turn resolves the conflict, edits a file that did not conflict and adds one.
-    await writeFile(join(repo, 'conflict.txt'), 'target and change\n');
-    await writeFile(join(repo, 'other.txt'), 'other, adapted to the target\n');
-    await writeFile(join(repo, 'new.txt'), 'new\n');
-    const save = async (): Promise<string> => assert.fail('nothing is saved when the rebase continues');
-    assert.equal(await continueRebase(repo, { files: ['conflict.txt'], targetCommit: target, save }), undefined);
-    assert.equal(sh('rev-parse', 'HEAD~1'), target);
-    assert.equal(sh('show', '--name-only', '--format=', 'HEAD'), 'conflict.txt\nnew.txt\nother.txt');
-    assert.equal(sh('status', '--porcelain'), '');
-    assert.equal(sh('show', 'HEAD:other.txt'), 'other, adapted to the target');
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-// SF-198: a resolution that deletes files and stages the deletions (`git rm`), a conflicted file
-// among them; the paths in neither the index nor the working tree are skipped, not refused.
-test('continueRebase continues past deletions the resolution already staged, and commits them (SF-198)', async () => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'sf-continue-rm-')));
-  try {
-    const { repo, sh, target } = await stoppedRebase(dir);
-    sh('rm', '-q', 'conflict.txt', 'other.txt');
-    await writeFile(join(repo, 'new.txt'), 'new\n');
-    const save = async (): Promise<string> => assert.fail('nothing is saved when the rebase continues');
-    assert.equal(await continueRebase(repo, { files: ['conflict.txt'], targetCommit: target, save }), undefined);
-    assert.equal(await rebaseInProgress(repo), false);
-    assert.equal(sh('rev-parse', 'HEAD~1'), target);
-    assert.equal(sh('show', '--name-status', '--format=', 'HEAD'), 'D\tconflict.txt\nA\tnew.txt\nD\tother.txt');
-    assert.equal(sh('status', '--porcelain', '--untracked-files=all'), '');
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('continueRebase: a continue that fails with only stdout names it, saves the whole resolved worktree as a patch against the target and aborts', async () => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'sf-continue-fail-')));
-  const path = process.env.PATH;
-  try {
-    const { repo, sh, target } = await stoppedRebase(dir);
-    await writeFile(join(repo, 'conflict.txt'), 'target and change\n');
-    await writeFile(join(repo, 'other.txt'), 'other, adapted to the target\n');
-    // Larger than any in-memory Git output limit (1 MiB, the Patch's 2 MiB): the patch is not cut.
-    const large = Array.from({ length: 100_000 }, (_, index) => `line ${index} of a large resolved file\n`).join('');
-    await writeFile(join(repo, 'large.txt'), large);
-    const binary = randomBytes(3 * 1024 * 1024);
-    await writeFile(join(repo, 'new.bin'), binary);
-    // A git that refuses `rebase --continue` on stdout only, with an empty stderr, as the
-    // continue of the SF-046 job did.
-    const bin = join(dir, 'bin');
-    await mkdir(bin);
-    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-    await writeFile(join(bin, 'git'), `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = --continue ]; then echo 'Could not continue: refused on stdout'; exit 1; fi\ndone\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
-    process.env.PATH = `${bin}:${path}`;
-    const resolutionPath = join(dir, 'conflict-resolution.diff');
-    const save = async (write: (handle: FileHandle) => Promise<void>): Promise<string> => {
-      // Saved while the rebase is still in progress, before the abort.
-      assert.equal(await rebaseInProgress(repo), true);
-      const handle = await open(resolutionPath, 'w');
-      try {
-        await write(handle);
-      } finally {
-        await handle.close();
-      }
-      return resolutionPath;
-    };
-    const failure = await continueRebase(repo, { files: ['conflict.txt'], targetCommit: target, save });
-    assert.deepEqual(failure, {
-      code: 'mr_conflict',
-      message: `The rebase had conflicts in conflict.txt; the resolved files are saved in ${resolutionPath}, a patch against ${target}. git rebase failed: Could not continue: refused on stdout. The rebase was aborted.`,
-    });
-    assert.equal(await rebaseInProgress(repo), false);
-    assert.equal(await readFile(join(repo, 'conflict.txt'), 'utf8'), 'change\n');
-    // The patch brings the target to the resolved state, the binary file included.
-    const patch = await readFile(resolutionPath, 'utf8');
-    assert.match(patch, /^\+target and change$/m);
-    assert.match(patch, /^\+other, adapted to the target$/m);
-    assert.match(patch, /^GIT binary patch$/m);
-    sh('checkout', '-q', '--detach', target);
-    sh('clean', '-fdq');
-    sh('apply', '--index', resolutionPath);
-    assert.equal(await readFile(join(repo, 'conflict.txt'), 'utf8'), 'target and change\n');
-    assert.equal(await readFile(join(repo, 'other.txt'), 'utf8'), 'other, adapted to the target\n');
-    assert.equal(await readFile(join(repo, 'large.txt'), 'utf8'), large);
-    assert.deepEqual(await readFile(join(repo, 'new.bin')), binary);
-  } finally {
-    process.env.PATH = path;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 test('gitFailure says why: stderr, else stdout when stderr is empty, cut at 500 characters', () => {
   assert.equal(gitFailure(['rebase'], { code: 1, stderr: ' error: refused \n', stdout: Buffer.from('ignored') }), 'git rebase failed: error: refused');
   assert.equal(gitFailure(['-c', 'x=y', 'rebase', '--continue'], { code: 1, stderr: '', stdout: Buffer.from('\nCould not continue\n') }), 'git rebase failed: Could not continue');
@@ -818,13 +723,6 @@ test('handbookSection extracts by heading and skips "## " lines inside fences; m
   // SF-220: one fixed line, after the Testing rule; the writer reads part_of and slice from the Task file.
   assert.match(prompt, /saying who can run it\.\nIf the Task file's front matter has both `part_of:` and `slice: N\/M`, begin `## Special things to note` with the bullet `- Slice N of M of <part_of>\.`\nChange no other file/);
   assert.match(mrPrompt({ ...input, attempt: 2, previousError: 'The MR text is missing.' }), /^This is attempt 2\. The previous attempt failed: The MR text is missing\.$/m);
-
-  const conflict = conflictPrompt({ ticket: 'T-1', targetRef: 'origin/main', targetCommit: 'b'.repeat(40), files: ['a.txt', 'src/b.ts'] });
-  assert.match(conflict, new RegExp(`^The factory's rebase of T-1 onto origin/main \\(${'b'.repeat(40)}\\) stopped with conflicts in these files:\n- a\\.txt\n- src/b\\.ts\n\n`));
-  assert.match(conflict, /Keep the reviewed behaviour and the changes of the target\. Leave no conflict markers/);
-  assert.match(conflict, /^Run the checks of these files\.$/m);
-  assert.match(conflict, /^Edit other files only as far as the merge needs them to build and pass\. Run no Git command; the factory stages every change and continues the rebase\./m);
-  assert.match(conflict, /^ {2}# Report: T-1, conflict resolution\n {2}## Done {8}\(per file: .*\)\n {2}## Checks .*\n {2}## Open questions/m);
 });
 
 test('the deny list of every turn, MR preparation included, denies every mutating Git command', () => {

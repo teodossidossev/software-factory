@@ -22,8 +22,8 @@ interface Line {
   state?: { to?: unknown } | null;
 }
 
-// The opening line of MR preparation's conflict prompt (conflictPrompt of src/prompts.ts): it marks
-// a conflict turn recorded without mr_conflict.
+// The opening line of the conflict prompt that MR preparation sent in earlier runs: it marks a
+// conflict turn recorded without mr_conflict.
 const CONFLICT_PROMPT = /^The factory's rebase of \S+ onto .+ stopped with conflicts in these files:\n/;
 
 // The time of iteration `number` read line by line from events.jsonl at `path`. A turn counts when
@@ -31,7 +31,7 @@ const CONFLICT_PROMPT = /^The factory's rebase of \S+ onto .+ stopped with confl
 // the job was preparing_mr (the state of the latest state change before the prompt, in file order,
 // which is the order of their ts), except in a conflict turn: MR preparation's MR text turn and its
 // guard re-turns never publish, the conflict turn does. A conflict turn begins with a prompt marked
-// mr_conflict or worded as conflictPrompt, and its continuations follow it up to the next state
+// mr_conflict or worded as CONFLICT_PROMPT, and its continuations follow it up to the next state
 // change. Only the Implementer's records count ({message} without a type; never review_message or
 // gate_event). A line that cannot be parsed is skipped. Undefined when the file is missing or cannot
 // be read (a read error other than a missing file is logged), or no counted result is recorded:

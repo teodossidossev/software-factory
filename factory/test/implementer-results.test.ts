@@ -404,7 +404,7 @@ test('session: a stall resent and a second stall stopped are two attempts; a fai
   });
 });
 
-test('settledLimit and turnKind: a working job\'s failure with a usage limit, parsed or by the fallback, at one time; the kinds of a turn', async () => {
+test('settledLimit and turnKind: a working job\'s failure with a usage limit, parsed or by the fallback, at one time; the kinds of a turn', () => {
   const at = '2026-12-12T10:00:00.000Z';
   const job = { state: 'working', target_commit: null, mr_conflict_turn: false } as unknown as Job;
   const failed = (message: string, code = 'turn_failed'): FinishedTurn => finished({ kind: 'failed', code, message });
@@ -416,11 +416,11 @@ test('settledLimit and turnKind: a working job\'s failure with a usage limit, pa
   assert.equal(settledLimit(failed("You've hit your limit"), undefined, at), undefined);
   assert.equal(settledLimit(failed('plain failure'), job, at), undefined);
   assert.equal(settledLimit(finished({ kind: 'done' }), job, at), undefined);
-  const cwd = await freshDir('kinds');
-  assert.equal(await turnKind(job, cwd), 'implementation');
-  assert.equal(await turnKind({ ...job, state: 'preparing_mr' } as Job, cwd), 'mr_text');
-  assert.equal(await turnKind({ ...job, state: 'preparing_mr', mr_conflict_turn: true } as Job, cwd), 'rebase');
-  assert.equal(await turnKind({ ...job, mr_conflict_turn: true } as Job, cwd), 'rebase');
+  // The state alone decides, also with mr_conflict_turn and a target commit.
+  for (const each of [job, { ...job, mr_conflict_turn: true, target_commit: 'a'.repeat(40) }]) {
+    assert.equal(turnKind(each), 'implementation');
+    assert.equal(turnKind({ ...each, state: 'preparing_mr' }), 'mr_text');
+  }
 });
 
 test('settledLimit in MR preparation honors usage limits for MR text turns', () => {

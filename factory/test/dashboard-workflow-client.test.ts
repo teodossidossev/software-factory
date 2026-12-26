@@ -146,21 +146,27 @@ async function openPage(hash: string, globals: Record<string, unknown> = {}, loa
   return page;
 }
 
-// The page at the hash with a history as a browser keeps it: its entries, and Back or Forward.
-async function openWithHistory(hash: string, globals: Record<string, unknown> = {}): Promise<{ page: Page; entries: () => string[]; go: (by: number) => Promise<void> }> {
+// The page at the hash with a history as a browser keeps it: its entries with their states, Back or
+// Forward, and a link followed by a plain click.
+async function openWithHistory(hash: string, globals: Record<string, unknown> = {}): Promise<{ page: Page; entries: () => string[]; go: (by: number) => Promise<void>; follow: (link: FakeElement) => Promise<void> }> {
   const entries = [hash];
+  const states: unknown[] = [null];
   let at = 0;
   let page: Page | undefined;
   const history = {
-    state: null,
+    get state(): unknown {
+      return states[at];
+    },
     // Without a URL (the history mark of the page's start) the entry keeps its own.
-    replaceState: (_state: unknown, _title: string, url = entries[at]!): void => {
+    replaceState: (state: unknown, _title: string, url = entries[at]!): void => {
       entries[at] = url;
+      states[at] = state;
       page!.location.hash = url;
     },
-    pushState: (_state: unknown, _title: string, url: string): void => {
+    pushState: (state: unknown, _title: string, url: string): void => {
       at += 1;
       entries.splice(at, entries.length, url);
+      states.splice(at, states.length, state);
       page!.location.hash = url;
     },
   };
@@ -175,7 +181,22 @@ async function openWithHistory(hash: string, globals: Record<string, unknown> = 
     shown.window.dispatch('hashchange');
     await shown.flush();
   };
-  return { page: shown, entries: () => entries.map((entry, index) => (index === at ? `> ${entry}` : entry)), go };
+  // The new entry has no state of its own; the one that is left keeps the state it has.
+  const follow = async (link: FakeElement): Promise<void> => {
+    const state = states[at];
+    const event = link.dispatch('click', { button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false });
+    assert.ok(state !== null && states[at] === state, 'the entry that is left has its history mark');
+    if (event.defaultPrevented) {
+      return;
+    }
+    at += 1;
+    entries.splice(at, entries.length, link.href);
+    states.splice(at, states.length, null);
+    shown.location.hash = link.href;
+    shown.window.dispatch('hashchange');
+    await shown.flush();
+  };
+  return { page: shown, entries: () => entries.map((entry, index) => (index === at ? `> ${entry}` : entry)), go, follow };
 }
 
 const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/workflows'));
@@ -3385,22 +3406,32 @@ test('workflow plan step: Plan check\'s details name each one that is on as a li
 
 test('workflow step: an added step\'s details name the file that adds it, a job\'s step and one that reads the plan alike, in the workspace\'s view and in the one of all workspaces', async () => {
   const entries = (after: string, id: string): string[] => ['insert_after:', `  - {after: ${after}, step: {id: ${id}, executor: claude, action: skill, skills: [tdd]}}`];
-  const originAt = (page: Page, key: string): string => {
+  // The words and the link in them, "<text> → <address>", for whoever can edit.
+  const originAt = (page: Page, key: string): string[] => {
     stepButton(page, key).click();
-    return inspector(page).querySelector('.wf-origin')!.textContent;
+    const origin = inspector(page).querySelector('.wf-origin')!;
+    return [origin.textContent, ...origin.querySelectorAll('a').map((link) => `${link.textContent} → ${link.href}`)];
   };
+  const linked = (entry: string, id: string): string[] => [`Added in workflows/${entry}.yaml`, `workflows/${entry}.yaml → #workflow?ws=${entry}&view=yaml&step=${id}`];
+  const READER = { can_edit_overlay: false };
   const template = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
   const show = (workspace: string, lines: string[]) => projectWorkflowView(workspace, buildWorkflow('classic', template, { workspace, text: `${STARTER}${lines.join('\n')}\n` }), workspace === '_shared' ? undefined : { read_checkout: '/srv/app' }, loadConfig({ HOME: '/srv/home' }));
   for (const [after, id] of [['implement', 'reads_change'], ['task_check', 'reads_plan']] as const) {
     const lines = entries(after, id);
-    assert.equal(originAt(await openSteps(show('app', lines)), id), 'Added in workflows/app.yaml');
+    assert.deepEqual(originAt(await openSteps(show('app', lines)), id), linked('app', id));
+    assert.deepEqual(originAt(await openSteps(show('app', lines), READER), id), ['Added in workflows/app.yaml']);
     const shared = show('app', lines);
     // As the answer has a step of the shared file (test/workflow-shared-page.test.ts reads one from the disk).
     const from = <Step extends object>(step: Step): Step => ({ ...step, added_in: 'shared' });
     const ofAll = { ...shared, planning: { ...shared.planning!, ...(shared.planning!.steps === undefined ? {} : { steps: shared.planning!.steps.map(from) }) }, nodes: shared.nodes.map((node) => (node.id === id ? from(node) : node)) };
-    assert.equal(originAt(await openSteps(ofAll), id), 'Added in workflows/_shared.yaml');
-    assert.equal(originAt(await openSteps({ ...ofAll, workspace: '_shared' }, { workspaces: ['app'] }), id), 'Added in workflows/_shared.yaml');
-    assert.equal(originAt(await openSteps(show('app', lines)), 'implement'), 'Template step');
+    for (const [selection, given] of [[ofAll, {}], [{ ...ofAll, workspace: '_shared' }, { workspaces: ['app'] }]] as const) {
+      assert.deepEqual(originAt(await openSteps(selection, given), id), linked('_shared', id));
+      assert.deepEqual(originAt(await openSteps(selection, { ...given, ...READER }), id), ['Added in workflows/_shared.yaml']);
+    }
+    assert.deepEqual(originAt(await openSteps(show('app', lines)), 'implement'), ['Template step']);
+    // An older answer does not say which file adds the step.
+    const unsaid = { ...shared, planning: { ...shared.planning!, steps: shared.planning!.steps?.map((step) => ({ ...step, added_in: undefined })) }, nodes: shared.nodes.map((node) => (node.id === id ? { ...node, added_in: undefined } : node)) };
+    assert.deepEqual(originAt(await openSteps(unsaid), id), ['Inserted step']);
   }
 });
 
@@ -3538,6 +3569,11 @@ test('workflow after the job: a message\'s details: what it sends with a sample,
   assert.deepEqual([detailsTitle(page), saysAll(page)], ['Tell team', said('tell_team', 'SF_TEAM_SECRET', 'The address is set.')]);
   stepButton(page, 'tell_boss').click();
   assert.deepEqual([detailsTitle(page), saysAll(page)], ['Tell boss', said('tell_boss', 'SF_BOSS_SECRET', NO_BOSS)]);
+  // The file's name is a link to the message's lines, for whoever can edit.
+  const links = (of: Page): string[] => inspector(of).querySelectorAll('.wf-origin a').map((link) => `${link.textContent} → ${link.href}`);
+  assert.deepEqual(links(page), ['workflows/app.yaml → #workflow?ws=app&view=yaml&step=tell_boss']);
+  const reader = await openSteps(selection, { addresses: ADDRESSES, can_edit_overlay: false }, '#workflow/tell_boss');
+  assert.deepEqual([saysAll(reader), links(reader)], [said('tell_boss', 'SF_BOSS_SECRET', NO_BOSS), []]);
   // Its ID with Show step IDs alone, and no control.
   assert.deepEqual(inspector(page).querySelectorAll('button').map((node) => node.textContent), ['Close']);
   const ids = control(page, 'ids')!;
@@ -3561,7 +3597,7 @@ test('workflow after the job: a message\'s details: what it sends with a sample,
     cursorAt(line);
     assert.equal(detailsTitle(beside), name, `line ${line + 1}`);
   }
-  assert.deepEqual(saysAll(beside).slice(-5), said('tell_team', 'SF_TEAM_SECRET'));
+  assert.deepEqual([saysAll(beside).slice(-5), links(beside)], [said('tell_team', 'SF_TEAM_SECRET'), ['workflows/app.yaml → #workflow?ws=app&view=yaml&step=tell_team']]);
 });
 
 test('workflow after the job: a step of the user\'s own gets no ID that a message or a stage after the job has', async () => {
@@ -4500,4 +4536,299 @@ test('workflow comparison: somebody who cannot edit sees the values and opens th
     page.key('Escape');
     assert.deepEqual([focusOn(page), world.waiting(page)], [`cell:app:${EFFORT}`, []]);
   }, { edits: false });
+});
+
+// ---------- "Added in", the link to a step's lines, and an address that names a step ----------
+
+// What all workspaces share adds a step that reads the plan, app's own file one that reads the change and
+// a message; each one's first line in its file, and its name.
+const ADDS_ALL = `${STARTER}insert_after:\n  - after: task_check\n    step: {id: plan_words, executor: claude, action: skill, skills: [tdd]}\n`;
+const ADDS_APP = `${effortFile('max')}insert_after:\n  - after: implement\n    step: {id: human-review, executor: claude, action: skill, skills: [tdd]}\n${sends('tell_boss', 'SF_BOSS_SECRET', 'Merged.').join('\n')}\n`;
+const ADDED = { plan_words: { entry: '_shared', line: 4, name: 'Plan words' }, 'human-review': { entry: 'app', line: 7, name: 'Human review' }, tell_boss: { entry: 'app', line: 9, name: 'Tell boss' } } as const;
+type Added = keyof typeof ADDED;
+const linkTo = (id: Added): string => `#workflow?ws=${ADDED[id].entry}&view=yaml&step=${id}`;
+// These files' world; its answers look for the message's address in no auth.env.
+async function withAdded(work: (world: World) => Promise<void>, options: Parameters<typeof withWorld>[2] = {}): Promise<void> {
+  const saved = process.env.SF_ENV_FILE;
+  process.env.SF_ENV_FILE = '';
+  try {
+    await withWorld({ _shared: ADDS_ALL, app: ADDS_APP }, work, options);
+  } finally {
+    if (saved === undefined) {
+      delete process.env.SF_ENV_FILE;
+    } else {
+      process.env.SF_ENV_FILE = saved;
+    }
+  }
+}
+async function openAdded(world: World, hash: string): Promise<Awaited<ReturnType<typeof openWithHistory>>> {
+  const opened = await openWithHistory(hash);
+  await world.settle(opened.page);
+  return opened;
+}
+const addedIn = (page: Page): FakeElement => inspector(page).querySelector('.wf-origin a')!;
+// The view, the entry, the marks of the text's lines and the panel's title.
+const nowAt = (page: Page): unknown[] => [viewShown(page), selected(page), layerMarks(page), panel(page)];
+const atLines = (id: Added): unknown[] => ['yaml', ADDED[id].entry, [`cursor ${ADDED[id].line}`], ADDED[id].name];
+// An address put in by hand, or a link of another page, while the page is open.
+async function turnTo(world: World, page: Page, hash: string): Promise<void> {
+  page.location.hash = hash;
+  page.window.dispatch('hashchange');
+  await world.settle(page);
+}
+function cursorTo(page: Page, line: number): void {
+  const at = source(page).value.split('\n').slice(0, line - 1).join('\n').length + 1;
+  source(page).setSelectionRange(at, at);
+  source(page).dispatch('click');
+}
+
+test('workflow link: "Added in" leads from Steps, the YAML and the comparison to the step\'s first line in the file that adds it, of the workspace or of all; each Back opens the step\'s details in Steps, in the workspace that the link was in, and Forward the lines again', async () => {
+  await withAdded(async (world) => {
+    type Opened = Awaited<ReturnType<typeof openWithHistory>>;
+    const chosen = async (page: Page, id: Added): Promise<void> => {
+      stepButton(page, id).click();
+      await page.flush();
+    };
+    const cases: Array<{ from: string; id: Added; workspace: string; open: () => Promise<Opened>; before: string[] }> = [
+      ...(['human-review', 'plan_words', 'tell_boss'] as const).flatMap((id) => [
+        {
+          from: 'Steps', id, workspace: 'app', before: [], open: async () => {
+            const opened = await openAdded(world, '#workflow?ws=app');
+            await chosen(opened.page, id);
+            return opened;
+          },
+        },
+        {
+          // The shared step is not in this file: its details stay beside the text, from Steps.
+          from: 'the YAML', id, workspace: 'app', before: ['#workflow?ws=app'], open: async () => {
+            const opened = await openAdded(world, '#workflow?ws=app');
+            await chosen(opened.page, id);
+            await pickView(opened.page, 'yaml');
+            await world.settle(opened.page);
+            return opened;
+          },
+        },
+      ]),
+      // A message has no value to compare.
+      ...([['human-review', 'app'], ['plan_words', 'app'], ['plan_words', 'web'], ['plan_words', '_shared']] as const).map(([id, workspace]) => ({
+        from: 'the comparison', id, workspace, before: [], open: async () => {
+          const opened = await openAdded(world, '#workflow?ws=app&view=compare');
+          await clicked(world, opened.page, `cell:${workspace}:steps.${id}.effort`);
+          return opened;
+        },
+      })),
+    ];
+    for (const { from, id, workspace, open, before } of cases) {
+      const said = `${id} from ${from}, ${workspace}`;
+      const { page, entries, go, follow } = await open();
+      assert.deepEqual([addedIn(page).textContent, addedIn(page).href], [`workflows/${ADDED[id].entry}.yaml`, linkTo(id)], said);
+      await follow(addedIn(page));
+      await world.settle(page);
+      const left = `#workflow?ws=${workspace}&step=${id}`;
+      assert.deepEqual([nowAt(page), entries()], [atLines(id), [...before, left, `> ${linkTo(id)}`]], said);
+      for (const by of [-1, 1, -1]) {
+        await go(by);
+        await world.settle(page);
+        assert.deepEqual([nowAt(page), entries()], by === 1 ? [atLines(id), [...before, left, `> ${linkTo(id)}`]]
+          : [['steps', workspace, [], ADDED[id].name], [...before, `> ${left}`, linkTo(id)]], `${said}, ${by}`);
+      }
+    }
+  });
+});
+
+test('workflow link: an address with a step opens it in its view, directly or while the page is open, and goes on naming it; one that the file does not name leaves the cursor at the top with its details, an unknown one chooses none, an error gets the cursor; the comparison\'s names none', async () => {
+  await withAdded(async (world) => {
+    const cases: Array<[string, unknown[]]> = [
+      ...(Object.keys(ADDED) as Added[]).map((id): [string, unknown[]] => [linkTo(id), atLines(id)]),
+      ['#workflow?ws=app&step=human-review', ['steps', 'app', [], 'Human review']],
+      ['#workflow?ws=app&view=yaml&step=fix', ['yaml', 'app', ['cursor 1'], 'Fix']],
+      // The first line of any step.
+      ['#workflow?ws=app&view=yaml&step=gone', ['yaml', 'app', ['cursor 4'], 'Implement']],
+      ['#workflow?ws=app&step=gone', ['steps', 'app', [], 'Where you act']],
+    ];
+    for (const [hash, there] of cases) {
+      const { page, entries } = await openAdded(world, hash);
+      assert.deepEqual([nowAt(page), entries()], [there, [`> ${hash}`]], hash);
+      // The same address again while the page is open, from the other view and from another workspace.
+      for (const other of ['#workflow?ws=app&view=yaml', '#workflow?ws=app', '#workflow?ws=web']) {
+        await turnTo(world, page, other);
+        assert.equal(page.location.hash, other, hash);
+        await turnTo(world, page, hash);
+        assert.deepEqual([nowAt(page), page.location.hash], [there, hash], `${hash} after ${other}`);
+      }
+    }
+    // Another step chosen, by the cursor or by a click, leaves the address as it is.
+    const { page, entries } = await openAdded(world, linkTo('human-review'));
+    cursorTo(page, 4);
+    assert.deepEqual([nowAt(page), entries()], [['yaml', 'app', ['cursor 4'], 'Implement'], [`> ${linkTo('human-review')}`]]);
+    await turnTo(world, page, '#workflow?ws=app&step=human-review');
+    stepButton(page, 'fix').click();
+    assert.deepEqual([detailsTitle(page), page.location.hash], ['Fix', '#workflow?ws=app&step=human-review']);
+
+    // The comparison takes no step, directly and while the page is open.
+    const compared = await openAdded(world, '#workflow?ws=app&view=compare&step=human-review');
+    assert.deepEqual([viewShown(compared.page), inspector(compared.page).textContent, compared.entries()], ['compare', hint, ['> #workflow?ws=app&view=compare']]);
+    await turnTo(world, compared.page, linkTo('human-review'));
+    await turnTo(world, compared.page, '#workflow?ws=app&view=compare&step=human-review');
+    assert.deepEqual([viewShown(compared.page), compared.entries()], ['compare', ['> #workflow?ws=app&view=compare']]);
+
+    // A file that does not pass its checks.
+    await world.put('app', ADDS_APP.replace('effort: max', 'effort: most'));
+    const refused = await openAdded(world, linkTo('human-review'));
+    assert.deepEqual([layerMarks(refused.page)[0], panel(refused.page), refused.entries()], ['cursor 5', 'Error on line 5', [`> ${linkTo('human-review')}`]]);
+  });
+  // With one workspace that address shows Steps, without the step.
+  await withAdded(async (world) => {
+    const { page, entries } = await openAdded(world, '#workflow?ws=app&view=compare&step=human-review');
+    assert.deepEqual([nowAt(page), entries()], [['steps', 'app', [], 'Where you act'], ['> #workflow?ws=app']]);
+    await turnTo(world, page, '#workflow?ws=app&view=compare&step=human-review');
+    assert.deepEqual([nowAt(page), entries()], [['steps', 'app', [], 'Where you act'], ['> #workflow?ws=app']]);
+  }, { names: ['app'] });
+});
+
+test('workflow link: whoever cannot edit gets the workflow in force at such an address, the step\'s details beside it without a link and its lines, where that text has some, marked and in view', async () => {
+  await withAdded(async (world) => {
+    for (const id of ['human-review', 'plan_words', 'tell_boss'] as const) {
+      const hash = `#workflow?ws=app&view=yaml&step=${id}`;
+      const { page, entries } = await openAdded(world, hash);
+      const origin = inspector(page).querySelector('.wf-origin')!;
+      assert.deepEqual([viewShown(page), source(page), detailsTitle(page), entries()], ['yaml', null, ADDED[id].name, [`> ${hash}`]], id);
+      assert.deepEqual([origin.textContent, origin.querySelectorAll('a')], [`Added in workflows/${ADDED[id].entry}.yaml`, []], id);
+      // The answer's text is of the job: it has neither a step that reads the plan nor a message.
+      const lines = root(page).querySelectorAll('.wf-yaml li.hl');
+      assert.deepEqual([lines[0], lines.at(-1)].map((line) => [line?.querySelector('code')!.textContent.trim(), line?.scrolledIntoView]), id !== 'human-review' ? [[undefined, undefined], [undefined, undefined]]
+        : [['- id: human-review', 1], ['- tdd', 1]], id);
+      // While the page is open too.
+      await turnTo(world, page, '#workflow?ws=app&view=yaml&step=fix');
+      assert.deepEqual([detailsTitle(page), marked(page)[0]?.trim(), root(page).querySelector('.wf-yaml li.hl')!.scrolledIntoView], ['Fix', '- id: fix', 1], id);
+    }
+  }, { edits: false });
+});
+
+test('workflow link: with unsaved changes the cursor goes to the step\'s line in them, the draft stays and nothing is saved, a Save that waited for its check neither', async () => {
+  await withAdded(async (world) => {
+    const { page, entries, follow } = await openAdded(world, linkTo('human-review'));
+    const typed = `# one\n# two\n${ADDS_APP}`;
+    await typeInto(page, typed);
+    // The Save waits for the check, which is not even asked for yet.
+    await press(page, 'save');
+    assert.deepEqual([status(page), world.waiting(page)], ['Checking, then saving…', []]);
+    // The address is the one that shows already; the entry that is left gets its own before.
+    await follow(addedIn(page));
+    await world.settle(page);
+    assert.deepEqual([nowAt(page), source(page).value === typed], [['yaml', 'app', ['cursor 9'], 'Human review'], true]);
+    assert.deepEqual(entries(), ['#workflow?ws=app&step=human-review', `> ${linkTo('human-review')}`]);
+    // To the file of all and back again.
+    await turnTo(world, page, '#workflow?ws=app&step=plan_words');
+    await follow(addedIn(page));
+    await world.settle(page);
+    assert.deepEqual([nowAt(page), source(page).value], [atLines('plan_words'), ADDS_ALL]);
+    await turnTo(world, page, linkTo('tell_boss'));
+    assert.deepEqual([nowAt(page), source(page).value === typed, asksToLeave(page)], [['yaml', 'app', ['cursor 11'], 'Tell boss'], true, true]);
+    assert.deepEqual([savesOf(page), await world.text('app'), await world.text('_shared')], [[], ADDS_APP, ADDS_ALL]);
+  });
+});
+
+test('workflow link: a step that somebody else added to the file after its YAML was open here gets the cursor and its details at the first click on its link', async () => {
+  await withAdded(async (world) => {
+    for (const id of Object.keys(ADDED) as Added[]) {
+      const { entry } = ADDED[id];
+      // The file without any added step, as the page reads and keeps it.
+      const [before, after] = entry === 'app' ? [effortFile('max'), ADDS_APP] : [STARTER, ADDS_ALL];
+      await world.put(entry, before);
+      const { page, entries, follow } = await openAdded(world, `#workflow?ws=${entry}&view=yaml`);
+      assert.equal(source(page).value, before, id);
+      await world.put(entry, after);
+      await pickView(page, 'steps');
+      await pickEntry(page, 'web');
+      await world.settle(page);
+      await pickEntry(page, entry);
+      await world.settle(page);
+      stepButton(page, id).click();
+      await page.flush();
+      const left = entries().length;
+      await follow(addedIn(page));
+      await world.settle(page);
+      assert.deepEqual([nowAt(page), source(page).value], [atLines(id), after], id);
+      assert.deepEqual(entries().slice(left - 1), [`#workflow?ws=${entry}&step=${id}`, `> ${linkTo(id)}`], id);
+    }
+  });
+});
+
+test('workflow link: an answer that comes after another workspace was chosen moves no cursor there: the file\'s, and the check\'s of a draft', async () => {
+  const WEB = `${effortFile('high')}  fix:\n    effort: low\n`;
+  await withAdded(async (world) => {
+    await world.put('web', WEB);
+    for (const drafted of [false, true]) {
+      const { page, entries, follow } = await openAdded(world, '#workflow?ws=app&view=yaml');
+      const text = `# one\n${ADDS_APP}`;
+      if (drafted) {
+        await typeInto(page, text);
+        page.tick(300);
+        await world.settle(page);
+      }
+      cursorTo(page, drafted ? 8 : 7);
+      await follow(addedIn(page));
+      // The page's own read, then the one whose answer comes late.
+      assert.equal(await world.next(page), 'GET app');
+      assert.deepEqual(world.waiting(page), [drafted ? 'check app' : 'file app']);
+      const late = world.take(page);
+      const { selection } = await world.view('app');
+      await pickEntry(page, 'web');
+      assert.deepEqual(entries(), ['#workflow?ws=app&step=human-review', linkTo('human-review'), '> #workflow?ws=web&view=yaml']);
+      await world.settle(page);
+      cursorTo(page, 6);
+      const there = [['yaml', 'web', ['cursor 6'], 'Fix'], WEB];
+      assert.deepEqual([nowAt(page), source(page).value], there);
+      late.respond(200, drafted ? { ok: true, result: passes(text, selection) } : fileOf(ADDS_APP, selection));
+      await world.settle(page);
+      assert.deepEqual([nowAt(page), source(page).value], there, `drafted: ${drafted}`);
+    }
+  });
+});
+
+test('workflow link: a workspace or a view chosen, and an address with an unknown workspace, take the step out of the address, the entry that is left keeps it; a click for a new tab or window leaves the history as it was', async () => {
+  await withAdded(async (world) => {
+    const { page, entries, go } = await openAdded(world, linkTo('human-review'));
+    await pickEntry(page, 'web');
+    await world.settle(page);
+    assert.deepEqual(entries(), [linkTo('human-review'), '> #workflow?ws=web&view=yaml']);
+    await go(-1);
+    await world.settle(page);
+    assert.deepEqual([nowAt(page), entries()], [atLines('human-review'), [`> ${linkTo('human-review')}`, '#workflow?ws=web&view=yaml']]);
+    await pickView(page, 'steps');
+    await world.settle(page);
+    assert.deepEqual([nowAt(page), entries()], [['steps', 'app', [], 'Human review'], [linkTo('human-review'), '> #workflow?ws=app']]);
+
+    // The keys that a browser opens a link elsewhere with.
+    const before = entries();
+    for (const held of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 }]) {
+      const event = addedIn(page).dispatch('click', { button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...held });
+      assert.deepEqual([event.defaultPrevented, entries(), detailsTitle(page), world.waiting(page)], [false, before, 'Human review', []], JSON.stringify(held));
+    }
+
+    // Unknown: the default entry, with nothing chosen, and also while the page is open.
+    for (const open of [() => openWithHistory('#workflow?ws=gone&view=yaml&step=human-review'), async () => {
+      const opened = await openAdded(world, linkTo('human-review'));
+      opened.page.location.hash = '#workflow?ws=gone&view=yaml&step=human-review';
+      opened.page.window.dispatch('hashchange');
+      await opened.page.flush();
+      return opened;
+    }]) {
+      const gone = await open();
+      assert.deepEqual(world.waiting(gone.page), ['GET gone']);
+      world.take(gone.page).respond(404, '');
+      await gone.page.flush();
+      assert.deepEqual(gone.entries(), ['> #workflow?view=yaml']);
+      await world.settle(gone.page);
+      assert.deepEqual([gone.entries(), viewShown(gone.page)], [['> #workflow?view=yaml'], 'yaml']);
+      assert.notEqual(panel(gone.page), 'Human review');
+    }
+
+    // The first choice where nobody had chosen a workspace: the entry that is left says it, beside its step.
+    const first = await openAdded(world, '#workflow?step=human-review');
+    const shown = selected(first.page);
+    await pickView(first.page, 'yaml');
+    assert.deepEqual(first.entries(), [`#workflow?ws=${shown}&step=human-review`, `> #workflow?ws=${shown}&view=yaml`]);
+  });
 });

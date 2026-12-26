@@ -41,7 +41,7 @@ const wy: {
 // ---------- The three views and their address ----------
 
 // The page's address after #workflow: the entry it shows, once one is chosen, remembered or named by an
-// address, and the view but for the steps.
+// address, the view but for the steps, and the step that an address named (wf.linked).
 function workflowQuery(): string {
   const params = new URLSearchParams();
   const asked = wfAsked();
@@ -50,6 +50,9 @@ function workflowQuery(): string {
   }
   if (wf.view !== 'steps') {
     params.set('view', wf.view);
+  }
+  if (wf.linked !== null) {
+    params.set('step', wf.linked);
   }
   const text = params.toString();
   return text === '' ? '' : `?${text}`;
@@ -66,23 +69,26 @@ function wfLeaveEntry(): void {
 
 // The page at such an address, opened or, where it is open, turned to it. The choice remembered stays.
 // Where the page knows that there is one workspace alone, the comparison's address leads to the steps;
-// before its first answer that decides (cwTaken).
+// before its first answer that decides (cwTaken). A step that the address names is opened as at a change
+// of workspace, also where that stays the same; the comparison's address names none.
 function readWorkflowQuery(query: string): void {
   const params = new URLSearchParams(query);
   const visiting = params.get('ws') || null;
   const named = params.get('view');
+  const step = named === 'compare' ? null : params.get('step') || null;
   const view = named === 'yaml' || (named === 'compare' && (ui.screen !== 'workflow' || wf.workspaces.length === 0 || cwOffered())) ? named : 'steps';
   if (ui.screen !== 'workflow') {
-    openWorkflow(null, visiting, view, true);
+    openWorkflow(step, visiting, view, true, step);
     return;
   }
   ui.pending = false;
   const before = wfAsked();
   wf.visiting = visiting;
+  wf.linked = step;
   const asked = wfAsked();
-  if (asked !== before && asked !== wf.workspace) {
+  if (step !== null || (asked !== before && asked !== wf.workspace)) {
     wf.view = view;
-    wfTurn(asked);
+    wfTurn(asked, step);
   } else {
     wfShow(view, false);
   }
@@ -105,6 +111,7 @@ function wfShow(view: typeof wf.view, chosen = true): void {
   wf.view = view;
   cwOpening();
   if (chosen) {
+    wf.linked = null;
     setHash();
   }
   const draft = edDraft();

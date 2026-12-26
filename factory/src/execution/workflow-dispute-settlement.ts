@@ -128,13 +128,12 @@ export interface SettlementHandlers {
 export type SettlementAdapters = ReplayAdapters & SettlementHandlers;
 export type SettlementContinuations = DecisionContinuations & SettlementHandlers;
 
-// What a decision's continuation goes on with (WorkflowRecovery's): the classic going on, the
-// publication, the triage's handlers and the settlement's. recovering: the runner's recovery runs.
+// What a decision's continuation goes on with (WorkflowRecovery's): the publication, the triage's
+// handlers and the settlement's. recovering: the runner's recovery runs.
 export function decisionContinuations(adapters: SettlementAdapters, publish: DecisionContinuations['publish'], recovering: boolean, sent: () => void): SettlementContinuations {
   const { triageFix, resumePrecommit, settleFix, savedRound, resumeRound } = adapters;
   return {
-    sent,
-    goOn: adapters.goOn ?? (() => Promise.reject(new FactoryError('invalid_state', 'The classic going on after a decision is not available here.'))), publish,
+    sent, publish,
     ...(triageFix !== undefined ? { triageFix } : {}), ...(resumePrecommit !== undefined ? { resumePrecommit } : {}),
     ...(settleFix !== undefined ? { settleFix } : {}), ...(savedRound !== undefined ? { savedRound } : {}), ...(resumeRound !== undefined && !recovering ? { resumeRound } : {}),
   };
@@ -231,9 +230,10 @@ async function provedStop(jobs: JobStore, job: Job, { snapshot, checkpoint }: Si
 
 // Every refusal of a user's settle_findings answer at a dispute's or an escalation's request, before the
 // answer is recorded: the stop's proof, and planSettlement's own. ledger: the one the answer and its
-// siblings leave. Whether the workflow carries it: one with a route (planSettlement), and any on a run
-// pinned to classic before. One that leaves findings to settle has none (resolutionPlan), but held
-// beside an unanswered sibling it is taken: that sibling's answer may settle them. Nothing is written.
+// siblings leave. Whether the workflow carries it: one with a route (planSettlement). One that leaves
+// findings to settle has none (resolutionPlan), but held beside an unanswered sibling it is taken: that
+// sibling's answer may settle them. Nothing is judged without a checkpoint of a run on the workflow or
+// on a workflow that takes no settlement (disputeRoutes). Nothing is written.
 export async function admitResolution(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, ledger: LedgerEntry[], held: boolean): Promise<boolean> {
   const { snapshot, checkpoint, store } = await validateRecovery(ports, job);
   if (checkpoint === undefined || checkpoint.superseded !== undefined || !disputeRoutes(snapshot.payload)) {

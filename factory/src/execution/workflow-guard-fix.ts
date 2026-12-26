@@ -5,9 +5,9 @@
 // same decision ID: an iteration has one saved Fix at most.
 //
 // The admission (takesGuardFix), before anything of the Fix is written: the run is on the workflow
-// engine, not pinned to classic and with no pin pending (a command no edge takes: its handler pins the
-// run through pinGuardFix); its recovery data is valid, and its frozen workflow has the Implementer step
-// a message at a stop would enter (entryStep), on the facts and results the entry leaves (withFixDue).
+// engine and not pinned to classic; its recovery data is valid, and its frozen workflow has the
+// Implementer step a message at a stop would enter (entryStep), on the facts and results the entry
+// leaves (withFixDue).
 //
 // The entry (enterGuardFix), once the Fix is saved (TurnsPart.fix), from wherever the cursor stands: at
 // Clean after a clean round, in the MR preparation that the edge of an Accept or a Skip began, inside
@@ -49,9 +49,9 @@ export function guardFixStep(workflow: EffectiveWorkflow, checkpoint: WorkflowCh
 // The run's recovery data and the step its Guard Fix enters (the header's admission); undefined for a run
 // that is not the workflow engine's to go on with. Throws workflow_recovery_invalid for recovery data that
 // is not valid, or a frozen workflow without such a step.
-async function admitted(ports: WorkflowPorts, job: Job, pinPending: boolean): Promise<Entry | undefined> {
+async function admitted(ports: WorkflowPorts, job: Job): Promise<Entry | undefined> {
   const current = (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
-  if (current.created_at !== job.created_at || current.workflow_superseded !== undefined || pinPending || !onWorkflow(ports, current)) {
+  if (current.created_at !== job.created_at || current.workflow_superseded !== undefined || !onWorkflow(ports, current)) {
     return undefined;
   }
   const { checkpoint, ...recovery } = await validateRecovery(ports, current);
@@ -68,17 +68,17 @@ async function admitted(ports: WorkflowPorts, job: Job, pinPending: boolean): Pr
 // Whether the job's Guard Fix goes on its frozen workflow (the header's admission). Nothing is written.
 // Only in the runner. It only reads, so it may be asked without the operation lock too, as a look (the
 // tests step's, onto-target.ts's movesOnto); the answer the Fix is written on is asked under it.
-export async function takesGuardFix(ports: WorkflowPorts, job: Job, pinPending: boolean): Promise<boolean> {
-  return (await admitted(ports, job, pinPending)) !== undefined;
+export async function takesGuardFix(ports: WorkflowPorts, job: Job): Promise<boolean> {
+  return (await admitted(ports, job)) !== undefined;
 }
 
 // The entry of the saved Guard Fix of the job's iteration (the header), or what of it a cut left undone:
 // its decision's ID, for the change to working that publishes it; undefined, nothing of the entry done,
 // for a run that takesGuardFix leaves out. Only in the runner, under the operation lock.
-export async function enterGuardFix(ports: WorkflowPorts, job: Job, pinPending: boolean): Promise<string | undefined> {
+export async function enterGuardFix(ports: WorkflowPorts, job: Job): Promise<string | undefined> {
   // A command's decision not applied yet goes first: the cursor stands where it leads.
   await ports.locks.applyInFlight?.(job);
-  const entry = await admitted(ports, job, pinPending);
+  const entry = await admitted(ports, job);
   if (entry === undefined) {
     return undefined;
   }

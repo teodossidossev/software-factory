@@ -91,11 +91,9 @@ import type { RoundFix } from './execution/workflow-dispute-settlement.js';
 import { replayCheckFix } from './execution/e2e-baseline.js';
 import { retriedCheck } from './execution/workflow-command-adapters.js';
 import { pendingFixLaunch } from './execution/continuation-effects.js';
-import { withJournal } from './execution/continuation-journal.js';
 import type { PushApproval } from './execution/delivery-effects.js';
 import { checkAnswer, checkDecisionAuthority, type DecisionAuthority, listDecisions, type PendingDecision, type Resolved } from './execution/workflow-decisions.js';
 import { type Admit, recordedReceipt } from './execution/workflow-confirmation.js';
-import { guardedRetryAt } from './execution/workflow-guarded-retry.js';
 import { type BatchAnswer, batchStale } from './workflow-decision-records.js';
 import { readWorkflowConfirmation, type WorkflowConfirmationView, type WorkflowDecisionBatchReceipt } from './workflow-confirmation.js';
 
@@ -106,15 +104,6 @@ export { branchName, MAX_REPORT_BYTES, slugify } from './execution/shared.js';
 export type { CheckResult, ExclusiveScope, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView, Resumed, Retired, ReviewStatus, StateListener } from './execution/dto.js';
 export type { HandoverRunning } from './execution/handover-steps.js';
 export type { ExecutionOptions } from './execution/shared.js';
-
-// The pickup's run of a consumed decision's classic route (ReplayAdapters.replayClassic), as the
-// dispatch runs it live (WorkflowDispatch's #carryOut): a guarded stop's Retry on the workflow, never
-// pinned (workflow-guarded-retry.ts); any other native command pinned (command) at its first change,
-// in its journal. pin, journal, apply: Core.pinOnFirstChange, withJournal and the classic command.
-type ClassicKind = 'accept' | 'simplify' | 'retry';
-export const replayClassicRoute = (pin: (job: Job, work: () => Promise<unknown>) => Promise<unknown>, journal: (job: Job, key: string, work: () => Promise<unknown>) => Promise<unknown>,
-  apply: (request: { kind: ClassicKind }) => Promise<unknown>) => (job: Job, key: string, kind: ClassicKind): Promise<unknown> =>
-  (guardedRetryAt(job, { kind }) ? apply({ kind }) : journal(job, key, () => pin(job, () => apply({ kind }))));
 
 // The parts some part built before them reaches late (the constructor's mutual pairs).
 interface LateParts {
@@ -266,7 +255,6 @@ export class Execution implements RunnerWork {
     const adapters = {
       resend,
       admit,
-      goOn: (job: Job, ledger: LedgerEntry[]) => turns.goOn(job, ledger),
       // A dispute's settlement on the frozen workflow (src/execution/workflow-dispute-settlement.ts): the user's Fix from its stop,
       // over the limits, or the review's own (round: its counts and decision row), under them; the iteration's stored round judged again; that round applied (Clean).
       settleFix: (job: Job, content: string, ledger: LedgerEntry[], round?: RoundFix) => (round === undefined ? turns.fix(job, content, { ledger, fromStop: true, byUser: true }, { by: { command: 'settle', actor: 'user' } })
@@ -276,8 +264,8 @@ export class Execution implements RunnerWork {
       resumeRound: async (job: Job) => (sessions.reviews.has(`${job.workspace}/${job.ticket}`) ? undefined : reviews.startReview(job)),
       // An open stock continuation's classic handler run again under it (its effects found by its key).
       replay: (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => core.continueOnFirstChange(job, key, () => control.apply(request)),
-      // A consumed decision's classic route run again as the dispatch runs it live (replayClassicRoute).
-      replayClassic: replayClassicRoute((job, work) => core.pinOnFirstChange(job, 'command', work), (job, key, work) => withJournal(core.jobs, config.stateDir, job, key, work), (request) => control.apply(request)),
+      // A consumed Retry that no command edge carries (a guarded stop's, or one that runs Clean again), as the dispatch runs it live.
+      retry: () => control.apply({ kind: 'retry' }),
       // MR preparation from its first step not settled, a Retry's check whose new result is not bound yet included (fresh: the e2e run
       // of a claim that opts into the E2E comparison, replaced by the recovery, runs again whatever its record says).
       replayPreparation: async (job: Job, captureSince?: string, fresh?: 'e2e') => mr.replayPreparation(job, captureSince, fresh ?? retriedCheck(await (await checkpointStore({ store: core, locks: core, settings: core }, job)).load())),
@@ -302,7 +290,7 @@ export class Execution implements RunnerWork {
     const arbiter = options.runner === undefined ? undefined : new WorkflowArbiter({ store, locks, settings }, {
       jobDir: core.jobs.dir(options.runner.workspace, options.runner.ticket), working: () => !settledButAdvice(), admit, ...options.arbiter,
     });
-    this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, kind, work) => core.pinOnFirstChange(job, kind, work), (job, key, work) => core.continueOnFirstChange(job, key, work), arbiter);
+    this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, key, work) => core.continueOnFirstChange(job, key, work), arbiter);
     this.#core = core;
     this.#config = config;
     this.#resolve = resolve;

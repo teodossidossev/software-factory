@@ -203,8 +203,8 @@ export const OPTED_RETRY_REFUSAL = 'sf retry of an e2e step that compares agains
 
 // Whether a command is an opted-in e2e step's Retry at e2e_unavailable (a live checkpoint, the step opting into the
 // comparison), which runs on a Retry route the workflow declares only: its stored target, a fresh run and comparison.
-// The classic Retry would pin the run and resolve a new target, so one the workflow declares no Retry edge for is
-// refused (invalid_state) here, never handed to the classic fallback.
+// The classic Retry would resolve a new target, so one the workflow declares no Retry edge for is refused
+// (invalid_state) here.
 export async function optedRetryAt(ports: WorkflowPorts, job: Job, kind: string, checkpoint: WorkflowCheckpointV1 | undefined, declared: boolean): Promise<boolean> {
   const opted = kind === 'retry' && job.error?.code === E2E_UNAVAILABLE && checkpoint !== undefined && checkpoint.superseded === undefined && (await baselineOptIn(ports, job));
   if (opted && !declared) {
@@ -235,14 +235,6 @@ export async function replaceUnfinished(ports: WorkflowPorts, job: Job, store: W
     }
   }
   return fresh;
-}
-
-// WorkflowSide.workflowRetry: whether the decision request's Retry goes the workflow's route, by its own record in
-// the checkpoint (workflowRetryRequest); none, or data that cannot be read: false.
-export async function workflowRetryOf(ports: WorkflowPorts, job: Job, requestId: string): Promise<boolean> {
-  const checkpoint = (await validateRecovery(ports, job).catch(() => undefined))?.checkpoint;
-  const entry = checkpoint?.decision_requests?.[requestId];
-  return entry !== undefined && (await workflowRetryRequest(ports, job, entry.request));
 }
 
 // The comparison's part of a workflow recovery (recoverWorkflow's options): a decision on an opted-in e2e failure
@@ -289,8 +281,7 @@ export async function retryOffered(ports: WorkflowPorts, job: Job, payload: Veri
 }
 
 // Whether a decision request's Retry goes on through the workflow's own declared Retry route (its stored
-// target, a fresh run and comparison), never the classic Retry, which would pin the run and resolve a
-// new target: an e2e_unavailable request of an opted-in e2e step, an inconclusive comparison's
+// target, a fresh run and comparison), never the classic Retry, which would resolve a new target: an e2e_unavailable request of an opted-in e2e step, an inconclusive comparison's
 // (comparisonRequest) or one whose primary run could not run (no comparison: baselineOptIn of the e2e
 // step the job stopped at).
 export async function workflowRetryRequest(ports: WorkflowPorts, job: Job, request: Pick<WorkflowDecisionRequestV1, 'cause' | 'evidence'>): Promise<boolean> {

@@ -373,9 +373,8 @@ async function world(workspace = FACTORY, options: {
 const MUST_FIX: ArbiterReply = { decision: 'resolve', action: 'settle_findings', payload: [{ id: 'R1', choice: 'must_fix' }, { id: 'R2', choice: 'must_fix' }], reason: 'Both are real defects.', assessments: [] };
 const answered = (reply: ArbiterReply, usage: SessionOutcome['usage'] = { codex_tokens: 1200 }): SessionOutcome => ({ ok: true, reply, usage, model: 'gpt-x', startedAt: STARTED, endedAt: STARTED });
 const failed = (code: Extract<SessionOutcome, { ok: false }>['code'], usage: SessionOutcome['usage'] = null): SessionOutcome => ({ ok: false, code, message: code, usage, model: null, startedAt: STARTED, endedAt: STARTED });
-// The user's continuations: an edge's decision published on the job under its ID, as the runner's side marks it; never the classic going on.
+// The user's continuations: an edge's decision published on the job under its ID, as the runner's side marks it.
 const continuationsOf = (current: World) => ({
-  goOn: async (): Promise<never> => assert.fail('the run is not pinned to classic'),
   publish: async (job: Job, _workflow: unknown, id: string): Promise<Job> => {
     const next: Job = { ...job, workflow_decision: id };
     await current.core.jobs.write(next);
@@ -462,7 +461,7 @@ async function heldArbiterAnswer(send: NoticeSender) {
   });
   const entry = (await loaded(current)).decision_requests![first!.id]!;
   assert.deepEqual([entry.resolutions.map((each) => each.actor), entry.consumed, session.calls.length], [['arbiter'], null, 1]);
-  const dispatch = new WorkflowDispatch(fixtureClassic, sideOf(current), () => 'workflow', jobOf, undefined, undefined, arbiter);
+  const dispatch = new WorkflowDispatch(fixtureClassic, sideOf(current), () => 'workflow', jobOf, undefined, arbiter);
   const answer = { kind: 'resolve_decision' as const, request: second!.id, head: null, action: 'settle_findings', payload: mustFix(second!), reason: 'Mine.', actor: 'user' as const };
   return { current, arbiter, dispatch, jobOf, first: first!, second: second!, resolution: entry.head!, answer };
 }
@@ -495,7 +494,7 @@ test('a notice pass that fails after the user\'s answer is logged and keeps the 
   };
   const { current, arbiter, dispatch, jobOf, second, resolution, answer } = await heldArbiterAnswer(flaky);
   const refusal = new FactoryError('invalid_state', 'Refused before any carry-out.');
-  const refusing = new WorkflowDispatch(fixtureClassic, sideOf(current, { resolveDecision: async () => Promise.reject(refusal) }), () => 'workflow', jobOf, undefined, undefined, arbiter);
+  const refusing = new WorkflowDispatch(fixtureClassic, sideOf(current, { resolveDecision: async () => Promise.reject(refusal) }), () => 'workflow', jobOf, undefined, arbiter);
   const errors: unknown[] = [];
   const logged = console.error;
   console.error = (...args: unknown[]) => void errors.push(args[0]);
@@ -725,7 +724,7 @@ test('in the runner: a recovery and a staged request kick the arbiter; the runne
   const arbiter = new WorkflowArbiter(current.ports, { session: waits, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts, jobDir: current.dir });
   const classic = { apply: async () => ({}), resume: async () => undefined, recover: async () => undefined, stop: async () => undefined, idle: true };
   const side = { recover: async () => undefined } as unknown as WorkflowSide;
-  const dispatch = new WorkflowDispatch(classic, side, () => 'workflow', async () => current.core.jobs.read(FACTORY, 'T-1'), undefined, undefined, arbiter);
+  const dispatch = new WorkflowDispatch(classic, side, () => 'workflow', async () => current.core.jobs.read(FACTORY, 'T-1'), undefined, arbiter);
   assert.equal(typeof stagedHooks.get(current.dir), 'function');
   await asRunner(current.dir, async () => {
     assert.equal(dispatch.idle, true);
@@ -864,20 +863,20 @@ test('an arbiter\'s native answer the workflow routes by no edge is held before 
   const session = sessions(answered({ decision: 'resolve', action: 'skip', payload: null, reason: 'Only nits; skip.', assessments: [] }));
   const arbiter = new WorkflowArbiter(current.ports, { session, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts, jobDir: current.dir });
   const applied: unknown[] = [];
-  const pinned: unknown[] = [];
+  const continued: string[] = [];
   const classic = { apply: async (request: unknown) => { applied.push(request); return {}; }, resume: async () => undefined, recover: async () => undefined, stop: async () => undefined, idle: true };
   const side = new WorkflowRecovery(current.ports, () => ({ workspace: FACTORY, ticket: 'T-1' }), async () => undefined);
-  // Core's own pinning and continuation: a pin would be recorded at the native handler's first change.
-  const dispatch = new WorkflowDispatch(classic, side, current.core.engine, async () => current.core.jobs.read(FACTORY, 'T-1'), (job, kind, work) => {
-    pinned.push(kind);
-    return current.core.pinOnFirstChange(job, kind, work);
-  }, (job, key, work) => current.core.continueOnFirstChange(job, key, work), arbiter);
+  // Core's own continuation: a stock edge's decision would be applied at the native handler's first change.
+  const dispatch = new WorkflowDispatch(classic, side, current.core.engine, async () => current.core.jobs.read(FACTORY, 'T-1'), (job, key, work) => {
+    continued.push(key);
+    return current.core.continueOnFirstChange(job, key, work);
+  }, arbiter);
   await asRunner(current.dir, async () => {
     await dispatch.recover();
     await arbiter.settled();
   });
-  // The fixture workflow declares no Accept edge (a Skip's): the native handler never ran, nothing was pinned.
-  assert.deepEqual([applied, pinned], [[], []]);
+  // The fixture workflow declares no Accept edge (a Skip's): the native handler never ran, nothing was continued.
+  assert.deepEqual([applied, continued], [[], []]);
   const job = (await current.core.jobs.read(FACTORY, 'T-1'))!;
   assert.deepEqual([job.state, job.error?.code, job.workflow_superseded], ['needs_human', DECISION_REQUESTED, undefined]);
   const checkpoint = await loaded(current);
@@ -892,7 +891,7 @@ test('an arbiter\'s native answer the workflow routes by no edge is held before 
     await dispatch.recover();
     await arbiter.settled();
   });
-  assert.deepEqual([applied.length, pinned.length, session.calls.length], [0, 0, 1]);
+  assert.deepEqual([applied.length, continued.length, session.calls.length], [0, 0, 1]);
   assert.equal(await asRunner(current.dir, () => new WorkflowArbiter(current.ports, { session: sessions(), send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts }).arbitrate(current.job, resolveWith(current))), 'held');
   // The user's Skip has no route either: refused, no file of the job changed.
   const answer = (action: string) => asRunner(current.dir, () => dispatch.apply({ kind: 'resolve_decision', request: current.request.id, head: null, action, payload: null, reason: 'Mine.', actor: 'user' }));
@@ -904,7 +903,7 @@ test('an arbiter\'s native answer the workflow routes by no edge is held before 
   await answer('simplify');
   const simplified = await loaded(current);
   assert.deepEqual(simplified.decision_requests![current.request.id]!.resolutions.map((each) => [each.actor, each.action]), [['user', 'simplify']]);
-  assert.deepEqual([simplified.position.stepId, simplified.superseded, applied, pinned], ['fix', undefined, [], []]);
+  assert.deepEqual([simplified.position.stepId, simplified.superseded, (await current.core.jobs.read(FACTORY, 'T-1'))!.workflow_superseded, applied, continued], ['fix', undefined, undefined, [], []]);
 });
 
 test('sf serve\'s start gives a runner to the arbiter\'s answer consumed and not carried out, at the hold or its own stop; the runner repeats it without a launch; a user\'s such answer is not the arbiter\'s', async () => {
@@ -1294,7 +1293,7 @@ test('an arbiter\'s Accept held for a sibling, carried out by the user\'s answer
     classicContinued: async () => assert.fail('the Accept failed: nothing continued'),
   });
   const arbiter = new WorkflowArbiter(current.ports, { session: sessions(), send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts });
-  const dispatch = new WorkflowDispatch(classic, side, () => 'workflow', () => current.core.jobs.read(FACTORY, 'T-1'), undefined, undefined, arbiter);
+  const dispatch = new WorkflowDispatch(classic, side, () => 'workflow', () => current.core.jobs.read(FACTORY, 'T-1'), undefined, arbiter);
   sent.length = 0;
   const answer = { kind: 'resolve_decision' as const, request: dispute.id, head: null, action: 'settle_findings', payload: [{ id: 'R3', choice: 'must_fix' }], reason: 'Mine.', actor: 'user' as const };
   await assert.rejects(asRunner(current.dir, () => dispatch.apply(answer)), (error: unknown) => error === failure);

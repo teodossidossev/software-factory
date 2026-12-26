@@ -9,7 +9,6 @@ import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { checkBranchFree } from '../handoff.js';
 import { type Job, now } from '../jobs.js';
-import type { LedgerEntry } from '../ledger.js';
 import { abortRebase } from '../mr.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -41,6 +40,10 @@ import { guardedRetryAt } from './workflow-guarded-retry.js';
 // text goes again in either session. Only under the operation lock.
 export type Resend = (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh', refused?: string) => Promise<void>;
 
+// The route of a consumed answer's command (Accept or Skip, Simplify, Retry; key: the answer's
+// continuation) on the frozen workflow (workflow-decision-continue.ts's answerRoute).
+export type AnswerRoute = (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => Promise<unknown>;
+
 // The classic entry points the runner's pickup replays a workflow job's interrupted step with: the
 // turn sent again (resend); MR preparation from its first step not settled (MrPart.replayPreparation);
 // a turn's applied decision whose publication was cut off: the job to awaiting_review and its review
@@ -54,13 +57,12 @@ export interface ReplayAdapters {
   republishTurn?: (job: Job) => Promise<void>;
   // A check's Fix decision applied, its Fix turn never sent: the classic Tests or E2E Fix.
   replayCheckFix?: (job: Job) => Promise<void>;
-  // The classic going on after a decision's settlement (TurnsPart.goOn), under the lock; admit: a batched Yes's admission, also at its replay (workflow-batch-admission.ts).
-  goOn?: (job: Job, ledger: LedgerEntry[]) => Promise<unknown>;
+  // A batched Yes's admission, also at its replay (workflow-batch-admission.ts).
   admit?: Admit;
   // An open continuation's classic handler run again (pickUpContinuations), outside the lock.
   replay?: ReplayContinuation;
-  // A consumed decision's classic route run again: its native command, pinned, in its journal (resumeDecisions), outside the lock.
-  replayClassic?: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => Promise<unknown>;
+  // The runner's Retry of the job, for a consumed Retry that no command edge carries (guardedReplay), outside the lock.
+  retry?: () => Promise<unknown>;
   // The last review's triage carried out (workflow-last-review-triage.ts): a selection's Fix from the stop (TurnsPart.fix) and a
   // dismissal's MR preparation resumed up to its commit (MrPart.replayPreparation), under the lock.
   triageFix?: (job: Job, content: string, byUser: boolean) => Promise<unknown>;
@@ -84,20 +86,20 @@ export async function repairHeldPin(ports: WorkflowPorts, job: Job): Promise<Job
   return pinned;
 }
 
-// The replay of a consumed decision's native command (resumeDecisions' route) with a guarded stop's
-// Retry (guardedRetryAt) taken as the live dispatch takes it, whoever answered: the classic Retry,
-// outside the journal, which so owns no mirror write: a pin a cut left on the checkpoint alone is
-// mirrored first (repairHeldPin), or the Retry's own checks refuse the run. A Retry at an agent's hold
-// or at a failed step of MR preparation runs that step again as the live dispatch takes it (heldStep:
-// WorkflowSide.heldStep, native: the classic Retry too, undefined at any other stop), outside the
-// journal too. Any other command goes by its route as it is, its journal replaying its own mirror write.
-export function guardedReplay(ports: WorkflowPorts, route: ReplayAdapters['replayClassic'], classic: ReplayAdapters['replayClassic'], heldStep: (job: Job) => Promise<unknown> = async () => undefined): ReplayAdapters['replayClassic'] {
-  return route === undefined || classic === undefined ? route : async (job, key, kind) => {
+// The replay of a consumed answer's command (resumeDecisions' route) with the Retries that no command
+// edge carries taken as the live dispatch takes them (WorkflowDispatch's #carryOut), whoever answered,
+// outside the answer's journal. A Retry at an agent's hold or at a failed step of MR preparation runs
+// that step again (heldStep: WorkflowSide.heldStep, undefined at any other stop), its outcome the
+// answer's. The runner's Retry (retry) takes one that runs Clean again (heldStep's native) and a guarded
+// stop's (guardedRetryAt). Any other command goes by its route as it is, and so does each of them
+// without retry.
+export function guardedReplay(route: AnswerRoute | undefined, retry: ReplayAdapters['retry'], heldStep: (job: Job) => Promise<unknown> = async () => undefined): AnswerRoute | undefined {
+  return route === undefined || retry === undefined ? route : async (job, key, kind) => {
     const held = kind === 'retry' ? await heldStep(job) : undefined;
     if (held !== undefined && held !== 'native') {
       return held;
     }
-    return held === 'native' || guardedRetryAt(job, { kind }) ? classic(await ports.locks.locked(() => repairHeldPin(ports, job)), key, kind) : route(job, key, kind);
+    return held === 'native' || guardedRetryAt(job, { kind }) ? retry() : route(job, key, kind);
   };
 }
 
@@ -105,8 +107,9 @@ export function guardedReplay(ports: WorkflowPorts, route: ReplayAdapters['repla
 // consumed decision that issued it, when one did: an arbiter's Accept, Skip, Simplify or Retry, or an
 // opted-in Retry, runs through the workflow's own command edge, so a cut leaves both journals open.
 // The decision counts as carried out meanwhile (carryingDecisions, as the live dispatch's #carryOut),
-// so its own command is not refused; the command keeps its key, its saved choices and its pin, and
-// the decision's journal is finalized after it (resumeDecisions finds the job past its stop).
+// so its own command is not refused; the command keeps its key and its saved choices, and the
+// decision's journal is finalized after it (resumeDecisions finds the job past its stop). On a run
+// pinned to classic no answer is carried out, so a command that one issued stays open too.
 export function carriedReplay(checkpoint: WorkflowCheckpointV1, replay: ReplayContinuation): ReplayContinuation {
   return async (job, key, request) => {
     const command = checkpoint.continuations?.[key];
@@ -117,6 +120,9 @@ export function carriedReplay(checkpoint: WorkflowCheckpointV1, replay: ReplayCo
     }).find((id) => id !== undefined);
     if (issuer === undefined) {
       return replay(job, key, request);
+    }
+    if (job.workflow_superseded !== undefined || checkpoint.superseded !== undefined) {
+      return undefined;
     }
     carryingDecisions.add(issuer);
     try {

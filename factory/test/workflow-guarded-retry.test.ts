@@ -396,7 +396,7 @@ test('a staged evidence refusal: its request is staged while the attempt runs, s
   assert.equal(await guardedProof(current.dir, entry.request, checkpoint), true);
   assert.notDeepEqual(await gatherFacts(current.ports, held, checkpoint, snapshot.payload, entry), { hold: 'The evidence the request was made on has changed.' });
   // Settlement: the user's Retry is rechecked and consumed on the classic route, the job back at its builtin stop.
-  const continuations = { goOn: async () => assert.fail('no going on'), publish: async () => assert.fail('nothing published') };
+  const continuations = { publish: async () => assert.fail('nothing published') };
   const resolved = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, held, { request: pending!.id, head: entry.head, action: 'retry', payload: null, reason: 'Retry it.', actor: 'user' }));
   assert.equal(resolved.classic?.kind, 'retry');
   const restored = await current.core.job('app', 'T-1');
@@ -559,10 +559,11 @@ test('a Say through the dispatcher at an after hook\'s hold of a step that canno
       const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
       const reached: string[] = [];
       const classic = { idle: true, apply: async () => (reached.push('classic'), 'classic'), resume: async () => undefined, stop: async () => undefined, recover: async () => undefined };
-      const dispatch = new WorkflowDispatch(classic as never, side, () => 'workflow', async () => current.core.job('app', 'T-1'), async (_job, kind, work) => (reached.push(`pin ${kind}`), work()));
+      const dispatch = new WorkflowDispatch(classic as never, side, () => 'workflow', async () => current.core.job('app', 'T-1'), async (_job, key, work) => (reached.push(`continue ${key}`), work()));
       const routed = asRunner(current.dir, () => dispatch.apply({ kind: 'say', message: 'Tell me more.' } as never));
       await assert.rejects(routed, refused, name);
-      assert.deepEqual(reached, [], `${name}: no classic Say, no pin`);
+      assert.deepEqual(reached, [], `${name}: no classic Say, nothing continued`);
+      assert.equal(job.workflow_superseded, undefined, `${name}: no pin`);
       assert.ok(bytes.equals(await readFile(join(current.dir, 'workflow.checkpoint.json'))), `${name}: the checkpoint unchanged`);
       assert.deepEqual(await current.core.job('app', 'T-1'), job, `${name}: the job unchanged`);
     }

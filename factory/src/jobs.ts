@@ -592,8 +592,8 @@ export class JobStore {
   }
 
   // What runs before every change of a job's files (job.json, its records, its texts, its
-  // iterations), events.jsonl's appends aside: src/execution/core.ts's pending pin of a workflow
-  // run, recorded at the first change a classic handler makes.
+  // iterations), events.jsonl's appends aside: src/execution/core.ts's applyInFlight, which applies
+  // the decision of the stock continuation in flight before the first change its classic handler makes.
   setBeforeChange(hook: (workspace: string, ticket: string) => Promise<void>): void {
     this.#beforeChange = hook;
   }

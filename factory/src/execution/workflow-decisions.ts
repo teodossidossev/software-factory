@@ -431,8 +431,8 @@ export async function requestHold(ports: WorkflowPorts, job: Job, error: Classic
 // they were staged; none on a classic run, a finished job (its run ended: nothing is resolved there but
 // receipts and history) or a job without a checkpoint; never a follow-up a later correction retired
 // (unanswerable: offerFollowUp offers its successor). A run claimed on the workflow engine and pinned
-// since keeps only its consumed answers whose journaled continuation is not finalized (its pin cut
-// off): their records are archival otherwise. A checkpoint that fails its checks is the error it fails with.
+// since keeps only its consumed answers whose journaled continuation is not finalized (nothing carries
+// them out there: they refuse every command but Abort and Reset): their records are archival otherwise. A checkpoint that fails its checks is the error it fails with.
 export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promise<DecisionRequestEntry[]> {
   if ((ports.settings.engine ?? jobEngine)(job) !== 'workflow' || TERMINAL_STATES.includes(job.state) || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
@@ -527,9 +527,8 @@ export interface DecisionAnswer {
 // carried out (WorkflowSide.classicContinued).
 export interface Resolved {
   result: { request_id: string; resolution_id: string; state: Job['state'] };
-  // requestId: the sibling request whose answer this is, when not the answered one (carrySiblings);
-  // native: the native command runs it, on a run pinned to classic before (its journal may hold what that wrote before a cut).
-  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry'; requestId?: string; native?: boolean };
+  // requestId: the sibling request whose answer this is, when not the answered one (carrySiblings).
+  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry'; requestId?: string };
 }
 
 // The stop code a request replaces, by its cause.
@@ -538,11 +537,9 @@ export const causeCode = (cause: DecisionCause): string => (cause.kind === 'simp
 // The stop code a follow-up request's going on restores before it is published.
 export const FOLLOW_UP_CODE = 'decision_follow_up';
 
-// The ports a resolution's continuation uses beside the workflow's, under the lock: the classic going
-// on (TurnsPart.goOn: the user's Fix items, else the round again) and the publication of a declared
-// command's decision (WorkflowRecovery.publish).
+// The ports a resolution's continuation uses beside the workflow's, under the lock: the publication of
+// a declared command's decision (WorkflowRecovery.publish) and the triage's handlers.
 export interface DecisionContinuations extends TriageContinuations {
-  goOn(job: Job, ledger: LedgerEntry[]): Promise<unknown>;
   publish(job: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision): Promise<Job>;
 }
 

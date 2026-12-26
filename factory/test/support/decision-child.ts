@@ -25,6 +25,6 @@ if (process.env.SF_TEST_DECISION !== undefined) {
     throw new Error('the runner lock is held');
   }
   const job = (await core.jobs.read('app', 'T-1'))!;
-  await core.locked(() => resolveDecision(ports, { goOn: async () => undefined, publish: async (current: Job) => current }, job, answer));
+  await core.locked(() => resolveDecision(ports, { publish: async (current: Job) => current }, job, answer));
   await taken.held.release();
 }

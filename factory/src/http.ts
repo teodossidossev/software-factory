@@ -57,8 +57,6 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   task_changed: 409,
   // A new claim without the plan approval its workspace requires (Start, Restart, Start anyway).
   plan_approval_required: 409,
-  // A Task's design claim on a workspace whose claims go to the classic engine.
-  design_needs_workflow: 409,
   // A Jira plan's managed data altered, or a Refresh of a Task without a saved Jira source.
   jira_plan_conflict: 409, jira_plan_missing: 409,
   // The Task check: one at a time per ticket.

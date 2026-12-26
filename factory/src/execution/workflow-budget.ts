@@ -1,14 +1,14 @@
 // The budget fuse in Execution (ADR 0006, "Budget fuse"; the fuse itself: src/workflow-budget.ts).
 //
 // The claim (ClaimBudgets, which StartPart owns, with its own GoalsRecords kept and pruned across
-// claims): a workflow claim whose effective workflow opts in (limits.calibrated_budget) and whose
+// claims): a claim whose effective workflow opts in (limits.calibrated_budget) and whose
 // Task has points reads the workspace's calibration (src/budget-calibration-records.ts, the scan the
 // Goals page makes, at the claim's created_at) and freezes its points' thresholds into the snapshot's
 // bytes, digested again (src/workflow-snapshot.ts's fuseSnapshotBytes), before anything is archived
 // and before the first job.json. An unpointed claim freezes missing_points and falls back to the
 // absolute caps silently; a calibration that fails, or gives no report for the points, freezes
 // calibration_failed and the claim goes on under the absolute caps, with one Stream note
-// (budget_calibration_off). A classic claim and an opted-out one have no fuse and no note. The caller
+// (budget_calibration_off). An opted-out claim has no fuse and no note. The caller
 // holds the operation lock around it. A Restart's fuse is frozen into its verified bytes once its runner
 // has stopped, before its old worktree or branch is retired, at the new run's created_at.
 //
@@ -72,10 +72,10 @@ export class ClaimBudgets {
     this.#maxJobs = maxJobs;
   }
 
-  // The claim's snapshot bytes: with the fuse frozen for an opted-in workflow claim, as they were
-  // otherwise. engine: the claim's; createdAt: the claim's created_at, the calibration's now.
-  async prepare(engine: 'classic' | 'workflow', bytes: Buffer, workspace: string, points: TaskPoints | undefined, createdAt: string): Promise<Buffer> {
-    if (engine !== 'workflow' || !parseSnapshot(bytes).payload.workflow.limits.calibrated_budget) {
+  // The claim's snapshot bytes: with the fuse frozen for an opted-in claim, as they were otherwise.
+  // createdAt: the claim's created_at, the calibration's now.
+  async prepare(bytes: Buffer, workspace: string, points: TaskPoints | undefined, createdAt: string): Promise<Buffer> {
+    if (!parseSnapshot(bytes).payload.workflow.limits.calibrated_budget) {
       return bytes;
     }
     return fuseSnapshotBytes(bytes, points === undefined ? unavailableFuse('missing_points', createdAt, BUDGET_WINDOW_MS) : await this.#calibrated(workspace, points, createdAt));

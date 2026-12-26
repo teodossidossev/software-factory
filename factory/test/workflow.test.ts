@@ -2210,68 +2210,112 @@ test('the floor: every route to a delivery step, through sequences, parallel joi
   assert.deepEqual(gaps(floorTemplate([FT, FE, FR, FC, '{id: x, executor: bot, action: push}'].map((step) => `- ${step}`), ['{id: back, from: {node: c, status: fail}, to: e, cap: 1}'])), ['evidence']);
 });
 
-test('the floor at either patch layer: removal, an unresolved guard, a jump over a replacement reviewer, a reviewer that does not fit; cited at the layer that breaks it', async () => {
-  const overlay = (...lines: string[]): string => ['schema_version: 1', 'extends: classic', ...lines, ''].join('\n');
-  const fails = async (options: Parameters<typeof prepare>[0]): Promise<string[]> => failure(async () => prepare(options));
-  const floorLine = (what: string): string => (what === 'the tests' ? NO_CHECK : `Every route to a delivery step must run ${what}; one does not.`);
-  assert.deepEqual(await fails({ overlay: overlay('bindings:', '  commands:', '    own: {shell: make check}', 'steps:', '  tests: {command: own}') }), [`workflows/demo.yaml: (root): ${floorLine('the tests')}`]);
-  assert.deepEqual(await fails({ overlay: overlay('steps:', '  evidence: {action: clean}') }), [`workflows/demo.yaml: (root): ${floorLine('the evidence check')}`]);
-  assert.deepEqual(await fails({ overlay: overlay('steps:', '  tests: {when: {fact: fix_due, equals: true}}') }), [`workflows/demo.yaml: (root): ${floorLine('the tests')}`]);
-  assert.deepEqual(await fails({ overlay: overlay('steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}') }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
-  // At the Task's layer: Claude reviews alone (the gate is off) and the Task turns it off.
-  assert.deepEqual(await fails({ config: configWith(true, GATE_OFF), lines: ['overrides: claude_review:enabled=false'] }), [`${TASK}: overrides: ${floorLine('a review')}`]);
-  assert.deepEqual(await fails({ review: 'codex', lines: ['overrides: codex_gate:enabled=false'] }), [`${TASK}: overrides: ${floorLine('a review')}`]);
-  // With both reviewers on, either one off still leaves a review.
-  assert.deepEqual((await prepare({ review: 'claude', lines: ['overrides: codex_gate:enabled=false'] })).payload.required_check_ids, [{ any_of: ['claude_review'] }, 'evidence', 'tests']);
+const extendingClassic = (...lines: string[]): string => ['schema_version: 1', 'extends: classic', ...lines, ''].join('\n');
+const REVIEWERS_OFF = ['steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}'];
+// The refusal of a workflow without a reviewer: where the Claude review is off, then where the gate is.
+const noReviewer = (claude: string, gate: string): string => `${claude}: No review is left: the Claude review is off here, and the Codex gate is off too (${gate}). The last review does not replace them.`;
+const FILE_REVIEWERS_OFF = [noReviewer('workflows/demo.yaml: steps.claude_review.enabled', 'workflows/demo.yaml: steps.codex_gate.enabled')];
+
+// The floor alone, without a snapshot's other checks: of the workflow at each layer of this overlay and of
+// these Task overrides, the categories missed and the reviews that count. facts: those that differ from a
+// job's with both reviewers on, no last review and no e2e command.
+async function floorAt(overlay: string, overrides?: string, facts: Record<string, boolean> = {}): Promise<Array<[layer: string, gaps: string[], reviews: string[]]>> {
+  const { layers } = await loadWorkflow('demo', await settings(overlay), taskWorkflow(taskText(...(overrides === undefined ? [] : [`overrides: ${overrides}`])), TASK));
+  const resolved = new Map(Object.entries({ review_enabled: true, claude_review_eligible: true, last_review_configured: false, e2e_configured: false, ...facts }));
+  return layers().map(({ layer, workflow }) => {
+    const { gaps, eligible } = validateQualityFloor(workflow, resolved, false);
+    return [layer, gaps.map(({ floor }) => floor), eligible.review];
+  });
+}
+
+test('the floor of a workflow by its layers, without the reviewers\' and the order\'s checks: a replacement reviewer, a jump over it, a reviewer that does not fit; a Task closes no gap of the overlay\'s layer', async () => {
+  const BOTH_ON = ['template', [], ['claude_review', 'codex_gate']];
+  const [holds, misses] = [['overlay', [], ['own_review']], ['overlay', ['review'], ['own_review']]];
+  const added = (after: string, action = 'claude_review', executor = 'claude'): string[] => ['insert_after:', `  - {after: ${after}, step: {id: own_review, executor: ${executor}, action: ${action}, floor: review}}`];
+  assert.deepEqual(await floorAt(extendingClassic(...REVIEWERS_OFF)), [BOTH_ON, ['overlay', ['review'], []]]);
+  assert.deepEqual(await floorAt(extendingClassic('steps:', '  evidence: {action: clean}')), [BOTH_ON, ['overlay', ['evidence'], ['claude_review', 'codex_gate']]]);
   // A replacement reviewer after clean holds the floor; after simplify, its failure's jump to delivery skips it.
-  const replaced = (after: string, action = 'claude_review', executor = 'claude'): string => overlay('steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}', 'insert_after:', `  - {after: ${after}, step: {id: own_review, executor: ${executor}, action: ${action}, floor: review}}`);
-  // Sorted by code unit: a group by its first reviewer.
-  assert.deepEqual((await prepare({ overlay: replaced('clean') })).payload.required_check_ids, ['evidence', { any_of: ['own_review'] }, 'tests']);
-  assert.deepEqual(await fails({ overlay: replaced('simplify') }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  assert.deepEqual(await floorAt(extendingClassic(...REVIEWERS_OFF, ...added('clean'))), [BOTH_ON, holds]);
+  assert.deepEqual(await floorAt(extendingClassic(...REVIEWERS_OFF, ...added('simplify'))), [BOTH_ON, misses]);
   // With simplify turned off its failure's jump never happens: the replacement after it holds. A
-  // Task that turns it off cannot rescue an overlay layer that misses the review on its own.
-  const afterSimplify = (...steps: string[]): string => overlay('steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}', ...steps, 'insert_after:', '  - {after: simplify, step: {id: own_review, executor: claude, action: claude_review, floor: review}}');
-  assert.deepEqual((await prepare({ overlay: afterSimplify('  simplify: {enabled: false}') })).payload.required_check_ids, ['evidence', { any_of: ['own_review'] }, 'tests']);
-  assert.deepEqual(await fails({ overlay: afterSimplify(), lines: ['overrides: simplify:enabled=false'] }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  // Task that turns it off closes the gap at its own layer alone, not at the overlay's.
+  assert.deepEqual(await floorAt(extendingClassic(...REVIEWERS_OFF, '  simplify: {enabled: false}', ...added('simplify'))), [BOTH_ON, holds]);
+  assert.deepEqual(await floorAt(extendingClassic(...REVIEWERS_OFF, ...added('simplify')), 'simplify:enabled=false'), [BOTH_ON, misses, ['task', [], ['own_review']]]);
   // At the Task's layer: a Task that turns Claude off and keeps a replacement Claude step after a
   // disabled simplify holds; the jump of an enabled simplify would skip it.
-  const extraAfterSimplify = overlay('insert_after:', '  - {after: simplify, step: {id: own_review, executor: claude, action: claude_review, floor: review}}');
-  assert.deepEqual((await prepare({ config: configWith(true, GATE_OFF), overlay: extraAfterSimplify, lines: ['overrides: claude_review:enabled=false, simplify:enabled=false'] })).payload.required_check_ids, ['evidence', { any_of: ['own_review'] }, 'tests']);
-  assert.deepEqual(await fails({ config: configWith(true, GATE_OFF), overlay: extraAfterSimplify, lines: ['overrides: claude_review:enabled=false'] }), [`${TASK}: overrides: ${floorLine('a review')}`]);
-  const lookalike = overlay('bindings:', '  actions:', '    lookalike: {executor: codex, handler: claude_review}', 'steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}', 'insert_after:', '  - {after: clean, step: {id: own_review, executor: codex, action: lookalike, floor: review}}');
-  assert.deepEqual(await fails({ overlay: lookalike }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  const GATE_FACT = { gate_eligible: false };
+  const claudeAlone = [['template', [], ['claude_review']], ['overlay', [], ['claude_review', 'own_review']]];
+  assert.deepEqual(await floorAt(extendingClassic(...added('simplify')), 'claude_review:enabled=false, simplify:enabled=false', GATE_FACT), [...claudeAlone, ['task', [], ['own_review']]]);
+  assert.deepEqual(await floorAt(extendingClassic(...added('simplify')), 'claude_review:enabled=false', GATE_FACT), [...claudeAlone, ['task', ['review'], ['own_review']]]);
+  const lookalike = ['bindings:', '  actions:', '    lookalike: {executor: codex, handler: claude_review}', ...REVIEWERS_OFF, ...added('clean', 'lookalike', 'codex')];
+  assert.deepEqual(await floorAt(extendingClassic(...lookalike)), [BOTH_ON, ['overlay', ['review'], []]]);
+});
+
+test('the snapshot\'s refusals at either patch layer: the reviewers and the order of the steps in their own words before the floor; the floor\'s gap cited at the layer that breaks it', async () => {
+  const fails = async (options: Parameters<typeof prepare>[0]): Promise<string[]> => failure(async () => prepare(options));
+  const NO_REVIEW = 'Every route to a delivery step must run a review; one does not.';
+  assert.deepEqual(await fails({ overlay: extendingClassic('bindings:', '  commands:', '    own: {shell: make check}', 'steps:', '  tests: {command: own}') }), [`workflows/demo.yaml: (root): ${NO_CHECK}`]);
+  assert.deepEqual(await fails({ overlay: extendingClassic('steps:', '  tests: {when: {fact: fix_due, equals: true}}') }), [`workflows/demo.yaml: (root): ${NO_CHECK}`]);
+  assert.deepEqual(await fails({ overlay: extendingClassic('steps:', '  evidence: {when: {fact: fix_due, equals: true}}') }), ['workflows/demo.yaml: (root): Every route to a delivery step must run the evidence check; one does not.']);
+  // The order before the floor: an evidence step with another step's action.
+  const evidence = extendingClassic('steps:', '  evidence: {action: clean}');
+  assert.deepEqual(await fails({ overlay: evidence }), [`workflows/demo.yaml:${at(evidence, 'action:')}: steps.evidence.action: No job can run the step evidence with this action: leave its action out.`]);
+  // The reviewers before both: off in the file, and off by the Task beside a gate that a setting turns off.
+  assert.deepEqual(await fails({ overlay: extendingClassic(...REVIEWERS_OFF) }), FILE_REVIEWERS_OFF);
+  assert.deepEqual(await fails({ overlay: extendingClassic(...REVIEWERS_OFF, '  evidence: {action: clean}') }), FILE_REVIEWERS_OFF);
+  assert.deepEqual(await fails({ config: configWith(true, GATE_OFF), lines: ['overrides: claude_review:enabled=false'] }), [noReviewer(`${TASK}: overrides entry 1`, 'SF_GATE=off')]);
+  assert.deepEqual(await fails({ review: 'codex', lines: ['overrides: codex_gate:enabled=false'] }), [`${TASK}: overrides entry 1: The Task asks for this review (review: codex), but the job's workflow turns it off. Change one of the two.`]);
+  // A replacement reviewer, which alone would hold the floor, is no reviewer of the round.
+  assert.deepEqual(await fails({ overlay: extendingClassic(...REVIEWERS_OFF, 'insert_after:', '  - {after: clean, step: {id: own_review, executor: claude, action: claude_review, floor: review}}') }), FILE_REVIEWERS_OFF);
+  // With both reviewers on, either one off still leaves a review.
+  assert.deepEqual((await prepare({ review: 'claude', lines: ['overrides: codex_gate:enabled=false'] })).payload.required_check_ids, [{ any_of: ['claude_review'] }, 'evidence', 'tests']);
   // The overlay's gap is refused even when the Task's overrides would close it again.
-  assert.deepEqual(await fails({ overlay: overlay('steps:', '  claude_review: {enabled: false}'), config: configWith(true, GATE_OFF), lines: ['overrides: claude_review:enabled=true'] }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  assert.deepEqual(await fails({ overlay: extendingClassic('steps:', '  claude_review: {enabled: false}'), config: configWith(true, GATE_OFF), lines: ['overrides: claude_review:enabled=true'] }), [`workflows/demo.yaml: (root): ${NO_REVIEW}`]);
   // Optional toggles that leave the floor whole are frozen as given.
   const toggled = (await prepare({ lines: ['overrides: simplify:enabled=false, handover:enabled=false, last_review:enabled=true'] })).payload.workflow;
   assert.deepEqual(['simplify', 'handover', 'last_review'].map((id) => stepOf(toggled, id).enabled), [false, false, true]);
 });
 
-test('the floor by a last review: with both reviewers off in the workspace\'s file a list at last_review holds it, beside last_review_skill or not; a list switched off, and an empty one, beside the key too, are refused as no review; without a list the key decides', async () => {
+test('the floor by a last review: with both reviewers off a last review that runs holds it, and one switched off does not; a snapshot refuses the missing reviewers first, whatever the last review; with the review off a list at last_review decides before last_review_skill', async () => {
+  const off = (lastReview?: string): string => extendingClassic(...REVIEWERS_OFF, ...(lastReview === undefined ? [] : [`  last_review: ${lastReview}`]));
+  const overlayFloor = async (lastReview: string | undefined, configured: boolean): Promise<unknown> => (await floorAt(off(lastReview), undefined, { last_review_configured: configured })).at(-1);
+  const [holds, missed] = [['overlay', [], ['last_review']], ['overlay', ['review'], []]];
+  assert.deepEqual([await overlayFloor('{skills: [tdd]}', true), await overlayFloor(undefined, true)], [holds, holds]);
+  assert.deepEqual([await overlayFloor('{skills: [tdd], enabled: false}', true), await overlayFloor('{skills: []}', false), await overlayFloor(undefined, false)], [missed, missed, missed]);
   const keyed = { ...WORKSPACE, lastReviewSkill: '/skills/last' };
-  const overlay = (lastReview?: string): string => ['schema_version: 1', 'extends: classic', 'steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}', ...(lastReview === undefined ? [] : [`  last_review: ${lastReview}`]), ''].join('\n');
-  const refused = ['workflows/demo.yaml: (root): Every route to a delivery step must run a review; one does not.'];
-  const held = ['evidence', { any_of: ['last_review'] }, 'tests'];
   for (const workspace of [WORKSPACE, keyed]) {
-    assert.deepEqual((await prepare({ workspace, overlay: overlay('{skills: [tdd]}') })).payload.required_check_ids, held);
-    for (const off of ['{skills: [tdd], enabled: false}', '{skills: []}']) {
-      assert.deepEqual(await failure(async () => prepare({ workspace, overlay: overlay(off) })), refused, off);
+    for (const lastReview of ['{skills: [tdd]}', '{skills: [tdd], enabled: false}', '{skills: []}', undefined]) {
+      assert.deepEqual(await failure(async () => prepare({ workspace, overlay: off(lastReview) })), FILE_REVIEWERS_OFF, lastReview);
     }
+    // Which last review a snapshot counts, with the review off: the list's where there is one, else the key's.
+    const counted = async (lastReview?: string): Promise<unknown[]> => {
+      const { payload } = await prepare({ workspace, config: configWith(false, GATE_OFF), ...(lastReview === undefined ? {} : { overlay: extendingClassic('steps:', `  last_review: ${lastReview}`) }) });
+      return [payload.required_check_ids, payload.floor_gaps];
+    };
+    const held = ['evidence', { any_of: ['last_review'] }, 'tests'];
+    const none = [['evidence', 'tests'], ['review']];
+    // The template's own layer has a last review by the key alone: without it that layer keeps the allowed gap.
+    assert.deepEqual(await counted('{skills: [tdd]}'), [held, workspace === keyed ? [] : ['review']]);
+    assert.deepEqual([await counted('{skills: [tdd], enabled: false}'), await counted('{skills: []}')], [none, none]);
+    assert.deepEqual(await counted(), workspace === keyed ? [held, []] : none);
   }
-  assert.deepEqual((await prepare({ workspace: keyed, overlay: overlay() })).payload.required_check_ids, held);
-  assert.deepEqual(await failure(async () => prepare({ overlay: overlay() })), refused);
 });
 
-test('the snapshot\'s reviewers: flags frozen from SF_REVIEW, the gate, SF_CLAUDE_REVIEW and the Task\'s review, as the classic engine decides them; the group and the allowed gap', async () => {
-  const settled = async (config: Config, review?: TaskReview, workspace = WORKSPACE): Promise<unknown[]> => {
-    const { payload } = await prepare({ config, ...(review !== undefined ? { review } : {}), workspace });
+test('the snapshot\'s reviewers: flags frozen from SF_REVIEW, the gate\'s step, SF_CLAUDE_REVIEW and the Task\'s review; with the review on the gate keeps its declared flag, also with the gate off by a setting; the group and the allowed gap', async () => {
+  const settled = async (config: Config, review?: TaskReview, workspace = WORKSPACE, overlay?: string): Promise<unknown[]> => {
+    const { payload } = await prepare({ config, ...(review !== undefined ? { review } : {}), workspace, ...(overlay !== undefined ? { overlay } : {}) });
     return [stepOf(payload.workflow, 'claude_review').enabled, stepOf(payload.workflow, 'codex_gate').enabled, payload.required_check_ids.filter((check) => typeof check !== 'string'), payload.floor_gaps];
   };
   const group = (...ids: string[]): { any_of: string[] }[] => [{ any_of: ids }];
   assert.deepEqual(await settled(BOTH, 'claude'), [true, true, group('claude_review', 'codex_gate'), []]);
   assert.deepEqual(await settled(BOTH, 'codex'), [false, true, group('codex_gate'), []]);
-  assert.deepEqual(await settled(configWith(true, GATE_OFF), 'codex'), [true, false, group('claude_review'), []]);
-  assert.deepEqual(await settled(configWith(true, CODEX_MISSING), 'codex'), [true, false, group('claude_review'), []]);
+  // The gate off by a setting: its step says what the files say, and the required checks leave it out.
+  assert.deepEqual(await settled(configWith(true, GATE_OFF), 'codex'), [true, true, group('claude_review'), []]);
+  assert.deepEqual(await settled(configWith(true, CODEX_MISSING), 'codex'), [true, true, group('claude_review'), []]);
+  // Its step off in the file, whatever the setting.
+  for (const gate of [GATE_ON, GATE_OFF]) {
+    assert.deepEqual(await settled(configWith(true, gate), undefined, WORKSPACE, extendingClassic('steps:', '  codex_gate: {enabled: false}')), [true, false, group('claude_review'), []]);
+  }
   // Without the Task's review key SF_CLAUDE_REVIEW decides: the environment's default is ticket,
   // a Config without it counts as always.
   assert.deepEqual(await settled(configWith(true, GATE_ON, 'ticket')), [false, true, group('codex_gate'), []]);
@@ -2282,11 +2326,11 @@ test('the snapshot\'s reviewers: flags frozen from SF_REVIEW, the gate, SF_CLAUD
   assert.deepEqual(await settled(configWith(false, GATE_ON), 'claude'), [false, false, [], ['review']]);
   // A last review is a review of its own: no gap.
   assert.deepEqual(await settled(configWith(false, GATE_OFF), undefined, { ...WORKSPACE, lastReviewSkill: '/skills/last' }), [false, false, group('last_review'), []]);
-  // The flags agree with the classic engine's decisions (claudeReviewDecision at Start, the gate on).
+  // Claude's flag agrees with the decision that Start records (claudeReviewDecision); the gate's is the declared one with the review on.
   const { claudeReviewDecision } = await import('../src/config.js');
   for (const [config, review] of [[BOTH, 'claude'], [BOTH, 'codex'], [configWith(true, GATE_OFF), 'codex'], [configWith(true, GATE_ON, 'ticket'), undefined], [configWith(false, GATE_ON), undefined]] as const) {
     const [claude, codex] = await settled(config, review);
-    assert.deepEqual([claude, codex], [config.review && claudeReviewDecision(config, review).claude_review, config.review && config.gate.on]);
+    assert.deepEqual([claude, codex], [config.review && claudeReviewDecision(config, review).claude_review, config.review]);
   }
   // The allowed gap needs the review alone missing: with the tests broken too both are refused, each
   // at the first layer that misses it.
@@ -2725,7 +2769,7 @@ test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (cla
   }
   const empty = 'schema_version: 1\nextends: mini\nlimits: {}\n';
   assert.deepEqual(failureSync(() => buildWorkflow('mini', opted, { workspace: 'demo', text: empty })).map((line) => line.replace(/^workflows\/demo\.yaml:\d+:\d+: /, '')), ['limits.calibrated_budget: Required field is missing.']);
-  // The same words at a workflow claim and a classic one.
+  // The same words at a claim and without one.
   for (const claim of [CLAIM, undefined]) {
     const lines = await failure(async () => prepareWorkflowSnapshot(WORKSPACE, await limitConfig({}), taskText(), undefined, await settings(limitsOverlay('')), claim));
     assert.deepEqual(lines.map((line) => line.replace(/^workflows\/demo\.yaml:\d+:\d+: /, '')), ['limits.calibrated_budget: Required field is missing.']);
@@ -2805,8 +2849,8 @@ test('a settings file\'s limits of the reviews: each alone and with the others, 
   }
 });
 
-// A workflow claim's skills, none selected.
-const CLAIM: SnapshotClaim = { members: async () => new Set(), workflow: true };
+// A claim's skills, none selected.
+const CLAIM: SnapshotClaim = { members: async () => new Set() };
 // The factory's Config with the limits a claim resolves as env sets them, the environment file's values merged in as sf serve does.
 async function limitConfig(env: Record<string, string>, file = ''): Promise<Config> {
   const path = join(await settings(), 'auth.env');
@@ -2833,7 +2877,7 @@ const workLimits = ({ workflow: { limits } }: WorkflowSnapshotV1): unknown[] => 
 const turnLimits = ({ workflow: { limits } }: WorkflowSnapshotV1): unknown[] => TURN_LIMITS.map((name) => limits[name]);
 const reviewLimits = ({ workflow: { limits } }: WorkflowSnapshotV1): unknown[] => REVIEW_LIMITS.map((name) => limits[name]);
 
-test('a workflow claim freezes each turn limit on its own: the overlay\'s, else an explicit setting (the environment file\'s and 0 too), else the template\'s; a classic claim resolves none', async () => {
+test('a workflow claim freezes each turn limit on its own: the overlay\'s, else an explicit setting (the environment file\'s and 0 too), else the template\'s; a snapshot prepared without a claim resolves none.', async () => {
   const smoke = { SF_MAX_TURNS: '40', SF_REVIEW_MAX_TURNS: '30' };
   for (const [what, env, file, overlay, expected] of [
     ['the smoke\'s settings, no overlay', smoke, '', undefined, [40, 1, 30]],
@@ -2852,7 +2896,7 @@ test('a workflow claim freezes each turn limit on its own: the overlay\'s, else 
   const { workflow: classic } = await loadWorkflow('demo', await settings());
   const { payload } = await claimed(await limitConfig(smoke));
   assert.deepEqual(payload.workflow.limits, { ...classic.limits, ...FACTORY_WORK, implementer_max_turns: 40, review_max_turns: 30 });
-  // A classic claim: the limits as merged, no key, the digest the settings do not touch.
+  // Without a claim: the limits as merged, no key, the digest the settings do not touch.
   const plain = await prepare({ config: await limitConfig(smoke) });
   assert.deepEqual([turnLimits(plain.payload), Object.hasOwn(plain.payload, 'resolved_limits'), plain.digest], [[150, 1, 60], false, (await prepare()).digest]);
 });
@@ -2880,7 +2924,7 @@ test('a workflow claim freezes each limit of the reviews on its own: the file\'s
   const other = { ...limits, gate_token_budget: budgetOf(70, 30) };
   assert.deepEqual(await budgetFrom({ SF_GATE_MAX_TOKENS: '9000' }, other), { field: 'gate_token_budget', value: budgetOf(9000), source: 'environment' });
   assert.deepEqual(await budgetFrom({}, other), { field: 'gate_token_budget', value: budgetOf(70, 30), source: 'template' });
-  // A classic claim: the template's as merged, the settings apart.
+  // Without a claim: the template's as merged, the settings apart.
   const plain = await prepare({ config: await limitConfig(set) });
   assert.deepEqual([reviewLimits(plain.payload), plain.digest], [[3, 5, budgetOf(5_000_000)], (await prepare()).digest]);
 });
@@ -2948,7 +2992,7 @@ test('a workflow claim freezes the quick fix sizes and the minutes of a hung com
   const { quickFixMaxLines: _lines, quickFixMaxFiles: _files, toolStallMin: _minutes, ...bare } = await limitConfig({});
   assert.deepEqual(workLimits((await claimed(bare as Config)).payload), [30, 2, 10]);
   assert.deepEqual(workLimits((await claimed({ ...bare, toolStallMin: 0 } as Config)).payload), [30, 2, 0]);
-  // A classic claim: none of them, the settings apart.
+  // Without a claim: none of them, the settings apart.
   const plain = await prepare({ config: await limitConfig(set) });
   assert.deepEqual([workLimits(plain.payload), plain.digest], [[undefined, undefined, undefined], (await prepare()).digest]);
 });

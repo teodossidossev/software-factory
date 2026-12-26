@@ -59,7 +59,7 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
       io.stderr(checked.refused);
       return 1;
     }
-    for (const warning of await workflowWarnings(checked.workspace, 'workflow', configRoot)) {
+    for (const warning of await workflowWarnings(checked.workspace, configRoot)) {
       io.stderr(`warning: ${warning}`);
     }
     io.stdout(workflowYaml(workflow));
@@ -84,7 +84,7 @@ async function claimRefusal(name: string, entry: WorkspaceEntry, configRoot: str
     name, readCheckout: entry.read_checkout, workCheckout: entry.read_checkout, ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
     ...(entry.e2e_command !== undefined ? { e2eCommand: entry.e2e_command } : {}), ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
   };
-  const snapshot = await prepareWorkflowSnapshot(workspace, loadConfig(), '', undefined, configRoot, { members: () => skillMembers(), workflow: true });
+  const snapshot = await prepareWorkflowSnapshot(workspace, loadConfig(), '', undefined, configRoot, { members: () => skillMembers() });
   return verifyClaimHooks(snapshot, configRoot).then(() => ({ workspace }), (error: unknown) => {
     if (error instanceof FactoryError) {
       return { refused: error.message };

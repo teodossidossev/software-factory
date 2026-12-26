@@ -40,15 +40,15 @@ test('taskWriteFiles: the Create and Modify bullets of the single top-level ## F
   assert.deepEqual(taskWriteFiles('# T\n~~~\n## Files\n- Modify `x.ts`.\n~~~\n## Files\n- Create `y.ts`.\n'), ['y.ts']);
 });
 
-test('the claim freezes a grant only for a workflow claim of the exact approved Task text: none for a classic, an unapproved or a stale approval', async () => {
+test('the claim freezes a grant only for the exact approved Task text: none for an absent or a stale approval', async () => {
   const body = '# T-1\n## Files\n- Modify `factory/workflows/classic.yaml`.\n- Create `src/new.ts`.\n';
   const approved = taskSha256(body);
   const history = (shas: string[]) => async (sha256: string): Promise<string | undefined> => (shas.includes(sha256) ? '2026-12-14T09:00:00.000Z' : undefined);
-  assert.deepEqual(await claimWriteGrant('workflow', body, history([approved])), { task_sha256: approved, paths: ['factory/workflows/classic.yaml', 'src/new.ts'] });
-  assert.equal(await claimWriteGrant('classic', body, history([approved])), undefined, 'classic');
-  assert.equal(await claimWriteGrant(undefined, body, history([approved])), undefined, 'a claim before the engine switch');
-  assert.equal(await claimWriteGrant('workflow', body, history([])), undefined, 'unapproved');
-  assert.equal(await claimWriteGrant('workflow', `${body}\nEdited after the approval.\n`, history([approved])), undefined, 'a stale approval of an earlier text');
+  assert.deepEqual(await claimWriteGrant(body, history([approved])), { task_sha256: approved, paths: ['factory/workflows/classic.yaml', 'src/new.ts'] });
+  assert.equal(await claimWriteGrant(body, history([])), undefined, 'unapproved');
+  assert.equal(await claimWriteGrant(`${body}\nEdited after the approval.\n`, history([approved])), undefined, 'a stale approval of an earlier text');
+  // A History that cannot be read is no missing approval.
+  await assert.rejects(claimWriteGrant(body, () => Promise.reject(new Error('unreadable'))), /unreadable/);
 });
 
 interface Fixture {

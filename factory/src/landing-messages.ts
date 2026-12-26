@@ -133,7 +133,7 @@ async function checkedMessages(name: string): Promise<WorkspaceMessage[]> {
     name, readCheckout: entry.read_checkout ?? '', workCheckout: entry.read_checkout ?? '', ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
     ...(entry.e2e_command !== undefined ? { e2eCommand: entry.e2e_command } : {}), ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
   };
-  const { loaded, settled, floorGaps } = await validateWorkflowLayers(workspace, loadConfig(), '', undefined, { configRoot, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers(), workflow: true });
+  const { loaded, settled, floorGaps } = await validateWorkflowLayers(workspace, loadConfig(), '', undefined, { configRoot, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers() });
   const last = settled.layers.at(-1)!;
   await verifyClaimHooks(workflowSnapshotBytes(last.workflow, settled.reports.at(-1)!, floorGaps, workspace), configRoot).catch((error: unknown) => {
     throw error instanceof FactoryError && error.code === 'invalid_content' ? new WorkflowError([last.cite(['bindings', 'hooks'], error.message)]) : error;

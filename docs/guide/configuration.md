@@ -693,10 +693,9 @@ steps:
   listed. A name that is not installed is refused when you save the file on the Workflow page, by
   `sf workflow validate`, and when a job starts. A skill of the factory's own lists that you have not
   installed is no mistake: the agent works without it, and the job's page names it as missing.
-- It works on both engines, and a Task can do it for itself alone: `overrides: fix:skills=tdd` in its
-  front matter. A Task may not set the last review's list, because only the files decide whether that
-  review runs: a Start with `last_review:skills` is refused (`workflow_routing_variant`), and on the
-  classic engine so is `last_review:enabled` when it differs from a file that has a list.
+- A Task can set such a list for itself alone: `overrides: fix:skills=tdd` in its front matter. A Start
+  with `last_review:skills` is refused (`workflow_routing_variant`). A Task may repeat
+  `last_review:enabled` from the workflow files, and a change to it is refused by the routing check.
 - A change applies to the jobs started after it; a running job keeps the lists it started with. The
   Workflow page shows each step's skills and who set them: the factory, the shared settings or this
   workspace.

@@ -541,7 +541,7 @@ test('ClaimBudgets: a claim over five measured runs of each provider freezes bot
     await gate(jobs, 'app', name, ago(5 * DAY), { input: n * 100, cached_input: 0, output: 10 });
     await land(jobs, 'app', name, ago(DAY));
   }
-  const bytes = await new ClaimBudgets(jobs).prepare('workflow', claimBytes(true), 'app', 3, NOW.toISOString());
+  const bytes = await new ClaimBudgets(jobs).prepare(claimBytes(true), 'app', 3, NOW.toISOString());
   const { workflow, budget_fuse: fuse } = parseSnapshot(bytes, 'workflow').payload;
   assert.deepEqual(fuse!.providers, {
     claude: { median: 3, warning: 6, stop: 9, reason: null, measured: 5 },
@@ -551,7 +551,7 @@ test('ClaimBudgets: a claim over five measured runs of each provider freezes bot
   assert.deepEqual(effectiveCaps(workflow.limits, fuse), { caps: { claude_usd: { cap: 4, source: 'absolute' }, codex_tokens: null }, warnings: { claude_usd: 6, codex_tokens: 620 } });
 });
 
-test('ClaimBudgets: an opted-in workflow claim freezes its cohort at its created_at, an unpointed one missing_points; a failed scan calibration_failed with one note, appended once; classic and opted-out claims keep their bytes and add no note', async () => {
+test('ClaimBudgets: an opted-in claim freezes its cohort at its created_at, an unpointed one missing_points; a failed scan calibration_failed with one note, appended once; an opted-out claim keeps its bytes and adds no note', async () => {
   const env = await newEnv('budget-claims');
   const jobs = new JobStore(env.state);
   for (const index of [1, 2, 3, 4, 5]) {
@@ -561,18 +561,16 @@ test('ClaimBudgets: an opted-in workflow claim freezes its cohort at its created
   const budgets = new ClaimBudgets(jobs);
   const at = NOW.toISOString();
   const fuseOf = (bytes: Buffer): FrozenBudgetFuse | undefined => parseSnapshot(bytes, 'workflow').payload.budget_fuse;
-  const pointed = fuseOf(await budgets.prepare('workflow', claimBytes(true), 'app', 3, at))!;
+  const pointed = fuseOf(await budgets.prepare(claimBytes(true), 'app', 3, at))!;
   assert.deepEqual([pointed.providers.claude, pointed.window_end, pointed.window_start], [{ median: 2, warning: 4, stop: 6, reason: null, measured: 5 }, at, new Date(NOW.getTime() - BUDGET_WINDOW_MS).toISOString()]);
   assert.deepEqual(effectiveCaps(parseSnapshot(claimBytes(true)).payload.workflow.limits, pointed).caps.claude_usd, { cap: 4, source: 'absolute' });
-  const unpointed = fuseOf(await budgets.prepare('workflow', claimBytes(true), 'app', undefined, at))!;
+  const unpointed = fuseOf(await budgets.prepare(claimBytes(true), 'app', undefined, at))!;
   assert.deepEqual([unpointed.coverage, unpointed.providers.claude, calibrationOff(unpointed)], [null, { median: null, warning: null, stop: null, reason: 'missing_points', measured: 0 }, false]);
-  // Classic and opted out: the bytes as prepared.
-  for (const [engine, calibrated] of [['classic', true], ['workflow', false]] as const) {
-    assert.deepEqual(await budgets.prepare(engine, claimBytes(calibrated), 'app', 3, at), claimBytes(calibrated));
-  }
+  // Opted out: the bytes as prepared.
+  assert.deepEqual(await budgets.prepare(claimBytes(false), 'app', 3, at), claimBytes(false));
   // A scan that fails: calibration_failed, the claim goes on.
   const failing = new ClaimBudgets(Object.assign(Object.create(jobs) as JobStore, { listAll: async () => { throw new Error('scan failed'); } }));
-  const failed = fuseOf(await failing.prepare('workflow', claimBytes(true), 'app', 3, at))!;
+  const failed = fuseOf(await failing.prepare(claimBytes(true), 'app', 3, at))!;
   assert.deepEqual([failed.providers.codex.reason, failed.coverage, calibrationOff(failed)], ['calibration_failed', null, true]);
   // Its note once, whatever the replays; none for the others.
   const run = { workspace: 'app', ticket: 'J-9', created_at: at };

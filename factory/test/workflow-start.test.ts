@@ -114,7 +114,7 @@ async function putTask(world: World, ticket: string, ...lines: string[]): Promis
 }
 
 // A claim's snapshot, prepared apart from the claim: the lists of the template need no installed skill.
-const CLAIM: SnapshotClaim = { members: async () => new Set(), workflow: true };
+const CLAIM: SnapshotClaim = { members: async () => new Set() };
 const snapshotPath = (world: World, ticket: string): string => join(world.jobs.dir('app', ticket), 'workflow.snapshot.json');
 const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
 const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -805,7 +805,7 @@ test('skills: a claim by hand and a queued one record the steps\' lists, an empt
       await w.execution.start('app', ticket, { queued });
       const { bytes, payload } = await readSnapshot(w, ticket);
       assert.equal(Object.hasOwn(payload, 'skill_pins'), false, ticket);
-      assert.deepEqual(bytes, await prepareWorkflowSnapshot(workspace, w.config, content, undefined, w.env.config, { members: async () => new Set(['tdd', 'implement', 'grilling']), workflow: true }), ticket);
+      assert.deepEqual(bytes, await prepareWorkflowSnapshot(workspace, w.config, content, undefined, w.env.config, { members: async () => new Set(['tdd', 'implement', 'grilling']) }), ticket);
       const { steps: recorded, versions } = await recordedSkills(w, ticket);
       assert.deepEqual(recorded, expected, ticket);
       assert.ok(['tdd', 'implement', 'grilling'].every((skill) => versions.includes(skill)), versions.join(', '));

@@ -83,8 +83,6 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     task_changed: 409, check_running: 409, restart_refused: 409,
     // A new claim without the plan approval its workspace requires.
     plan_approval_required: 409,
-    // A design claim on the classic engine.
-    design_needs_workflow: 409,
     // A Jira plan's managed data altered, or a Refresh of a Task without a saved Jira source.
     jira_plan_conflict: 409, jira_plan_missing: 409,
     checkout_busy: 409, handover_refused: 409, handover_mismatch: 409, checkout_changing: 409, checkout_moved: 409,

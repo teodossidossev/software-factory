@@ -11,7 +11,6 @@ import type { Workspace } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import type { EffectiveWorkflow } from './workflow.js';
 
-export type WorkspaceEngine = 'classic' | 'workflow';
 // The factory's own workspace.
 export const FACTORY_WORKSPACE = 'software-factory';
 
@@ -25,37 +24,27 @@ export function screenshotsApply(workspace: Pick<Workspace, 'name' | 'product'>)
 export const ENGINE_STATUS: Readonly<Record<string, number>> = { registry_invalid: 409, workflow_routing_variant: 409 };
 
 // The steps of a flow, groups opened.
-type FlowNode = { id: string; executor?: string; enabled?: boolean; skills?: string[]; children?: FlowNode[] };
+type FlowNode = { id: string; executor?: string; enabled?: boolean; children?: FlowNode[] };
 const stepsOf = (node: FlowNode): FlowNode[] => (node.children === undefined ? [node] : node.children.flatMap(stepsOf));
 
 // Whether a Task's override could decide whether the last review runs.
 export const decidesLastReview = ({ step, field }: TaskOverride): boolean => step === 'last_review' && (field === 'skills' || field === 'enabled');
+const setsLastReviewSkills = ({ step, field }: TaskOverride): boolean => step === 'last_review' && field === 'skills';
 
 // The claim's rules on what a Task may change of the files' workflow (files: without the Task):
-// checkLastReview on either engine, then checkRouting on a workflow claim. The claim's snapshot asks it
-// of the files it has read and validated (src/workflow-snapshot.ts's validateClaim), so no snapshot
-// holds a Task's choice that its own files refuse.
-export function checkTaskOverrides(engine: WorkspaceEngine, task: TaskWorkflow, files: EffectiveWorkflow): void {
-  checkLastReview(engine, task, files);
-  if (engine === 'workflow') {
-    checkRouting(task, files);
-  }
+// checkLastReview, then checkRouting. The claim's snapshot asks it of the files it has read and
+// validated (src/workflow-snapshot.ts's validateClaim), so no snapshot holds a Task's choice that its
+// own files refuse.
+export function checkTaskOverrides(task: TaskWorkflow, files: EffectiveWorkflow): void {
+  checkLastReview(task);
+  checkRouting(task, files);
 }
 
-// Only the workflow files decide whether the last review runs: refused (workflow_routing_variant) are
-// the Task's skills for it, whatever their value, and on a classic claim its enabled where the files
-// give the step a list and another enabled (absent: true), since the classic engine reads no enabled
-// without one (src/skills.ts's stepLists). On a workflow claim enabled is checkRouting's to judge.
-function checkLastReview(engine: WorkspaceEngine, { overrides }: TaskWorkflow, files: EffectiveWorkflow): void {
-  const step = stepsOf(files.flow as FlowNode).find(({ id }) => id === 'last_review');
-  const own = overrides.filter(decidesLastReview);
-  const enabled = own.find(({ field }) => field === 'enabled')?.value;
-  const refused = [
-    ...(own.some(({ field }) => field === 'skills') ? ['last_review:skills'] : []),
-    ...(engine === 'classic' && step?.skills !== undefined && enabled !== undefined && enabled !== (step.enabled !== false) ? ['last_review:enabled'] : []),
-  ];
-  if (refused.length > 0) {
-    throw new FactoryError('workflow_routing_variant', `Only the workflow files decide whether the last review runs; remove ${refused.join(', ')} from the Task's overrides.`);
+// Only the workflow files decide whether the last review runs: the Task's skills for it are refused
+// (workflow_routing_variant), whatever their value. Its enabled is checkRouting's to judge.
+function checkLastReview(task: TaskWorkflow): void {
+  if (task.overrides.some(setsLastReviewSkills)) {
+    throw new FactoryError('workflow_routing_variant', 'Only the workflow files decide whether the last review runs; remove last_review:skills from the Task\'s overrides.');
   }
 }
 
@@ -79,12 +68,12 @@ export async function checkRoutingNow(workspace: string, content: string, config
   const [task, defaults] = await read().catch((error: unknown) => {
     throw error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error;
   });
-  if (!task.overrides.some((override) => decidesLastReview(override) && override.field === 'skills')) {
+  if (!task.overrides.some(setsLastReviewSkills)) {
     checkRouting(task, defaults);
   }
 }
 
-// A workflow claim runs the workspace's routing: a Task whose workflow names another template, or
+// A claim runs the workspace's routing: a Task whose workflow names another template, or
 // whose overrides change a step's executor or turn an optional step on or off against the
 // workspace's defaults (the files' workflow, without the Task), is refused (workflow_routing_variant).
 // Model, effort and skills overrides are allowed: a step's skills never change the routing, but the

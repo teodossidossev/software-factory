@@ -38,6 +38,7 @@ import { workflowPlaces } from '../src/workflow-edit.js';
 import { act, fakeActions, fetchRaw } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 import { newEnv, newRepo, skillsSourceDir } from './support/harness.js';
+import { pushedJob } from './support/merged.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 const CLASSIC = new URL('../../workflows/classic.yaml', import.meta.url);
@@ -5711,7 +5712,15 @@ test('after the job: the stages and the workspace\'s messages in the answer, wit
   await withSite(async (site) => {
     await site.put(undefined, TELLS);
     await environment(team, 'SF_BOSS_SECRET=http://boss.sentinel-host.example/T0SENTINEL', 'SF_OTHER_SECRET=https://sentinel-host.example/other');
+    // An archived run of app whose message to the team went out, and whose other one is not in the file.
+    const run = { ...pushedJob('APP-12', 'APP-12-x', 'a'.repeat(40)), created_at: '2026-11-04T10:00:00.000Z' };
+    const kept = join(site.config.stateDir, 'jobs', 'app', 'APP-12.20261104T130000Z');
+    await mkdir(kept, { recursive: true });
+    await writeFile(join(kept, 'job.json'), JSON.stringify(run));
+    const result = { attempts: 1, attempted_at: '2026-11-04T12:20:00.000Z', status: 'sent', reason: null };
+    await writeFile(join(kept, 'landing-messages.json'), JSON.stringify({ version: 1, created_at: run.created_at, messages: ['tell_team', 'tell_all'].map((step) => ({ step, to: 'SF_TEAM_SECRET', text: 'APP-12 is merged', ...result })) }));
     const { body, payload } = await whole(site);
+    assert.deepEqual(payload.last_messages, { tell_boss: [], tell_team: [{ ticket: 'APP-12', run: run.created_at, step: 'tell_team', next_at: null, ...result }] });
     const landing = payload.selection.landing as NonNullable<Ok['landing']>;
     assert.deepEqual([landing.note, landing.stages.map(({ id }) => id)], ['after the job, the change waits for its merge', ['merge_check', 'merge', 'archive']]);
     const values = { ticket: 'APP-12', title: 'Greet the whole world', link: 'https://git.example/app/12' };
@@ -5729,10 +5738,15 @@ test('after the job: the stages and the workspace\'s messages in the answer, wit
     assert.deepEqual(afterJob(page), [['merge_check', undefined], ['merge', undefined], ['tell_boss', 'no address'], ['tell_team', undefined], ['archive', undefined]]);
     assert.ok(panel(page).includes('auth.env has no https address under SF_BOSS_SECRET.'), panel(page));
     select(page, 'tell_team');
-    assert.ok(panel(page).includes('a line of auth.envThe address is set.'), panel(page));
+    assert.ok(panel(page).includes('a line of auth.envThe address is set.Last messagesAPP-12 · sent '), panel(page));
+    // Its link leads to the run that the archived run's own read opens.
+    const [link] = root(page).querySelectorAll('.wf-inspector a').filter((node) => node.textContent === 'APP-12');
+    assert.equal(link!.href, `#archive/app/APP-12/${encodeURIComponent(run.created_at)}/mr`);
+    const opened = JSON.parse((await fetchRaw(new URL(`api/jobs/app/APP-12/archived-mr?run=${encodeURIComponent(run.created_at)}`, site.dashboard.url))).body);
+    assert.deepEqual([opened.ticket, opened.created_at, opened.messages.map(({ step, status }: { step: string; status: string }) => [step, status])], ['APP-12', run.created_at, [['tell_team', 'sent'], ['tell_all', 'sent']]]);
     const pages = [root(page).textContent];
 
-    // A message that is not saved: its row and its details, and not a word on its address.
+    // A message that is not saved: its row and its details, and not a word on its address or on results.
     await openYaml(form);
     const draft = `${TELLS}${message('tell_ops', 'SF_OTHER_SECRET', 'Merged: {title}')}`;
     await writeChecked(form, draft);
@@ -5761,16 +5775,16 @@ test('after the job: the stages and the workspace\'s messages in the answer, wit
     await site.put(undefined, `${HEAD}insert_after:\n${TELL_TEAM}${message('tell_all', 'SF_TEAM_SECRET', 'Merged.')}`);
     assert.deepEqual((await whole(site)).payload.addresses, { SF_TEAM_SECRET: true });
 
-    // Without a message, for all workspaces and for a file that is not valid there is no such field.
+    // Without a message, for all workspaces and for a file that is not valid there are no such fields.
     const without = async (workspace: string): Promise<unknown[]> => {
-      const { payload: { addresses, selection } } = await whole(site, workspace);
-      return [addresses, selection.state, selection.landing?.messages];
+      const { payload: { addresses, last_messages: last, selection } } = await whole(site, workspace);
+      return [addresses, last, selection.state, selection.landing?.messages];
     };
-    assert.deepEqual(await without('_shared'), [undefined, 'ok', []]);
+    assert.deepEqual(await without('_shared'), [undefined, undefined, 'ok', []]);
     await site.put(undefined, `${TELLS}nope: 1\n`);
-    assert.deepEqual(await without('app'), [undefined, 'invalid', undefined]);
+    assert.deepEqual(await without('app'), [undefined, undefined, 'invalid', undefined]);
     await site.put(undefined, HEAD);
-    assert.deepEqual(await without('app'), [undefined, 'ok', []]);
+    assert.deepEqual(await without('app'), [undefined, undefined, 'ok', []]);
     // For all workspaces the factory may merge, and what it goes by is each one's own.
     const all = (await whole(site, '_shared')).payload.selection as Ok;
     assert.deepEqual([factoryMerges(all), all.settings.find(({ name }) => name === 'auto_land')], [true, { name: 'auto_land', value: null, source: 'workspaces.json' }]);

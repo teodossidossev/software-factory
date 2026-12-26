@@ -24,13 +24,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
+import type { MessageHistoryItem } from '../src/dashboard-messages.js';
 import { projectWorkflowView, readWorkflowView, type WorkflowViewPayload } from '../src/dashboard-workflow.js';
+import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { changeWorkflowText, workflowPlaces, type WorkflowValue } from '../src/workflow-edit.js';
 import { openWorkflowOverlay, previewWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 import { newEnv, newRepo } from './support/harness.js';
+import { pushedJob } from './support/merged.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 
@@ -3600,6 +3603,80 @@ test('workflow after the job: a message\'s details: what it sends with a sample,
   assert.deepEqual([saysAll(beside).slice(-5), links(beside)], [said('tell_team', 'SF_TEAM_SECRET'), ['workflows/app.yaml → #workflow?ws=app&view=yaml&step=tell_team']]);
 });
 
+// A last result of tell_team, tried at that hour of a day of November 2026 in the browser's zone.
+const tried = (ticket: string, day: number, hour: number, extra: Partial<MessageHistoryItem> = {}): MessageHistoryItem => ({
+  ticket, run: `2026-11-0${day}T06:00:00.000Z`, step: 'tell_team', status: 'sent', attempts: 1, attempted_at: new Date(2026, 10, day, hour, 20).toISOString(), next_at: null, reason: null, ...extra,
+});
+// The page's clock: twenty minutes to one on the 5th.
+class Noon extends Date {
+  constructor(...given: unknown[]) {
+    super(...(given.length === 0 ? [2026, 10, 5, 12, 40] : given) as [number, number]);
+  }
+}
+const lastOf = (page: Page): string[] | undefined => partOf(page, 'Last messages')?.children.slice(1).map((node) => node.textContent);
+const NONE_YET = 'None yet: a result shows here after the next merge.';
+
+test('workflow after the job: a message\'s last results stand between where it goes and what happens when it fails, in the answer\'s order, each with the link to its run; the same beside the YAML; none yet is said, and of a message that the read did not have nothing', async () => {
+  const selection = await withFile(MESSAGES);
+  const results = [
+    tried('APP-12', 5, 12), tried('APP-11', 5, 9, { status: 'pending', next_at: new Date(2026, 10, 5, 12, 45).toISOString(), attempts: 2, reason: 'No answer within ten seconds.' }),
+    tried('APP/9 b', 4, 8, { status: 'failed', attempts: 3, reason: '<b>404</b>' }),
+  ];
+  const lines = ['APP-12 · sent today at 12:20', 'APP-11 · not sent yet: No answer within ten seconds. Next try at 12:45', 'APP/9 b · not sent: <b>404</b>. It was tried three times'];
+  const page = await openPage('#workflow/tell_team', { Date: Noon });
+  reads(page).at(-1)!.respond(200, { ...editable(selection), form: OWN, addresses: ADDRESSES, last_messages: { tell_team: results, tell_boss: [] } });
+  await page.flush();
+  assert.deepEqual(saysAll(page).slice(2), [['Sent to', 'the address in SF_TEAM_SECRET, a line of auth.env', 'The address is set.'], ['Last messages', ...lines], TRIED, 'Added in workflows/app.yaml']);
+  const links = partOf(page, 'Last messages')!.querySelectorAll('a');
+  const runOf = ({ run }: MessageHistoryItem): string => new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'medium' }).format(new Date(run));
+  assert.deepEqual(links.map((link) => [link.textContent, link.href, link.getAttribute('aria-label')]), [
+    ['APP-12', `#archive/app/APP-12/${encodeURIComponent(results[0]!.run)}/mr`, `APP-12, run started ${runOf(results[0]!)}`],
+    ['APP-11', `#archive/app/APP-11/${encodeURIComponent(results[1]!.run)}/mr`, `APP-11, run started ${runOf(results[1]!)}`],
+    ['APP/9 b', `#archive/app/APP%2F9%20b/${encodeURIComponent(results[2]!.run)}/mr`, `APP/9 b, run started ${runOf(results[2]!)}`],
+  ]);
+  stepButton(page, 'tell_boss').click();
+  assert.deepEqual(lastOf(page), [NONE_YET]);
+
+  // The YAML view beside a message; a message that only the unsaved text has is not in the read.
+  await pickView(page, 'yaml');
+  const more = `${STARTER}${[...MESSAGES, ...sends('tell_all', 'SF_TEAM_SECRET', 'Merged.')].join('\n')}\n`;
+  overlayReads(page).at(-1)!.respond(200, fileOf(more, await withFile([...MESSAGES, ...sends('tell_all', 'SF_TEAM_SECRET', 'Merged.')])));
+  await page.flush();
+  const besides = ['tell_boss', 'tell_team', 'tell_all'].map((id) => {
+    const at = more.indexOf(`id: ${id}`);
+    source(page).setSelectionRange(at, at);
+    source(page).dispatch('click');
+    return [detailsTitle(page), ...saysAll(page).slice(-4)];
+  });
+  const team = ['Sent to', 'the address in SF_TEAM_SECRET, a line of auth.env', 'The address is set.'];
+  assert.deepEqual(besides.map((said) => said.slice(0, -2)), [
+    ['Tell boss', ['Sent to', 'the address in SF_BOSS_SECRET, a line of auth.env', NO_BOSS], ['Last messages', NONE_YET]], ['Tell team', team, ['Last messages', ...lines]],
+    ['Tell all', ['Text', 'Merged.', 'It knows {ticket}, {title} and {link}.', 'Like this:', 'Merged.'], team],
+  ]);
+  assert.deepEqual(besides.map((said) => said.at(-2)), [TRIED, TRIED, TRIED]);
+
+  // An answer without the results, as when the archived jobs could not be listed: not "None yet".
+  assert.equal(lastOf(await openSteps(selection, { addresses: ADDRESSES }, '#workflow/tell_team')), undefined);
+  assert.equal(lastOf(await openSteps(selection, { addresses: ADDRESSES, last_messages: { tell_boss: [] } }, '#workflow/tell_team')), undefined);
+});
+
+test('workflow after the job: another workspace shows the last results of its own messages, and one whose answer has none does not keep the ones before', async () => {
+  const selection = await withFile(MESSAGES);
+  const page = await openPage('#workflow', { Date: Noon });
+  const answer = async (workspace: string, given: Record<string, unknown>): Promise<string[] | undefined> => {
+    reads(page).at(-1)!.respond(200, { ...editable({ ...selection, workspace }), addresses: ADDRESSES, ...given });
+    await page.flush();
+    stepButton(page, 'tell_team').click();
+    return lastOf(page);
+  };
+  assert.deepEqual(await answer('app', { last_messages: { tell_team: [tried('APP-12', 5, 12)], tell_boss: [] } }), ['APP-12 · sent today at 12:20']);
+  await pickEntry(page, 'web');
+  assert.deepEqual(await answer('web', { last_messages: { tell_team: [tried('WEB-3', 4, 9)], tell_boss: [] } }), ['WEB-3 · sent 2026-11-04 at 09:20']);
+  assert.equal(partOf(page, 'Last messages')!.querySelector('a')!.href, `#archive/web/WEB-3/${encodeURIComponent('2026-11-04T06:00:00.000Z')}/mr`);
+  await pickEntry(page, 'app');
+  assert.equal(await answer('app', {}), undefined);
+});
+
 test('workflow after the job: a step of the user\'s own gets no ID that a message or a stage after the job has', async () => {
   const messages = await withFile(['insert_after:', ...sends('look', 'SF_TEAM_SECRET', 'Merged.')]);
   const plain = await withFile();
@@ -3619,6 +3696,8 @@ test('workflow after the job: a step of the user\'s own gets no ID that a messag
 // The settings folder that a comparison is read from: the page's requests in it, each answered once, by
 // the factory's own functions over the files as they are then.
 interface World {
+  // The job store whose archived runs the reads look at.
+  jobs: JobStore;
   // Writes the file of a workspace or of all ("_shared"); null: none.
   put(name: string, text: string | null): Promise<void>;
   text(name: string): Promise<string | null>;
@@ -3644,6 +3723,7 @@ async function withWorld(files: Record<string, string>, work: (world: World) => 
   const pathOf = (name: string): string => join(configRoot, 'workflows', `${name}.yaml`);
   const put = async (name: string, text: string | null): Promise<void> => (text === null ? rm(pathOf(name), { force: true }) : writeFile(pathOf(name), text));
   const service = { configRoot, config: loadConfig({ HOME: env.home, SF_STATE_DIR: env.state }) };
+  const jobs = new JobStore(env.state);
   const answered = new WeakSet<FetchRequest>();
   const open = (page: Page): FetchRequest[] => page.requests.filter((request) => /^api\/(workflows|workspaces\/)/.test(request.path) && !answered.has(request));
   const partsOf = ({ method, path }: FetchRequest): { kind: string; name: string } => {
@@ -3655,15 +3735,15 @@ async function withWorld(files: Record<string, string>, work: (world: World) => 
     const { kind, name } = partsOf(request);
     const sent = JSON.parse(request.body ?? '{}') as { content: string; sha256: string | null; change?: { at: string; value: WorkflowValue | null } };
     switch (kind) {
-      case 'GET': return readWorkflowView(name === '' ? undefined : name, configRoot, edits, service.config);
+      case 'GET': return readWorkflowView(name === '' ? undefined : name, configRoot, edits, service.config, jobs);
       case 'file': return openWorkflowOverlay(name, service);
       case 'check': return { ok: true, result: await previewWorkflowOverlay(name, sent.content, service, sent) };
       default: return { ok: true, result: await saveWorkflowOverlay(name, sent.content, sent.sha256, service) };
     }
   };
   const world: World = {
-    put, text: (name) => readFile(pathOf(name), 'utf8').catch(() => null),
-    view: async (name) => (await readWorkflowView(name, configRoot, edits, service.config))!,
+    jobs, put, text: (name) => readFile(pathOf(name), 'utf8').catch(() => null),
+    view: async (name) => (await readWorkflowView(name, configRoot, edits, service.config, jobs))!,
     waiting: (page) => open(page).map((request) => Object.values(partsOf(request)).join(' ').trim()),
     take: (page) => {
       const request = open(page)[0];
@@ -4525,6 +4605,36 @@ test('workflow comparison: the part after the job has no row, with messages in o
     }
     await rm(folder, { recursive: true, force: true });
   }
+});
+
+test('workflow comparison: a cell of another column chosen and then one of the first again, Steps show each workspace\'s own last messages, without a new read; the table says nothing of them', async () => {
+  const tells = `${STARTER}insert_after:\n${sends('tell_team', 'SF_TEAM_SECRET', '{ticket} is merged.').join('\n')}\n`;
+  await withWorld({ app: tells, web: tells }, async (world) => {
+    for (const [workspace, ticket] of [['app', 'APP-12'], ['web', 'WEB-3']] as const) {
+      const job = { ...pushedJob(ticket, `${ticket}-x`, 'a'.repeat(40)), workspace };
+      const dir = join(world.jobs.root, workspace, `${ticket}.20261105T120000Z`);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'job.json'), JSON.stringify(job));
+      const { ticket: _ticket, run, next_at: _next, ...message } = tried(ticket, 5, 12);
+      await writeFile(join(dir, 'landing-messages.json'), JSON.stringify({ version: 1, created_at: job.created_at, messages: [{ ...message, to: 'SF_TEAM_SECRET', text: `${ticket} is merged.` }] }));
+      assert.notEqual(run, job.created_at);
+    }
+    const page = await openCompare(world, COMPARE, { Date: Noon });
+    assert.doesNotMatch(root(page).textContent, /Last messages|sent today/);
+    const historyAfter = async (...cells: string[]): Promise<unknown[]> => {
+      await pickView(page, 'compare');
+      await world.settle(page);
+      for (const workspace of cells) {
+        await press(page, `cell:${workspace}:${EFFORT}`);
+      }
+      await pickView(page, 'steps');
+      stepButton(page, 'tell_team').click();
+      return [world.waiting(page), selected(page), lastOf(page)];
+    };
+    assert.deepEqual(await historyAfter('web', 'app'), [[], 'app', ['APP-12 · sent today at 12:20']]);
+    assert.deepEqual(await historyAfter('app', 'web'), [[], 'web', ['WEB-3 · sent today at 12:20']]);
+    assert.deepEqual(await historyAfter('web', '_shared', 'app'), [[], 'app', ['APP-12 · sent today at 12:20']]);
+  });
 });
 
 test('workflow comparison: somebody who cannot edit sees the values and opens them, without a control', async () => {

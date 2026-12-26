@@ -22,7 +22,7 @@
 // here: WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
 import { at, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
-import { workflowFile, workflowView } from './dashboard-fixture-workflow.js';
+import { lastMessages, messageRuns, sentMessage, workflowFile, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS } from './rules.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
@@ -48,7 +48,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
 // shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's step that reads
 // a plan, Implement's effort and who checks a plan with the link to that step, each with its controls, that effort for all workspaces
-// with the ones it reaches, when the Codex gate runs in full, a message after the merge, the workspace's file with Implement beside it, that effort in the columns of all three, both Goals weeks (on a
+// with the ones it reaches, when the Codex gate runs in full, a message after the merge with its last results, the workspace's file with Implement beside it, that effort in the columns of all three, both Goals weeks (on a
 // Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
 // worklog's list read after the digest), the Stats tiles,
@@ -56,7 +56,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
 // last review's comments and its design rationales, its MR title and added line, the stopped job's stop card, the e2e job's
 // strip with its whole Cypress note, and the landing rails of the factory's own job and of its
-// archived run.
+// archived run, there with the message that went out.
 const J = `#${WS}/SF-1`;
 const S5 = `#${WS}/SF-5`;
 const S6 = `#${WS}/SF-6`;
@@ -77,8 +77,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow/_shared:implement', { selector: '.wf-inspector [data-wf="row:steps.implement.effort"] > p:last-child', text: 'Changes 1 of 2 workspaces' }],
   // The Codex gate's rows with the workspace's list of paths, up to its last one.
   ['#workflow/codex_gate', { selector: '.wf-inspector .wf-dl dd', text: '**/*.proto · set for this workspace' }],
-  // A message's text and its sample beside the rail with the rows of both messages.
-  ['#workflow/tell_team', { selector: '#workflow:has([data-wfrow="tell_boss"]):has([data-wfrow="tell_team"]) .wf-inspector .wl-text', text: ' is merged: ', min: 2 }],
+  // A message's last results, under its text and its sample, beside the rail with the rows of both messages.
+  ['#workflow/tell_team', { selector: '#workflow:has([data-wfrow="tell_boss"]):has([data-wfrow="tell_team"]) .wf-inspector:has(.wl-text ~ .wl-text) p:has(> a[href^="#archive/"])', text: 'sent', min: 2 }],
   // The file's text up to its last line, once the step at the cursor stands beside it: Implement, the first the file names.
   ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '50' }],
   ['#workflow?view=compare', { selector: `.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:${WS}:"]) [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'max' }],
@@ -109,9 +109,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
   // The factory's landing of its own job: the rail at the rebase; the archived earlier run's rail
-  // through the updated install.
+  // through the updated install, and its message with the closed fold of its text.
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
-  [ARCHIVED_PAGE, { selector: '#landingRail', text: 'updated' }],
+  [ARCHIVED_PAGE, { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' }],
   // The managed preview's card on the Merge request screen of four handed-over jobs: ready on this
   // machine (its link), ready seen from another device, starting and unavailable.
   [`#${WS}/SF-11/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],
@@ -146,7 +146,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
   'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES],
-  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'routing.ts': SHARED,
+  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   // The commit a push approves: beside the ready job's pushes on its Merge request screen, and in its confirmation.
   'push-approval.ts': [J, `${J}/mr`],
 };
@@ -421,8 +421,11 @@ const LANDING_BODY = '## What\n\n`sf serve` lands the ready jobs of the `softwar
 const ARCHIVED_MR: ArchivedMrView = {
   workspace: FACTORY_WORKSPACE, ticket: LANDING.ticket, created_at: ARCHIVED_RUN, branch: LANDING.branch, base: 'main', notes: '', text: `${LANDING_TITLE}\n\n${LANDING_BODY}\n`,
   mr: { host: 'github', number: 405, url: 'https://example.invalid/software-factory/pull/405', state: 'merged', merge_commit: BASE, merged_at: at('11:00', '2026-12-09') },
-  delivery: ARCHIVED_DELIVERY,
+  delivery: ARCHIVED_DELIVERY, messages: [sentMessage(LANDING.ticket, 'The factory lands its own ready jobs', 'https://example.invalid/software-factory/pull/405', at('11:01', '2026-12-09'))],
 };
+// The archived runs that the last results of the workflow's message lead to, and every archived run with a reply.
+const MESSAGE_RUNS = messageRuns(WS, ARCHIVED_MR);
+const ARCHIVED_RUNS = [ARCHIVED_MR, ...MESSAGE_RUNS];
 // The Board's landed Tasks: the archived run of the landing job's ticket.
 const LANDINGS: LandingRow[] = [{ workspace: FACTORY_WORKSPACE, ticket: LANDING.ticket, title: 'The factory lands its own ready jobs', created_at: ARCHIVED_RUN, merged_at: at('11:00', '2026-12-09'), landing: null, archived_run: true }];
 
@@ -748,8 +751,8 @@ export function fixtureReply(path: string, query: URLSearchParams): FixtureReply
 
 // The JSON value of a reply (fixtureReply), or undefined for a path the page does not read.
 function jsonReply(path: string, query: URLSearchParams): unknown {
-  if (path === `/api/jobs/${FACTORY_WORKSPACE}/${LANDING.ticket}/archived-mr`) {
-    return query.get('run') === ARCHIVED_RUN ? ARCHIVED_MR : undefined;
+  if (path.endsWith('/archived-mr')) {
+    return ARCHIVED_RUNS.find(({ workspace, ticket, created_at }) => path === `/api/jobs/${workspace}/${ticket}/archived-mr` && created_at === query.get('run'));
   }
   const job = /^\/api\/jobs\/([^/]+)\/([^/]+)(?:\/(stream|changes|file|mr-view))?$/u.exec(path);
   if (job !== null) {
@@ -773,7 +776,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/coordinator': () => COORDINATOR,
     '/api/goals': () => GOALS,
     '/api/stats': () => STATS,
-    '/api/workflows': () => workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE]),
+    '/api/workflows': () => workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE], lastMessages(MESSAGE_RUNS)),
     '/api/digests': () => DIGESTS,
     [`/api/digests/${DIGEST.id}`]: () => DIGEST,
     '/api/workspaces': () => WORKSPACES,

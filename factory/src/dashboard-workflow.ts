@@ -22,7 +22,8 @@
 // repository code that reads them and what it records with the code that writes it, for the
 // stage's detail, and a loop's cap with the workspace's value of it, never another setting's value. So do
 // the stages after the job, with the workspace's messages after the merge: of a message's address goes the
-// name of its line in the environment file, and beside the selection whether an address is there now.
+// name of its line in the environment file, and beside the selection whether an address is there now and
+// the message's last results (src/dashboard-messages.ts).
 //
 // The flow goes out flat: every node in depth-first child order (the flow's own group first), each
 // with its parent's ID, and a condition as words, so the page's types (web/types.d.ts) stay
@@ -30,11 +31,13 @@
 // it cannot run (withoutCapture).
 import { stringify } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting } from './config.js';
+import { lastMessagesOf, type MessageHistoryItem } from './dashboard-messages.js';
 import { choicesOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
 import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
 import { landingOf, planningOf } from './dashboard-workflow-planning.js';
 import { jobReviewsOf, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
 import { definition, stepLines } from './dashboard-workflow-yaml.js';
+import type { JobStore } from './jobs.js';
 import { messageAddress } from './landing-message-parts.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { shownChatGptList, type SkillList } from './planning-skills.js';
@@ -305,8 +308,11 @@ export type WorkflowViewSelection =
 // or no value); src/dashboard-reads.ts adds it to a valid selection. form: what the page's controls
 // offer, with a valid selection only. addresses: whether the environment file has an https address under
 // each name that a message of the selection gives in to, never the address; absent without a message.
+// last_messages: the last results of each of these messages by its ID, [] for one without any
+// (src/dashboard-messages.ts lastMessagesOf); absent without a message and where the archived jobs could
+// not be listed.
 export type WorkflowViewPayload = {
-  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean; form?: WorkflowViewForm; addresses?: Record<string, boolean>;
+  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean; form?: WorkflowViewForm; addresses?: Record<string, boolean>; last_messages?: Record<string, MessageHistoryItem[]>;
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 };
 
@@ -705,11 +711,22 @@ export async function selection(workspace: string, configRoot: string, entry: Wo
   return projectWorkflowView(workspace, loaded, entry, config, entry && await shownChatGptList(configRoot));
 }
 
-// Whether the environment file has an address now under each name that the selection's messages give, as
-// the sender looks for it (messageAddress); nothing without a message.
-async function addressesOf(view: WorkflowViewSelection): Promise<Pick<WorkflowViewPayload, 'addresses'>> {
-  const names = [...new Set((view.state === 'ok' ? view.landing?.messages ?? [] : []).map(({ to }) => to))];
-  return names.length === 0 ? {} : { addresses: Object.fromEntries(await Promise.all(names.map(async (name) => [name, await messageAddress(name) !== undefined] as const))) };
+// Of the selection's messages: whether the environment file has an address now under each name that they
+// give, as the sender looks for it (messageAddress), and, with the job store, the last results of each
+// (lastMessagesOf); nothing without a message. Where the archived jobs could not be listed the answer goes
+// without the results, so that the page does not say there are none, and the log says why.
+async function messageFacts(view: WorkflowViewSelection, jobs: JobStore | undefined): Promise<Pick<WorkflowViewPayload, 'addresses' | 'last_messages'>> {
+  const messages = view.state === 'ok' ? view.landing?.messages ?? [] : [];
+  if (messages.length === 0) {
+    return {};
+  }
+  const names = [...new Set(messages.map(({ to }) => to))];
+  const addresses = Object.fromEntries(await Promise.all(names.map(async (name) => [name, await messageAddress(name) !== undefined] as const)));
+  const last = jobs === undefined ? undefined : await lastMessagesOf(jobs, view.workspace, messages.map(({ id }) => id)).catch((error: unknown) => {
+    console.error(`warning: the archived jobs of ${view.workspace} could not be listed for the last messages (${(error as NodeJS.ErrnoException).code ?? 'unknown error'}).`);
+    return undefined;
+  });
+  return { addresses, ...(last === undefined ? {} : { last_messages: last }) };
 }
 
 // The workspace the page shows when none is named: this one when it is registered, else the first.
@@ -722,8 +739,9 @@ export const PREFERRED_WORKSPACE = 'software-factory';
 // failure is loadRegistry's FactoryError. canEdit: the payload's can_edit_overlay, true only where
 // the editor's routes answer (the editor configured), whatever the selection. config: sf
 // serve's, for the settings' values and sources; without it, loadConfig() of the environment.
-// With a valid selection also the form's part (formOf), and with a message in it addresses (addressesOf).
-export async function readWorkflowView(workspace?: string, configRoot: string = configDir(), canEdit = false, config?: WorkflowViewConfig): Promise<WorkflowViewPayload | undefined> {
+// With a valid selection also the form's part (formOf), and with a message in it addresses and, with jobs,
+// last_messages (messageFacts).
+export async function readWorkflowView(workspace?: string, configRoot: string = configDir(), canEdit = false, config?: WorkflowViewConfig, jobs?: JobStore): Promise<WorkflowViewPayload | undefined> {
   const all = workspace === SHARED_FILE;
   if (workspace !== undefined && !all && !WORKSPACE_NAME_PATTERN.test(workspace)) {
     return undefined;
@@ -739,5 +757,5 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
   }
   const settings = config ?? loadConfig();
   const view = await selection(chosen, configRoot, all ? undefined : registry.workspaces[chosen]!, settings);
-  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...(view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, settings) } : {}), ...await addressesOf(view) };
+  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...(view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, settings) } : {}), ...await messageFacts(view, jobs) };
 }

@@ -15,33 +15,27 @@
 // begins: a message is sent three times at most. It can arrive twice, when sf serve ends between the answer
 // and its line, or when the receiver took it and did not answer in time. After the third failure the user is
 // told once.
-import { constants } from 'node:fs';
-import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { z } from 'zod';
 import { writeFileAtomic } from './atomic.js';
 import { loadConfig } from './config.js';
 import { FactoryError } from './errors.js';
 import { scrubText } from './execution/auto-land.js';
 import { verifyClaimHooks } from './execution/workflow-hooks.js';
 import type { Job, JobStore } from './jobs.js';
-import { type Address, finishedText, messageAddress, readAddress, regularFile } from './landing-message-parts.js';
+import {
+  type Address, ARCHIVED_NAME, finishedText, folders, MAX_TRIES, type Message, messageAddress, messageNextAt, MESSAGES_FILE, type MessagesRecord, noAddressReason, readAddress, readJson, readMessages,
+  runSchema,
+} from './landing-message-parts.js';
 import { type Landing, readLandings } from './landings.js';
 import { type Notification, type NotifyConfig, type NotifyModeOf, type sendNotification, withNotifyMode } from './notify.js';
 import { configDir, loadRegistry, type Workspace, type WorkspaceEntry } from './registry.js';
 import { skillMembers } from './skills.js';
 import { parseFrontMatter } from './task-file.js';
 import { type EffectiveWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { ADDRESS_NAME } from './workflow-places.js';
 import { validateWorkflowLayers, workflowSnapshotBytes } from './workflow-snapshot.js';
 
-export { finishedText, messageAddress };
+export { finishedText, messageAddress, MESSAGES_FILE, type MessagesRecord, readMessages };
 
-export const MESSAGES_FILE = 'landing-messages.json';
-const MINUTE_MS = 60_000;
-// The wait before the next try, by the tries made: from the last one's time.
-const WAITS_MS = [0, 5 * MINUTE_MS, 15 * MINUTE_MS];
-const MAX_TRIES = WAITS_MS.length;
 // The one limit of a request, the reading of its answer included.
 const REQUEST_MS = 10_000;
 const MAX_ANSWER_BYTES = 1000;
@@ -49,25 +43,8 @@ const MAX_ANSWER_CHARS = 200;
 // The shortest part of an address's user, password, path, query or fragment that is masked by itself.
 const MIN_PART_CHARS = 8;
 const REDACTED = '[redacted]';
-// The name of an archived job folder (JobStore.archive): <ticket>.<stamp>.
-const ARCHIVED_NAME = /\.\d{8}T\d{6}Z$/;
 // The field that turns one of the two reviews off, as a refusal of the reviewers names it.
 const REVIEW_SWITCH = /^steps\.(claude_review|codex_gate)\.enabled$/;
-
-const time = z.string().refine((value) => Number.isFinite(Date.parse(value)));
-const messageSchema = z.object({
-  step: z.string().min(1), to: z.string().regex(ADDRESS_NAME), text: z.string(), attempts: z.int().min(0).max(MAX_TRIES), attempted_at: time.nullable(),
-  status: z.enum(['pending', 'sent', 'failed']), reason: z.string().nullable(),
-}).refine(({ attempts, attempted_at: at }) => (attempts === 0) === (at === null));
-// created_at: the run's (job.json). Each step stands once, as in the workflow file (messageProblems): the
-// tries are counted by entry, so a step with two entries would be sent more than MAX_TRIES times.
-const recordSchema = z.object({
-  version: z.literal(1), created_at: time, messages: z.array(messageSchema).refine((messages) => new Set(messages.map(({ step }) => step)).size === messages.length),
-});
-// What binds a record to its run, of the run's job.json.
-const runSchema = z.object({ workspace: z.string(), ticket: z.string(), created_at: time });
-type Message = z.output<typeof messageSchema>;
-export type MessagesRecord = z.output<typeof recordSchema>;
 
 // The code of an error, in brackets after a space; nothing for an error without one.
 const inBrackets = (error: unknown): string => {
@@ -111,32 +88,6 @@ async function checkedMessages(name: string): Promise<WorkspaceMessage[]> {
   });
   return messagesOf(loaded.workflow);
 }
-
-// A JSON file of a job folder: undefined without one, 'broken' for a symbolic link, for anything else that
-// is no regular file and for a file of another shape. Throws when the file could not be read.
-async function readJson<T>(path: string, schema: z.ZodType<T>): Promise<T | 'broken' | undefined> {
-  let text: string | undefined;
-  try {
-    text = await regularFile(path, constants.O_NOFOLLOW);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      return undefined;
-    }
-    if (code === 'ELOOP' || code === 'ENXIO') { // a symbolic link, a socket
-      return 'broken';
-    }
-    throw error;
-  }
-  try {
-    return text === undefined ? 'broken' : schema.parse(JSON.parse(text));
-  } catch { // not JSON, or JSON of another shape: broken
-    return 'broken';
-  }
-}
-
-// The record of a job folder, as readJson gives it.
-export const readMessages = (dir: string): Promise<MessagesRecord | 'broken' | undefined> => readJson(join(dir, MESSAGES_FILE), recordSchema);
 
 // Whether the messages of an archived folder may go out: the record is of the run that the folder holds
 // (its job.json), and the log of that run has a merge mark with a date. An archive that was cut off can
@@ -301,18 +252,6 @@ async function post(send: typeof fetch, address: Address, text: string): Promise
   }
 }
 
-// The folders in a folder, by name; none when it does not exist.
-async function folders(dir: string): Promise<string[]> {
-  try {
-    return (await readdir(dir, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return [];
-    }
-    throw error;
-  }
-}
-
 // What the sender uses: the folder of the jobs, the request, the clock, and the notifications' setting of a
 // workspace, configuration and sending.
 export interface MessagePorts {
@@ -447,7 +386,8 @@ export class LandingMessages {
       }
       const now = this.#ports.now();
       const cutOff = attempts >= MAX_TRIES; // sf serve ended during the last try
-      if (status !== 'pending' || (!cutOff && at !== null && now.getTime() < Date.parse(at) + WAITS_MS[attempts]!)) {
+      const next = cutOff ? null : messageNextAt(attempts, at); // null: due now
+      if (status !== 'pending' || (next !== null && now.getTime() < next)) {
         continue;
       }
       if (cutOff) {
@@ -462,7 +402,7 @@ export class LandingMessages {
         if (this.#stopped) {
           return;
         }
-        const reason = address === undefined ? `${to} has no https address in auth.env.` : await post(this.#ports.fetch, address, text);
+        const reason = address === undefined ? noAddressReason(to) : await post(this.#ports.fetch, address, text);
         if (reason !== undefined) {
           console.error(`${entry.workspace}/${entry.name}: the message ${step} was not sent, try ${attempts + 1} of ${MAX_TRIES}: ${reason}`);
         }

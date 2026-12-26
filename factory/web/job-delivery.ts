@@ -1,5 +1,5 @@
 // job-delivery.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after
-// job-screens.js, built from web/job-delivery.ts into dist/web/: the job's Merge request screen and
+// landing-messages.js, built from web/job-delivery.ts into dist/web/: the job's Merge request screen and
 // the archived run's. Manual: the text with its checks and Save, "Before you push" and the one main
 // action (Open merge request, or Push branch only without a Git host), the merge request's status read
 // every 30 seconds while it is open, its Merge and the Archive after it. Automatic (the workspace
@@ -11,7 +11,7 @@
 'use strict';
 
 // How often an open merge request's status is read while its screen shows, and how often an
-// automatic landing's detail (and a pending archived update) is read again.
+// automatic landing's detail (and an archived run with something pending) is read again.
 const MR_POLL_MS = 30_000;
 const LANDING_REFRESH_MS = 5_000;
 
@@ -648,8 +648,8 @@ interface ArchivedShown {
 }
 let archived: ArchivedShown | null = null;
 
-// The hash of the shown archived run, its parts encoded.
-const archivedHash = (shown: ArchivedShown): string => `archive/${encodeURIComponent(shown.workspace)}/${encodeURIComponent(shown.ticket)}/${encodeURIComponent(shown.run)}/mr`;
+// The hash of an archived run, its parts encoded.
+const archivedHash = (shown: Pick<ArchivedShown, 'workspace' | 'ticket' | 'run'>): string => `archive/${encodeURIComponent(shown.workspace)}/${encodeURIComponent(shown.ticket)}/${encodeURIComponent(shown.run)}/mr`;
 
 // A hash #archive/<ws>/<ticket>/<encoded run>/mr opens that run's page (routing.js route asks first);
 // false for any other hash.
@@ -731,22 +731,23 @@ async function loadArchivedMr(shown: ArchivedShown): Promise<void> {
   syncArchiveTimer();
 }
 
-// A pending update of the install is read again every five seconds while the page shows.
+// A run with an update of the install or a message still to come is read again every five seconds while the
+// page shows; a timer that ends in a hidden tab reads nothing, and the tab sets the next one when it is back.
 function syncArchiveTimer(): void {
   const shown = archived;
-  if (shown === null || shown.timer !== null || ui.screen !== 'archive-mr' || document.visibilityState === 'hidden' || shown.view?.delivery.update_pending !== true) {
+  if (shown === null || shown.timer !== null || ui.screen !== 'archive-mr' || document.visibilityState === 'hidden' || !archivePending(shown.view)) {
     return;
   }
   shown.timer = setTimeout(() => {
     shown.timer = null;
-    if (archived === shown && ui.screen === 'archive-mr') {
+    if (archived === shown && ui.screen === 'archive-mr' && document.visibilityState !== 'hidden') {
       void loadArchivedMr(shown);
     }
   }, LANDING_REFRESH_MS);
 }
 
 // The archived run's page: the way back, its title and lede, the text read only, how it landed,
-// its merge request and the factory's notes.
+// its merge request, its messages after the merge (landing-messages.js) and the factory's notes.
 function renderArchivedMr(): void {
   const shown = archived;
   const page = $('archived-mr');
@@ -776,21 +777,21 @@ function renderArchivedMr(): void {
   const side = el('div', 'stack');
   side.append(landingCard(view.delivery, false));
   if (view.mr !== null) {
-    const mr = mrCard('Merge request');
-    mr.append(el('div', '', `#${view.mr.number}, ${view.mr.state}`), mrLink(view.mr));
-    side.append(mr);
+    side.append(mrCard('Merge request', el('div', '', `#${view.mr.number}, ${view.mr.state}`), mrLink(view.mr), ...messageLines(view)));
+  } else {
+    side.append(...messagesCard(view));
   }
   const grid = el('div', 'grid');
   grid.append(left, side);
   const form = el('div', 'form2');
   form.append(head, grid);
-  page.replaceChildren(form);
+  redrawArchived(page, form);
 }
 
 // Every timer of the screens follows the tab's visibility.
 function onDeliveryVisibility(): void {
   syncDeliveryTimers();
-  if (document.visibilityState !== 'hidden' && archived !== null && archived.timer === null && archived.view?.delivery.update_pending === true) {
+  if (document.visibilityState !== 'hidden' && archived !== null && archived.timer === null && archivePending(archived.view)) {
     void loadArchivedMr(archived);
   }
 }

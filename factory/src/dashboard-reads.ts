@@ -17,6 +17,7 @@ import { isIsoUtc } from './review-results.js';
 import { type CoordinatorQuestion, type CoordinatorState, readCoordinator } from './coordinator.js';
 import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plannerSessionView } from './dashboard-context.js';
 import { landingsOf } from './dashboard-landings.js';
+import { type MessageView, readMessageViews } from './dashboard-messages.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
 import { modelOrNull, plainOrNull, readWorkflowView, type WorkflowViewPayload } from './dashboard-workflow.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
@@ -87,8 +88,9 @@ function coordinatorCard({ answered_questions: _receipts, questions, ...state }:
 
 // GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at>: an archived run's Merge request screen:
 // the run (its created_at), its branch and target, the factory's notes (src/mr-notes.ts, on the
-// archived records), its MR text (null when the run kept none), its merge request and how it landed
-// (src/dashboard-delivery.ts archivedDelivery).
+// archived records), its MR text (null when the run kept none), its merge request, how it landed
+// (src/dashboard-delivery.ts archivedDelivery) and its messages after the merge ('broken': their record
+// could not be read; absent: this run has none. src/dashboard-messages.ts readMessageViews).
 export interface ArchivedMrView {
   workspace: string;
   ticket: string;
@@ -99,6 +101,7 @@ export interface ArchivedMrView {
   text: string | null;
   mr: Job['mr'];
   delivery: DeliveryView;
+  messages?: MessageView[] | 'broken';
 }
 
 // The archived run of the ticket created at run: the job directory JobStore.listAll finds archived
@@ -137,9 +140,10 @@ export async function archivedMrView(jobs: JobStore, stateDir: string, workspace
   const archived: Job = { ...found.job, ticket: found.name };
   const record = (await listLandings(stateDir)).records.find(({ record: { key, archive_dir } }) => key.workspace === workspace && key.ticket === ticket && key.created_at === run
     && archive_dir !== null && archive_dir.split('/').at(-1) === found.name)?.record;
+  const messages = await readMessageViews(dir, run);
   return {
     workspace, ticket, created_at: run, branch: found.job.branch, base: found.job.base, notes: await mrNotes(jobs, archived), text: text ?? null, mr: found.job.mr,
-    delivery: await archivedDelivery(jobs, archived, { events: events ?? '', record, mrText: text !== undefined }),
+    delivery: await archivedDelivery(jobs, archived, { events: events ?? '', record, mrText: text !== undefined }), ...(messages === undefined ? {} : { messages }),
   };
 }
 
@@ -463,7 +467,8 @@ export function readHandlers(ctx: DashboardContext) {
   // GET api/workflows[?workspace=<name>]: the Workflow page's payload (readWorkflowView), from the
   // editor's settings folder when the editor is configured, with sf serve's Config (the editor's:
   // the values the plan check inherits, as Preview and Save project them); can_edit_overlay true only
-  // then, on both listeners alike; Codex's own settings beside it (withCodexDefaults). Any other key,
+  // then, on both listeners alike; the messages' last results from the job store's archived folders;
+  // Codex's own settings beside it (withCodexDefaults). Any other key,
   // a repeated key, a bad name or a workspace not registered is an empty 404. The name SHARED_FILE
   // asks for the settings all workspaces share.
   async function workflowsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
@@ -473,7 +478,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    await hostRead(res, withCodexDefaults(readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined, workflowEditor?.config)));
+    await hostRead(res, withCodexDefaults(readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined, workflowEditor?.config, jobs)));
   }
 
   // GET api/jobs/<ws>/<ticket>/changes: the base and the published iterations; with

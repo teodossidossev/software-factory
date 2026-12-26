@@ -253,6 +253,8 @@ export interface Checks {
   WorkflowDecisionBatchView: Copy<WorkflowDecisionBatchView, WorkflowConfirmation.WorkflowDecisionBatchView>;
   WorkflowDecisionBatchReceipt: Copy<WorkflowDecisionBatchReceipt, WorkflowConfirmation.WorkflowDecisionBatchReceipt>;
   ArchivedMrView: Copy<ArchivedMrView, NonNullable<Awaited<ReturnType<typeof DashboardReads.archivedMrView>>>>;
+  MessageView: Copy<MessageView, Exclude<NonNullable<NonNullable<Awaited<ReturnType<typeof DashboardReads.archivedMrView>>>['messages']>, string>[number]>;
+  MessageHistoryItem: Copy<MessageHistoryItem, NonNullable<ServerWorkflowView['last_messages']>[string][number]>;
   LandingSearch: Copy<LandingSearch, Awaited<ReturnType<DashboardLandings.Landings['search']>>>;
   WorkspaceRow: Copy<WorkspaceRow, ServerWorkspaces['workspaces'][number]>;
   QueueView: Copy<QueueView, NonNullable<ServerTickets['queue']>>;

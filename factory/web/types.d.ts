@@ -541,7 +541,8 @@ interface DeliveryView {
 }
 // An archived run's merge request, GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at>
 // (src/dashboard-reads.ts ArchivedMrView): its run, branch and target, the factory's notes, the MR
-// text (null when the run kept none), its merge request and how it landed.
+// text (null when the run kept none), its merge request, how it landed and its messages after the merge
+// ('broken': their record could not be read; absent: this run has none).
 interface ArchivedMrView {
   workspace: string;
   ticket: string;
@@ -552,7 +553,22 @@ interface ArchivedMrView {
   text: string | null;
   mr: JobMr | null;
   delivery: DeliveryView;
+  messages?: MessageView[] | 'broken';
 }
+// A message after the merge of an archived run (src/dashboard-messages.ts MessageView): the tries made, the
+// last one's time, the next one's (null before the first try and where none is to come), why the last one failed, and the text sent.
+interface MessageView {
+  step: string;
+  status: 'pending' | 'sent' | 'failed';
+  attempts: number;
+  attempted_at: string | null;
+  next_at: string | null;
+  reason: string | null;
+  text: string;
+}
+// One of a message's last results on the Workflow page (src/dashboard-messages.ts MessageHistoryItem): the
+// ticket and the run, its created_at, by which the page links the archived run.
+type MessageHistoryItem = { ticket: string; run: string } & Omit<MessageView, 'text'>;
 
 // What the host said of a merge request: src/forge.ts MergeRequestStatus.
 interface MergeRequestStatus {
@@ -1757,7 +1773,9 @@ type WorkflowViewSelection =
 // every registered workspace in the list's order, whether its own file lets the shared settings take
 // part (null: that file cannot be read or names nothing it extends), and the places of
 // choices that its own file states; addresses: whether auth.env has an https address now under each name
-// that a message of the selection gives, absent without a message and from an older server).
+// that a message of the selection gives, absent without a message and from an older server; last_messages:
+// the last results of each of these messages by its ID, absent as addresses and where the server could not
+// list the archived jobs).
 interface WorkflowViewPayload {
   workspaces: string[];
   selection: WorkflowViewSelection | null;
@@ -1769,6 +1787,7 @@ interface WorkflowViewPayload {
   };
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
   addresses?: Record<string, boolean>;
+  last_messages?: Record<string, MessageHistoryItem[]>;
 }
 
 // The page's read of a workspace's overlay, GET api/workspaces/<ws>/workflow-overlay:

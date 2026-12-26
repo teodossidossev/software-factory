@@ -33,6 +33,7 @@ import { pageScripts, readinessScript } from '../src/dashboard-capture.js';
 import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
 import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
+import type { MessageView } from '../src/dashboard-messages.js';
 import type { WorkflowViewPayload } from '../src/dashboard-workflow.js';
 import type { OpenedOverlay } from '../src/workflow-overlay.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
@@ -111,7 +112,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflow-confirmation.ts', [S5]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
     ['test-entries.ts', [S6]],
-    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, ...PREVIEW_MR]], ['push-approval.ts', [J, `${J}/mr`]],
+    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
     ['routing.ts', ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
   for (const [name, hashes] of cases) {
@@ -1058,6 +1059,9 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const archived = jsonOf('/api/jobs/software-factory/SF-6/archived-mr', 'run=2026-12-09T09:00:00.000Z') as ArchivedMrView;
   assert.deepEqual([archived.delivery.mode, archived.delivery.steps.at(-1)], ['automatic', { label: 'Factory updated', state: 'done', detail: 'Pull, build, restart and the smoke test.' }]);
   assert.equal(fixtureReply('/api/jobs/software-factory/SF-6/archived-mr', new URLSearchParams('run=2026-12-10T09:00:00.000Z')), undefined);
+  // Its message went out, and its page waits for that line and the fold of the text.
+  assert.deepEqual((archived.messages as MessageView[]).map(({ step, status, attempts, text }) => [step, status, attempts, text]), [['tell_team', 'sent', 1, 'SF-6 is merged: The factory lands its own ready jobs https://example.invalid/software-factory/pull/405']]);
+  assert.deepEqual(PAGES.get(LANDING_MR[1]!), { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' });
   assert.deepEqual((jsonOf('/api/jobs') as { landings: Array<{ ticket: string; archived_run: boolean }> }).landings.map((row) => [row.ticket, row.archived_run]), [['SF-6', true]]);
   assert.deepEqual(jsonOf('/api/jobs/fixture/SF-1/file', 'at=base&of=1&path=src%2Fgreeting.ts'), { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' });
   // The round's Report: Markdown text, as the real route sends it.
@@ -1136,6 +1140,14 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([workflow.addresses, all.addresses, second.addresses], [{ SF_TEAM_SECRET: true, SF_BOSS_SECRET: false }, undefined, undefined]);
   assert.deepEqual([all.selection, second.selection].map(({ landing }) => landing!.messages), [[], []]);
   assert.deepEqual((PAGES.get('#workflow/tell_team') as { selector: string }).selector.match(/data-wfrow="\w+"/g), ['data-wfrow="tell_boss"', 'data-wfrow="tell_team"']);
+  // The last results: one that was sent and one that failed, each of a run whose own page has the same one.
+  assert.deepEqual([workflow, all, second].map(({ last_messages: last }) => last && Object.entries(last).map(([id, items]) => [id, items.map(({ ticket, status, attempts }) => [ticket, status, attempts])])), [
+    [['tell_boss', []], ['tell_team', [['SF-22', 'sent', 1], ['SF-21', 'failed', 3]]]], undefined, undefined,
+  ]);
+  for (const { ticket, run, ...result } of workflow.last_messages!.tell_team!) {
+    const page = jsonOf(`/api/jobs/fixture/${ticket}/archived-mr`, `run=${encodeURIComponent(run)}`) as ArchivedMrView;
+    assert.deepEqual([page.workspace, page.ticket, page.created_at, (page.messages as MessageView[]).map(({ text: _text, ...rest }) => rest)], ['fixture', ticket, run, [result]]);
+  }
   // The page of one step comes right after the whole page, then the plan check's, that step's for all
   // workspaces, the Codex gate's, a message's, the file, and the comparison.
   assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 8), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow/tell_team', '#workflow?view=yaml', '#workflow?view=compare']);

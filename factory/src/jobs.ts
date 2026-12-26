@@ -217,7 +217,7 @@ const handoverSchema = z.strictObject({
   snapshot: commit.optional(),
 });
 export type Handover = z.output<typeof handoverSchema>;
-const jobSchema = z.strictObject({
+export const jobSchema = z.strictObject({
   workspace: z.string().min(1),
   ticket: z.string().min(1),
   branch: z.string().min(1),

@@ -7,7 +7,6 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { iterationTime } from '../src/iteration-time.js';
-import { conflictPrompt } from '../src/prompts.js';
 import { temp } from './support/harness.js';
 
 const result = (ms: number): { type: 'result'; subtype: 'success'; duration_ms: number } => ({ type: 'result', subtype: 'success', duration_ms: ms });
@@ -97,8 +96,8 @@ test('iterationTime: turns prompted while the job was preparing_mr do not count,
   assert.deepEqual(await iterationTime(back, 2), { startedAt: 'h', durationMs: 40 });
 });
 
-test('iterationTime: a conflict turn recorded without mr_conflict is known by conflictPrompt\'s wording; its continuations count up to the next state change, a later sf say too', async () => {
-  const prompt = conflictPrompt({ ticket: 'T-1', targetRef: 'origin/main', targetCommit: 'b'.repeat(40), files: ['a.txt'] });
+test('iterationTime: a conflict turn recorded without mr_conflict is known by its prompt\'s wording; its continuations count up to the next state change, a later sf say too', async () => {
+  const prompt = `The factory's rebase of T-1 onto origin/main (${'b'.repeat(40)}) stopped with conflicts in these files:\n- a.txt`;
   const path = await events('unmarked-conflict', [
     { ts: 'a', iteration: 1, state: { from: 'awaiting_review', to: 'preparing_mr' } },
     { ts: 'b', iteration: 2, prompt: 'Write the MR text.' },

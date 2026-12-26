@@ -5,12 +5,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runGit, runGitToFile, runGitToHash, streamGitRecords } from '../src/git.js';
+import { runGit, runGitToHash, streamGitRecords } from '../src/git.js';
 import { addWorktree } from '../src/worktree.js';
 
 const SRC = fileURLToPath(new URL('../../src/', import.meta.url));
@@ -147,7 +147,7 @@ test('with core.hooksPath=.husky, addWorktree, a commit and a switch through run
   });
 });
 
-test('runGit, runGitToFile, runGitToHash and streamGitRecords run no fsmonitor', async () => {
+test('runGit, runGitToHash and streamGitRecords run no fsmonitor', async () => {
   await withRepo(async (dir, repo) => {
     const marker = join(dir, 'fsmonitor.marker');
     const script = join(dir, 'fsmonitor.sh');
@@ -155,12 +155,6 @@ test('runGit, runGitToFile, runGitToHash and streamGitRecords run no fsmonitor',
     git(repo, 'config', 'core.fsmonitor', script);
 
     assert.equal((await runGit(repo, ['status'])).code, 0);
-    const out = await open(join(dir, 'status.out'), 'w');
-    try {
-      assert.equal((await runGitToFile(repo, ['status'], out.fd)).code, 0);
-    } finally {
-      await out.close();
-    }
     assert.equal((await runGitToHash(repo, ['status'], createHash('sha256'))).code, 0);
     assert.equal((await streamGitRecords(repo, ['status'], 0x0a, () => {})).code, 0);
     assert.equal(await exists(marker), false);

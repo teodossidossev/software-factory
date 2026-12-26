@@ -72,9 +72,12 @@ export async function chainAdmission(ports: AdapterPorts, job: Job, end: TurnEnd
   }
 }
 
-// The workflow handlers whose attempt a turn of each kind runs as: an implementation or a rebase the
+// The kinds a turn starts as (turnKind). A saved record may also say rebase (TURN_KINDS), the conflict turn of an earlier run.
+type LiveTurnKind = Exclude<TurnKind, 'rebase'>;
+
+// The workflow handlers whose attempt a turn of each kind runs as: an implementation the
 // Implementer step's (implement or fix), an MR text turn the MR text step's (a join's child too).
-const STAMPED: Readonly<Record<TurnKind, readonly string[]>> = { implementation: ['implement', 'fix'], rebase: ['implement', 'fix'], mr_text: ['mr_text'] };
+const STAMPED: Readonly<Record<LiveTurnKind, readonly string[]>> = { implementation: ['implement', 'fix'], mr_text: ['mr_text'] };
 
 // A fused workflow run's turn taken from the queue, stamped on the one active attempt its kind runs as
 // (ADR 0006, "Budget fuse"): in one change of the checkpoint, the attempt's earlier sessions settled
@@ -85,7 +88,7 @@ const STAMPED: Readonly<Record<TurnKind, readonly string[]>> = { implementation:
 // call resolves; a checkpoint that cannot be read or changed (checkpoint_conflict too), or no single
 // attempt to stamp, rejects: the caller logs the gap and the turn runs unstamped. Budget checks stay
 // at the stock admission, chainAdmission and the dispatch.
-export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: TurnKind, started: StartedTurn): Promise<void> {
+export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: LiveTurnKind, started: StartedTurn): Promise<void> {
   if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return;
   }
@@ -155,12 +158,8 @@ export interface AdapterPorts {
   settings: SettingsPort;
 }
 
-// A turn's kind as at its dequeue: the conflict turn of MR preparation, or any turn while a delivery
-// rebase is in progress, is a rebase; another turn of MR preparation writes the MR text; the rest implement.
-export async function turnKind(job: Job, cwd: string): Promise<TurnKind> {
-  if (job.mr_conflict_turn === true || (job.target_commit !== null && (await rebaseInProgress(cwd)))) {
-    return 'rebase';
-  }
+// A turn's kind as at its dequeue, by the job's state alone: a turn of MR preparation writes the MR text, any other implements.
+export function turnKind(job: Job): LiveTurnKind {
   return job.state === 'preparing_mr' ? 'mr_text' : 'implementation';
 }
 
@@ -249,9 +248,15 @@ function scrubbed(value: unknown): unknown {
 // The guarded launch of an Implementer turn of kind (agentLaunchFor in its role; none for a classic claim). An Implement or Fix
 // turn's (an implementation, a resumed one too) carries the run's frozen design policy from the snapshot its recovery verified and
 // bound to the checkpoint, the one its context names (design: null without one; unbound or unverified without that recovery, and
-// the launch then refuses, mount_unsafe).
-export async function implementerLaunch(ports: AdapterPorts, job: Job, kind: TurnKind): Promise<AgentLaunch | undefined> {
-  return (await agentLaunchFor(ports, job, kind === 'implementation' ? 'implementer' : kind)).agentLaunch;
+// the launch then refuses, mount_unsafe). Without the step's hooks after MR preparation published a change that no reviewer saw
+// (mr_conflict_turn), and in a job with a target commit while a rebase is open in its worktree.
+export async function implementerLaunch(ports: AdapterPorts, job: Job, kind: LiveTurnKind): Promise<AgentLaunch | undefined> {
+  const { agentLaunch } = await agentLaunchFor(ports, job, kind === 'implementation' ? 'implementer' : kind);
+  if (agentLaunch === undefined) {
+    return undefined;
+  }
+  const hookless = job.mr_conflict_turn || (job.target_commit !== null && (await rebaseInProgress(agentLaunch.worktree)));
+  return hookless ? { ...agentLaunch, hooks: undefined } : agentLaunch;
 }
 
 // The system prompt of every Implementer session of a job, on either engine and whatever turn opens it: the <rules> block
@@ -283,7 +288,7 @@ class ImplementerAdapter {
   // The model, the limits and the watch the turn running took; undefined before the session's first turn.
   #selected: TurnSelection | undefined;
   // The turn running, as its dequeue recorded it; undefined when the job could not be read.
-  #turn: { attempt: string; iteration: number; kind: TurnKind } | undefined;
+  #turn: { attempt: string; iteration: number; kind: LiveTurnKind } | undefined;
   // The Implementer's step the turn under way belongs to (turnStep), as #turnStarted read the job.
   #step: TurnStep = 'implement';
   // The attempt of the turn running while its prompt carries a workflow continuation (its launch, or
@@ -379,7 +384,7 @@ class ImplementerAdapter {
       if (job === undefined) {
         return;
       }
-      const turn = { attempt: started.attempt, iteration: job.iteration + 1, kind: await turnKind(job, this.#cwd) };
+      const turn = { attempt: started.attempt, iteration: job.iteration + 1, kind: turnKind(job) };
       this.#turn = turn;
       this.#step = turnStep(job, turn.kind === 'mr_text');
       // The stamp before the receipt and any result; best effort: a gap is logged and the turn runs unstamped.
@@ -426,9 +431,7 @@ class ImplementerAdapter {
       name: image.name, type: image.type,
       bytes: current?.attachments?.find((record) => record.name === image.name)?.bytes ?? (await stat(image.path).then((info) => info.size, () => 0)),
     })));
-    // mr_conflict: MR preparation's conflict turn, which counts toward the iteration's time (src/iteration-time.ts).
-    const conflict = current?.state === 'preparing_mr' && current.mr_conflict_turn;
-    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(launch !== undefined ? { launch } : {}) });
+    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(launch !== undefined ? { launch } : {}) });
     // A message that is the turn's own prompt is answered as one told in it; those of a turn that ended wait on.
     this.#unanswered.clear();
     const own = sayRequestOf(say);
@@ -616,9 +619,6 @@ class ImplementerAdapter {
   // The guarded launch of the turn about to start (the job as it is now, else the claim's), in its role (implementerLaunch).
   async #agentLaunch(claimed: Job): Promise<AgentLaunch | undefined> {
     const job = (await this.#ownJob()) ?? claimed;
-    const kind = await turnKind(job, this.#cwd);
-    const launch = await implementerLaunch(this.#ports, job, kind);
-    // A rebase turn (the classic engine's conflict turn, of a pinned run) runs without the step's hooks.
-    return kind === 'rebase' && launch !== undefined ? { ...launch, hooks: undefined } : launch;
+    return implementerLaunch(this.#ports, job, turnKind(job));
   }
 }

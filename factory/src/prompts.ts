@@ -1,7 +1,7 @@
 // The fixed block the factory appends to every prompt it sends to the Implementer: the factory's
 // rules and the Report template, which the Implementer cannot read anywhere else; and the prompts
-// of the MR text turn and the conflict turn at Clean; the Task check's prompt; the user's messages
-// as the prompts of the sessions that read a change hold them.
+// of the MR text turn and the automatic landing's merge conflict turn; the Task check's prompt; the
+// user's messages as the prompts of the sessions that read a change hold them.
 import type { CheckChain, PreparedPoint } from './builds-on.js';
 import { checkDecisionLines, type DecisionDocs } from './decisions.js';
 import type { UserMessage } from './job-stream.js';
@@ -196,28 +196,8 @@ export interface ConflictPromptInput {
   ticket: string;
   targetRef: string;
   targetCommit: string;
-  // The files the stopped rebase left unmerged.
+  // The files the stopped merge left unmerged.
   files: string[];
-}
-
-// The prompt of the conflict turn: the factory's rebase at Clean stopped and stays in progress;
-// the Implementer only edits the listed files, the factory stages them and continues.
-export function conflictPrompt(input: ConflictPromptInput): string {
-  const { ticket, targetRef, targetCommit, files } = input;
-  return [
-    `The factory's rebase of ${ticket} onto ${targetRef} (${targetCommit}) stopped with conflicts in these files:`,
-    ...files.map((file) => `- ${file}`),
-    '',
-    'Resolve the conflicts by editing these files. Keep the reviewed behaviour and the changes of the target. Leave no conflict markers: no line starting with `<<<<<<< `, `=======` or `>>>>>>> `.',
-    'Run the checks of these files.',
-    'Edit other files only as far as the merge needs them to build and pass. Run no Git command; the factory stages every change and continues the rebase. A file left with a marker aborts the rebase.',
-    `Do not edit ${TASK_DIR}/${ticket}.md; the Context owner owns it.`,
-    'End your turn with a report in this form, as your last message:',
-    `  # Report: ${ticket}, conflict resolution`,
-    '  ## Done        (per file: how the conflict was resolved)',
-    '  ## Checks      (each command run with its result; "not run" and why, when not run)',
-    '  ## Open questions   ("None." when there are none)',
-  ].join('\n');
 }
 
 // The prompt of the merge conflict turn of the automatic landing's recovery

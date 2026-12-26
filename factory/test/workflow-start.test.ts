@@ -26,6 +26,7 @@ import { type Config, sandboxSettings } from '../src/config.js';
 import type { IdleOutcome } from '../src/session.js';
 import { Execution } from '../src/execution.js';
 import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
+import { rebaseInProgress } from '../src/mr.js';
 import { approvePlan } from '../src/plan-approval.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { TicketHistory } from '../src/ticket-history.js';
@@ -1115,6 +1116,31 @@ test('hooks at the claim: a script changed while Restart\'s runner drains is not
     assert.deepEqual([held?.state, held?.error?.code], ['needs_human', 'hook_failed']);
   } finally {
     ControlPart.prototype.endSession = original;
+    await shutdown(w);
+  }
+});
+
+test('hooks at an Implementer launch: a turn has its step\'s hooks, with and without a target commit; after MR preparation published a change that no reviewer saw, and over an open rebase of a job with a target commit, the same turn has none; over an open rebase without a target commit it keeps them', TIMEOUT, async () => {
+  const w = await world('wf-hooks-launch', {}, {}, { SF_SANDBOX: 'off' });
+  try {
+    await hookOverlay(w);
+    await hookScript(w, HOOK_SCRIPT);
+    await putTask(w, 'H-5');
+    await w.execution.start('app', 'H-5');
+    const job = await jobIn(w, 'H-5', 'needs_human'); // the runner's own turn, refused: no sandbox
+    assert.deepEqual([job.target_commit, job.mr_conflict_turn], [null, false]);
+    const targeted = { ...job, target_commit: job.base_commit };
+    const launched = async (at: Job): Promise<unknown[]> => {
+      const { hooks, context } = await turnLaunch(w, at);
+      return [hooks !== undefined, context.role, context.step_id];
+    };
+    const [hooked, bare] = [true, false].map((hooks) => [hooks, 'implementer', 'implement']);
+    assert.deepEqual([await launched(job), await launched(targeted), await launched({ ...job, mr_conflict_turn: true })], [hooked, hooked, bare]);
+    // A rebase that stops at the command after its first commit, and stays open.
+    assert.throws(() => git(job.worktree!, 'rebase', '-q', '--root', '--exec', 'false'), /execution failed/);
+    assert.equal(await rebaseInProgress(job.worktree!), true);
+    assert.deepEqual([await launched(job), await launched(targeted)], [hooked, bare]);
+  } finally {
     await shutdown(w);
   }
 });
@@ -3305,7 +3331,7 @@ async function launchThrough(launch: AgentLaunch, bwrap: string, provider: strin
 
 const launchPorts = (world: World): never => ({ store: { jobs: world.jobs }, locks: {}, settings: { config: world.config, resolve: (name: string) => resolveWorkspace(name, world.env.config) } }) as never;
 // The launch an Implementer turn of the job takes (its kind as the adapter finds it).
-const turnLaunch = async (world: World, job: Job): Promise<AgentLaunch> => (await implementerLaunch(launchPorts(world), job, await turnKind(job, job.worktree!)))!;
+const turnLaunch = async (world: World, job: Job): Promise<AgentLaunch> => (await implementerLaunch(launchPorts(world), job, turnKind(job)))!;
 
 test('design claims: an Implementer launch uses the verified snapshot: the pinned bytes though the planning source changed, a private copy mounted read-only at /tmp/sf-prototype after the writable binds and removed with the launch, the acknowledgement naming it before the provider starts, and the exact design block; a waiver-only claim has the block alone', TIMEOUT, async () => {
   // The runners' own turns refuse at once (no sandbox), so they never hold the Implementer's scratch.

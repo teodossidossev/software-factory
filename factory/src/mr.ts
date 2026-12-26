@@ -1,14 +1,14 @@
 // MR preparation steps on the work checkout, all through runGit: the target, the MR text, the
-// factory's commit and rebase at Clean, the conflict resolution around it, the push and the merge
+// factory's commit and rebase at Clean, the abort of a rebase that stopped, the push and the merge
 // request link. Git runs here outside the sandbox; runGit (git.ts) keeps the repository's hooks and
 // fsmonitor off, and the push sends Git LFS objects itself (pushLfsObjects).
 // The Execution drives them around the Implementer's turns; this module runs no turn.
-import { type FileHandle, lstat, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
 import { DEFAULT_MR_FORM, fencedLines, headerProblem, headingsProblem, type MrForm, shownHeadingsProblems, shownTitleProblem, testingLines } from './mr-form.js';
-import { changedPaths, writeResolutionPatch } from './patch.js';
+import { changedPaths } from './patch.js';
 import { foreignPushTarget } from './push-target.js';
 import { manualClaim, processProblem, testingProblem } from './rules.js';
 import { TASK_DIR } from './task-file.js';
@@ -367,7 +367,7 @@ export async function unmergedPaths(cwd: string): Promise<string[]> {
 }
 
 // How the factory's commit and rebase at Clean ended: the branch is ready, the rebase stopped on
-// conflicts in files (and stays in progress), or a failure (no rebase left in progress); or
+// conflicts in files (and stays in progress until the caller aborts it), or a failure (no rebase left in progress); or
 // nothing was committed because the staged tree is not the reviewed one (unreviewed): paths are
 // the paths that differ, null when they cannot be listed; nothing is left staged and HEAD is at
 // the base commit.
@@ -413,8 +413,8 @@ export function unreviewedAgainMessage(iteration: number, paths: string[] | null
   return `The worktree changed again after the review of iteration ${iteration}, in ${changed}: something rewrites these files at every MR preparation (the workspace's test command, or the MR text turn). Tell the Implementer how to leave them as they were reviewed, or abort.`;
 }
 
-// Aborts a rebase in progress; true when there was one (also one that sf serve left behind when
-// it restarted during a conflict turn). `git rebase --abort` puts the branch back at the commit the
+// Aborts a rebase in progress; true when there was one (also one left behind by a runner or an
+// sf serve that ended before its abort). `git rebase --abort` puts the branch back at the commit the
 // rebase began at, whatever it holds by then. One that moves only its own branch (OwnRebase, known by
 // its exec) never writes that branch here, which a rebase moves only at its end: the worktree goes back
 // onto it at the commit it holds, again when that changed meanwhile. One that keeps changing throws, the
@@ -514,7 +514,7 @@ export async function commitAndRebase(
   return rebased;
 }
 
-// A rebase of the factory's, or its continue: its own entries in HEAD's reflog begin with REBASE_ACTION, so
+// A rebase of the factory's: its own entries in HEAD's reflog begin with REBASE_ACTION, so
 // the commits it made are told from one made by hand meanwhile (ownCommits' exec).
 export const REBASE_ACTION = 'software-factory rebase';
 const factoryRebase = (cwd: string, args: string[], config: string[] = []): ReturnType<typeof runGit> =>
@@ -523,11 +523,11 @@ const factoryRebase = (cwd: string, args: string[], config: string[] = []): Retu
 // The branch checked out in cwd rebased onto targetCommit: with baseCommit only its commits after
 // it are replayed (`git rebase -q --onto <targetCommit> <baseCommit>`), without it every commit not
 // on targetCommit (`git rebase -q <targetCommit>`). ready; conflict with the unmerged files, the
-// rebase left in progress for the conflict turn; failed (mr_rebase_failed with Git's text) after
+// rebase left in progress for the caller to abort; failed (mr_rebase_failed with Git's text) after
 // the rebase was aborted. own (OwnCommits): only that branch is rebased and moved (whatever rebase.updateRefs
 // says; off in the config, as Git before 2.38 has no flag for it), nothing when the worktree is not on it at
 // its commit, nor (whatever rebase.autoStash says) over an uncommitted change of a tracked file; its exec
-// runs after each commit, before the branch moves (a rebase continued after a conflict runs it too).
+// runs after each commit, before the branch moves.
 export async function rebaseOnto(cwd: string, targetCommit: string, baseCommit?: string, own?: OwnRebase): Promise<Exclude<Prepared, { kind: 'unreviewed' }>> {
   if (own !== undefined && ((await gitText(cwd, ['symbolic-ref', '--quiet', 'HEAD'])).text !== `refs/heads/${own.branch}` || (await gitText(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])).text !== own.from)) {
     return { kind: 'failed', failure: { code: 'mr_rebase_failed', message: `The worktree is no longer on ${own.branch} at ${own.from.slice(0, 12)}, so nothing was rebased.` } };
@@ -547,7 +547,7 @@ export async function rebaseOnto(cwd: string, targetCommit: string, baseCommit?:
 // A line a conflict resolution must not leave behind.
 const CONFLICT_MARKER = /^(<<<<<<< |=======\r?$|>>>>>>> )/m;
 
-// The files of a stopped rebase that still hold a conflict marker line.
+// The files, of those a stopped merge left in conflict, that still hold a conflict marker line.
 export async function filesWithMarkers(cwd: string, files: string[]): Promise<string[]> {
   const marked: string[] = [];
   for (const file of files) {
@@ -557,45 +557,6 @@ export async function filesWithMarkers(cwd: string, files: string[]): Promise<st
     }
   }
   return marked;
-}
-
-// After the conflict turn: every change of the worktree against the target is staged (the
-// conflicted files and any other file the turn changed, filtered as the factory's commit is, but
-// not a deletion it staged itself, in neither index nor working tree) and the rebase continues. A
-// file still holding a marker aborts the rebase (mr_conflict). A failed continue first saves the
-// resolved worktree, a patch against targetCommit (save opens the file, runs the given writer on
-// it, returns its path), then aborts the rebase (mr_conflict naming the patch); no retry.
-export async function continueRebase(
-  cwd: string, input: { files: string[]; targetCommit: string; save: (write: (handle: FileHandle) => Promise<void>) => Promise<string> },
-): Promise<MrFailure | undefined> {
-  const { files, targetCommit, save } = input;
-  const conflict = (detail: string): MrFailure => ({ code: 'mr_conflict', message: `The rebase had conflicts in ${files.join(', ')}; ${detail} The rebase was aborted.` });
-  const marked = await filesWithMarkers(cwd, files);
-  if (marked.length > 0) {
-    await abortRebase(cwd);
-    return conflict(`conflict markers are left in ${marked.join(', ')}.`);
-  }
-  const changed = await commitPaths(cwd, targetCommit);
-  for (const chunk of chunks([...new Set([...files, ...changed])].sort())) {
-    const present = new Set(nulList(await factoryGitOk(cwd, ['ls-files', '-z', '--cached', '--others', '--', ...chunk.map(literal)])));
-    const staged = chunk.filter((path) => present.has(path)).map(literal);
-    if (staged.length > 0) {
-      await factoryGitOk(cwd, ['add', '--all', '--', ...staged]);
-    }
-  }
-  const continued = await factoryRebase(cwd, ['--continue']);
-  if (continued.code !== 0) {
-    // The saved patch first, so a message cut short still names it.
-    let kept: string;
-    try {
-      kept = `the resolved files are saved in ${await save((handle) => writeResolutionPatch(cwd, targetCommit, handle.fd))}, a patch against ${targetCommit}`;
-    } catch (error) {
-      kept = `the resolved files could not be saved (${(error as Error).message.slice(0, 200)})`;
-    }
-    await abortRebase(cwd);
-    return { code: 'mr_conflict', message: `The rebase had conflicts in ${files.join(', ')}; ${kept}. ${gitFailure(['rebase'], continued)}. The rebase was aborted.` };
-  }
-  return undefined;
 }
 
 // Clean of a branch the automatic landing recovered after its push (src/execution/auto-land-recovery.ts;

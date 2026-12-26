@@ -282,6 +282,22 @@ test('real paths: a credential reached through a link is denied by both spelling
   assert.ok(!denials.sandbox.denyRead.includes(join(l.home, '.npmrc')));
 });
 
+test('real paths: without SF_ENV_FILE, a secrets.env and a machine.env that are links out of the settings folder are denied by their real paths too', async () => {
+  const l = await layout('denials-env-links');
+  const { SF_ENV_FILE: _, ...env } = l.env;
+  const kept = join(l.root, 'kept');
+  await mkdir(kept);
+  for (const name of ['secrets.env', 'machine.env']) {
+    await writeFile(join(kept, name), 'SF_A=x\n');
+    await symlink(join(kept, name), join(l.config, name));
+  }
+  const denials = await pathDenials({ ...scope(l, 'job'), env });
+  for (const path of ['secrets.env', 'machine.env'].flatMap((name) => [join(l.config, name), join(kept, name)])) {
+    assert.ok(denials.sandbox.denyRead.includes(path) && denials.sandbox.denyWrite.includes(path), path);
+    assert.ok(denials.tools.includes(`Read(${absoluteRule(path)})`), path);
+  }
+});
+
 test('the factory developing itself: an installation that is, or holds, the own checkout is not denied for writing; other workspaces nested around the own checkout stay', async () => {
   const l = await layout('denials-self');
   const nested = join(l.install, 'repo');

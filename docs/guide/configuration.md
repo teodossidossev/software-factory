@@ -8,7 +8,7 @@ values and an example, as the code of this version reads them.
 
 | What | Where | Read |
 | --- | --- | --- |
-| Environment settings (`SF_*`, tokens) | `~/.config/software-factory/auth.env`, or the environment | by every `sf` command at its start |
+| Environment settings (`SF_*`, tokens) | the environment, or `secrets.env`, `machine.env` and `auth.env` in `~/.config/software-factory` ([The settings files](#the-settings-files-secretsenv-machineenv)) | by every `sf` command at its start |
 | The MCP token | `~/.local/state/software-factory/mcp-token` | by `sf serve` on every MCP request; printed with `sf mcp-url` |
 | Workspaces | `~/.config/software-factory/workspaces.json` | at every use (an edit applies at once) |
 | The norms (slice size, lead-time targets, decision documents) | `~/.config/software-factory/norms.json` | at every use; shown with `sf norms` ([Norms](#norms-normsjson)) |
@@ -30,26 +30,54 @@ a folder or link of another account, as a path under `/tmp` that someone else ma
 your home folder it also refuses a folder above the state directory that others, or a group other
 than your own private one, may write without the sticky bit (`chmod go-w` or `chmod +t` fixes it).
 
+## The settings files (secrets.env, machine.env)
+
+Every `sf` command first reads its settings from three files in the config directory, each of which may
+be missing. The factory writes none of them.
+
+| File | What goes there |
+| --- | --- |
+| `secrets.env` | Tokens, passwords and keys, `SF_NTFY_URL`, and the addresses of [messages after a merge](planning.md#a-message-after-the-merge) (`SF_…_SECRET`). |
+| `machine.env` | The other settings of the factory on this machine. It holds no secret, so you can show or copy it. |
+| `auth.env` | Either, read last ([The environment file](#the-environment-file-authenv)). |
+
+- **Order**: a name is looked for in the environment, then in `secrets.env`, `machine.env` and
+  `auth.env`. The first place that has it counts, even when its value there is empty.
+  The address of a message after a merge counts from the files alone, not from the environment.
+- **Another file**: when `SF_ENV_FILE` is set, only the file it names is read; when it is empty, none is.
+  `sf info` shows the files and whether each is there.
+- **What stands in no file**: `SF_ENV_FILE`, `SF_CONFIG_DIR`, `XDG_CONFIG_HOME` and `HOME` say where the
+  files are. Set them in the environment. A line with one of them, in any of the files, stops the command
+  with `<file>: <NAME> says where the settings files are. Set it in the environment, not in a file.`
+  Leave out of the files too, though nothing refuses them there: `SF_ACTOR`, which belongs to a shell,
+  and the keys that this page gives [for tests only](#for-tests-only) or
+  [for running the tests](#for-running-the-tests).
+- **A file that fails**: one that cannot be read, or has a line that is not `KEY=VALUE`, stops the
+  command. The message names the file, never the text of the line. The hooks of a planning copy print it
+  and let the session go on.
+- **An address that does not count**: a warning that asks for an address in `auth.env` can mean that an
+  earlier file has the name with a value that cannot be used (empty, or no `https` address). Correct it
+  in that file.
+
+Keep the secrets private: `chmod 600 ~/.config/software-factory/secrets.env`. The agents can read none of
+the three files. A planning copy gets the rules for this when it is set up, so before you write the two
+new files, run `sf planner setup <workspace>` once more for every planning copy, then end its open
+sessions and open them again.
+
 ## The environment file (auth.env)
 
-Every `sf` command first reads an environment file (the name `auth.env` is historical: it holds all
-settings, not only credentials).
+`auth.env` holds settings and secrets together (its name is historical) and is read last: a name in
+`secrets.env` or `machine.env` hides the same name here, even with an empty value. What follows holds for
+every settings file.
 
-- **Path**: `SF_ENV_FILE` when set (an empty value means no file at all), else
-  `<config directory>/auth.env`. The path is worked out before the file is read, so `SF_ENV_FILE`,
-  `SF_CONFIG_DIR` and `XDG_CONFIG_HOME` written inside the file cannot move the file itself (an
-  `SF_CONFIG_DIR` in it still moves the registry and the rules folder).
 - **Syntax**: one `KEY=VALUE` per line; blank lines and lines starting with `#` are skipped; an
   optional `export ` in front; spaces around `=` are allowed; one pair of matching `"…"` or `'…'`
   quotes around the value is removed. There are no escapes and no comments after a value
-  (`A=b # c` is the value `b # c`). Any other line (for example one without `=`) stops every `sf`
-  command with `invalid_env_file`. A missing file is fine.
-- **Priority**: a variable already set in the environment wins over the file, even when it is set
-  to the empty string.
+  (`A=b # c` is the value `b # c`). Within one file the last line of a name counts.
 - **When it applies**: `sf serve` reads its settings once at start, and each job's runner keeps the
   settings it started with. Change a value, then restart `sf serve` (see
   [Operations: updating](operations.md#updating-the-factory)). `sf check-task`, `sf rules`,
-  `sf info`, `sf notify-test` and `sf smoke` read the file in their own process.
+  `sf info`, `sf notify-test` and `sf smoke` read the files in their own process.
 - **Who sees the values**: the Implementer, the Claude review and the Task check get no `SF_*`
   variable; the Codex gate gets the environment without any `SF_*` variable; the Git host tokens
   never reach any child process and are never logged.
@@ -173,12 +201,12 @@ runs; `npm test` of the factory's own package still caps its test files at 4096 
 | `SF_DASHBOARD` | on | `off` | `off` starts no dashboard and removes the saved token. |
 | `SF_STATE_DIR` | `${XDG_STATE_HOME:-~/.local/state}/software-factory` | path | Jobs, the queue, the socket `sf.sock`, the dashboard token, the MCP token. The socket path must fit 107 bytes (`socket_path_too_long`). |
 | `SF_WORKTREE_ROOT` | `<state dir>/worktrees` | absolute path | Where each job's worktree is created: `<root>/<workspace>/<ticket>`. |
-| `SF_PLANNING_DIR` | `~/planning` | absolute path | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; a workspace named `prototypes` gets no planning copy. Under your home directory the factory's job sandboxes cannot read it. `sf serve` reads it too, for the prototypes it serves: set it in `auth.env`, since the service copies none from your shell. |
+| `SF_PLANNING_DIR` | `~/planning` | absolute path | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; a workspace named `prototypes` gets no planning copy. Under your home directory the factory's job sandboxes cannot read it. `sf serve` reads it too, for the prototypes it serves: set it in `machine.env`, since the service copies none from your shell. |
 | `SF_PLANNER_TRUST` | `ask` | `ask`, `auto`, empty | Who accepts Claude Code's trust dialog for a planning copy. `ask`: you do, once per copy, with `sf planner trust <workspace>`; `sf planner start` refuses a copy Claude Code does not trust yet. `auto` is your consent, given once: `sf planner setup`, and `sf planner start` for a copy not trusted yet, open Claude Code in the factory's own planning copy in a terminal of their own and accept the dialog as you would, so Claude Code saves the answer itself; only for the folder `sf planner setup` made, and only while it holds none of the repository's Claude Code configuration. Read by those two commands; anything else stops them (`invalid_config`). |
-| `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | path | `workspaces.json`, `auth.env` and `rules/`. |
+| `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | path | The folder of `workspaces.json`, `secrets.env`, `machine.env`, `auth.env` and `rules/`. Set it in the environment only: a line in a settings file is refused. |
 | `SF_COORDINATOR_WORKSPACE` | `software-factory` | a workspace name | The workspace whose checkout holds your coordinating Claude Code session: the Coordinator column of Settings' Skills section and of `sf skills` shows its skills from `<checkout>/.claude/settings.local.json` ([The Skills section](#the-skills-section)). Not registered: no column (`no_coordinator_workspace`). |
 | `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | `chat`, `user`, empty | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job leaves the command and this sender in the job's log, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `auth.env`, which every `sf` command reads. |
-| `SF_ENV_FILE` | `<config dir>/auth.env` | path, or empty for none | The environment file (above). |
+| `SF_ENV_FILE` | unset: `secrets.env`, `machine.env` and `auth.env` in `<config dir>` | path, or empty for none | The one file to read in the place of [the three](#the-settings-files-secretsenv-machineenv). Set it in the environment only: a line in a settings file is refused. |
 | `SF_HANDBOOK` | `factory/HANDBOOK.md` | path | The Handbook served to the Context owner. |
 | `SF_TUNNEL_SCRIPT` | `scripts/sf-tunnel.sh` of the clone | path | The tunnel script `sf up` starts. |
 | `SF_TUNNEL_HEALTH` | `127.0.0.1:8790` | `host:port` | Where `sf info` asks the tunnel client whether it is ready (`/readyz`). |
@@ -188,9 +216,10 @@ runs; `npm test` of the factory's own package still caps its test files at 4096 
 The tunnel wrapper `scripts/sf-tunnel.sh` reads three settings of its own (and `XDG_CONFIG_HOME`
 for their defaults). It is a shell script, not an `sf` command: it reads them from its environment
 only. The steps that need the MCP token it leaves to the `sf` CLI (`sf mcp-url`), which reads
-`auth.env` itself, so `SF_PORT` and `SF_STATE_DIR` set only there count. Started by `npm start` (`sf up`) it inherits the environment of `sf`, which includes the
-values from `auth.env`; started by `npm run tunnel` or by hand it does not read `auth.env`, so
-export them in that shell. Give `init`, `set-key`, `check` and `run` the same values: `check` (and
+`secrets.env`, `machine.env` and `auth.env` itself, so `SF_PORT` and `SF_STATE_DIR` set only there
+count. Started by `npm start` (`sf up`) it inherits the environment of `sf`, which includes the values
+from these files; started by `npm run tunnel` or by hand it reads none of them, so export its own
+settings in that shell. Give `init`, `set-key`, `check` and `run` the same values: `check` (and
 so `run`) refuses a profile whose key reference is not the current key file.
 
 | Key | Default | Allowed | Meaning |
@@ -571,7 +600,8 @@ The reference: [Rule checks](../../factory/README.md#rule-checks).
 The guard keeps the names of your other workspaces, your employer, your colleagues and your
 secrets out of what the factory publishes. It has two parts:
 
-- **Secrets, in every workspace.** The values of the secret settings of `auth.env` (every key ending
+- **Secrets, in every workspace.** The values of the secret settings of `secrets.env`, `machine.env`
+  and `auth.env`, also of one that an earlier file hides (every key ending
   in `TOKEN`, `SECRET`, `PASSWORD` or `API_KEY`, and `SF_NTFY_URL`), the dashboard and MCP tokens,
   and well-known key formats (private key blocks, GitHub, GitLab, OpenAI, Slack and AWS keys). You
   set nothing for this.

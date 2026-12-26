@@ -50,7 +50,8 @@ import { PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, prototypePage } from '../src/p
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Stream, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import type { DashboardDigests, DashboardPlanner } from '../src/dashboard.js';
 import type { PlannerSession } from '../src/planner-session.js';
-import { type Config, loadConfig, loadEnvFile } from '../src/config.js';
+import { type Config, loadConfig } from '../src/config.js';
+import { loadEnvFile } from '../src/env-file.js';
 import type { HealthCheck } from '../src/health.js';
 import { resolveAgent } from '../src/execution/workflow-agent-session.js';
 import { resolveWorkflowModel } from '../src/workflow-agent.js';
@@ -901,7 +902,7 @@ test('dashboard (SF-416): the settings a workflow references, with values and so
       HOME: temp, SF_STATE_DIR: join(temp, 'dash-workflows-settings-state'), SF_MODEL: 'claude-opus-5-5', SF_MAX_ITERATIONS: '8', SF_TASK_CHECK_CODEX: '',
       SF_GATE_FULL_PATHS: '/srv/SENTINEL_FULL/**,src/**', SF_PLANNING_DIR: '/home/SENTINEL_PLANNING', SF_GITHUB_TOKEN: 'SENTINEL_TOKEN', SF_CODEX_MODEL: '/opt/SENTINEL_CODEX/model',
     };
-    loadEnvFile(env, envFile);
+    loadEnvFile(env, [envFile]);
     const payload = (await readWorkflowView('app', config, false, loadConfig(env)))!;
     assert.ok(payload.selection?.state === 'ok');
     const rows = Object.fromEntries(payload.selection.settings.map((row) => [row.name, [row.value, row.source]]));

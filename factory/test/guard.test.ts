@@ -301,7 +301,7 @@ test('redactAdded: a term on a line the factory added is removed, the same term 
 });
 
 test('maskedMrTextProblem: a key cut off by the 100 characters the problem quotes is masked before the cut; a valid text has no problem', async () => {
-  const terms = await secretTerms({ stateDir: await dir('state'), envFile: undefined });
+  const terms = await secretTerms({ stateDir: await dir('state'), envFiles: [] });
   const key = `ghp_${'a'.repeat(36)}`;
   const title = `feat(X-1): ${'w'.repeat(81)} ${key}`;
   const problem = maskedMrTextProblem('X-1', `${title}\n\nbody\n`, terms)!;
@@ -326,7 +326,7 @@ test('a private regular expression that overlaps a secret never prints it: the s
   const env = join(await dir('env'), 'auth.env');
   const token = `tok${'R'.repeat(20)}`;
   await writeFile(env, `SF_GITHUB_TOKEN=${token}\n`);
-  const secrets = await secretTerms({ stateDir: state, envFile: env });
+  const secrets = await secretTerms({ stateDir: state, envFiles: [env] });
   const key = `AKIA${'Q'.repeat(16)}`;
   const terms = [...secrets, ...parsePrivateTerms('re:.+\nre:tok\\w{4}\n').terms];
   const cwd = await repo('overlap');
@@ -345,7 +345,7 @@ test('a private regular expression that overlaps a secret never prints it: the s
 });
 
 test('the sk- and xox patterns have a left boundary: a branch slug holding them is no hit, a standalone key is', async () => {
-  const terms = await secretTerms({ stateDir: await dir('state'), envFile: undefined });
+  const terms = await secretTerms({ stateDir: await dir('state'), envFiles: [] });
   assert.deepEqual(scanBranch('SF-70-the-task-check-s-guard-keeps-other-workspaces', terms), []);
   assert.deepEqual(scanBranch('feat-xoxb-1234567890-abc', terms), []);
   const keys = [`sk-${'A'.repeat(24)}`, `xoxb-${'1'.repeat(12)}`];
@@ -366,13 +366,21 @@ test('secretTerms: the secret keys of the environment file and the token files, 
   const dashboard = 'd'.repeat(64);
   await writeFile(join(state, 'dashboard-token'), `${dashboard}\n`);
   const exact = (terms: GuardTerm[]): string[] => terms.filter((term) => term.pattern.flags === 'g' && !/[[\\]/.test(term.text)).map((term) => term.text);
-  assert.deepEqual(exact(await secretTerms({ stateDir: state, envFile: env })), [token, ntfy, dashboard]);
+  assert.deepEqual(exact(await secretTerms({ stateDir: state, envFiles: [env] })), [token, ntfy, dashboard]);
+  // An earlier file has the token too, so its value alone counts as a setting: both values stay secret. A
+  // missing file gives nothing, and each file is read again at the next check.
+  const earlier = join(env, '..', 'secrets.env');
+  const covering = `tok${'y'.repeat(20)}`;
+  const files = [earlier, join(env, '..', 'machine.env'), env];
+  assert.deepEqual(exact(await secretTerms({ stateDir: state, envFiles: files })), [token, ntfy, dashboard]);
+  await writeFile(earlier, `SF_GITHUB_TOKEN=${covering}\n`);
+  assert.deepEqual(exact(await secretTerms({ stateDir: state, envFiles: files })), [covering, token, ntfy, dashboard]);
   const mcp = 'm'.repeat(64);
   await writeFile(join(state, 'mcp-token'), mcp);
-  const terms = await secretTerms({ stateDir: state, envFile: env });
+  const terms = await secretTerms({ stateDir: state, envFiles: [env] });
   assert.deepEqual(exact(terms), [token, ntfy, dashboard, mcp]);
   assert.ok(terms.every((term) => term.kind === 'secret' && term.label === 'secret'));
-  assert.deepEqual(exact(await secretTerms({ stateDir: await dir('state'), envFile: undefined })), []);
+  assert.deepEqual(exact(await secretTerms({ stateDir: await dir('state'), envFiles: [] })), []);
 
   // A generic pattern in an added line: a secret hit, printed as [secret].
   const cwd = await repo('secret');
@@ -391,7 +399,7 @@ test('secretTerms: the secret keys of the environment file and the token files, 
 
   // An environment file parseEnvFile refuses: guard_failed, without the line.
   await writeFile(env, 'not a setting line\n');
-  await assert.rejects(secretTerms({ stateDir: state, envFile: env }), (error: unknown) => {
+  await assert.rejects(secretTerms({ stateDir: state, envFiles: files }), (error: unknown) => {
     assert.ok(error instanceof FactoryError);
     assert.equal(error.code, 'guard_failed');
     assert.equal(error.message, 'auth.env could not be read for the secret check.');

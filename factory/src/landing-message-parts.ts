@@ -1,5 +1,5 @@
 // What a workspace's message after the merge is made of: its text with the job's words in it (finishedText)
-// and the address that the environment file has under its name (readAddress, messageAddress); and what is
+// and the address that an environment file has under its name (readAddress, messageAddress); and what is
 // kept of it: the record in the archived job's folder (readMessages, with the reads of a job's folders and
 // JSON files that it stands on: folders, readJson) and the time of its next try (messageNextAt). The sender
 // (src/landing-messages.ts) and the pages' data (src/dashboard-workflow.ts, src/dashboard-messages.ts) both
@@ -11,7 +11,7 @@ import { constants } from 'node:fs';
 import { open, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { envFilePath, parseEnvFile } from './config.js';
+import { envFilePaths, parseEnvFile } from './env-file.js';
 import { ADDRESS_NAME, MESSAGE_WORD } from './workflow-places.js';
 
 export const MESSAGES_FILE = 'landing-messages.json';
@@ -94,25 +94,53 @@ export async function regularFile(path: string, flags = 0): Promise<string | und
   }
 }
 
-// An address with its value in the environment file as it is written there, which URL normalizes.
+// An address with its value in its environment file as it is written there, which URL normalizes.
 export interface Address { url: URL; written: string }
+
+// The values of an environment file, none when it is missing. Throws for one that is no regular file,
+// cannot be read or has a malformed line.
+async function fileValues(path: string): Promise<Record<string, string>> {
+  let text: string | undefined;
+  try {
+    text = await regularFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return {};
+    }
+    throw error;
+  }
+  if (text === undefined) {
+    throw new Error('not a regular file');
+  }
+  return parseEnvFile(text);
+}
+
+// The value under a name in the first environment file that has the name, whatever the value is; the
+// files after it are not read. undefined when no file has the name; throws what fileValues throws.
+async function writtenAddress(name: string): Promise<string | undefined> {
+  for (const path of envFilePaths()) {
+    const values = await fileValues(path);
+    if (Object.hasOwn(values, name)) {
+      return values[name];
+    }
+  }
+  return undefined;
+}
 
 export async function readAddress(name: string): Promise<Address | undefined> {
   try {
-    const path = envFilePath();
-    const text = path === undefined ? undefined : await regularFile(path);
-    const written = text === undefined ? undefined : parseEnvFile(text)[name];
+    const written = await writtenAddress(name);
     const url = written === undefined ? null : URL.parse(written);
     return url?.protocol === 'https:' ? { url, written: written! } : undefined;
-  } catch { // no file, one that cannot be read or one with a malformed line: there is no address
+  } catch { // a file that is no regular one, cannot be read or has a malformed line: there is no address
     return undefined;
   }
 }
 
-// The https address under a name in the environment file (envFilePath), read each time, so a new line
-// counts at once; a variable that only the environment has does not count. undefined for a file that is
-// missing, turned off, unreadable or holds a line that is no KEY=VALUE, and for a value that is no https
-// address.
+// The https address under a name in the first environment file that has it (envFilePaths), read each
+// time, so a new line counts at once; a variable that only the environment has does not count.
+// undefined when no file has the name, when a file up to it is unreadable, no regular file or holds a
+// line that is no KEY=VALUE, and for a value that is no https address.
 export const messageAddress = async (name: string): Promise<URL | undefined> => (await readAddress(name))?.url;
 
 // The text with each {word} replaced by its value, the three characters that Slack reads as a link or a

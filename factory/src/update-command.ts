@@ -3,18 +3,19 @@
 // arguments and options; the update itself is src/update.ts.
 import { spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
-import { basename, join, relative } from 'node:path';
+import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 import { failedAutoUpdate, installedClone, runAutoUpdate } from './auto-update.js';
 import { UsageError } from './commands.js';
-import { envFilePath, serviceMemoryMax, stateDir } from './config.js';
+import { serviceMemoryMax, stateDir } from './config.js';
+import { EnvFileError } from './env-file.js';
 import { FactoryError } from './errors.js';
 import { gitToplevel } from './git.js';
 import { callSocket } from './ipc.js';
 import { updateService } from './service.js';
 import { type CommandResult, runUpdate, type UpdateOptions, type UpdateServer } from './update.js';
 
-// What the command needs of the CLI: the settings of auth.env loaded, which gives the shell's environment for the service, whether sf serve
+// What the command needs of the CLI: the settings files loaded, which gives the shell's environment for the service, whether sf serve
 // answers and the pid it reports, and this package's root.
 export interface UpdateCommandDeps {
   loadEnv: () => NodeJS.ProcessEnv;
@@ -75,10 +76,10 @@ export async function updateCommand(args: string[], deps: UpdateCommandDeps): Pr
   process.exitCode = await runAutoUpdate(options);
 }
 
-// The failure as sf update --auto tells it: the file by its name, without the line's number that parseEnvFile's message gives.
+// The failure as sf update --auto tells it: a line that is not KEY=VALUE by its file, without the line's number; any other as it is.
 function withoutEnvLine(error: unknown): unknown {
-  return error instanceof FactoryError && error.code === 'invalid_env_file'
-    ? new FactoryError(error.code, `invalid_env_file: ${basename(envFilePath() ?? 'auth.env')} has a line that is not KEY=VALUE; correct it.`) : error;
+  return error instanceof EnvFileError && error.line !== undefined
+    ? new FactoryError(error.code, `invalid_env_file: ${error.file} has a line that is not KEY=VALUE; correct it.`) : error;
 }
 
 // npm with stdout and stderr together. It runs code of other people's packages, so it gets none of the

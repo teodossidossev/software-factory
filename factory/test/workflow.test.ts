@@ -30,8 +30,9 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { socketCommand } from '../src/commands.js';
-import { type Config, loadEnvFile, settingSources } from '../src/config.js';
+import { type Config, settingSources } from '../src/config.js';
 import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings, type WorkflowViewConfig } from '../src/dashboard-workflow.js';
+import { loadEnvFile } from '../src/env-file.js';
 import type { SkillList } from '../src/planning-skills.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
@@ -928,8 +929,8 @@ test('sf workflow validate reads the environment file first: its SF_REVIEW decid
   refusedWith(await validated(READING, { env: 'SF_REVIEW=off\n', extra: unsaid }), `workflows/demo.yaml:8:7: ${NO_READING}`);
 
   const broken = await validated(undefined, { env: 'not a SENTINEL line\n' });
-  refusedWith(broken, 'sf: Not a KEY=VALUE line: line 1.');
-  refusedWith(sf(['workflow', 'validate', 'Bad_Name'], broken.config), 'sf: Not a KEY=VALUE line: line 1.');
+  refusedWith(broken, 'sf: auth.env: Not a KEY=VALUE line: line 1.');
+  refusedWith(sf(['workflow', 'validate', 'Bad_Name'], broken.config), 'sf: auth.env: Not a KEY=VALUE line: line 1.');
   for (const args of [['workflow', 'validate'], ['workflow', 'validate', 'demo', 'extra'], ['workflow', 'check', 'demo']]) {
     const wrong = sf(args, broken.config);
     assert.deepEqual([wrong.status, wrong.stdout, wrong.stderr.split('\n')[0]], [2, '', 'sf: workflow needs validate <workspace>.'], args.join(' '));
@@ -2856,7 +2857,7 @@ async function limitConfig(env: Record<string, string>, file = ''): Promise<Conf
   const path = join(await settings(), 'auth.env');
   await writeFile(path, file);
   const merged: NodeJS.ProcessEnv = { ...env };
-  loadEnvFile(merged, path);
+  loadEnvFile(merged, [path]);
   const number = (name: string, fallback: number): number => Number(merged[name] || fallback);
   return {
     ...BOTH, quickFixMaxLines: number('SF_QUICK_FIX_MAX_LINES', 30), quickFixMaxFiles: number('SF_QUICK_FIX_MAX_FILES', 2), toolStallMin: number('SF_TOOL_STALL_MIN', 10),

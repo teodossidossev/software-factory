@@ -479,12 +479,14 @@ const permissionsWith = (reads: string[]): unknown => ({
 });
 
 test('plannerSettings: reading tools, Write and Edit in the prototypes folder alone, the secrets of this environment denied, the shell sandboxed', () => {
-  // SF_ENV_FILE and HOME only: Claude Code's configuration and the tunnel profile under HOME, and
-  // ~/.claude/.credentials.json once, with Claude Code's configuration (not again with the home
-  // directory's credentials).
-  const plain = plannerSettings({ SF_ENV_FILE: '/srv/sf/auth.env', HOME: '/home/u' }, '/var/sf/state', ['/p/app'], '/p/prototypes/app');
+  // The settings folder and HOME only: its three settings files, none of which exists, Claude Code's
+  // configuration and the tunnel profile under HOME, and ~/.claude/.credentials.json once, with Claude
+  // Code's configuration (not again with the home directory's credentials).
+  const plain = plannerSettings({ SF_CONFIG_DIR: '/srv/sf', HOME: '/home/u' }, '/var/sf/state', ['/p/app'], '/p/prototypes/app');
   assert.deepEqual(plain, {
     permissions: permissionsWith([
+      'Read(//srv/sf/secrets.env)',
+      'Read(//srv/sf/machine.env)',
       'Read(//srv/sf/auth.env)',
       'Read(//var/sf/state/mcp-token)',
       'Read(//var/sf/state/dashboard-token)',
@@ -510,14 +512,17 @@ test('plannerSettings: reading tools, Write and Edit in the prototypes folder al
     enableArtifact: false,
   });
 
-  // Every override: the rules follow them; the state directory's glob characters are escaped in the
-  // rules, not in denyRead.
+  // Every override: the rules follow them, the file of SF_ENV_FILE besides the settings folder's three;
+  // the state directory's glob characters are escaped in the rules, not in denyRead.
   const moved = plannerSettings({
-    SF_ENV_FILE: '/etc/sf/auth.env', HOME: '/home/v', CLAUDE_CONFIG_DIR: '/opt/claude', TUNNEL_CLIENT_PROFILE_DIR: '/opt/tunnel', XDG_CONFIG_HOME: '/home/v/xdg',
+    SF_CONFIG_DIR: '/srv/sf', SF_ENV_FILE: '/etc/sf/own.env', HOME: '/home/v', CLAUDE_CONFIG_DIR: '/opt/claude', TUNNEL_CLIENT_PROFILE_DIR: '/opt/tunnel', XDG_CONFIG_HOME: '/home/v/xdg',
   }, '/data/sf(2)/state', ['/p/app'], '/p/prototypes/app');
   assert.deepEqual(moved, {
     permissions: permissionsWith([
-      'Read(//etc/sf/auth.env)',
+      'Read(//srv/sf/secrets.env)',
+      'Read(//srv/sf/machine.env)',
+      'Read(//srv/sf/auth.env)',
+      'Read(//etc/sf/own.env)',
       'Read(//data/sf\\(2\\)/state/mcp-token)',
       'Read(//data/sf\\(2\\)/state/dashboard-token)',
       'Read(//opt/claude/settings.json)',
@@ -545,9 +550,12 @@ test('plannerSettings: reading tools, Write and Edit in the prototypes folder al
     enableArtifact: false,
   });
 
-  // SF_ENV_FILE empty: no environment file, no rule for one.
-  const noEnvFile = plannerSettings({ SF_ENV_FILE: '', HOME: '/home/w' }, '/home/w/.local/state/software-factory', ['/p/app'], '/p/prototypes/app');
+  // SF_ENV_FILE empty: no file is read, and the settings folder's three are denied all the same.
+  const noEnvFile = plannerSettings({ SF_CONFIG_DIR: '/srv/sf', SF_ENV_FILE: '', HOME: '/home/w' }, '/home/w/.local/state/software-factory', ['/p/app'], '/p/prototypes/app');
   const noEnvFileReads = [
+    'Read(//srv/sf/secrets.env)',
+    'Read(//srv/sf/machine.env)',
+    'Read(//srv/sf/auth.env)',
     'Read(//home/w/.local/state/software-factory/mcp-token)',
     'Read(//home/w/.local/state/software-factory/dashboard-token)',
     'Read(//home/w/.claude/settings.json)',
@@ -574,9 +582,18 @@ test('plannerSettings: reading tools, Write and Edit in the prototypes folder al
     enableArtifact: false,
   });
 
+  // A relative SF_ENV_FILE and a relative SF_CONFIG_DIR: absolute rules, from the working directory. A file
+  // of the settings folder that SF_ENV_FILE names has one rule.
+  const envRules = (env: NodeJS.ProcessEnv): string[] => plannerSettings({ HOME: '/home/w', ...env }, '/var/sf/state', ['/p/app'], '/p/prototypes/app')
+    .permissions.deny.filter((rule) => rule.endsWith('.env)'));
+  const three = (folder: string): string[] => ['secrets', 'machine', 'auth'].map((name) => `Read(/${folder}/${name}.env)`);
+  assert.deepEqual(envRules({ SF_CONFIG_DIR: '/srv/sf', SF_ENV_FILE: 'conf/own.env' }), [...three('/srv/sf'), `Read(${absoluteRule(process.cwd())}/conf/own.env)`]);
+  assert.deepEqual(envRules({ SF_CONFIG_DIR: 'conf' }), three(`${absoluteRule(process.cwd()).slice(1)}/conf`));
+  assert.deepEqual(envRules({ SF_CONFIG_DIR: '/srv/sf', SF_ENV_FILE: '/srv/sf/auth.env' }), three('/srv/sf'));
+
   // PF-3: the copy's two spellings, each denied, in their order; a prototypes folder whose path
   // holds [ is escaped in the Edit rule, plain in additionalDirectories and denyWrite.
-  const linked = plannerSettings({ SF_ENV_FILE: '', HOME: '/home/w' }, '/home/w/.local/state/software-factory', ['/p/link/app', '/p/real/app'], '/p/x[1]/prototypes/app');
+  const linked = plannerSettings({ SF_CONFIG_DIR: '/srv/sf', SF_ENV_FILE: '', HOME: '/home/w' }, '/home/w/.local/state/software-factory', ['/p/link/app', '/p/real/app'], '/p/x[1]/prototypes/app');
   assert.deepEqual(linked, {
     permissions: {
       allow: [...PLANNER_ALLOW, 'Edit(//p/x\\[1\\]/prototypes/app/**)'],
@@ -588,7 +605,7 @@ test('plannerSettings: reading tools, Write and Edit in the prototypes folder al
     enableArtifact: false,
   });
   // A spelling given twice is denied once.
-  assert.deepEqual(plannerSettings({ SF_ENV_FILE: '', HOME: '/home/w' }, '/home/w/.local/state/software-factory', ['/p/app', '/p/app'], '/p/prototypes/app'), noEnvFile);
+  assert.deepEqual(plannerSettings({ SF_CONFIG_DIR: '/srv/sf', SF_ENV_FILE: '', HOME: '/home/w' }, '/home/w/.local/state/software-factory', ['/p/app', '/p/app'], '/p/prototypes/app'), noEnvFile);
 
   for (const settings of [plain, moved, noEnvFile, linked]) {
     // RO-2: the planner reads the user's rules and requests with the Read tool.
@@ -833,6 +850,16 @@ test('PW-5: sf planner waiting exits 0 with no stdin, for an unknown workspace a
     await mkdir(envFile);
     const unreadable = await runCli(env, ['planner', 'waiting', 'app']);
     assert.deepEqual([unreadable.code, unreadable.stderr], [0, 'sf planner waiting: auth.env could not be read.\n']);
+    // The file that failed is named, whichever of them it is; one that says where the files are, in the
+    // words that say what to do.
+    for (const [text, words] of [
+      ['SF_NTFY_TOKEN secret-in-a-broken-line\n', 'machine.env could not be read.'],
+      ['SF_CONFIG_DIR=/secret-folder\n', 'machine.env: SF_CONFIG_DIR says where the settings files are. Set it in the environment, not in a file.'],
+    ] as const) {
+      await writeFile(join(env.config, 'machine.env'), text);
+      const refused = await runCli(env, ['planner', 'waiting', 'app']);
+      assert.deepEqual([refused.code, refused.stdout, refused.stderr], [0, '', `sf planner waiting: ${words}\n`]);
+    }
     assert.equal(received.length, 3);
   } finally {
     ntfy.closeAllConnections();

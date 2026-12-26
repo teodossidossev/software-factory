@@ -406,6 +406,31 @@ test('the address: read from the environment file each time, https alone; a miss
       await settings(env.config, undefined, text);
       assert.equal(await address(), expected, text);
     }
+    // The first of the three files that has the name counts, whatever its value; one before it that is
+    // broken gives none, one after it is not read.
+    const [secrets, machine] = [join(env.config, 'secrets.env'), join(env.config, 'machine.env')];
+    const line = (place: string): string => `SF_TEAM_SECRET=https://chat.invalid/${place}\n`;
+    await settings(env.config, undefined, line('auth'));
+    for (const [secretsText, machineText, expected] of [
+      [line('secrets'), undefined, 'https://chat.invalid/secrets'], [undefined, line('machine'), 'https://chat.invalid/machine'], ['SF_OTHER_SECRET=x\n', 'SF_MODEL=m\n', 'https://chat.invalid/auth'],
+      [line('secrets'), 'not a line\n', 'https://chat.invalid/secrets'], [undefined, 'not a line\n', undefined],
+      ['SF_TEAM_SECRET=\n', undefined, undefined], ['SF_TEAM_SECRET=http://chat.invalid/secrets\n', line('machine'), undefined],
+    ] as const) {
+      for (const [path, text] of [[secrets, secretsText], [machine, machineText]] as const) {
+        await rm(path, { force: true });
+        if (text !== undefined) {
+          await writeFile(path, text);
+        }
+      }
+      assert.equal(await address(), expected, `${secretsText}|${machineText}`);
+    }
+    // Something there that is no regular file is no missing one.
+    await rm(secrets);
+    await rm(machine);
+    await mkdir(machine);
+    assert.equal(await address(), undefined);
+    await rm(machine, { recursive: true });
+    assert.equal(await address(), 'https://chat.invalid/auth');
     process.env.SF_ENV_FILE = join(env.config, 'auth.env');
     await writeFile(process.env.SF_ENV_FILE, 'SF_TEAM_SECRET=https://chat.invalid/c\n');
     assert.equal(await address(), 'https://chat.invalid/c');

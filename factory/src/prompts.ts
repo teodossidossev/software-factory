@@ -291,7 +291,7 @@ export function checkPrompt(
       '- Zoom out: a part of the Task the stated goal does not need is `overreach`.',
       '- Give every finding a kind, a severity, where (the Task section, or path:line), the problem and what the Task should say instead. Severities:',
       ...SEVERITIES.map((severity: Severity) => `  - \`${severity}\`: ${SEVERITY_DEFINITIONS[severity]}.`),
-      '- files: every file you expect the change to create, modify or delete, tests and docs included. When the front matter has `scope:`, a file you expect outside it is `missing`, and a scope entry no expected file needs is `overreach`.',
+      '- files: every file you expect the change to create, modify or delete, tests and docs included. When the front matter has `scope:`, a file you expect outside it is `missing`, and a scope entry no expected file needs is `overreach`. The factory itself compares the number of these files with the workspace\'s norm of a change slice, which you do not see: make no finding about the size of the change.',
       '- verdict: `ready` when no finding is a blocker or major; `not_ready` otherwise. The factory applies this rule to your findings, whatever you write.',
     ),
     ...(followUp === undefined ? [] : FOLLOW_UP_LINES),

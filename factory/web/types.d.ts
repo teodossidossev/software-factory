@@ -5,6 +5,7 @@
 type JobState =
   | 'starting'
   | 'working'
+  | 'running_step'
   | 'awaiting_review'
   | 'needs_human'
   | 'paused'
@@ -13,6 +14,7 @@ type JobState =
   | 'handed_over'
   | 'preparing_mr'
   | 'pushed'
+  | 'completed'
   | 'aborted'
   | 'failed';
 
@@ -20,7 +22,7 @@ type OnLimitRule = 'resume-then-queue' | 'resume-only' | 'wait';
 
 type HandoffMode = 'checkout' | 'off';
 
-type PauseStep = 'turn' | 'review' | 'gate' | 'simplify' | 'mr_text' | 'mr_rebase' | 'move_rebase';
+type PauseStep = 'turn' | 'review' | 'gate' | 'simplify' | 'mr_text' | 'mr_rebase' | 'move_rebase' | 'workflow_step';
 
 type StopKind = 'decision' | 'error';
 type StopGroup = 'gate' | 'ledger' | 'limit' | 'simplify' | 'tests';

@@ -10,12 +10,12 @@ import type { Config } from '../config.js';
 import { type CodexRunSettings, GATE_REVIEWER, type GateOutcome } from '../gate.js';
 import { type GateOverride, type GateRecord, type Job, type JobStore, now, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
 import { withoutEmptyReasons } from '../review-delta.js';
-import { LAST_REVIEWER, type LastReviewOutput } from '../last-review.js';
+import { LAST_REVIEWER, lastReviewComments, type LastReviewOutput } from '../last-review.js';
 import { type LedgerEntry, SIMPLIFIER } from '../ledger.js';
 import { ownStepResult } from '../own-step-result.js';
 import { type RecordedSkills, REVIEWER, type ReviewOutcome, type ReviewOutput, type StructuredOutcome, type Verdict } from '../review.js';
-import { readReviewerResult, recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
-import { lastReviewResult, metricsOf, type ResultRole, simplifyResult, verdictResult } from '../review-results.js';
+import { readReviewerResult, recordLaunchedResult, recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
+import { lastReviewResult, metricsOf, type ResultRole, type ReviewResult, safeText, type Scrub, simplifyResult, verdictResult } from '../review-results.js';
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
 import type { EventRecord } from '../job-events.js';
 import type { TestsRecord } from '../test-command.js';
@@ -211,9 +211,25 @@ export async function recordLastReview(jobs: JobStore, job: Job, iteration: numb
   }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined));
 }
 
-export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number, stepId: string, outcome: StructuredOutcome<LastReviewOutput>, fix: boolean, settings: ClaudeSettings, cancelled = false): Promise<ResultAttemptRef | undefined> {
-  return recordPublishedResult(jobs, job, 'skill', iteration, outcome.startedAt, (scrub, attempt) => ownStepResult(iteration, stepId, outcome.ok ? outcome.output : undefined, fix, metricsOf({
+// The visit of the step that launched the session, the session's ID chosen before the launch, and
+// whether the workflow may follow what it says.
+export interface OwnStepLaunch { visit: string; session: string; routable: boolean }
+
+// With a launch, the result keeps the session's ID and what recovery needs without the event log.
+export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number, stepId: string, outcome: StructuredOutcome<LastReviewOutput>, fix: boolean, settings: ClaudeSettings, cancelled = false, launch?: OwnStepLaunch): Promise<ResultAttemptRef | undefined> {
+  const make = (scrub: Scrub, attempt: string): ReviewResult => ownStepResult(iteration, stepId, outcome.ok ? outcome.output : undefined, fix, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null,
     model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort, role: 'advisory',
-  }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined));
+  }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined);
+  if (launch === undefined) {
+    return recordPublishedResult(jobs, job, 'skill', iteration, outcome.startedAt, make);
+  }
+  return recordLaunchedResult(jobs, job, iteration, launch.session, (scrub, attempt) => {
+    // Redact before the cut, which could leave part of a secret visible.
+    const kept = outcome.ok ? lastReviewComments({ ...outcome.output, summary: safeText(outcome.output.summary, scrub) }) : undefined;
+    return { ...make(scrub, attempt), own: {
+      workflow_attempt: launch.visit, started_at: outcome.startedAt, ended_at: outcome.endedAt, summary: kept?.summary ?? '', error: outcome.ok ? null : safeText(outcome.message, scrub),
+      left_out: kept?.dropped ?? 0, routable: launch.routable,
+    } };
+  });
 }

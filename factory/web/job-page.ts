@@ -25,8 +25,8 @@ function keepFocus(container: HTMLElement, work: () => void): void {
 }
 
 const STATE_HEAD: Readonly<Record<JobState, string>> = {
-  starting: 'Starting', working: 'Working', awaiting_review: 'In review', needs_human: 'Waiting for you', paused: 'Paused', waiting_limit: 'Waiting for limits',
-  ready_for_human_review: 'Ready for you', handed_over: 'In your checkout', preparing_mr: 'Writing the MR', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
+  starting: 'Starting', working: 'Working', running_step: 'Running a workflow step', awaiting_review: 'In review', needs_human: 'Waiting for you', paused: 'Paused', waiting_limit: 'Waiting for limits',
+  ready_for_human_review: 'Ready for you', handed_over: 'In your checkout', preparing_mr: 'Writing the MR', pushed: 'Pushed', completed: 'Workflow completed', aborted: 'Aborted', failed: 'Failed',
 };
 
 function roundLine(job: JobRow): string {

@@ -4,6 +4,7 @@
 // not, what its session gets, and every interruption while it runs: one attempt of the step, one result
 // used, each session charged once. Every job that is not aborted, over its budget or without reviews ends ready.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { chmod, link, mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -173,15 +174,15 @@ async function shownOf(w: World): Promise<OwnStepShown[]> {
 }
 
 // The end of every flow of one attempt of the step on iteration 1: the attempt completed on the last
-// result, every session that left a result charged once, in the run's total too (cost: what every
-// session of the job is known to have spent).
-async function charged(w: World, results: number, cost: number): Promise<void> {
+// result, every session charged once, in the run's total too (cost: what every session of the job is
+// known to have spent). lost: the sessions that left no result.
+async function charged(w: World, results: number, cost: number, lost: readonly string[] = []): Promise<void> {
   const checkpoint = await checkpointOf(w);
   const [attempt, ...others] = attemptsOf(checkpoint);
   assert.deepEqual([others.length, attempt!.disposition], [0, 'completed']);
   const ids = (await resultsOf(w)).map(({ id }) => id);
   assert.equal(ids.length, results);
-  assert.deepEqual([...attempt!.settled_sessions ?? []].sort(), ids);
+  assert.deepEqual([...attempt!.settled_sessions ?? []].sort(), [...ids, ...lost].sort());
   assert.ok(attempt!.resultRef!.path.includes(ids.at(-1)!), 'bound to the last session\'s result');
   spentIs(checkpoint, cost);
 }
@@ -397,13 +398,21 @@ describe('an interruption while the step runs', { concurrency: 4 }, () => {
   const interrupted = (name: string, cut: Fields, work: (w: World) => Promise<void>, more: Partial<Setup> = {}): Promise<void> => flow(name, { turns: [FIRST, PREPARED], reviews: [cut, AFTER_CUT, CLEAN], ...more }, work);
   const answered = (w: World): Promise<void> => eventually('the session\'s answer', w, () => exists(home(w, 'cut')));
   // After the interruption: the same attempt ran again, and only what its last session said was used.
-  async function ranAgain(w: World, results: number, cost: number): Promise<void> {
+  async function ranAgain(w: World, results: number, cost: number, lost: readonly string[] = []): Promise<void> {
     await ready(w);
     assert.deepEqual([await sessionsOf(w), await fixOf(w), (await jobOf(w)).iteration], [[`${STEP} 1`, `${STEP} 1`, 'review 1'], undefined, 1]);
-    await charged(w, results, cost);
+    await charged(w, results, cost, lost);
     const events = await ownEvents(w);
     assert.deepEqual(events.map((event) => event.ignored), [...Array.from({ length: results - 1 }, () => true), undefined]);
+    assert.deepEqual(await routableOf(w), [...Array.from({ length: results - 1 }, () => false), true]);
   }
+  const routableOf = async (w: World): Promise<Array<boolean | undefined>> => (await resultsOf(w)).map(({ result }) => result.own?.routable);
+  const markOf = async (w: World): Promise<string> => {
+    const session = attemptsOf(await checkpointOf(w))[0]?.own_launch?.session;
+    assert.ok(session !== undefined, 'the launch has no mark');
+    return session;
+  };
+  const checkpointText = (w: World): Promise<string> => readFile(join(w.dir, CHECKPOINT_FILE), 'utf8');
 
   test('Abort: its session ends, charged, and nothing follows', TIMEOUT, () => interrupted('abort', CUT, async (w) => {
     await answered(w);
@@ -426,7 +435,8 @@ describe('an interruption while the step runs', { concurrency: 4 }, () => {
     await ranAgain(w, 2, REST + 0.3);
   }));
 
-  test('a usage limit and its reset', TIMEOUT, () => interrupted('limit', { subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 3s"], costTotal: 0.1 }, async (w) => {
+  const LIMIT = { subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 3s"], costTotal: 0.1 };
+  test('a usage limit and its reset', TIMEOUT, () => interrupted('limit', LIMIT, async (w) => {
     await inState(w, 'waiting_limit');
     await runnerGone(w);
     // Charged before the job parked.
@@ -435,6 +445,31 @@ describe('an interruption while the step runs', { concurrency: 4 }, () => {
     assert.deepEqual(await sessionsOf(w), [`${STEP} 1`, `${STEP} 1`, 'review 1']);
     await charged(w, 2, REST + 0.3);
     assert.deepEqual((await ownEvents(w)).map((event) => typeof event.error), ['string', 'undefined']);
+    assert.deepEqual(await routableOf(w), [false, true]);
+  }));
+
+  // What the sandbox's refusal leaves of the launch: no mark, no admission, nothing charged for it.
+  async function refusedLaunch(w: World, settled: readonly string[], cost: number): Promise<void> {
+    const checkpoint = await checkpointOf(w);
+    assert.deepEqual(attemptsOf(checkpoint).map((each) => [each.disposition, each.own_launch, each.admitted_at, each.settled_sessions ?? []]), [['active', undefined, undefined, settled]]);
+    assert.equal(checkpoint.usage.claude_usd.complete, true);
+    spentIs(checkpoint, cost);
+  }
+
+  test('a usage limit, then a sandbox that does not start, and Retry: the last session alone is followed, and each is charged once', TIMEOUT, () => interrupted('limit-sandbox', { ...LIMIT, startFile: 'step', waitFile: 'go' }, async (w) => {
+    await eventually('the step', w, () => exists(home(w, 'step')));
+    // The scratch that the next launch gets too, its .claude.json with a second link.
+    await link(join(scratchRoot(w.dir), scratchKey('last_review', STEP), 'config', '.claude.json'), home(w, 'second'));
+    await writeFile(home(w, 'go'), '');
+    await inState(w, 'needs_human', 'sandbox_unavailable');
+    await runnerGone(w);
+    await refusedLaunch(w, (await resultsOf(w)).map(({ id }) => id), 0.1123);
+    assert.deepEqual(await routableOf(w), [false]);
+    await unlink(home(w, 'second'));
+    await done(w, 'retry');
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await routableOf(w)], [[`${STEP} 1`, `${STEP} 1`, 'review 1'], [false, true]]);
+    await charged(w, 2, REST + 0.3);
   }));
 
   test('an expired sign-in and Go on', TIMEOUT, () => interrupted('sign-in', SIGN_IN, async (w) => {
@@ -455,6 +490,7 @@ describe('an interruption while the step runs', { concurrency: 4 }, () => {
     await inState(w, 'needs_human', 'sandbox_unavailable');
     await runnerGone(w);
     assert.deepEqual([await sessionsOf(w), await resultsOf(w), await ownEvents(w)], [[], [], []]);
+    await refusedLaunch(w, [], 0.0123);
     await unlink(home(w, 'second'));
     await done(w, 'retry');
     await ready(w);
@@ -462,11 +498,77 @@ describe('an interruption while the step runs', { concurrency: 4 }, () => {
     assert.deepEqual(attemptsOf(await checkpointOf(w)).map((each) => [each.disposition, each.settled_sessions?.length]), [['completed', 1]]);
   }));
 
-  // The killed runner's session left no record: what it spent is unknown.
+  test('a session that cannot be prepared (no copy of the Task) and Retry review: a failed result, the launch keeps its mark, and the step runs again', TIMEOUT, () => flow('unprepared', {
+    turns: [{ ...FIRST, startFile: 'first', waitFile: 'go' }, PREPARED], reviews: [AFTER_CUT, CLEAN],
+  }, async (w) => {
+    await eventually('the first turn', w, () => exists(home(w, 'first')));
+    const copies = (await Promise.all(['review-task.md', 'task.md'].map(async (name) => ({ path: join(w.dir, name), text: await readFile(join(w.dir, name), 'utf8').catch(() => undefined) })))).filter(({ text }) => text !== undefined);
+    await Promise.all(copies.map(({ path }) => unlink(path)));
+    await writeFile(home(w, 'go'), '');
+    await inState(w, 'needs_human', 'review_failed');
+    await runnerGone(w);
+    const session = await markOf(w);
+    const failed = await checkpointOf(w);
+    assert.deepEqual((await resultsOf(w)).map(({ id, result }) => [id, result.status, result.own?.routable]), [[session, 'fail', true]]);
+    assert.match((await resultsOf(w))[0]!.result.own!.error!, /^The session could not start: the job has no copy of /);
+    // Nobody measured the session, so its usage is unknown.
+    assert.deepEqual([await sessionsOf(w), attemptsOf(failed).map((each) => each.settled_sessions), failed.usage.claude_usd.complete], [[], [[session]], false]);
+    spentIs(failed, 0.0123);
+    await Promise.all(copies.map(({ path, text }) => writeFile(path, text!)));
+    await done(w, 'review');
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await fixOf(w)], [[`${STEP} 1`, 'review 1'], undefined]);
+    spentIs(await checkpointOf(w), REST + 0.2);
+  }));
+
+  // The step's session ends while its result cannot be written: the job stops, its launch marked and
+  // its session settled with unknown usage. Returns that session.
+  async function unwritten(w: World, words: RegExp): Promise<string> {
+    await eventually('the step', w, () => exists(home(w, 'step')));
+    const folder = w.jobs.iterationDir('app', T, 1);
+    await chmod(folder, 0o500);
+    await writeFile(home(w, 'go'), '');
+    await inState(w, 'needs_human', 'review_failed').finally(() => chmod(folder, 0o700));
+    await runnerGone(w);
+    assert.match((await jobOf(w)).error!.message, words);
+    const session = await markOf(w);
+    const checkpoint = await checkpointOf(w);
+    assert.deepEqual([await resultsOf(w), attemptsOf(checkpoint).map((each) => each.settled_sessions), checkpoint.usage.claude_usd.complete], [[], [[session]], false]);
+    spentIs(checkpoint, 0.0123);
+    return session;
+  }
+  for (const [what, end, words] of [['an answer', answer(CHANGE), /Its result could not be recorded\./], ['a failure', { noOutput: true }, /returned no structured output/]] as const) {
+    test(`${what} whose file cannot be written, and Retry review: the step runs again, and the first session is settled once`, TIMEOUT, () => flow(`unwritten-${what.at(-1)}`, {
+      turns: [FIRST, PREPARED], reviews: [{ ...end, costTotal: 0.1, startFile: 'step', waitFile: 'go' }, AFTER_CUT, CLEAN],
+    }, async (w) => {
+      const session = await unwritten(w, words);
+      await done(w, 'review');
+      await ready(w);
+      assert.deepEqual([await sessionsOf(w), await fixOf(w)], [[`${STEP} 1`, `${STEP} 1`, 'review 1'], undefined]);
+      const checkpoint = await checkpointOf(w);
+      assert.deepEqual(attemptsOf(checkpoint).map((each) => each.settled_sessions), [[session], (await resultsOf(w)).map(({ id }) => id)]);
+      spentIs(checkpoint, REST + 0.2);
+    }));
+
+    test(`${what} whose file cannot be written, and a message: the Implementer gets it once, the round follows without the step, and the session is settled once`, TIMEOUT, () => flow(`unwritten-say-${what.at(-1)}`, {
+      turns: [FIRST, FIXED, PREPARED], reviews: [{ ...end, costTotal: 0.1, startFile: 'step', waitFile: 'go' }, CLEAN],
+    }, async (w) => {
+      const session = await unwritten(w, words);
+      await done(w, 'say', 'Be polite.');
+      await ready(w);
+      assert.deepEqual([await sessionsOf(w), await fixOf(w)], [[`${STEP} 1`, 'review 2'], undefined]);
+      assert.equal((await fakeLog(w.env)).filter(({ prompt }) => prompt.includes('Be polite.')).length, 1);
+      const checkpoint = await checkpointOf(w);
+      assert.deepEqual([attemptsOf(checkpoint).map((each) => each.settled_sessions), checkpoint.usage.claude_usd.complete], [[[session]], false]);
+    }));
+  }
+
+  // The killed runner's session left no result: its ID is known from the launch, what it spent is not.
   test('a killed runner and a new sf serve', TIMEOUT, () => interrupted('killed', CUT, async (w) => {
     await answered(w);
+    const session = await markOf(w);
     await killed(w);
-    await ranAgain(w, 1, REST + 0.2);
+    await ranAgain(w, 1, REST + 0.2, [session]);
     assert.equal((await checkpointOf(w)).usage.claude_usd.complete, false);
   }));
 
@@ -474,9 +576,9 @@ describe('an interruption while the step runs', { concurrency: 4 }, () => {
   const cutAt = (name: string, writer: string): Record<string, string> => ({
     NODE_OPTIONS: `--import=${new URL('./support/fault.js', import.meta.url).href}`, SF_TEST_FAULT: writer, SF_TEST_FAULT_MARK: join(temp, `own-${name}-fired`), SF_TEST_FAULT_MODE: 'kill',
   });
-  async function servedAgain(w: World, name: string): Promise<void> {
+  async function servedAgain(w: World, name: string, between?: () => Promise<void>): Promise<void> {
     await eventually('the cut', w, () => exists(join(temp, `own-${name}-fired`)));
-    await killed(w);
+    await killed(w, between);
   }
 
   test('a runner killed after the step\'s findings were decided, before their Fix was saved: the same Fix, no second session', TIMEOUT, () => flow('cut-fix', { turns: [FIRST, FIXED, PREPARED], reviews: [answer(CHANGE), CLEAN], extra: cutAt('cut-fix', 'begun:fix') }, async (w) => {
@@ -486,16 +588,44 @@ describe('an interruption while the step runs', { concurrency: 4 }, () => {
     assert.equal(await fixOf(w), `## Fix 1\n\nThe step ${STEP} read iteration 1 and asks for these changes:\n- \`README.md:1\`: Greet the reader by name.\n`);
   }));
 
-  test('a runner killed after the step\'s event, before the workflow\'s gate: the step runs again in the same attempt, both sessions charged', TIMEOUT, () => flow('cut-gate', { turns: [FIRST, PREPARED], reviews: [{ ...answer(CHANGE), costTotal: 0.1 }, AFTER_CUT, CLEAN], extra: cutAt('cut-gate', 'event:own_step') }, async (w) => {
-    await servedAgain(w, 'cut-gate');
+  // The saved answer was followed: its Fix, its one session charged once, and no second one.
+  async function followed(w: World): Promise<void> {
     await ready(w);
-    assert.deepEqual([await sessionsOf(w), await fixOf(w), (await jobOf(w)).iteration], [[`${STEP} 1`, `${STEP} 1`, 'review 1'], undefined, 1]);
-    await charged(w, 2, REST + 0.3);
+    assert.deepEqual([await sessionsOf(w), (await jobOf(w)).iteration], [[`${STEP} 1`, 'review 2'], 2]);
+    assert.match((await fixOf(w))!, /Greet the reader by name\./);
+    await charged(w, 1, REST + 0.1);
+  }
+
+  test('a runner killed after the step\'s event, before the workflow\'s gate: the saved answer is followed and charged once', TIMEOUT, () => flow('cut-gate', { turns: [FIRST, FIXED, PREPARED], reviews: [{ ...answer(CHANGE), costTotal: 0.1 }, CLEAN], extra: cutAt('cut-gate', 'event:own_step') }, async (w) => {
+    await servedAgain(w, 'cut-gate');
+    await followed(w);
   }));
 
+  // The runner killed right before it logs the step's event, once: its result is saved, nothing else of its end.
+  async function cutBeforeEvent(name: string): Promise<string> {
+    const path = join(temp, `own-${name}-cut.mjs`);
+    await writeFile(path, `import { existsSync, writeFileSync } from 'node:fs';
+import { JobStore } from ${JSON.stringify(new URL('../src/jobs.js', import.meta.url).href)};
+const mark = ${JSON.stringify(join(temp, `own-${name}-fired`))};
+const { appendEvent } = JobStore.prototype;
+JobStore.prototype.appendEvent = function (...args) {
+  if (args[2].type === 'own_step' && !existsSync(mark)) {
+    writeFileSync(mark, '');
+    process.kill(process.pid, 'SIGKILL');
+  }
+  return appendEvent.apply(this, args);
+};
+`);
+    return `--import=${pathToFileURL(path).href}`;
+  }
+
   // The runner killed right after one of the gate's own writes at the step's end, once: the attempt bound to
-  // the session's result (bound), completed (completed), or its decision applied (applied).
-  const WRITES = { bound: ['bindResult', '(args, next) => next.attempts[args[0]].stepId === STEP'], completed: ['completeAttempt', '(args) => args[0].stepId === STEP'], applied: ['applyDecision', '(args, next) => next.decisions.last.decision.source.stepId === STEP'] } as const;
+  // the session's result (bound), completed (completed), or its decision applied (applied). Or after the
+  // write that admits a session in the place of a settled one (marked).
+  const WRITES = {
+    bound: ['bindResult', '(args, next) => next.attempts[args[0]].stepId === STEP'], completed: ['completeAttempt', '(args) => args[0].stepId === STEP'], applied: ['applyDecision', '(args, next) => next.decisions.last.decision.source.stepId === STEP'],
+    marked: ['amend', '(args, next) => Object.values(next.attempts).some((each) => each.stepId === STEP && each.own_launch !== undefined && each.settled_sessions?.length === 1 && !each.settled_sessions.includes(each.own_launch.session))'],
+  } as const;
   async function cutAfter(name: string, write: keyof typeof WRITES): Promise<string> {
     const [method, matches] = WRITES[write];
     const path = join(temp, `own-${name}-cut.mjs`);
@@ -520,6 +650,201 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
   // An answer of 32 comments: three changes, of which one is the last, among the questions.
   const MIXED = answer(comment('change', 'Change 1.', 1), comment('change', 'Change 2.', 2), ...Array.from({ length: 29 }, () => comment('question', 'Which reader?')), comment('change', 'Change 3.', 3));
   const MANY = answer(...Array.from({ length: 31 }, (_each, n) => comment('change', `Change ${n + 1}.`, n + 1)));
+
+  test('a runner killed after the result was saved, before its event: the answer is followed with the number of its comments left out, and charged once', TIMEOUT, async () => {
+    const name = 'before-event';
+    await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [{ ...MIXED, costTotal: 0.1 }, CLEAN], extra: { NODE_OPTIONS: await cutBeforeEvent(name) } }, async (w) => {
+      await servedAgain(w, name, async () => {
+        assert.deepEqual([await ownEvents(w), (await resultsOf(w)).map(({ result }) => result.own?.left_out)], [[], [2]]);
+      });
+      await ready(w);
+      assert.deepEqual([await sessionsOf(w), (await jobOf(w)).iteration], [[`${STEP} 1`, 'review 2'], 2]);
+      assert.equal(await fixOf(w), `## Fix 1\n\nThe step ${STEP} read iteration 1 and asks for these changes (2 more comments were left out: at most 30 are kept):\n${[1, 2, 3].map((n) => `- \`README.md:${n}\`: Change ${n}.\n`).join('')}`);
+      await charged(w, 1, REST + 0.1);
+    });
+  });
+
+  test('a runner killed after the result of a step that failed was saved, before its event: pickup stops with the step\'s own words, and Retry review runs it again', TIMEOUT, async () => {
+    const name = 'before-event-failed';
+    await flow(name, { turns: [FIRST, PREPARED], reviews: [{ noOutput: true }, NOTHING, CLEAN], extra: { NODE_OPTIONS: await cutBeforeEvent(name) } }, async (w) => {
+      await servedAgain(w, name);
+      await inState(w, 'needs_human', 'review_failed');
+      assert.equal((await jobOf(w)).error!.message, ownStepFailed(STEP, (await resultsOf(w))[0]!.result.own!.error!));
+      assert.match((await jobOf(w)).error!.message, /returned no structured output/);
+      await done(w, 'review');
+      await ready(w);
+      assert.deepEqual([await sessionsOf(w), attemptsOf(await checkpointOf(w)).map((each) => [each.disposition, each.settled_sessions?.length])], [[`${STEP} 1`, `${STEP} 1`, 'review 1'], [['completed', 1], ['completed', 1]]]);
+    });
+  });
+
+  test('a runner killed after the result of a usage limit was saved, before its stop: the step runs again, and both sessions are charged', TIMEOUT, async () => {
+    const name = 'before-limit';
+    await flow(name, { turns: [FIRST, PREPARED], reviews: [LIMIT, AFTER_CUT, CLEAN], extra: { NODE_OPTIONS: await cutBeforeEvent(name) } }, async (w) => {
+      await servedAgain(w, name);
+      await ready(w);
+      assert.deepEqual([await sessionsOf(w), await fixOf(w), await routableOf(w)], [[`${STEP} 1`, `${STEP} 1`, 'review 1'], undefined, [false, true]]);
+      await charged(w, 2, REST + 0.3);
+    });
+  });
+
+  test('a runner killed once a new launch had its mark: the session before it was settled in the same write, and each ID is settled once', TIMEOUT, async () => {
+    const name = 'cut-mark';
+    await interrupted(name, CUT, async (w) => {
+      await answered(w);
+      const first = await markOf(w);
+      await killed(w);
+      let second = first;
+      await servedAgain(w, name, async () => {
+        second = await markOf(w);
+        const checkpoint = await checkpointOf(w);
+        assert.notEqual(second, first);
+        assert.deepEqual([attemptsOf(checkpoint).map((each) => each.settled_sessions), checkpoint.usage.claude_usd.complete], [[[first]], false]);
+      });
+      await ranAgain(w, 1, REST + 0.2, [first, second]);
+    }, { extra: { NODE_OPTIONS: await cutAfter(name, 'marked') } });
+  });
+
+  // The file of the attempt's bound result, damaged while no runner reads it.
+  async function damage(w: World, disposition: AttemptRecord['disposition']): Promise<void> {
+    const [attempt] = attemptsOf(await checkpointOf(w));
+    assert.equal(attempt!.disposition, disposition);
+    await writeFile(join(w.dir, attempt!.resultRef!.path), '{}');
+  }
+
+  // The open attempt's checkpoint and bound result written anew while no runner reads them. The digest
+  // fits the file, so the binding itself holds.
+  async function rebound(w: World, change: (attempt: AttemptRecord, result: ReviewResult) => ReviewResult): Promise<void> {
+    const checkpoint = await checkpointOf(w);
+    const [attempt] = attemptsOf(checkpoint);
+    assert.equal(attempt!.disposition, 'active');
+    const path = join(w.dir, attempt!.resultRef!.path);
+    const text = JSON.stringify(change(attempt!, parseResult(JSON.parse(await readFile(path, 'utf8')))!));
+    await writeFile(path, text);
+    attempt!.resultRef!.sha256 = createHash('sha256').update(text).digest('hex');
+    await writeFile(join(w.dir, CHECKPOINT_FILE), JSON.stringify(checkpoint));
+  }
+  const unmarked = (attempt: AttemptRecord): void => void delete attempt.own_launch;
+
+  // What makes the binding of an open attempt no proof of an answer.
+  const UNPROVED: ReadonlyArray<[string, string, (w: World) => Promise<void>]> = [
+    ['damaged', 'open', (w) => damage(w, 'active')],
+    ['with own, its visit without a mark', 'unmarked', (w) => rebound(w, (attempt, result) => (unmarked(attempt), result))],
+    ['of another visit', 'visit', (w) => rebound(w, (_attempt, result) => ({ ...result, own: { ...result.own!, workflow_attempt: '20261224T101500000Z-11111111' } }))],
+    ['that is not routable', 'unroutable', (w) => rebound(w, (_attempt, result) => ({ ...result, own: { ...result.own!, routable: false } }))],
+  ];
+  for (const [how, key, spoil] of UNPROVED) {
+    test(`the bound result of an open attempt ${how}, the runner killed: pickup stops the job, nothing runs, and the checkpoint stays as it was`, TIMEOUT, async () => {
+      const name = `damaged-${key}`;
+      await flow(name, { turns: [FIRST], reviews: [answer(CHANGE)], extra: { NODE_OPTIONS: await cutAfter(name, 'bound') } }, async (w) => {
+        let before = '';
+        await servedAgain(w, name, async () => {
+          await spoil(w);
+          before = await checkpointText(w);
+        });
+        await inState(w, 'needs_human', 'workflow_recovery_invalid');
+        await runnerGone(w);
+        assert.deepEqual([await sessionsOf(w), (await fakeLog(w.env)).length], [[`${STEP} 1`], 1]);
+        assert.equal(await checkpointText(w), before);
+      });
+    });
+  }
+
+  // A visit from before launches were marked, bound to a result without own.
+  test('an open visit without a mark, bound to a result without own, the runner killed: pickup follows that answer, without a second session', TIMEOUT, async () => {
+    const name = 'bound-older';
+    await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [{ ...answer(CHANGE), costTotal: 0.1 }, CLEAN], extra: { NODE_OPTIONS: await cutAfter(name, 'bound') } }, async (w) => {
+      await servedAgain(w, name, () => rebound(w, (attempt, { own: _own, ...older }) => (unmarked(attempt), older)));
+      await followed(w);
+    });
+  });
+
+  // The recovery data changes or fails between the pickup's read and the launch's admission. Each entry:
+  // what the admission's own read of the snapshot meets, once.
+  for (const [what, key, fault] of [
+    ['cannot be read', 'unread', "throw new FactoryError('checkpoint_malformed', 'injected fault');"], ['is gone', 'gone', 'return undefined;'], ['has the visit ended', 'ended', 'await this.interruptAttempt(position.attempt, {});'],
+  ] as const) {
+    test(`the checkpoint ${what} as a launch of the step is admitted: no session runs, no mark is left, and the job stops`, TIMEOUT, async () => {
+      const name = `admission-${key}`;
+      const path = join(temp, `own-${name}-fault.mjs`);
+      const fired = join(temp, `own-${name}-fired`);
+      await writeFile(path, `import { existsSync, writeFileSync } from 'node:fs';
+import { FactoryError } from ${JSON.stringify(new URL('../src/errors.js', import.meta.url).href)};
+import { WorkflowCheckpointStore } from ${JSON.stringify(new URL('../src/workflow-checkpoint.js', import.meta.url).href)};
+const mark = ${JSON.stringify(fired)};
+const { snapshot } = WorkflowCheckpointStore.prototype;
+WorkflowCheckpointStore.prototype.snapshot = async function () {
+  const admission = new Error().stack.includes('admitStockLaunch');
+  const position = admission && !existsSync(mark) ? (await this.load())?.position : undefined;
+  if (position?.stepId === ${JSON.stringify(STEP)}) {
+    writeFileSync(mark, '');
+    ${fault}
+  }
+  return snapshot.call(this);
+};
+`);
+      await flow(name, { turns: [FIRST], reviews: [answer(CHANGE)], extra: { NODE_OPTIONS: `--import=${pathToFileURL(path).href}` } }, async (w) => {
+        await inState(w, 'needs_human', 'workflow_recovery_invalid');
+        await runnerGone(w);
+        assert.ok(await exists(fired));
+        assert.deepEqual([await sessionsOf(w), await ownEvents(w), await resultsOf(w), (await fakeLog(w.env)).length], [[], [], [], 1]);
+        const checkpoint = await checkpointOf(w);
+        assert.deepEqual(attemptsOf(checkpoint).map((each) => [each.disposition, each.own_launch, each.admitted_at, each.settled_sessions]), [[key === 'ended' ? 'interrupted' : 'active', undefined, undefined, undefined]]);
+        spentIs(checkpoint, 0.0123);
+      });
+    });
+  }
+
+  // A failed write of the gate leaves the attempt open. The failure's own stop follows its completion.
+  for (const [what, key, disposition, review, spoil] of [
+    ...UNPROVED.map(([how, key, spoil]) => [`the bound result of an open attempt ${how}`, key, 'active', answer(CHANGE), spoil] as const),
+    ['the result of the failure the job stopped at damaged', 'completed', 'completed', { noOutput: true }, (w: World) => damage(w, 'completed')] as const,
+  ]) {
+    test(`${what}: Retry review and a message are refused, nothing runs, and the checkpoint stays as it was`, TIMEOUT, async () => {
+      const name = `refused-${key}`;
+      await flow(name, { turns: [FIRST], reviews: [review], extra: disposition === 'active' ? { NODE_OPTIONS: await failsAt(name, 'completed') } : {} }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        await runnerGone(w);
+        await spoil(w);
+        const [before, { error }] = [await checkpointText(w), await jobOf(w)];
+        for (const command of [['review', 'app', T], ['say', 'app', T, 'Be polite.']]) {
+          const { code, stdout, stderr } = await runCli(w.env, command);
+          assert.notEqual(code, 0, command[0]);
+          assert.match(stdout + stderr, /Workflow recovery data is missing or invalid/, command[0]);
+          assert.equal(await checkpointText(w), before, command[0]);
+          const job = await jobOf(w);
+          assert.deepEqual([job.state, job.error], ['needs_human', error], command[0]);
+        }
+        assert.deepEqual([await sessionsOf(w), (await fakeLog(w.env)).length], [[`${STEP} 1`], 1]);
+      });
+    });
+  }
+
+  // A completed attempt has its changes in the checkpoint, so its Fix needs no result any more.
+  for (const [how, command, turns] of [['Retry review', ['review'], [FIXED]], ['a message', ['say', 'Be polite.'], [FIXED, FIXED_AGAIN]]] as const) {
+    test(`the result of a completed attempt damaged before its Fix: ${how} sends the changes that the checkpoint holds`, TIMEOUT, async () => {
+      const name = `damaged-${command[0]}`;
+      await flow(name, { turns: [FIRST, ...turns, PREPARED], reviews: [answer(CHANGE), CLEAN], extra: { NODE_OPTIONS: await failsAt(name, 'staged') } }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        await runnerGone(w);
+        await damage(w, 'completed');
+        await done(w, ...command);
+        await ready(w);
+        assert.deepEqual(await sessionsOf(w), [`${STEP} 1`, `review ${(await jobOf(w)).iteration}`]);
+        assert.match((await fixOf(w))!, /Greet the reader by name\./);
+        assert.equal((await fakeLog(w.env)).filter(({ prompt }) => prompt.includes('Be polite.')).length, command[0] === 'say' ? 1 : 0);
+      });
+    });
+  }
+
+  test('the result of a completed attempt damaged before its Fix, the runner killed: pickup sends the changes that the checkpoint holds', TIMEOUT, async () => {
+    const name = 'damaged-pickup';
+    await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [answer(CHANGE), CLEAN], extra: { NODE_OPTIONS: await cutAfter(name, 'completed') } }, async (w) => {
+      await servedAgain(w, name, () => damage(w, 'completed'));
+      await ready(w);
+      assert.deepEqual(await sessionsOf(w), [`${STEP} 1`, 'review 2']);
+      assert.match((await fixOf(w))!, /Greet the reader by name\./);
+    });
+  });
   for (const write of ['bound', 'completed', 'applied'] as const) {
     for (const [of, given, changes, left] of [['31 changes', MANY, 30, '1 more comment was'], ['3 changes among 29 questions', MIXED, 3, '2 more comments were']] as const) {
       test(`a runner killed once the attempt was ${write}, an answer of ${of}: the Fix is that answer's, with the exact number of the comments left out, and no second session`, TIMEOUT, async () => {
@@ -554,15 +879,13 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
     });
   }
 
-  test('two sessions with different answers, the runner killed before the gate took the first and once the second was bound: the second alone counts, and no third runs', TIMEOUT, async () => {
-    const name = 'two-answers';
+  test('the runner killed before the gate took the answer, and the next one once it was bound: the same answer is followed and charged once', TIMEOUT, async () => {
+    const name = 'two-cuts';
     const [first, second] = [cutAt(`${name}-1`, 'event:own_step'), await cutAfter(`${name}-2`, 'bound')];
-    await flow(name, { turns: [FIRST, PREPARED], reviews: [{ ...answer(CHANGE), costTotal: 0.1 }, AFTER_CUT, CLEAN], extra: { ...first, NODE_OPTIONS: `${first.NODE_OPTIONS} ${second}` } }, async (w) => {
+    await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [{ ...answer(CHANGE), costTotal: 0.1 }, CLEAN], extra: { ...first, NODE_OPTIONS: `${first.NODE_OPTIONS} ${second}` } }, async (w) => {
       await servedAgain(w, `${name}-1`);
       await servedAgain(w, `${name}-2`);
-      await ready(w);
-      assert.deepEqual([await sessionsOf(w), await fixOf(w), (await jobOf(w)).iteration], [[`${STEP} 1`, `${STEP} 1`, 'review 1'], undefined, 1]);
-      await charged(w, 2, REST + 0.3);
+      await followed(w);
     });
   });
 
@@ -583,16 +906,17 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
   }));
 
   // One of the gate's writes at the step's end fails, once, and the runner goes on: the job stops with the
-  // answer kept. Each entry: the write that fails, before it is made, and which call of it.
+  // answer kept. Each entry: the write that fails, before it is made, and which call of it. readable: the
+  // same write, once it succeeds, makes the event log readable again.
   const FAILS = {
     bound: ['bindResult', '(args) => args[1].resultRef?.step === "skill"'], completed: ['completeAttempt', '(args) => args[0].stepId === STEP'], staged: ['stageDecision', '(args) => args[1].source.stepId === STEP && args[0].startsWith("result:")'],
     applied: ['applyDecision', '(args, now) => args[0].startsWith("result:") && now.decisions.pending?.decision.source.stepId === STEP'], begun: ['beginAttempt', '(args) => ["fix", "review_round"].includes(args[0].stepId)'],
   } as const;
-  async function failsAt(name: string, write: keyof typeof FAILS): Promise<string> {
+  async function failsAt(name: string, write: keyof typeof FAILS, readable = false): Promise<string> {
     const [method, matches] = FAILS[write];
     const path = join(temp, `own-${name}-fails.mjs`);
     // A refusal of the store has a code of its own, any other failed write has none.
-    await writeFile(path, `import { existsSync, writeFileSync } from 'node:fs';
+    await writeFile(path, `import { chmodSync, existsSync, writeFileSync } from 'node:fs';
 import { FactoryError } from ${JSON.stringify(new URL('../src/errors.js', import.meta.url).href)};
 import { WorkflowCheckpointStore } from ${JSON.stringify(new URL('../src/workflow-checkpoint.js', import.meta.url).href)};
 const STEP = ${JSON.stringify(STEP)};
@@ -604,7 +928,11 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
     writeFileSync(mark, '');
     throw ${write === 'completed' ? "new FactoryError('checkpoint_conflict', 'injected fault')" : "new Error('injected fault')"};
   }
-  return original.apply(this, args);
+  const next = await original.apply(this, args);
+  if (${readable} && matches(args, next)) {
+    chmodSync(this.jobDir + '/events.jsonl', 0o600);
+  }
+  return next;
 };
 `);
     return `--import=${pathToFileURL(path).href}`;
@@ -730,23 +1058,57 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
     });
   }
 
-  test('an event log that cannot be read at Retry review, the answer known from it alone: refused with nothing changed, and the next one sends the changes', TIMEOUT, async () => {
-    const name = 'fails-unread';
-    await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [answer(CHANGE), CLEAN], extra: { NODE_OPTIONS: await failsAt(name, 'bound') } }, async (w) => {
-      await inState(w, 'needs_human', 'review_failed');
-      const before = await readFile(join(w.dir, CHECKPOINT_FILE), 'utf8');
-      const log = w.jobs.eventsPath('app', T);
-      await chmod(log, 0o200);
-      const { code, stdout, stderr } = await runCli(w.env, ['review', 'app', T]);
-      await chmod(log, 0o600);
-      assert.notEqual(code, 0);
-      assert.match(stdout + stderr, new RegExp(`What the step ${STEP} asks for could not be read \\(events\\.jsonl\\), so nothing was changed\\.`));
-      assert.equal(await readFile(join(w.dir, CHECKPOINT_FILE), 'utf8'), before);
-      await done(w, 'review');
-      await ready(w);
-      assert.deepEqual([await sessionsOf(w), (await jobOf(w)).iteration], [[`${STEP} 1`, 'review 2'], 2]);
+  // An open visit whose checkpoint has no mark, its answer in the log and in a result of either form.
+  for (const [form, how, command, setup, sessions] of [
+    ['with own', 'Retry review runs the step again', ['review'], { turns: [FIRST, PREPARED], reviews: [answer(CHANGE), NOTHING, CLEAN] }, [`${STEP} 1`, `${STEP} 1`, 'review 1']],
+    ['without own', 'Retry review runs the step again', ['review'], { turns: [FIRST, PREPARED], reviews: [answer(CHANGE), NOTHING, CLEAN] }, [`${STEP} 1`, `${STEP} 1`, 'review 1']],
+    ['with own', 'a message goes to the Implementer, and the round follows without the step', ['say', 'Be polite.'], { turns: [FIRST, FIXED, PREPARED], reviews: [answer(CHANGE), CLEAN] }, [`${STEP} 1`, 'review 2']],
+  ] as const) {
+    test(`a visit without its mark beside a result ${form}: no answer is followed, and ${how}`, TIMEOUT, async () => {
+      const name = `unmarked-${form.length}-${command[0]}`;
+      await flow(name, { turns: [...setup.turns], reviews: [...setup.reviews], extra: { NODE_OPTIONS: await failsAt(name, 'bound') } }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        await runnerGone(w);
+        const checkpoint = await checkpointOf(w);
+        delete attemptsOf(checkpoint)[0]!.own_launch;
+        await writeFile(join(w.dir, CHECKPOINT_FILE), JSON.stringify(checkpoint));
+        const [{ id, result }] = await resultsOf(w) as [{ id: string; result: ReviewResult }];
+        if (form === 'without own') {
+          const { own: _own, ...older } = result;
+          await writeFile(join(w.jobs.iterationDir('app', T, 1), `skill.result-${id}.json`), JSON.stringify(older));
+        }
+        await done(w, ...command);
+        await ready(w);
+        assert.deepEqual([await sessionsOf(w), await fixOf(w)], [sessions, undefined]);
+        // Retry review visits the step anew. The visit without its mark is bound to nothing.
+        const ids = (await resultsOf(w)).map((each) => each.id);
+        assert.deepEqual([ids[0], attemptsOf(await checkpointOf(w)).map((each) => [each.adapterAttempt, each.settled_sessions])],
+          [id, [[undefined, [id]], ...ids.slice(1).map((session) => [session, [session]])]]);
+        assert.equal(ids.length, command[0] === 'say' ? 1 : 2);
+        assert.equal((await fakeLog(w.env)).filter(({ prompt }) => prompt.includes('Be polite.')).length, command[0] === 'say' ? 1 : 0);
+      });
     });
-  });
+  }
+
+  for (const [how, command, turns] of [['Retry review', ['review'], [FIXED]], ['a message', ['say', 'Be polite.'], [FIXED, FIXED_AGAIN]]] as const) {
+    test(`an event log that cannot be read: ${how} follows the marked answer all the same, with the number of its comments left out, and nothing is launched or charged again`, TIMEOUT, async () => {
+      const name = `unread-${command[0]}`;
+      // The Implementer's turn after it needs the log, so the write that binds the answer gives it back.
+      await flow(name, { turns: [FIRST, ...turns, PREPARED], reviews: [{ ...MIXED, costTotal: 0.1 }, CLEAN], extra: { NODE_OPTIONS: await failsAt(name, 'bound', true) } }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        const log = w.jobs.eventsPath('app', T);
+        await chmod(log, 0o200);
+        await done(w, ...command).finally(() => chmod(log, 0o600));
+        await ready(w);
+        assert.deepEqual(await sessionsOf(w), [`${STEP} 1`, `review ${(await jobOf(w)).iteration}`]);
+        assert.match((await fixOf(w))!, /asks for these changes \(2 more comments were left out: at most 30 are kept\):/);
+        const prompts = (await fakeLog(w.env)).map(({ prompt }) => prompt);
+        assert.match(prompts[1]!, /Fix 1/);
+        assert.deepEqual(prompts.flatMap((prompt, index) => (prompt.includes('Be polite.') ? [index] : [])), command[0] === 'say' ? [2] : []);
+        await charged(w, 1, REST + 0.1);
+      });
+    });
+  }
 
   test('the write that applies a step\'s failure fails: the stop names the failure, and Retry review runs the step again', TIMEOUT, async () => {
     const name = 'fails-applied-failed';

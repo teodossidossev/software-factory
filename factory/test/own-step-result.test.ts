@@ -2,20 +2,27 @@
 // failed and a cancelled session's, the redaction of its comments; its own_step event (counts, the
 // cut and the redaction of its summary and error) and its stop's message; its file as recordOwnStep
 // writes it, read back by the iteration's scan and by a bound reference; and the results a reader
-// refuses: a skill result without a valid step_id, another kind's with one.
+// refuses: a skill result without a valid step_id, another kind's with one. A launched session's
+// result: iteration zero, its part own, its usage for the visit, its cost for the job, and which of
+// them is an answer.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { type ClaudeSettings, recordOwnStep } from '../src/execution/review-result-hooks.js';
+import { type ClaudeSettings, type OwnStepLaunch, recordOwnStep } from '../src/execution/review-result-hooks.js';
+import { markedAnswer } from '../src/execution/workflow-gate-reads.js';
+import { attemptSessions, unsettled } from '../src/execution/workflow-sessions.js';
+import { jobCosts, keptJobCosts } from '../src/job-cost.js';
+import { lineEntries, streamContext } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { type LastReviewOutput, lastReviewComments, MAX_COMMENT_CHARS, MAX_COMMENTS, MAX_SUMMARY_CHARS } from '../src/last-review.js';
 import { ownStepEvent, ownStepFailed, type OwnStepOutcome, ownStepResult } from '../src/own-step-result.js';
 import { Redactor } from '../src/redact.js';
-import { canonicalResultPath, iterationResults, readBoundResult, resultGapLine } from '../src/review-result-store.js';
+import { canonicalResultPath, iterationResults, jobReviewResults, readBoundResult, resultGapLine } from '../src/review-result-store.js';
 import { lastReviewResult, metricsOf, parseResult, type ResultMetrics, type ReviewResult, verdictResult } from '../src/review-results.js';
+import { type AttemptRecord, parseCheckpoint } from '../src/workflow-checkpoint-schema.js';
 
 const SECRET = 'fake-secret-value-0123456789';
 const scrub = new Redactor({ cwd: '/wt/T-1', env: { ANTHROPIC_FAKE_SECRET: SECRET }, home: '/home/someone' });
@@ -201,4 +208,235 @@ test('parseResult and the iteration\'s scan: a skill result needs a valid step_i
     const { results } = await iterationResults(jobs, 'app', 'T-1', 1);
     assert.deepEqual(results.map(({ stem, result }: { stem: string; result: ReviewResult }) => [stem, result.step, result.attempt]).sort(), [['review', 'claude_review', id(5)], ['skill', 'skill', id(4)]]);
   });
+});
+
+const VISIT = '20261224T101500000Z-11111111';
+const SECOND = '20261224T101501123Z-22222222';
+const LAUNCH: OwnStepLaunch = { visit: VISIT, session: ATTEMPT, routable: true };
+const priced = (costUsd: number | null, output = THREE): OwnStepOutcome => ({ ...ended, ok: true, output, costUsd, usage: { tokens: null, costUsd } });
+const cut = (message: string, endedAt = END): OwnStepOutcome => ({ ok: false, message, ...ended, endedAt });
+const launched = (jobs: JobStore, job: Job, outcome: OwnStepOutcome, launch: Partial<OwnStepLaunch> = {}, cancelled = false, fix = false): ReturnType<typeof recordOwnStep> =>
+  recordOwnStep(jobs, job, job.iteration, 'read', outcome, fix, { reviewModel: undefined }, cancelled, { ...LAUNCH, ...launch });
+const initial = (job: Job): Job => ({ ...job, iteration: 0, mr_attempts: 0 });
+const marked = (session = ATTEMPT, iteration = 0) => ({ stepId: 'read', startedAt: START, usageKeys: ['claude' as const], own_launch: { session, iteration } });
+
+test('a session before the first change: its result in iteration zero under the launch\'s ID, with own; the search, the bound read, the Stream and the job\'s cost find it without a report or an Implementer', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const many: LastReviewOutput = { summary: `It logs ${SECRET}.`, comments: [...THREE.comments, ...Array.from({ length: MAX_COMMENTS }, () => comment('question', 'Short.'))] };
+    const previous = process.env.ANTHROPIC_FAKE_SECRET;
+    process.env.ANTHROPIC_FAKE_SECRET = SECRET;
+    const ref = await launched(jobs, job, priced(0.05, many)).finally(() => {
+      if (previous === undefined) {
+        delete process.env.ANTHROPIC_FAKE_SECRET;
+      } else {
+        process.env.ANTHROPIC_FAKE_SECRET = previous;
+      }
+    });
+    const jobDir = jobs.dir('app', 'T-1');
+    assert.deepEqual(ref, { id: ATTEMPT, path: `iterations/000/skill.result-${ATTEMPT}.json` });
+    assert.deepEqual(await readdir(jobs.iterationDir('app', 'T-1', 0)), [`skill.result-${ATTEMPT}.json`]);
+    const [result] = await jobReviewResults(jobs, job);
+    const { summary, ...own } = result!.own!;
+    assert.deepEqual(own, { workflow_attempt: VISIT, started_at: START, ended_at: END, error: null, left_out: 3, routable: true });
+    assert.ok(summary.startsWith('It logs ') && !summary.includes(SECRET), summary);
+    const sha256 = createHash('sha256').update(await readFile(join(jobDir, ref!.path))).digest('hex');
+    assert.deepEqual(await readBoundResult(jobDir, { path: ref!.path, attempt: ATTEMPT, step: 'skill', iteration: 0, sha256 }), result);
+    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: 0.05 }]);
+    const event = JSON.stringify({ ...ownStepEvent('read', priced(0.05, many), false, ref, scrub), iteration: 0, ts: END });
+    const [entry] = await lineEntries(event, 1, streamContext(jobs, 'app', 'T-1'));
+    assert.deepEqual([entry?.it, entry?.t, entry?.t === 'own_step' ? entry.findings : undefined], [0, 'own_step', result!.findings]);
+    // Another kind's entry starts at one, whatever its line says.
+    const [other] = await lineEntries(JSON.stringify({ type: 'last_review', iteration: 0, ts: END, comments: 0 }), 1, streamContext(jobs, 'app', 'T-1'));
+    assert.equal(other?.it, 1);
+    // A failure keeps its redacted words, and each session has a file of its own.
+    const failed = await launched(jobs, job, cut('No answer.'), { session: SECOND });
+    const [first, second] = await jobReviewResults(jobs, job);
+    assert.deepEqual([first, second?.attempt, second?.status, second?.own?.error, second?.own?.summary], [result, failed!.id, 'fail', 'No answer.', '']);
+  });
+});
+
+test('a second write under a session\'s ID is a gap and leaves the first file as it was', async (t) => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const path = join(jobs.dir('app', 'T-1'), (await launched(jobs, job, priced(0.05)))!.path);
+    const written = await readFile(path);
+    const lines: unknown[] = [];
+    t.mock.method(console, 'error', (line: unknown) => lines.push(line));
+    assert.equal(await launched(jobs, job, priced(0.09, { summary: 'Another.', comments: [] })), undefined);
+    assert.deepEqual([await readFile(path), lines], [written, [resultGapLine(job, 'skill')]]);
+  });
+});
+
+test('a link in the place of any directory above the result: no result, and nothing is written behind it', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  for (const place of ['jobs', 'workspace', 'job', 'iterations', 'zero']) {
+    await withJobs(async (jobs, saved, iteration) => {
+      const jobDir = jobs.dir('app', 'T-1');
+      const linked = { jobs: jobs.root, workspace: dirname(jobDir), job: jobDir, iterations: dirname(iteration), zero: jobs.iterationDir('app', 'T-1', 0) }[place]!;
+      const elsewhere = join(dirname(jobs.root), 'elsewhere');
+      await rm(linked, { force: true, recursive: true });
+      await mkdir(elsewhere);
+      await symlink(elsewhere, linked);
+      assert.equal(await launched(jobs, initial(saved), priced(0.05)), undefined, place);
+      assert.deepEqual(await readdir(elsewhere), [], place);
+    });
+  }
+});
+
+test('the job\'s cost: a session that took no time and has no cost adds nothing, one that could not be prepared and one cancelled before it began; a cancelled one that took time and left no reading makes it unknown', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    assert.ok(await launched(jobs, job, cut('The session could not start: the settings weaken the sandbox.', START)));
+    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), []);
+    assert.ok(await launched(jobs, job, cut('Cancelled.', START), { session: SECOND, routable: false }, true));
+    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), []);
+    // The checkpoint's account counts both as unknown.
+    for (const session of [ATTEMPT, SECOND]) {
+      assert.deepEqual(await attemptSessions(jobs, job, 'skill', marked(session), true, VISIT), [{ id: session, readings: { claude: null } }]);
+    }
+    assert.ok(await launched(jobs, job, cut('Cancelled.'), { session: '20261224T101502123Z-33333333', routable: false }, true));
+    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: null }]);
+  });
+});
+
+test('a kept job cost sees a second result at iteration zero; its day is the session\'s end, though its ID was chosen the day before', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    assert.ok(await launched(jobs, job, priced(0.05)));
+    // Older than the time within which a change may share a directory's timestamp.
+    const old = new Date(Date.now() - 60_000);
+    await Promise.all([jobs.dir('app', 'T-1'), jobs.iterationDir('app', 'T-1', 0)].map((dir) => utimes(dir, old, old)));
+    const first = await keptJobCosts(jobs, 'app', 'T-1', job);
+    assert.deepEqual(first.map(({ usd }) => usd), [0.05]);
+    assert.equal(await keptJobCosts(jobs, 'app', 'T-1', job), first);
+    assert.ok(await launched(jobs, job, priced(0.08), { session: '20261223T235959999Z-22222222' }));
+    assert.deepEqual((await keptJobCosts(jobs, 'app', 'T-1', job)).map(({ at, usd }) => [at, usd]).sort(), [[END, 0.05], [END, 0.08]]);
+  });
+});
+
+test('a marked visit takes the usage of its own session\'s result alone; one that is missing, broken or another visit\'s is unknown; a settled ID stays settled when its result arrives later, and the job\'s cost shows that result', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const sessionsOf = (record: Parameters<typeof attemptSessions>[3], visit = VISIT, over = true): ReturnType<typeof attemptSessions> => attemptSessions(jobs, job, 'skill', record, over, visit);
+    const unknown = [{ id: ATTEMPT, readings: { claude: null } }];
+    assert.deepEqual([await sessionsOf(marked()), await sessionsOf(marked(), VISIT, false)], [unknown, []]);
+    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), []);
+    const ref = await launched(jobs, job, priced(0.05));
+    assert.ok(await launched(jobs, job, priced(0.07), { session: SECOND }));
+    const arrived = await sessionsOf(marked());
+    assert.deepEqual(arrived, [{ id: ATTEMPT, readings: { claude: 0.05 } }]);
+    assert.deepEqual(unsettled({ settled_sessions: [ATTEMPT] }, arrived!), []);
+    assert.deepEqual((await jobCosts(jobs, 'app', 'T-1', job)).map(({ usd }) => usd).sort(), [0.05, 0.07]);
+    // Another visit, another step, another iteration.
+    assert.deepEqual(await sessionsOf(marked(), SECOND), unknown);
+    assert.deepEqual(await sessionsOf({ ...marked(), stepId: 'other' }), unknown);
+    assert.deepEqual(await sessionsOf(marked(ATTEMPT, 1)), unknown);
+    const path = join(jobs.dir('app', 'T-1'), ref!.path);
+    const result = JSON.parse(await readFile(path, 'utf8')) as ReviewResult;
+    await writeFile(path, JSON.stringify({ ...result, own: { ...result.own, left_out: -1 } }));
+    assert.deepEqual(await sessionsOf(marked()), unknown);
+    await rm(jobs.iterationDir('app', 'T-1', 0), { recursive: true });
+    await writeFile(jobs.iterationDir('app', 'T-1', 0), 'a file in the folder\'s place');
+    assert.deepEqual(await sessionsOf(marked()), unknown);
+  });
+});
+
+test('a visit without a mark is accounted by time: a result without own and one of its own launches count, another visit\'s does not, and an admission that left nothing is unknown', async () => {
+  await withJobs(async (jobs, job) => {
+    const legacy = await recordOwnStep(jobs, job, 1, 'read', priced(0.05), false, { reviewModel: undefined });
+    assert.ok(await launched(jobs, job, priced(0.07), { session: SECOND, routable: false }));
+    assert.ok(await launched(jobs, job, priced(0.09), { visit: SECOND, session: '20261224T101502123Z-33333333' }));
+    const { own_launch: _launch, ...unmarked } = marked();
+    const sessions = await attemptSessions(jobs, job, 'skill', unmarked, true, VISIT);
+    assert.deepEqual(sessions!.map(({ id, readings }) => [id, readings.claude]).sort(), [[legacy!.id, 0.05], [SECOND, 0.07]].sort());
+    // The launch the sandbox refused had settled the session before it.
+    assert.deepEqual(unsettled({ settled_sessions: [SECOND] }, sessions!).map(({ id }) => id), [legacy!.id]);
+    const later = await attemptSessions(jobs, job, 'skill', { ...unmarked, admitted_at: '2099-01-01T00:00:00.000Z' }, true, VISIT);
+    assert.deepEqual(later!.slice(2), [{ readings: { claude: null } }]);
+  });
+});
+
+test('markedAnswer: the routable result of the marked session that agrees with the mark and with itself; one that does not is no answer, and its usage counts', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const dir = jobs.dir('app', 'T-1');
+    const record = marked();
+    const answers: Array<[OwnStepOutcome, boolean, string]> = [[priced(0.05), true, 'findings'], [priced(0.05), false, 'pass'], [{ ...cut('No answer.'), usage: { tokens: null, costUsd: 0.05 } }, true, 'fail']];
+    for (const [outcome, fix, status] of answers) {
+      const ref = await launched(jobs, job, outcome, {}, false, fix);
+      const path = join(dir, ref!.path);
+      const answer = (await markedAnswer(dir, record, VISIT))!;
+      assert.deepEqual([answer.result.status, answer.resultRef.attempt, answer.resultRef.iteration, answer.own], [status, ATTEMPT, 0, answer.result.own]);
+      assert.equal(await markedAnswer(dir, record, SECOND), undefined);
+      assert.equal(await markedAnswer(dir, { ...record, stepId: 'other' }, VISIT), undefined);
+      assert.equal(await markedAnswer(dir, { ...record, own_launch: { session: SECOND, iteration: 0 } }, VISIT), undefined);
+      assert.equal(await markedAnswer(dir, { stepId: 'read' }, VISIT), undefined);
+      const majors = answer.result.findings.filter((finding) => finding.severity === 'major');
+      const advice = answer.result.findings.filter((finding) => finding.severity !== 'major');
+      const broken: Array<[Partial<ReviewResult>, Partial<ReviewResult['own']>]> = [
+        [{}, { routable: false }], [{ reason: 'cancelled' }, {}], [{ status: 'needs_human' }, {}], [{}, { error: status === 'fail' ? null : 'Cut.' }],
+        ...(status === 'findings' ? [[{ findings: advice }, {}], [{ status: 'pass' }, {}]] as typeof broken : []),
+        ...(status === 'pass' ? [[{ status: 'findings' }, {}]] as typeof broken : []),
+        ...(status === 'fail' ? [[{ findings: [{ severity: 'advice', path: null, line: null, text: 'x', source: 'read' }] }, {}]] as typeof broken : [[{ status: 'fail' }, { error: 'Cut.' }]] as typeof broken),
+      ];
+      assert.equal(majors.length, status === 'findings' ? 1 : 0);
+      for (const [other, own] of broken) {
+        await writeFile(path, JSON.stringify({ ...answer.result, ...other, own: { ...answer.own, ...own } }));
+        assert.equal(await markedAnswer(dir, record, VISIT), undefined, JSON.stringify([status, other, own]));
+        assert.deepEqual(await attemptSessions(jobs, job, 'skill', record, true, VISIT), [{ id: ATTEMPT, readings: { claude: 0.05 } }], JSON.stringify([status, other, own]));
+      }
+      await rm(path);
+    }
+  });
+});
+
+test('parseResult: own is whole or the file is no result, and only on a skill result, which alone may name iteration zero; one without own reads as before', () => {
+  const own = { workflow_attempt: VISIT, started_at: START, ended_at: END, summary: '', error: null, left_out: 0, routable: true };
+  const skill = { ...ownStepResult(0, 'read', THREE, true, metrics, scrub, ATTEMPT), own };
+  const read = (value: unknown): ReviewResult | undefined => parseResult(JSON.parse(JSON.stringify(value)));
+  assert.deepEqual(read(skill), skill);
+  assert.deepEqual(read({ ...skill, own: { ...own, ended_at: START, error: 'Cut.', left_out: 7, routable: false } })?.own, { ...own, ended_at: START, error: 'Cut.', left_out: 7, routable: false });
+  for (const key of Object.keys(own)) {
+    assert.equal(read({ ...skill, own: { ...own, [key]: undefined } }), undefined, `without ${key}`);
+  }
+  const bad: Array<[string, unknown]> = [
+    ['workflow_attempt', 'visit-1'], ['started_at', '2026-12-24'], ['started_at', '2026-12-24T10:17:00.000Z'], ['ended_at', 'later'], ['summary', null], ['error', 7], ['left_out', -1], ['left_out', 1.5], ['left_out', '1'], ['routable', 1],
+  ];
+  for (const [key, value] of bad) {
+    assert.equal(read({ ...skill, own: { ...own, [key]: value } }), undefined, `${key}: ${JSON.stringify(value)}`);
+  }
+  for (const value of [null, [], 'own']) {
+    assert.equal(read({ ...skill, own: value }), undefined, JSON.stringify(value));
+  }
+  const review = verdictResult('claude_review', 1, { items: [] }, 'claude', metrics, scrub, ATTEMPT);
+  assert.ok(read(review));
+  assert.equal(read({ ...review, own }), undefined);
+  assert.equal(read({ ...review, iteration: 0 }), undefined);
+  assert.equal(read({ ...skill, iteration: -1 }), undefined);
+  const { own: _own, ...without } = { ...skill, iteration: 1 };
+  assert.deepEqual(read(without), without);
+});
+
+test('the checkpoint: a binding of a marked attempt agrees with the mark, and iteration zero is for a skill step alone', () => {
+  const total = { total: 0, complete: true };
+  const parsed = (record: Partial<AttemptRecord>): AttemptRecord => parseCheckpoint({
+    schema_version: 1, workspace: 'app', ticket: 'T-1', created_at: START, snapshot_digest: 'a'.repeat(64),
+    position: { stepId: 'read', attempt: VISIT }, counters: { iterations: 0, edgeUses: {} }, context: { facts: {}, edgeCapSettings: {} },
+    attempts: { [VISIT]: { stepId: 'read', startedAt: START, usageKeys: ['claude'], disposition: 'active', artifacts: [], ...record } },
+    usage: { claude_usd: total, codex_tokens: total }, results: {}, effects: {}, sessions: {}, decisions: { pending: null, last: null, applied: [] },
+  }).attempts[VISIT]!;
+  const refOf = (attempt: string, iteration: number, step = 'skill'): Partial<AttemptRecord> =>
+    ({ adapterAttempt: attempt, resultRef: { attempt, iteration, step, path: `iterations/00${iteration}/skill.result-${attempt}.json`, sha256: 'b'.repeat(64) } as AttemptRecord['resultRef'] });
+  const mark = { own_launch: { session: ATTEMPT, iteration: 0 } };
+  assert.deepEqual(parsed(mark).own_launch, mark.own_launch);
+  assert.deepEqual(parsed({ ...mark, ...refOf(ATTEMPT, 0) }).resultRef, refOf(ATTEMPT, 0).resultRef);
+  assert.ok(parsed(refOf(ATTEMPT, 1)));
+  const refused: Array<Partial<AttemptRecord>> = [
+    { ...mark, ...refOf(ATTEMPT, 1) }, { ...mark, ...refOf(SECOND, 0) }, refOf(ATTEMPT, 0, 'claude_review'), { own_launch: { session: ATTEMPT, iteration: 1 }, ...refOf(ATTEMPT, 1, 'claude_review') },
+    { own_launch: { session: 'x', iteration: 0 } }, { own_launch: { session: ATTEMPT, iteration: -1 } }, { own_launch: { session: ATTEMPT } as never },
+  ];
+  for (const record of refused) {
+    assert.throws(() => parsed(record), { code: 'checkpoint_malformed' }, JSON.stringify(record));
+  }
 });

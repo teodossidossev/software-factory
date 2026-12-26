@@ -1499,6 +1499,13 @@ Version 34: a step in a job's `workflow.snapshot.json` may hold `title` and `tem
 merge request; an older factory's check refuses such a snapshot. Its migration from 33 changes nothing,
 since a job without them has the factory's form.
 
+Version 35: in a job's `workflow.checkpoint.json` a visit of a workspace's own step may hold
+`own_launch`, the session last launched for it; the session's result has a part `own` and may stand in
+`iterations/000/`, for the tree before the first change. `job.json` may hold the states `running_step`
+and `completed`, the pause step `workflow_step` and a `completion_note`. An older factory's checks
+refuse such a checkpoint and such a job. The migration from 34 changes nothing: a visit without
+`own_launch` keeps the result bound to it, and one still open runs its step again.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix
@@ -3662,6 +3669,8 @@ any other is refused with `illegal_transition`.
 | `working` | `paused` | `pause` |
 | `working` | `waiting_limit` | `park` |
 | `working` | `aborted` | `abort` |
+| `running_step` | `needs_human` | `repair_handover` |
+| `running_step` | `aborted` | `abort` |
 | `awaiting_review` | `working` | `fix` |
 | `awaiting_review` | `working` | `say` |
 | `awaiting_review` | `needs_human` | `recover` |

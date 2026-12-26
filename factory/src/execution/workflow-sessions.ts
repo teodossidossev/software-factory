@@ -6,9 +6,9 @@ import { readOwnBytes } from '../decision-settings.js';
 import { attemptStart } from '../goals-records.js';
 import { type ImplementerKind, parseImplementerResult } from '../implementer-results.js';
 import type { Job, JobState, JobStore } from '../jobs.js';
-import { parseResult } from '../review-results.js';
+import { parseResult, type ReviewResult } from '../review-results.js';
 import { settleUsage } from '../workflow-checkpoint-budget.js';
-import type { AttemptRecord, Usage, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import type { AttemptRecord, OwnLaunch, Usage, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
@@ -39,8 +39,8 @@ export function readingsOf(metrics: unknown, keys: readonly string[]): Readings 
 }
 
 // Read without following a symlink. Invalid records give unknown usage. Implementer records
-// of another kind and skill records for another step are skipped.
-async function verified(dir: string, name: string, id: string, where: Where, job: Pick<Job, 'iteration'>, keys: readonly string[], stepId: string | undefined): Promise<Readings | undefined> {
+// of another kind and skill records for another step or another visit are skipped.
+async function verified(dir: string, name: string, id: string, where: Where, job: Pick<Job, 'iteration'>, keys: readonly string[], stepId: string | undefined, visit: string | undefined): Promise<Readings | undefined> {
   const value = await readOwnBytes(join(dir, name)).then((bytes) => (bytes === undefined ? undefined : JSON.parse(bytes.toString('utf8')) as unknown)).catch(() => undefined);
   if (where.kinds !== undefined) {
     const result = parseImplementerResult(value);
@@ -51,21 +51,43 @@ async function verified(dir: string, name: string, id: string, where: Where, job
     return readingsOf(own ? result.metrics : undefined, keys);
   }
   const result = parseResult(value);
-  if (result?.step === 'skill' && stepId !== undefined && result.step_id !== stepId) {
+  if (result?.step === 'skill' && ((stepId !== undefined && result.step_id !== stepId) || (result.own !== undefined && result.own.workflow_attempt !== visit))) {
     return undefined;
   }
   const own = result !== undefined && result.step === where.step && result.attempt === id && result.iteration === job.iteration;
   return readingsOf(own ? result.metrics : undefined, keys);
 }
 
+// The mark names the visit's one unsettled session: admission settles the session before it in the
+// write that replaces the mark. A result that disagrees with the mark, or cannot be read, leaves
+// its usage unknown. Before the launch is over, a missing result says nothing yet.
+async function markedSession(jobs: Pick<JobStore, 'iterationDir'>, job: Job, { session: id, iteration }: OwnLaunch, { usageKeys, stepId }: { usageKeys: readonly string[]; stepId?: string }, visit: string | undefined, ended: boolean): Promise<Session[]> {
+  let result: ReviewResult | undefined;
+  try {
+    const bytes = await readOwnBytes(join(jobs.iterationDir(job.workspace, job.ticket, iteration), `skill.result-${id}.json`));
+    if (bytes === undefined && !ended) {
+      return [];
+    }
+    result = bytes === undefined ? undefined : parseResult(JSON.parse(bytes.toString('utf8')));
+  } catch { // unreadable, linked or malformed, so the session's usage is unknown
+    result = undefined;
+  }
+  const own = result?.step === 'skill' && result.step_id === stepId && result.attempt === id && result.iteration === iteration && result.own !== undefined && result.own.workflow_attempt === visit;
+  return [{ id, readings: readingsOf(own ? result!.metrics : undefined, usageKeys) }];
+}
+
 // Include records dated at or after the attempt's start. Set ended when the last launch is over.
-// Only then does the absence of a launch record count as unknown usage.
+// Only then does the absence of a launch record count as unknown usage. visit is the attempt's ID:
+// an own step's result can name the visit it belongs to.
 export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, job: Job, handler: string | undefined,
-  record: Pick<AttemptRecord, 'startedAt' | 'usageKeys' | 'admitted_at'> & Partial<Pick<AttemptRecord, 'disposition' | 'admitted_turn' | 'stepId'>>,
-  ended = record.disposition !== undefined && record.disposition !== 'active'): Promise<Session[] | undefined> {
+  record: Pick<AttemptRecord, 'startedAt' | 'usageKeys' | 'admitted_at'> & Partial<Pick<AttemptRecord, 'disposition' | 'admitted_turn' | 'stepId' | 'own_launch'>>,
+  ended = record.disposition !== undefined && record.disposition !== 'active', visit?: string): Promise<Session[] | undefined> {
   const where = handler !== undefined && Object.hasOwn(SESSIONS, handler) ? SESSIONS[handler]! : undefined;
   if (where === undefined) {
     return undefined;
+  }
+  if (where.step === 'skill' && record.own_launch !== undefined) {
+    return markedSession(jobs, job, record.own_launch, record, visit, ended);
   }
   const unknown = readingsOf(undefined, record.usageKeys);
   const dir = where.kinds !== undefined ? jobs.dir(job.workspace, job.ticket) : jobs.iterationDir(job.workspace, job.ticket, job.iteration);
@@ -88,7 +110,7 @@ export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir
     if (started === null || Date.parse(started) < since) {
       continue;
     }
-    const readings = await verified(dir, name, id!, where, job, record.usageKeys, record.stepId);
+    const readings = await verified(dir, name, id!, where, job, record.usageKeys, record.stepId, visit);
     if (readings !== undefined) {
       sessions.push({ id: id!, readings });
     }
@@ -134,7 +156,7 @@ export async function pendingOf(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, jo
   for (const [id, record] of Object.entries(checkpoint.attempts)) {
     if (record.disposition === 'active' && record.usageKeys.length > 0 && (only === undefined || only.has(id))) {
       const ended = record.admitted_turn !== undefined && !TURN_STATES.has(job.state);
-      readings.push(...unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, ended)) ?? []).map((session) => session.readings));
+      readings.push(...unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, ended, id)) ?? []).map((session) => session.readings));
     }
   }
   return readings;
@@ -147,7 +169,7 @@ export async function settleActive(jobs: Pick<JobStore, 'dir' | 'iterationDir'>,
   const sessions = new Map<string, Session[]>();
   for (const [id, record] of Object.entries(read?.attempts ?? {})) {
     if (record.disposition === 'active' && record.usageKeys.length > 0) {
-      sessions.set(id, unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, true)) ?? []));
+      sessions.set(id, unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, true, id)) ?? []));
     }
   }
   if ([...sessions.values()].some((open) => open.length > 0)) {

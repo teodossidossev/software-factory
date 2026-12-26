@@ -505,6 +505,10 @@ test('readBudgetCalibration: the selected run\'s checkpoint only (the archive pr
   await makeJob(jobs, 'app', 'K-2.20261210T000000Z', job('app', 'K-2', { points: 3, created_at: created }), [1]);
   await land(jobs, 'app', 'K-2.20261210T000000Z', ago(DAY));
   await writeFile(join(jobs.root, 'app', 'K-2', 'workflow.checkpoint.json'), 'not json');
+  // K-7, the newest, completed without a delivery, in its current and in an archived copy.
+  for (const name of ['K-7', 'K-7.20261210T000000Z']) {
+    await makeJob(jobs, 'app', name, job('app', 'K-7', { points: 3, state: 'completed', created_at: ago(5 * DAY) }), [1]);
+  }
   const goals = new Goals(env.state, jobs, { now: () => NOW });
   const payload = await goals.compute({ workspace: 'app' });
   const report = payload.budget_calibration!;
@@ -514,6 +518,9 @@ test('readBudgetCalibration: the selected run\'s checkpoint only (the archive pr
   const scan = await scanBudgetRecords(jobs, new GoalsRecords(jobs), 'app', 500);
   assert.deepEqual(await readBudgetCalibration(jobs, scan, 'app', NOW), report);
   assert.deepEqual(scan.runs.map((each) => each.dir.name).sort(), ['K-1', 'K-2', 'K-2.20261210T000000Z', 'K-3', 'K-4', 'K-5', 'K-6']);
+  // A limit of just the other runs: K-7 takes no place in it.
+  const limited = await scanBudgetRecords(jobs, new GoalsRecords(jobs), 'app', 7);
+  assert.deepEqual([limited.runs.map((each) => each.dir.name).sort(), limited.notes.truncated], [scan.runs.map((each) => each.dir.name).sort(), 0]);
   // A claim of 3 points freezes the report's row; of 8 points the cohort is sparse.
   const fuse = freezeBudgetFuse(report, 3)!;
   assert.deepEqual([fuse.providers.claude, fuse.coverage, fuse.window_end], [{ median: 1, warning: 2, stop: 3, reason: null, measured: 5 }, report.coverage, NOW.toISOString()]);

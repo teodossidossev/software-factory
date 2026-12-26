@@ -91,7 +91,7 @@ export async function stepUsage(jobs: Pick<JobStore, 'readMeta' | 'dir' | 'itera
   const jobDir = jobs.dir(job.workspace, job.ticket);
   const handler = stepHandler(workflow, record.stepId);
   if ((boundary === 'turn' || handler === 'mr_text' || handler === 'last_review' || handler === 'skill') && hasSessions(handler)) {
-    const sessions = (await attemptSessions(jobs, job, handler, record, true))!;
+    const sessions = (await attemptSessions(jobs, job, handler, record, true, attempt))!;
     const settled = await store.amend((next) => next.attempts[attempt]?.disposition === 'active' && settleSessions(next, next.attempts[attempt], sessions));
     const ran = sessions.length > 0 || (settled.attempts[attempt]?.settled_sessions?.length ?? 0) > 0;
     return ran ? Object.fromEntries(record.usageKeys.map((key) => [key, 0])) : {};

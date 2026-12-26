@@ -75,10 +75,10 @@ after(async () => {
 test('the priority follows who must act: high for the waiting states and failed, low for the others; the limit reset low, a Task check default', () => {
   const table: Record<string, Notification['priority']> = {
     needs_human: 'high', ready_for_human_review: 'high', handed_over: 'high', failed: 'high',
-    pushed: 'low', paused: 'low', waiting_limit: 'low', awaiting_review: 'low',
+    pushed: 'low', completed: 'low', paused: 'low', waiting_limit: 'low', awaiting_review: 'low', running_step: 'low',
   };
   // Every notified state is in the table (a new one must be given its priority here).
-  assert.deepEqual([...NOTIFIED_STATES, 'awaiting_review'].sort(), Object.keys(table).sort());
+  assert.deepEqual([...NOTIFIED_STATES, 'awaiting_review', 'running_step'].sort(), Object.keys(table).sort());
   for (const [state, priority] of Object.entries(table)) {
     assert.equal(jobNotification(job(state as JobState)).priority, priority, state);
   }

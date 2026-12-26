@@ -85,7 +85,7 @@ type Body =
   | TestEntryBody;
 type Draft = { who: Who } & Body;
 // The key uses the zero-based log line and adds a zero-based suffix for multiple entries.
-// Iteration numbers shown here start at 1.
+// Iteration numbers shown here start at 1, except for an own step before the first change (0).
 export type StreamEntry = { k: string; ts: string | null; it: number } & Draft;
 
 // Use one context per page or per live line so cached reads stay local to that build.
@@ -651,7 +651,8 @@ function lineRecord(raw: string): Record<string, unknown> | undefined {
 }
 
 async function recordEntries(raw: string, record: Record<string, unknown>, line: number, ctx: StreamContext): Promise<StreamEntry[]> {
-  const it = Math.max(1, typeof record.iteration === 'number' ? record.iteration : 1);
+  // Only an own step can read the tree before the first change.
+  const it = Math.max(record.type === 'own_step' ? 0 : 1, typeof record.iteration === 'number' ? record.iteration : 1);
   const ts = typeof record.ts === 'string' ? record.ts : null;
   const entries = await drafts(raw, record, it, ctx);
   return entries.map((entry, index) => ({ ...entry, k: entries.length === 1 ? String(line) : `${line}.${index}`, ts, it }));

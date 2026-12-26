@@ -88,14 +88,32 @@ export interface ResultOmission {
   reason: OmissionReason;
 }
 
+// What the session of a workspace's own step leaves for the visit of the step that launched it.
+export interface OwnResultDetails {
+  // The visit's attempt ID in the workflow checkpoint.
+  workflow_attempt: string;
+  started_at: string;
+  ended_at: string;
+  // Both texts are redacted. A null error means the session answered.
+  summary: string;
+  error: string | null;
+  // Comments past the limit that the result does not hold.
+  left_out: number;
+  // False when the session was cancelled, superseded or held, so its answer is not to be followed.
+  routable: boolean;
+}
+
 export interface ReviewResult {
   schema_version: typeof RESULT_SCHEMA_VERSION;
   step: ResultStep;
   // Skill results require the workflow step ID. Other results omit it.
   step_id?: string;
+  // Only on a skill result whose session ID was chosen before its launch.
+  own?: OwnResultDetails;
   // IDs sort by UTC start time to the millisecond. The suffix distinguishes attempts.
   attempt: string;
-  // Null for Task checks, which belong to the ticket.
+  // Null for Task checks, which belong to the ticket. Zero is the tree before the first change,
+  // which only a skill step reads.
   iteration: number | null;
   status: ResultStatus;
   // Command reasons are scrubbed. Review failure reasons are fixed strings.
@@ -134,7 +152,7 @@ export const DELIVERY_OUTCOMES: Readonly<Record<DeliveryStep, Readonly<{ fail: r
 // A repair records this detail when it undoes a hand-over interrupted by a restart.
 export const HANDOVER_UNDONE = 'handover undone';
 
-export interface DeliveryResult extends Omit<ReviewResult, 'step' | 'step_id' | 'iteration' | 'exclusions' | 'command_proof'> {
+export interface DeliveryResult extends Omit<ReviewResult, 'step' | 'step_id' | 'own' | 'iteration' | 'exclusions' | 'command_proof'> {
   step: DeliveryStep;
   iteration: number;
   details?: typeof HANDOVER_UNDONE; // Only on a successful hand-over repair.
@@ -267,15 +285,15 @@ export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
   };
 }
 
-type Beyond = Pick<ReviewResult, 'step_id' | 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests' | 'dashboard_expected_labels' | 'visual'>;
+type Beyond = Pick<ReviewResult, 'step_id' | 'own' | 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests' | 'dashboard_expected_labels' | 'visual'>;
 const NONE_BEYOND: Beyond = { reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [] };
 
 const namesFailures = (step: ResultStep | DeliveryStep, proof: CommandProof | undefined): boolean => step === 'e2e' && proof?.outcome === 'failed';
 
 function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string, beyond: Beyond = NONE_BEYOND): ReviewResult {
-  const { step_id: stepId, reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed, dashboard_expected_labels: labels, visual } = beyond;
+  const { step_id: stepId, own, reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed, dashboard_expected_labels: labels, visual } = beyond;
   return {
-    schema_version: RESULT_SCHEMA_VERSION, step, ...(step === 'skill' && stepId !== undefined ? { step_id: stepId } : {}), attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
+    schema_version: RESULT_SCHEMA_VERSION, step, ...(step === 'skill' && stepId !== undefined ? { step_id: stepId } : {}), ...(step === 'skill' && own !== undefined ? { own } : {}), attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
     ...(step === 'e2e' && exclusions !== undefined ? { exclusions: [...exclusions] } : {}),
     ...(provesCommand(step) && proof !== undefined ? { command_proof: { ...proof, ...(proof.source !== undefined ? { source: { ...proof.source } } : {}) } } : {}),
     ...(namesFailures(step, proof) && failed !== undefined ? { failed_tests: [...failed] } : {}),
@@ -476,11 +494,27 @@ function readOmission(value: unknown): ResultOmission | undefined {
     : undefined;
 }
 
+function readOwnDetails(value: unknown): OwnResultDetails | undefined {
+  if (!isObject(value)) {
+    return undefined;
+  }
+  const { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable } = value;
+  if (typeof visit !== 'string' || !ATTEMPT_ID.test(visit) || !isIsoUtc(startedAt) || !isIsoUtc(endedAt) || !utcInOrder(startedAt, endedAt)
+    || typeof summary !== 'string' || !nullableString(error) || !count(leftOut) || typeof routable !== 'boolean') {
+    return undefined;
+  }
+  return { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable };
+}
+
 // Default absent reason fields and reused_from to null, and omissions to an empty list.
-// Ignore optional fields for other steps, except step_id, which is invalid outside skill results.
+// Ignore optional fields for other steps, except step_id and own, which are invalid outside skill results.
 function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryStep, attempt: string): Beyond | undefined {
   const stepId = value.step_id;
   if (step === 'skill' ? typeof stepId !== 'string' || !ID_PATTERN.test(stepId) : stepId !== undefined) {
+    return undefined;
+  }
+  const details = step === 'skill' && value.own !== undefined ? readOwnDetails(value.own) : undefined;
+  if (value.own !== undefined && details === undefined) {
     return undefined;
   }
   const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions, command_proof: rawProof, failed_tests: rawFailed, dashboard_expected_labels: rawLabels } = value;
@@ -516,7 +550,7 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryS
     return undefined;
   }
   return {
-    ...(stepId !== undefined ? { step_id: stepId as string } : {}), reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[],
+    ...(stepId !== undefined ? { step_id: stepId as string } : {}), ...(details !== undefined ? { own: details } : {}), reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[],
     ...(own !== undefined ? { exclusions: own as string[] } : {}), ...(proof !== undefined ? { command_proof: proof } : {}),
     ...(failed !== undefined ? { failed_tests: failed as string[] } : {}), ...(labels !== undefined ? { dashboard_expected_labels: labels } : {}),
   };
@@ -534,7 +568,8 @@ export function parseResult(value: unknown, delivery?: readonly DeliveryStep[]):
     return undefined;
   }
   const iteration = value.iteration;
-  if (!(RESULT_STATUSES as readonly unknown[]).includes(value.status) || !(iteration === null || safeLine(iteration) !== null) || !Array.isArray(value.findings)) {
+  const counted = iteration === null || safeLine(iteration) !== null || (iteration === 0 && value.step === 'skill');
+  if (!(RESULT_STATUSES as readonly unknown[]).includes(value.status) || !counted || !Array.isArray(value.findings)) {
     return undefined;
   }
   const findings = value.findings.map(readFinding);

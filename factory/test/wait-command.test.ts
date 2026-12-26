@@ -299,7 +299,7 @@ test('checked: the combined verdict, counts and end of a finished check of the c
 test('idle: every state of the idle trait and a gone job at invocation; a job reaching pushed with an open MR, or going away, during the wait', async () => {
   const { env, jobs } = await world('idle');
   const states = statesWith('idle');
-  assert.deepEqual([...states].sort(), ['aborted', 'failed', 'handed_over', 'needs_human', 'paused', 'pushed', 'ready_for_human_review', 'waiting_limit']);
+  assert.deepEqual([...states].sort(), ['aborted', 'completed', 'failed', 'handed_over', 'needs_human', 'paused', 'pushed', 'ready_for_human_review', 'waiting_limit']);
   for (const state of states) {
     await jobs.write(job(`I-${state}`, state, state === 'pushed' ? { mr: mr('open') } : {}));
   }

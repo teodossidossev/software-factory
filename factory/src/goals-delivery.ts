@@ -1,21 +1,5 @@
-// What the Goals page (src/goals.ts) shows of a week's Tasks after their merge: the findings of
-// human reviews on their merge requests (the MR findings records, src/mr-findings.ts) and the bugs
-// linked to their first landing (src/bug-links.ts). Both are matched to the Task's selected first
-// landing only: a record is the landing run's own (in its directory) with that run's created_at,
-// the landing's time and the canonical key of the merge request the landing names
-// (recordOfLanding), a link names the same created_at and time, so a record or a link of another
-// run, one outside the scan among them, never counts for a later one.
-//
-// Findings: every completed Task of the week is one of covered (its matching record is complete),
-// pending (a record still pending, or a landing whose run is not archived yet and has none) or a
-// gap (an archived run without a record: one archived before records or whose staging failed; a
-// record that cannot be read, is malformed or is of another run or landing; a record that ended as
-// a gap). findings: the covered Tasks' roots, each merge request's root once in the week.
-//
-// Bugs: the links of the landing reported in (merged_at, merged_at + 720 h], late entries included;
-// a Task whose host merge time is unknown adds none. A Task whose links file cannot be read or is
-// malformed counts as a link gap. maturity: immature when a known window ends after generated_at;
-// otherwise unknown when a merge time is missing or the week has no Task; else mature.
+// Counts human review findings and linked bugs for each Task's first landing.
+// Match findings and bug links to the run and its landing so another run cannot inflate the totals.
 import { type BugLinksFile, linkOfLanding } from './bug-links.js';
 import type { JobFacts } from './goals-records.js';
 import type { Landing } from './landings.js';
@@ -37,17 +21,15 @@ export interface GoalsLinkedBugs {
   maturity: 'mature' | 'immature' | 'unknown';
 }
 
-// One Task's findings: covered with its merge request's key and its roots' ids, pending or a gap.
 export type TicketFindings = { state: 'covered'; mr_key: string; roots: string[] } | { state: 'pending' | 'gap' };
 
-// One Task's bugs: its host merge time, the links in its window, whether its links file is a gap.
 export interface TicketBugs {
   merged_at: string | null;
   known: number;
   link_gap: boolean;
 }
 
-// The findings of the landing run's record (see the top of the file).
+// A missing record stays pending until archive. A record for a different landing is a gap.
 export function ticketFindings(run: Pick<JobFacts, 'archived' | 'created_at' | 'findings'>, landing: Pick<Landing, 'ts' | 'mr'>): TicketFindings {
   const record = run.findings;
   if (record === null) {
@@ -62,7 +44,8 @@ export function ticketFindings(run: Pick<JobFacts, 'archived' | 'created_at' | '
   return { state: record.status === 'pending' ? 'pending' : 'gap' };
 }
 
-// The bugs of the landing (see the top of the file).
+// Count reports after the host merge time through the end of the 720-hour window.
+// An unreadable or malformed links file is a gap. A missing file contributes zero links.
 export function ticketBugs(links: BugLinksFile | 'invalid' | undefined, run: Pick<JobFacts, 'created_at'>, landing: Pick<Landing, 'ts'>, mergedAt: string | null): TicketBugs {
   if (links === 'invalid') {
     return { merged_at: mergedAt, known: 0, link_gap: true };
@@ -77,6 +60,7 @@ export function ticketBugs(links: BugLinksFile | 'invalid' | undefined, run: Pic
   return { merged_at: mergedAt, known, link_gap: false };
 }
 
+// Count a root once per merge request even if more than one Task points to it.
 export function weekFindings(rows: readonly TicketFindings[]): GoalsHumanFindings {
   const roots = new Set<string>();
   for (const row of rows) {
@@ -90,6 +74,7 @@ export function weekFindings(rows: readonly TicketFindings[]): GoalsHumanFinding
   };
 }
 
+// An open reporting window makes the week immature even if other merge times are missing.
 export function weekBugs(rows: readonly TicketBugs[], generatedAt: Date): GoalsLinkedBugs {
   const dated = rows.filter((row) => row.merged_at !== null);
   const open = dated.some((row) => Date.parse(row.merged_at!) + BUG_WINDOW_MS > generatedAt.getTime());

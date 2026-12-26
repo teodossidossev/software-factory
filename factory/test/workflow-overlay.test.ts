@@ -12,7 +12,7 @@
 // checked and saved as a workspace's, checked alone and then under each workspace that reads them, a
 // refusal by the workspace's name, what does not hold a Save back, and two Saves that only together
 // would break a workspace; who reviews the next job and how closely, with who set it; and that the
-// check is the same whatever engine the workspace's jobs start on. Among them a draft checked with a
+// check ignores saved workspace routing. Among them a draft checked with a
 // step to add or to remove.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -711,7 +711,7 @@ test('a shared draft that breaks a workspace is refused by its name: the first o
   await refusedBoth(site, STARTER, 'app would not pass its checks (workflows/app.yaml, line 5): Unknown template step.');
 });
 
-test('Preview and Save refuse a draft that no job could follow whatever engine the workspace\'s jobs start on: both reviews off, a step where no job can go on; a refused Save leaves the file; a shared draft is refused by the first workspace that would break, by name', async () => {
+test('Preview and Save refuse a draft that no job could follow: both reviews off, a step where no job can go on; a refused Save leaves the file; a shared draft is refused by the first workspace that would break, by name', async () => {
   const unknownOrder = 'insert_after:\n  - after: clean\n    step:\n      id: proofread\n      executor: claude\n      action: claude_review\n';
   const noOrder = 'No job can run the step proofread here: to have the finished change read once more, name the skill at steps.last_review.skills.';
   for (const engine of ['no file', 'classic', 'workflow'] as const) {

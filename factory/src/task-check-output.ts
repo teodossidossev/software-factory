@@ -1,12 +1,5 @@
-// The Task check's output (src/task-check.ts): the schemas its sessions answer in, the verdict a
-// stored record counts as, what the board shows of it, and the points a check proposes for an unpointed Task (ADR 0006, Part 2).
-// The check of a Task with a front matter and without a `points:` key estimates it (one of
-// TASK_POINTS, or split advice above MAX_TASK_POINTS); a Task whose front matter records the
-// ticket's Jira estimate (readJiraEstimate) is not estimated, and above MAX_TASK_POINTS the factory
-// itself advises a split. The proposal is kept on the check's record (CheckRecord.points_proposal)
-// and counts only while that record is the current Task file's check and the Task is still eligible
-// (proposalFor). The primary check estimates (Claude's, or Codex's when the workspace selects Codex
-// alone); a supplemental Codex check never does.
+// Task check schemas, verdicts and points proposals. Only the primary checker
+// estimates points. See ADR 0006, Part 2.
 import { createHash } from 'node:crypto';
 import * as z from 'zod/v4';
 import { TASK_POINTS, type TaskPoints } from './jobs.js';
@@ -39,7 +32,7 @@ export const checkFile = z.strictObject({
   path: z.string().describe('Repository-relative path.'),
   action: z.enum(FILE_ACTIONS),
 });
-// paraphrase is the first property: the checker writes it before anything else.
+// Keep paraphrase first in the schema to prompt for it before findings.
 export const checkOutput = z.strictObject({
   paraphrase: z.string().min(1).describe('What the Task proposes, in your own words, written before anything else: 3-8 sentences.'),
   findings: z.array(checkFinding),
@@ -49,15 +42,12 @@ export const checkOutput = z.strictObject({
 export type CheckFinding = z.output<typeof checkFinding>;
 export type CheckOutput = z.output<typeof checkOutput>;
 export type CheckVerdict = CheckOutput['verdict'];
-// A schema as sent as outputFormat: draft-07 without $schema (as the review's).
 export function jsonSchema(schema: z.ZodType): Record<string, unknown> {
   const { $schema: _draft, ...rest } = z.toJSONSchema(schema, { target: 'draft-7' });
   return rest;
 }
 export const CHECK_SCHEMA: Record<string, unknown> = jsonSchema(checkOutput);
 
-// A follow-up check's output (see runTaskCheck): checkOutput plus, after the paraphrase, its answer
-// on each previous finding (previous), and on each finding the previous finding it restates.
 export const PREVIOUS_STATUSES = ['resolved', 'open'] as const;
 export const previousAnswer = z.strictObject({
   id: z.string().describe('The previous finding\'s id: F1, F2, ...'),
@@ -79,18 +69,16 @@ export type PreviousAnswer = z.output<typeof previousAnswer>;
 export type FollowUpOutput = z.output<typeof followUpOutput>;
 export const FOLLOW_UP_SCHEMA: Record<string, unknown> = jsonSchema(followUpOutput);
 
-// The verdict rule: ready when no finding is a blocker or major, whatever the checker wrote.
+// Compute the verdict from findings so the checker's verdict cannot override it.
 export function checkVerdict(findings: readonly CheckFinding[]): CheckVerdict {
   return findings.some((item) => item.severity !== 'nit') ? 'not_ready' : 'ready';
 }
 
-// A previous finding's id in a follow-up check: F1 for the first.
 const previousId = (index: number): string => `F${index + 1}`;
 const sameId = (given: string | null | undefined, id: string): boolean => given?.trim().toUpperCase() === id;
 
-// The previous findings a follow-up check keeps as they were: each one it did not answer resolved
-// (an answer open, or none) and restated under no finding's previous_id. An id answered both
-// resolved and open counts as open.
+// A finding that cites an earlier finding's ID replaces it. Otherwise a missing
+// answer or any answer marked open keeps the earlier finding.
 export function openPrevious(output: CheckOutput | FollowUpOutput, previous: readonly CheckFinding[]): CheckFinding[] {
   const answers = 'previous' in output ? output.previous : [];
   return previous.filter((_item, index) => {
@@ -102,10 +90,9 @@ export function openPrevious(output: CheckOutput | FollowUpOutput, previous: rea
   });
 }
 
-// The findings of the files the checker expects against the Task's scope, when it has one:
-// an expected file outside scope and may_touch is missing (major: the job would get a scope fix
-// item for it), a scope entry no expected file matches is overreach (nit). One the checker gave
-// already (the same kind naming the path) is not repeated.
+// When the Task declares scope, an expected change outside scope and may_touch
+// would trigger a scope fix during implementation.
+// Skip a duplicate if an existing finding of that kind names the path.
 export function scopeFindings(task: string, files: CheckOutput['files'], given: readonly CheckFinding[] = []): CheckFinding[] {
   const fields = parseFrontMatter(task);
   const scope = fields === undefined ? undefined : taskScope(fields);
@@ -136,12 +123,8 @@ export function scopeFindings(task: string, files: CheckOutput['files'], given: 
   return result;
 }
 
-// The output as the factory keeps it, the primary's or the Codex part's: a contradiction is always a
-// blocker, the scope differences and the slice findings (src/slices.ts; maxFiles: the norm's
-// slice.change_max_files) are added, and the verdict is the rule's. For a follow-up check (previous:
-// the previous check's findings, in their order), every previous finding it keeps open (openPrevious)
-// is added back unchanged after its own, unless the factory's scope or slice findings give the same
-// one; previous_id is not kept.
+// The factory promotes contradictions to blockers and recomputes the verdict.
+// Keep open findings from the previous check unless a scope or slice finding matches them.
 export function settleCheck(task: string, output: CheckOutput | FollowUpOutput, maxFiles?: number, previous: readonly CheckFinding[] = []): CheckOutput {
   const own = output.findings.map(({ kind, severity, where, problem, expected }): CheckFinding => ({ kind, severity: kind === 'contradiction' ? 'blocker' : severity, where, problem, expected }));
   const kept = openPrevious(output, previous);
@@ -151,7 +134,6 @@ export function settleCheck(task: string, output: CheckOutput | FollowUpOutput, 
   return { paraphrase: output.paraphrase, findings, files: output.files, verdict: checkVerdict(findings) };
 }
 
-// The counts of a check's findings by severity.
 export function severityCounts(output: CheckOutput | null): Record<Severity, number> {
   const counts: Record<Severity, number> = { blocker: 0, major: 0, nit: 0 };
   for (const item of output?.findings ?? []) {
@@ -160,8 +142,7 @@ export function severityCounts(output: CheckOutput | null): Record<Severity, num
   return counts;
 }
 
-// The counts of a record's findings by severity: the primary check's and its Codex part's, a Codex
-// finding with the kind, where and problem of a primary finding counted once.
+// When kind, location and problem match, count the primary check's severity.
 export function recordCounts(record: CheckRecord): Record<Severity, number> {
   const counts = severityCounts(record.output);
   const primary = record.output?.findings ?? [];
@@ -173,8 +154,6 @@ export function recordCounts(record: CheckRecord): Record<Severity, number> {
   return counts;
 }
 
-// The label of a record's primary check, with its model (and its tokens for Codex); a record without
-// an executor is Claude's.
 export function primaryLabel(record: CheckRecord): string {
   if (record.executor === 'codex') {
     const tokens = record.codex_tokens === undefined ? '' : `, ${record.codex_tokens.input + record.codex_tokens.output} tokens`;
@@ -183,11 +162,9 @@ export function primaryLabel(record: CheckRecord): string {
   return `primary check by Claude, model ${record.model ?? 'default'}`;
 }
 
-// The most a follow-up check's diff may change: added plus removed lines, as a share of the lines of
-// the text the previous check read.
+// Limit added plus removed lines to this share of the previously checked text.
 export const FOLLOW_UP_MAX_CHANGED = 0.4;
 
-// The lines added plus removed in a unified diff (its --- and +++ header lines left out).
 export function changedLineCount(diff: string): number {
   let count = 0;
   let inHunk = false;
@@ -201,20 +178,12 @@ export function changedLineCount(diff: string): number {
   return count;
 }
 
-// The lines of a text, a final newline ending the last one.
 export const lineCount = (text: string): number => (text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0));
 
-// What a stored check counts as: failed when the primary check (Claude's, or Codex's alone) failed
-// (never ready); not_ready when its supplemental Codex part gave an output that is not ready; else the
-// primary check's verdict. A failed Codex part holds nothing.
+// A failed supplemental check leaves the primary verdict in force.
 export const recordVerdict = (record: CheckRecord): CheckVerdict | 'failed' =>
   record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict;
 
-// What the board shows of a ticket's last check: none, the verdict (ready, not_ready) or failed;
-// not_needed when the current Task file has no check and checkNeed says it needs none, with
-// check_reason, checkNeed's reason (null otherwise); stale when it read another version of the Task
-// file than the current one; running while one runs in sf serve; and the note of Start's
-// confirmation.
 export interface CheckSummary {
   state: 'none' | 'ready' | 'not_ready' | 'failed' | 'not_needed';
   check_reason: string | null;
@@ -227,9 +196,7 @@ export interface CheckSummary {
   start_note: string | null;
 }
 
-// The note of Start's confirmation: "not checked", "stale", "check failed" or "not ready: N blocker,
-// M major"; null for a ready check of the current Task file and for a Task that needs none.
-// Start is never refused for it.
+// This note is advisory for manual Start.
 export function startNote(summary: Pick<CheckSummary, 'state' | 'stale' | 'blockers' | 'majors'>): string | null {
   if (summary.state === 'not_needed') {
     return null;
@@ -249,8 +216,7 @@ export function startNote(summary: Pick<CheckSummary, 'state' | 'stale' | 'block
   return null;
 }
 
-// currentSha: the sha256 of the current Task file; undefined when it cannot be read (then a
-// stored check is stale).
+// An unknown current digest makes any stored check stale.
 export function checkSummary(record: CheckRecord | undefined, currentSha: string | undefined, running = false): CheckSummary {
   const counts = record === undefined ? severityCounts(null) : recordCounts(record);
   const state = record === undefined ? 'none' : recordVerdict(record);
@@ -259,25 +225,20 @@ export function checkSummary(record: CheckRecord | undefined, currentSha: string
   return { ...summary, start_note: startNote(summary) };
 }
 
-// The most characters of a proposal's reason, as the checker writes it and as it is kept.
 export const MAX_POINTS_REASON = 240;
-// The reason of an estimate: one line (no CR, LF, U+2028 or U+2029), not blank. Built from a
-// string: the compiler writes the line separators of a regular expression literal raw.
+// Use a string because the compiler emits Unicode line separators raw in regex literals.
 const ONE_LINE = new RegExp('^[^\\r\\n\\u2028\\u2029]*\\S[^\\r\\n\\u2028\\u2029]*$');
 const pointsReason = z.string().min(1).max(MAX_POINTS_REASON).regex(ONE_LINE)
   .describe(`Why, in one line of at most ${MAX_POINTS_REASON} characters.`);
-// The checker's estimate: one of TASK_POINTS, or split advice for work above MAX_TASK_POINTS.
 export const pointsEstimate = z.union([
   z.strictObject({ points: z.literal(TASK_POINTS), split: z.literal(false), reason: pointsReason }),
   z.strictObject({ points: z.null(), split: z.literal(true), reason: pointsReason }),
 ]);
 export type PointsEstimate = z.output<typeof pointsEstimate>;
-// An output of an estimating check: points_estimate, null when the checker gives none; left out
-// (an older checker) it is none as well.
+// Null and absent both mean the checker gave no estimate.
 export type Estimated<T> = T & { points_estimate?: PointsEstimate | null };
 
-// The estimating checks' schemas: the JSON schema requires points_estimate (nullable); the parser
-// also takes an output without it.
+// Require a nullable estimate in the JSON schema. The parser accepts omission.
 const estimateKey = z.union([...pointsEstimate.options, z.null()]).describe('Your estimate of the Task in story points, or null when you cannot estimate it.');
 const estimating = <S extends z.ZodRawShape>(shape: S) => ({
   output: z.strictObject({ ...shape, points_estimate: estimateKey.optional() }),
@@ -288,7 +249,6 @@ const ESTIMATE_FOLLOW_UP = estimating(followUpOutput.shape);
 export const ESTIMATE_CHECK_SCHEMA = ESTIMATE_CHECK.schema;
 export const ESTIMATE_FOLLOW_UP_SCHEMA = ESTIMATE_FOLLOW_UP.schema;
 
-// The schema and parser of a Claude check: full or follow-up, estimating or not.
 export function checkSchemas(followUp: boolean, estimate: boolean): { schema: Record<string, unknown>; output: z.ZodType<Estimated<CheckOutput> | Estimated<FollowUpOutput>> } {
   if (estimate) {
     return followUp ? ESTIMATE_FOLLOW_UP : ESTIMATE_CHECK;
@@ -296,7 +256,6 @@ export function checkSchemas(followUp: boolean, estimate: boolean): { schema: Re
   return followUp ? { schema: FOLLOW_UP_SCHEMA, output: followUpOutput } : { schema: CHECK_SCHEMA, output: checkOutput };
 }
 
-// What an estimating Claude check's prompt ends with.
 export const POINTS_INSTRUCTION = [
   '',
   '## Points estimate',
@@ -308,9 +267,8 @@ export const POINTS_INSTRUCTION = [
   '',
 ].join('\n');
 
-// Who proposes the points of a Task: the primary check (claude), the factory from the Task's Jira
-// estimate above MAX_TASK_POINTS (jira_split), or nobody (none): a Task without a front matter, with
-// a points key (an empty or invalid one included) or with a Jira estimate within the scale.
+// The claude value means the primary checker, including Codex.
+// Any points key prevents a proposal. A Jira estimate can only yield split advice.
 export type ProposalSource = 'claude' | 'jira_split' | 'none';
 
 export function proposalSource(task: string, ticket: string): ProposalSource {
@@ -321,9 +279,7 @@ export function proposalSource(task: string, ticket: string): ProposalSource {
   return jira === undefined ? 'claude' : jiraTaskPoints(jira) === undefined ? 'jira_split' : 'none';
 }
 
-// A proposal as a record keeps it: the points (null for split advice), the redacted reason,
-// sha256: taskSha256 of the checked Task text (what sf plan approve --sha256 takes), and proposal_id
-// (proposalId) of a numeric one, null for split advice.
+// sha256 hashes the Task text for approval. Split advice has no proposal_id.
 export interface PointsProposal {
   points: TaskPoints | null;
   split: boolean;
@@ -334,14 +290,9 @@ export interface PointsProposal {
 
 export const JIRA_SPLIT_REASON = `Jira estimate exceeds ${MAX_TASK_POINTS} points.`;
 
-// The id of a numeric proposal: the lowercase sha256 of the JSON of the record's check sha256, its
-// end, the points and the reason kept.
 export const proposalId = (checkSha256: string, endedAt: string, points: TaskPoints, reason: string): string =>
   createHash('sha256').update(JSON.stringify([checkSha256, endedAt, points, reason]), 'utf8').digest('hex');
 
-// The proposal of a successful check of task (its record's check sha256 and end): the factory's
-// split advice for jira_split; the checker's estimate for claude, its reason redacted and cut to
-// MAX_POINTS_REASON (none when it gave none); none otherwise.
 export function proposalOf(source: ProposalSource, estimate: PointsEstimate | null | undefined, task: string, record: Pick<CheckRecord, 'sha256' | 'ended_at'>, redactor: Redactor): PointsProposal | undefined {
   if (source === 'jira_split') {
     return { points: null, split: true, reason: JIRA_SPLIT_REASON, sha256: taskSha256(task), proposal_id: null };
@@ -353,10 +304,8 @@ export function proposalOf(source: ProposalSource, estimate: PointsEstimate | nu
   return { points: estimate.points, split: estimate.split, reason, sha256: taskSha256(task), proposal_id: estimate.points === null ? null : proposalId(record.sha256, record.ended_at, estimate.points, reason) };
 }
 
-// The proposal of record that counts for task now. The caller reads record as the current Task
-// file's committed check (CheckStore.read); here it must be a successful one, its proposal of exactly
-// this text, the Task still eligible (source) and the proposal one source gives (a numeric one with
-// its id).
+// Pass the committed check for the current Task from CheckStore.read.
+// Only a successful check of eligible text can supply a proposal.
 export function proposalFor(record: CheckRecord | undefined, task: string, source: ProposalSource): PointsProposal | undefined {
   const proposal = record?.points_proposal;
   if (record === undefined || proposal === undefined || record.status !== 'checked' || record.output === null || proposal.sha256 !== taskSha256(task)) {
@@ -375,8 +324,6 @@ export function proposalFor(record: CheckRecord | undefined, task: string, sourc
   return numeric ? proposal : undefined;
 }
 
-// The lines sf check-task prints of a proposal: the estimate with the Task's sha256 and the
-// proposal's id (sf plan approve --sha256 and --proposal), or the split advice; with the reason.
 export function proposalLines(proposal: PointsProposal | undefined): string[] {
   if (proposal === undefined) {
     return [];
@@ -389,9 +336,8 @@ export function proposalLines(proposal: PointsProposal | undefined): string[] {
 
 const pointsProposal = z.object({ points: z.literal(TASK_POINTS).nullable(), split: z.boolean(), reason: z.string(), sha256: z.string(), proposal_id: z.string().nullable() });
 
-// task_check's answer (src/server.ts); its sha256 is the check sha256 of the current Task file;
-// executor: who made the primary check whose paraphrase, findings, files, error and model these are
-// (null without a check; claude for an older record without one); codex: the supplemental part.
+// The digest describes the current Task, including images and builds_on.
+// A missing stored executor is reported as Claude.
 export const TASK_CHECK_RESULT = z.object({
   verdict: z.enum(['none', 'ready', 'not_ready', 'failed']),
   sha256: z.string(),
@@ -407,7 +353,6 @@ export const TASK_CHECK_RESULT = z.object({
   points_proposal: pointsProposal.optional(),
 });
 
-// task_check's answer of the current Task file's check (TaskChecks.current): none without a record.
 export function taskCheckResult(current: { sha256: string; record: CheckRecord | undefined; points_proposal?: PointsProposal }, running: boolean, pending: boolean): z.output<typeof TASK_CHECK_RESULT> {
   const { sha256, record } = current;
   const proposal = current.points_proposal === undefined ? {} : { points_proposal: current.points_proposal };

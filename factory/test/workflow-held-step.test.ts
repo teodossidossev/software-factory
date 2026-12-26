@@ -5,7 +5,7 @@
 // for it and without), refused a second time too; the prompt no session has seen, sent as it was; a
 // message whose turn the sandbox refused; the runner killed around the state change and around the
 // answer; sf serve restarted while the round runs; and the refusals, which change nothing. Every
-// accepted case ends ready, unpinned, with nothing open and nothing for another start to do.
+// accepted case ends ready with nothing open and nothing for another start to do.
 import assert from 'node:assert/strict';
 import { link, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -60,12 +60,9 @@ interface Options {
   lastReview?: boolean;
 }
 
-// A job of workspace app claimed on the workflow engine and started. gates: the Codex gate on, with its runs.
+// A started job in workspace app. gates enables the Codex gate and supplies its runs.
 async function started(name: string, options: Options): Promise<World> {
   const env = await newEnv(name, { SF_REVIEW: 'on', ...(options.gates === undefined ? {} : gateEnv()), SF_CLAUDE: await signInClaude(name), ...options.extra });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   const repo = await newRepo(env, `${name}-repo`, false);
   const skill = join(env.home, 'team-review');
   if (options.lastReview === true) {
@@ -228,7 +225,7 @@ async function filesOf(w: World): Promise<Record<string, string>> {
   return files;
 }
 
-// The end of every accepted case: the job ready, unpinned, its snapshot and the attempts completed at
+// The end of every accepted case: the job ready, its snapshot and the attempts completed at
 // the hold as they were, no continuation or consumed request open and no message owed; the providers'
 // runs since the hold; and a restart of sf serve starts nothing.
 async function assertReady(w: World, at: Hold, runs: Partial<Runs>): Promise<WorkflowCheckpointV1> {

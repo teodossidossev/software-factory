@@ -1,13 +1,6 @@
-// A message of the user to a job in working on the workflow engine: no command, no stop and no turn of
-// its own by the workflow. The runner takes it (WorkflowDispatch.apply, then tellWorking), writes it to
-// messages/<request ID>.json of the job's folder and wakes the live session, which puts it into the turn
-// that runs or makes it the job's next turn before the iteration is published (src/turn-input.ts,
-// src/session.ts). The file goes once the agent answered after the message (messageAnswered, called by
-// the session's hooks: implementer-adapter.ts), so a Pause, a limit, a failed turn or a dead runner
-// loses none: the job's next turn in working takes what waits here. A Report that a message
-// followed, or that was out while one waited, is not lost by such a cut either: the iteration's outcome
-// gets it from the job's log (unpublishedTexts). A job that is not in working takes a message by its own
-// route (user-turns.ts), as does every classic run.
+// Queue messages for a working workflow job in messages/<request ID>.json.
+// Keep each file until the agent answers so an interrupted turn can deliver it again.
+// Recover unpublished report text from the log when a message follows it.
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -29,7 +22,7 @@ export interface WorkingPorts {
 const messagesDir = (jobDir: string): string => join(jobDir, 'messages');
 const messagePath = (jobDir: string, id: string): string => join(messagesDir(jobDir), `${id}.json`);
 
-// The folder is made, never the job's own: a job reset meanwhile is not made again.
+// Create just the message folder so a reset job's directory cannot be recreated here.
 async function writeMessage(jobDir: string, id: string, message: string): Promise<void> {
   await mkdir(messagesDir(jobDir), { mode: 0o700 }).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
@@ -39,18 +32,17 @@ async function writeMessage(jobDir: string, id: string, message: string): Promis
   await writeFileAtomic(messagePath(jobDir, id), Buffer.from(JSON.stringify({ message })));
 }
 
-// The message of a file's text; undefined when it is none.
 function messageOf(text: string): string | undefined {
   try {
     const value = JSON.parse(text) as { message?: unknown } | null;
     return typeof value?.message === 'string' ? value.message : undefined;
-  } catch { // not JSON: no message
+  } catch { // Invalid JSON yields no message.
     return undefined;
   }
 }
 
-// The messages that wait in the job's folder, the oldest first (a request's ID starts with its time). A
-// file that holds no message is logged and left; a folder or file that cannot be read rejects.
+// Request IDs sort by time. Skip files that vanish during the read and leave malformed
+// messages on disk. Other read errors reject.
 export async function waitingMessages(jobDir: string): Promise<WaitingMessage[]> {
   const gone = (error: unknown): undefined => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -71,20 +63,13 @@ export async function waitingMessages(jobDir: string): Promise<WaitingMessage[]>
   return waiting;
 }
 
-// The agent answered after the message: it waits no more. One already gone is nothing.
 export async function messageAnswered(jobDir: string, id: string): Promise<void> {
   await rm(messagePath(jobDir, id), { force: true });
 }
 
-// The texts of an iteration not published yet (a Report, perhaps), as the job's events.jsonl (at path) has them
-// before a run of its session: from the first text that a message of the user followed on, each text of a
-// successful result, the newest first, as in the outcome of a turn that was not cut off (EarlierParts), so an
-// answer the message changed never comes back without the newer one. A message followed a text when its prompt
-// is the next one after the successful result, or when it was waiting as the part ended (LoggedMessages):
-// a turn that is not cut off tells it before the texts are published. Empty when none did: the turn's end was
-// handled, or it was cut off with no message waiting. The turns of MR preparation have the same iteration and
-// count for nothing. left: the IDs of the messages that wait now, undefined when they cannot be read. A torn
-// line is passed over; a log that cannot be read rejects.
+// Start with the first successful result that had a Say waiting or was followed by a Say.
+// Include later answers so revisions survive. Return newest first and skip MR preparation.
+// Pass undefined for left when waiting message IDs could not be read.
 export async function unpublishedTexts(path: string, iteration: number, left: readonly string[] | undefined): Promise<string> {
   const records = (await readFile(path, 'utf8')).split('\n').map(recordOf).filter((record) => record !== undefined);
   let texts = '';
@@ -105,7 +90,7 @@ export async function unpublishedTexts(path: string, iteration: number, left: re
     } else if (record.type === undefined && record.iteration === iteration) {
       if (typeof record.prompt === 'string') {
         partEnds(record.by === 'user' && record.say !== undefined);
-        // A message told inside a part, before its result, leaves the part's text.
+        // Keep text when a prompt arrives inside the same unfinished turn.
         [text, result, attempt] = [result === undefined && record.attempt === attempt ? text : '', undefined, record.attempt];
       } else if (record.message?.type === 'result') {
         result = record.message;
@@ -119,18 +104,15 @@ export async function unpublishedTexts(path: string, iteration: number, left: re
   return texts;
 }
 
-// Whether a message that accept() took waits, as the log tells it line by line: from its user_action, recorded
-// while the job is in working, to the first answer after its prompt in the turn it was told in. Its file
-// tells that only for now, not for an earlier cut: it is gone once a later turn answered. Not one of these: a
-// message with a continuation in its prompt's marker (a stop's, sent by the workflow), and one that neither
-// has a marked prompt nor is left (a Resume's message, whose user_action is recorded in working too).
+// Accumulate pending messages from the log. A file can be gone because a later turn answered.
+// A marked prompt can identify a delivered message even when its file is gone.
+// A continuation's prompt retires that request from the pending set.
 class LoggedMessages {
-  // The requests that can be such messages; undefined when those left are not known: every one can.
+  // Resume can log a Say too. Require a queued file or marked prompt when the files were readable.
   readonly #taken: ReadonlySet<string> | undefined;
   readonly #waiting = new Set<string>();
-  // Those that wait no more; the user_action of a message told at once can come after its answer.
+  // A message delivered immediately can be answered before its user_action is logged.
   readonly #done = new Set<string>();
-  // Those the turn under way was given, as the adapter's #unanswered.
   readonly #given = new Set<string>();
   #attempt: unknown;
   #working = false;
@@ -183,13 +165,12 @@ interface LogRecord { type?: unknown; action?: unknown; request?: unknown; itera
 function recordOf(line: string): LogRecord | undefined {
   try {
     return (JSON.parse(line) as LogRecord | null) ?? undefined;
-  } catch { // the empty end of the log, or a line cut off by a crash
+  } catch { // Skip malformed log lines, including an empty or torn last line.
     return undefined;
   }
 }
 
-// The message is the job's: a quick fix ends, the Say is recorded once for its request, and the held
-// request is retired, so the next runner does not carry it out again.
+// Retire the held request so runner pickup cannot deliver it again.
 async function accept({ store }: WorkingPorts, job: Job, id: string): Promise<{ state: JobState; queued: boolean }> {
   const { workspace, ticket } = job;
   if (job.quick_fix !== undefined) {
@@ -200,11 +181,8 @@ async function accept({ store }: WorkingPorts, job: Job, id: string): Promise<{ 
   return { state: job.state, queued: false };
 }
 
-// Takes a message (say: its request's ID and words) for a job in working, under the job's lock; undefined,
-// and nothing changed, for a job in any other state. A session that takes no message any more (wake() is
-// false: its last turn is being published, with the lock given up for its hooks) is waited for without the
-// lock, the file removed so that no other turn takes it meanwhile; then the job is read once more. A job
-// still in working then, or without a live session, keeps the message for its next turn.
+// Return undefined if the job is outside working. If the session is publishing and declines
+// the message, remove its file so no other turn takes it. Wait outside the lock and retry once.
 export function tellWorking(ports: WorkingPorts, scope: JobScope, say: { id: string; message: string }): Promise<{ state: JobState; queued: boolean } | undefined> {
   const { store, locks, sessions } = ports;
   const { workspace, ticket } = scope;

@@ -1,8 +1,4 @@
-// The dependency rule's reads of a ticket's last job (src/setup.ts re-exports them): the facts it
-// reads of a job, live or archived; whether a pushed job's branch is merged by Git; the newest
-// archived job of a ticket; what the factory recorded of a merge; whether a ticket is merged, asked
-// now; and when it landed (the sweep of the Task checks' re-checks, src/task-check-recheck.ts).
-// Shared by Setup's dependency states and the automatic landing's eligibility.
+// Resolve ticket dependencies and landing times from current jobs, archives and local Git refs.
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mergedOnTarget } from './digest-jobs.js';
@@ -12,34 +8,29 @@ import { mergeTime } from './merge-time.js';
 import { shared, type SetupReads } from './setup-reads.js';
 import type { TicketRef } from './task-file.js';
 
-// What the dependency rule reads of a job, current or archived; eventsPath: its events.jsonl.
-// mr.merged_at: the host's merge time the job recorded (a valid one only, src/merge-time.ts).
 export interface JobFacts {
   state: string;
   branch: string;
   base: string;
   prepared_commit: string | null;
   mr: { state: string; merged_at?: string | undefined } | null;
+  // The run's events.jsonl.
   eventsPath: string;
 }
 
-// The members of the job store the dependency rule's reads use.
 export type DependencyJobs = Pick<JobStore, 'read' | 'root' | 'eventsPath'>;
 
-// An archived job directory of the ticket: <ticket>.<YYYYMMDDTHHMMSSZ> (JobStore.archive).
+// JobStore.archive uses <ticket>.YYYYMMDDTHHMMSSZ.
 const ARCHIVED_JOB_STAMP = /^\d{8}T\d{6}Z$/;
 
-// The commit a ref names in the checkout, or undefined.
 async function commitOf(checkout: string, ref: string): Promise<string | undefined> {
   const result = await runGit(checkout, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
   const sha = result.stdout.toString('utf8').trim();
   return result.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : undefined;
 }
 
-// Whether a pushed job's branch is merged into its base by Git: its tip (origin's branch, else the
-// commit the factory prepared and pushed, else the local branch, which the user may have moved) is
-// an ancestor of origin/<base> as the checkout last fetched it; that tip when it is, else undefined.
-// No fetch, no change of the checkout: its own view of origin, read only.
+// Use local tracking refs without fetching. Prefer the prepared commit to a local
+// branch that the user may have moved. Return the merged tip when ancestry is confirmed.
 export async function branchMerged(checkout: string, job: Omit<JobFacts, 'eventsPath'>): Promise<string | undefined> {
   try {
     const tip = (await commitOf(checkout, `refs/remotes/origin/${job.branch}`)) ?? job.prepared_commit ?? (await commitOf(checkout, `refs/heads/${job.branch}`));
@@ -47,18 +38,17 @@ export async function branchMerged(checkout: string, job: Omit<JobFacts, 'events
       return undefined;
     }
     return (await runGit(checkout, ['merge-base', '--is-ancestor', tip, `refs/remotes/origin/${job.base}`])).code === 0 ? tip : undefined;
-  } catch { // Git fails: not taken as merged
+  } catch { // A Git failure leaves the merge unconfirmed.
     return undefined;
   }
 }
 
-// The newest archived job of the ticket (JobStore.archive's <ticket>.<stamp> directories), or
-// undefined. reads: a build's shared reads, which list the workspace's job directories once.
+// Skip unreadable archives and try older records.
 export async function lastArchivedJob(jobs: Pick<JobStore, 'root' | 'eventsPath'>, ref: TicketRef, reads?: SetupReads): Promise<JobFacts | undefined> {
   let names: string[];
   try {
     names = await shared(reads, `jobdirs:${ref.workspace}`, () => readdir(join(jobs.root, ref.workspace)));
-  } catch { // no job directory of the workspace: no archived job
+  } catch { // A missing or unreadable job directory has no usable archives.
     return undefined;
   }
   const prefix = `${ref.ticket}.`;
@@ -73,16 +63,14 @@ export async function lastArchivedJob(jobs: Pick<JobStore, 'root' | 'eventsPath'
           mr: mr !== null && typeof mr === 'object' && typeof mr.state === 'string' ? { state: mr.state, merged_at: mergeTime(mr.merged_at) } : null, eventsPath: jobs.eventsPath(ref.workspace, name),
         };
       }
-    } catch { // not a readable job record: the one before it
+    } catch { // Skip the archive if its job record is unreadable or malformed.
     }
   }
   return undefined;
 }
 
-// Whether a pushed job is merged by what the factory recorded: a job with merged_on_target is
-// (written by the pass of merged jobs, from its base or its Git host, and by Merged — archive);
-// else the merge request state the factory recorded decides when there is one (merged or not:
-// open and closed are not merged); undefined without either, when Git decides.
+// A merged_on_target event takes precedence over the stored merge request state.
+// Undefined leaves the decision to Git.
 export async function recordedMerge(job: JobFacts): Promise<boolean | undefined> {
   if (await mergedOnTarget(job.eventsPath)) {
     return true;
@@ -90,10 +78,7 @@ export async function recordedMerge(job: JobFacts): Promise<boolean | undefined>
   return job.mr === null ? undefined : job.mr.state === 'merged';
 }
 
-// Whether the ticket is merged by the dependency rule (DependencyState's merged), asked now
-// without the merge check's cache: its last job (live or archived) is pushed and merged, by what
-// the factory recorded, else by Git in checkout (branchMerged). A live job in any other state
-// is not merged; a job record that cannot be read counts as none.
+// Check without the dependency check's cache. An unreadable current job counts as absent.
 export async function ticketMerged(jobs: DependencyJobs, ref: TicketRef, checkout: string): Promise<boolean> {
   const last = await lastPushedJob(jobs, ref);
   if (last === undefined) {
@@ -102,8 +87,7 @@ export async function ticketMerged(jobs: DependencyJobs, ref: TicketRef, checkou
   return (await recordedMerge(last)) ?? (await branchMerged(checkout, last)) !== undefined;
 }
 
-// The ticket's last job (live, else the newest archived) when it is pushed; undefined when it is
-// another state, a live job runs, or there is none (a job record that cannot be read counts as none).
+// A current record takes precedence over every archive, even when it is not pushed.
 async function lastPushedJob(jobs: DependencyJobs, ref: TicketRef): Promise<JobFacts | undefined> {
   const current = await jobs.read(ref.workspace, ref.ticket).catch(() => undefined);
   if (current !== undefined && !TERMINAL_STATES.includes(current.state)) {
@@ -113,29 +97,20 @@ async function lastPushedJob(jobs: DependencyJobs, ref: TicketRef): Promise<JobF
   return last?.state === 'pushed' ? last : undefined;
 }
 
-// When the ticket landed, asked now: the host's merge time of its last job's run (live or archived,
-// as ticketMerged reads it) when that run counts as merged now. The time is the run's first dated
-// landing mark's merged_at (src/landings.ts), else its merged merge request's merged_at; never a
-// mark's ts, so a later event that only records the discovery of an older merge keeps the merge's
-// own time. When its events.jsonl is over the size limit or cannot be read (no mark is known), the
-// merged request's merged_at alone. Undefined when the ticket is not merged or when its run holds no
-// merge time. Only a run whose merge the factory
-// did not record (recordedMerge) asks Git, in the checkout checkout() gives (the ticket's own
-// workspace's read checkout; undefined: not merged).
+// Return the host's merge time for the last pushed run if it counts as merged.
+// Use merged_at from the earliest dated landing mark, with the merged request time as fallback.
+// A mark's timestamp can reflect discovery of an older merge.
 export async function ticketLandedAt(jobs: DependencyJobs, ref: TicketRef, checkout: () => Promise<string | undefined>): Promise<string | undefined> {
   const last = await lastPushedJob(jobs, ref);
   if (last === undefined) {
     return undefined;
   }
-  // Loaded here, not at the top: src/landings.ts reaches src/server.ts (through src/stats.ts), which
-  // needs src/setup.ts, this module's importer, fully loaded.
+  // Load landings lazily to avoid the import cycle through stats and setup.
   const { firstLanding, readLandings } = await import('./landings.js');
   const requestMergedAt = last.mr?.state === 'merged' ? mergeTime(last.mr.merged_at) : undefined;
   const read = await readLandings(last.eventsPath);
   if (read.status !== 'read') {
-    // The landing marks are unavailable (the log is over the size limit or cannot be read): the
-    // merged request's own time. Its merged state counts as merged (recordedMerge), so the log is
-    // not read again.
+    // If the log is too large or unreadable, use only the merged request's own timestamp.
     return requestMergedAt;
   }
   const mergedAt = firstLanding([{ created_at: '', dir: '', landings: read.landings }])?.landing.merged_at ?? requestMergedAt;
@@ -146,6 +121,7 @@ export async function ticketLandedAt(jobs: DependencyJobs, ref: TicketRef, check
   if (recorded !== undefined) {
     return recorded ? mergedAt : undefined;
   }
+  // Git needs the dependency's own workspace checkout. Without it the merge is unconfirmed.
   const at = await checkout().catch(() => undefined);
   return at !== undefined && (await branchMerged(at, last)) !== undefined ? mergedAt : undefined;
 }

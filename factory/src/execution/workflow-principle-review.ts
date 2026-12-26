@@ -1,18 +1,6 @@
-// The Design review: one fresh, read-only Claude session that judges a job's change against the
-// design principles its Task claims and the frozen snapshot leaves unwaived (redesign_from_first_principles
-// and build_the_lever). Its judgment is bound to the checkpoint's current attempt of the step whose
-// action is design_review and published once, as iterations/NNN/design-review.result-<attempt>.json.
-//
-// - Nothing requested (no design policy, or no unwaived review principle): skipped, nothing published.
-// - The inputs are verified first: the iteration's Report, the change (the metadata's iteration and
-//   base are the job's, and the worktree's tree at that base is the recorded one, and the one the
-//   caller recorded for the attempt), the completed Implementer turn that made it (an implementation,
-//   or the resolution of a rebase conflict), and their size. The session gets the diff, the Report and
-//   the Task in its prompt and no file tools, no project settings.
-// - A guarded launch's hold (a sandbox refusal among them) is returned as it is: no result.
-// - Every other end without a judgment publishes needs_human with one finding that says why.
-// - A cancelled review, one whose attempt is not the current one any more, and one whose
-//   publication or readback fails end needs_human without a result.
+// Judge the Task's unwaived review principles in a fresh read-only session.
+// ADR 0006, Principles and proof. Only the recorded tree may count toward delivery.
+// Publish an attempt-bound verdict at iterations/NNN/design-review.result-<attempt>.json.
 import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { z } from 'zod/v4';
@@ -35,22 +23,19 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 
 export const DESIGN_REVIEW = 'design_review';
-// The stem of the step's results in the iteration's directory (no file of its own).
+// Only attempt-specific files are written.
 const DESIGN_REVIEW_STEM = 'design-review.json';
 export const DESIGN_REVIEW_TIMEOUT_MS = 600_000;
-// The bound of the diff, the Report and the Task text together, in bytes.
+// Combined byte limit for the diff, Report and Task.
 export const MAX_DESIGN_INPUT_BYTES = 400 * 1024;
 export const MAX_RATIONALE_CHARS = 2000;
 const MAX_PATHS = 10;
-// The path entry that cites the Report.
 const REPORT = 'REPORT';
-// What a published Report opens with when its Implementer wrote none (turns.ts's publish); the
-// factory's own sections follow it.
+// The factory can add Report sections even when the Implementer wrote nothing.
 export const NO_REPORT_TEXT = '(The Implementer wrote no report text.)';
-// The bound of a listing of the tree's or the diff's paths, in bytes.
+// Byte limit per path listing.
 const MAX_LISTING_BYTES = 64 * 1024 * 1024;
 
-// Why a review ended without a judgment, in the words of its one finding.
 export const NO_JUDGMENT = {
   report: 'The Report of this iteration is missing.',
   change: 'The reviewed change no longer matches the worktree.',
@@ -61,13 +46,11 @@ export const NO_JUDGMENT = {
 } as const;
 type NoJudgment = keyof typeof NO_JUDGMENT;
 
-// What each review principle asks, as the reviewer reads it.
 export const PRINCIPLE_MEANING: Readonly<Partial<Record<PrincipleId, string>>> = {
   redesign_from_first_principles: 'the design follows from the problem rather than patching the old shape. New or changed concepts are reflected where they are defined (types and interfaces), where the Task says they are explained, and in the tests or examples that use them; old structure kept only for compatibility has a stated reason.',
   build_the_lever: 'repeated or manual work that this change touches becomes a reusable artifact (a script, check, codemod, skill or factory feature) instead of being done by hand, or the Report says why the work is one-off and the reviewer finds that sufficient.',
 };
 
-// The review principles to judge: the snapshot's unwaived ones, in its order; none without a policy.
 export const requestedPrinciples = (snapshot: VerifiedSnapshot): PrincipleId[] =>
   (snapshot.payload.design_principles?.principles ?? []).filter((entry) => !entry.waived && REVIEW_PRINCIPLES.includes(entry.id)).map((entry) => entry.id);
 
@@ -78,11 +61,9 @@ const judgment = z.strictObject({
 });
 type Judgment = z.output<typeof judgment>;
 
-// The answer's shape: a judgment of each requested principle and nothing else.
 const answerShape = (requested: readonly PrincipleId[]) => z.strictObject(Object.fromEntries(requested.map((id) => [id, judgment])));
 
-// The verified inputs of one review. citable: the paths a rationale may cite, every one of the
-// verified tree (files and folders) and every one the change touches (a deleted file's among them).
+// Citable paths include folders and files deleted by the change.
 interface Inputs {
   citable: ReadonlySet<string>;
   diff: Buffer;
@@ -90,7 +71,6 @@ interface Inputs {
   task: string;
 }
 
-// The prompt: the two meanings' requested ones, then the Task, the Report and the diff.
 export function designReviewPrompt(job: Pick<Job, 'ticket' | 'iteration'>, requested: readonly PrincipleId[], inputs: Pick<Inputs, 'diff' | 'report' | 'task'>): string {
   return [
     `Design review of ticket ${job.ticket}, iteration ${job.iteration}: judge the change below against the design principles its Task claims. You read; you change nothing.`,
@@ -115,8 +95,7 @@ export function designReviewPrompt(job: Pick<Job, 'ticket' | 'iteration'>, reque
   ].join('\n');
 }
 
-// How a review ended. ref: the published result, as readBoundResult reads it back; absent when
-// nothing was published.
+// A bare needs_human has no usable result. A guarded launch can return a hold instead.
 export type PrincipleReviewEnd =
   | { status: 'skipped' }
   | { status: 'held'; hold: AgentHold }
@@ -124,16 +103,13 @@ export type PrincipleReviewEnd =
   | { status: 'needs_human'; ref?: undefined };
 
 export interface PrincipleReviewOptions {
-  // Cancels the session; a cancelled review publishes nothing.
+  // Cancellation stops the session and prevents publication if it arrives before the write.
   signal: AbortSignal;
-  // The tree recorded for the attempt before this run (DesignReviewStep.start): the only one judged;
-  // null when none could be. Absent: the iteration's own tree, as the metadata holds it.
+  // Judge this tree. Null means no verified tree. Omit to use the iteration's recorded tree.
   tree?: string | null;
-  // How the frozen snapshot is read; readVerifiedSnapshot by default.
   readSnapshot?: typeof readVerifiedSnapshot;
 }
 
-// The step the checkpoint's cursor is at, when it is an active attempt of the Design review.
 interface CurrentAttempt { stepId: string; attempt: string }
 async function currentAttempt(ports: WorkflowPorts, job: Job, digest: string): Promise<CurrentAttempt | undefined> {
   const { snapshot, checkpoint } = await validateRecovery(ports, job);
@@ -144,8 +120,7 @@ async function currentAttempt(ports: WorkflowPorts, job: Job, digest: string): P
 
 const sameAttempt = (a: CurrentAttempt | undefined, b: CurrentAttempt): boolean => a?.stepId === b.stepId && a.attempt === b.attempt;
 
-// Git's whole output in the job's worktree; undefined when it does not fit into maxBytes; throws
-// when Git fails.
+// Undefined means Git reached the byte limit. Other Git failures throw.
 async function wholeGit(cwd: string, args: string[], maxBytes: number): Promise<Buffer | undefined> {
   const { code, stdout, truncated } = await runGit(cwd, args, maxBytes);
   if (truncated) {
@@ -157,15 +132,13 @@ async function wholeGit(cwd: string, args: string[], maxBytes: number): Promise<
   return stdout;
 }
 
-// The paths a judgment of tree against base may cite (Inputs.citable); undefined when their listing
-// does not fit; throws when Git cannot read them.
+// Undefined means a listing reached its byte limit. Other Git failures throw.
 export async function citablePaths(cwd: string, base: string, tree: string): Promise<ReadonlySet<string> | undefined> {
   const files = await wholeGit(cwd, ['ls-tree', '-r', '-t', '-z', '--name-only', '--full-tree', tree], MAX_LISTING_BYTES);
   const changed = await wholeGit(cwd, ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', base, tree, '--'], MAX_LISTING_BYTES);
   return files === undefined || changed === undefined ? undefined : new Set([files, changed].flatMap((listing) => listing.toString('utf8').split('\0')).filter((path) => path !== ''));
 }
 
-// The iteration's inputs, verified (the file's header), or why there is no judgment.
 async function verifiedInputs(ports: WorkflowPorts, job: Job, recorded: string | null | undefined): Promise<Inputs | NoJudgment> {
   const { jobs } = ports.store;
   const { workspace, ticket, iteration } = job;
@@ -200,24 +173,22 @@ async function verifiedInputs(ports: WorkflowPorts, job: Job, recorded: string |
     return 'size';
   }
   try {
-    // One byte more than there is room for, so a diff of exactly that size is not read as cut.
+    // runGit marks output truncated at the limit, even when it fits exactly.
     const diff = await wholeGit(worktree, ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', base, tree, '--'], room + 1);
     const citable = await citablePaths(worktree, base, tree);
     return diff === undefined || diff.length > room || citable === undefined ? 'size' : { citable, diff, report, task };
-  } catch { // Git cannot read the change between the two trees: nothing to judge
+  } catch { // Git could not read the change, so there is nothing to judge.
     return 'change';
   }
 }
 
-// The answer checked: exactly the requested principles, each judgment in its shape, each path the
-// Report's literal or one that may be cited and kept. Undefined otherwise.
+// Reject paths outside the verified listings or paths that cannot be kept safely.
 function checkedAnswer(value: unknown, requested: readonly PrincipleId[], citable: ReadonlySet<string>, scrub: Scrub): Record<string, Judgment> | undefined {
   const parsed = answerShape(requested).safeParse(value);
   const cited = parsed.success ? Object.values(parsed.data).flatMap((entry) => entry.paths) : [];
   return parsed.success && cited.every((path) => path === REPORT || (citable.has(path) && safePath(path, scrub) !== null)) ? parsed.data : undefined;
 }
 
-// Each principle's judgment as one finding of the result, in the requested order.
 const findingsOf = (answer: Record<string, Judgment>, requested: readonly PrincipleId[], scrub: Scrub): ResultFinding[] => requested.map((id) => {
   const entry = answer[id]!;
   return {
@@ -226,10 +197,6 @@ const findingsOf = (answer: Record<string, Judgment>, requested: readonly Princi
   };
 });
 
-// Whether a published result is one this review writes. A judgment (pass or findings): findingsOf's
-// rows, one of this reviewer with a rationale for each requested principle in the requested order and
-// nothing beside them, findings exactly when one of them is major. No judgment (needs_human): its one
-// finding that says why. Any other status is not this review's.
 export function publishedByReview({ status, findings }: Pick<ReviewResult, 'status' | 'findings'>, requested: readonly PrincipleId[]): boolean {
   if (!findings.every((finding) => finding.source === 'claude' && finding.line === null)) {
     return false;
@@ -244,19 +211,15 @@ export function publishedByReview({ status, findings }: Pick<ReviewResult, 'stat
   });
 }
 
-// Whether a published judgment cites only what its reviewer could: each row a path of citable, or
-// none (findingsOf's row of a rationale that cites the Report alone).
+// A null path can cite the Report alone.
 export const citesOnly = (findings: readonly ResultFinding[], citable: ReadonlySet<string>): boolean => findings.every(({ path }) => path === null || citable.has(path));
 
-// Whether a guarded launch is the current attempt's of the verified snapshot, as a review.
 function launchOfAttempt(launch: AgentLauncherOption, job: Job, digest: string, at: CurrentAttempt): boolean {
   const context = launch.agentLaunch?.context;
   return context !== undefined && context.workspace === job.workspace && context.ticket === job.ticket && context.created_at === job.created_at && context.snapshot_digest === digest
     && context.step_id === at.stepId && context.attempt === at.attempt && context.role === 'review' && context.executor.handler === DESIGN_REVIEW;
 }
 
-// The one session, with the review's settings and the step's own effort; a failure to start it is a
-// failed outcome.
 async function runSession(ports: WorkflowPorts, job: Job, digest: string, at: CurrentAttempt, requested: readonly PrincipleId[], inputs: Inputs, effort: ReviewOptions['effort'], signal: AbortSignal): Promise<StructuredOutcome<unknown>> {
   const { settings } = ports;
   const { config } = settings;
@@ -274,20 +237,17 @@ async function runSession(ports: WorkflowPorts, job: Job, digest: string, at: Cu
       signal: AbortSignal.any([signal, AbortSignal.timeout(DESIGN_REVIEW_TIMEOUT_MS)]), tools: [], settingSources: [],
       pathDenials: (sessionTmp) => pathDenials({ session: 'job', workspace: job.workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, sessionTmp }),
       ...launch,
-      // Taken as it is: checkedAnswer checks its shape and its paths together.
+      // Keep the output raw so checkedAnswer can reject its shape or citations in one check.
     }, { schema, output: z.unknown(), noun: 'design review', outputNoun: 'answer' });
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : String(error), model: null, startedAt, endedAt: now() };
   }
 }
 
-// Whether a failed session ran but gave no answer of the schema (the session's own two endings).
 const unanswered = (message: string): boolean => message === 'The design review returned no structured output.' || message.startsWith('The design review ended with error_max_structured_output_retries');
 
-// Publishes a judgment under its attempt and reads it back, under the operation lock, only while the
-// job, its iteration and the attempt are still the reviewed ones and the review is not cancelled (it
-// may be while the lock is awaited). Undefined when it was not published or does not read back as the
-// bytes written.
+// Recheck the attempt and cancellation under the lock after waiting for it.
+// Undefined means there is no verified publication, including on cancellation or readback failure.
 async function publishReview(ports: WorkflowPorts, job: Job, digest: string, at: CurrentAttempt, judged: Pick<ReviewResult, 'status' | 'findings' | 'metrics'>, signal: AbortSignal): Promise<{ ref: BoundRef; result: ReviewResult } | undefined> {
   const { jobs } = ports.store;
   const { iteration } = job;
@@ -302,7 +262,7 @@ async function publishReview(ports: WorkflowPorts, job: Job, digest: string, at:
         throw new Error('the attempt is not the current one');
       }
       const directory = await ownIterationDir(jobs, job, iteration);
-      if (signal.aborted) { // the last check before the write
+      if (signal.aborted) { // Cancellation can arrive while opening the iteration directory.
         return undefined;
       }
       const written = await writeResultAt(join(directory, DESIGN_REVIEW_STEM), result);
@@ -314,14 +274,14 @@ async function publishReview(ports: WorkflowPorts, job: Job, digest: string, at:
       }
       return { ref, result };
     });
-  } catch { // a stale or taken attempt, or a write or readback that failed: no usable verdict, the gap logged
+  } catch { // A stale attempt or publication failure leaves no usable verdict. Log the gap.
     console.error(resultGapLine(job, DESIGN_REVIEW));
     return undefined;
   }
 }
 
-// Runs the Design review of the job's iteration at the checkpoint's current attempt (the file's
-// header). Called outside the operation lock, which its publication takes. Never throws.
+// Call outside the operation lock, which publication takes. Never throws.
+// An unexpected failure returns needs_human without a result.
 export async function runPrincipleReview(ports: WorkflowPorts, job: Job, options: PrincipleReviewOptions): Promise<PrincipleReviewEnd> {
   const { config } = ports.settings;
   const { signal } = options;
@@ -365,7 +325,6 @@ export async function runPrincipleReview(ports: WorkflowPorts, job: Job, options
   }
 }
 
-// The findings of a session's answer, or why it gives no judgment.
 function judgedBy(outcome: StructuredOutcome<unknown>, requested: readonly PrincipleId[], inputs: Inputs, scrub: Scrub): ResultFinding[] | NoJudgment {
   if (!outcome.ok) {
     return unanswered(outcome.message) ? 'answer' : 'session';

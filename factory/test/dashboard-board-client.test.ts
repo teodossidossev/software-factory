@@ -1944,7 +1944,7 @@ test('board client: in an auto_land workspace a connected coordinator owns the s
   const sf = (ticket: string, state: string, extra: Record<string, unknown> = {}) => ({ ...job(ticket, state, { updated_at: ago(60_000), ...extra }), workspace: 'software-factory' });
   const jobs = [
     sf('S-1', 'needs_human', { error: { code: 'max_turns', message: 'x' } }),
-    // A user-only stop of each engine: failed tests on classic, the unmet quality floor on the workflow.
+    // Two user-only stops: failed tests on an old run and an unmet quality floor.
     sf('S-2', 'needs_human', { error: { code: 'tests_failed', message: 'x' }, home_user_only: true }),
     sf('S-5', 'needs_human', { error: { code: 'workflow_floor_unmet', message: 'x' }, home_user_only: true }),
     sf('S-3', 'aborted', { updated_at: ago(DAY_MS) }),

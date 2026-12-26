@@ -6,8 +6,7 @@
 // text turn parks too: its step runs again on Resume and at the reset, on the same iteration and MR
 // attempt, a rewrite the guard asked for starting anew. It does not start while the worktree is on another
 // branch, in a rebase or with unmerged files, and an edit made meanwhile goes to review. It commits on the
-// target pinned before the park, and an Abort that comes before the park wins. A saved pause or park of a
-// run on the classic engine is refused. The shared helpers are test/support/pause.ts's.
+// target pinned before the park, and an Abort that comes before the park wins. Resume refuses old runs.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -1102,7 +1101,7 @@ test('Usage limit in the MR text turn of a workflow job, its worktree on another
   }
 });
 
-test('A saved pause or park of a classic run in MR preparation: Resume by hand is refused with invalid_state and the way back, before its worktree is looked at, and job.json stays byte for byte; the reset hands a parked one to you with the same code and message, whether it would resume the job or only wait', async () => {
+test('A saved pause or park of an old run in MR preparation: Resume by hand is refused with invalid_state and the way back, before its worktree is looked at, and job.json stays byte for byte; the reset hands a parked one to you with the same code and message, whether it would resume the job or only wait', async () => {
   const env = await newEnv('limit-mr-classic');
   const repo = await newRepo(env, 'limit-mr-classic-repo', false);
   const tickets = ['L-22', 'L-23', 'L-24'];
@@ -1125,7 +1124,7 @@ test('A saved pause or park of a classic run in MR preparation: Resume by hand i
       await waitParked(env, ticket);
     }
     await stop(served);
-    // The records as a classic run left them: a park at the MR text turn, one at the conflict turn, and a pause of a run pinned to classic.
+    // Old records: two parked turns (MR text and conflict) and a paused run marked by workflow_superseded.
     await save('L-22', ({ engine: _engine, ...job }) => ({ ...job, paused: { ...job.paused, mr: { target_ref: 'main', guard_turns: 1, previous_error: 'The guard found text.' } } }));
     await save('L-23', (job) => ({ ...job, engine: 'classic', paused: { ...job.paused, step: 'mr_rebase', mr: { target_ref: 'main', source_commit: job.base_commit } } }));
     await save('L-24', ({ limit: _limit, ...job }) => ({ ...job, state: 'paused', workflow_superseded: 'move', paused: { ...job.paused, step: null } }));
@@ -1161,7 +1160,7 @@ test('A saved pause or park of a classic run in MR preparation: Resume by hand i
     }
     assert.deepEqual([(await jobs.read('app', 'L-24'))!.state, await count(env, 'fake-claude')], ['paused', 6]);
 
-    // The reset under the rule that only marks it and leaves the job waiting: the pinned one, parked, stops the same way.
+    // The wait rule also hands the parked old run back to the user.
     assert.equal((await runCli(env, ['queue', 'on-limit', 'wait'])).code, 0);
     await stop(served);
     await save('L-24', (job) => ({ ...job, state: 'waiting_limit', limit: { provider: 'claude', resets_at: new Date(Date.now() - 1000).toISOString() } }));

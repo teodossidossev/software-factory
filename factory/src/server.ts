@@ -1,14 +1,4 @@
-// The factory's MCP endpoint for the planner: a loopback HTTP listener serving /mcp
-// through the SDK's stateless handler, with the Handbook as instructions and the planning tools
-// guide, read_file, search, write_task, task_check (the last Task check of the current Task
-// file; checked automatically after write_task), queue_list and queue_add (the
-// run queue), read_attachment (a ticket's image as MCP image content), and, while a job waits for
-// the user, read_job (its Report and reviews, real paths replaced; src/planner.ts). It
-// listens on loopback only and answers only a request with the MCP token of the state directory:
-// in the path, /mcp/<token>, or as Authorization: Bearer <token> on /mcp, read from the
-// token file on every request. Jobs are started, reviewed and approved by the user (the
-// dashboard, the CLI) and the reviewers, never through this endpoint: no tool of it gives the
-// Implementer a message.
+// The planner's MCP server listens on loopback and reads the token file on each MCP request.
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -47,30 +37,29 @@ export const SERVER_NAME = 'software-factory';
 const MCP_PATH = '/mcp';
 
 export interface Handbook {
-  // The whole file, its "## Quick start" section, and the planning skills' bodies (servedHandbook): undefined without any (an empty list in the shared settings file, else SF_PLAN_SKILL empty); planMissing: the skill files not there.
+  // planSkill is undefined when none of the requested files were read.
   text: string;
   quickStart: string;
   planSkill: string | undefined;
+  // Paths of requested skill files that were missing.
   planMissing?: string[];
 }
 
-// The MCP token's file: src/secrets.ts's.
 export { MCP_TOKEN_FILE } from './secrets.js';
-// What every output shows in the token's place.
 export const TOKEN_LABEL = '<token>';
-// A token anywhere after /mcp/: one the output filter does not know (an earlier one) is hidden too.
+// Hide tokens in MCP paths even after they have been rotated.
 const TOKEN_AFTER_PATH = /\/mcp\/[0-9a-f]{64}(?![0-9a-f])/g;
 const TOKEN_IN_PATH = /^\/mcp\/([^/]*)$/;
 const BEARER = /^Bearer +(\S+) *$/i;
-// A token file that cannot be used is logged at most this often while every request is refused.
+// Throttle logs while an unusable token file blocks requests.
 const REFUSAL_LOG_MS = 60_000;
 
-// The MCP URL with the token, or with TOKEN_LABEL in its place (a string: a URL would encode < >).
+// Return a string so the redacted URL keeps the literal angle brackets.
 export function mcpUrl(port: number, token: string = TOKEN_LABEL): string {
   return `http://${LOOPBACK_HOST}:${port}${MCP_PATH}/${token}`;
 }
 
-// The URL without the token, for the bearer form and the profile tunnel-client init creates.
+// Use the bearer endpoint as the initial URL passed to tunnel-client init.
 export function mcpBaseUrl(port: number): string {
   return `http://${LOOPBACK_HOST}:${port}${MCP_PATH}`;
 }
@@ -78,7 +67,8 @@ export function mcpBaseUrl(port: number): string {
 const invalidMcpToken = (): FactoryError =>
   new FactoryError('invalid_mcp_token', `${MCP_TOKEN_FILE} in the state directory does not hold an MCP token (invalid_mcp_token); sf mcp-url --rotate writes a new one (then restart the tunnel: npm run tunnel).`);
 
-// The MCP token, or undefined when the file is missing; invalid_mcp_token when it holds no token.
+// A missing file returns undefined. Invalid token contents or an unsafe token file can
+// raise invalid_mcp_token.
 export function readMcpToken(stateDir: string): Promise<string | undefined> {
   return readTokenFile(stateDir, MCP_TOKEN_FILE, invalidMcpToken);
 }
@@ -86,7 +76,6 @@ export function readMcpToken(stateDir: string): Promise<string | undefined> {
 const noMcpToken = (): FactoryError =>
   new FactoryError('no_mcp_token', 'There is no MCP token yet (no_mcp_token): start sf serve once (npm run serve); it creates the token in the state directory.');
 
-// The MCP token; no_mcp_token without the file.
 export async function requireMcpToken(stateDir: string): Promise<string> {
   const token = await readMcpToken(stateDir);
   if (token === undefined) {
@@ -95,13 +84,8 @@ export async function requireMcpToken(stateDir: string): Promise<string> {
   return token;
 }
 
-// A file or directory that holds or guards a secret (the MCP token, the tunnel client's
-// profile): opened without following a link, it must be a regular file (want 0o600) or a
-// directory (want 0o700) of this user, else unsafe; a mode wider than want (or, exact, any other
-// mode) is set to want (fix) or is a problem (check). Returns the mode it had then; undefined when
-// it was fine.
-// exact: any other mode counts (the tunnel profile, R4: a 0500 directory would block its rewrite);
-// else only a wider one (the MCP token, which a stricter 0400 keeps as private).
+// Require exact modes for the tunnel profile so its directory stays writable.
+// Allow stricter modes for the token. privateMode returns the prior mode on a mismatch.
 export type PrivateKind = { want: 0o600 | 0o700; unsafe: () => FactoryError; exact?: boolean };
 
 export async function privateMode(path: string, { want, unsafe, exact = false }: PrivateKind, fix: boolean): Promise<number | undefined> {
@@ -110,8 +94,6 @@ export async function privateMode(path: string, { want, unsafe, exact = false }:
   try {
     handle = await open(path, flags);
   } catch (error) {
-    // A link (ELOOP), a file where a directory belongs (ENOTDIR), or one this user cannot open
-    // (EACCES: another user's, or without its read bit).
     if (['ELOOP', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) {
       throw unsafe();
     }
@@ -138,10 +120,8 @@ export async function privateMode(path: string, { want, unsafe, exact = false }:
 
 const octal = (mode: number): string => mode.toString(8);
 
-// At sf serve's start: a missing token file is created; an invalid one stops the start (a new token
-// made silently would leave the tunnel with the old one); a link or anything but a regular file of
-// this user stops it with unsafe_mcp_token; a valid one wider than 0600 is narrowed to 0600 and kept.
-// Returns a warning when it was narrowed (the token may have been read meanwhile), else undefined.
+// Create a missing token. Refuse an invalid token to avoid silently breaking the tunnel.
+// Warn when tightening permissions because the token may already have been read.
 export async function ensureMcpToken(stateDir: string): Promise<string | undefined> {
   let widened: number | undefined;
   try {
@@ -165,8 +145,6 @@ export async function ensureMcpToken(stateDir: string): Promise<string | undefin
     : `${MCP_TOKEN_FILE} in the state directory had mode ${octal(widened)}; it is 600 now. Others may have read it meanwhile: sf mcp-url --rotate makes a new one (then restart the tunnel).`;
 }
 
-// The tunnel client's profile: the file exactly 0600 and its directory exactly 0700, both
-// this user's; fix sets any other mode, else it is profile_unsafe. Returns what was narrowed, as words.
 export async function keepProfilePrivate(file: string, directory: string, fix: boolean): Promise<string[]> {
   const unsafe = (what: string, mode?: number, want?: number) => (): FactoryError =>
     new FactoryError('profile_unsafe', mode === undefined
@@ -185,9 +163,7 @@ export async function keepProfilePrivate(file: string, directory: string, fix: b
   return changed;
 }
 
-// sf mcp-url --rotate: a new token over the existing file (an invalid one too: that is how
-// invalid_mcp_token is left), whether or not sf serve runs; no_mcp_token without one (R5): the first
-// token is sf serve's to make.
+// Explicit rotation can repair an invalid token file. It requires an existing path.
 export async function replaceMcpToken(stateDir: string): Promise<void> {
   try {
     await lstat(join(stateDir, MCP_TOKEN_FILE));
@@ -200,24 +176,21 @@ export async function replaceMcpToken(stateDir: string): Promise<void> {
   await rotateMcpToken(stateDir);
 }
 
-// A new token in the file; a running sf serve answers with it from its next request.
 export async function rotateMcpToken(stateDir: string): Promise<void> {
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   await writeFileAtomic(join(stateDir, MCP_TOKEN_FILE), Buffer.from(`${newToken()}\n`), 0o600);
 }
 
-// text with the token, and any token after /mcp/, shown as TOKEN_LABEL.
 export function redactMcpToken(text: string, token: string | undefined): string {
   return replaceSecret(text, token ?? '', TOKEN_LABEL).replace(TOKEN_AFTER_PATH, `${MCP_PATH}/${TOKEN_LABEL}`);
 }
 
-// The MCP url line of a tunnel client's profile.
 export interface ProfileUrlLine {
-  // The line's index in the text split at "\n".
+  // Zero-based index after splitting on "\n".
   index: number;
-  // What precedes "url:" on the line: the indentation, and "- " when the key opens the item.
+  // Indentation and any leading list marker before "url:".
   prefix: string;
-  // The value as written, quotes included.
+  // Raw value, including any quotes.
   value: string;
 }
 
@@ -225,7 +198,7 @@ const indentOf = (line: string): number => line.length - line.trimStart().length
 const isBlank = (line: string): boolean => /^\s*(?:#.*)?$/.test(line);
 const FIELD = /^([A-Za-z_][\w-]*):(?:\s+(.*?))?\s*$/;
 
-// A scalar as YAML writes it: "double" or 'single' quoted, or plain up to a comment.
+// Strip profile quotes or a plain value's trailing comment. Quoted escapes stay literal.
 function scalar(value: string): string {
   const quoted = /^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$/.exec(value) ?? /^'((?:[^']|'')*)'\s*(?:#.*)?$/.exec(value);
   return quoted !== null ? quoted[1]! : value.replace(/\s+#.*$/, '').trim();
@@ -237,17 +210,14 @@ const profileUnexpected = (): FactoryError =>
     'The profile has no single mcp.server_urls entry with channel main and a url on 127.0.0.1 in the layout tunnel-client init writes (profile_mcp_url_unexpected); nothing changed. Create it again: scripts/sf-tunnel.sh init <tunnel_id>.',
   );
 
-// The tunnel client's profile: the url line of the mcp.server_urls entry whose channel is
-// main, found by a line scan of the layout `tunnel-client init` writes (the mcp: block, its
-// server_urls: list, the items, each item's keys at the item's indentation), never any line that
-// says url. No such entry, more than one, or a host other than 127.0.0.1: profile_mcp_url_unexpected.
+// In the tunnel-client init layout, require one main entry under mcp.server_urls.
+// Require one HTTP URL on 127.0.0.1 so a rewrite targets the local MCP endpoint.
 export function profileUrlLine(text: string): ProfileUrlLine {
   const lines = text.split('\n').map((line) => line.replace(/\r$/, ''));
   const starts = lines.flatMap((line, index) => (/^mcp:\s*(?:#.*)?$/.test(line) ? [index] : []));
   if (starts.length !== 1) {
     throw profileUnexpected();
   }
-  // The mcp: block: the non-blank lines after it up to the next top-level line.
   const block: number[] = [];
   for (let index = starts[0]! + 1; index < lines.length; index++) {
     if (isBlank(lines[index]!)) {
@@ -263,7 +233,6 @@ export function profileUrlLine(text: string): ProfileUrlLine {
   if (keys.length !== 1) {
     throw profileUnexpected();
   }
-  // The list: the lines after server_urls: deeper than it, or items ("- ") at its indentation.
   const list: number[] = [];
   for (const index of block.filter((line) => line > keys[0]!)) {
     const line = lines[index]!;
@@ -313,7 +282,6 @@ export function profileUrlLine(text: string): ProfileUrlLine {
   return { index, prefix, value };
 }
 
-// The profile with its MCP url line set to url, and whether that changed anything.
 export function rewriteProfileUrl(text: string, url: string): { text: string; changed: boolean } {
   const { index, prefix, value } = profileUrlLine(text);
   const wanted = `"${url}"`;
@@ -326,29 +294,25 @@ export function rewriteProfileUrl(text: string, url: string): { text: string; ch
   return { text: lines.join('\n'), changed: true };
 }
 
-// Whether the profile's MCP url line is exactly url, quoted as rewriteProfileUrl writes it.
+// Match the exact double-quoted value used by rewriteProfileUrl.
 export function profileHasUrl(text: string, url: string): boolean {
   return sameSecret(profileUrlLine(text).value, `"${url}"`);
 }
 
-// What sf mcp-url --probe found.
 export type ProbeOutcome = { result: 'answers' } | { result: 'refused' } | { result: 'unreachable' } | { result: 'unexpected'; status: number };
 
 function hasResult(body: string): boolean {
-  // A JSON answer, or a server-sent event stream whose data lines carry it.
   const candidates = [body, ...body.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice('data:'.length))];
   return candidates.some((text) => {
     try {
       const message = JSON.parse(text) as unknown;
       return message !== null && typeof message === 'object' && 'result' in message;
-    } catch { // not JSON: not an answer
+    } catch { // Skip candidates that are not JSON.
       return false;
     }
   });
 }
 
-// sf mcp-url --probe: an MCP initialize with the token, as the tunnel's check sends it:
-// answers (HTTP 200 with a JSON-RPC result), refused (401), unreachable, or another answer.
 export async function probeMcp(port: number, token: string, timeoutMs = 3000): Promise<ProbeOutcome> {
   const initialize = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sf-mcp-url-probe', version: '0.0.0' } } };
   let status: number;
@@ -362,7 +326,7 @@ export async function probeMcp(port: number, token: string, timeoutMs = 3000): P
     });
     status = response.status;
     body = await response.text().catch(() => '');
-  } catch { // refused, timed out or nothing listening: unreachable
+  } catch { // A connection failure or timeout counts as unreachable.
     return { result: 'unreachable' };
   }
   if (status === 401) {
@@ -376,7 +340,7 @@ export async function packageVersion(): Promise<string> {
   return data.version;
 }
 
-// The Handbook and the planning method (planSkills: skillPath's files, none with [], else SF_PLAN_SKILL's; none without it).
+// An omitted skill path uses SF_PLAN_SKILL. An empty list disables planning skills.
 export async function loadHandbook(path = process.env.SF_HANDBOOK || fileURLToPath(new URL('HANDBOOK.md', PACKAGE_ROOT)), skillPath?: string | readonly string[]): Promise<Handbook> {
   const text = await readFile(path, 'utf8');
   return { text, quickStart: handbookSection(text, '## Quick start'), ...(await planSkills(skillPath)) };
@@ -387,8 +351,7 @@ const PLANNING_LINES = [
   'The plan is done when the user confirms you agree; then write the Task file.',
 ];
 
-// The server's instructions (the "## Quick start" section) and guide's answer (the whole file),
-// each followed by the "## Planning method" (PLANNING_LINES, the skills' bodies) when there is a skill.
+// Append the planning method to both the SDK instructions and the guide when available.
 export function servedHandbook({ text, quickStart, planSkill }: Handbook): { instructions: string; guide: string } {
   const method = planSkill === undefined ? '' : ['## Planning method', ...PLANNING_LINES, planSkill].join('\n\n');
   return method === '' ? { instructions: quickStart, guide: text } : { instructions: `${quickStart}\n\n${method}`, guide: `${text.trimEnd()}\n\n${method}\n` };
@@ -412,25 +375,18 @@ const workspaceName = z.string().regex(WORKSPACE_NAME_PATTERN).describe(`Registe
 const ticketKey = z.string().regex(TICKET_PATTERN).describe(`Ticket key, e.g. "PROJ-123": ${TICKET_DESCRIPTION}.`);
 const relativePath = (what: string) => z.string().min(1).max(MAX_PATH_LENGTH).describe(what);
 
-// The Task checks task_check reads: the check of the current Task file, whether one runs,
-// and the stored checks (write_task's already_checked).
 export type ServerChecks = Pick<TaskChecks, 'current' | 'isRunning' | 'store'>;
 
-// The automatic Task checks: write_task triggers one (changed: saved for a restart), after reading
-// the workspace's plan check gate (none: always on); task_check says whether one is pending.
+// Without gate, write_task treats workspace plan checks as enabled.
 export type ServerAutoChecks = Pick<AutoChecks, 'changed' | 'isPending'> & Partial<Pick<AutoChecks, 'gate'>>;
 
-// What write_task says of the automatic check of the Task file it wrote.
 export const WRITE_CHECK_STATES = ['scheduled', 'off', 'already_checked', 'draft', 'not_needed'] as const;
 export const CHECK_AFTER_SECONDS = AUTO_CHECK_DELAY_MS / 1000;
 
-// The run queue the Context owner reads and adds to; it neither removes nor moves. withTicket:
-// write_task writes under the queue's lock of the ticket; addByItself: a Task that needs no check.
 export type ServerQueue = Pick<RunQueue, 'view' | 'add' | 'withTicket' | 'addByItself'>;
 
 const dependencyRow = z.object({ workspace: z.string(), ticket: z.string(), state: z.enum(DEPENDENCY_STATES) });
 
-// A review or gate as read_job gives it.
 const reviewView = z.union([
   z.object({
     verdict: z.enum(['clean', 'fix']), summary: z.string(),
@@ -439,22 +395,14 @@ const reviewView = z.union([
   z.object({ error: z.string() }),
 ]).nullable();
 
-// Where the factory puts the jobs' worktrees, for read_job's path replacement; undefined when the
-// setting cannot be read (sf serve would not have started).
 function jobWorktreeRoot(): string | undefined {
   try {
     return resolvePath(worktreeRoot());
-  } catch { // an invalid SF_WORKTREE_ROOT: the recorded worktree is still replaced
+  } catch { // If the root setting is invalid, redact paths using the job's saved worktree.
     return undefined;
   }
 }
 
-// execution: only its JobStore, for write_task's guard against replacing the Task file of a live job,
-// and read_job's reads.
-// history: the tickets' history, where write_task records "written"; none records nothing.
-// queue: the run queue; without it queue_list and queue_add answer queue_unavailable.
-// auto: the automatic Task checks; without it write_task triggers none (check: off), task_check's pending is false. Server: the SDK's McpServer, loaded by startServer.
-// What the endpoint uses of sf serve's Execution: the job store.
 export type ServerExecution = Pick<Execution, 'jobs'>;
 
 function createMcpServer(
@@ -582,7 +530,8 @@ function createMcpServer(
         const record = history === undefined ? undefined : (sha256: string) => history.append(workspace, ticket, { kind: 'written', by: 'context_owner', sha256 });
         const target = await resolveWorkspace(workspace);
         const write = (): ReturnType<typeof writeTaskWithText> => writeTaskWithText(target, ticket, content, execution.jobs, { record });
-        // Never between the run queue's last look at the ticket's plan and its start; the check reads the text written (a kept Jira estimate included).
+        // Use the queue's ticket lock so this write cannot split its final plan check and start.
+        // Base the check decision on the saved text, including any Jira estimate carried over.
         const { result: written, text } = await (queue === undefined ? write() : queue.withTicket(workspace, ticket, write));
         return toolResult({ ...written, ...(await writeCheck(workspace, ticket, text, written.sha256)) });
       } catch (error) {
@@ -649,11 +598,8 @@ function createMcpServer(
     },
   );
 
-  // The automatic check of a Task file write_task wrote (the write has succeeded): off without the automatic checks
-  // (SF_TASK_CHECK_AUTO=off); else a skeleton is a draft, a workspace whose plan check policy cannot be read is off with
-  // check_reason (a safe diagnostic), a text with a check record is already_checked, one in a workspace that turned its plan
-  // checks off or that needs no check (checkNeed) is not_needed with check_reason and joins the run queue by itself, else
-  // scheduled, answered once the schedule is saved or its save failed (logged; the check then runs in this service alone).
+  // The Task write has succeeded. A pending recheck or a failed schedule write can
+  // mean the check runs in this process only and will not be recovered on restart.
   async function writeCheck(workspace: string, ticket: string, content: string, sha256: string): Promise<{ check: (typeof WRITE_CHECK_STATES)[number]; check_after_seconds?: number; check_reason?: string }> {
     if (auto === undefined) {
       return { check: 'off' };
@@ -670,7 +616,7 @@ function createMcpServer(
     }
     const need = gate?.kind === 'off' ? { needed: false, reason: gate.reason } : checkNeed(content, workspace);
     if (!need.needed) {
-      // The gate is read again under the ticket's lock: checks turned on meanwhile keep it out.
+      // Recheck the policy under the ticket lock in case checks were enabled after the write.
       const again = auto.gate === undefined ? undefined : (name: string) => auto.gate!(name);
       void queue?.addByItself(workspace, ticket, undefined, again).catch((error: unknown) => console.error(error));
       return { check: 'not_needed', check_reason: need.reason };
@@ -782,24 +728,22 @@ function createMcpServer(
 }
 
 export interface RunningServer {
-  // The endpoint without the token: http://127.0.0.1:<port>/mcp.
+  // The /mcp URL omits the token.
   url: URL;
   port: number;
   close(): Promise<void>;
 }
 
-// The endpoint's own JSON answers keep their content type, without a charset.
 const PLAIN_JSON = { 'content-type': 'application/json' };
 
-// What a request without the token gets: never the token, nor why the file failed.
+// Keep token file failures out of client responses.
 const UNAUTHORIZED_BODY = {
   jsonrpc: '2.0',
   error: { code: -32001, message: "Unauthorized: this endpoint needs the factory's MCP URL with its token; run sf mcp-url on the factory's machine." },
   id: null,
 };
 
-// The token a request carries: the path's on /mcp/<token>, the bearer header's on /mcp; undefined
-// when it carries none; null when the path is not the endpoint's.
+// Return null for an unrelated path and undefined for a missing or malformed bearer header.
 function givenToken(req: IncomingMessage, pathname: string): string | undefined | null {
   if (pathname === MCP_PATH) {
     const header = req.headers.authorization;
@@ -813,23 +757,21 @@ function unauthorized(res: ServerResponse): void {
   sendJson(res, 401, UNAUTHORIZED_BODY, { ...PLAIN_JSON, 'www-authenticate': 'Bearer', 'cache-control': 'no-store' });
 }
 
-// stateDir: where the MCP token is read, on every request (no cache: a rotated token counts at once); a file that cannot be
-// used refuses every request (fail closed). The planning method (servedMethod): with configRoot, the settings folder, read at the
-// start and again before a request when the shared settings file changed; without it the handbook's.
+// An unreadable or invalid token file blocks access. With configRoot, the shared settings
+// file can refresh the planning method without a server restart.
 export async function startServer(
   port: number, stateDir: string, handbook: Handbook, version: string, execution: ServerExecution, checks?: ServerChecks, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks, configRoot?: string,
 ): Promise<RunningServer> {
   const [{ localhostHostValidation, localhostOriginValidation, toNodeHandler }, { createMcpHandler, McpServer }] = await Promise.all([import('@modelcontextprotocol/node'), import('@modelcontextprotocol/server')]);
   const method = await servedMethod(handbook, configRoot);
-  let served = handbook; // before each request: with the method now
+  let served = handbook;
   const mcpHandler = createMcpHandler(() => createMcpServer(McpServer, served, version, execution, checks, history, queue, auto));
   const nodeHandler = toNodeHandler(mcpHandler);
   const validateHost = localhostHostValidation();
   const validateOrigin = localhostOriginValidation();
   let lastRefusalLog = -Infinity;
 
-  // The current token, or undefined when the file cannot be used: logged (its error code, never a
-  // value) at most once per REFUSAL_LOG_MS.
+  // Log the refusal reason without exposing the token.
   const currentToken = async (): Promise<string | undefined> => {
     let problem: string;
     try {
@@ -849,11 +791,11 @@ export async function startServer(
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    // Reject DNS-rebinding style requests before any routing.
+    // Validate Host and Origin before routing to guard against DNS rebinding.
     if (!validateHost(req, res) || !validateOrigin(req, res)) {
       return;
     }
-    // Request targets such as "//" are not parseable; answer 400 instead of throwing.
+    // Use URL.parse so a malformed request target such as "//" can return 400.
     const target = URL.parse(req.url ?? '/', 'http://localhost');
     if (target === null) {
       sendJson(res, 400, { error: 'bad request target' }, PLAIN_JSON);
@@ -870,7 +812,7 @@ export async function startServer(
       return;
     }
     served = { ...handbook, ...(await method()) };
-    // The SDK sees the endpoint's path only: the token goes no further than here.
+    // Strip the path token before handing the request to the SDK.
     req.url = `${MCP_PATH}${target.search}`;
     await nodeHandler(req, res);
   };

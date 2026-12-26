@@ -1,12 +1,5 @@
-// What the Workflow page's form needs beside the workflow it shows (src/dashboard-workflow.ts). In a
-// projection, choices: each value of the form that the file the page changes can set (a workspace's own,
-// or the shared settings file where that is shown alone), by its place in that
-// file (src/workflow-edit.ts WORKFLOW_VALUE_PATTERN): a model or an effort with the agent that takes
-// it, a value of VALUES with the allowed ones, each with whether that file states it and what holds
-// without that file. In the page's read, form: the model names in use and each agent's effort levels,
-// whether and where a step by which Claude reads the
-// change can stand, and with the shared settings file which workspaces its values reach. Every name passes the page's filters
-// (modelOrNull, plainOrNull); of a model's name they leave out, only a mark goes (markOf).
+// Build choices for the Workflow form and show which workspaces inherit shared settings.
+// Use opaque marks when the page cannot show model names.
 import { createHmac, randomBytes } from 'node:crypto';
 import type { Config } from './config.js';
 import {
@@ -21,80 +14,55 @@ import { OWN_STEP_FINDINGS, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHEC
 import { parseSource, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 export type WorkflowViewAgent = 'claude' | 'codex';
-// What holds without the changed file, of the kind that the file holds: the shared file's value (under a
-// workspace's own), else the one of workspaces.json (null under the shared file: each workspace has its
-// own), else the template's own (default, without a setting), else the one
-// of the setting named, else none (null: the agent's own default decides, or the default rule, or no
-// rounds are set). A model or an effort of a step that reads the plan has the plan check's Claude's under
-// that file (task_check), as the workflow shown gives it.
+// The value without the edited file. With workspaces.json as the source, null leaves the choice
+// to each workspace. Null can also mean the agent or policy default applies, or no rounds are set.
 export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json' | 'task_check'; setting: string | null };
-// agent: the one that takes a model or an effort; values: any other value's allowed ones, in the order
-// of the page's buttons; each entry has one of the two. own: whether the workspace's own file states
-// the value, a null too (it takes a step's value away, so what lies under it holds). mark and below_mark: for
-// a model whose name is left out of the answer (NOT_SHOWN), the one that holds and below's, what tells
-// it from another such name.
+// own is true for explicit nulls too. A null step value falls back to the value below that file.
+// Marks identify model names the page cannot show.
 export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowValue[]; own: boolean; below: WorkflowViewBelow; mark?: string; below_mark?: string };
-// One registered workspace's part in the values of the shared settings file: whether its own file lets
-// that file take part (SettingsFile's reads), and the places of the choices shown that its own
-// file states, a null too.
+// reads is null when inheritance is unknown. own lists fields set in the overlay, including nulls.
 export type WorkflowViewReach = { workspace: string; reads: boolean | null; own: string[] };
-// models: the names in use, sorted, under the agent that runs each; efforts: each agent's levels,
-// ascending; own_step: whether a workspace's own step of the job (OWN_STEP_HANDLER) runs, or not because the
-// reviews are off (SF_REVIEW=off); own_step_places: the IDs of the steps right after which such a step
-// can stand (ownStep in src/workflow-graph.ts), in the flow's order, whether one stands there or not;
-// reach: with the shared settings file alone, every registered workspace in the list's order.
+// own_step reflects the review switch. own_step_places lists candidate insertion points.
+// reach is present only for the shared settings view.
 export type WorkflowViewForm = {
   models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]>;
   own_step: 'runs' | 'reviews_off'; own_step_places: string[]; reach?: WorkflowViewReach[];
 };
 
-// The parts of a projection that hold the values: of the workflow shown, and of the layer under the
-// file that is changed, each with its workflow.
 type Values = { nodes: readonly WorkflowViewNode[]; planning: WorkflowViewPlanning | null; workflow: Template };
 
 const FIELDS = ['model', 'effort'] as const;
-// The allowed values of the fields that are chosen among a few, as the schema checks them, in the order
-// of the page's buttons.
+// The order sets the order of the form buttons.
 const VALUES = {
   enabled: [true, false], executor: TASK_CHECK_EXECUTORS, rounds: Array.from({ length: MAX_REVISION_ROUNDS }, (_, index) => index + 1), findings: OWN_STEP_FINDINGS,
 } as const satisfies Record<string, readonly WorkflowValue[]>;
 const agentOf = (handler: unknown): WorkflowViewAgent | undefined => (handler === 'claude' || handler === 'codex' ? handler : undefined);
 const stepsIn = (nodes: readonly WorkflowViewNode[]): WorkflowViewStep[] => nodes.filter((node) => node.type === 'step');
-// Every step of a workflow: those that read the plan, then the job's.
 const allSteps = ({ planning, nodes }: Pick<Values, 'nodes'> & Partial<Values>): WorkflowViewStep[] => [...planning?.steps ?? [], ...stepsIn(nodes)];
 
-// A step's bindings in the workflow (undefined when not bound) and whether its launch takes a model:
-// what the projection says a file may set on it (overlay_paths) and what can be chosen here.
 export function launchOf({ bindings }: Template, step: { executor: string; action: string }): { executor: ExecutorBinding | undefined; action: ActionBinding | undefined; modelled: boolean } {
   const executor = Object.hasOwn(bindings.executors ?? {}, step.executor) ? bindings.executors![step.executor] : undefined;
   const action = Object.hasOwn(bindings.actions ?? {}, step.action) ? bindings.actions![step.action] : undefined;
   return { executor, action, modelled: takesModel(executor, action) };
 }
 
-// The settings a launch takes its model and its effort from while no file states them (null: none,
-// the agent's own default decides).
+// Null means there is no factory setting for the field.
 export type WorkflowViewLaunchSettings = { model: string | null; effort: string | null };
 
-// Those of an action's launch by its handler, whatever the action binds: an Implementer turn
-// has no effort setting, the Codex gate has Codex's, every other session the review's
-// (src/execution/workflow-step-model.ts settingOf, workflow-agent-session.ts resolveAgent).
+// Keep effort defaults aligned with resolveAgent and the model defaults with settingOf.
 const factorySettings = ({ handler }: ActionBinding): WorkflowViewLaunchSettings => (
   ['implement', 'fix', 'mr_text'].includes(handler) ? { model: 'SF_MODEL', effort: null }
     : handler === 'codex_gate' ? { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' } : { model: 'SF_REVIEW_MODEL', effort: 'SF_REVIEW_EFFORT' }
 );
-// The model settings by their own names, so that resolveWorkflowModel answers the name it reads.
+// Pass setting names as values so resolveWorkflowModel returns the name it reads.
 const MODEL_NAMES: ModelSettings = { model: 'SF_MODEL', reviewModel: 'SF_REVIEW_MODEL', codexModel: 'SF_CODEX_MODEL' };
 
-// The settings a step's launch takes: its handler's, but the model of a launch that takes a step's
-// model is that of the model setting its action binds, or none.
 export function launchSettingsOf(action: ActionBinding): WorkflowViewLaunchSettings {
   const settings = factorySettings(action);
   return Object.hasOwn(MODEL_LAUNCHES, action.handler) ? { ...settings, model: resolveWorkflowModel({ model: null }, action, MODEL_NAMES) ?? null } : settings;
 }
 
-// A step's value without the changed file: its own in the layer under it, else at a step that reads the
-// plan the plan check's Claude's (check), else the setting's its launch takes, else none. A setting's
-// value that the environment does not give is the factory's own, as in the policies.
+// A plan-reading step falls back to the shown plan check's Claude settings.
 function stepBelow(
   step: WorkflowViewStep, under: WorkflowViewStep | undefined, field: (typeof FIELDS)[number], setting: (name: string) => WorkflowViewSetting | undefined, check: WorkflowViewCheckPolicy['claude'] | undefined,
 ): WorkflowViewBelow {
@@ -112,38 +80,29 @@ function stepBelow(
   return { value: row === undefined || row.value === null ? null : String(row.value), from: row?.source === 'environment' ? 'setting' : 'default', setting: name };
 }
 
-// The plan revision's model or effort in the layer under the changed file, as a policy's value: the
-// shared file's, else its setting's, else none.
 function revisionBelow({ value, source }: WorkflowViewRevisionPolicy['model'], setting: string): WorkflowViewPolicyValue {
   return source === 'shared' ? { value, from: 'shared', setting: null } : { value, from: source === setting ? 'setting' : 'default', setting };
 }
 
-// A step's switch without the changed file: the word of a file under it, else at a Simplify step its
-// setting's (a step that only the changed file adds too), else the template's, on without one.
 function switchBelow({ enabled_setting: setting }: WorkflowViewStep, under: WorkflowViewStep | undefined): WorkflowViewBelow {
   const file = under?.enabled_in ?? null;
   return file !== null || setting === null ? { value: under?.enabled ?? true, from: file ?? 'default', setting: null }
     : { value: setting.value === 'on', from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name };
 }
 
-// What becomes of an own step's findings in that layer, the factory's own (fix) where no file under the
-// changed one has the step.
 const findingsBelow = (under: WorkflowViewStep | undefined): WorkflowViewBelow => ({ value: under?.findings ?? OWN_STEP_FINDINGS[0], from: under?.findings_in ?? 'default', setting: null });
 
-// The plan check's switch and who checks in that layer; the default rule is no value of the file's.
+// A null executor means the plan check uses its default rule.
 const checksBelow = ({ enabled, executor }: WorkflowViewCheckPolicy): Record<'enabled' | 'executor', WorkflowViewBelow> => ({
   enabled: { value: enabled.value === 'on', from: enabled.from, setting: null }, executor: { value: executor.value === 'default' ? null : executor.value, from: executor.from, setting: null },
 });
 
-// The plan revision's switch or its rounds in that layer, each of the shared file, of workspaces.json
-// or nobody's.
 const registryBelow = ({ value, source }: WorkflowViewRevisionPolicy['enabled' | 'rounds']): WorkflowViewBelow => (
   { value, from: source === 'shared' || source === 'workspaces.json' ? source : 'default', setting: null }
 );
 
 type Json = { [key: string]: unknown };
 
-// Where a workflow has the value of a place in the file; undefined without that step or stage.
 function pathIn(workflow: Template, at: string): Path | undefined {
   const [kind, id, ...field] = at.split('.');
   if (kind === 'steps') {
@@ -155,42 +114,31 @@ function pathIn(workflow: Template, at: string): Path | undefined {
   return index < 0 ? undefined : ['planning', 'stages', index, ...field];
 }
 
-// What tells a model's name that the page does not show from another one, without saying it: a
-// digest under a key that never leaves this process, so nobody can try names against it; undefined
-// for a name that is shown, or none. A page open across a restart has marks of two keys and takes
-// such a name for a changed one until it reads the workflow again.
+// The form compares hidden model names by mark. The private key prevents guessing names from marks.
+// Reload after a restart to compare marks made with the same key.
 const MARK_KEY = randomBytes(32);
 const markOf = (name: string | undefined): string | undefined => (name === undefined || modelOrNull(name) !== NOT_SHOWN ? undefined : createHmac('sha256', MARK_KEY).update(name).digest('base64url'));
 
-// The model that holds in a workflow at a place, by its whole name, as a launch resolves it: its own,
-// else its setting's, which the action names.
 function modelIn(workflow: Template, at: string, action: ActionBinding | undefined, config: ModelSettings): string | undefined {
   const model = pathIn(workflow, at)?.reduce<unknown>((value, key) => (value as Json | undefined)?.[key], workflow) as string | null | undefined;
   return resolveWorkflowModel({ model }, action, config);
 }
-// The planning's agents as such an action: the setting each takes its model from.
 const PLANNING_ACTIONS: Readonly<Record<WorkflowViewAgent, ActionBinding>> = {
   claude: { executor: 'claude', handler: 'planning', settings: { model: 'SF_REVIEW_MODEL' } }, codex: { executor: 'codex', handler: 'planning', settings: { model: 'SF_CODEX_MODEL' } },
 };
 
-// The values a person can choose in the workflow shown, by their places, each with whether the
-// changed file states it (own, by its path in the workflow) and what the layer under that file gives
-// (under); a step has a switch only with optional: true. setting: a setting as it holds for the
-// workspace; config: the settings' whole names, for the marks.
+// Use the unfiltered model names in config to make marks for values the page cannot show.
 export function choicesOf(
   shown: Values, under: Values, own: (path: Path) => boolean, setting: (name: string) => WorkflowViewSetting | undefined, config: ModelSettings,
 ): Record<string, WorkflowViewChoice> {
   const steps = new Map(allSteps(under).map((step) => [step.id, step]));
   const check = shown.planning?.stages.find(({ id }) => id === TASK_CHECK_STAGE)?.policy?.claude;
-  // action: what names the setting that gives the model where no file does; none at a step that reads the
-  // plan.
   const rows: Array<{ at: string; of: Pick<WorkflowViewChoice, 'agent' | 'values'>; below: WorkflowViewBelow; action?: ActionBinding | undefined }> = [];
   const chosen = (stage: string, field: keyof typeof VALUES, below: WorkflowViewBelow): void => void rows.push({ at: `${stage}.${field}`, of: { values: [...VALUES[field]] }, below });
   for (const step of allSteps(shown)) {
     const agent = step.executor_kind === 'agent' ? agentOf(step.executor_handler) : undefined;
     if (agent !== undefined) {
       const { action, modelled } = launchOf(shown.workflow, step);
-      // Its launch takes every effort.
       rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({
         at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting, check), action: step.parent === TASK_CHECK_STAGE ? undefined : action,
       })));
@@ -223,7 +171,6 @@ export function choicesOf(
   }
   return Object.fromEntries(rows.map(({ at, of, below, action }): [string, WorkflowViewChoice] => {
     const path = pathIn(shown.workflow, at);
-    // The plan check's model, as the workflow shown gives it, for a step that reads the plan.
     const inherited = path?.[1] === 'steps' ? modelIn(shown.workflow, `planning.${TASK_CHECK_STAGE}.claude.model`, PLANNING_ACTIONS.claude, config) : undefined;
     const [mark, belowMark] = at.endsWith('.model') ? [shown, under].map(({ workflow }) => markOf(modelIn(workflow, at, action, config) ?? inherited)) : [];
     return [at, { ...of, own: path !== undefined && own(path), below, ...(mark === undefined ? {} : { mark }), ...(belowMark === undefined ? {} : { below_mark: belowMark }) }];
@@ -232,10 +179,9 @@ export function choicesOf(
 
 const mapping = (value: unknown): Json => (typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Json : {});
 
-// A settings file as it is written, not checked as a workflow (empty: missing or broken), and whether it
-// lets the shared settings file take part, as the loader goes by it: a missing one and one that extends
-// it do, one that extends a template does not; null for one that cannot be read, is no YAML the loader
-// takes or names nothing that it extends.
+// A missing overlay or extends: shared reads shared settings. Any other nonempty extends
+// string counts as independent, even when the workflow would reject it.
+// Read or YAML errors and missing, empty or non-string extends give unknown inheritance.
 type SettingsFile = { root: Json; reads: boolean | null };
 async function settingsFile(configRoot: string, file: string): Promise<SettingsFile> {
   try {
@@ -245,22 +191,17 @@ async function settingsFile(configRoot: string, file: string): Promise<SettingsF
     }
     const root = mapping(parseSource(settingsLabel(file), text).value);
     return { root, reads: root.extends === SHARED_BASE ? true : typeof root.extends === 'string' && root.extends !== '' ? false : null };
-  } catch { // a broken file: not known, and the page shows its problem where that workspace is chosen
+  } catch { // Unreadable or invalid YAML. Report unknown inheritance.
     return { root: {}, reads: null };
   }
 }
 
-// The registered workspaces in the order of the page's list.
 export const workspaceNames = (workspaces: object): string[] => Object.keys(workspaces).filter((name) => WORKSPACE_NAME_PATTERN.test(name)).sort();
 
-// Whether a workspace takes the shared settings file (SettingsFile's reads).
 export const readsShared = async (configRoot: string, workspace: string): Promise<boolean | null> => (await settingsFile(configRoot, workspace)).reads;
 
-// The steps that a settings file adds, as its entries of insert_after write them.
 const insertedIn = (root: Json): Json[] => (Array.isArray(root.insert_after) ? root.insert_after : []).map((entry) => mapping(mapping(entry).step));
 
-// Whether a settings file states the value at a place, a null too: a step's under steps, or in the entry
-// of insert_after that adds the step.
 function statesValue(root: Json, at: string): boolean {
   const keys = at.split('.');
   const field = keys.at(-1)!;
@@ -268,8 +209,8 @@ function statesValue(root: Json, at: string): boolean {
     || (keys[0] === 'steps' && insertedIn(root).some((step) => step.id === keys[1] && Object.hasOwn(step, field)));
 }
 
-// Every registered workspace's part in the values of the shared settings shown (choices), by its file as
-// it is now, whether those are saved or a draft's; files: those files, where they are read already.
+// When supplying files, keep them in the same order as workspaces.
+// Shared draft choices are checked against the saved workspace overlays.
 export async function reachOf(
   { choices = {} }: { choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string, files?: readonly SettingsFile[],
 ): Promise<WorkflowViewReach[]> {
@@ -279,8 +220,6 @@ export async function reachOf(
   }));
 }
 
-// The model names a settings file gives, each with the agent that runs it: the step's executor as
-// the file says it, else as in the workflow shown; none from a file that is missing or broken.
 function namesIn({ root }: SettingsFile, steps: readonly WorkflowViewStep[]): Array<[WorkflowViewAgent | undefined, unknown]> {
   const bound = mapping(mapping(root.bindings).executors);
   const agent = (executor: unknown): WorkflowViewAgent | undefined => (typeof executor !== 'string' ? undefined
@@ -296,16 +235,11 @@ function namesIn({ root }: SettingsFile, steps: readonly WorkflowViewStep[]): Ar
   ];
 }
 
-// The steps after which a workspace's own step can stand (WorkflowViewForm's own_step_places): those that
-// implement and stand directly in the job's own sequence.
 function placesOf(nodes: readonly WorkflowViewNode[]): string[] {
   const root = nodes.find((node) => node.parent === null);
   return root?.type !== 'group' || root.kind !== 'sequential' ? [] : stepsIn(nodes).filter((step) => step.parent === root.id && step.action_handler === 'implement').map((step) => step.id);
 }
 
-// The form's part of the page's read, for a workspace whose workflow is shown (view), or for SHARED_FILE,
-// which also gets each workspace's part in the shared values (reach). workspaces: the registered ones,
-// whose files' names are in use.
 export async function formOf(
   workspace: string, view: Pick<Values, 'nodes'> & Partial<Pick<Values, 'planning'>> & { choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string,
   config: ModelSettings & Partial<Pick<Config, 'review'>>,

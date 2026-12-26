@@ -1,13 +1,8 @@
-// The settings snapshots of a job's decision records (src/decision-records.ts): the allowlisted
-// effective values a classic state change was decided under, in decision-settings/ of the job's
-// directory as s<n>.json, versioned (SETTINGS_VERSION) and never rewritten. Each row names the
-// snapshot current when it was recorded: the current one (the highest n) while the observed values
-// match it, else a new one, also when they match an older one. Observational only: nothing reads a
-// snapshot to decide. A value the process cannot observe at a state change (the workspace's entry,
-// the job's Task copy, the gate's run) keeps what the current snapshot holds; null is a provider's
-// own default, never looked up. No secret, path, command, prompt or raw setting is kept: a
-// workspace's test and e2e commands and its last review skill only as whether there is one, the
-// gate's full-path globs only as their sha256.
+// Stores immutable settings snapshots for decision rows in decision-settings/s<n>.json.
+// Snapshots describe the settings used and never supply execution settings.
+// A null model or effort records the provider's default without looking it up.
+// Copy only allowlisted fields. Record only the presence of workspace commands and the last
+// review skill. Hash the gate's full-path globs to detect changes without storing the paths.
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
@@ -20,24 +15,18 @@ import { parseFrontMatter, taskFixSession, taskImportant, taskReview } from './t
 export const SETTINGS_VERSION = 1;
 export const SETTINGS_DIR = 'decision-settings';
 const SNAPSHOT_NAME = /^s([1-9][0-9]*)\.json$/;
-// How often a snapshot id taken meanwhile by another process is tried again.
 const ID_ATTEMPTS = 20;
 
 type Value = string | number | boolean | string[] | null;
 
-// The process's effective settings that decide a job's steps: caps, timeouts, toggles, the review
-// and the gate, models and efforts.
 export type ConfigPart = Record<string, Value>;
-// The workspace's registry entry, as its toggles (last_review: a last review skill is set).
 export interface WorkspacePart {
   handoff: string | null; guard: boolean; product: boolean; test_command: boolean; test_merged: boolean; e2e_command: boolean;
   last_review: boolean; auto_queue: boolean; auto_planner: boolean;
 }
-// The Task file's overrides of the job, as the job's Task copy holds them (null: not set).
+// Null overrides are unset.
 export interface TicketPart { review: string | null; fix_session: string | null; important: boolean }
-// The choices the job's start resolved and froze.
 export interface JobPart { claude_review: boolean; fix_session: string; important: boolean }
-// The gate's model and effort as its run resolved them (gate.json of the job's iteration).
 export interface GateRunPart { model: string | null; model_source: string; reasoning_effort: string | null; reasoning_effort_source: string }
 
 export interface Settings {
@@ -48,7 +37,7 @@ export interface Settings {
   gate_run: GateRunPart | null;
 }
 
-// What one state change observed: undefined for a part it could not observe (kept from the current snapshot).
+// An undefined part carries forward the previous snapshot's value.
 export type Observed = Omit<Settings, 'workspace' | 'ticket' | 'gate_run'> & {
   workspace: WorkspacePart | undefined;
   ticket: TicketPart | undefined;
@@ -57,7 +46,6 @@ export type Observed = Omit<Settings, 'workspace' | 'ticket' | 'gate_run'> & {
 
 export interface Snapshot { v: typeof SETTINGS_VERSION; id: string; at: string; settings: Settings }
 
-// The allowlist of Config: every value is copied by name, never the Config as a whole.
 export function configPart(config: Config): ConfigPart {
   return {
     max_turns: config.maxTurns,
@@ -85,7 +73,6 @@ export function configPart(config: Config): ConfigPart {
     test_lane: config.testLane ?? false,
     gate: config.gate.on,
     gate_level: config.gateLevel,
-    // The globs themselves are kept out: their sha256 still tells a change.
     gate_full_paths_sha256: createHash('sha256').update(JSON.stringify(config.gateFullPaths)).digest('hex'),
     model: config.model ?? null,
     review_model: config.reviewModel ?? null,
@@ -109,7 +96,6 @@ export function workspacePart(workspace: Workspace): WorkspacePart {
   };
 }
 
-// The overrides of a Task file's text; undefined when it has no front matter.
 export function ticketPart(task: string): TicketPart | undefined {
   const fields = parseFrontMatter(task);
   return fields === undefined ? undefined : { review: taskReview(fields) ?? null, fix_session: taskFixSession(fields) ?? null, important: taskImportant(fields) };
@@ -119,7 +105,6 @@ export function jobPart(job: Job): JobPart {
   return { claude_review: job.claude_review !== false, fix_session: job.fix_session ?? 'resume', important: job.important === true };
 }
 
-// The gate's resolved model and effort of a gate.json record; undefined when it holds none.
 export function gateRunPart(record: unknown): GateRunPart | undefined {
   if (record === null || typeof record !== 'object') {
     return undefined;
@@ -131,14 +116,13 @@ export function gateRunPart(record: unknown): GateRunPart | undefined {
     : undefined;
 }
 
-// JSON with its object keys sorted, so the same values compare equal whatever their order.
+// Ignore object key order when comparing snapshots.
 function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => (item !== null && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
     : item));
 }
 
-// A directory of the job's directory, created when missing; refused when it is a symbolic link or not a directory.
 export async function ownDir(path: string): Promise<string> {
   await mkdir(path, { recursive: true, mode: 0o700 });
   const found = await lstat(path);
@@ -148,7 +132,7 @@ export async function ownDir(path: string): Promise<string> {
   return path;
 }
 
-// A regular file's bytes, opened without following a symbolic link; undefined when there is none.
+// Returns undefined for a missing file. Other failures throw.
 export async function readOwnBytes(path: string): Promise<Buffer | undefined> {
   let handle;
   try {
@@ -169,9 +153,8 @@ export async function readOwnBytes(path: string): Promise<Buffer | undefined> {
   }
 }
 
-// A regular file's bytes and their lowercase SHA-256, read through one open that follows no
-// symbolic link: the open file must be a regular file with a single link (a hard link elsewhere
-// could change it behind the reader). Undefined when there is none; anything else throws.
+// Reject hard links so a writer cannot change the evidence through another path.
+// Returns undefined for a missing file. Other failures throw.
 export async function readOwnEvidence(path: string): Promise<{ bytes: Buffer; sha256: string } | undefined> {
   let handle;
   try {
@@ -194,9 +177,7 @@ export async function readOwnEvidence(path: string): Promise<{ bytes: Buffer; sh
   }
 }
 
-// A result file's bytes and SHA-256: as evidence (readOwnEvidence: a single link), or as the
-// classic readers take it (readOwnBytes: a regular file, whatever its links, so a result a crash left
-// with its temp link still reads).
+// Ordinary reads accept files left with a temporary hard link after a crash.
 export async function readResultBytes(path: string, evidence: boolean): Promise<{ bytes: Buffer; sha256: string } | undefined> {
   if (evidence) {
     return readOwnEvidence(path);
@@ -209,10 +190,7 @@ export async function readOwnFile(path: string): Promise<string | undefined> {
   return (await readOwnBytes(path))?.toString('utf8');
 }
 
-// What one state change of the job observes: the process's config, the workspace the classic code
-// decides with (workspace: the live session's, frozen when it started, else the registry's entry as
-// it resolves now), the Task's overrides (ticket: as the start read them; else the job's Task copy),
-// the job's frozen choices and the gate run of its iteration. A read that fails is not observed.
+// Prefer the Task overrides used to start the job. Otherwise read its saved Task copy.
 export async function observeSettings(config: Config, workspace: () => Promise<Workspace>, jobs: JobStore, job: Job, ticket?: TicketPart): Promise<Observed> {
   const task = ticket === undefined ? await jobs.readTaskCopy(job.workspace, job.ticket).catch(() => undefined) : undefined;
   return {
@@ -224,7 +202,6 @@ export async function observeSettings(config: Config, workspace: () => Promise<W
   };
 }
 
-// The current snapshot: the one with the highest number; undefined when there is none.
 export async function currentSnapshot(jobDir: string): Promise<Snapshot | undefined> {
   const dir = await ownDir(join(jobDir, SETTINGS_DIR));
   const numbers = (await readdir(dir)).map((name) => SNAPSHOT_NAME.exec(name)?.[1]).filter((n) => n !== undefined).map(Number);
@@ -240,8 +217,7 @@ export async function currentSnapshot(jobDir: string): Promise<Snapshot | undefi
   return snapshot;
 }
 
-// Writes the snapshot under its name unless that name exists: a complete, synced temp file linked
-// into place. False when another writer took the name first.
+// Link the synced temp file into place so competing writers cannot overwrite it.
 async function createOnce(dir: string, snapshot: Snapshot): Promise<boolean> {
   const temp = join(dir, `.${snapshot.id}.${randomUUID()}.tmp`);
   try {
@@ -264,9 +240,8 @@ async function createOnce(dir: string, snapshot: Snapshot): Promise<boolean> {
   }
 }
 
-// The id of the snapshot the observed values belong to: the current one while they match it (the
-// parts not observed taken from it), else a new one numbered after it. Safe against another
-// process writing the same number: the name is taken once, and the loser compares again.
+// Compare only with the latest snapshot so a return to older settings gets a new ID.
+// If another writer takes the number first, read the latest snapshot and compare again.
 export async function settingsId(jobDir: string, observed: Observed, at: string): Promise<string> {
   const dir = await ownDir(join(jobDir, SETTINGS_DIR));
   for (let attempt = 0; attempt < ID_ATTEMPTS; attempt += 1) {

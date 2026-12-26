@@ -1,17 +1,11 @@
-// The vision page: one self-contained HTML page from a workspace's vision, its Markdown files in
-// English and, when given, in Bulgarian. English is the source: the documents and the ids come from
-// the English files, and the Bulgarian block shows each document from its Bulgarian file, or from
-// the English one with a note. The page is the pilot's builder's, character for character, but
-// that a paragraph always takes its first line, that only the first level-1 heading is followed by
-// the note and the box, and that NUL characters are dropped from each file first.
+// Builds a self-contained HTML page from a workspace's Markdown.
+// English selects and orders the documents and determines where each ID links.
+// Missing Bulgarian files use English with a note.
 
 export const VISION_LANGUAGES = ['bg', 'en'] as const;
 export type VisionLanguage = (typeof VISION_LANGUAGES)[number];
-// A vision's files by language, each a map of its path (VISION.md, CODEMAP.md,
-// chapters/<name>.md) to its text. English is required; Bulgarian is its translation.
 export interface VisionFiles { en: ReadonlyMap<string, string>; bg?: ReadonlyMap<string, string> }
 
-// The page's texts; prev, next and top are the builder's and unused.
 const UI = {
   bg: {
     name: 'БГ',
@@ -65,7 +59,6 @@ const UI = {
   },
 } as const;
 
-// The grey badges: where a statement comes from.
 const MARKERS = ['(server: assumed)', '(e2e: real backend)', '(e2e: stubbed)', '(verified by the merger)', '(corrected by the verifier)'] as const;
 
 export const VISION_PAGE_STYLE = `
@@ -115,7 +108,6 @@ pre{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;backgrou
 .res a:hover{background:var(--mub);text-decoration:none}.res small{color:var(--mu);display:block}.res mark{background:var(--mark);color:inherit}.res p{color:var(--mu);margin:6px 9px;font-size:14px}
 `;
 
-// One document at a time, the hash names the place, the language switch keeps it, Back, and search.
 export const VISION_PAGE_SCRIPT = String.raw`
 (function(){
 var $=function(s,r){return (r||document).querySelector(s)},$$=function(s,r){return [].slice.call((r||document).querySelectorAll(s))};
@@ -188,8 +180,7 @@ $$('.q').forEach(function(q){q.addEventListener('input',function(){
 })();
 `;
 
-// JavaScript's \b and \w count ASCII letters and digits only; these patterns count every letter
-// and digit as a word character, as the builder's Python does.
+// Use Unicode word boundaries to avoid linking IDs embedded in Cyrillic words.
 const ID_TEXT = '(?:[A-Z]{2,4}-[A-Z]\\d+|Q\\d+)';
 const ID = new RegExp(`(?<![\\p{L}\\p{N}_])${ID_TEXT}(?![\\p{L}\\p{N}_])`, 'gu');
 const JOIN = new RegExp(`^${ID_TEXT}(?: = ${ID_TEXT})*$`, 'u');
@@ -206,7 +197,7 @@ const CHAPTER = /^chapters\/[a-z0-9-]+\.md$/;
 const HEADING = /^#{1,4} /;
 const ITEM = /^(?:- |\d+\. )/;
 const TAG = /(<[^>]+>)/;
-// The mark that holds a code span's place while the rest of a text is rendered.
+// NUL marks protect code spans from inline rendering. Strip NULs from the source first.
 const MARK = /\0(\d+)\0/g;
 const FENCE = '```';
 
@@ -224,11 +215,10 @@ const escapeText = (text: string): string => text.replace(/&/g, '&amp;').replace
 const escapeAll = (text: string): string => escapeText(text).replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
 const plain = (text: string): string => text.replace(/[`*]/g, '').replace(/\s*\[(?:observed|assumed)[^\]]*\]/g, '').trim();
 const blank = (line: string): boolean => line.trim() === '';
-// A line that ends a list or a paragraph: blank, or one that starts a code block, a table or a heading.
 const ends = (line: string): boolean => blank(line) || line.startsWith(FENCE) || line.startsWith('|') || line.startsWith('#');
 const slugOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1, -'.md'.length);
 
-// A text's blocks, read line by line; every "starts with" looks at the raw line.
+// Check block markers before trimming so indentation keeps them as text.
 function blocksOf(text: string): Block[] {
   const lines = text.replaceAll('\0', '').split('\n');
   const blocks: Block[] = [];
@@ -270,7 +260,6 @@ function blocksOf(text: string): Block[] {
   return blocks;
 }
 
-// A paragraph or list item whose text leads with a bold id, or ids joined by " = ".
 function statementOf(text: string): Statement | undefined {
   const lead = LEAD.exec(text);
   const bold = lead?.[1]?.trim();
@@ -280,18 +269,15 @@ function statementOf(text: string): Statement | undefined {
   return { ids: bold.match(ID) ?? [], rest: text.slice(lead[0].length) };
 }
 
-// The paragraphs' and list items' texts of a document, from the top.
 const proseOf = (blocks: readonly Block[]): string[] =>
   blocks.flatMap((block) => (block.kind === 'paragraph' ? [block.text] : block.kind === 'list' ? block.items : []));
 
-// The documents of the English files: VISION.md, the chapters it names, the other chapters, CODEMAP.md.
 function documentPaths(en: ReadonlyMap<string, string>, vision: string): string[] {
   const listed = [...new Set([...vision.matchAll(LISTED)].map((match) => match[1] ?? ''))].filter((path) => en.has(path));
   const others = [...en.keys()].filter((path) => CHAPTER.test(path) && !listed.includes(path)).sort();
   return ['VISION.md', ...listed, ...others, ...(en.has('CODEMAP.md') ? ['CODEMAP.md'] : [])];
 }
 
-// One language's block: its contents, its articles, and the place each id is defined.
 function languageBlock(lang: VisionLanguage, docs: readonly Doc[], index: ReadonlyMap<string, string>): string {
   const ui = UI[lang];
   const other = VISION_LANGUAGES.find((language) => language !== lang) ?? lang;
@@ -337,7 +323,6 @@ function languageBlock(lang: VisionLanguage, docs: readonly Doc[], index: Readon
     return html.replace(MARK, (_match, number: string) => codeSpan(codes[Number(number)] ?? ''));
   };
 
-  // A text cut at its evidence, which follows folded.
   const withEvidence = (text: string): string => {
     const cut = EVIDENCE.exec(text);
     if (cut === null) {
@@ -348,7 +333,7 @@ function languageBlock(lang: VisionLanguage, docs: readonly Doc[], index: Readon
     return `${inline(text.slice(0, cut.index))}<details class="ev"><summary>${ui.evidence} · ${count}</summary><div>${inline(evidence)}</div></details>`;
   };
 
-  // A paragraph's or list item's HTML: a statement's ids as chips, the first in its document an anchor.
+  // Anchor an ID only on its first definition in the document chosen by the English index.
   const prose = (text: string, slug: string): string => {
     const statement = statementOf(text);
     if (statement === undefined) {
@@ -405,7 +390,6 @@ function languageBlock(lang: VisionLanguage, docs: readonly Doc[], index: Readon
   const shorts = docs.map((doc) => doc.title.split(':')[0]?.trim() ?? '');
   const short = docs.map((doc, at) => escapeAll(shorts.filter((name) => name === shorts[at]).length > 1 ? doc.title : shorts[at] ?? ''));
   const navLink = (doc: Doc, at: number): string => `<a class="d" href="#${lang}~${doc.slug}" title="${escapeAll(doc.title)}">${short[at]}</a>`;
-  // VISION.md first; then the chapters; then the other documents (CODEMAP.md).
   const [vision = '', ...more] = docs.map(navLink);
   const chapters = more.filter((_, at) => CHAPTER.test(docs[at + 1]?.path ?? ''));
   const others = more.filter((_, at) => !CHAPTER.test(docs[at + 1]?.path ?? ''));
@@ -432,7 +416,6 @@ function languageBlock(lang: VisionLanguage, docs: readonly Doc[], index: Readon
 <main><div class="res" hidden data-none="${ui.none}" data-more="${ui.more}"></div>${articles}</main></div>`;
 }
 
-// The page: one HTML document that loads nothing from outside itself.
 export function visionPage(files: VisionFiles): string {
   const vision = files.en.get('VISION.md')?.replaceAll('\0', '');
   if (vision === undefined) {

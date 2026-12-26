@@ -205,7 +205,7 @@ test('a Start, a Start of the run queue and a Restart write engine workflow, wit
       await queue.idle();
       assert.deepEqual((await queue.view()).entries, []);
       assert.deepEqual(await claimed(queued), ['workflow', false, true], `the queue, ${content}`);
-      // The old run on the classic engine and once a canary: neither passes on to the new one.
+      // Restart writes engine: workflow and drops canary_revision.
       await w.execution.abort('app', byHand, false);
       const old = (await w.jobs.read('app', byHand))!;
       await write({ ...old, engine: 'classic', canary_revision: 3 });
@@ -2784,7 +2784,7 @@ test('design claims: an empty claim starts as a Task without one (no design fiel
       assert.equal(await exists(join(dir, 'prototype')), false);
     }
     assert.deepEqual([(await w.jobs.read('app', 'E-1'))?.engine, (await w.jobs.read('app', 'E-2'))?.engine], ['workflow', 'workflow']);
-    // The legacy snapshot (no field) reads on its engine.
+    // The legacy snapshot reads with its recorded engine filter.
     assert.ok((await readVerifiedSnapshot(w.jobs.dir('app', 'E-2'), 'workflow')) !== undefined);
     // Policies written into a copy of it, each with its digest computed over the payload.
     const { payload } = await readSnapshot(w, 'E-2');

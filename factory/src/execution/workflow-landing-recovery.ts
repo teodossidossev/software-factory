@@ -1,37 +1,7 @@
-// The workflow engine's route of an automatic landing's recovery (src/execution/auto-land-recovery.ts):
-// a pushed job whose merge check conflicted, or failed or timed out on its retry, goes on under its
-// frozen workflow, from the end of the flow back to its Implementer step.
-//
-// The route is checked before anything changes in Git (landingRoute): the run's
-// recovery data verifies, nothing is outstanding at its cursor (nothingOutstanding), and its
-// frozen workflow has the Implementer step a message at a stop would enter, with fix_due (guardFixStep);
-// otherwise the recovery is refused (workflow_recovery_invalid) with nothing changed. The budget's final
-// admission is asked there too, the one the step's begin asks (admitBudget): its refusal ends the recovery
-// with nothing changed. The step's session is what its launch resolves: the job's own when this run's
-// scratch still owns it and the step resumes, else a new one.
-//
-// RECOVER_STARTED on the landing's record is written before the worktree is attached. A failure before
-// the job works puts the checkpoint back (leaveFix), with the branch. A job still pushed with the mark
-// was cut off, or put back, between the take-back and its Fix; a cut leaves its checkpoint anywhere up to
-// the begun Fix, so the landing is never taken up again (checkNotStarted).
-//
-// The re-entry (enterFix), after the take-back: one decision back to the step under
-// landing-fix:<landing ID>, which charges no counter and no edge, then its attempt. The current
-// results of the pushed delivery go with it (enteringResults; its attempts and their bound results stay),
-// so its last review makes no triage due on the recovered iteration, which may run none. A merge that
-// conflicts is resolved in a turn of that attempt, before the Fix's own. From the job's change to working
-// on, the runner's pickup replays that attempt as any other.
-//
-// The recovered revision's own landing carries RECOVERED_REVISION and the recovery's request from its
-// claim (claimFields): a job with another request by then does not land, and this one is looked
-// up exactly, none opened, each time it goes on (takeUpLanding) and once more after its merge check,
-// right before the merge (MrPart.mergeMergeRequest), so one retargeted by then is not merged. One merged
-// already, by its landing's own merge or not, or whose merge failed, lands only when the host says that
-// exact request is merged into the base and the base holds the commit (confirmedMerge): the job's own
-// record of it may be a status refresh, and the merge's answer names no base, so one retargeted right
-// before it went into another; and the commit may have reached the base another way. A landing found still
-// pending by a later pass was cut off, and goes on from where it stood; a push that origin took before the
-// job was saved as pushed is found by origin's branch, which is the commit already (checkRecoveryPush).
+// Return a pushed job to Fix on its frozen workflow after an automatic landing fails.
+// Check the route and budget before changing Git. Write RECOVER_STARTED before worktree attachment.
+// If the job stays pushed, the mark blocks a second recovery over a partly changed checkpoint.
+// Recheck the same merge request after the merge check because it may have been retargeted.
 import { FactoryError } from '../errors.js';
 import type { Forge } from '../forge.js';
 import { type Job, type JobAction, type JobMr, type JobState, now, oldRun, sameMr } from '../jobs.js';
@@ -53,21 +23,16 @@ import { WorkflowSteps } from './workflow-dispatch-steps.js';
 import { guardFixStep } from './workflow-guard-fix.js';
 import { stepWithHandler } from './workflow-last-review-triage.js';
 
-// The step of the landing's record that says the workflow route's take-back began.
 export const RECOVER_STARTED = 'recover_workflow_started';
-// The step of the landing's record that marks the recovered revision's own landing.
 export const RECOVERED_REVISION = 'recovered_revision';
 
-// The route as admitted: what the re-entry needs, and the Implementer step it goes back to.
 export interface LandingRoute { store: WorkflowCheckpointStore; workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1; to: string }
 
-// Whether the job is a recovered branch: its unsettled tests run fresh (continueCommandChecks).
+// A recovered branch reruns its unsettled tests.
 export const recoversOnWorkflow = (job: Job): boolean => job.landing_recovery !== undefined;
 
-// The steps and the merge request a landing is claimed with: RECOVERED_REVISION and the recovery's own
-// request for a recovered revision (never an old run's); else the job's request.
-// Once pushed (by hand too) the job has no landing_recovery; the record of the landing it recovered from,
-// the latest of an earlier iteration of the run, still names both, whatever request the job has by then.
+// Push clears landing_recovery. The earlier landing record preserves the exact request
+// even if the job records a different one.
 export function claimFields(job: Job, records: ReadonlyArray<{ record: Pick<LandingRecord, 'key' | 'steps' | 'mr'> }>): Pick<LandingRecord, 'steps' | 'mr'> {
   const origin = job.landing_recovery ?? records.map(({ record }) => record).filter(({ key, steps }) =>
     steps[RECOVER_STARTED] === 1 && key.workspace === job.workspace && key.ticket === job.ticket && key.created_at === job.created_at && key.iteration < job.iteration)
@@ -75,18 +40,13 @@ export function claimFields(job: Job, records: ReadonlyArray<{ record: Pick<Land
   return origin !== undefined && !oldRun(job) ? { steps: { [RECOVERED_REVISION]: 1 }, mr: origin.mr } : { steps: {}, mr: job.mr === null ? null : identity(job.mr) };
 }
 
-// Whether the job's push, landing and merge look its request up exactly and open none in its place: a
-// recovered branch, and its landing to the end.
+// Use the exact request without opening a replacement, even after push clears landing_recovery.
 export async function landsRecovered(ports: Pick<WorkflowPorts, 'settings'>, job: Job, landingId: string | undefined): Promise<boolean> {
   return recoversOnWorkflow(job) || (landingId !== undefined && (await readLanding(ports.settings.config.stateDir, landingId))?.steps[RECOVERED_REVISION] === 1);
 }
 
-// What a recovered revision's landing of the job has pushed already (MrPart.createMergeRequest); undefined
-// when it is still to be pushed, and for any other push. Checked in this order: the job is still the
-// landing's run, iteration and commit, ready or pushed; auto_land is on (unless the job has its request as
-// merged); the job's request is the one the landing was claimed with (claimFields), not one recorded in its
-// place since (landing_recovery_mismatch); and the request of a pushed one is looked up on the host, open or
-// merged already, none opened. Only under the operation lock.
+// Call under the operation lock. Undefined means this is an ordinary landing or a ready job.
+// Look up the exact request on the host. A job record alone cannot prove it was merged.
 export async function takeUpLanding(settings: WorkflowPorts['settings'], job: Job, landingId: string | undefined, forge: (job: Job) => Promise<Forge>): Promise<MrOutcome | undefined> {
   const record = landingId === undefined ? undefined : await readLanding(settings.config.stateDir, landingId);
   if (record?.steps[RECOVERED_REVISION] !== 1) {
@@ -105,9 +65,8 @@ export async function takeUpLanding(settings: WorkflowPorts['settings'], job: Jo
   return job.state === 'pushed' ? { state: job.state, branch: job.branch, mr: await recoveryRequest(await forge(job), job, true) } : undefined;
 }
 
-// A recovered revision's request as the host has it now (host: takeUpLanding's lookup, of the exact
-// request into the job's base), when it is merged and origin's base contains the attempted commit. One not
-// merged: throws failure, what the landing's own merge failed with, else landing_recovery_mismatch.
+// Pass a host lookup by exact request and target branch. The merge response omits the target,
+// and the commit can reach the base independently of the request.
 export async function confirmedMerge(job: Job, sha: string, host: JobMr | undefined, baseContains: () => Promise<boolean>, failure?: unknown): Promise<JobMr> {
   const mismatch = (why: string): FactoryError => new FactoryError('landing_recovery_mismatch', `The merge of ${job.workspace}/${job.ticket} is not confirmed: ${why}.`);
   if (host?.state !== 'merged') {
@@ -119,28 +78,20 @@ export async function confirmedMerge(job: Job, sha: string, host: JobMr | undefi
   return host;
 }
 
-// Whether a workflow run's state change to pushed keeps its agents' scratch (Core.transition), for a
-// recovery to resume its Implementer session: the factory's push of a run that is not an old one, that the automatic
-// landing may take (its request open, or none yet: the landing opens it) in a workspace that lands by
-// itself now. A push from the IDE checkout and a job that continues another's request never land by
-// themselves (auto-land-eligibility.ts). Every other push releases it; so does a workspace that cannot be
-// read, or that turns auto_land on later: a recovery then starts a new session.
+// Keep scratch only when this push may auto-land, so a take-back can resume the session.
+// A workspace that enables auto_land after the push must start a fresh session.
 export async function keepsSession(resolve: (name: string) => Promise<Pick<Workspace, 'autoLand'>>, job: Job, from: JobState, action: JobAction): Promise<boolean> {
   return job.state === 'pushed' && action === 'push' && from !== 'handed_over' && !oldRun(job) && job.continues === null
     && (job.mr === null || job.mr.state === 'open') && (await resolve(job.workspace).catch(() => undefined))?.autoLand === true;
 }
 
-// Refuses (workflow_recovery_invalid) a landing whose take-back began while its job is still pushed (the
-// file's header).
 export function checkNotStarted(record: Pick<LandingRecord, 'steps'>): void {
   if (record.steps[RECOVER_STARTED] === 1) {
     throw new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
   }
 }
 
-// Whether the run has nothing outstanding: the cursor's attempt has ended (completed, or
-// interrupted: a hand-over that was cut off and undone), no attempt is active, no decision is staged, no
-// request waits or has its answer not carried out, no continuation is open, and no hook failed.
+// An undone hand-over can leave an interrupted attempt at the cursor that is safe to leave behind.
 export function nothingOutstanding(checkpoint: WorkflowCheckpointV1): boolean {
   const { decisions, position, attempts, decision_requests: requests, continuations } = checkpoint;
   return decisions.pending === null
@@ -151,9 +102,8 @@ export function nothingOutstanding(checkpoint: WorkflowCheckpointV1): boolean {
     && hookStopOf(checkpoint) === undefined;
 }
 
-// The checkpoint's current results as a re-entry leaves them (the landing's Fix, or a change the user
-// asks for in a finished job): without those of delivery (the last review's top group, or the last
-// review alone) and its descendants, as a triage's Fix clears them (triageSettlement).
+// Clear current results for the top-level node containing last_review and all its descendants.
+// This keeps stale review results from triggering triage. Attempt evidence stays available.
 export function enteringResults(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): WorkflowCheckpointV1['results'] {
   const placed = place(workflow.flow);
   const review = stepWithHandler(workflow, 'last_review');
@@ -162,8 +112,8 @@ export function enteringResults(workflow: EffectiveWorkflow, checkpoint: Workflo
   return Object.fromEntries(Object.entries(checkpoint.results).filter(([stepId]) => !cleared.has(stepId)));
 }
 
-// The route of the landing's recovery (the file's header). Nothing is written. Throws the header's
-// refusals. Only under the operation lock.
+// Call under the operation lock before changing Git. Invalid recovery data or budget
+// refusal leaves the job pushed.
 export async function landingRoute(ports: WorkflowPorts, job: Job): Promise<LandingRoute> {
   const { store, snapshot, checkpoint } = await validateRecovery(ports, job);
   const { workflow } = snapshot.payload;
@@ -175,16 +125,12 @@ export async function landingRoute(ports: WorkflowPorts, job: Job): Promise<Land
   return { store, workflow, checkpoint, to };
 }
 
-// The checkpoint as an entry into the fix step leaves its facts and results: a Fix due, the delivery's
-// current results gone (enteringResults). The landing's re-entry and a Guard Fix (workflow-guard-fix.ts).
 export function withFixDue(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): WorkflowCheckpointV1 {
   return { ...checkpoint, context: { ...checkpoint.context, facts: { ...checkpoint.context.facts, fix_due: true } }, results: enteringResults(workflow, checkpoint) };
 }
 
-// The checkpoint moved back to the route's step for the landing, the pushed delivery's current results
-// cleared, and the step's attempt begun (the file's header). The decision's ID is published with the
-// job's change to working. Throws what the store refuses (the budget's refusal at the begin too).
-// Only under the operation lock.
+// Call under the operation lock. A merge conflict uses a turn of this same attempt before Fix.
+// Save the decision ID for the transition to working, when normal pickup takes over.
 export async function enterFix(ports: WorkflowPorts, route: LandingRoute, job: Job, landingId: string): Promise<void> {
   const { store, workflow, checkpoint, to } = route;
   const id = `landing-fix:${landingId}`;
@@ -199,8 +145,7 @@ export async function enterFix(ports: WorkflowPorts, route: LandingRoute, job: J
   if (ports.settings.steps instanceof WorkflowSteps) ports.settings.steps.markDecision(job, id);
 }
 
-// The re-entry undone when the job never became working, however far it came: the checkpoint as the route
-// found it, the decision's ID published by nothing. Only under the operation lock.
+// Call under the operation lock to restore the saved checkpoint if the job never became working.
 export async function leaveFix(ports: Pick<WorkflowPorts, 'settings'>, route: LandingRoute, job: Job): Promise<void> {
   if (ports.settings.steps instanceof WorkflowSteps) ports.settings.steps.takeMark(job);
   await route.store.amend((next) => {

@@ -1241,7 +1241,7 @@ describe('a message that reopens a risk the arbiter accepted', PARALLEL, () => {
     }
   });
 
-  test('taken after its run was pinned to the classic engine, so outside a journal: refused, its request dropped, and the ledger, the log and the job as they were', TIMEOUT, async () => {
+  test('A queued message for a run marked old is refused and dropped without changing the ledger, log or job', TIMEOUT, async () => {
     const w = await stoppedAt('reopen-pinned', 'mr_text_missing', { turns: [FIRST, { text: 'no draft' }], reviews: [CLEAN] });
     try {
       await w.jobs.writeLedger('app', T, [RISK]);

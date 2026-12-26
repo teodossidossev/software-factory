@@ -1,7 +1,4 @@
-// Opens a URL in the user's browser through the desktop launcher: xdg-open on Linux, the only
-// platform supported. The launcher is run without a shell, with the URL as its one argument, and
-// waited for with a bound; a successful launcher exit says the browser was asked, not that the page
-// loaded. Failures are FactoryErrors telling the user to open the printed URL by hand.
+// A successful desktop launcher exit means the browser was asked to open the URL.
 import { spawn } from 'node:child_process';
 import { FactoryError } from './errors.js';
 import { withoutHostTokens } from './forge.js';
@@ -15,7 +12,7 @@ export function openInBrowser(url: string, timeoutMs = LAUNCH_TIMEOUT_MS): Promi
     return Promise.reject(new FactoryError('open_unsupported', `--open works on Linux only (this is ${process.platform}); ${BY_HAND}`));
   }
   return new Promise((resolve, reject) => {
-    // No pipes: a browser started by the launcher may inherit them and must not keep sf waiting.
+    // Ignore the launcher's streams so a browser that inherits them cannot keep sf waiting.
     const child = spawn(LAUNCHER, [url], { env: withoutHostTokens(), stdio: 'ignore', timeout: timeoutMs, killSignal: 'SIGKILL' });
     child.once('error', (error) => {
       const code = (error as NodeJS.ErrnoException).code;

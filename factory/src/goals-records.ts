@@ -1,16 +1,5 @@
-// The records the Goals page reads (src/goals.ts), only read: of one job directory (current or
-// archived, by its actual name) its events.jsonl, its iterations' classic records and attempt
-// sidecars (src/review-result-store.ts), its ledger, its decision rows and its MR findings record
-// (src/mr-findings.ts); of one ticket its Task checks (the classic records and their sidecars, each
-// by its stem) and its bug links (src/bug-links.ts, read at each computation); of the state
-// directory the coordinator's receipts of answered questions. What is read is kept raw:
-// the Goals page decides what counts and once. A job file that is missing reads as none; one that
-// cannot be read or parsed (a Task check record listed and then gone too) counts once in
-// unreadable and adds nothing, but an attempt sidecar or a classic record that cannot be read still
-// adds its attempt, of unknown usage, and so does a results or checks directory that cannot be
-// listed, for the attempts it hides; an event log over the Stats page's STATS_MAX_EVENTS_BYTES is not read (skipped),
-// and each malformed line of a log that is read counts in unreadable too (its readable lines still
-// count). A job's facts are kept while a signature of its directory's files holds.
+// Read the job and Task records for Goals and budget calibration.
+// Keep attempts with unknown usage when their records are unreadable.
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, open, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -29,37 +18,25 @@ import type { ResultTokens, ReviewResult } from './review-results.js';
 import { STATS_MAX_EVENTS_BYTES } from './stats.js';
 import { USER_ACTION_GAP_FILE } from './user-actions.js';
 
-// The steps whose attempts carry usage: Claude's USD for all but the gate, Codex's tokens for the
-// gate and a Task check's Codex part.
 export type UsageStep = 'implementer' | 'claude_review' | 'simplify' | 'last_review' | 'codex_gate' | 'task_check';
-// The Claude sessions whose tokens the SDK's result events give.
 export type TokenRole = 'implementer' | 'claude_review' | 'simplify';
 
-// One attempt of a step and what it measured. usd: present for a Claude step, null when not
-// recorded (or its record could not be read); codex: present for the gate and a Task check that had
-// a Codex part, null when not recorded (or a Task check whose record could not be read, which may
-// have had one); claude: present for a Task check and a last review, the tokens its sidecar holds,
-// null when it holds none or the attempt has no sidecar that could be read (a classic record alone,
-// a scan gap). started_at: null when the record has no start, could not be read, or stands for
-// the sidecars of a directory that could not be listed. iteration:
-// the job's iteration it ran on; null for a Task check.
+// Omit usage keys that do not apply. Null means the measurement is unknown.
 export interface Attempt {
   step: UsageStep;
   source: 'classic' | 'sidecar';
-  iteration: number | null;
+  iteration: number | null; // Null for Task checks.
   started_at: string | null;
   usd?: number | null;
   codex?: GateTokens | null;
   claude?: ResultTokens | null;
 }
 
-// An Accept the records name: kind, the iteration, its time, and the findings it went without (a
-// gate override's unapplied items, null when its record holds no count of them; 0 for the others).
 export interface AcceptMark {
   kind: 'gate_override' | 'tests' | 'e2e' | 'simplify_skip';
   iteration: number;
   ts: string;
-  findings: number | null;
+  findings: number | null; // Null for an override with no count.
 }
 
 export interface JobFacts {
@@ -68,71 +45,55 @@ export interface JobFacts {
   archived: boolean;
   ticket: string;
   created_at: string;
-  // The points frozen in job.json; null for an unpointed or legacy job.
+  // Use the points frozen in job.json at claim time. Null means no saved estimate.
   points: TaskPoints | null;
-  // The engine frozen in job.json at the claim (ADR 0006); the reader sets it, classic for a
-  // job.json without one. A facts object without it counts as classic.
+  // The stored engine label (ADR 0006). Missing counts as 'classic' in Goals.
   engine?: 'classic' | 'workflow';
-  // job.json says its merge request was merged.
   mr_merged: boolean;
-  // That merged merge request (host, number, URL) with the host's merge time when job.json holds a
-  // valid one; null when job.json records no merged merge request.
+  // From job.json when the MR is marked merged.
   mr: LandingMr & { merged_at: string | null } | null;
   events: 'read' | 'skipped' | 'unreadable';
-  // The landing marks with a time, in the log's order (readLanding, src/landings.ts); undated: such
-  // a mark whose time cannot be read.
+  // In log order. An undated landing has a separate flag.
   landings: Landing[];
   landing_undated: boolean;
-  // The directory's MR findings record (src/mr-findings.ts): null without one, 'invalid' when it
-  // cannot be read or is no record.
+  // Null means missing. 'invalid' means the findings record is unreadable or malformed.
   findings: FindingsRecord | 'invalid' | null;
-  // The times of the changes to ready_for_human_review or handed_over, in the log's order.
+  // Times of transitions to ready_for_human_review or handed_over.
   ready: string[];
-  // Each SDK result event of a session: its tokens (input, cache reads and writes, output), with the
-  // iteration and time of its line.
+  // SDK totals add cache reads and writes to uncached input and output.
   results: Array<{ role: TokenRole; iteration: number; ts: string; tokens: number }>;
-  // The times of the prompts sent to the Implementer that owe a result of their own: each but a message
-  // told inside a turn (the attempt of a prompt before it, and no result between the two).
+  // Prompts that start a turn and owe an SDK result.
   prompts: string[];
-  // job.json says its Say and Settle are recorded as user_action events (absent in a legacy job).
+  // Whether job.json expects Say and Settle events.
   user_actions: boolean;
-  // The job's USER_ACTION_GAP_FILE exists: an action of it could not be recorded.
+  // Treat an unreadable gap marker as present.
   actions_gap: boolean;
-  // user_action events: the times of the Says (a Say that changed the state: that change's, the
-  // time of its decision row), without those of the factory's own attempts, and the Settles.
+  // A state-changing Say shares its decision row's time.
   says: string[];
-  // The Implementer's question stops (state changes to needs_human with implementer_question), at
-  // their time and iteration, and the Says that name the stop they answered (question_stop: a time
-  // and an iteration), each with its own time, in the log's order.
+  // Question stops and linked Says in log order.
   question_stops: Array<{ ts: string; iteration: number }>;
   linked_says: Array<{ ts: string; stop: { ts: string; iteration: number } }>;
   settles: Array<{ id: string; ts: string }>;
-  // The times of the quick fixes asked.
   quick_fixes: string[];
-  // The Accepts of the events, then of the files (gate-override.json, accepted_failing records,
-  // simplify.json's skipped_at), each as recorded; the same Accept may be in both.
+  // Both sources may record the same Accept.
   accept_events: AcceptMark[];
   accept_files: AcceptMark[];
   attempts: Attempt[];
-  // The ledger's settlements made by the user's Settle (not an Accept's, not the Simplify's); a
-  // batch's entries once, under their offer (batchSettlements).
+  // Count one settlement per batch offer. Exclude Accept and Simplify settlements.
   ledger_settlements: Array<{ id: string; at: string }>;
-  // The times of the decision rows of a Say the user sent (action say, actor user), as says without
-  // those of the factory's own attempts.
+  // User Say rows, excluding factory retries.
   say_decisions: string[];
-  // The malformed lines of the event log (see addLine): whatever they held is unknown.
   malformed: number;
   unreadable: number;
 }
 
 export type ReadableDir = JobDir & { job: Job };
 
-// The marks of the event lines read for facts; any other line is only checked to be one record.
-// A prompt sent to the Implementer, as appendEvent writes it (ts, iteration, then the prompt).
+// Keep ts, iteration and prompt first in the log JSON so the reader counts the prompt.
 const PROMPT_LINE = /^\{"ts":"[^"]*","iteration":\d+,"prompt":/;
 const EVENT_MARKS = ['"type":"result"','"state":{', '"type":"merge_request"', '"type":"merged_on_target"', '"type":"user_action"', '"type":"gate_overridden"', '"type":"quick_fix"', '"type":"tests"', '"type":"e2e"', '"type":"simplify_chosen"', '"type":"technical_retry"'];
 const READY_STATES: readonly string[] = ['ready_for_human_review', 'handed_over'];
-// The note an Accept over a ledger stop gives the entries it settles (acceptNote of src/accepted-findings.ts).
+// Keep this in sync with acceptNote in accepted-findings.ts.
 const ACCEPT_NOTE = /^Accepted over \S+ in iteration \d+\.$/;
 const CHECK_FILE = /^([0-9a-f]{16})\.json$/;
 const ITERATION_STEMS: ReadonlyArray<[string, UsageStep]> = [['review', 'claude_review'], ['gate', 'codex_gate'], ['simplify', 'simplify'], ['last-review', 'last_review']];
@@ -142,11 +103,10 @@ const count = (value: unknown): number => (typeof value === 'number' && Number.i
 const costOf = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
 const timeOf = (value: unknown): string | null => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null);
 
-// The id a batch's Settle and its entries are matched by: its offer, never a ledger id.
+// Match a batch Settle to its ledger entries by offer ID so the batch counts once.
 const batchKey = (offerId: string): string => `offer:${offerId}`;
 
-// The user's settlements of the ledger: one per entry settled alone, one per batch (the entries a
-// batch marked, settled.batch, grouped by its offer at their shared time, the first one's).
+// Pass only settled entries. Each batch uses its first entry's time.
 function batchSettlements(entries: readonly LedgerEntry[]): Array<{ id: string; at: string }> {
   const seen = new Set<string>();
   return entries.flatMap((entry) => {
@@ -163,52 +123,35 @@ function batchSettlements(entries: readonly LedgerEntry[]): Array<{ id: string; 
 }
 const tokensOf = (value: unknown): GateTokens | null => (isObject(value) ? { input: count(value.input), cached_input: count(value.cached_input), output: count(value.output) } : null);
 
-// The ISO start time of an attempt id (yyyymmddThhmmssmmmZ-<hex>).
+// The attempt ID starts with a UTC timestamp (yyyymmddThhmmssmmmZ).
 export function attemptStart(attempt: string): string | null {
   const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z-/.exec(attempt);
   return match === null ? null : `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}.${match[7]}Z`;
 }
 
-// Whether two stored times name the same millisecond.
 export const sameTime = (a: string | null, b: string | null): boolean => a !== null && b !== null && Date.parse(a) === Date.parse(b);
 
-// The steps whose attempts carry Claude tokens from their sidecars (Attempt.claude).
 const CLAUDE_TOKEN_STEPS: readonly UsageStep[] = ['task_check', 'last_review'];
 const claudeKey = (step: UsageStep): Pick<Attempt, 'claude'> => (CLAUDE_TOKEN_STEPS.includes(step) ? { claude: null } : {});
 
-// The usage of an attempt whose record could not be read: unknown; a Task check's Codex part too,
-// since whether it had one cannot be known.
+// An unreadable Task check may have used both providers.
 const unknownUsage = (step: UsageStep): Pick<Attempt, 'usd' | 'codex' | 'claude'> => ({
   ...(step === 'codex_gate' ? { codex: null } : step === 'task_check' ? { usd: null, codex: null } : { usd: null }), ...claudeKey(step),
 });
 
-// What an attempt measured: its Claude USD, its Codex tokens and its Claude tokens (each key present
-// only for a step that carries it).
 type Usage = Pick<Attempt, 'usd' | 'codex' | 'claude'>;
 
-// An attempt's Claude USD as known, else null. A USD below zero is unknown, and so is a USD of 0
-// unless the attempt's own Claude tokens are known (not all zero): a sidecar's zero cost then is a
-// measured one; meta.json, the classic records and the sidecars of the other steps hold no tokens
-// beside their cost, so their zero may be a zero cost with zero tokens, and a run that did its work
-// cost something.
+// Zero USD counts only with a positive Claude token total.
+// The attempt's own tokens distinguish a measured zero from a default cost.
 export function usdOf(attempt: Pick<Attempt, 'usd' | 'claude'>): number | null {
   const { usd, claude } = attempt;
   const tokens = claude !== null && claude !== undefined && claude.input + claude.cached_input + claude.output > 0;
   return typeof usd === 'number' && (usd > 0 || (usd === 0 && tokens)) ? usd : null;
 }
 
-// The attempts of one step at one place (a job directory's iteration; a Task check's stem, iteration
-// null): each attempt id once, its sidecar's usage, or unknown usage when its sidecar could not be
-// read (failed: its attempt id), then the classic record's. The classic record is a copy of the
-// attempt of the same step and place that started in the same millisecond: with exactly one such
-// attempt, it adds no attempt of its own, and its USD, when known (above zero), stands for that
-// attempt's when its sidecar's is unknown (usdOf); a sidecar that could not be read takes the classic usage
-// whole (its Claude tokens stay unknown). With more than one, which it copies is not known: it adds
-// neither an attempt nor a USD. A classic record that matches none (a start no sidecar shares, or
-// none) is an attempt of its own, its Claude tokens unknown; so is a classic record that could not
-// be read ('unreadable'), of unknown usage and start: it may copy an attempt whose sidecar was never
-// written. unscanned: the place's sidecars could not be listed, so one more attempt of unknown usage
-// and start stands for those not seen. usage maps a sidecar's metrics.
+// A summary and a sidecar with the same start millisecond can describe the same attempt.
+// With one match, the summary replaces an unreadable sidecar or can fill in unknown USD.
+// Ignore the summary if several sidecars match. An unlisted directory adds one unknown attempt.
 function mergeAttempts(step: UsageStep, iteration: number | null, classic: Pick<Attempt, 'started_at' | 'usd' | 'codex'> | 'unreadable' | undefined, sidecars: readonly ReviewResult[], failed: readonly string[], usage: (result: ReviewResult) => Usage, unscanned = false): Attempt[] {
   const unknown = (source: Attempt['source'], started_at: string | null): Attempt => ({ step, source, iteration, started_at, ...unknownUsage(step) });
   const seen = new Set<string>();
@@ -231,7 +174,6 @@ function mergeAttempts(step: UsageStep, iteration: number | null, classic: Pick<
   if (classic === undefined) {
     return attempts;
   }
-  // A classic record without a USD (a Task check of Codex alone) has no Claude tokens either.
   const own: Attempt = { step, source: 'classic', iteration, ...classic, ...('usd' in classic ? claudeKey(step) : {}) };
   const matches = classic.started_at === null ? [] : attempts.flatMap((attempt, index) => (sameTime(attempt.started_at, classic.started_at) ? [index] : []));
   if (matches.length === 0) {
@@ -249,18 +191,13 @@ function mergeAttempts(step: UsageStep, iteration: number | null, classic: Pick<
   return attempts;
 }
 
-// The Claude usage of a Claude step's sidecar: its USD, and for a step that carries them its Claude tokens.
 const sidecarClaude = (step: UsageStep, result: ReviewResult): Usage => ({ usd: result.metrics.cost_usd, ...(CLAUDE_TOKEN_STEPS.includes(step) ? { claude: result.metrics.tokens } : {}) });
 
-// The usage of a Task check's sidecar by its primary's role: a Codex primary's tokens (metrics.tokens,
-// metrics.executor codex) and no Claude usage at all; else the Claude primary's (a result without an
-// executor is Claude's) and its supplemental Codex part's tokens (metrics.codex.tokens) when it ran.
+// A missing executor means the primary was Claude.
 const checkUsage = (result: ReviewResult): Usage => (result.metrics.executor === 'codex'
   ? { codex: result.metrics.tokens }
   : { ...sidecarClaude('task_check', result), ...(result.metrics.codex !== undefined ? { codex: result.metrics.codex.tokens } : {}) });
 
-// The tokens of an SDK result message (input with the cache reads and writes, and output), or
-// undefined when it is not one.
 function resultTokens(message: unknown): number | undefined {
   if (!isObject(message) || message.type !== 'result') {
     return undefined;
@@ -270,38 +207,29 @@ function resultTokens(message: unknown): number | undefined {
 }
 
 type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'results' | 'prompts' | 'says' | 'question_stops' | 'linked_says' | 'settles' | 'quick_fixes' | 'accept_events' | 'malformed'> & {
-  // The state changes the factory's own attempts made (src/technical-retry.ts): the first after each
-  // technical_retry row started, unless a row failed lies between. retrying: such a change is awaited.
+  // Attribute the next state change to a retry while its latest outcome is 'started'.
   own_changes: string[];
   retrying: boolean;
-  // The attempt of the last prompt counted while its result is awaited.
+  // The prompt's attempt until the Implementer reports a result.
   open_attempt?: string | undefined;
 };
 const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], accept_events: [], malformed: 0, own_changes: [], retrying: false });
 
-// The stop a Say names (its question_stop), when it is a time and a whole iteration; else none.
 function stopOf(value: unknown): { ts: string; iteration: number } | undefined {
   const ts = isObject(value) ? timeOf(value.ts) : null;
   return isObject(value) && ts !== null && Number.isSafeInteger(value.iteration) ? { ts, iteration: value.iteration as number } : undefined;
 }
 
-// A line's JSON value, or undefined when it is not JSON.
 function parsed(line: string): unknown {
   try {
     return JSON.parse(line);
-  } catch { // not JSON: the caller counts the line as malformed
+  } catch { // invalid JSON: count the line as malformed
     return undefined;
   }
 }
 
-// One line of events.jsonl into facts. appendEvent writes each record as one JSON object with a
-// ts, so a line that is not one (torn, or glued to the next record: every line is parsed, a line
-// without a mark too, since a damaged mark may have been any record), a record without a readable
-// ts and a user_action of no known action or a Settle without its entry are malformed: counted, and
-// adding nothing more (an undated landing mark still marks the landing undated); so is a gate
-// override whose unapplied is no count, whose Accept still counts with its findings unknown (null).
-// A landing mark counts whatever the spaces in its JSON, as readLandings (src/landings.ts) reads
-// it. A blank line is skipped.
+// Parse even unmarked lines to catch damage to the event marker.
+// Landing records count regardless of JSON spacing.
 function addLine(facts: EventFacts, line: string): void {
   const marked = PROMPT_LINE.test(line) || EVENT_MARKS.some((mark) => line.includes(mark));
   if (!marked && line.trim() === '') {
@@ -349,7 +277,7 @@ function addLine(facts: EventFacts, line: string): void {
     return;
   }
   if (record.type === undefined && typeof record.prompt === 'string') {
-    // A message told inside a turn (its attempt, before the turn's result) owes no result of its own.
+    // Prompts sharing an open attempt owe a single result.
     const attempt = typeof record.attempt === 'string' ? record.attempt : undefined;
     if (attempt === undefined || attempt !== facts.open_attempt) {
       facts.prompts.push(ts);
@@ -369,21 +297,19 @@ function addLine(facts: EventFacts, line: string): void {
     return;
   }
   if (record.type === 'user_action' && record.action === 'say') {
+    // A Say counts as an action even if its question link is invalid.
     facts.says.push(ts);
-    // A link that is not a time and an iteration links nothing: the Say still counts.
     const stop = stopOf(record.question_stop);
     if (stop !== undefined) {
       facts.linked_says.push({ ts, stop });
     }
   } else if (record.type === 'user_action' && record.action === 'settle' && (typeof record.id === 'string' || typeof record.offer_id === 'string')) {
-    // A batch's one Settle is matched to its entries by their offer (ledger_settlements).
     facts.settles.push({ id: typeof record.id === 'string' ? record.id : batchKey(String(record.offer_id)), ts });
   } else if (record.type === 'user_action') {
     facts.malformed += 1;
   } else if (record.type === 'quick_fix' && record.action === 'asked') {
     facts.quick_fixes.push(ts);
   } else if (record.type === 'gate_overridden') {
-    // An unapplied that is not a count: the Accept still counts, its findings are unknown.
     const findings = Number.isSafeInteger(record.unapplied) && count(record.unapplied) === record.unapplied ? count(record.unapplied) : null;
     facts.malformed += findings === null ? 1 : 0;
     facts.accept_events.push({ kind: 'gate_override', iteration, ts, findings });
@@ -394,9 +320,8 @@ function addLine(facts: EventFacts, line: string): void {
   }
 }
 
-// The facts of an event log: read line by line up to the size it had when opened, without
-// following a symbolic link; skipped when too large, unreadable when it is not a regular file or a
-// read fails. A missing log has no facts. A log that is read keeps its malformed lines' count.
+// Read up to the size measured after opening so ongoing appends cannot extend the scan.
+// Open without following symbolic links. Missing logs count as read and empty.
 async function readEvents(path: string): Promise<{ status: JobFacts['events']; facts: EventFacts }> {
   const facts = noEventFacts();
   let handle: FileHandle;
@@ -419,14 +344,13 @@ async function readEvents(path: string): Promise<{ status: JobFacts['events']; f
       }
     }
     return { status: 'read', facts };
-  } catch { // a read that failed part way: unreadable, its facts dropped
+  } catch { // read failed: discard partial facts
     return { status: 'unreadable', facts: noEventFacts() };
   } finally {
     await handle.close();
   }
 }
 
-// mtimeMs:size of a path, 0:0 when it cannot be read.
 async function signatureOf(path: string): Promise<string> {
   try {
     const info = await lstat(path);
@@ -437,7 +361,7 @@ async function signatureOf(path: string): Promise<string> {
 }
 
 export class GoalsRecords {
-  // The full reads of a job directory (tests).
+  // Counts cache misses in tests.
   jobReads = 0;
   readonly #jobs: JobStore;
   readonly #kept = new Map<string, { signature: string; facts: JobFacts }>();
@@ -446,7 +370,7 @@ export class GoalsRecords {
     this.#jobs = jobs;
   }
 
-  // Forgets the kept facts of the directories not in present (workspace/name keys).
+  // Keys in present use workspace/name, including archived directory names.
   prune(present: ReadonlySet<string>): void {
     for (const key of this.#kept.keys()) {
       if (!present.has(key)) {
@@ -455,8 +379,7 @@ export class GoalsRecords {
     }
   }
 
-  // The facts of a job directory: kept while its signature (its own and its files' and
-  // iterations' times and sizes) holds, else read again.
+  // The signature uses the iteration directories' metadata, without reading their files.
   async job(dir: ReadableDir): Promise<JobFacts> {
     const base = this.#jobs.dir(dir.workspace, dir.name);
     const parts = await Promise.all([
@@ -489,8 +412,6 @@ export class GoalsRecords {
         return undefined;
       }
     };
-    // A classic record of an iteration: undefined when missing, 'unreadable' (counted) when it cannot
-    // be read or is not an object.
     const classicOf = async (read: () => Promise<unknown>): Promise<Record<string, unknown> | 'unreadable' | undefined> => {
       try {
         const record = await read();
@@ -506,9 +427,8 @@ export class GoalsRecords {
       return 'unreadable';
     };
     const events = await readEvents(jobs.eventsPath(workspace, name));
-    // A log that cannot be read counts once; each malformed line of one that is read once more.
     unreadable += (events.status === 'unreadable' ? 1 : 0) + events.facts.malformed;
-    // The gap file of an action not recorded; one that cannot be looked at may be there too.
+    // An unreadable gap marker can hide a missing action.
     const gap = await lstat(join(jobs.dir(workspace, name), USER_ACTION_GAP_FILE)).then(() => true, (error: NodeJS.ErrnoException) => {
       unreadable += error.code === 'ENOENT' ? 0 : 1;
       return error.code !== 'ENOENT';
@@ -535,7 +455,6 @@ export class GoalsRecords {
         attempts.push(...mergeAttempts(step, number, classic, of(stem), failedOf(stem), (result) => (gate ? { codex: result.metrics.tokens } : sidecarClaude(step, result)), sidecars.unlisted));
       }
       const simplify = classics.simplify;
-      // A Skip the automatic landing's rule wrote (skipped_by rule) is no Accept of the user's.
       const skipped = isObject(simplify) && simplify.skipped_by !== 'rule' ? timeOf(simplify.skipped_at) : null;
       if (skipped !== null) {
         acceptFiles.push({ kind: 'simplify_skip', iteration: number, ts: skipped, findings: 0 });
@@ -563,12 +482,12 @@ export class GoalsRecords {
         if (isObject(row) && row.action === 'say' && row.actor === 'user' && timeOf(row.ts) !== null) {
           sayDecisions.push(row.ts as string);
         }
-      } catch { // a torn or unreadable row: counted once, the others still count
+      } catch { // malformed JSON row: count it and keep reading
         unreadable += 1;
       }
     }
     const findings = (await readFindings(jobs.dir(workspace, name))) ?? null;
-    // A Go on the factory sent by itself is recorded as the user's, at the time of its state change: it counts as no Say.
+    // Exclude automatic retries by state-change time, even when a decision names the user.
     const { own_changes: ownChanges, retrying: _retrying, open_attempt: _open, ...eventFacts } = events.facts;
     const byUser = (ts: string): boolean => !ownChanges.some((change) => sameTime(change, ts));
     return {
@@ -580,32 +499,21 @@ export class GoalsRecords {
     };
   }
 
-  // The receipts of the coordinator's answered questions (src/coordinator.ts), read once per
-  // computation from coordinator.json without following a symbolic link: none without the file; a
-  // file that cannot be read or parsed counts once in unreadable and gives none. Text-free: the open
-  // questions, which hold text, are not kept.
+  // Read coordinator.json without following a symbolic link. Keep only text-free receipts.
   async receipts(): Promise<{ receipts: AnsweredQuestion[]; unreadable: number }> {
     try {
       const text = await readOwnFile(coordinatorFile(dirname(this.#jobs.root)));
       return { receipts: text === undefined ? [] : stateOf(JSON.parse(text)).answered_questions, unreadable: 0 };
-    } catch { // linked, not a regular file, unreadable or not JSON: counted once, no receipts
+    } catch { // read or JSON parse failed: count one gap and return no receipts
       return { receipts: [], unreadable: 1 };
     }
   }
 
-  // The bug links of a ticket (src/bug-links.ts), read at each computation, never kept.
   bugLinks(workspace: string, ticket: string): Promise<BugLinksFile | 'invalid' | undefined> {
     return readBugLinks(dirname(this.#jobs.root), workspace, ticket);
   }
 
-  // The Task check attempts of a ticket: each stored check record and each sidecar of its
-  // stem, merged as an iteration's are (mergeAttempts); usd and claude the Claude check's, codex
-  // present when the attempt had a Codex part (a record that could not be read: all three unknown,
-  // since it may have had one). A check of Codex alone (executor codex: a record's codex_tokens, a
-  // sidecar's metrics.tokens) has codex only, no Claude usage. Records and sidecars that cannot be read count in unreadable; so does, once, a checks
-  // directory that cannot be listed or is not one of its own (a symbolic link), which adds one
-  // attempt of unknown usage for the checks it hides. first_started_at: the earliest valid started_at
-  // of the stored check records read (never a sidecar's), null without one.
+  // first_started_at uses summary records only, even when a sidecar is earlier.
   async checks(workspace: string, ticket: string): Promise<{ attempts: Attempt[]; unreadable: number; first_started_at: string | null }> {
     const dir = join(dirname(this.#jobs.root), 'checks', workspace, ticket);
     let unreadable = 0;
@@ -641,14 +549,13 @@ export class GoalsRecords {
         classics.set(stem, record.executor === 'codex'
           ? { started_at: startedAt, codex: tokensOf(record.codex_tokens) }
           : { started_at: startedAt, usd: costOf(record.cost_usd), ...(isObject(record.codex) ? { codex: tokensOf(record.codex.tokens) } : {}) });
-      } catch { // gone, linked or malformed: counted once, an attempt of unknown usage
+      } catch { // missing, unreadable or invalid record: count one unknown attempt
         unreadable += 1;
         classics.set(stem, 'unreadable');
       }
     }
     const sidecars = await ticketCheckResults(this.#jobs, workspace, ticket);
-    // A directory that could not be listed counts once, above, and stands for the checks not seen
-    // as one attempt of unknown usage.
+    // If either listing fails, count one unknown attempt for the checks it may hide.
     unreadable += listed ? sidecars.unreadable : 0;
     const stems = new Set([...classics.keys(), ...sidecars.results.map((entry) => entry.stem), ...sidecars.failed.map((entry) => entry.stem)]);
     const attempts: Attempt[] = !listed || sidecars.unlisted ? mergeAttempts('task_check', null, undefined, [], [], () => ({}), true) : [];

@@ -397,7 +397,7 @@ const checkpointOf = async (env: Env, ticket: string): Promise<{ position: { ste
 const COUNTED = 'echo run >> "$HOME/test-runs"';
 const testRuns = async (env: Env): Promise<number> => (await readFile(join(env.home, 'test-runs'), 'utf8').catch(() => '')).split('\n').length - 1;
 
-// What a Retry of a failed step leaves as it is on the workflow: no pin on either record, the counters, the commands recorded and the snapshot.
+// Retry leaves the counters, command log and snapshot unchanged.
 async function stateOf(env: Env, ws: string, ticket: string): Promise<unknown> {
   const jobs = new JobStore(env.state);
   const dir = jobs.dir(ws, ticket);
@@ -408,7 +408,7 @@ async function stateOf(env: Env, ws: string, ticket: string): Promise<unknown> {
   };
 }
 
-// sf retry of the stopped job, whose state was before: ready, on the workflow still.
+// Retry returns the stopped job to ready.
 async function retriedToReady(env: Env, ws: string, ticket: string, before: unknown): Promise<void> {
   assert.deepEqual((before as { pins: unknown[] }).pins, [undefined, undefined]);
   const retried = await runCli(env, ['retry', ws, ticket]);
@@ -420,7 +420,7 @@ async function retriedToReady(env: Env, ws: string, ticket: string, before: unkn
   assert.deepEqual(await stateOf(env, ws, ticket), before);
 }
 
-test('the workflow engine: the last review launches once, when dispatch reaches its eligible step after the MR text; MR preparation waits for it, and its pass lets dispatch go on to the commit', async () => {
+test('the last review launches once, when dispatch reaches its eligible step after the MR text; MR preparation waits for it, and its pass lets dispatch go on to the commit', async () => {
   const { env, repo } = await lastReviewEnv('last-review-workflow', { command: 'true' });
   await putTask(env, repo, 'L-20', 'Greet the reader');
   await script(env, cleanTurns('L-20'));
@@ -444,7 +444,7 @@ test('the workflow engine: the last review launches once, when dispatch reaches 
   }
 });
 
-test('the workflow engine and the budget: a simplification pass that offers nothing and a passing last review each settle their bound result\'s cost; the Claude total stays complete through ready', async () => {
+test('budget: a simplification pass that offers nothing and a passing last review each settle their bound result\'s cost; the Claude total stays complete through ready', async () => {
   const { env, repo } = await lastReviewEnv('last-review-workflow-budget', { command: 'true', settings: { ...ENV, SF_SIMPLIFY: 'on' } });
   await putTask(env, repo, 'L-21', 'Greet the reader');
   // A Fix round first: the simplification pass runs only after review fixes.
@@ -480,7 +480,7 @@ test('lastReviewNotStarted: a job with a skill for its last review only retries;
   assert.equal(lastReviewNotStarted(1, false), NO_SKILL);
 });
 
-test('the workflow engine: a last review dispatch reaches on a job without a list, pinned skills or last_review_skill cannot start: MR preparation stops (mr_failed) naming the list, never last_review_failed; once last_review_skill is set, Retry starts it on the workflow', async () => {
+test('a last review dispatch reaches on a job without a list, pinned skills or last_review_skill cannot start: MR preparation stops (mr_failed) naming the list, never last_review_failed; once last_review_skill is set, Retry starts it', async () => {
   const env = await newEnv('last-review-workflow-unset', ENV);
   const repo = await newRepo(env, 'last-review-workflow-unset-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'true' } } }, env.config);
@@ -653,7 +653,7 @@ test('the way out of that stop: the step off in the workflow file and sf restart
   }
 });
 
-test('the workflow engine: an empty list at a last review the workspace\'s own condition reaches, beside last_review_skill: MR preparation stops (mr_failed) and says where to name a skill; none runs', async () => {
+test('an empty list at a last review the workspace\'s own condition reaches, beside last_review_skill: MR preparation stops (mr_failed) and says where to name a skill; none runs', async () => {
   const { env, repo } = await listedEnv('last-review-empty-reached', '{skills: [], when: {fact: review_enabled, equals: true}}', true);
   await putTask(env, repo, 'L-35', 'Greet the reader');
   await script(env, cleanTurns('L-35'));
@@ -669,7 +669,7 @@ test('the workflow engine: an empty list at a last review the workspace\'s own c
   }
 });
 
-test('the workflow engine: Retry after last_review_failed runs the last review alone again, on the workflow: no Implementer turn and no test run', async () => {
+test('Retry after last_review_failed runs the last review alone again: no Implementer turn and no test run', async () => {
   const { env, repo } = await lastReviewEnv('last-review-workflow-retry', { command: COUNTED });
   await putTask(env, repo, 'L-22', 'Greet the reader');
   await script(env, cleanTurns('L-22'));
@@ -946,7 +946,7 @@ test('a capture that fails stops the job before its MR text (dashboard_screensho
   }
 });
 
-test('the workflow engine: a capture that fails after passing tests; Retry captures once more on the workflow, with no test run and no review again, and the MR text is written once', async () => {
+test('a capture that fails after passing tests; Retry captures once more, with no test run and no review again, and the MR text is written once', async () => {
   const { env, repo, chrome } = await dashboardEnv('shots-workflow', { mode: 'error', command: COUNTED });
   await script(env, dashboardTurns('D-4'));
   await reviewScript(env, [{ output: CLEAN }]);
@@ -962,7 +962,7 @@ test('the workflow engine: a capture that fails after passing tests; Retry captu
   }
 });
 
-test('the workflow engine: the screenshots become unreadable during the MR text turn; Retry captures again on the workflow, and the MR text is written again', async () => {
+test('the screenshots become unreadable during the MR text turn; Retry captures again, and the MR text is written again', async () => {
   const { env, repo, chrome } = await dashboardEnv('shots-workflow-lost', { command: COUNTED });
   const [first, text] = dashboardTurns('D-5') as [unknown, Record<string, unknown>];
   await script(env, [first, { ...text, startFile: 'text-started', waitFile: 'text' }, text]);

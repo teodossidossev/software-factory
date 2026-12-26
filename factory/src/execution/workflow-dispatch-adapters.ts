@@ -1,14 +1,5 @@
-// The classic steps the workflow runs as they are, shared by the classic parts and the workflow's dispatch:
-// the simplification pass's material (simplifyInput, ReviewsPart's) and the end of MR preparation, the
-// branch ready for the user's review (readyStep, MrPart's). Each does exactly what the classic step did; the
-// classic parts call them where the step was. The step helpers both sides read (stepHandler, isDeliveryStep, usageKeysOf).
-//
-// And the workflow's proofs at the classic boundaries (the unified result a gate binds to an attempt,
-// discoverResult, is src/execution/workflow-dispatch-hooks.ts's): a declared Accept's authorization over a proved check failure (authorizedAccept),
-// a Retry's verified unavailability (verifiedUnavailable), and classic.yaml's command edges: the
-// stock edges (STOCK_EDGES, stockEdge) and the facts a command is evaluated with (commandFacts: the
-// original stop, the check planned, the Implementer step that owns the change). The proof of the
-// attempt a stock edge leaves and its continuation are src/execution/workflow-continuations.ts's.
+// Adapters connect workflow steps and command edges to the factory's review and delivery code.
+// Accept and Retry use the current attempt's bound evidence to verify the stop they answer.
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -58,10 +49,9 @@ import type { WorkflowSteps } from './workflow-dispatch-steps.js';
 import { reviewRules, stepOff } from './workflow-step-model.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 
-// The material of the simplification pass: the factory's copy of the Task file, the final Patch, the
-// ledger and, per Fix section N the job appended, the files iteration N+1 changed against iteration N
-// (their Patches compared). Its Fixes are its saved ones (src/fix-history.ts), those the Task file no
-// longer points to included, the legacy ones with files unknown; a job without them reads the Task copy's Fix headings.
+// Read the saved Task because the Implementer can edit the worktree copy.
+// A Fix numbered N is measured by the patch change from iteration N to N+1.
+// Without a saved Fix index, use the Task headings. Legacy Fixes have unknown files.
 export async function simplifyInput(jobs: JobStore, job: Job): Promise<SimplifyInput> {
   const { workspace, ticket, iteration } = job;
   const { patch } = await jobs.readIteration(workspace, ticket, iteration);
@@ -71,6 +61,7 @@ export async function simplifyInput(jobs: JobStore, job: Job): Promise<SimplifyI
     throw new Error(`the job has no copy of ${TASK_DIR}/${ticket}.md`);
   }
   const fixes: FixFiles[] = [];
+  // Keep recorded Fixes even when their headings are absent from the saved Task.
   const rows = (await simplifyFixRows(jobs, job)) ?? fixNumbers(task).map((fix) => ({ fix, legacy: false }));
   for (const { fix, legacy } of rows) {
     let files: string[] | undefined;
@@ -83,7 +74,7 @@ export async function simplifyInput(jobs: JobStore, job: Job): Promise<SimplifyI
         const before = (await jobs.readIteration(workspace, ticket, fix)).patch.toString('utf8');
         const after = (await jobs.readIteration(workspace, ticket, fix + 1)).patch.toString('utf8');
         files = changedBetween(before, after);
-      } catch { // an iteration that cannot be read: its files are unknown
+      } catch { // An unreadable iteration leaves the Fix's files unknown.
         files = undefined;
       }
     }
@@ -92,12 +83,9 @@ export async function simplifyInput(jobs: JobStore, job: Job): Promise<SimplifyI
   return { ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, ledger: await jobs.readLedger(workspace, ticket), fixes };
 }
 
-// A full Git object ID: 40 (SHA-1) or 64 (SHA-256) lowercase hexadecimal characters.
 const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 
-// The recorded commits an explicit Approve or Create MR pushes from (MrPart's #approve, before the
-// send): the push target, the prepared commit and the hand-over's saved commit, each when there is
-// one, must be full object IDs; refused (invalid_state) otherwise, before anything is sent or recorded.
+// Require full object IDs before a push or its approval can be recorded.
 export function checkPushOids(job: Pick<Job, 'prepared_commit' | 'handover'>, target: string): void {
   for (const oid of [target, job.prepared_commit, job.handover?.saved]) {
     if (oid !== null && oid !== undefined && !FULL_OID.test(oid)) {
@@ -106,99 +94,78 @@ export function checkPushOids(job: Pick<Job, 'prepared_commit' | 'handover'>, ta
   }
 }
 
-// What readyStep uses of MrPart's ports and peers.
 export interface ReadyPorts {
   store: JobStorePort;
   sessions: Pick<LivePort, 'live'>;
   settings: Pick<SettingsPort, 'config' | 'resolve'>;
   lastFiles(job: Job): Promise<FileChange[] | undefined>;
   handOver(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }>;
-  // The workflow's gates (workflow-dispatch-steps.ts): the commit's and the hand-over's.
   steps?: Pick<WorkflowSteps, 'gate'>;
 }
 
-// The branch holds the one commit on top of the target. With hand-over on (the workspace's
-// handoff in workspaces.json, else SF_HANDOFF) the factory hands it over to the workspace's
-// checkout at once (handed_over); a refusal leaves it in ready_for_human_review with the reason
-// (handoff_skipped), and so do hand-over off, naming the setting or the job's frozen workflow (stepOff), and a change to a file the
-// user's IDE or tools run (handoff_sensitive, by the job's sensitive paths too: reviewRules), which a
-// person hands over; for a part on a part, counted from the protected base, so the parts below count too. The worktree stays.
-// A quick fix's record goes here, either way; one from handed_over hands over again whatever those settings and the workflow say: the user had this change in the checkout, and the fix added no sensitive path.
-// A branch the automatic landing recovers (landing_recovery) is never handed over: it is ready again,
-// with a fresh readiness, for the landing's next pass (handoff_skipped landing_recovery).
 export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, workspace: Workspace, mrText: string): Promise<void> {
-  // core: the job store port Core implements (the call form the transitions test finds).
+  // Keep the core.transition call form so the transitions test can find it.
   const { store: core, settings } = ports;
   const tip = (await runGit(cwd, ['rev-parse', '--verify', `refs/heads/${job.branch}`])).stdout.toString('utf8').trim();
   const content = mrMessage(mrText);
   await endSession(ports.sessions.live, `${job.workspace}/${job.ticket}`);
-  const unproved = await deliveryRefusal(core.jobs, { ...job, prepared_commit: tip }, tip, cwd, true); // the commit's attempt completes at its gate, below
+  // Check proof before the Commit gate, while its attempt is still active.
+  const unproved = await deliveryRefusal(core.jobs, { ...job, prepared_commit: tip }, tip, cwd, true);
   if (unproved !== undefined) {
-    const { job: left } = (await ports.steps?.gate(job, 'commit', { status: 'fail' })) ?? { job }; // the delivery's stop: nothing prepared
-    // from: preparing_mr (mrIdle, the move)
+    const { job: left } = (await ports.steps?.gate(job, 'commit', { status: 'fail' })) ?? { job };
     await core.transition(left, 'needs_human', 'ready', { code: unproved.code, message: unproved.message });
     return;
   }
   const lines = [content.title, notificationLine((await ports.lastFiles(job)) ?? [])];
   let ready: Job = { ...withoutQuickFix(job), base_commit: job.target_commit, prepared_commit: tip };
-  // The registry as it is now (its handoff may have changed while the job ran); when it cannot be
-  // read, the setting from the job's start (the hand-over then answers the checkout's problem).
+  // Read the workspace's current handoff setting. If the registry is unreadable, use the saved one.
   const own = (await settings.resolve(job.workspace).catch(() => workspace)).handoff;
   const off = await stepOff(ports, job, 'handover');
   const sensitive = async (): Promise<Job['handoff_skipped']> => {
     const { sensitivePaths } = await reviewRules(ports, job);
+    // Check parts against the protected base so sensitive paths from lower parts count too.
     return sitsOnPart(job) ? partHandoffSensitive(cwd, targetBranch(job), tip, sensitivePaths) : handoffSensitive(cwd, job.target_commit!, tip, sensitivePaths);
   };
-  // A branch the automatic landing recovers is ready for its next landing, fresh, never handed over
-  // (src/execution/auto-land-recovery.ts): its push goes on top of what was pushed.
+  // Keep landing recovery ready for the next push. Otherwise a quick fix from handed_over
+  // bypasses the hand-over settings because the user already had the change in the checkout.
   const skip = job.landing_recovery !== undefined ? { code: 'landing_recovery', message: 'The automatic landing pushes the recovered branch; it is not handed over.' }
     : job.quick_fix?.from === 'handed_over' ? undefined
     : handoffOffNotice(own, settings.config.handoff, job.ticket) ?? (off ? handoffOffByWorkflow(job.ticket) : undefined) ?? await sensitive();
-  // A workflow job's gate: the commit settled, the hand-over begun when due (its attempt recorded by it).
   const committed = await ports.steps?.gate(job, 'commit', { status: 'pass' }, { handoverDue: skip === undefined, expect: ['handover'] });
   if (committed?.go === false) return;
   if (skip !== undefined) {
     ready = { ...ready, handoff_skipped: skip };
   } else {
     const outcome = await ports.handOver(ready, workspace, content, committed?.attempt);
-    // The hand-over's outcome: a pass ends the flow; a refusal or a failure goes the classic way. The
-    // classic outcome stands whatever the gate answers (ADR 0006's delivery exception): the classic state
-    // change below publishes it on the job as the hand-over left it. A guarded builtin's refusal
-    // (builtinRefusalStop) settles no gate: it stops the job at its own stop, below. Nor does a quick fix
-    // handed over again where the workflow has the step off: its run ended at the commit.
+    // Publish the hand-over outcome even when the gate returns a different outcome.
+    // A guarded refusal stops the job without settling the gate.
+    // A quick fix can hand over with the step disabled. In that case the workflow ended at Commit.
     await (off || (!outcome.ok && builtinRefusalStop(outcome.error)) ? undefined : ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status }));
     if (outcome.ok) {
-      // from: preparing_mr (mrIdle; handOver writes the job in the same state)
       await core.transition(outcome.job, 'handed_over', 'ready', undefined, lines);
       console.log(`${job.workspace}/${job.ticket}: branch ${job.branch} ready (${content.title}), in the checkout`);
       return;
     }
     if (outcome.error.code === 'handover_interrupted' || outcome.error.code === DESIGN_PROOF_REQUIRED || builtinRefusalStop(outcome.error)) {
-      // from: preparing_mr (mrIdle; handOver writes the job in the same state)
       await core.transition(outcome.job, 'needs_human', 'ready', outcome.error);
       return;
     }
     ready = { ...outcome.job, handoff_skipped: outcome.error };
   }
-  // from: preparing_mr (mrIdle; handOver writes the job in the same state)
   await core.transition(ready, 'ready_for_human_review', 'ready', undefined, lines);
   console.log(`${job.workspace}/${job.ticket}: branch ${job.branch} ready (${content.title})`);
 }
 
-// The unified result step each action handler's classic step publishes.
 export const RESULT_STEP: Readonly<Record<string, BoundResultRef['step']>> = {
   implement: 'implementer', fix: 'implementer', claude_review: 'claude_review', codex_gate: 'codex_gate', simplify: 'simplify',
   tests: 'tests', e2e: 'e2e', dashboard_screenshots: 'dashboard_screenshots', mr_text: 'mr_text', last_review: 'last_review', design_review: 'design_review', commit: 'commit', handover: 'handover', visual: 'visual',
   skill: 'skill',
 };
 
-// The delivery builtins that go the classic way (ADR 0006): commit, hand-over, push.
 const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover', 'push'];
 
-// Whether a node is a delivery step: its action's handler is one of the delivery builtins.
 export const isDeliveryStep = (workflow: EffectiveWorkflow, stepId: string): boolean => DELIVERY_HANDLERS.includes(stepHandler(workflow, stepId) ?? '');
 
-// The providers a step's attempt reports usage for: its agent executor's handler.
 export function usageKeysOf(workflow: EffectiveWorkflow, stepId: string): ('claude' | 'codex')[] {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
   const executors = workflow.bindings.executors ?? {};
@@ -207,21 +174,16 @@ export function usageKeysOf(workflow: EffectiveWorkflow, stepId: string): ('clau
   return executor.kind === 'agent' && (executor.handler === 'claude' || executor.handler === 'codex') ? [executor.handler] : [];
 }
 
-// A step's action handler (undefined for a group or an unknown node).
 export function stepHandler(workflow: EffectiveWorkflow, stepId: string): string | undefined {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
   const actions = workflow.bindings.actions ?? {};
   return node === undefined || isGroup(node) || !Object.hasOwn(actions, node.action) ? undefined : actions[node.action]!.handler;
 }
 
-// A check's classic record of the job's iteration (undefined when it cannot be read).
 const checkRecord = (jobs: Pick<JobStore, 'readTests'>, job: Job, step: Check): Promise<TestsRecord | undefined> => jobs.readTests(job.workspace, job.ticket, job.iteration, step).catch(() => undefined);
 
-// The check an Accept of a stop credits, by the stop's code: its handler (the step's action).
 const ACCEPT_CHECKS: Readonly<Record<string, Check>> = { tests_failed: 'tests', e2e_failed: 'e2e' };
 
-// The current preparation attempt's completed child of a check (the cursor's join), with its bound
-// result read back and verified; undefined when there is none.
 async function checkChild(jobDir: string, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, check: Check): Promise<{ record: AttemptRecord; result: ReviewResult | DeliveryResult } | undefined> {
   const attempt = checkpoint.position.attempt;
   const join = attempt === null ? undefined : checkpoint.joins?.[attempt];
@@ -234,14 +196,8 @@ async function checkChild(jobDir: string, checkpoint: WorkflowCheckpointV1, work
   return result === undefined ? undefined : { record, result };
 }
 
-// A declared Accept authorized: only over the check the stop names (tests_failed: the tests child,
-// e2e_failed: the e2e child) of the current preparation attempt (the cursor's join), completed, its
-// bound result read back and verified, of that same check (its step), a proved failure (a fail whose
-// command_proof's outcome is failed, never an unavailable run's needs_human) of the job's iteration
-// on the delivered tree: the tree the factory would commit now (worktreeProofTree, under the
-// workspace's Git lock) is the one the command saw, or, for a run on the merge, the iteration's
-// commit_tree on the job's base that merge was built from. Anything else refuses (invalid_state)
-// before anything is written. code: the stop answered (the job's own by default).
+// Accept requires a proved failure of the named check on the tree that would be committed.
+// For a check run on a merge, verify the recorded merge and the iteration tree it was built from.
 export async function authorizedAccept(ports: { store: Pick<JobStorePort, 'jobs'>; locks: Pick<LockPort, 'gitLocked'> }, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, code = job.error?.code): Promise<AcceptRecord> {
   const refused = new FactoryError('invalid_state', 'An Accept counts only over a proved failure of the current step; run it again with sf retry.');
   const check = code === undefined || !Object.hasOwn(ACCEPT_CHECKS, code) ? undefined : ACCEPT_CHECKS[code];
@@ -249,7 +205,7 @@ export async function authorizedAccept(ports: { store: Pick<JobStorePort, 'jobs'
   const { jobs } = ports.store;
   const found = await checkChild(jobs.dir(job.workspace, job.ticket), checkpoint, workflow, check);
   const verified = found?.result;
-  // The bound result itself is the stop's check (a tests child bound to an e2e result credits nothing).
+  // Check the bound result's step as well as the child handler. Either can name a different check.
   if (found === undefined || verified === undefined || verified.step !== check || verified.status !== 'fail' || verified.iteration !== job.iteration) {
     throw refused;
   }
@@ -260,7 +216,6 @@ export async function authorizedAccept(ports: { store: Pick<JobStorePort, 'jobs'
   const delivered = await worktreeProofTree(ports.locks, job, undefined);
   if (delivered === undefined) throw refused;
   if (proof.tree !== delivered) {
-    // A run on the merge saw the merge's tree: built from the iteration's commit_tree on the job's base.
     const [tests, meta] = await Promise.all([checkRecord(jobs, job, check), jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined)]);
     const merged = tests?.merged_into;
     if (merged === undefined || tests!.tree !== proof.tree || merged.base !== job.base_commit || meta?.base_commit !== job.base_commit || meta.commit_tree !== delivered) {
@@ -270,13 +225,8 @@ export async function authorizedAccept(ports: { store: Pick<JobStorePort, 'jobs'
   return { at: now(), code: code!, targetAttempt: found.record.adapterAttempt! };
 }
 
-// A Retry over a check that could not run, verified: the stop's check (tests_unavailable: the tests
-// child, e2e_unavailable: the e2e child) of the current preparation attempt, completed, its bound
-// result read back of that check and the job's iteration, at needs_human with the command_proof's
-// outcome unavailable, or the iteration's record an Accept over an unavailable run
-// (readCommandCheck's accepted_unavailable). An e2e_unavailable stop of a failed run's comparison
-// with the job's frozen target is verified on the originating e2e attempt instead (comparisonStop):
-// the child's, or a standalone e2e step's own. Refused (invalid_state) otherwise, before anything is written.
+// For a check that could not run, its bound result must be needs_human even after Accept.
+// For an inconclusive E2E comparison, check the originating attempt, including standalone E2E.
 export async function verifiedUnavailable(jobs: Pick<JobStore, 'readTests' | 'dir'>, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, code: string): Promise<void> {
   if (code === 'e2e_unavailable' && (await comparisonStop(jobs.dir(job.workspace, job.ticket), job, checkpoint, workflow))) {
     return;
@@ -292,28 +242,21 @@ export async function verifiedUnavailable(jobs: Pick<JobStore, 'readTests' | 'di
   }
 }
 
-// The stops a stock command edge reads as facts (the classic stop codes, each true only for the job's
-// own stop), and the check each check fact needs planned in the preparation attempt.
 export const STOP_FACTS = ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated', 'mr_conflict'] as const;
 const CHECK_FACTS: Readonly<Record<string, Check>> = { tests_failed: 'tests', e2e_failed: 'e2e', tests_unavailable: 'tests', e2e_unavailable: 'e2e' };
-// The ownership facts, by the handler of the Implementer step whose bound attempt is the newest; the quality floor's Retry (WorkflowRecovery.command).
 export { floorRetry, floorRetryAsked, OWNERSHIP_FACTS, STOCK_EDGES };
 
-// Whether the workflow routes a command at the checkpoint's position by an edge it declares, as
-// WorkflowRecovery.command evaluates it (the original stop's facts), with nothing written: a miss is its
-// fallback, which the dispatch refuses for the arbiter's classic-route answer, checked before that answer is consumed.
-// from: the result the command's edges are matched on in place of the position's (comparisonRetryFrom).
+// Check the route before consuming an answer, without writing anything.
+// When given, from replaces the result at the current position for edge matching.
 export function commandRouted(snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, checkpoint: WorkflowCheckpointV1, kind: CommandKind, stopCode: string, context: WorkflowContext, from?: WorkflowResult): boolean {
   const facts = snapshot.template_id === 'classic' ? commandFacts(checkpoint, snapshot.workflow, stopCode) : {};
   return (snapshot.workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind))
     && evaluateCommand(snapshot.workflow, positionOf(checkpoint), kind, { ...context, facts: { ...context.facts, ...facts } }, from).kind === 'decision';
 }
 
-// The result a Retry or a Say at an inconclusive E2E comparison's stop is matched on (evaluateCommand's
-// from), for WorkflowRecovery.command and the arbiter's route admission alike: the position's own failed
-// result projected as needs_human (the e2e check that could not run), when the stop is e2e_unavailable
-// and comparisonStop verifies it on the originating e2e attempt; undefined otherwise (the edges match
-// the position's result as it is). An Accept is never projected: its authority is the failed result.
+// At e2e_unavailable, Retry and Say match the current failure as needs_human only when the
+// originating E2E attempt proves a failed run with an inconclusive or unverified comparison.
+// Undefined leaves the original result in use, including for Accept.
 export async function comparisonRetryFrom(jobDir: string, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, kind: CommandKind, stopCode: string | undefined): Promise<WorkflowResult | undefined> {
   const position = checkpoint.position;
   const atPosition = position.attempt === null ? undefined : checkpoint.results[position.stepId];
@@ -323,22 +266,19 @@ export async function comparisonRetryFrom(jobDir: string, job: Job, checkpoint: 
   return (await comparisonStop(jobDir, job, checkpoint, workflow)) ? { ...atPosition, status: 'needs_human', findings: [] } : undefined;
 }
 
-// The stock edge a decision takes: its rule's edge, in a run frozen from the classic template, exactly one
-// of STOCK_EDGES (src/workflow-graph.ts's isStockTransition); undefined for any other (a custom workflow's declared command).
+// Use stock command handling only for a run frozen from classic.yaml and an exact edge match.
 export function stockEdge(snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, decision: WorkflowDecision): Transition | undefined {
   const rule = decision.kind === 'advance' || decision.kind === 'back' || decision.kind === 'retry' ? decision.rule : undefined;
   const edge = rule?.kind === 'edge' ? snapshot.workflow.transitions?.[rule.edgeIndex] : undefined;
   return edge !== undefined && isStockTransition(snapshot.template_id, edge) ? edge : undefined;
 }
 
-// The stop a command answers, as the job was published: its classic code (canonicalStop, a held
-// decision request's own stop_code; the quality floor's own code, which has no row) and message; undefined off needs_human.
+// A decision hold supplies the saved stop code but keeps the job's published message.
 export function originalStop(job: Job, checkpoint: WorkflowCheckpointV1): { code: string; message: string } | undefined {
   if (job.state !== 'needs_human' || job.error === undefined) {
     return undefined;
   }
   if (job.error.code === 'decision_requested') {
-    // The request the job holds for: the unanswered one, else one consumed whose continuation has not run.
     const open = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued);
     const held = pendingRequests(checkpoint.decision_requests)[0] ?? open.find((entry) => entry.consumed !== null);
     return held === undefined ? undefined : { code: held.request.stop_code, message: job.error.message };
@@ -346,11 +286,8 @@ export function originalStop(job: Job, checkpoint: WorkflowCheckpointV1): { code
   return { code: job.error.code === FLOOR_UNMET ? FLOOR_UNMET : canonicalStop(job.error.code, job.error.message, new Date()), message: job.error.message };
 }
 
-// The facts a command is evaluated with (src/workflow-evaluator.ts's evaluateCommand), from the
-// original stop (STOP_FACTS: only the job's own true; a check's only when its check is configured,
-// the gate's <check>_configured fact, and planned in the cursor's preparation attempt: an unconfigured
-// check keeps its classic handler), the bound Implementer attempt (OWNERSHIP_FACTS: the newest of
-// implement's and fix's, mutually exclusive) and fix_due, true, so a Fix destination is eligible.
+// Require a check to be configured and planned in this attempt before using it as a stop fact.
+// Set fix_due so a command can reach Fix. The latest bound Implementer attempt owns the change.
 export function commandFacts(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, code: string | undefined): Record<string, boolean> {
   const attempt = checkpoint.position.attempt;
   const planned = attempt === null ? [] : checkpoint.joins?.[attempt]?.plan.childIds ?? [];
@@ -369,16 +306,13 @@ export function commandFacts(checkpoint: WorkflowCheckpointV1, workflow: Effecti
   return facts;
 }
 
-// The action a stock edge's continuation carries out, by its command and the edge (a Skip is the simplification's Accept).
 export function continuationAction(kind: CommandKind, edge: Transition): ContinuationAction {
   return kind === 'accept' && edge.from.node === 'simplify' ? 'skip' : kind as ContinuationAction;
 }
 
-// The iteration's latest review-round capture (execution/review-round.ts's review-round-<id>.json:
-// ReviewRoundInputV1) of this run, read through no link, with its job-relative path and SHA-256, and
-// the reviewer results it cites read back verified (readReviewerResult: the step, iteration, attempt
-// and status it names); complete: every eligible reviewer's result among them (else a publication is
-// missing). undefined without one, or when a cited result does not read back. only: that capture file alone.
+// Read the newest review-round-<id>.json for this run and iteration. Skip symlinked capture files.
+// A bad citation fails the read. An eligible reviewer with no citation makes complete false.
+// Pass only to restrict the read to the named file.
 export async function latestRound(jobs: JobStore, job: Job, only?: string): Promise<{ round: ReviewRoundInputV1; path: string; sha256: string; cited: Record<string, ReviewResult>; citedPaths: Record<string, string>; complete: boolean } | undefined> {
   const dir = jobs.iterationDir(job.workspace, job.ticket, job.iteration);
   const names = (await readdir(dir).catch(() => [] as string[])).filter((name) => /^review-round-\d{8}T\d{9}Z-[0-9a-f]{8}\.json$/.test(name) && (only === undefined || name === only)).sort().reverse();
@@ -387,7 +321,7 @@ export async function latestRound(jobs: JobStore, job: Job, only?: string): Prom
     let round: ReviewRoundInputV1 | undefined;
     try {
       round = bytes === undefined ? undefined : JSON.parse(bytes.toString('utf8')) as ReviewRoundInputV1;
-    } catch { // a capture that is not JSON proves nothing
+    } catch { // Skip a capture that is not JSON.
       round = undefined;
     }
     if (round?.schema_version !== 1 || round.job_created_at !== job.created_at || round.iteration !== job.iteration || typeof round.children !== 'object') {
@@ -414,10 +348,9 @@ export async function latestRound(jobs: JobStore, job: Job, only?: string): Prom
   return undefined;
 }
 
-// A gate_budget stop after a review (classifyNative's): the snapshot's frozen gate_token_budget
-// (tokens_per_block per started changed_lines_per_block of the captured changed lines, one block at
-// least), the round's gate tokens that reached it, and the complete capture with each fresh reviewer
-// result it cites, verified. Undefined otherwise (no frozen budget, an important job, a prelaunch hold).
+// Set the token limit per block of changed lines. Round up and count at least one block.
+// Prelaunch holds lack a fresh result. Important jobs are exempt from the gate budget.
+// The capture's hash comes first so the caller can match it against the policy check.
 export async function postReviewBudget(jobs: JobStore, job: Job, frozen: { tokens_per_block: number; changed_lines_per_block: number } | undefined): Promise<{ limit: number; used: number; extra: Array<{ path: string; sha256: string }> } | undefined> {
   const captured = frozen === undefined ? undefined : await latestRound(jobs, job);
   const steps = captured?.round.classic.code !== 'gate_budget' || !captured.complete ? [] : Object.entries(captured.round.children).filter(([step, child]) => child.origin === 'fresh' && captured.citedPaths[step] !== undefined).map(([step]) => step);
@@ -429,11 +362,8 @@ export async function postReviewBudget(jobs: JobStore, job: Job, frozen: { token
   };
 }
 
-// The review join's inputs from the round the classic execution captured (reviewParallelInput over
-// latestRound's capture and the results it cites): by reviewer step, its result for the join and the
-// binding of the capture's attempt (capture IDs mapped to the checkpoint's child attempts by step).
-// Disabled, skipped and budget-held reviewers need no sidecar; undefined when the capture withholds the
-// inputs (a gap, a budget hold) or there is none.
+// Undefined means the capture cannot supply join inputs, including a proof gap or a budget hold.
+// Disabled and skipped reviewers need no result file.
 export async function roundJoin(jobs: JobStore, job: Job): Promise<{ results: Map<string, { result: WorkflowResult; bind: { adapterAttempt: string; resultRef: BoundResultRef } }> } | undefined> {
   const captured = await latestRound(jobs, job);
   const input = captured === undefined ? undefined : reviewParallelInput(captured.round, captured.cited);
@@ -453,15 +383,8 @@ export async function roundJoin(jobs: JobStore, job: Job): Promise<{ results: Ma
   return { results };
 }
 
-// The simplification's verified offer settled before it is published (ReviewsPart.#offerSimplify), on
-// a workflow job whose cursor stands at Clean, begun by the review round's gate: Clean completed (a
-// pass, the simplification due), the decision to the simplify step staged, applied and its attempt
-// begun, then that attempt bound to the offer's published result (SimplifyRecord.result_attempt,
-// read back verified) and completed at needs_human; the stock edges at simplify (Skip, Simplify, Say)
-// take it. Each completion after its after hooks (completeHooked); a hook that stopped the run (its
-// durable stop, its sandbox's hold, or a run that moved on while the lock was given up) is published
-// here (publishHalted) and true returned: the offer is not. Nothing
-// without a published result, or with the cursor elsewhere. Only under the operation lock, in the runner.
+// Call under the operation lock before publishing the offer. An active Simplify attempt may resume.
+// True suppresses the offer after a hook or budget stop, or if the job moved on during a hook.
 export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: { id: string; path: string } | undefined): Promise<boolean> {
   if (ref === undefined) {
     return false;
@@ -489,7 +412,7 @@ export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: {
     current = await store.applyDecision(`result:${clean}`);
     const begun = await admittedOrStopped(ports, job, () => store.beginAttempt(positionOf(current!), new Date().toISOString(), usageKeysOf(workflow, decision.to!)));
     if (begun === undefined) {
-      return true; // refused by the final admission: its budget stop published instead of the offer
+      return true;
     }
     current = begun;
   }
@@ -504,7 +427,7 @@ export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: {
     return false;
   }
   await store.bindResult(attempt, { adapterAttempt: ref.id, resultRef });
-  // The pass's measured Claude cost settles the attempt once (null: unknown, its total incomplete).
+  // Null means the cost is unknown and makes the usage total incomplete.
   const usage = { claude: 'metrics' in bound ? bound.metrics.cost_usd : null };
   const done = await completeHooked(ports, job, store, attempt, { stepId: current.position.stepId, attempt, status: 'needs_human', findings: [] }, true, (hooked) => store.completeAttempt(hooked.result, usage, completion(hooked)));
   return done.kind !== 'done' || done.failed ? publishHalted(ports, job, done) : false;

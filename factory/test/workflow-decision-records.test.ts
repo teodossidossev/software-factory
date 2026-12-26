@@ -391,7 +391,7 @@ async function batchJob(evidence = false): Promise<{ dir: string; store: Workflo
   return { dir, store, first, second, batch: batchOf(checkpoint, [first, second]) };
 }
 
-// The view of the job's batches; job: its record, by default a run on the workflow engine.
+// The view of the job’s batches. The default record has engine: workflow.
 type BatchJobRecord = Pick<Job, 'workspace' | 'ticket' | 'created_at' | 'engine' | 'workflow_superseded'>;
 const confirmation = (dir: string, job: BatchJobRecord = { ...JOB, engine: 'workflow' }): Promise<WorkflowConfirmationView | null> =>
   readWorkflowConfirmation({ dir: () => dir, root: join(root, 'jobs'), readLedger: async () => [] }, { ...job, worktree: null } as Job);
@@ -424,7 +424,7 @@ test('decision batches: a legacy checkpoint holds none and loads; a batch freeze
 });
 
 test('an old run\'s batches, of each kind: an automatic one without an answer reads stale, one by hand and one with a receipt read as before; a pin in the checkpoint alone changes no reading', async () => {
-  // The disposition of the batch on the workflow engine and on an old run.
+  // Compare batch disposition for a workflow record and an old run.
   for (const [open, disposition] of [['pending', 'stale'], ['manual', 'manual'], ['no', 'no']] as const) {
     const { dir, store, batch } = await batchJob();
     const fields = { ...batch, manual: disposition === 'manual' };

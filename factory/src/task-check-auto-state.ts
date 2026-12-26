@@ -1,14 +1,6 @@
-// The saved automatic Task checks of sf serve (src/task-check-auto.ts), so a restart loses neither a
-// check scheduled because a Task file changed nor the attempt of one that a stop cut off:
-// <state>/auto-checks/<workspace>/<ticket>.json, one record per ticket, each written whole
-// (writeFileAtomic) over the one before. scheduled: a check of the Task text task_sha256 (taskSha256)
-// is due at due_at; running: an attempt of that text started at due_at and has stored no verdict yet.
-// interrupted: the attempts of that text a stop of the service cut off before this record. The
-// writes and removals of a ticket's record run in the order they were asked for; each write takes a
-// lease, and a step that names an older lease (its check was replaced) changes nothing. Once closed
-// (sf serve stops), nothing more is written or removed. Nothing is read, written or removed through a
-// link: the folder and each workspace folder in it must be real folders. Versions of the factory that
-// do not know the folder ignore it.
+// Persist one automatic check per ticket in <state>/auto-checks/<workspace>/<ticket>.json.
+// Serialize writes per ticket. Leases keep a finishing attempt from deleting its replacement.
+// Reject symlinks for the records folder and for each workspace subfolder.
 import type { Dirent } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -20,7 +12,6 @@ import { type CheckStore, currentCheckSha256, taskSha256 } from './task-check.js
 import { checkNeed, isDraft, readTask, TICKET_PATTERN } from './task-file.js';
 
 export const AUTO_CHECKS_DIR = 'auto-checks';
-// The attempts of one text a stop may cut off; at this count its check is left to the coordinator.
 export const MAX_INTERRUPTIONS = 2;
 
 const RECORD = z.strictObject({
@@ -28,8 +19,8 @@ const RECORD = z.strictObject({
   ticket: z.string().regex(TICKET_PATTERN),
   phase: z.enum(['scheduled', 'running']),
   task_sha256: z.string().regex(/^[0-9a-f]{64}$/),
-  due_at: z.iso.datetime(),
-  interrupted: z.number().int().min(0).max(MAX_INTERRUPTIONS - 1),
+  due_at: z.iso.datetime(), // The due time or the running attempt's start.
+  interrupted: z.number().int().min(0).max(MAX_INTERRUPTIONS - 1), // Earlier attempts cut short.
 });
 
 export type AutoRecord = z.infer<typeof RECORD>;
@@ -37,25 +28,18 @@ export type AutoRecord = z.infer<typeof RECORD>;
 export interface RecoverOptions {
   resolve: (name: string) => Promise<Workspace>;
   store: Pick<CheckStore, 'read'>;
-  // Whether an automatic check of the ticket may start now: its workspace's automatic checks are on
-  // and no job uses its Task file.
   allowed: (workspace: string, ticket: string) => Promise<boolean>;
-  // The tickets of the run queue (none without one).
   queued: () => Promise<Array<{ workspace: string; ticket: string }>>;
   now: number;
 }
 
-// A saved check recover found: due at dueAt (ms), armed while its record is still lease's.
 export interface Recovered {
   workspace: string;
   ticket: string;
-  dueAt: number;
+  dueAt: number; // Epoch milliseconds.
   lease: number;
 }
 
-// A ticket whose check is saved: the lease of its record, the Task text that record names (none
-// before the first write settled), the attempts of it a stop cut off, and whether recover armed it
-// (then only that text runs).
 interface Slot {
   lease: number;
   sha256: string | undefined;
@@ -69,14 +53,12 @@ const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).co
 export class AutoCheckState {
   readonly root: string;
   #serial = 0;
-  // The tickets whose check is saved, by "<ws>/<ticket>".
   readonly #slots = new Map<string, Slot>();
   readonly #chains = new Map<string, Promise<unknown>>();
-  // Until recover has run (from the start of sf serve on, before any request can come): the tickets a save
-  // or a drop took meanwhile; recover leaves their records to them.
+  // Leave newer schedules and cancellations alone if they arrive before recovery finishes.
   #taken: Set<string> | undefined = new Set();
   #closed = false;
-  // Every write and removal asked for so far, settled together (AutoChecks.idle, close).
+  // Settles when the writes and removals requested so far finish.
   settled: Promise<void> = Promise.resolve();
 
   constructor(stateDir: string) {
@@ -87,23 +69,18 @@ export class AutoCheckState {
     return join(this.root, workspace, `${ticket}.json`);
   }
 
-  // The lease of the ticket's saved check, undefined when it has none.
   lease(workspace: string, ticket: string): number | undefined {
     return this.#slots.get(`${workspace}/${ticket}`)?.lease;
   }
 
-  // The Task text a recovered check of the ticket runs, or undefined for any other check.
+  // Only recovered checks are pinned to the saved Task hash.
   expected(workspace: string, ticket: string): string | undefined {
     const slot = this.#slots.get(`${workspace}/${ticket}`);
     return slot?.recovered === true ? slot.sha256 : undefined;
   }
 
-  // Saves the ticket's check as scheduled, due at dueAt (ms), on the text read() gives once the
-  // ticket's earlier steps are done, with the interrupted attempts counted for the same text: by the
-  // ticket's check before it, or, for a ticket with none (recover has not reached it, or kept it), by
-  // its saved record, a running one counting its attempt as interrupted. Settles true once written,
-  // false when not (a warning in the service log; at MAX_INTERRUPTIONS the record goes and a log line
-  // says the check runs in this service alone).
+  // Carry interruptions over only for the same Task text. Without a slot, read the
+  // saved record and count a running attempt as interrupted.
   schedule(workspace: string, ticket: string, dueAt: number, read: () => Promise<string>): Promise<boolean> {
     const key = `${workspace}/${ticket}`;
     if (this.#closed) return Promise.resolve(false);
@@ -120,11 +97,8 @@ export class AutoCheckState {
     });
   }
 
-  // The ticket's saved check of the text sha256 starts at now (ms): its schedule gives way to the
-  // record of its running attempt. Settles, once written, with the lease the end of the attempt names;
-  // undefined when nothing is saved. When the write fails, the record is removed (a restart then runs
-  // it no more); when that fails too and the record left names this text (a restart would run it again
-  // without counting this attempt), the start is refused (auto_check_unsaved, logged).
+  // Return the lease for cleanup after the attempt. Refuse the start if saving and removing
+  // fail and the saved record names this text. A restart could repeat the uncounted attempt.
   async started(workspace: string, ticket: string, sha256: string, now: number): Promise<number | undefined> {
     const key = `${workspace}/${ticket}`;
     const before = this.#slots.get(key);
@@ -134,7 +108,6 @@ export class AutoCheckState {
     if (await this.#write(workspace, ticket, slot, async () => ({ workspace, ticket, phase: 'running', task_sha256: sha256, due_at: new Date(now).toISOString(), interrupted: sha256 === before.sha256 ? before.interrupted : 0 }))) {
       return slot.lease;
     }
-    // A newer check of the ticket took it meanwhile: its own record stays.
     if (this.#closed || this.#slots.get(key) !== slot) return undefined;
     this.#slots.delete(key);
     if (!(await this.#remove(workspace, ticket)) && (await this.#saved(workspace, ticket))?.task_sha256 === sha256) {
@@ -144,8 +117,7 @@ export class AutoCheckState {
     return undefined;
   }
 
-  // Removes the ticket's record once its earlier steps are done; with lease, only while the record
-  // is still that lease's. Without one until recover has run, also a record recover has not reached.
+  // Without a lease, this can remove a record that recovery has yet to reach.
   drop(workspace: string, ticket: string, lease?: number): void {
     const key = `${workspace}/${ticket}`;
     const slot = this.#slots.get(key);
@@ -157,23 +129,15 @@ export class AutoCheckState {
     }
   }
 
-  // sf serve stops: nothing more is written or removed; settles once what was asked for is done.
+  // Close waits for queued writes and removals.
   close(): Promise<void> {
     this.#closed = true;
     return this.settled;
   }
 
-  // The saved checks to arm again at startup. A record is armed when its Task file is there with the
-  // text it names, is no skeleton, needs a check, may be checked automatically now (allowed) and has
-  // no check record of its current version (CheckStore.read by the check sha256, which folds its
-  // images and builds_on chain in): a scheduled one due at its due_at or now, whichever is later; a
-  // running one (an attempt a stop cut off) now, unless that made MAX_INTERRUPTIONS: then it is left
-  // to the coordinator, with a line in the service log for a ticket outside the run queue (the
-  // queue's pass asks for a queued one's check again). Every other record is removed; an unreadable
-  // or invalid one with a line in the log, and so is every entry of the folder that is no workspace
-  // folder (a link is never followed). A record whose Task cannot be looked at for another reason, or
-  // in a folder that cannot be read or is a link, stays for the next start; one of a ticket a save or
-  // a drop took since the service started is left to it.
+  // A saved running attempt counts as interrupted. Retry eligible attempts at once below the limit.
+  // At the limit, drop the record. The queue can request a fresh check for queued tickets.
+  // Leave records in unreadable folders and records whose eligibility check throws.
   async recover(options: RecoverOptions): Promise<Recovered[]> {
     const found: Recovered[] = [];
     this.#taken ??= new Set();
@@ -186,7 +150,7 @@ export class AutoCheckState {
           continue;
         }
         for (const file of await this.#entries(join(this.root, workspace), `folder of ${workspace}`)) {
-          // A temp file of a write a stop cut off, or any other name, is no record.
+          // Ignore temporary files left by interrupted atomic writes.
           const ticket = /^(.+)\.json$/.exec(file.name)?.[1];
           if (ticket === undefined || !TICKET_PATTERN.test(ticket)) continue;
           const key = `${workspace}/${ticket}`;
@@ -234,8 +198,6 @@ export class AutoCheckState {
     return found;
   }
 
-  // The entries of a folder, links not followed; none when it is not there, is no real folder (a link)
-  // or cannot be read (what, in the log line).
   async #entries(dir: string, what: string): Promise<Dirent[]> {
     try {
       if (!(await lstat(dir)).isDirectory()) throw new Error('it is no folder; a link is not followed');
@@ -246,9 +208,6 @@ export class AutoCheckState {
     }
   }
 
-  // Whether the record's Task file is there with the text it names, is no skeleton, needs a check,
-  // may be checked automatically now and has no check record of its current version; false for a
-  // workspace or Task file gone.
   async #eligible(record: AutoRecord, options: RecoverOptions): Promise<boolean> {
     let workspace: Workspace;
     let task: string;
@@ -261,12 +220,11 @@ export class AutoCheckState {
     }
     if (taskSha256(task) !== record.task_sha256 || isDraft(task) || !checkNeed(task, record.workspace).needed) return false;
     if (!(await options.allowed(record.workspace, record.ticket))) return false;
+    // An existing verdict must also match the referenced images and builds_on chain.
     return (await options.store.read(record.workspace, record.ticket, await currentCheckSha256(workspace, record.ticket, task))) === undefined;
   }
 
-  // Writes the record make() gives for slot, after the ticket's earlier steps; the slot learns the
-  // text it names and its count. Settles true once written, false when not (a warning in the service
-  // log). A text whose attempts a stop cut off MAX_INTERRUPTIONS times is not saved: its record goes.
+  // At the interruption limit, remove the record so the check can run only in this service.
   #write(workspace: string, ticket: string, slot: Slot, make: () => Promise<AutoRecord>): Promise<boolean> {
     const key = `${workspace}/${ticket}`;
     return this.#queue(key, async () => {
@@ -288,8 +246,6 @@ export class AutoCheckState {
     });
   }
 
-  // Removes the ticket's record after its earlier steps. Settles true once it is gone (or was not
-  // there), false when not (a warning in the service log).
   #remove(workspace: string, ticket: string): Promise<boolean> {
     const key = `${workspace}/${ticket}`;
     return this.#queue(key, () => this.#unlink(workspace, ticket)).then(() => true, (error: unknown) => {
@@ -298,26 +254,21 @@ export class AutoCheckState {
     });
   }
 
-  // A record file that is a link goes itself (rm never follows it), never what it points to.
+  // rm unlinks a record symlink itself.
   async #unlink(workspace: string, ticket: string): Promise<void> {
     if (await this.#folder(workspace, false)) await rm(this.path(workspace, ticket), { force: true });
   }
 
-  // The ticket's saved record, read in a real folder from a regular file; undefined when there is none
-  // or it is no valid one.
   async #saved(workspace: string, ticket: string): Promise<AutoRecord | undefined> {
     try {
       if (!(await this.#folder(workspace, false)) || !(await lstat(this.path(workspace, ticket))).isFile()) return undefined;
       const record = RECORD.parse(JSON.parse(await readFile(this.path(workspace, ticket), 'utf8')));
       return record.workspace === workspace && record.ticket === ticket ? record : undefined;
-    } catch { // no usable record: nothing counted carries over, and recover logs and drops an invalid one
+    } catch { // Read or validation failed. Carry over no interruptions from disk.
       return undefined;
     }
   }
 
-  // Whether the records folder and its folder of workspace are there (made when missing with create),
-  // each a real folder; one that is something else, a link included, is refused (thrown), so nothing
-  // is read, written or removed through it.
   async #folder(workspace: string, create: boolean): Promise<boolean> {
     for (const [dir, name] of [[this.root, AUTO_CHECKS_DIR], [join(this.root, workspace), join(AUTO_CHECKS_DIR, workspace)]] as const) {
       let stats = await lstat(dir).catch((error: unknown) => {
@@ -334,7 +285,7 @@ export class AutoCheckState {
     return true;
   }
 
-  // Runs step after the ticket's earlier steps, whatever their outcome.
+  // A failed step must not block later writes or removals.
   #queue<T>(key: string, step: () => Promise<T>): Promise<T> {
     const run = (this.#chains.get(key) ?? Promise.resolve()).then(step);
     const tail = run.then(() => undefined, () => undefined);

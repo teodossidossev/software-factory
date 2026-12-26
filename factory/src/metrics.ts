@@ -1,8 +1,5 @@
-// sf metrics: what the Codex gate cost and what its items were worth, per job and in
-// total, read from the state directory without sf serve: every job directory of the workspace (or
-// of every workspace), current and archived, with its job.json, each iteration's gate.json and
-// gate-level.json, and ledger.json. Unreadable files never stop it: each counts once in the
-// unreadable records.
+// Report Codex gate usage and findings for current and archived jobs.
+// Count unreadable job records and keep scanning.
 import { GATE_REVIEWER } from './gate.js';
 import type { GateLevel } from './gate-level.js';
 import { type GateLevelRecord, type GateRecord, type JobDir, JobStore } from './jobs.js';
@@ -13,28 +10,25 @@ export const OUTCOMES = ['fixed', 'contested', 'accepted', 'nit', 'open'] as con
 export type Outcome = (typeof OUTCOMES)[number];
 export type Outcomes = Record<Outcome, number>;
 
-// The gate level of one iteration as the levels column shows it: F full, L light that ran, l light
-// skipped, - none, · no gate decision (a Claude fix verdict, SF_GATE=off, an iteration without gate-level.json),
-// ? a gate.json or gate-level.json that cannot be read.
+// An absent decision differs from an explicit none. An unreadable record masks the level.
 export const LEVEL_MARKS = { full: 'F', light: 'L', light_skipped: 'l', none: '-', undecided: '·', unreadable: '?' } as const;
 
 export interface JobMetrics {
   workspace: string;
   ticket: string;
-  // The job's directory name (<ticket>, or <ticket>.<stamp> when archived).
+  // Archive names include the timestamp.
   dir: string;
   archived: boolean;
-  // The day the job was created (YYYY-MM-DD, UTC).
+  // UTC date in YYYY-MM-DD.
   started: string;
   state: string;
   iterations: number;
-  // One mark per iteration (LEVEL_MARKS).
   levels: string[];
-  // Every gate.json of the job, failed runs included.
+  // Includes failed runs. Skips iterations with unreadable gate or level records.
   gate_runs: number;
   gate_tokens: number;
   items: Outcomes;
-  // fixed over every gate item (nits included), as a percentage; null when the gate had no items.
+  // Percentage of items fixed, including nits in the denominator. Null with no items.
   yield: number | null;
 }
 
@@ -44,10 +38,9 @@ export interface MetricsTotals {
   gate_tokens: number;
   items: Outcomes;
   yield: number | null;
-  // The iterations at each level and their share (a percentage) of the iterations with a gate
-  // decision; share null when there are none.
+  // Percentages use only iterations with a readable gate decision. Null with none.
   levels: Record<GateLevel, { iterations: number; share: number | null }>;
-  // The files that could not be read or parsed (job.json, ledger.json, gate.json, gate-level.json).
+  // Includes missing job.json and records rejected by the reader.
   unreadable: number;
 }
 
@@ -57,9 +50,8 @@ export interface Metrics {
 }
 
 export interface MetricsOptions {
-  // Only this workspace's jobs; every workspace when undefined.
   workspace?: string;
-  // Only jobs created on or after this day (YYYY-MM-DD).
+  // Inclusive UTC creation date in YYYY-MM-DD.
   since?: string;
 }
 
@@ -67,8 +59,6 @@ const noOutcomes = (): Outcomes => ({ fixed: 0, contested: 0, accepted: 0, nit: 
 const sum = (items: Outcomes): number => OUTCOMES.reduce((total, outcome) => total + items[outcome], 0);
 const percent = (part: number, whole: number): number | null => (whole === 0 ? null : Math.round((part / whole) * 1000) / 10);
 
-// The outcome of one gate item by the severity and the status of its ledger entry (none: no
-// entry); the first rule that matches wins.
 export function outcomeOf(severity: Severity, status: LedgerStatus | undefined): Outcome {
   if (severity === 'nit') {
     return 'nit';
@@ -79,16 +69,13 @@ export function outcomeOf(severity: Severity, status: LedgerStatus | undefined):
   if (status === 'contested') {
     return 'contested';
   }
-  // left is normally a nit's answer, counted as nit above; on a blocker or major it is accepted.
   if (status === 'accepted_risk' || status === 'left') {
     return 'accepted';
   }
   return 'open';
 }
 
-// The ledger entry of a reviewer's item of an iteration (the gate's by default), as
-// src/job-stream.ts finds it: that reviewer's entry of the same iteration, path and problem; else
-// the entry its reopens names (another reviewer's too: raised again); else none.
+// A reopened item can match an entry from another reviewer.
 export function entryOf(ledger: readonly LedgerEntry[], iteration: number, item: ReviewItem, reviewer: string = GATE_REVIEWER): LedgerEntry | undefined {
   const own = ledger.find((entry) => entry.reviewer === reviewer && entry.iteration === iteration && entry.path === item.path && entry.problem === item.problem);
   if (own !== undefined) {
@@ -98,7 +85,6 @@ export function entryOf(ledger: readonly LedgerEntry[], iteration: number, item:
   return reopens === '' ? undefined : ledger.find((entry) => entry.id === reopens);
 }
 
-// A gate.json read and shaped as a record (a verdict with its items array, or a failed run).
 function usableGate(record: GateRecord): boolean {
   if (typeof record !== 'object' || record === null) {
     return false;
@@ -106,7 +92,6 @@ function usableGate(record: GateRecord): boolean {
   return !('verdict' in record) || Array.isArray(record.items);
 }
 
-// A read that cannot fail: its value, or not ok when it threw (a file that cannot be read or parsed).
 async function readOr<T>(read: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
   try {
     return { ok: true, value: await read() };
@@ -115,7 +100,6 @@ async function readOr<T>(read: () => Promise<T>): Promise<{ ok: true; value: T }
   }
 }
 
-// The metrics of one job directory; unreadable counts its files that could not be read.
 async function jobMetrics(store: JobStore, dir: JobDir & { job: NonNullable<JobDir['job']> }): Promise<{ metrics: JobMetrics; unreadable: number; levels: GateLevel[] }> {
   const { job } = dir;
   let unreadable = 0;
@@ -127,7 +111,7 @@ async function jobMetrics(store: JobStore, dir: JobDir & { job: NonNullable<JobD
   const marks: string[] = [];
   const decided: GateLevel[] = [];
   let runs = 0;
-  // Counted once per ledger entry; an item without one once per occurrence.
+  // Count each ledger entry once across iterations. Count each occurrence without an entry.
   const byEntry = new Map<string, Outcome>();
   const items = noOutcomes();
   for (let number = 1; number <= job.iteration; number += 1) {
@@ -156,7 +140,7 @@ async function jobMetrics(store: JobStore, dir: JobDir & { job: NonNullable<JobD
     }
     for (const item of run.items) {
       const entry = ledgerRead.ok ? entryOf(ledger, number, item) : undefined;
-      // An invalid ledger leaves every item open.
+      // With an unreadable ledger, count even nits as open.
       const outcome = ledgerRead.ok ? outcomeOf(entry?.severity ?? item.severity ?? 'major', entry?.status) : 'open';
       if (entry !== undefined) {
         byEntry.set(entry.id, outcome);
@@ -178,7 +162,6 @@ async function jobMetrics(store: JobStore, dir: JobDir & { job: NonNullable<JobD
   };
 }
 
-// The metrics of the jobs of the state directory's JobStore, sorted by workspace, start and ticket.
 export async function collectMetrics(store: JobStore, options: MetricsOptions = {}): Promise<Metrics> {
   const jobs: JobMetrics[] = [];
   const levelCounts: Record<GateLevel, number> = { full: 0, light: 0, none: 0 };
@@ -227,7 +210,6 @@ export async function collectMetrics(store: JobStore, options: MetricsOptions = 
 
 const shown = (value: number | null): string => (value === null ? '-' : `${value}%`);
 
-// The table of sf metrics: one row per job, then the totals and the unreadable records.
 export function metricsLines(metrics: Metrics): string[] {
   const cells = [
     ['WORKSPACE', 'TICKET', 'STARTED', 'STATE', 'ITER', 'LEVELS', 'RUNS', 'TOKENS', 'FIXED', 'CONTESTED', 'ACCEPTED', 'NIT', 'OPEN', 'YIELD'],

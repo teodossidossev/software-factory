@@ -469,7 +469,7 @@ test('a pass: the MR text\'s gate waits for the review\'s own attempt, its proof
     assert.throws(() => parseCheckpoint({ ...checkpoint, delivered_commit: { ...checkpoint.delivered_commit!, oid: job.prepared_commit!.slice(0, 12) } }));
     assert.throws(() => parseCheckpoint({ ...checkpoint, branch_tip: job.branch }));
     assert.ok(parseCheckpoint({ ...checkpoint, branch_tip: job.prepared_commit! }));
-    // An attempt the run does not hold is the classic fallback's alone, marked so on a pinned run.
+    // A foreign attempt reference requires both the legacy classic flag and the superseded marker.
     const { result: own, oid } = checkpoint.delivered_commit!;
     const foreign = { ...own, ...deliveryResultRef('commit', '20261212T100000000Z-0a1b2c3d') };
     for (const wrong of [

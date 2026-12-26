@@ -1,20 +1,6 @@
-// MR preparation's e2e step, after its test step: the run of the workspace's e2e command on the
-// job's worktree (src/e2e-command.ts: the test command's sandbox, built from the job's path
-// denials, reaching only the workspace's e2e ports), one at a time on the machine (the host-wide
-// e2e lock, src/e2e-lock.ts, held around the run only), registered as the job's running review, and
-// its end under the lock: a pass goes on through the caller's passed; a failure is an E2E Fix, past
-// E2E_FIX_ROUNDS a stop (e2e_failed); a run that could not happen stops the job (e2e_unavailable).
-// Its e2e_started event names the run's limit (timeout_ms: the frozen step's
-// own before SF_E2E_TIMEOUT_MS, workflow-command-settings.ts), and each first Cypress spec header of
-// its output is an e2e_progress event (src/cypress-progress.ts), written before the run's end.
-// The run's unified result carries its command's proof, its tree captured under the Git lock once
-// the e2e lock is held, before the command's clock starts; its id goes back onto the record
-// (attachCommandResult) before the e2e event.
-// What the command remembers between the job's runs (src/e2e-artifacts.ts's state) is the job's private
-// file E2E_STATE_FILE, whatever worktree the job has: copied into each run of the job's own command,
-// and replaced by what a run that may leave a state left (#keepState). The comparison's run has none
-// of it, a Restart starts without it, an Archive takes it with the job's directory, and its bytes go
-// nowhere else.
+// Runs e2e during MR preparation. The host-wide e2e lock also covers the target comparison.
+// Only the job's own e2e run receives its saved state. Restart starts without it.
+// Saved state bytes stay private to the job and are never published as command evidence.
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { CypressProgress } from '../cypress-progress.js';
@@ -39,48 +25,37 @@ import { stopInvalidRecovery, type WorkflowPorts } from './workflow-dispatch-rec
 import { E2E_BASELINE_INCONCLUSIVE } from './workflow-dispatch.js';
 import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
 
-// What E2eStep uses: the test step's ports.
 export type E2eStepPorts = TestStepPorts;
 
-// What one e2e run is given: the workspace's e2e command and the host ports its sandbox reaches.
 export interface E2eRunSettings {
   command: string;
   ports: readonly number[];
 }
 
-// The title of the Fix section of a failed e2e run: ## Fix N: E2E.
 export const E2E_TITLE = 'E2E';
 
-// The state the job's e2e command left last, in the job's directory (0600).
+// Kept in the job directory with mode 0600.
 export const E2E_STATE_FILE = 'e2e-state';
 
-// A command in a stop's message: inline code, cut to 200 characters (as the test step's).
 function commandInMessage(command: string): string {
   return inlineCommand(command.length > 200 ? `${command.slice(0, 199)}…` : command);
 }
 
-// The stop of an e2e run that could not happen (e2e_unavailable, or a guarded run's
-// command_unavailable): its reason first, on a line of its own (the dashboard's sentence quotes the
-// first line). It offers the Retry alone: an Accept counts only over a failed run (checkAcceptable).
+// Keep the reason on the first line for the dashboard. Accept requires a failed run.
 export function unavailableMessage(record: E2eRecord, iteration: number): string {
   return `${record.reason ?? 'the command could not run'}.\nThe workspace's e2e command ${commandInMessage(record.command)} could not run on iteration ${iteration}. Fix it on this machine (for example start the backend), then run sf retry.`;
 }
 
-// The stop at the bound of the E2E Fix rounds (e2e_failed): the command and how it ended.
 function failedMessage(record: E2eRecord, iteration: number): string {
   return `The workspace's e2e specs still fail after ${E2E_FIX_ROUNDS} E2E Fix rounds: ${commandInMessage(record.command)} (${failureText(record)}) on iteration ${iteration}. Accept the iteration without passing e2e specs (sf accept), or tell the Implementer what to do (sf say).`;
 }
 
-// Whether a failed run that its gate let go on stops at the classic bound of E2E Fix rounds (failed:
-// the job's failed e2e records): never for a compared run (compared), whose Fix rounds are the
-// workflow's own (its capped e2e_fix, e2e_baseline_no_fix past it); past E2E_FIX_ROUNDS for any other.
+// The workflow caps Fix rounds for compared runs.
 export const classicRoundsStop = (compared: boolean, failed: number): boolean => !compared && failed > E2E_FIX_ROUNDS;
 
-// A sentence's first letter in upper case.
 const upperFirst = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
-// The paths an iteration changed, relative to the worktree: each file of meta.json's files (a
-// rename's old path too), or its changed_files when it has no files.
+// Older iteration records may have only changed_files.
 function changedPaths(meta: IterationMeta): string[] {
   if (meta.files !== undefined) {
     return meta.files.flatMap((change) => (change.from !== undefined ? [change.path, change.from] : [change.path]));
@@ -88,9 +63,7 @@ function changedPaths(meta: IterationMeta): string[] {
   return meta.changed_files.map((change) => change.path);
 }
 
-// Why a run could not be prepared, from an error: a FactoryError's message, else only the error's
-// code (its message may name a path of the host, and the job's page and the stop's message show the
-// reason); the whole error goes to the runner's log.
+// Unexpected errors can expose host paths. Log their details and show only the error code.
 function errorMessage(error: unknown): string {
   if (error instanceof FactoryError) {
     return error.message;
@@ -101,8 +74,7 @@ function errorMessage(error: unknown): string {
 
 export class E2eStep {
   readonly #ports: E2eStepPorts;
-  // The job store, held apart so every state change of the step is written as
-  // this.#store.transition, the call form factory/test/transitions.test.ts finds.
+  // Keep the store here so transitions.test.ts can find calls to this.#store.transition.
   readonly #store: JobStorePort;
 
   constructor(ports: E2eStepPorts) {
@@ -110,16 +82,13 @@ export class E2eStep {
     this.#store = ports.store;
   }
 
-  // Whether the e2e step of the job's iteration is done: its record passed, or the user accepted it
-  // without passing e2e specs. A record that cannot be read counts as none: the e2e command runs again.
+  // An unreadable record counts as unsettled so the command can run again.
   async settled(job: Job): Promise<boolean> {
     const record = await this.#store.jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e').catch((error: unknown) => (console.error(error), undefined));
     return record?.outcome === 'passed' || record?.outcome === 'accepted_failing';
   }
 
-  // Starts the e2e step on the job's worktree, registered as the job's running review, so abort and
-  // stop() cancel it, a wait for the e2e lock included, and the runner waits for it. It runs outside
-  // the lock; its end applies under it (#tested). Only under the lock, in the runner.
+  // Call under the runner's operation lock. The running review lets abort cancel the lock wait too.
   start(job: Job, workspace: Workspace, run: E2eRunSettings, context: TestsContext): void {
     const { runner, stop, sessions } = this.#ports;
     runner.runnerJob();
@@ -130,58 +99,45 @@ export class E2eStep {
     sessions.reviews.get(key)?.controller.abort();
     const running: RunningReview = { reviewer: E2E_RUNNER, iteration: job.iteration, controller: new AbortController() };
     sessions.reviews.set(key, running);
-    // Each port once, in order: as the record and the events list them.
     this.#run(job, workspace, { command: run.command, ports: [...new Set(run.ports)] }, running, context).catch((error: unknown) => console.error(error));
   }
 
-  // The step itself: the iteration's changed paths and base commit, the sandbox's path denials
-  // (session job, as the Implementer's), the e2e lock (an e2e_waiting event when another holds
-  // it), the e2e_started event and the command, the lock let go; then its end under the lock,
-  // whatever fails. run (the events' run) is when the step started.
+  // Use the step start as the run ID so waiting events can name it before the command starts.
   async #run(job: Job, workspace: Workspace, settings: E2eRunSettings, running: RunningReview, context: TestsContext): Promise<void> {
     const { locks } = this.#ports;
     const run = now();
-    // An abort (stop() too) queues the step's end on the lock at once, so stop() waits for it.
+    // On abort, queue the run's completion on the operation lock so stop() waits for it.
     let ended: (value: E2eResult) => void = () => undefined;
     const end = new Promise<E2eResult>((resolve) => (ended = resolve));
     let queued: Promise<void> | undefined;
-    // Where the command runs, its output as it comes and its runner's report, for the run's shadow
-    // result (#tested).
     const output = new OutputTail();
     const shadow: CommandRun = { cwd: job.worktree ?? '', output };
-    // (guard is read once end settles, after it is set below.)
+    // Await end before reading guard, which is assigned below.
     running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow, guard))), { once: true });
     const progress = this.#progress(job, run);
-    // A workflow claim's guarded launch (src/execution/workflow-command-launch.ts), with the runner's resolved e2e_ports.
     const guard = await commandGuardFor(this.#workflowPorts(), job, 'e2e', settings.ports);
-    // The E2E comparison of a workflow claim whose frozen workflow opts its e2e command into it (src/execution/e2e-baseline.ts),
-    // asked of the step the guarded launch runs (its declarations, hooks and attempt), never another e2e step of the workflow.
+    // Use the launched step's opt-in. A workflow can have more than one e2e step.
     const baseline = guard !== undefined && (await baselineOptIn(this.#workflowPorts(), job, guard.launch.context.step_id));
-    // The run's limit and its comparison's, selected once for the guard's step (never throws).
+    // Missing or unreadable frozen e2e settings use the default timeout selection without throwing.
     const launch = await e2eLaunchSettings(this.#workflowPorts(), job, guard);
     let result: E2eResult;
     try {
       result = await this.#locked(job, workspace, settings, launch,running.controller.signal, run, shadow, progress.reader, guard, baseline);
     } catch (error) {
-      // Not one of the reasons #locked gives (an event that could not be written): no run.
       result = this.#unavailable(settings, run, `the e2e run could not be prepared: ${errorMessage(error)}`);
     }
-    // The progress events the run queued go before its end's.
+    // Drain queued progress before publishing the end.
     await progress.appended();
     ended(result);
     await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow, guard)));
   }
 
-  // The ports of the workflow's side the guarded launch and its holds read.
   #workflowPorts(): WorkflowPorts {
     const { store, locks, settings } = this.#ports;
     return { store, locks, settings };
   }
 
-  // The run's Cypress progress (src/cypress-progress.ts): each new spec header of its output an
-  // e2e_progress event stamped as it is read, appended one after the other beside the run, which
-  // never waits for them; one that cannot be written is logged and passed over. appended: settles
-  // once every append queued so far settled.
+  // Queue progress writes so they never hold up command output. Log a failed write and continue.
   #progress(job: Job, run: string): { reader: CypressProgress; appended: () => Promise<void> } {
     const { workspace: name, ticket, iteration } = job;
     let queue = Promise.resolve();
@@ -193,19 +149,8 @@ export class E2eStep {
     return { reader, appended: () => queue };
   }
 
-  // The run's inputs, then the run under the host-wide e2e lock, which is let go before this
-  // returns, however the run ends (its command's output also to shadow's output and to progress,
-  // its runner's report to shadow's artifacts, the worktree's tree to shadow's proof once the lock
-  // is held: the iteration's commit_tree, while the job's base_commit is the meta's, must agree with
-  // it). A run that cannot happen is unavailable with its reason; the signal's abort, during the
-  // wait for the lock too, is aborted.
-  // guard: a workflow claim's guarded launch; its prelaunch refusal comes before the inputs, the
-  // lock and the probes, and its run is handed to runE2eCommand.
-  // baseline: the claim's e2e command opts into the E2E comparison (a guarded run only): its run
-  // reads the runner's spec report, and a failed run (not one that could not run, nor a typed stop)
-  // is compared with the job's frozen target in the same grant, before the lock is let go
-  // (runE2eBaseline: the comparison to shadow.comparison; a cancellation during it is aborted, an
-  // integrity change the guard's sandbox_integrity_changed stop on the run's record).
+  // Refuse an invalid launch before probing ports or taking the host-wide lock.
+  // Keep the lock through any comparison so another e2e run cannot use the same ports.
   async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, { timeoutMs, boundedProbes }: E2eLaunchSettings, signal: AbortSignal, run: string, shadow: CommandRun, progress: CypressProgress, guard?: GuardedCommand, baseline = false): Promise<E2eResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
@@ -230,8 +175,7 @@ export class E2eStep {
       hidden = denials.sandbox.denyRead;
     } catch (error) {
       if (guard !== undefined) {
-        // A guarded run stops at its sanitized prelaunch refusal (sandbox_unavailable, held as every
-        // guarded refusal), never with the failure's diagnostics.
+        // Use the guarded refusal to keep path-denial diagnostics out of the job record.
         const refused = await guard.refuse({ command: settings.command, cwd: job.worktree!, hidden: [], timeoutMs: 0, signal });
         return refused.aborted ? refused : { aborted: false, record: { ...refused.record, ports: [...settings.ports], failed_tests: [] } };
       }
@@ -255,21 +199,19 @@ export class E2eStep {
     if (lock === undefined) {
       return { aborted: true };
     }
-    // A guarded run's result once runE2eCommand returned (completed or cancelled): a lock that cannot be
-    // released then is logged, and the result stands, a sandbox_integrity_changed stop included.
+    // Keep a guarded result, including a refusal or cancellation, if releasing the lock fails.
     let ran: E2eResult | undefined;
     try {
+      // Compare trees only on the same base. Different trees leave the run without proof.
       const classicTree = meta.base_commit !== undefined && meta.base_commit === job.base_commit ? meta.commit_tree : undefined;
       const tree = await worktreeProofTree(this.#ports.locks, job, classicTree);
       shadow.proof = tree === undefined ? {} : { tree };
       const seed = await this.#loadState(job);
-      // The limit (timeoutMs) and the run's record start once the lock is held and the tree captured,
-      // by the clock: the e2e_started event, the port probes, the setup and the sandbox's
-      // preparation count, and with the frozen step's own limit the probes after a failure
-      // (boundedProbes).
+      // Start the clock after the lock, proof capture and state read. Setup and the first probes
+      // count. A frozen step limit also bounds the probes after failure.
       const granted = Date.now();
       const ports = [...settings.ports];
-      // The comparison, before the run's state is read: a run it ends otherwise leaves none.
+      // Compare before reading new state so cancellation or an integrity stop keeps the old file.
       const settle = async (own: Omit<EndedE2eRun, 'state'>): Promise<E2eResult> => {
         if (guard === undefined || own.record.outcome !== 'failed' || own.record.stop_code !== undefined) {
           return own;
@@ -279,7 +221,7 @@ export class E2eStep {
           command: settings.command, ports, primary: shadow.artifacts?.specReport, primaryTimedOut: own.record.timed_out, primaryHidden: hidden, guard, signal, timeoutMs,
         });
         if (compared.kind === 'aborted') {
-          // Cancelled during the comparison: nothing of it applies; a watched path it changed stops the job (#tested).
+          // Carry any watched-path change into cancellation settlement.
           return compared.changed === undefined ? { aborted: true } : { aborted: true, changed: compared.changed };
         }
         if (compared.kind === 'integrity') {
@@ -313,7 +255,6 @@ export class E2eStep {
     }
   }
 
-  // The record of a run that could not happen, from the step's start to now.
   #unavailable(settings: E2eRunSettings, run: string, reason: string): E2eResult {
     const at = now();
     return {
@@ -325,8 +266,6 @@ export class E2eStep {
     };
   }
 
-  // The state the job's earlier runs left; undefined when there is none, or when it cannot be read
-  // (logged): the command then starts as on the job's first run.
   async #loadState({ workspace, ticket }: Job): Promise<Buffer | undefined> {
     const read = await readState(this.#store.jobs.dir(workspace, ticket), E2E_STATE_FILE);
     if ('reason' in read) {
@@ -335,10 +274,8 @@ export class E2eStep {
     return 'bytes' in read ? read.bytes : undefined;
   }
 
-  // The job's state after its run: what a run that may leave a state left (state: read only of such a
-  // run, once it was compared) replaces the job's file; a missing one, a refused one (an omission of
-  // the run's report, shadow's artifacts) and every other run (undefined) keep it. Only under the job
-  // lock, while the run owns the job's step. Never throws: a state that cannot be kept is logged.
+  // Call under the operation lock while the run owns the step. Missing or rejected state keeps
+  // the previous file. A write failure is logged and leaves the run's result intact.
   async #keepState({ workspace, ticket }: Job, state: StateRead | undefined, shadow: CommandRun): Promise<void> {
     if (state === undefined || 'absent' in state) {
       return;
@@ -355,27 +292,17 @@ export class E2eStep {
     }
   }
 
-  // The end of an e2e step. A cancelled one (abort, stop(); its result is aborted only then) leaves
-  // no trace, but one whose run changed a watched path stops its job still in this step
-  // (e2e_failed: no turn starts on that worktree). Otherwise, for the job's step, the record and
-  // the e2e event are written; a pass goes on through the caller's passed; one that could not run
-  // stops the job (e2e_unavailable); a failure is an E2E Fix, or past E2E_FIX_ROUNDS a stop
-  // (e2e_failed). The run's shadow result (shadow: where it ran, its output, its proof) goes between
-  // the record and the event: published, then attached to the record by a second write
-  // (attachCommandResult); a result or an attachment that fails is logged, and the classic outcome
-  // goes on.
-  // A guarded run's typed stop (record.stop_code) is published through its hold (guardedHold), as
-  // the test step's: no gate, no Fix, no failure counted.
+  // A cancelled run can stop its job for a watched-path change while it owns the step.
+  // Publish and attach command evidence before the end event. Evidence failures are logged.
+  // A typed stop bypasses the gate and does not start a Fix.
   async #tested(job: Job, running: RunningReview, run: string, result: E2eResult, context: TestsContext, shadow: CommandRun, guard?: GuardedCommand): Promise<void> {
     const { sessions, settings, fix } = this.#ports;
     const { workspace: name, ticket, iteration } = job;
     const key = `${name}/${ticket}`;
     const latest = result.aborted && result.changed !== undefined ? await this.#store.jobs.read(name, ticket) : undefined;
-    // Only while the cancelled run still owns the step: the same run and iteration, no other run in its slot.
     const owned = latest?.created_at === job.created_at && latest.iteration === iteration && (sessions.reviews.get(key) ?? running) === running;
     if (owned && latest?.state === 'preparing_mr' && result.aborted) {
       const error = guard === undefined ? { code: E2E_FAILED, message: `an aborted e2e run changed ${result.changed}` } : { code: 'sandbox_integrity_changed', message: guardedStopMessage('sandbox_integrity_changed') };
-      // from: preparing_mr (the e2e step)
       await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', error);
     }
     if (sessions.reviews.get(key) !== running || running.controller.signal.aborted || result.aborted) {
@@ -389,7 +316,7 @@ export class E2eStep {
     const { record } = result;
     const back: Job = { ...current, mr_attempts: context.attempts };
     try {
-      // Before the record: a runner that ends between the two runs the command again, with its state.
+      // Save state first. If the runner dies before writing the record, the next run has the state.
       await this.#keepState(current, result.state, shadow);
       await this.#store.jobs.writeTests(name, ticket, iteration, record, 'e2e');
       const published = await recordCommandRun(this.#store.jobs, current, 'e2e', shadow, record);
@@ -400,23 +327,20 @@ export class E2eStep {
       const unavailable = unavailableMessage(record, iteration);
       if (record.stop_code !== undefined) {
         const words = { reason: record.reason, message: unavailable };
-        // A refusal that proves no request (stale to the checkpoint) still stops the job, at its native stop: the step never hangs.
+        // A stale refusal can lack a decision request. Stop with its own code in that case.
         const held = (await guardedHold(this.#workflowPorts(), back, record.stop_code, guard?.refusal, words)) ?? { code: record.stop_code, message: guardedStopMessage(record.stop_code, words) };
-        // from: preparing_mr (the e2e step)
         await this.#store.transition(back, 'needs_human', 'tests', held, undefined, { results: [`e2e-${iteration}.json`] });
         return;
       }
       const failed = record.outcome === 'failed' ? await this.#store.jobs.failedTests(name, ticket, 'e2e') : 0;
-      // A workflow job's gate (workflow-dispatch-steps.ts): the e2e specs' child settled; false: it stopped the job.
-      // An inconclusive comparison's stop (e2e_baseline_inconclusive) says why, on its first line.
+      // Put an inconclusive comparison's reason on the first line for the dashboard.
       const classic = record.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailable }
         : shadow.comparison?.disposition === 'inconclusive' ? { code: E2E_UNAVAILABLE, message: `${upperFirst(shadow.comparison.reason)}.\n${E2E_BASELINE_INCONCLUSIVE}` }
           : failed > E2E_FIX_ROUNDS ? { code: E2E_FAILED, message: failedMessage(record, iteration) } : undefined;
       const status = record.outcome === 'passed' ? 'pass' : record.outcome === 'unavailable' ? 'needs_human' : 'fail';
       const failure = record.outcome === 'failed' ? { failedMessage: failedMessage(record, iteration), expect: ['fix'] } : {};
-      // A compared failure's verdict goes with its outcome: the gate keeps it on the attempt and routes by it (src/workflow-e2e-baseline.ts).
       const compared = shadow.comparison === undefined ? {} : { e2eBaseline: { disposition: shadow.comparison.disposition, target_commit: shadow.comparison.target_commit } };
-      // The step the run belongs to (its guarded launch's own), so the gate completes that child of a join.
+      // Give the gate the launched step ID so it settles the right join child.
       const stepOf = guard === undefined ? {} : { stepId: guard.launch.context.step_id };
       if ((await settings.steps?.gate(back, 'e2e', { status, ...compared, ...stepOf }, { ...(classic !== undefined ? { classic } : {}), ...failure, note: { results: [`e2e-${iteration}.json`] } }))?.go === false) {
         return;
@@ -426,18 +350,15 @@ export class E2eStep {
         return;
       }
       if (record.outcome === 'unavailable') {
-        // from: preparing_mr (the e2e step)
         await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_UNAVAILABLE, message: unavailable }, undefined, { results: [`e2e-${iteration}.json`] });
         return;
       }
       if (classicRoundsStop(shadow.comparison !== undefined, failed)) {
-        // from: preparing_mr (the e2e step)
         await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_FAILED, message: failedMessage(record, iteration) }, undefined, { results: [`e2e-${iteration}.json`] });
         return;
       }
       if (shadow.comparison !== undefined) {
-        // A compared failure's Fix (the gate allowed only a verified fixable one): the specs that pass at the target, read back
-        // verified from the comparison's evidence, without the output's tail; a proof lost since the gate stops the job.
+        // Use the verified comparison to name specs that passed on the target. Stop if proof fails.
         const content = await baselineFixContent(this.#workflowPorts(), back, record);
         if (content === undefined) {
           await stopInvalidRecovery(this.#workflowPorts(), back);
@@ -451,7 +372,6 @@ export class E2eStep {
       console.error(error);
       const latest = await this.#store.jobs.read(name, ticket);
       if (latest?.state === 'preparing_mr') {
-        // from: preparing_mr (the e2e step)
         await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', { code: 'mr_failed', message: `MR preparation failed inside the factory: ${(error as Error).message}`.slice(0, 1000) });
       }
     }

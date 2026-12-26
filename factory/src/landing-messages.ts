@@ -1,20 +1,6 @@
-// A workspace's messages after the merge (landing.steps of its workflow, src/workflow.ts): what the
-// Archive stores of them in the job's folder (landing-messages.json, src/execution/archive.ts
-// archiveWithFindings), and the sender that sf serve makes (src/auto-land-serve.ts).
-//
-// The record holds each message with its finished text, the name of its address, the tries made, the last
-// one's time, the status (pending, sent or failed) and the reason of the last failure. The address itself
-// stands in the environment file alone: it is read there when a message goes out (messageAddress), and no
-// log, record, notification or error holds it. An error of a request is never logged as it came, because
-// Node repeats the address in it; what may be said of a failure is one of the sentences of this file.
-//
-// The sender (LandingMessages) looks at the names of the archived job folders, reads each folder's record
-// once and keeps in memory what is pending of a run whose log has its merge. A message is tried at once, five
-// minutes later and fifteen minutes after that; the messages of one run go one after another, and one that
-// fails does not hold the next. A try is written before its request begins, and without that line none
-// begins: a message is sent three times at most. It can arrive twice, when sf serve ends between the answer
-// and its line, or when the receiver took it and did not answer in time. After the third failure the user is
-// told once.
+// Stage messages in landing-messages.json before archiving and send them after a verified merge.
+// Resolve addresses from the environment files for every try. Store only the address name.
+// Keep webhook URLs out of logs, records, notifications and errors.
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { loadConfig } from './config.js';
@@ -36,17 +22,15 @@ import { validateWorkflowLayers, workflowSnapshotBytes } from './workflow-snapsh
 
 export { finishedText, messageAddress, MESSAGES_FILE, type MessagesRecord, readMessages };
 
-// The one limit of a request, the reading of its answer included.
+// The deadline includes reading the response body.
 const REQUEST_MS = 10_000;
 const MAX_ANSWER_BYTES = 1000;
 const MAX_ANSWER_CHARS = 200;
-// The shortest part of an address's user, password, path, query or fragment that is masked by itself.
+// Minimum length for redacting a piece of a URL component on its own.
 const MIN_PART_CHARS = 8;
 const REDACTED = '[redacted]';
-// The field that turns one of the two reviews off, as a refusal of the reviewers names it.
 const REVIEW_SWITCH = /^steps\.(claude_review|codex_gate)\.enabled$/;
 
-// The code of an error, in brackets after a space; nothing for an error without one.
 const inBrackets = (error: unknown): string => {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' && /^\w+$/.test(code) ? ` (${code})` : '';
@@ -54,21 +38,13 @@ const inBrackets = (error: unknown): string => {
 
 type WorkspaceMessage = Pick<Message, 'step' | 'to' | 'text'>;
 
-// A loaded workflow's messages in the file's order: the loader has checked that to and text are texts
-// (messageProblems).
+// messageProblems checks that to and text are strings before the loader returns.
 const messagesOf = ({ landing }: EffectiveWorkflow): WorkspaceMessage[] => (landing?.steps ?? []).map(({ id, to, text }) => ({ step: id, to: to as string, text: text as string }));
 
-// The messages of a workspace's workflow as its files are at this moment, after the loader's own checks
-// alone: enough for the warnings (src/workflow-warnings.ts), which stand beside the check that refuses a
-// file, and to see whether there is a message at all (checkedMessages). Throws what loadWorkflow throws.
+// Read messages with the loader's checks only. Full workflow and hook validation is separate.
 export const workspaceMessages = async (workspace: string, configRoot?: string): Promise<WorkspaceMessage[]> => messagesOf((await loadWorkflow(workspace, configRoot)).workflow);
 
-// The same messages, once the files pass what sf workflow validate checks of them for an empty Task, with the
-// workspace's registry entry: also the plan revision's cap, the installed skills, the reviewers, the order of
-// the steps and the quality floor (validateWorkflowLayers) and each hook's script (verifyClaimHooks). A
-// workspace without a message is asked for none of this; one that is not registered is checked as an entry
-// without settings. Throws the WorkflowError of a refused file, and what the reading of the registry and of
-// this process's settings throws.
+// Apply workflow and hook checks for an empty Task only when there are messages.
 async function checkedMessages(name: string): Promise<WorkspaceMessage[]> {
   const configRoot = configDir();
   if ((await workspaceMessages(name, configRoot)).length === 0) {
@@ -76,7 +52,6 @@ async function checkedMessages(name: string): Promise<WorkspaceMessage[]> {
   }
   const { workspaces } = await loadRegistry(configRoot);
   const entry: Partial<WorkspaceEntry> = Object.hasOwn(workspaces, name) ? workspaces[name]! : {};
-  // The checkouts are not looked at.
   const workspace: Workspace = {
     name, readCheckout: entry.read_checkout ?? '', workCheckout: entry.read_checkout ?? '', ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
     ...(entry.e2e_command !== undefined ? { e2eCommand: entry.e2e_command } : {}), ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
@@ -89,10 +64,8 @@ async function checkedMessages(name: string): Promise<WorkspaceMessage[]> {
   return messagesOf(loaded.workflow);
 }
 
-// Whether the messages of an archived folder may go out: the record is of the run that the folder holds
-// (its job.json), and the log of that run has a merge mark with a date. An archive that was cut off can
-// leave a record that a later one, finding no such mark, moved along. Throws when job.json or the log could
-// not be read, a log that readLandings skips for its size included.
+// An interrupted archive can leave messages from an earlier run in the same job directory.
+// Require a matching run and a dated merge mark. Retry the check if the log cannot be scanned.
 async function ofMergedRun(dir: string, workspace: string, ticket: string, record: MessagesRecord): Promise<boolean> {
   const run = await readJson(join(dir, 'job.json'), runSchema);
   if (typeof run !== 'object' || run.workspace !== workspace || run.ticket !== ticket || Date.parse(run.created_at) !== Date.parse(record.created_at)) {
@@ -107,17 +80,16 @@ async function ofMergedRun(dir: string, workspace: string, ticket: string, recor
 
 const writeMessages = (dir: string, record: MessagesRecord): Promise<void> => writeFileAtomic(join(dir, MESSAGES_FILE), Buffer.from(`${JSON.stringify(record, null, 2)}\n`));
 
-// Stores the messages of the job's workspace in the job's folder, right before it moves to the archive.
-// landing: the merge mark that the run's findings record goes by, 'unreadable' when the job's log could
-// not be read; without one nothing is stored. A record of the same run that is there stays, and so does a
-// broken one. Never throws: the archive goes on, with one line in the log.
+// Call before moving the job into the archive. Keep a broken record or one for the same run.
+// An unreadable merge log blocks staging. Report it only if workflow checks found messages.
+// Staging failures never interrupt archiving.
 export async function storeMessages(jobs: JobStore, job: Job, landing: Landing | 'unreadable' | undefined): Promise<void> {
   if (landing === undefined) {
     return;
   }
   try {
     const messages = await checkedMessages(job.workspace).catch((error: unknown) => {
-      if (landing === 'unreadable') { // no merge is known, so nothing is due
+      if (landing === 'unreadable') {
         return [];
       }
       throw error;
@@ -140,8 +112,7 @@ export async function storeMessages(jobs: JobStore, job: Job, landing: Landing |
       messages: messages.map(({ step, to, text }) => ({ step, to, text: finishedText(text, values), attempts: 0, attempted_at: null, status: 'pending', reason: null })),
     });
   } catch (error) {
-    // Of a mistake in a workflow file only its place: a field's name there may be an address put in the wrong
-    // place, so of the fields only a review's switch is named, whose refusal has no line.
+    // A diagnostic path can contain a misplaced address. Allow only the known review switches.
     const place = error instanceof WorkflowError ? error.diagnostics[0] : undefined;
     const field = place?.line === undefined && REVIEW_SWITCH.test(place?.path ?? '') ? `: ${place!.path}` : '';
     console.error(place === undefined ? `The message after the merge of ${job.ticket} could not be stored${inBrackets(error)}.`
@@ -149,19 +120,15 @@ export async function storeMessages(jobs: JobStore, job: Job, landing: Landing |
   }
 }
 
-// A text with its percent escapes decoded: a malformed one stays as it stands, and bytes that are no UTF-8
-// become U+FFFD.
+// Decode valid escapes even next to malformed ones. Replace invalid UTF-8.
 const decoded = (text: string): string => text.replace(/(?:%[0-9a-f]{2})+/gi, (escapes) => Buffer.from(escapes.replaceAll('%', ''), 'hex').toString('utf8'));
 
-// The user and password of an address as an HTTP Basic credential; undefined without them. fetch refuses
-// an address that holds them.
+// fetch rejects URLs with credentials, so pass them in the Authorization header.
 function basicCredential({ username, password }: URL): string | undefined {
   return username === '' && password === '' ? undefined : Buffer.from(`${decoded(username)}:${decoded(password)}`).toString('base64');
 }
 
-// What an answer must not repeat of an address: the address, its user, password, path and query, and of
-// these and its fragment each part of MIN_PART_CHARS or more, split as it stands and once decoded: at the
-// slashes, at & and =, and at every separator. Read from the text and not with URL, which normalizes it.
+// Use the original text to find address components that URL normalization can change.
 function addressSecrets(address: string): string[] {
   const [, authority = '', path = '', query = '', fragment = ''] = /^[^:]*:[/\\]*([^/\\?#]*)([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/s.exec(address) ?? [];
   const [, user = '', password = ''] = /^([^:]*):?(.*)@/s.exec(authority) ?? [];
@@ -170,17 +137,15 @@ function addressSecrets(address: string): string[] {
   return [address, user, password, path === '/' ? '' : path, query, ...parts.filter((part) => part.length >= MIN_PART_CHARS)];
 }
 
-// The expression that finds a text in any spelling: each character as it stands or as its percent escape,
-// and a + and a space as the same, as a form has them.
+// Match literal and percent-encoded characters. Allow spaces and plus signs to match each other.
 const anySpelling = (text: string): string => [...text].map((char) => (char === '+' || char === ' ' ? '(?:[ +]|%20|%2B)'
   : `(?:${char.replace(/[.*+?^${}()|[\]\\]/, '\\$&')}|${Buffer.from(char).toString('hex').replace(/../g, '%$&')})`)).join('');
 
-// A text without the address it may repeat: its secrets (addressSecrets) as the environment file writes
-// them and as URL does, and the credential the request carried, each as it stands and decoded, in any
-// spelling and in capitals or not.
+// Redact both URL forms, the Basic credential, user, password, path, query and long fragments.
+// Include decoded forms.
 function masked(text: string, { url, written }: Address): string {
   const secrets = [...addressSecrets(written), ...addressSecrets(url.href), basicCredential(url) ?? ''].flatMap((secret) => [secret, decoded(secret)]).filter((secret) => secret !== '');
-  // Each secret is looked for in the whole text, so that nothing is left of one that overlaps another.
+  // Match against the original text so overlapping secrets are fully covered.
   const hidden = new Array<boolean>(text.length).fill(false);
   for (const secret of new Set(secrets)) {
     for (const { 0: found, index } of text.matchAll(new RegExp(anySpelling(secret), 'gi'))) {
@@ -190,9 +155,7 @@ function masked(text: string, { url, written }: Address): string {
   return hidden.map((hide, index) => (!hide ? text[index] : hidden[index - 1] === true ? '' : REDACTED)).join('');
 }
 
-// The whole answer when it is one line of at most MAX_ANSWER_CHARS; undefined for any other one and for one
-// that breaks off. No more than MAX_ANSWER_BYTES are taken from the body, and an answer that fills them has
-// more than MAX_ANSWER_CHARS, so its end is not looked for. late rejects when the request's time is over.
+// Only report a complete short line. Stop reading at the byte cap or the request deadline.
 async function shortAnswer(response: Response, late: Promise<never>): Promise<string | undefined> {
   const chunks: Uint8Array[] = [];
   let whole = false;
@@ -208,19 +171,19 @@ async function shortAnswer(response: Response, late: Promise<never>): Promise<st
       chunks.push(value);
       left -= value.byteLength;
     }
-  } catch { // broke off, or too late: the answer is not told
+  } catch { // The read failed or timed out. Omit the response body.
   }
   if (!whole) {
     void reader?.cancel().catch(() => undefined);
     return undefined;
   }
   const line = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
-  // No control character but a tab, and no line or paragraph separator.
   return line.trim() === '' || line.length > MAX_ANSWER_CHARS || /[^\P{Cc}\t]|[\p{Zl}\p{Zp}]/u.test(line) ? undefined : line;
 }
 
-// One request: the text POSTed to the address, no redirect followed, REQUEST_MS in all. undefined for an
-// answer 2xx, else the reason of the failure. An error's code that repeats a part of the address is left out.
+// Return undefined on success. Never follow redirects.
+// A thrown request error can include the webhook URL, so keep only a safe code if available.
+// HTTP refusals give the status and may include a redacted response line.
 async function post(send: typeof fetch, address: Address, text: string): Promise<string | undefined> {
   const url = new URL(address.url);
   [url.username, url.password] = ['', ''];
@@ -252,8 +215,6 @@ async function post(send: typeof fetch, address: Address, text: string): Promise
   }
 }
 
-// What the sender uses: the folder of the jobs, the request, the clock, and the notifications' setting of a
-// workspace, configuration and sending.
 export interface MessagePorts {
   jobsDir: string;
   fetch: typeof fetch;
@@ -263,17 +224,14 @@ export interface MessagePorts {
   sendNotification: typeof sendNotification;
 }
 
-// A record with a message that is pending. unsaved: the message whose outcome record holds and the file
-// does not, while its line could not be written.
+// unsaved is the index of the message whose outcome could not be written to disk.
 interface Pending { workspace: string; name: string; dir: string; record: MessagesRecord; unsaved?: number | undefined }
 
 export class LandingMessages {
   readonly #ports: MessagePorts;
-  // By workspace, the archived folders whose record was read or that have none.
+  // By workspace, folders whose records need no further reads while present.
   readonly #met = new Map<string, ReadonlySet<string>>();
-  // By folder.
   readonly #pending = new Map<string, Pending>();
-  // The failures that were logged and hold on, each logged once until what failed works.
   readonly #failing = new Set<string>();
   #looking: Promise<void> | undefined;
   #stopped = false;
@@ -282,8 +240,8 @@ export class LandingMessages {
     this.#ports = ports;
   }
 
-  // One look: the records of new archived folders read, and every try that is due made. While one runs,
-  // that one. Never rejects.
+  // Share an in-flight scan so two callers cannot send the same pending message.
+  // Read and write failures are logged without rejecting the scan.
   look(): Promise<void> {
     if (this.#stopped) {
       return Promise.resolve();
@@ -294,7 +252,7 @@ export class LandingMessages {
     return this.#looking;
   }
 
-  // No further request begins, also not one whose try is written.
+  // Stop new requests even if the attempt has already been written to disk.
   stop(): void {
     this.#stopped = true;
   }
@@ -312,8 +270,7 @@ export class LandingMessages {
     }
   }
 
-  // work's result; undefined when it failed, which is logged once until it works. what: the line, without
-  // its code. No work here touches the address.
+  // Log each failure once until it clears. Use only for work whose errors contain no webhook URL.
   async #attempt<T>(key: string, what: string, work: () => Promise<T>): Promise<T | undefined> {
     try {
       const result = await work();
@@ -328,9 +285,6 @@ export class LandingMessages {
     }
   }
 
-  // The workspace's archived folders not met yet: a record with a pending message is kept when it is of a
-  // merged run (ofMergedRun), a folder without a record or with a broken one is left alone, and one that
-  // could not be read is read again at the next look.
   async #find(workspace: string): Promise<void> {
     const root = join(this.#ports.jobsDir, workspace);
     const names = await this.#attempt(root, `The archived jobs of ${workspace} could not be read for the messages after the merge`, () => folders(root));
@@ -357,25 +311,23 @@ export class LandingMessages {
       met.add(name);
     }
     this.#met.set(workspace, met);
-    for (const [dir, entry] of this.#pending) { // a folder that is gone has nothing to send
+    for (const [dir, entry] of this.#pending) {
       if (entry.workspace === workspace && !met.has(entry.name)) {
         this.#pending.delete(dir);
       }
     }
   }
 
-  // The record with a message changed.
   #with(entry: Pending, index: number, change: Partial<Message>): MessagesRecord {
     return { ...entry.record, messages: entry.record.messages.map((message, at) => (at === index ? { ...message, ...change } : message)) };
   }
 
-  // The record written; whether it was.
   async #write(entry: Pending, record: MessagesRecord): Promise<boolean> {
     return await this.#attempt(entry.dir, `${entry.workspace}/${entry.name}: the record of its messages after the merge could not be written`, () => writeMessages(entry.dir, record).then(() => true)) === true;
   }
 
-  // The messages of one record in their order, each tried when it is due. After a line that could not be
-  // written nothing more of the record is sent: the next look begins with that line.
+  // Persist each try before sending to cap requests across restarts. A lost outcome can duplicate
+  // delivery, as can a timeout after receipt. Retry a failed outcome write before another send.
   async #send(entry: Pending): Promise<void> {
     if (!(await this.#save(entry))) {
       return;
@@ -385,12 +337,13 @@ export class LandingMessages {
         return;
       }
       const now = this.#ports.now();
-      const cutOff = attempts >= MAX_TRIES; // sf serve ended during the last try
-      const next = cutOff ? null : messageNextAt(attempts, at); // null: due now
+      const cutOff = attempts >= MAX_TRIES;
+      const next = cutOff ? null : messageNextAt(attempts, at);
       if (status !== 'pending' || (next !== null && now.getTime() < next)) {
         continue;
       }
       if (cutOff) {
+        // A pending message at the cap has no final outcome on disk.
         entry.record = this.#with(entry, index, { status: 'failed', reason: 'It may have been sent.' });
       } else {
         const tried = this.#with(entry, index, { attempts: attempts + 1, attempted_at: now.toISOString() });
@@ -415,8 +368,7 @@ export class LandingMessages {
     }
   }
 
-  // The outcome that is not in the file yet, written, and the user told of a failed message once it is.
-  // Whether nothing is left to write.
+  // Record failure before notifying so a restart cannot repeat the notification.
   async #save(entry: Pending): Promise<boolean> {
     const { unsaved } = entry;
     if (unsaved === undefined) {
@@ -433,8 +385,6 @@ export class LandingMessages {
     return true;
   }
 
-  // The one notification of a message that was not sent, as the workspace's notify setting has it. A
-  // failure is logged, never thrown.
   async #tell({ workspace, name }: Pending, { step, reason }: Message): Promise<void> {
     const full: Notification = { title: `${name.replace(ARCHIVED_NAME, '')}: Message not sent`, body: `${step}: ${reason}\n${workspace}`, priority: 'high', tags: 'warning' };
     try {

@@ -1,12 +1,5 @@
-// sf workflow skill-sources: register sources from a file, materialize a source's active pin, plan
-// a bump and apply an approved one (src/skill-source-store.ts, src/skill-source-bump.ts). A wrong
-// argument is a usage error (exit 2). An operational failure is one stderr line, exit 1: a limit's
-// own diagnostic, else the command's failure line, never a supplied value, a credential, a patch's
-// text or Git's error. Registration checks each pinned skill against the installed skills (the
-// `skills` tool's folder and its lock file, src/skills.ts): a skill either lists is required in
-// both, with the lock entry's origin, SKILL.md path and commit (when it has one) the pin's and the
-// same regular files, bytes and owner executable bits as the pinned tree; a skill neither lists
-// rests on the verified Git content alone.
+// CLI for registering, materializing and updating pinned skill sources.
+// Keep supplied values and Git errors out of diagnostics.
 import { constants } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -36,7 +29,7 @@ const usage = (): never => {
   throw new UsageError('invalid workflow skill-sources arguments.');
 };
 
-// The command's exit code: 0 done, 1 failed. Throws UsageError on wrong arguments.
+// Bad arguments raise UsageError, which the CLI maps to exit 2.
 export async function skillSourcesCommand(args: readonly string[], io: WorkflowIo): Promise<number> {
   const [sub, ...rest] = args;
   const run = parse(sub, rest);
@@ -53,7 +46,6 @@ export async function skillSourcesCommand(args: readonly string[], io: WorkflowI
   }
 }
 
-// The subcommand's work for its arguments, checked here; usage() when they are wrong.
 function parse(sub: string | undefined, rest: readonly string[]): (roots: SkillSourceRoots) => Promise<unknown> {
   if (sub === 'register' && rest.length === 1 && rest[0] !== '') {
     return async (roots) => {
@@ -80,8 +72,6 @@ function parse(sub: string | undefined, rest: readonly string[]): (roots: SkillS
   return usage();
 }
 
-// Registers the file's sources at their verified content digests; returns the registry's new
-// revision (1 for the first). A source ID already registered refuses the whole file.
 export async function registerSkillSources(file: string, roots: SkillSourceRoots, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const registration = parseJson(await readRegularFile(file), registrationSchema);
   return withRegistryLock(roots.configRoot, async () => {
@@ -108,7 +98,6 @@ export async function registerSkillSources(file: string, roots: SkillSourceRoots
   });
 }
 
-// The installed skills: the folder (absent: undefined) and the lock file's skills (absent: undefined).
 interface Inventory {
   dir: string | undefined;
   lock: Record<string, LockEntry> | undefined;
@@ -130,12 +119,11 @@ async function readInventory(env: NodeJS.ProcessEnv): Promise<Inventory> {
   const bytes = await readRegularFile(source.lock).catch(absent);
   let lock: Record<string, LockEntry> | undefined;
   if (bytes !== undefined) {
-    // An object whose own skills is an object of well-formed entries, every one of them checked
-    // before any skill may rest on Git alone.
+    // Validate the entire lock so a malformed inventory cannot count as absent.
     let data: unknown;
     try {
       data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-    } catch { // not UTF-8 JSON: a malformed lock file
+    } catch { // Invalid UTF-8 or JSON rejects the lock file.
       return fail('the lock file is not JSON');
     }
     const skills = isObject(data) && Object.hasOwn(data, 'skills') ? data.skills : undefined;
@@ -148,7 +136,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// A lock entry as registration reads it: its origin and SKILL.md path, and its commit when it has one.
 interface LockEntry {
   sourceUrl: string;
   skillPath: string;
@@ -159,7 +146,8 @@ function isLockEntry(entry: unknown): entry is LockEntry {
   return isObject(entry) && typeof entry.sourceUrl === 'string' && typeof entry.skillPath === 'string' && (!Object.hasOwn(entry, 'commit') || typeof entry.commit === 'string');
 }
 
-// Each pinned skill an inventory lists matches it in both.
+// If the skill folder or lock entry exists, require both to agree with the pin.
+// If neither exists, the verified mirror content is enough.
 async function checkInventory(pin: SkillSourcePin, files: readonly SkillFile[], inventory: Inventory): Promise<void> {
   for (const [skill, dir] of Object.entries(pin.skills)) {
     const folder = inventory.dir === undefined ? undefined : join(inventory.dir, skill);
@@ -189,7 +177,6 @@ async function checkInventory(pin: SkillSourcePin, files: readonly SkillFile[], 
   }
 }
 
-// The regular files under folder by relative path; a link or a special file refuses it.
 async function installedFiles(folder: string, prefix = '', found = new Map<string, { bytes: Buffer; executable: boolean }>()): Promise<Map<string, { bytes: Buffer; executable: boolean }>> {
   for (const name of await readdir(folder)) {
     const path = join(folder, name);

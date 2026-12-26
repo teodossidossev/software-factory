@@ -1,15 +1,7 @@
-// The saved inputs of a journaled continuation's effects (src/workflow-continuation-journal.ts): one
-// sidecar per input in the job's folder, continuation-inputs/<sha256>.json, named by the SHA-256 of
-// its bytes. Its bytes are the canonical JSON (src/workflow-snapshot.ts's canonical) of the effect's
-// kind and its payload, so the same input is the same file and the same digest; the payload is frozen
-// before the write it feeds and read back on a replay instead of being computed again.
-//
-// A sidecar is written once, at mode 0600 as a complete file renamed into place (src/atomic.ts), in
-// a folder of mode 0700 that is no symbolic link. A read opens the file without following a link, as
-// a regular file with one link (readStateBytes), and verifies its bytes' digest against its name and
-// its payload's shape for the kind; anything else refuses (checkpoint_<problem>). Free text in a
-// payload (a Fix's title and body, an event's or an override's text) is redacted by the caller with
-// the checkpoint's redaction (checkpointRedactor) before it is saved.
+// Stores frozen inputs for journaled effects so replay can use the same bytes.
+// In continuation-inputs/<sha256>.json, the name hashes the canonical JSON of { kind, payload }.
+// The caller must scrub free text before saving. readStateBytes rejects links.
+// New files are published atomically at mode 0600. The directory is created at mode 0700.
 import { createHash } from 'node:crypto';
 import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -26,24 +18,21 @@ const time = z.iso.datetime();
 const iteration = z.int().min(1);
 const object = z.custom<Record<string, unknown>>((value) => isRecord(value));
 
-// The saved choice of a branch: a going on's Fix or rerun (rerun_review: the review's record removed
-// too), a Fix's launch or iteration-limit refusal, a preparation's staged Fix, guard Fix, guard stop or
-// preparation.
 export const BRANCH_CHOICES = ['fix', 'rerun', 'rerun_review', 'launch', 'refuse', 'staged_fix', 'guard_fix', 'guard_stop', 'prepare'] as const;
 export type BranchChoice = (typeof BRANCH_CHOICES)[number];
 
-// A preparation's guard branch's inputs: the scan it was chosen on (its hits with their text withheld,
-// guard.ts's withheldHit; the guard's error), the Guard fixes counted and whether the workspace was guarded.
+// Save the guard scan with the branch so replay can use it without scanning again.
+// Use withheldHit on the hits before saving.
 const guardScan = z.strictObject({
   hits: z.array(z.strictObject({ where: z.string(), match: z.string(), label: z.string(), secret: z.boolean() })),
   failed: z.strictObject({ code: z.string().min(1), message: z.string() }).nullable(), fixes: z.int().min(0), guarded: z.boolean().nullable(),
 });
 export type GuardScan = z.infer<typeof guardScan>;
 
-// The payload each kind saves (a Say saves none: its input is its held request's bytes).
+// Say uses its held request as input and has no sidecar.
 const PAYLOADS: Readonly<Record<Exclude<JournalKind, 'say'>, z.ZodType>> = {
   branch: z.strictObject({ choice: z.enum(BRANCH_CHOICES), inputs: guardScan.optional() }),
-  // unapplied: an Accept's, the findings it leaves unapplied as the ledger it wrote left them.
+  // unapplied holds leftover findings from Accept or evidence used to admit settlement.
   ledger: z.strictObject({ prior_sha256: sha256.nullable(), ledger: z.array(object), unapplied: z.array(object).optional() }),
   gate_override: z.strictObject({ source_iteration: iteration, override: z.strictObject({ at: time, code: z.string().min(1), unapplied: z.union([z.array(object), z.string()]) }) }),
   skip: z.strictObject({ source_iteration: iteration, skipped_at: time, suggestions_sha256: sha256 }),
@@ -59,17 +48,14 @@ const PAYLOADS: Readonly<Record<Exclude<JournalKind, 'say'>, z.ZodType>> = {
   launch: z.strictObject({ binding: z.union([z.string().min(1), z.int().min(0)]), check: z.string().min(1).nullable() }),
 };
 
-// The canonical bytes of an input and their digest.
 export function inputBytes(kind: Exclude<JournalKind, 'say'>, payload: unknown): { bytes: Buffer; sha256: string } {
   const bytes = Buffer.from(canonical({ kind, payload }), 'utf8');
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 
-// The folder of the job's sidecars, made when missing; refused when it is a link or no folder.
 async function inputsDir(jobDir: string): Promise<string> {
   const dir = join(jobDir, INPUTS_DIR);
   await mkdir(dir, { mode: 0o700 }).catch((error: unknown) => {
-    // A folder made before is the one to check below.
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
       throw error;
     }
@@ -84,8 +70,8 @@ async function inputsDir(jobDir: string): Promise<string> {
   return dir;
 }
 
-// An input saved for its kind (its payload checked first: malformed otherwise) and its digest; a
-// sidecar of the same bytes saved before is kept, verified.
+// Save the sidecar before recording its digest in the journal. A crash could otherwise leave
+// a journal entry whose input file is missing.
 export async function saveInput(jobDir: string, kind: Exclude<JournalKind, 'say'>, payload: unknown): Promise<string> {
   if (!PAYLOADS[kind].safeParse(payload).success) {
     throw stateError('checkpoint', 'malformed');
@@ -101,8 +87,6 @@ export async function saveInput(jobDir: string, kind: Exclude<JournalKind, 'say'
   return digest;
 }
 
-// The payload of a saved input, read back verified: its bytes' digest is its name, it is the input of
-// that kind, and its payload has the kind's shape. Missing: checkpoint_unreadable; else its problem.
 export async function readInput<T>(jobDir: string, kind: Exclude<JournalKind, 'say'>, digest: string): Promise<T> {
   if (!SHA256.test(digest)) {
     throw stateError('checkpoint', 'malformed');

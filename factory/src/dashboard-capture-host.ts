@@ -1,35 +1,7 @@
-// The dashboard capture on the host (captureDashboard; the dashboard screenshots step runs it): the
-// change's own package staged and compiled, then two sibling children, each supervised and the
-// fixture worker's lines relayed between them. The modules import one way only: this one the
-// sandbox helpers of src/dashboard-screenshots.ts and the protocol of src/dashboard-capture.ts,
-// neither of them this one.
-//
-// Every child runs in bubblewrap (captureSandboxArgs): the job's path denials hidden, the whole file
-// system read-only (the worktree too), /run hidden, a private /tmp, PID and network namespaces of
-// its own (loopback only), a clean environment (captureEnvironment) and only its own part of the
-// capture's scratch folder writable. Each runs from the factory's installation (installMount shows
-// it again where the denials hide it).
-//
-// 1. The stage (this module run with --stage), the whole scratch folder writable: the worktree's
-//    dashboard scripts compiled into scratch/web (its tsconfig.web.json, as scripts/build.mjs does);
-//    the worktree's factory/package.json, src and web copied to scratch/pkg, its workflows and static
-//    linked to the read-only worktree and its node_modules to the installation's real one; then
-//    pkg/src/dashboard-fixtures.ts compiled with the installed TypeScript into pkg/dist/src, so the
-//    compiled module resolves its imports against pkg (its PACKAGE_ROOT), the worktree's workflows
-//    and static files, and the installed packages.
-// 2. The fixture worker (dashboard-capture.js --fixture-worker <module>) and the driver
-//    (dashboard-capture.js --fixture-server), siblings in sandboxes of their own: the fixture
-//    worker sees pkg read-only and its own scratch/fixture, the rest of the scratch folder hidden;
-//    the driver sees scratch/web read-only, its own scratch/driver (Chrome's profile), the browser's
-//    files and the worktree's static files, the rest of the scratch folder hidden. The driver's
-//    stdin gets the changed paths and its stdout answers; its fd 3 carries its requests to the
-//    fixture worker's stdin, and the fixture worker's stdout its answers to the driver's fd 4, each
-//    line checked here (src/dashboard-capture.ts: framing, size, shape, ids, one request at a
-//    time, FIXTURE_TIMEOUT_MS for the metadata and for each reply). A fixture worker that exits,
-//    overflows, sends an invalid message or an error, or does not answer in time fails the whole
-//    capture with its reason: both children are killed.
-// Every child is killed and the scratch folder removed however the capture ends; no host path of
-// the scratch folder, the worktree or the installation reaches a reason.
+// Stages the worktree's dashboard in bubblewrap, then runs the fixture worker and browser driver
+// in separate sandboxes with private temporary directories and network namespaces.
+// Keep the worktree read-only, with separate writable scratch areas for the worker and driver.
+// Relay fixture traffic through the host to check the protocol before forwarding.
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
@@ -47,24 +19,19 @@ import { PACKAGE_ROOT } from './package-root.js';
 import type { DashboardShot } from './result-evidence.js';
 import { type HiddenMount, hiddenMounts } from './test-command.js';
 
-// What a capture gives: the labels it took (each page the driver selected, in each installed theme,
-// in order) and the screenshots in that order.
+// Each shot matches the label at the same index.
 export interface CaptureResult {
   expectedLabels: string[];
   shots: DashboardShot[];
 }
 
-// The most of the driver's answer read: every screenshot in base64, with room for the rest.
+// Allow room for base64 screenshots and the surrounding JSON.
 const MAX_ANSWER_BYTES = 12 * 1024 * 1024;
-// The most of a child's error output kept, for its last line.
 const MAX_STDERR_BYTES = 16 * 1024;
-// The runtime directories hidden whatever the path denials say (their sockets reach past any mount).
+// Hide /run as well as the job's denied paths to block host sockets there.
 const RUNTIME_DIRS = ['/run'];
-// The fixture module the stage compiles, as the reasons name it.
 const FIXTURE_SOURCE = 'factory/src/dashboard-fixtures.ts';
 
-// How a child ended: its exit, its stdout (bounded; none when the relay reads it), the last of its
-// stderr, and whether its time ran out, it was aborted or its answer was too long.
 interface Ended {
   code: number | null;
   stdout: Buffer;
@@ -74,18 +41,13 @@ interface Ended {
   overflow: boolean;
 }
 
-// A child started in bwrap (detached: its process group is killed whole): the child, how it ends,
-// and its kill.
 interface Supervised {
   child: ChildProcess | undefined;
   ended: Promise<Ended>;
   kill: () => void;
 }
 
-// Starts one child in bwrap until it ends, its time runs out (timeoutMs), the signal aborts it or
-// its collected stdout passes MAX_ANSWER_BYTES; input goes to its stdin (none: its stdin stays open
-// for the relay). With fds, its fds 3 and 4 are pipes too. Never throws for the child's own failure:
-// a spawn error ends it with code null.
+// Omit input to keep stdin open for the relay. Spawn failures resolve with code null.
 function startChild(bwrap: string, args: readonly string[], env: NodeJS.ProcessEnv, options: { input?: string; timeoutMs: number; signal: AbortSignal; collect: boolean; fds?: boolean }): Supervised {
   const ended: Ended = { code: null, stdout: Buffer.alloc(0), stderr: '', timedOut: false, aborted: false, overflow: false };
   let child: ChildProcess;
@@ -98,7 +60,7 @@ function startChild(bwrap: string, args: readonly string[], env: NodeJS.ProcessE
     if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
       try {
         process.kill(-child.pid, 'SIGKILL');
-      } catch { // the group is gone already
+      } catch { // The group may have exited before the signal arrived.
       }
     }
   };
@@ -154,20 +116,14 @@ function startChild(bwrap: string, args: readonly string[], env: NodeJS.ProcessE
   return { child, ended: done, kill };
 }
 
-// The last non-empty line of a child's output, on one line, at most 300 characters.
 function lastLine(text: string): string {
   return (text.split('\n').map((line) => line.trim()).filter((line) => line !== '').at(-1) ?? '').slice(0, 300);
 }
 
-// A compiler's first diagnostic (its first "error TS" line), else its last line.
 function diagnostic(text: string): string {
   return (text.split('\n').map((line) => line.trim()).find((line) => /error TS\d+/u.test(line)) ?? lastLine(text)).slice(0, 300);
 }
 
-// ---------- The relay ----------
-
-// The fixture worker's lines between the driver and it (the file's header). The first failure is
-// kept (reason) and ends both children (onFail); none is kept once the relay is closed.
 class Relay {
   reason: string | undefined;
   readonly #toDriver: Writable;
@@ -237,7 +193,6 @@ class Relay {
     this.#toDriver.write(`${JSON.stringify(value)}\n`);
   }
 
-  // The fixture worker ended while the capture still needed it.
   fixtureEnded(ended: Ended): void {
     this.fail(`the fixture worker exited (${ended.code === null ? 'killed' : `exit ${ended.code}`}${lastLine(ended.stderr) !== '' ? `: ${lastLine(ended.stderr)}` : ''}).`);
   }
@@ -258,13 +213,8 @@ class Relay {
   }
 }
 
-// ---------- The capture ----------
-
-// Each hidden mount of more once, after those of base.
 const merged = (base: readonly HiddenMount[], more: readonly HiddenMount[]): HiddenMount[] => [...base, ...more.filter((entry) => !base.some((each) => each.path === entry.path))];
 
-// The capture (the file's header): its labels and screenshots in their order. Throws CaptureAborted
-// on the signal, and dashboard_screenshots_missing with the reason otherwise.
 export async function captureDashboard(options: CaptureOptions): Promise<CaptureResult> {
   const started = Date.now();
   const left = (): number => CAPTURE_TIMEOUT_MS - (Date.now() - started);
@@ -277,7 +227,7 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
   const tmp = options.tmp ?? tmpdir();
   await sweepScratch(tmp);
   const scratch = realpathSync(await mkdtemp(join(tmp, SCRATCH_PREFIX)));
-  // No host path in a reason: the scratch folder, the worktree and the installation named by role.
+  // Hide host paths for the scratch directory, worktree and installation in fail() messages.
   const scrub = (reason: string): string => [[scratch, '<scratch>'], [worktree, '<worktree>'], [install, '<installation>']].reduce((text, [path, name]) => text.split(path!).join(name!), reason);
   const fail = (reason: string): FactoryError => new FactoryError(DASHBOARD_SCREENSHOTS_MISSING, scrub(reason).slice(0, 600));
   try {
@@ -289,7 +239,7 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
     const hidden = await hiddenMounts(paths, worktree);
     const bwrap = options.bwrap ?? 'bwrap';
     const factory = join(worktree, 'factory');
-    // The compiler, the installed packages, Node and the scripts by their real paths: the installation is bound back by those (installMount).
+    // Use real paths so the compiler and Node match the installation mounts.
     const tsc = realpathSync(fileURLToPath(new URL('node_modules/typescript/bin/tsc', PACKAGE_ROOT)));
     const modules = realpathSync(fileURLToPath(new URL('node_modules', PACKAGE_ROOT)));
     const node = realpathSync(process.execPath);
@@ -304,6 +254,7 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
       throw fail(staged.timedOut ? `compiling the dashboard's scripts and fixtures took longer than ${COMPILE_TIMEOUT_MS / 1000} s.` : stageReason(staged));
     }
     const browser = await browserMount(chrome, paths, hidden);
+    // Hide the rest of scratch from both children before binding back their own files.
     const ownScratch = { path: scratch, directory: true };
     const worker = realpathSync(fileURLToPath(new URL('dashboard-capture.js', import.meta.url)));
     const module = join(scratch, 'pkg', 'dist', 'src', 'dashboard-fixtures.js');
@@ -325,6 +276,7 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
       driver.kill();
     }
     const ran = await driver.ended;
+    // Close the relay before killing the worker so cleanup cannot be reported as a worker failure.
     relay?.close();
     fixture.kill();
     const fixtureEnd = await fixture.ended;
@@ -346,26 +298,22 @@ export async function captureDashboard(options: CaptureOptions): Promise<Capture
   }
 }
 
-// Why the stage failed: its own answer, else the last of its error output or its exit.
 function stageReason(staged: Ended): string {
   try {
     const answer = JSON.parse(staged.stdout.toString('utf8')) as { error?: unknown };
     if (typeof answer.error === 'string') {
       return answer.error;
     }
-  } catch { // no answer: the stage died before it gave one; its error output says why
+  } catch { // Invalid JSON falls back to stderr or the exit code.
   }
   return `staging the change's dashboard failed (${lastLine(staged.stderr) || `exit ${staged.code}`}).`;
 }
 
-// The driver's answer read: the pages it took (each a page hash, once) and one screenshot per label
-// of those pages in the installed themes, in exactly that order; or the driver's own reason, or why
-// its answer cannot be used.
 function workerShots(ran: Ended, fail: (reason: string) => FactoryError): CaptureResult {
   let answer: unknown;
   try {
     answer = JSON.parse(ran.stdout.toString('utf8'));
-  } catch { // no JSON: the driver died before it answered; its error output says why
+  } catch { // Invalid JSON cannot supply screenshots. Report stderr or the exit code.
     throw fail(`the capture ended without an answer (${lastLine(ran.stderr) || `exit ${ran.code}`}).`);
   }
   const record = answer as { error?: unknown; hashes?: unknown; shots?: unknown } | null;
@@ -393,9 +341,6 @@ function workerShots(ran: Ended, fail: (reason: string) => FactoryError): Captur
   };
 }
 
-// ---------- The stage ----------
-
-// The stage (the file's header, step 1), inside its sandbox: why it failed, or undefined.
 async function stage(factory: string, scratch: string, modules: string, tsc: string): Promise<string | undefined> {
   const run = (args: string[], cwd: string): { status: number | null; output: string } => {
     const result = spawnSync(process.execPath, [tsc, ...args], { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
@@ -407,6 +352,7 @@ async function stage(factory: string, scratch: string, modules: string, tsc: str
   }
   const pkg = join(scratch, 'pkg');
   try {
+    // Stage a package so compiled fixtures resolve worktree resources and installed dependencies.
     await mkdir(pkg, { mode: 0o700 });
     for (const name of ['package.json', 'src', 'web']) {
       await cp(join(factory, name), join(pkg, name), { recursive: true, dereference: true, errorOnExist: true, force: false });
@@ -425,9 +371,7 @@ async function stage(factory: string, scratch: string, modules: string, tsc: str
   return undefined;
 }
 
-// Run as `node dashboard-capture-host.js --stage <worktree's factory> <scratch> <installed
-// node_modules> <tsc>` (captureDashboard, inside its sandbox): exit 0, or exit 1 with
-// {"error": <why>} on stdout.
+// --stage runs inside the sandbox and writes JSON to stdout on failure.
 async function stageMain(argv: readonly string[]): Promise<void> {
   const [factory, scratch, modules, tsc] = argv;
   const reason = argv.length !== 4 ? 'the stage needs the worktree\'s factory, the scratch folder, node_modules and tsc.' : await stage(factory!, scratch!, modules!, tsc!).catch((error: unknown) => `staging failed (${(error as Error).name}).`);

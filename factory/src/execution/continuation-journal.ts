@@ -1,23 +1,7 @@
-// A journaled continuation's effects as its classic handler makes them (ADR 0006, an interrupted
-// step; the journal: src/workflow-continuation-journal.ts, the saved inputs: src/continuation-inputs.ts).
-//
-// Core.continueOnFirstChange and the decision's continueWith run the handler inside the
-// continuation's journal (journalScope) when its record has an intent. Each write the handler makes
-// through journaled (a ledger, a gate override, a Skip, a waiver, a Fix, an event, a job.json write,
-// a launch) is then one effect: on its first run its input is frozen (saved as a sidecar), the
-// effect recorded, the write made and the effect marked done once its proof is seen; on a replay
-// (the pickup, the gate barrier, the same command again) a done effect is skipped and its saved
-// input returned, and an effect recorded but not done is probed first and written again from its
-// saved input only when its proof is missing. Branches (journaledChoice) replay the saved choice.
-//
-// Every state change a journaled handler makes through Core.transition is a job_write
-// transition/<to>/<n> and an event state/<to>/<n>, n its one-based ordinal among the handler's
-// changes to that state (the same on a replay). job.json carries continuation_write with the
-// effect's identity and the event its continuation and effect tags: those are their proofs. A
-// missing state event is appended outside DecisionRecorder.record with its saved timestamp: the
-// recorder's pending-row reconciliation owns the decision row.
-//
-// Outside a journal (a classic job, a legacy continuation) each write runs as it did.
+// Replay continuation effects from saved inputs. See ADR 0006, Snapshot and restart.
+// Freeze each input before its write so replay can check the proof or repeat the same write.
+// Plan state events before writing job.json so a missing event can be recovered after a crash.
+// Replay missing state events outside DecisionRecorder, which reconciles its own pending rows.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -35,8 +19,6 @@ import { effectId, type JournalEffect, journalEntry, type JournalKind } from '..
 import { canonical } from '../workflow-snapshot.js';
 import { launchProved } from './continuation-effects.js';
 
-// The journal a handler runs in: the continuation's key, its job (by run), the store and the
-// redaction its inputs are scrubbed with, and the ordinals of its state changes so far by state.
 export interface JournalScope {
   key: string;
   workspace: string;
@@ -47,32 +29,26 @@ export interface JournalScope {
   store: WorkflowCheckpointStore;
   scrub: Scrub;
   ordinals: Map<string, number>;
-  // False once the handler returned: what it launched (a turn, a review, MR preparation's steps) runs
-  // on in its async context, outside the journal.
+  // Close the scope when the handler returns so work it launched cannot add effects.
   open: boolean;
-  // A stock continuation's decision applied (Core.applyInFlight) before its first effect is recorded:
-  // its first change; absent for a decision's continuation, consumed and staged in one write.
+  // Apply the command's decision before recording its first effect.
   apply?: () => Promise<void>;
-  // The launches this run staged (planLaunch): launched without a probe, their proof still to come.
+  // Launches staged by this invocation can skip the proof check.
   staged: Set<string>;
-  // Whether this run wrote a state change of the journal (Core's): its launch follows that publication
-  // here, whatever an earlier run staged, so it runs without a probe.
+  // This invocation's state write is enough to start the launch without checking old evidence.
   published: boolean;
 }
 
 export const journalScope = new AsyncLocalStorage<JournalScope>();
 
-// The job a journaled write names: its workspace and ticket, and its run when the caller has it.
 export type JournalJob = Pick<Job, 'workspace' | 'ticket'> & { created_at?: string };
 
-// The journal of the job's run, when work runs in one (another job's or run's is none).
 export function journalOf(job: JournalJob): JournalScope | undefined {
   const scope = journalScope.getStore();
   return scope !== undefined && scope.open && scope.workspace === job.workspace && scope.ticket === job.ticket && (job.created_at === undefined || scope.createdAt === job.created_at) ? scope : undefined;
 }
 
-// Runs work in the continuation's journal when the job's checkpoint holds its record with an intent;
-// else (a legacy continuation, none, a classic job) as it is. Only in the runner, as the lock's owner.
+// Call only from the runner that owns the job lock.
 export async function withJournal<T>(jobs: JobStore, stateDir: string, job: Job, key: string, work: () => Promise<T>, apply?: () => Promise<void>): Promise<T> {
   const scrub = await checkpointRedactor({ worktree: job.worktree ?? '', stateDir });
   const jobDir = jobs.dir(job.workspace, job.ticket);
@@ -91,14 +67,11 @@ export async function withJournal<T>(jobs: JobStore, stateDir: string, job: Job,
 
 const sha256 = (text: string | Buffer): string => createHash('sha256').update(text).digest('hex');
 
-// The effect of a kind and selector in the scope's journal as the checkpoint holds it now.
 async function entryOf(scope: JournalScope, kind: JournalKind, selector: string): Promise<JournalEffect | undefined> {
   return journalEntry((await scope.store.load())?.continuations?.[scope.key]?.intent, kind, selector);
 }
 
-// One effect (the file's header): fresh, the input a first run freezes (redacted by the caller with
-// scope.scrub); probe, whether the saved input's write is there already; write, the write from it.
-// The input used: the saved one on a replay. Outside a journal: fresh's input written, nothing kept.
+// The probe must check durable evidence for the saved input.
 export async function journaled<P>(job: JournalJob, kind: Exclude<JournalKind, 'say'>, selector: string, fresh: () => P | Promise<P>,
   probe: (saved: P) => Promise<boolean>, write: (saved: P) => Promise<void>): Promise<P> {
   const scope = journalOf(job);
@@ -124,8 +97,7 @@ export async function journaled<P>(job: JournalJob, kind: Exclude<JournalKind, '
   return input;
 }
 
-// An effect's input saved with its free text redacted (the scope's checkpointRedactor) and the effect
-// recorded, the continuation's decision applied first. The input as saved: what its write uses.
+// Use the returned redacted input for the write so replay uses the same values.
 export async function recordEffect<P>(scope: JournalScope, kind: Exclude<JournalKind, 'say'>, selector: string, input: P): Promise<P> {
   await scope.apply?.();
   const kept = redacted(scope, input);
@@ -134,44 +106,35 @@ export async function recordEffect<P>(scope: JournalScope, kind: Exclude<Journal
   return kept;
 }
 
-// A branch (go_on, fix, prepare): the choice decide makes, saved before anything depends on it, and
-// the saved one on a replay. Outside a journal: decide's.
+// Freeze the choice before a handler can change what it was based on.
 export async function journaledChoice<C extends BranchChoice>(job: JournalJob, selector: 'go_on' | 'fix' | 'prepare', decide: () => C | Promise<C>): Promise<C> {
   const saved = await journaled(job, 'branch', selector, async () => ({ choice: await decide() }), async () => true, async () => undefined);
   return saved.choice as C;
 }
 
-// A preparation's guard branch saved with the scan it was chosen on (decide's inputs), before anything
-// depends on it; a replay takes the saved branch and scan, decide not run (no scan again). Outside a
-// journal: decide's. A branch another step saved (staged_fix) has no inputs.
+// Replay reuses the saved scan. The staged_fix branch takes a saved Fix before scanning.
 export function journaledGuard(job: JournalJob, decide: () => Promise<{ choice: BranchChoice; inputs: GuardScan }>): Promise<{ choice: BranchChoice; inputs?: GuardScan }> {
   return journaled(job, 'branch', 'prepare', decide, async () => true, async () => undefined);
 }
 
-// The choice saved under a branch's selector in the job's journal; undefined outside one or before it.
 export async function savedChoice(job: JournalJob, selector: 'go_on' | 'fix' | 'prepare'): Promise<BranchChoice | undefined> {
   const scope = journalOf(job);
   return scope === undefined ? undefined : (await savedEffect<{ choice: BranchChoice }>(scope, 'branch', selector))?.input.choice;
 }
 
-// A going on's branch (TurnsPart.goOn), saved before anything depends on it: the user's Fix, or the
-// round again, the review's record removed too unless both verdicts were stored (rerun_review), the
-// gate's always. Replayed, the saved choice.
 export function goOnChoice(jobs: Pick<JobStore, 'readReview' | 'readGate'>, job: Job, claude: boolean, fix: boolean): Promise<'fix' | 'rerun' | 'rerun_review'> {
   return journaledChoice(job, 'go_on', async () => {
     if (fix) {
       return 'fix';
     }
     const review = claude ? await jobs.readReview(job.workspace, job.ticket, job.iteration) : undefined;
+    // At an escalation, ignore the stored gate verdict so Go on reruns Claude too if enabled.
     const gate = job.error?.code === 'escalated' ? undefined : await jobs.readGate(job.workspace, job.ticket, job.iteration);
     return claude && !(gate !== undefined && 'verdict' in gate && review !== undefined && 'verdict' in review) ? 'rerun_review' : 'rerun';
   });
 }
 
-// A review record a going on removes so its reviewer runs again (review_reset gate or review): in a
-// journal, bound to its iteration and the digest of the record selected, so a replay removes that
-// record or none (one gone or replaced since is never touched); a record missing at the first run is
-// no effect. Outside a journal, removed as it is.
+// Match the iteration and digest so a replay cannot delete a replacement review.
 export async function journaledReset(jobs: Pick<JobStore, 'readReview' | 'readGate' | 'removeReview' | 'removeGate'>, job: Job, which: 'gate' | 'review'): Promise<void> {
   const read = (iteration: number): Promise<unknown> => (which === 'gate' ? jobs.readGate(job.workspace, job.ticket, iteration) : jobs.readReview(job.workspace, job.ticket, iteration)).catch(() => undefined);
   const remove = (iteration: number): Promise<void> => (which === 'gate' ? jobs.removeGate(job.workspace, job.ticket, iteration) : jobs.removeReview(job.workspace, job.ticket, iteration));
@@ -187,29 +150,24 @@ export async function journaledReset(jobs: Pick<JobStore, 'readReview' | 'readGa
     async (saved) => (digestOf(await read(saved.iteration)) === saved.record_sha256 ? remove(saved.iteration) : undefined));
 }
 
-// The lines of the job's events.jsonl, parsed (a line cut off by a crash reads as nothing).
 async function events(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket'>): Promise<Array<Record<string, unknown> | undefined>> {
   return (await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch(() => '')).split('\n').map((line) => {
     try {
       return JSON.parse(line) as Record<string, unknown>;
-    } catch { // a cut line proves nothing
+    } catch { // A torn or empty line proves nothing.
       return undefined;
     }
   });
 }
 
-// Whether the log holds the event a continuation's effect appended (its tags).
 export async function hasTaggedEvent(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket'>, continuation: string, effect: string): Promise<boolean> {
   return (await events(jobs, job)).some((event) => event?.continuation === continuation && event.effect === effect);
 }
 
-// Whether the log holds a turn's prompt keyed with the continuation's launch (a Fix launch's proof).
 export async function hasKeyedPrompt(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket'>, continuation: string): Promise<boolean> {
   return (await events(jobs, job)).some((event) => typeof event?.prompt === 'string' && event.launch === continuation);
 }
 
-// An event of the job (event selector): in a journal, its exact record saved and appended once with
-// the continuation's and the effect's tags; outside one, appended as it is.
 export async function journaledEvent(jobs: Pick<JobStore, 'appendEvent'>, job: JournalJob, selector: string, record: () => EventRecord): Promise<void> {
   const scope = journalOf(job);
   const id = effectId('event', selector);
@@ -218,9 +176,7 @@ export async function journaledEvent(jobs: Pick<JobStore, 'appendEvent'>, job: J
     (saved) => jobs.appendEvent(job.workspace, job.ticket, { ...(saved.record as EventRecord), ...(scope !== undefined ? { continuation: scope.key, effect: id } : {}) }));
 }
 
-// An event a handler appends only after its publication, recorded in its journal before that
-// publication (its exact record saved now, appended later by journaledEvent or, after a cut, by the
-// reconciliation): a publication never finalizes a journal that misses it. Outside a journal, nothing.
+// Save the event before publishing the job change so reconciliation can append it after a crash.
 export async function planEvent(job: JournalJob, selector: string, record: () => EventRecord): Promise<void> {
   const scope = journalOf(job);
   if (scope === undefined || (await entryOf(scope, 'event', selector)) !== undefined) {
@@ -229,15 +185,12 @@ export async function planEvent(job: JournalJob, selector: string, record: () =>
   await recordEffect(scope, 'event', selector, { record: record() as unknown as Record<string, unknown> });
 }
 
-// A job.json write as a journal keeps it: the exact fields set and removed, and a transition's
-// action, source, destination, error, iteration and time.
 export interface JobWriteInput {
   set: Record<string, unknown>;
   remove: string[];
   transition?: { action: string; from: Job['state']; to: Job['state']; error: { code: string; message: string } | null; iteration: number; updated_at: string };
 }
 
-// The fields next sets and removes against job (continuation_write aside).
 export function jobDiff(job: Job, next: Job): Pick<JobWriteInput, 'set' | 'remove'> {
   const set: Record<string, unknown> = {};
   for (const [field, value] of Object.entries(next)) {
@@ -249,7 +202,6 @@ export function jobDiff(job: Job, next: Job): Pick<JobWriteInput, 'set' | 'remov
   return { set, remove };
 }
 
-// A saved job.json write applied to the job as it is now, tagged with the effect.
 export function applyJobWrite(job: Job, input: Pick<JobWriteInput, 'set' | 'remove'>, tag: Job['continuation_write']): Job {
   const next: Record<string, unknown> = { ...job, ...input.set };
   for (const field of [...input.remove, 'continuation_write']) {
@@ -258,9 +210,6 @@ export function applyJobWrite(job: Job, input: Pick<JobWriteInput, 'set' | 'remo
   return { ...(next as Job), ...(tag !== undefined ? { continuation_write: tag } : {}) };
 }
 
-// A job.json write outside a transition (job_write restore_stop, publish, restart): in a journal,
-// its fields frozen against job.json as it is before it, written with continuation_write and proved by
-// it; outside one, next written as it is.
 export async function journaledJobWrite(jobs: JobStore, selector: 'restore_stop' | 'publish' | 'restart', next: Job): Promise<void> {
   const scope = journalOf(next);
   const tag = scope === undefined ? undefined : { continuation: scope.key, effect: effectId('job_write', selector) };
@@ -269,10 +218,7 @@ export async function journaledJobWrite(jobs: JobStore, selector: 'restore_stop'
     async (saved) => jobs.write(scope === undefined ? next : applyJobWrite(await now(), saved, tag)));
 }
 
-// A ledger write (ledger accept, settle or fix): the ledger compute makes from the one it read (and an
-// Accept's unapplied findings), saved with the prior ledger's digest; proved by the ledger's digest.
-// The input used: the saved one on a replay, never computed again. A missing write is made only over
-// the ledger it was computed from (the saved prior digest): one changed since is checkpoint_conflict.
+// Refuse to replay a write over a ledger whose digest differs from the saved prior digest.
 export async function journaledLedger(jobs: Pick<JobStore, 'readLedger' | 'writeLedger'>, job: JournalJob, selector: 'accept' | 'settle' | 'fix', compute: () => { ledger: LedgerEntry[]; unapplied?: unknown[] } | Promise<{ ledger: LedgerEntry[]; unapplied?: unknown[] }>):
   Promise<{ ledger: LedgerEntry[]; unapplied?: unknown[] }> {
   const saved = await journaled(job, 'ledger', selector, async () => {
@@ -288,24 +234,18 @@ export async function journaledLedger(jobs: Pick<JobStore, 'readLedger' | 'write
   return { ledger: saved.ledger as unknown as LedgerEntry[], ...(saved.unapplied !== undefined ? { unapplied: saved.unapplied } : {}) };
 }
 
-// The key a launch's turn is keyed with (its prompt's launch): the journal's continuation; none outside one.
 export const launchKey = (job: JournalJob): string | undefined => journalOf(job)?.key;
 
-// The state a launch runs in: a Fix turn's working, a review's awaiting_review, MR preparation's
-// preparing_mr; the runner's pickup starts a launch interrupted there again (an interrupted step's
-// new attempt, ADR 0006).
+// Pickup can retry an interrupted launch from these states. See ADR 0006, Snapshot and restart.
 export const LAUNCH_STATES: Readonly<Record<'fix' | 'review' | 'mr_prep', Job['state']>> = { fix: 'working', review: 'awaiting_review', mr_prep: 'preparing_mr' };
 
-// A launch's input: bound to the workflow destination's attempt, else the job's counter (its
-// iteration, or MR preparation's attempts), and a Retry's named check.
+// A numeric binding is the iteration for a Fix or review, or mr_attempts for MR preparation.
 async function launchInput(scope: JournalScope, counter: number, check: string | null): Promise<{ binding: string | number; check: string | null }> {
   const record = (await scope.store.load())?.continuations?.[scope.key];
   return { binding: record?.route === 'workflow' && record.destination_attempt !== null ? record.destination_attempt : counter, check };
 }
 
-// A launch staged before the state change that publishes it: every effect a handler makes after its
-// publication is then in its journal before the job moves, so a pickup that finds the job moved on
-// never takes the recorded prefix for the whole journal. Recorded once; outside a journal, nothing.
+// Record the launch before writing the new job state so pickup knows to check for launch proof.
 export async function planLaunch(job: JournalJob, selector: 'fix' | 'review' | 'mr_prep', counter: number, check: string | null): Promise<void> {
   const scope = journalOf(job);
   if (scope === undefined || (await entryOf(scope, 'launch', selector)) !== undefined) {
@@ -315,12 +255,8 @@ export async function planLaunch(job: JournalJob, selector: 'fix' | 'review' | '
   scope.staged.add(selector);
 }
 
-// A launch (launch fix, review, mr_prep): staged (planLaunch) or recorded before it runs, and never
-// marked here: it is marked done only once its proof is seen (continuation-effects.ts's launchProved:
-// a keyed prompt, a bound result, a durable admission; at the settlement, the gate barrier or the
-// pickup), so a cut after it never finalizes its continuation without it. A launch an earlier run
-// recorded (a replay) launches nothing when its proof is there (marked now), else again (the
-// interrupted step's new attempt). A done launch: nothing. Outside a journal, launch runs as it is.
+// A launch stays open until its durable proof exists. Returning from launch proves nothing.
+// On replay, a launch staged by another invocation is probed unless this one published the state.
 export async function journaledLaunch(job: JournalJob, selector: 'fix' | 'review' | 'mr_prep', counter: number, check: string | null, launch: () => unknown): Promise<void> {
   const scope = journalOf(job);
   if (scope === undefined) {
@@ -344,22 +280,19 @@ export async function journaledLaunch(job: JournalJob, selector: 'fix' | 'review
   await launch();
 }
 
-// The next ordinal of a state change to the state in the scope (one-based).
+// Use a one-based ordinal per destination state so a replay produces the same selector.
 export function nextOrdinal(scope: JournalScope, to: string): number {
   const n = (scope.ordinals.get(to) ?? 0) + 1;
   scope.ordinals.set(to, n);
   return n;
 }
 
-// A saved effect's entry and input, when the scope's journal has it.
 export async function savedEffect<P>(scope: JournalScope, kind: Exclude<JournalKind, 'say'>, selector: string): Promise<{ entry: JournalEffect; input: P } | undefined> {
   const entry = await entryOf(scope, kind, selector);
   return entry === undefined ? undefined : { entry, input: await readInput<P>(scope.jobDir, kind, entry.input_sha256!) };
 }
 
-// Whether the journal the job's handler replays in holds a state change recorded and not yet proved
-// whose saved fields publish the decision (workflow_decision): a gate that applied the decision before
-// the cut lets the replay go on to that publication instead of deciding again.
+// If a gate already applied a decision, replay its pending publication without deciding again.
 export async function journalPublishes(job: JournalJob, decisionId: string): Promise<boolean> {
   const scope = journalOf(job);
   for (const entry of (await scope?.store.load())?.continuations?.[scope!.key]?.intent?.effects ?? []) {
@@ -371,27 +304,19 @@ export async function journalPublishes(job: JournalJob, decisionId: string): Pro
   return false;
 }
 
-// Free text as a journal saves it: redacted with the scope's redaction (outside one, as it is).
 export const scrubbed = (job: JournalJob, text: string): string => {
   const scope = journalOf(job);
   return scope === undefined ? text : safeText(text, scope.scrub);
 };
 
-// The keys whose string values are free text a saved input redacts: a finding's text, problem,
-// expected and evidence, a ledger entry's response, a note, a message (a stop's error among them), a
-// title, a body, a reason, a summary, a suggestion's what and why, a run's output tail, a user's words.
 const FREE_TEXT = new Set(['text', 'message', 'note', 'title', 'body', 'reason', 'detail', 'problem', 'expected', 'evidence', 'response', 'summary', 'what', 'why', 'tail', 'said']);
 
-// A value with its free text redacted with the journal's redaction, at any depth (a plain string
-// too); outside a journal as it is.
 export function scrubTexts<T>(job: JournalJob, value: T): T {
   const scope = journalOf(job);
   return scope === undefined ? value : redacted(scope, value);
 }
 
-// A saved input's free text (the values of FREE_TEXT keys, at any depth) redacted with the scope's
-// redaction; every other value as it is (ids, codes, states, times, paths, digests). A plain string
-// is free text.
+// Redact free text at any depth while preserving identifiers and digests needed for replay.
 function redacted<T>(scope: JournalScope, value: T): T {
   const walk = (item: unknown, free: boolean): unknown => {
     if (typeof item === 'string') {
@@ -405,17 +330,13 @@ function redacted<T>(scope: JournalScope, value: T): T {
   return walk(value, typeof value === 'string') as T;
 }
 
-// A file's SHA-256 (a ledger's, a record's) as the journal compares it; null when it is missing.
+// Hash the canonical value so formatting changes do not affect the digest.
 export const digestOf = (value: unknown): string | null => (value === undefined ? null : sha256(canonical(value)));
 
-// Whether a journaled continuation's effects all have their proof (the finalization's condition).
 export const journalDone = (record: ContinuationRecord | undefined): boolean => record?.intent !== undefined && record.intent.effects.every((effect) => effect.done);
 
-// The journal's reconciliation of a continuation whose publication was made (the shared step of the
-// live dispatch, the pickup, the gate barrier and the decision's publication): each recorded effect
-// not done is marked done once its proof is found: an event by its tags (a missing one appended now
-// from its saved record), a job.json write by its continuation_write, a branch by its record, any
-// other kind by the caller's probe for it (none: left open). True when every effect is done.
+// Reconcile after publication so a saved event is appended only for a job change that happened.
+// For effects other than events, job writes and branch choices, the caller provides proof.
 export async function reconcileJournal(jobs: JobStore, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, key: string, probes: Partial<Record<JournalKind, (entry: JournalEffect, input: unknown) => Promise<boolean>>> = {}): Promise<boolean> {
   const record = checkpoint.continuations?.[key];
   const jobDir = jobs.dir(job.workspace, job.ticket);

@@ -1,18 +1,6 @@
-// The workspace's rule checks: the mechanical rules the user writes per workspace in
-// <config dir>/checks.json (beside workspaces.json and norms.json), read at each use (no cache, no
-// restart), written only by the user; the pure evaluation of a change against them (ruleFindings);
-// and sf checks, the command of src/commands.ts's table (spread into its COMMANDS) that lists them.
-// The publish of each iteration (src/execution/turns.ts) runs the rules through checkIteration:
-// the record goes into meta.json (rule_checks), the section into the Report, and the review round
-// raises each finding as a factory fix item (ruleItems of src/ledger.ts).
-//
-// The file: {"version": 1, "workspaces": {"<workspace>": [<rule>, ...]}}. A rule has an id, a
-// message (the rule and where it is written), optional path globs and exceptions, and exactly one
-// of: added_line (a regular expression over the added lines), added_file (a glob over the added
-// files), max_files (a maximum count of changed files) or builtin (markdown_outside_scope,
-// changed_files_over_norm). A bad file never stops anything: a missing one is no rules, one that is
-// not JSON no rules with one problem, a rule that cannot be parsed one problem naming its place and
-// why, and is skipped while the others stay in force. Nothing here throws on the file's content.
+// Read the user's <config dir>/checks.json on each use. The factory never writes it.
+// The file holds {"version": 1, "workspaces": {"<workspace>": [<rule>, ...]}}.
+// Invalid rules are reported and skipped individually.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Answer, Command, Result } from './commands.js';
@@ -44,16 +32,12 @@ export const MAX_GLOBS = 50;
 export const MAX_GLOB_CHARS = 200;
 export const MAX_PATTERN_CHARS = 500;
 export const MAX_FILES_LIMIT = 100_000;
-// What ruleFindings gives at most: findings in all, line numbers per finding, characters of a line tested.
 export const MAX_FINDINGS = 100;
 export const MAX_FINDING_LINES = 10;
 export const MAX_LINE_CHARS = 2000;
 const MAX_SHOWN_CHARS = 40;
-// Every glob of paths when a rule has none.
 const EVERY_PATH = '**';
 
-// A rule in force. paths: the globs a file must match (['**'] when the file gives none); except:
-// the globs it must not match.
 interface RuleBase { id: string; message: string; paths: string[]; except: string[] }
 type RuleKind =
   | { kind: 'added_line'; pattern: string }
@@ -63,49 +47,39 @@ type RuleKind =
 export type CheckRule = RuleBase & RuleKind;
 export interface WorkspaceChecks { name: string; rules: CheckRule[] }
 
-// What readChecks gives: the file's path, whether there is one, the asked workspace (null: every
-// one), the rules in force by workspace in the file's order (the asked one alone, with no rules
-// when the file has no entry for it), and the whole file's problems.
+// A null workspace selects all entries. A named workspace with no entry gets empty rules.
+// Problems cover the entire file even when only one workspace is selected.
 export interface ChecksView { path: string; file: boolean; workspace: string | null; workspaces: WorkspaceChecks[]; problems: string[] }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const chars = (text: string): number => Array.from(text).length;
-// A line break: a message, one line, has none (a tab or any other character it may have). Built
-// from strings, so no line or paragraph separator stands raw in a regular expression literal,
-// where it would end the literal's line.
 const LINE_BREAK = new RegExp('[\\n\\r\\u000b\\u000c\\u0085\\u2028\\u2029]', 'u');
-// A control character or line break: a pattern or glob may have one, and the listing shows it
-// escaped (visible) so every value stays on its line; a message's tab is shown as it is.
+// Escape control characters to keep each value on one line. Messages may display tabs.
 const CONTROLS = new RegExp('[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029]', 'gu');
 const CONTROLS_BUT_TAB = new RegExp('[\\u0000-\\u0008\\u000a-\\u001f\\u007f\\u0085\\u2028\\u2029]', 'gu');
 const escaped = (char: string): string => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`;
 const visible = (text: string): string => text.replace(CONTROLS, escaped);
 const visibleLine = (text: string): string => text.replace(CONTROLS_BUT_TAB, escaped);
 
-// A value as a problem shows it: its JSON, cut to 40 characters.
 function shown(value: unknown): string {
   let text: string;
   try {
     text = JSON.stringify(value) ?? String(value);
-  } catch { // a value JSON cannot write (only from a caller, never from a parsed file): its String
+  } catch { // JSON serialization can fail on deep input. Fall back to String.
     text = String(value);
   }
   const all = Array.from(text);
   return all.length > MAX_SHOWN_CHARS ? `${all.slice(0, MAX_SHOWN_CHARS - 1).join('')}…` : text;
 }
 
-// A key of the file as a problem names it: as it is when plain, else its JSON cut to 40 characters.
 const keyName = (key: string): string => (/^[\w.-]{1,64}$/.test(key) ? key : shown(key));
 
-// A glob relative to the checkout, matched against the changed paths (matchesRuleGlob): 1 to 200
-// characters, no leading '/', no '..' segment (in a brace's alternative neither).
 export function isCheckGlob(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && chars(value) <= MAX_GLOB_CHARS
     && !value.startsWith('/') && !value.split(/[/{},]/).includes('..');
 }
 
-// A list of at most 50 globs: the error, or undefined when it is one. An empty list is one: as
-// paths it matches no file, so the rule never fires.
+// An empty paths list disables a rule. Omit paths to match every file.
 function globListError(value: unknown): string | undefined {
   if (!Array.isArray(value) || value.length > MAX_GLOBS) {
     return `not a list of at most ${MAX_GLOBS} globs (got ${shown(value)})`;
@@ -114,7 +88,6 @@ function globListError(value: unknown): string | undefined {
   return bad < 0 ? undefined : `[${bad}] is not a relative glob of at most ${MAX_GLOB_CHARS} characters without '..' (got ${shown(value[bad])})`;
 }
 
-// One rule of the file: the rule, or why it cannot be parsed.
 function parseRule(raw: unknown): CheckRule | string {
   if (!isRecord(raw)) {
     return `not an object (got ${shown(raw)})`;
@@ -135,7 +108,7 @@ function parseRule(raw: unknown): CheckRule | string {
   const value = raw[kind];
   let body: RuleKind;
   if (kind === 'added_line') {
-    // Any JavaScript regular expression of at most 500 characters: '' matches every added line.
+    // An empty pattern matches every added line.
     if (typeof value !== 'string' || chars(value) > MAX_PATTERN_CHARS) {
       return `added_line: not a regular expression of at most ${MAX_PATTERN_CHARS} characters (got ${shown(value)})`;
     }
@@ -178,8 +151,6 @@ function parseRule(raw: unknown): CheckRule | string {
   return { id, message, paths: [...(paths as string[])], except: [...(except as string[])], ...body };
 }
 
-// The rules in force of the parsed file by workspace (the asked one alone, or every one), and the
-// whole file's problems. file: undefined when there is no file.
 function resolveChecks(file: unknown, workspace: string | undefined): { workspaces: WorkspaceChecks[]; problems: string[] } {
   const problems: string[] = [];
   const workspaces: WorkspaceChecks[] = [];
@@ -198,7 +169,6 @@ function resolveChecks(file: unknown, workspace: string | undefined): { workspac
     if (Object.hasOwn(file, 'workspaces') && !isRecord(entries)) {
       problems.push(`workspaces: not an object (got ${shown(entries)}), no rules`);
     } else if (isRecord(entries)) {
-      // Every workspace's entry is checked, in the file's order; Object.keys: the entries' own keys only.
       for (const name of Object.keys(entries)) {
         const place = `workspaces.${keyName(name)}`;
         const list = entries[name];
@@ -233,8 +203,8 @@ function resolveChecks(file: unknown, workspace: string | undefined): { workspac
   return { workspaces, problems };
 }
 
-// The rule checks in force now, from <dir>/checks.json read at this call (dir: the configuration
-// directory, configDir(env)): of the workspace, or of every workspace without one. Never throws.
+// File read and parse failures never throw. They return no rules and one problem.
+// A missing file returns no rules and no problem.
 export async function readChecks(workspace: string | undefined, dir: string): Promise<ChecksView> {
   const path = checksFile(dir);
   const view = (file: unknown, exists: boolean, problem?: string): ChecksView => {
@@ -245,41 +215,33 @@ export async function readChecks(workspace: string | undefined, dir: string): Pr
     let text: string;
     try {
       text = await readFile(path, 'utf8');
-    } catch (error) { // no file: no rules; one that cannot be read: no rules, said once
+    } catch (error) {
       return (error as NodeJS.ErrnoException).code === 'ENOENT' ? view(undefined, false) : view(undefined, true, `${CHECKS_FILE} cannot be read: ${(error as Error).message}; no rules`);
     }
     let data: unknown;
     try {
       data = JSON.parse(text);
-    } catch (error) { // not JSON: no rules, said once
+    } catch (error) {
       return view(undefined, true, `${CHECKS_FILE} is not JSON: ${(error as Error).message}; no rules`);
     }
     return view(data, true);
-  } catch (error) { // never into a caller: no rules, said once
+  } catch (error) {
     return view(undefined, true, `${CHECKS_FILE} cannot be read: ${String((error as Error)?.message ?? error)}; no rules`);
   }
 }
 
-// ------------------------------------------------------------------ the evaluation
-
-// A rule's finding: on one file (path; lines: the first 10 matching line numbers of the file as
-// the change leaves it, for added_line, with matches the number of its matching lines), or on the
-// whole change (path '.', with count, the files counted, and limit, the most allowed). lines is []
-// for every finding but added_line's.
+// For a whole-change finding, path is '.' and count and limit are file counts.
+// For added_line, lines lists the first matching line numbers on the new side of the diff.
 export interface RuleFinding { rule: string; message: string; path: string; lines: number[]; matches?: number; count?: number; limit?: number }
-// The findings, the first 100 in the order of the rules, then of the files; more: how many more
-// there were; unchecked: the files with added lines that an added_line rule would check and the
-// cut Patch left out, or cut inside (fewer added lines in it than the file's additions).
+// More counts findings beyond MAX_FINDINGS. Unchecked counts files an added_line rule would
+// check whose added lines are partly or wholly missing from the truncated Patch.
 export interface RuleFindings { findings: RuleFinding[]; more: number; unchecked: number }
-// files: the change's files, whose additions count the whole change (checkIteration reads them
-// again when the Patch was cut: the file list's counts come from the cut Patch).
+// Use full addition counts in files to detect lines missing from a truncated Patch.
 export interface ChangeUnderCheck { files: FileChange[]; patch: string; truncated: boolean }
-// normFiles: the workspace's slice.change_max_files; agreedFiles: the Task's agreed_files, when it has one.
+// The Task's agreed_files replaces the workspace's slice.change_max_files when set.
 export interface CheckLimits { normFiles: number; agreedFiles: number | undefined }
 
-// A glob as a rule matches it: as scope: does (globToRegExp), and with the s flag, so a '*' or
-// '**' also matches a newline in a changed path ('**', the paths of a rule without any, matches
-// every path).
+// The s flag lets ** match newlines, so the default paths glob covers every file.
 const ruleGlobs = new Map<string, RegExp>();
 function matchesRuleGlob(path: string, glob: string): boolean {
   let regexp = ruleGlobs.get(glob);
@@ -290,17 +252,14 @@ function matchesRuleGlob(path: string, glob: string): boolean {
   return regexp.test(path);
 }
 
-// Whether one of the globs names the path.
 const named = (globs: readonly string[], path: string): boolean => globs.some((glob) => glob === path || matchesRuleGlob(path, glob));
 const inRule = (rule: CheckRule, path: string): boolean => named(rule.paths, path) && !named(rule.except, path);
 
-// A line as a rule tests it: its first 2,000 characters.
+// The cap counts code points, which can take two UTF-16 code units each.
 function head(line: string): string {
   return line.length <= MAX_LINE_CHARS ? line : Array.from(line.slice(0, 2 * MAX_LINE_CHARS)).slice(0, MAX_LINE_CHARS).join('');
 }
 
-// The added lines of a file's Patch section, each with its line number on the new side (from the
-// hunk headers).
 export function addedLines(section: string): Array<{ line: number; text: string }> {
   const added: Array<{ line: number; text: string }> = [];
   let next = 0;
@@ -313,7 +272,7 @@ export function addedLines(section: string): Array<{ line: number; text: string 
       inHunk = true;
       next = Number(hunk[1]);
     } else if (!inHunk || line.startsWith('\\')) {
-      continue; // a header line, or "\ No newline at end of file"
+      continue; // Skip Git's missing-newline marker.
     } else if (line.startsWith('+')) {
       added.push({ line: next, text: line.slice(1) });
       next += 1;
@@ -324,9 +283,7 @@ export function addedLines(section: string): Array<{ line: number; text: string 
   return added;
 }
 
-// The Patch text per file, by the changed path. Git ends a ---/+++ line whose path has a space with
-// a tab ("+++ b/my file.ts\t", quoted or not), which fileSections would keep in its key; so a
-// file's header lines (up to its first hunk) lose that tab first. Hunk lines stay as they are.
+// Strip Git's trailing tab from --- and +++ headers so paths with spaces match the file list.
 function sectionsByPath(patch: string): Map<string, string> {
   const lines: string[] = [];
   let header = false;
@@ -342,7 +299,6 @@ function sectionsByPath(patch: string): Map<string, string> {
   return fileSections(lines.join('\n'));
 }
 
-// The change's findings for the rules (as readChecks gives them), pure.
 export function ruleFindings(rules: CheckRule[], change: ChangeUnderCheck, limits: CheckLimits): RuleFindings {
   const all: RuleFinding[] = [];
   const unchecked = new Set<string>();
@@ -360,7 +316,6 @@ export function ruleFindings(rules: CheckRule[], change: ChangeUnderCheck, limit
       for (const file of files.filter((entry) => entry.status !== 'deleted')) {
         const section = sections.get(file.path);
         const added = section === undefined ? [] : addedLines(section);
-        // Cut off, or cut inside: fewer added lines in the Patch than the file has.
         if (change.truncated && added.length < file.additions) {
           unchecked.add(file.path);
         }
@@ -382,22 +337,17 @@ export function ruleFindings(rules: CheckRule[], change: ChangeUnderCheck, limit
     } else if (rule.builtin === 'changed_files_over_norm') {
       whole(files.length, limits.agreedFiles ?? limits.normFiles);
     } else {
-      const unknown: never = rule.builtin; // every built-in has its branch above
+      const unknown: never = rule.builtin;
       throw new Error(`unknown built-in check ${String(unknown)}`);
     }
   }
   return { findings: all.slice(0, MAX_FINDINGS), more: Math.max(0, all.length - MAX_FINDINGS), unchecked: unchecked.size };
 }
 
-// ------------------------------------------------------------------ an iteration's check
-
-// The record of an iteration's check, meta.json's rule_checks: what ruleFindings gave, and all of
-// the job's problems of checks.json at the publish (jobProblems), named in the Report or not.
+// meta.json stores every current problem, including those omitted from the Report.
 export interface RuleChecks extends RuleFindings { problems: string[] }
 
-// What checkIteration checks: the iteration's file list and Patch against the job's base (as the
-// reviewers see them), and the meta.json of the iteration before (undefined for the first); earlier
-// reads an older one, so the problems compare with the latest record when the one before has none.
+// Supply the file list and Patch against the job's base commit.
 export interface IterationUnderCheck {
   workspace: Workspace;
   ticket: string;
@@ -407,15 +357,12 @@ export interface IterationUnderCheck {
   truncated: boolean;
   previous: IterationMeta | undefined;
   earlier?: (iteration: number) => Promise<IterationMeta>;
-  // The added lines of paths in the whole change (treeChanges of src/patch.ts), read when the
-  // Patch was cut: files' counts come from the cut Patch, 0 for a file after the cut.
+  // Get full addition counts because files may show zero additions beyond the Patch cutoff.
   counts?: (paths: string[]) => Promise<Array<{ path: string; added: number }>>;
 }
 
-// The change's files with the whole change's added lines when the Patch was cut and counts can read
-// them; when they cannot (said in the log), a file not deleted without added lines in the cut Patch
-// counts as having one, and the file the Patch ends in (maybe cut inside) as having more than it
-// shows, so a file the cut left out or cut short is counted unchecked rather than missed.
+// If counting fails, assume the last Patch section may be incomplete and files with no visible
+// additions may have been omitted. This keeps them eligible to be reported as unchecked.
 async function wholeCounts(input: IterationUnderCheck, rules: CheckRule[]): Promise<FileChange[]> {
   if (!input.truncated || input.counts === undefined || !rules.some((rule) => rule.kind === 'added_line')) {
     return input.files;
@@ -430,17 +377,13 @@ async function wholeCounts(input: IterationUnderCheck, rules: CheckRule[]): Prom
   }
 }
 
-// The problems of checks.json that are a job's of the workspace: its entry's and its rules' (the
-// place workspaces.<name>: or workspaces.<name>[), and the whole file's (not JSON, unreadable,
-// version, an unknown top-level key, workspaces: not an object). Other workspaces' are not its.
+// Include top-level problems even when an unknown key starts with 'workspaces.'.
 export function jobProblems(problems: string[], workspace: string): string[] {
   return problems.filter((problem) => !problem.startsWith('workspaces.') || problem.endsWith(': unknown key, ignored')
     || problem.startsWith(`workspaces.${workspace}:`) || problem.startsWith(`workspaces.${workspace}[`));
 }
 
-// The problems the latest record of the job holds: the previous iteration's, or, when it has no
-// record, the one before it, and so on. One that cannot be read ends the search (said in the log):
-// its problems are named again rather than lost.
+// If an older record cannot be read, report current problems again so they are visible.
 async function namedBefore(input: IterationUnderCheck): Promise<string[]> {
   let meta = input.previous;
   while (meta !== undefined && meta.rule_checks === undefined && meta.iteration > 1 && input.earlier !== undefined) {
@@ -455,25 +398,18 @@ async function namedBefore(input: IterationUnderCheck): Promise<string[]> {
   return Array.isArray(problems) ? problems.filter((problem): problem is string => typeof problem === 'string') : [];
 }
 
-// A finding's line numbers: the first 10, and how many more lines matched.
 function findingLines(finding: RuleFinding): string {
   const more = (finding.matches ?? finding.lines.length) - finding.lines.length;
   return `${finding.lines.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
 }
 
-// One line of the Report's section: path, lines or the count and limit, rule id, message.
 function findingLine(finding: RuleFinding): string {
   const where = finding.path === '.' ? ` ${finding.count} changed files, more than ${finding.limit}` : finding.lines.length > 0 ? ` lines ${findingLines(finding)}` : '';
   return `- \`${visible(finding.path)}\`${where}: ${finding.rule}: ${visibleLine(finding.message)}`;
 }
 
-// The workspace's rule checks on an iteration at its publish: checks.json, the norm
-// (slice.change_max_files) and the Task's agreed_files read at this call. The record (rule_checks)
-// when the workspace has rules in force or problems of its own; none otherwise, nor when the Task
-// file cannot be read (said in the log: the publish never fails on it). The Report's section lists
-// the findings ("No finding." when rules ran and found nothing), the files the cut Patch left
-// unchecked, and each problem the latest record did not hold: each is named once per job. The
-// configuration directory's path shows as <config dir>.
+// Omit configuration problems from the Report if the latest checks record contains them.
+// If the Task cannot be read, log the failure and let publication proceed without checks.
 export async function checkIteration(input: IterationUnderCheck): Promise<{ checks?: RuleChecks; section?: string }> {
   const name = input.workspace.name;
   const view = await readChecks(name, input.configDir);
@@ -507,11 +443,7 @@ export async function checkIteration(input: IterationUnderCheck): Promise<{ chec
   return lines.length === 0 ? { checks } : { checks, section: ['## Rule checks', '', ...lines].join('\n') };
 }
 
-// ------------------------------------------------------------------ sf checks
-
-// The command of the table in src/commands.ts (spread into its COMMANDS): a read, so it answers
-// while sf update drains or builds. [workspace] is checked by checkArgs as a name; the registry is
-// not read.
+// The workspace argument can name a checks.json entry absent from the registry.
 export const CHECKS_COMMANDS = {
   checks: {
     name: 'checks', args: ['[workspace]'], openWhileUpdating: true,
@@ -520,7 +452,6 @@ export const CHECKS_COMMANDS = {
   },
 } satisfies Record<string, Command>;
 
-// A rule's kind with its pattern or limit, as sf checks shows it.
 function ruleWhat(rule: CheckRule): string {
   switch (rule.kind) {
     case 'added_line': return `added_line /${visible(rule.pattern)}/`;
@@ -530,8 +461,6 @@ function ruleWhat(rule: CheckRule): string {
   }
 }
 
-// sf checks's lines: the file's path, per workspace its name and a line per rule (id, kind, pattern
-// or limit, paths, except) with its message under it, then the problems.
 export function checksLines(view: ChecksView): string[] {
   const where = !view.file ? ' (no file)' : view.workspace !== null ? ` (workspace ${view.workspace})` : '';
   return [
@@ -543,12 +472,10 @@ export function checksLines(view: ChecksView): string[] {
         `    ${visibleLine(rule.message)}`,
       ])),
     ]),
-    // A problem may quote an error's message (JSON.parse's quotes the file): escaped, it stays on its line.
     ...(view.problems.length === 0 ? [] : ['problems:', ...view.problems.map((problem) => `  ${visible(problem)}`)]),
   ];
 }
 
-// How the CLI shows the answer (src/commands.ts ANSWERS); problems do not make sf exit 1.
 export const CHECKS_ANSWERS: ReadonlyArray<[Command, (result: Result) => Answer]> = [
   [CHECKS_COMMANDS.checks, (result) => ({ lines: checksLines(result as unknown as ChecksView), failed: false })],
 ];

@@ -1,14 +1,6 @@
-// board-cards.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after board.js,
-// built from web/board-cards.ts into dist/web/: the board's job cards and plan cards (board.js
-// places them). A Working card says the step, a thin progress bar, the ready estimate and the cost
-// so far; a Needs you card the user's ring dot, how long it waits, what it waits for, the notices
-// that apply and one button; a waiting plan's card Open the plan. Every card opens the job's Stream
-// (or the plan) and holds at most one button. Also Start now…'s words. A classic script, loaded in
-// order with defer, sharing the page's globals with the others. This file has no import or export
-// on purpose: the compiler keeps it a script, so its top-level names stay the page's globals.
+// board-cards.js, renders the board's job and plan cards. Each card has at most one action button.
 'use strict';
 
-// The step a working job is on, in words.
 function stepOf(job: JobRow): string {
   if (landingOf(job) !== null) {
     return 'Landing';
@@ -31,8 +23,6 @@ function stepOf(job: JobRow): string {
   }
 }
 
-// A working job's limit in words: the login retry or the usage limit's reset, and once it passed,
-// that the user resumes it on the job's page.
 function limitWords(job: JobRow): string {
   if (job.limit?.reset_seen === true) {
     return job.limit.kind === 'login' ? 'The Claude login retry is due. Open the job to resume.' : 'The usage limit reset. Open the job to resume.';
@@ -44,7 +34,6 @@ function limitWords(job: JobRow): string {
   return `${who === 'The' ? 'The' : `The ${who}`} usage limit resets at ${limitClock(job) ?? 'its reset'}; the job holds its slot.`;
 }
 
-// The thin progress bar of a working job: the steps done of all, none without steps.
 function thinProgress(job: JobRow): HTMLElement[] {
   const steps = job.progress?.steps ?? [];
   if (steps.length === 0) {
@@ -58,7 +47,6 @@ function thinProgress(job: JobRow): HTMLElement[] {
   return [bar];
 }
 
-// The first line of a job card: the key and the workspace chip, then right-aligned extra.
 function jobHead(job: JobRow, extra: HTMLElement | null): HTMLElement {
   const row = el('div', 'row1');
   row.append(el('span', 'key', job.ticket), wsChip(job.workspace));
@@ -68,17 +56,11 @@ function jobHead(job: JobRow, extra: HTMLElement | null): HTMLElement {
   return row;
 }
 
-// The actors of a Now line drawn in the factory's colour.
 const FACTORY_ACTORS: readonly string[] = ['Factory', 'MR writer'];
 
-// A job's known cost in words, for its Working card, its page's header and its Home card: "$1.23",
-// "at least $1.23" while a part of it is not known (a row without the field, of an older server,
-// counts as complete), each with " so far" when soFar (the card and the header, while the job runs).
+// A missing cost_complete field counts as complete.
 const costWords = (job: JobRow, soFar: boolean): string => `${job.cost_complete === false ? 'at least ' : ''}${money(job.cost_usd)}${soFar ? ' so far' : ''}`;
 
-// A Working card: the step, the thin progress, the ready estimate and the cost so far (only a
-// positive one); a parked job's limit in words; Paused's Resume, the one button, while the job's
-// actions offer it.
 function workingCard(job: JobRow): HTMLLIElement {
   const key = keyOf(job);
   const item = boardCard(key, job.workspace);
@@ -116,11 +98,9 @@ function workingCard(job: JobRow): HTMLLIElement {
   } else {
     const now = nowLine(job);
     const line = el('div', 'meta now');
-    // The actor in its colour: the factory's for the Factory and the MR writer, else the Implementer's.
     line.append(el('b', FACTORY_ACTORS.includes(now.who) ? 'factory' : '', now.who), document.createTextNode(` ${now.what}`));
     line.setAttribute('title', now.what);
     item.append(line);
-    // MR preparation's running e2e run: its Cypress progress below.
     if (job.state === 'preparing_mr' && typeof job.cypress_progress === 'string' && job.cypress_progress !== '') {
       item.append(el('div', 'meta progress', job.cypress_progress));
     }
@@ -129,8 +109,6 @@ function workingCard(job: JobRow): HTMLLIElement {
   return item;
 }
 
-// A Needs you card's first line, with how long it waits ("waiting 14 min"; "waiting" alone for a
-// time that does not parse).
 function waitingAge(since: string): HTMLElement {
   const at = Date.parse(since);
   const age = el('span', 'money age', Number.isFinite(at) ? `waiting ${dur(Date.now() - at)}` : 'waiting');
@@ -138,8 +116,6 @@ function waitingAge(since: string): HTMLElement {
   return age;
 }
 
-// The notices of a waiting job that apply: a refused hand-over, a changed Task file, the turn
-// limit, the last review's comments.
 function noticesOf(job: JobRow): HTMLElement[] {
   const notes: HTMLElement[] = [];
   const skipped = skippedNote(job).trim();
@@ -155,7 +131,6 @@ function noticesOf(job: JobRow): HTMLElement[] {
   return [...notes, ...lastReviewCardLine(job)];
 }
 
-// The one button of a Needs you job card and what the card says above it.
 function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLElement | null } {
   const key = keyOf(job);
   if (job.state === 'ready_for_human_review') {
@@ -171,8 +146,6 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
   if (job.state === 'pushed') {
     return { say: 'Pushed and waiting for merge', sayClass: '', action: discussAction(job) };
   }
-  // A stop: a failed push points at the Merge request screen, which pushes again; a decision with
-  // findings to decide at the stop block, any other at the box.
   const stop = stopEntry(job.stop_code, job.error?.message);
   if (job.stop_code === 'mr_push_failed' || job.stop_code === 'mr_push_protected') {
     return { say: stop.reason, sayClass: 'err', action: button('btn primary small', 'View merge request', { open: key, screen: 'mr' }) };
@@ -185,8 +158,6 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
   return { say, sayClass: 'ask', action: button('btn primary small', 'Open the decision', { open: key, focus }) };
 }
 
-// Discuss the result of a pushed job, while the server offers it (planner.discuss): the ChatGPT
-// link, Claude Code's Discuss (the job page's planner block), or the message to copy.
 function discussAction(job: JobRow): HTMLElement | null {
   const planner = job.planner;
   const discuss = planner?.discuss ?? null;
@@ -209,8 +180,6 @@ function discussAction(job: JobRow): HTMLElement | null {
   return copy;
 }
 
-// A Needs you job card (also Stopped and Pushed): the user's ring dot, how long it waits, what it
-// waits for, the notices that apply, the one button, and its last outcome.
 function needsCard(job: JobRow): HTMLLIElement {
   const key = keyOf(job);
   const item = boardCard(key, job.workspace);
@@ -248,14 +217,12 @@ function needsCard(job: JobRow): HTMLLIElement {
   return item;
 }
 
-// The user's own step: the prototype's ring dot.
 function youDot(): HTMLElement {
   const dot = el('i', 'youdot');
   dot.setAttribute('aria-hidden', 'true');
   return dot;
 }
 
-// A plan whose planner waits for the user's answer: Open the plan, its one button.
 function planCard(row: TicketRow): HTMLLIElement {
   const key = keyOf(row);
   const item = boardCard(key, row.workspace);
@@ -269,9 +236,7 @@ function planCard(row: TicketRow): HTMLLIElement {
   return item;
 }
 
-// What Start now… adds to the start's text: the tickets it waits for that are not merged (a start
-// by hand does not wait for them), and for a queued ticket how many tickets ahead of it in the
-// global queue it passes.
+// A manual start can bypass unmerged dependencies and the global queue.
 function startNowText(row: TicketRow): string {
   const open = landsAfter(row).filter((dep) => depState(dep) !== 'merged').map((dep) => depLabel(keyOf(dep), row.workspace));
   const waits = open.length > 0 ? ` It lands after ${open.join(', ')}, not merged yet: a start by hand does not wait for them.` : '';

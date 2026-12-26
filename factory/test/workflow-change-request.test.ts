@@ -1,5 +1,5 @@
 // A change the user asks for in a finished job (ready for the user's review, or handed over to the
-// checkout) of the workflow engine, through the real sf serve, runner, CLI and dashboard with the fake
+// checkout), through the real sf serve, runner, CLI and dashboard with the fake
 // Claude: the message enters a new Fix attempt on the run's frozen workflow, and the review, MR
 // preparation, commit and hand-over follow again (src/execution/workflow-command.ts). Its refusals, each
 // before the job's first write; the review rounds' caps; the last review and its triage; the runner

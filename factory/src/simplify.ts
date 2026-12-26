@@ -1,10 +1,5 @@
-// The simplification pass: reviewers add, nobody removes. Once per job, after the deciding
-// clean verdict of a job that had review fixes, a fresh read-only Agent SDK query() (the review's
-// tools, isolation and sandbox, src/review.ts) reads the Task file without its Fix sections, the
-// user's messages to the job, the final Patch, the findings ledger and the files each Fix section's iteration changed, and names
-// what in the change exists only to satisfy a review item and is not needed for the Task. Never
-// what a fixed blocker entry needed: the prompt says so, and the factory drops a suggestion that
-// names one (guardSuggestions). Knows nothing about job states; the Execution applies the outcome.
+// The read-only simplification pass looks for review fixes the Task can do without.
+// Protect fixed blockers by both ledger ID and path.
 import * as z from 'zod/v4';
 import { fixHeadings } from './fix-history.js';
 import type { UserMessage } from './job-stream.js';
@@ -15,11 +10,8 @@ import { cutBuffer, MAX_REVIEW_PATCH_BYTES, oneLine, type ReviewOptions, runStru
 import { omittedLines, SKILL_BLOCKS_LINE } from './skills.js';
 import { TASK_DIR } from './task-file.js';
 
-// The stop that offers the suggestions to the user.
 export const SIMPLIFY_CODE = 'simplify_offered';
-// The title of the Fix section the user's Simplify writes (## Fix N: Simplify).
 export const SIMPLIFY_TITLE = 'Simplify';
-// The response and the settlement note of a suggestion the user chose to apply (its ledger entry).
 export const SIMPLIFY_NOTE = "removed by the user's choice";
 
 const suggestion = z.strictObject({
@@ -35,13 +27,11 @@ export const simplifyOutput = z.strictObject({
 });
 export type Suggestion = z.output<typeof suggestion>;
 export type SimplifyOutput = z.output<typeof simplifyOutput>;
-// The schema sent as outputFormat: draft-07 without $schema, as the review's.
 const { $schema: _draft, ...simplifySchema } = z.toJSONSchema(simplifyOutput, { target: 'draft-7' });
 export const SIMPLIFY_SCHEMA: Record<string, unknown> = simplifySchema;
 
-// A Fix section of the job and the files its iteration changed (undefined when that is not known:
-// the iteration that answered it, or the one before, is missing). legacy: a Fix section the Task
-// file held before the job's first Fix (src/fix-history.ts), whose files are never known.
+// Files are undefined when the iteration diffs are unavailable.
+// A legacy Fix predates the job's first Fix and always has unknown files.
 export interface FixFiles {
   fix: number;
   files: string[] | undefined;
@@ -51,53 +41,42 @@ export interface FixFiles {
 export interface SimplifyInput {
   ticket: string;
   iteration: number;
-  // The Task file as in the worktree; its Fix sections are cut (withoutFixSections).
+  // Use the job's saved review copy to avoid trusting worktree edits.
   task: string;
   patch: Buffer;
   patchTruncated: boolean;
   ledger: LedgerEntry[];
   fixes: FixFiles[];
-  // The text of the skills the job's workflow names at the step (src/last-review.ts's skillsMethod), and
-  // the skill files left out of it; absent: the pass follows none.
   method?: { text: string; omitted: string[] };
-  // The user's messages to the job up to and including this iteration (messagesUpTo of
-  // src/execution/review-attempt-input.ts); without one the prompt says nothing of them.
+  // Include messages through the reviewed iteration.
   userMessages?: UserMessage[];
 }
 
-// The Task file up to its first `## Fix N` heading outside a backtick or tilde fence, a pointer
-// line of an earlier Fix included: the factory appends every Fix section at the end
-// (src/task-file.ts, appendFix; the scan is src/fix-history.ts's).
+// Fix sections are appended at the end. Cut at the first unfenced Fix heading, including pointers.
 export function withoutFixSections(task: string): string {
   const first = fixHeadings(task)[0];
   return first === undefined ? task : `${task.slice(0, first.at).trimEnd()}\n`;
 }
 
-// The numbers of the Task file's Fix sections and pointer lines, in order.
 export function fixNumbers(task: string): number[] {
   return fixHeadings(task).map((heading) => heading.n);
 }
 
-// The files whose diff differs between two Patches against the same base: what the later
-// iteration changed.
+// Compare Patches against the same base to isolate what the later iteration changed.
 export function changedBetween(before: string, after: string): string[] {
   const old = fileSections(before);
   const next = fileSections(after);
   return [...new Set([...old.keys(), ...next.keys()])].filter((path) => old.get(path) !== next.get(path)).sort();
 }
 
-// The entries a suggestion may never undo: the fixed blockers.
 const isFixedBlocker = (entry: LedgerEntry): boolean => entry.status === 'fixed' && entry.severity === 'blocker';
 
-// A path as the factory compares it: on one line, without a leading "./" or "/" and trailing "/".
 const pathKey = (path: string): string => oneLine(path).replace(/^(?:\.\/|\/)+/u, '').replace(/\/+$/u, '');
 
-// The paths of the fixed blocker entries: a suggestion on one is withheld, whatever ids it names.
 export function protectedPaths(ledger: LedgerEntry[]): string[] {
   return [...new Set(ledger.filter(isFixedBlocker).map((entry) => pathKey(entry.path)).filter((path) => path !== ''))].sort();
 }
 
-// One ledger entry on one line, for the prompt: every entry, with its status and how it was settled.
 function entryLine(entry: LedgerEntry): string {
   const parts = [`- ${entry.id} · ${entry.status} · ${entry.severity} · ${entry.reviewer} · \`${oneLine(entry.path)}\`: ${oneLine(entry.problem)} Expected: ${oneLine(entry.expected)}`];
   if (oneLine(entry.response) !== '') {
@@ -112,9 +91,6 @@ function entryLine(entry: LedgerEntry): string {
   return parts.join(' ');
 }
 
-// The prompt of the pass: the question, the rules (above all: never undo a fixed blocker), the step's
-// skills when it has any, then the Task file without its Fix sections, the user's messages when there
-// are any, the ledger, the files of each Fix section and the final Patch.
 export function simplifyPrompt(input: SimplifyInput): string {
   const { ticket, userMessages = [] } = input;
   const protectedIds = input.ledger.filter(isFixedBlocker).map((entry) => entry.id);
@@ -165,9 +141,7 @@ export function simplifyPrompt(input: SimplifyInput): string {
   ].join('\n');
 }
 
-// The suggestions the factory offers, and those it drops: one that names a fixed blocker entry, or
-// is on the path of one, could undo what that fix established. The path check does not trust the
-// pass's ledger_ids: an empty list on a blocker's file is withheld as well.
+// Check paths as well as IDs because a suggestion can omit a fixed blocker's ID.
 export function guardSuggestions(suggestions: Suggestion[], ledger: LedgerEntry[]): { kept: Suggestion[]; dropped: Suggestion[] } {
   const blockers = new Set(ledger.filter(isFixedBlocker).map((entry) => entry.id));
   const paths = new Set(protectedPaths(ledger));
@@ -175,19 +149,16 @@ export function guardSuggestions(suggestions: Suggestion[], ledger: LedgerEntry[
   return { kept: suggestions.filter((candidate) => !dropped.includes(candidate)), dropped };
 }
 
-// Runs the pass; never throws but its path denials' error (runStructuredSession). options.pathDenials
-// builds the session's path denials, as for the review.
+// Session failures return a failed outcome. Path-denial setup and guarded cleanup can reject.
 export function runSimplify(prompt: string, options: ReviewOptions): Promise<StructuredOutcome<SimplifyOutput>> {
   return runStructuredSession(prompt, options, { schema: SIMPLIFY_SCHEMA, output: simplifyOutput, noun: 'simplification pass', outputNoun: 'answer' });
 }
 
-// One suggestion on one line.
 export function suggestionLine(item: Suggestion): string {
   const ids = item.ledger_ids.length > 0 ? `; added for ${item.ledger_ids.join(', ')}` : '';
   return `\`${oneLine(item.path)}\`: ${oneLine(item.what)} Why: ${oneLine(item.why)} (saves about ${item.saves_lines} lines${ids})`;
 }
 
-// The message of the simplify_offered stop: the suggestions and the two choices.
 export function offerMessage(suggestions: Suggestion[]): string {
   const saves = suggestions.reduce((total, item) => total + item.saves_lines, 0);
   return stopMessage(
@@ -199,9 +170,7 @@ export function offerMessage(suggestions: Suggestion[]): string {
   );
 }
 
-// The user chose Simplify: one ledger entry per suggestion (reviewer simplify, accepted_risk with
-// SIMPLIFY_NOTE: a reviewer item that reopens one is dropped), asked in Fix fix, and
-// the body of that Fix section.
+// Use accepted_risk so review findings that try to bring back the same item are dropped.
 export function simplifyFix(ledger: LedgerEntry[], summary: string, suggestions: Suggestion[], fix: number, at: string): { ledger: LedgerEntry[]; content: string } {
   let number = nextNumber(ledger);
   const entries: LedgerEntry[] = suggestions.map((item) => {

@@ -1,6 +1,5 @@
-// The YAML in the Workflow page's answer (src/dashboard-workflow.ts projectWorkflowView): the workflow
-// as the page's YAML shows it (definition), an allowlist as the rest of the answer is, and the lines of
-// each step in that text (stepLines).
+// Build the Workflow page's YAML and locate its steps. Use an allowlist to keep action settings
+// and command bodies out of the response because they can contain credentials.
 import { isMap, isSeq, LineCounter, parseDocument, type YAMLMap } from 'yaml';
 import { budgetCopy, modelOrNull, plainOrNull, predicateCopy, sessionCopy, type WorkflowViewTransition } from './dashboard-workflow.js';
 import type { WorkflowViewLimits } from './dashboard-workflow-limits.js';
@@ -10,7 +9,6 @@ import { APPROVAL_STAGE, isGroup, type Node, PLAN_REVISION_STAGE, PLANNER_SESSIO
 
 type Definition = Record<string, unknown>;
 
-// A step's fields in the definition's order, each only when the step declares it, copied by name.
 function stepDefinition(value: Step): Definition {
   const fields: Array<[string, unknown]> = [
     ['id', value.id], ['executor', value.executor], ['action', value.action], ['model', modelOrNull(value.model)], ['effort', plainOrNull(value.effort)],
@@ -32,10 +30,6 @@ function nodeDefinition(value: Node): Definition {
   return { id: value.id, kind: value.kind, ...(value.kind === 'parallel' ? { join: value.join } : {}), children: value.children.map(nodeDefinition) };
 }
 
-// The Definition pane's document: the limits, the settings files' reviews (reviewsDefinition), the declared budget of rule files (planning.rules_max_bytes), the plan check's declared policy, the plan
-// revision's declared patch, the plan approval's declared mode, the plan source and the planner's declared skills (declaredPolicy, declaredRevision, declaredPlanner,
-// as planning.task_check, planning.plan_revision, planning.approval, planning.request and planning.planner_session, when a settings file or, for skills, the template sets them), the flow (stepDefinition), the transitions, and
-// the bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
 export function definition(workflow: Template, edges: WorkflowViewTransition[], shownLimits: WorkflowViewLimits): Definition {
   const { executors = {}, actions = {}, commands = {} } = workflow.bindings;
   const approvalMode = workflow.planning?.stages.find((stage) => stage.id === APPROVAL_STAGE)?.mode;
@@ -63,7 +57,7 @@ export function definition(workflow: Template, edges: WorkflowViewTransition[], 
   };
 }
 
-// Each step's first and last line in the YAML text, found by walking the flow of the text read back.
+// Line numbers are one-based and inclusive. Exclude trailing whitespace from the range.
 export function stepLines(text: string): Record<string, { start: number; end: number }> {
   const counter = new LineCounter();
   const doc = parseDocument(text, { lineCounter: counter });

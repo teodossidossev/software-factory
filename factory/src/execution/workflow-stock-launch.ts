@@ -1,27 +1,7 @@
-// The final budget admission of a stock launch (ADR 0006, "Budget fuse"): the classic handler a
-// workflow step runs as its adapter launches its agent (a Claude review, the gate, the simplification
-// pass from src/execution/reviews.ts; the MR text turn from src/execution/mr-steps.ts, after the
-// command checks' continuation of src/execution/workflow-command-adapters.ts) only while the job's
-// checkpoint is under its caps: the frozen fuse's effective caps, else the workflow's absolute ones
-// (src/workflow-evaluator.ts's dispatchBudgetStop).
-//
-// The admission is one change of the checkpoint (WorkflowCheckpointStore.amend), serialized with every
-// settlement. The launching attempts are the active attempts of the steps the handler runs (the
-// cursor's or a join's children). Their earlier sessions (a retry's, a guard rewrite's, a turn's before
-// its continuation) are settled first in that change, each once (src/execution/workflow-sessions.ts's
-// settleSessions: known readings added, an unknown one leaving its total incomplete), so a first
-// warning they cross is committed with it and published by the store's warning publisher. The
-// attempts are then marked admitted (admitted_at) when the totals are under the caps; a fused run's
-// Implementer attempt (implement, fix, mr_text) has its stamp cleared instead, the turn's dequeue
-// stamping it again (src/execution/implementer-adapter.ts's stampImplementerTurn). When they are
-// not, the launch is refused before anything starts: each attempt is interrupted in the same change
-// with a zero reading of each provider beyond its settled sessions (src/workflow-checkpoint-budget.ts's
-// settleRefused), and a BudgetRefusal is thrown, keyed by the first of them. The caller publishes it
-// (src/execution/workflow-budget.ts's publishBudgetStop): the budget stop applied under
-// budget:<attempt> and published as the Stop-only cap_reached request.
-//
-// A job without a snapshot or a checkpoint, or whose data cannot be read, is left to the recovery's
-// validation, which stops it (workflow_recovery_invalid): the launch is not refused here for it.
+// Admit stock launches against the frozen caps. ADR 0006, Budget fuse.
+// Settle earlier sessions in the same checkpoint write as admission so their usage counts.
+// A refused launch is interrupted with zero additional usage because it never started.
+// If the initial read finds missing or invalid recovery data, let recovery validation handle it.
 import { FactoryError } from '../errors.js';
 import { type Job, now } from '../jobs.js';
 import { BudgetRefusal, budgetOf, READ_ONLY_SCRUB, settleRefused } from '../workflow-checkpoint-budget.js';
@@ -34,19 +14,16 @@ import { publishBudgetStop, publishBudgetWarning } from './workflow-budget.js';
 import { attemptSessions, type Session, settleSessions } from './workflow-sessions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 
-// The workflow handlers whose steps run the Implementer's turns (a turn's chain is admitted as theirs).
 export const TURN_HANDLERS = ['implement', 'fix', 'mr_text'] as const;
 
-// What the admission reads: the job store.
 export interface StockLaunchPorts {
   store: Pick<JobStorePort, 'jobs'>;
 }
 
-// The admission (the file's header) of a launch of handler's step (of any of the handlers given):
-// resolves when the launch may go on.
+// Requires the runner lock. A refusal is keyed by the first matching active attempt, if any.
 export async function admitStockLaunch(ports: StockLaunchPorts, job: Job, handler: string | readonly string[]): Promise<void> {
   const handlers: readonly string[] = typeof handler === 'string' ? [handler] : handler;
-  // The production warning publisher: a first warning this change commits goes out now (workflow-budget.ts).
+  // Append a new warning after the checkpoint write. Notify without waiting for delivery.
   const store = new WorkflowCheckpointStore(ports.store.jobs.dir(job.workspace, job.ticket), job, READ_ONLY_SCRUB, (warning) => publishBudgetWarning(ports.store.jobs, job, warning, { detach: true }));
   let snapshot;
   try {
@@ -56,22 +33,22 @@ export async function admitStockLaunch(ports: StockLaunchPorts, job: Job, handle
     }
   } catch (error) {
     if (error instanceof FactoryError) {
-      return; // the recovery's validation has it
+      return;
     }
     throw error;
   }
   const { workflow } = snapshot.payload;
   const caps = budgetOf(snapshot);
   const at = now();
-  // A fused run's Implementer turn is stamped at its own dequeue (implementer-adapter.ts's stampImplementerTurn), not here.
+  // A fused Implementer turn is stamped at dequeue, when its turn ID is known.
   const turnStamped = (stepId: string): boolean => snapshot.payload.budget_fuse !== undefined && (TURN_HANDLERS as readonly string[]).includes(stepHandler(workflow, stepId) ?? '');
   const launchingOf = (checkpoint: WorkflowCheckpointV1): string[] =>
     [...activeAttempts(checkpoint)].filter((id) => checkpoint.attempts[id]?.disposition === 'active' && handlers.includes(stepHandler(workflow, checkpoint.attempts[id].stepId) ?? ''));
-  // Each launching attempt's earlier sessions, read before the change from records only they wrote.
+  // The previous launch has ended. If it was stamped and lacks a usage record, its cost is unknown.
   const read = (await store.load())!;
   const sessions = new Map<string, Session[]>();
   for (const id of launchingOf(read)) {
-    sessions.set(id, (await attemptSessions(ports.store.jobs, job, stepHandler(workflow, read.attempts[id]!.stepId), read.attempts[id]!, true)) ?? []); // launched again: the earlier launch ended
+    sessions.set(id, (await attemptSessions(ports.store.jobs, job, stepHandler(workflow, read.attempts[id]!.stepId), read.attempts[id]!, true)) ?? []);
   }
   let refused: { stop: StopReason; attempts: string[] } | undefined;
   await store.amend((next) => {
@@ -98,15 +75,13 @@ export async function admitStockLaunch(ports: StockLaunchPorts, job: Job, handle
   }
 }
 
-// The launch, once admitted; a refusal thrown to the caller, which publishes it.
+// The caller publishes a thrown budget refusal.
 export async function stockLaunch<T>(ports: StockLaunchPorts, job: Job, handler: string, launch: () => Promise<T>): Promise<T> {
   await admitStockLaunch(ports, job, handler);
   return launch();
 }
 
-// The admission of a launch whose caller has no stop of its own for a refusal (a command check's,
-// the MR text turn's): true when admitted; refused, the budget stop published under the operation
-// lock (taken in its turn; a caller that holds it gives it up meanwhile: LockPort.unlocked) and false.
+// On budget refusal, release any held operation lock so publication can take it. Return false.
 export async function admittedLaunch(ports: WorkflowPorts, job: Job, handler: string | readonly string[]): Promise<boolean> {
   try {
     await admitStockLaunch(ports, job, handler);
@@ -121,7 +96,6 @@ export async function admittedLaunch(ports: WorkflowPorts, job: Job, handler: st
   }
 }
 
-// The launch, once admitted; refused, the budget stop published instead and nothing launched.
 export async function launchOrStop(ports: WorkflowPorts, job: Job, handler: string, launch: () => Promise<void>): Promise<void> {
   await ((await admittedLaunch(ports, job, handler)) ? launch() : undefined);
 }

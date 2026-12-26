@@ -1,8 +1,4 @@
-// The worktree of a job: created from the workspace's checkout at start, recreated from the branch
-// after Clean when a reviewer asks for another fix, and removed at Clean, at the end of the job and
-// by reset, set aside reversibly by Restart until its new claim is recorded, and moved aside for good
-// when Ask for changes makes it again. The Task check reads a detached one at the base. Every Git call
-// runs through runGit; nothing here knows about jobs or sessions.
+// Manages Git worktrees and branches. Restart holds the old ones until the new claim is recorded.
 import { randomBytes } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat } from 'node:fs/promises';
@@ -16,12 +12,12 @@ async function exists(path: string): Promise<boolean> {
   try {
     await stat(path);
     return true;
-  } catch { // stat fails: the path does not exist
+  } catch { // Treat a missing or unreadable path as absent.
     return false;
   }
 }
 
-// The worktree paths Git knows for the checkout, absolute.
+// Returns absolute paths, or an empty list if Git exits unsuccessfully.
 export async function registeredWorktrees(checkout: string): Promise<string[]> {
   const result = await runGit(checkout, ['worktree', 'list', '--porcelain']);
   if (result.code !== 0) {
@@ -30,8 +26,6 @@ export async function registeredWorktrees(checkout: string): Promise<string[]> {
   return result.stdout.toString('utf8').split('\n').filter((line) => line.startsWith('worktree ')).map((line) => line.slice('worktree '.length));
 }
 
-// `git worktree add` at path: with a new branch from ref (create), or of the existing branch.
-// A leftover directory or a registration at the path is worktree_exists.
 export async function addWorktree(checkout: string, path: string, branch: string, options: { create: true; ref: string } | { create: false }): Promise<void> {
   if ((await exists(path)) || (await registeredWorktrees(checkout)).includes(path)) {
     throw new FactoryError('worktree_exists', `A worktree directory or registration already exists for ${branch}; sf reset the ticket removes it.`);
@@ -44,7 +38,6 @@ export async function addWorktree(checkout: string, path: string, branch: string
   await updateSubmodules(path);
 }
 
-// `git worktree add --detach` at path of commit, submodules included (the Task check).
 export async function addDetachedWorktree(checkout: string, path: string, commit: string): Promise<void> {
   const result = await runGit(checkout, ['worktree', 'add', '--detach', path, commit]);
   if (result.code !== 0) {
@@ -62,8 +55,7 @@ async function updateSubmodules(path: string): Promise<void> {
   }
 }
 
-// Removes the worktree (its files too, --force) and prunes stale registrations; a missing
-// worktree is not an error. Returns a failure message, or undefined.
+// A missing worktree is fine. A failed removal returns a message. The prune exit code is ignored.
 export async function removeWorktree(checkout: string, path: string): Promise<string | undefined> {
   if (await exists(path)) {
     const removed = await runGit(checkout, ['worktree', 'remove', '--force', path]);
@@ -75,11 +67,8 @@ export async function removeWorktree(checkout: string, path: string): Promise<st
   return undefined;
 }
 
-// Moves what stands at the worktree's path aside whole, ignored files and those of submodules too, to
-// <path>.left-<time> beside it, then prunes stale registrations: its own is one then, unless it is
-// locked. None of its files is deleted; what Git keeps for the registration (its index, its submodules'
-// repositories) goes with it. Returns the new path, or undefined when nothing stood there; a failure
-// throws, naming the new path once it is moved.
+// Move the whole path, including ignored files. Pruning can delete the index and submodule repos.
+// A prune failure after the move names the saved path. If nothing was there, return undefined.
 export async function setAside(checkout: string, path: string): Promise<string | undefined> {
   const aside = (await lstatOrNull(path)) === null ? undefined : `${path}.left-${new Date().toISOString().replace(/[:.]/g, '-')}`;
   if (aside !== undefined) {
@@ -91,10 +80,8 @@ export async function setAside(checkout: string, path: string): Promise<string |
   return aside;
 }
 
-// Removes the worktree at path and its registration only, never another's (no checkout-wide prune):
-// the directory with `git worktree remove --force`, or, when the directory is gone, its own stale
-// registration's admin folder, unless that registration is locked (as `git worktree prune` leaves a
-// locked one). Returns a failure message, or undefined.
+// Never prunes unrelated registrations. A missing directory's locked registration stays in place.
+// Returns a failure message or undefined.
 export async function removeOwnWorktree(checkout: string, path: string): Promise<string | undefined> {
   try {
     if ((await lstatOrNull(path)) !== null) {
@@ -114,7 +101,6 @@ export async function removeOwnWorktree(checkout: string, path: string): Promise
   }
 }
 
-// Deletes the job's branch in the checkout.
 export async function deleteBranch(checkout: string, branch: string): Promise<string | undefined> {
   const result = await runGit(checkout, ['branch', '-D', branch]);
   return result.code === 0 ? undefined : `git branch -D ${branch} failed: ${result.stderr.trim().slice(0, 500)}`;
@@ -122,21 +108,17 @@ export async function deleteBranch(checkout: string, branch: string): Promise<st
 
 const ancestryArgs = (ancestor: string, commit: string): string[] => ['merge-base', '--is-ancestor', ancestor, commit];
 
-// Whether ancestor is an ancestor of commit (or the same commit); false when Git cannot say, too.
+// A nonzero Git exit counts as false.
 export async function isAncestor(cwd: string, ancestor: string, commit: string): Promise<boolean> {
   return (await runGit(cwd, ancestryArgs(ancestor, commit))).code === 0;
 }
 
-// Without these options, a fetch can do more than move the branch (FETCH_HEAD, tags, pruning, submodules, maintenance, the
-// commit-graph).
+// Limit the fetch to the branch ref to avoid changing other checkout state.
 const ONLY_THE_BRANCH = ['--no-write-fetch-head', '--no-tags', '--no-prune', '--no-recurse-submodules', '--no-auto-maintenance', '--no-write-commit-graph'];
 
-// Moves the branch forward to commit, when the commit contains the branch's tip and is not that tip. A branch
-// that is missing, stands there already, or has a commit that commit does not contain, stays as it is: undefined, as
-// after the move. Git's words when Git cannot read the tip or compare the two, or refuses the move. The move is a
-// fetch from the repository itself, which is fast-forward only and replaces only the tip it checked, so a commit made
-// on the branch meanwhile stays; and Git refuses it while any worktree uses the branch (checked out, in a rebase or a
-// bisect). --show-forced-updates: with fetch.showForcedUpdates off, Git would skip the fast-forward check.
+// Return undefined on success or if the initial check finds no branch, the same tip or divergence.
+// Fetch rechecks the tip to protect intervening commits and refuses branches in use by a worktree.
+// Keep --show-forced-updates. Git can skip the fast-forward check when the setting is off.
 export async function forwardBranch(cwd: string, branch: string, commit: string): Promise<string | undefined> {
   let tip: string | null;
   try {
@@ -149,7 +131,7 @@ export async function forwardBranch(cwd: string, branch: string, commit: string)
   }
   const args = ancestryArgs(tip, commit);
   const compared = await runGit(cwd, args);
-  // Git's own "no" is exit code 1 without a word; with a commit it could not read, it can be 1 too.
+  // Only a quiet exit 1 means no ancestry. An unreadable commit can also give exit 1.
   if (compared.code === 1 && compared.stderr.trim() === '') {
     return undefined;
   }
@@ -160,36 +142,28 @@ export async function forwardBranch(cwd: string, branch: string, commit: string)
   return moved.code === 0 ? undefined : moved.stderr.trim() || `git fetch could not move ${branch}`;
 }
 
-// ------------------------------------------------------------------ Restart's reversible retirement
-
-// A Restart's old worktree and branch set aside under reserved names, so the new run can take the
-// original path and branch while the old ones can still be put back (restoreRetiredWorktree) until
-// the new claim is recorded, and are dropped after it (discardRetiredWorktree). Every field is what
-// retireWorktree found or planned before it changed anything.
+// The hold frees the old names for Restart and lets the worktree and branch be restored.
 export interface RetiredWorktree {
   checkout: string;
-  // The original worktree path, and its reserved sibling .retired-<ticket>-<nonce> while held (null: no directory was held).
   path: string;
-  held: string | null;
-  // The reason the registration was locked with while held (it names the hold), null without a held directory.
+  held: string | null; // Null if no directory was held.
+  // The lock reason identifies the hold.
   reason: string | null;
-  // The registration's HEAD as found: a symbolic ref, detached, or null without a registration.
+  // Null means there was no registration.
   head: { ref: string } | 'detached' | null;
-  // The original branch moved aside (null: none was), its backup name and the tip it had.
-  branch: string | null;
+  branch: string | null; // Null if the original branch ref was absent.
   backup: string;
   tip: string | null;
-  // Whether the original branch had settings (a branch.<name>.* section in the checkout's config), which move with it.
+  // The branch had settings that must come back with its ref.
   settings: boolean;
-  // The absent ref the held HEAD pointed at, retargeted to the unused backup name (no ref created); null when not retargeted.
+  // Original absent ref if retirement attempted to move HEAD off it. Null otherwise.
   retarget: string | null;
-  // A stale registration of a missing directory: its admin directory and the private hold it was moved to.
+  // Original and reserved paths for a missing worktree's Git registration.
   admin: { from: string; hold: string } | null;
 }
 
-// A Restart retirement that failed or could not be put back (restart_failed). restored: nothing was
-// changed, or every change was undone; false leaves recovery locations named in the message.
-// failure: the refusal or the failing operation alone, without what the message says of the old run's state.
+// When restored is true, the old run is intact. When false, the message gives recovery details.
+// The failure field gives the cause without the recovery details.
 export class RetirementError extends FactoryError {
   readonly restored: boolean;
   readonly failure: string;
@@ -221,7 +195,7 @@ async function git(cwd: string, args: string[]): Promise<string> {
   return result.stdout.toString('utf8');
 }
 
-// Every registration of the checkout (`git worktree list --porcelain -z`), the main checkout first.
+// Git lists the main checkout first.
 async function registrations(checkout: string): Promise<Registration[]> {
   const fields = (await git(checkout, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
   const found: Registration[] = [];
@@ -241,7 +215,7 @@ async function registrations(checkout: string): Promise<Registration[]> {
   return found;
 }
 
-// The path and the same path through its real parent folder: Git may record either.
+// Git can record the path through its symlinked parent or the real parent.
 async function spellings(path: string): Promise<string[]> {
   const parent = await realpath(dirname(path)).catch(() => dirname(path));
   return [...new Set([path, join(parent, basename(path))])];
@@ -259,7 +233,7 @@ const lstatOrNull = (path: string): Promise<Stats | null> => lstat(path).catch((
   throw error;
 });
 
-// The tip of the branch name, null only when Git confirms there is no such branch; throws when Git cannot say.
+// Null means Git confirmed the branch is absent. Inspection errors throw.
 async function tipOf(checkout: string, name: string): Promise<string | null> {
   const ref = `refs/heads/${name}`;
   for (const line of (await git(checkout, ['for-each-ref', '--format=%(refname)%00%(objectname)', ref])).split('\n')) {
@@ -273,7 +247,6 @@ async function tipOf(checkout: string, name: string): Promise<string | null> {
 
 type Head = { ref: string } | 'detached';
 
-// The HEAD of the worktree at dir: the ref it is attached to, or detached; throws when Git cannot say.
 async function headOf(dir: string): Promise<Head> {
   const args = ['symbolic-ref', '-q', 'HEAD'];
   const result = await runGit(dir, args);
@@ -288,7 +261,7 @@ async function headOf(dir: string): Promise<Head> {
 
 const headName = (head: Head | null): string => (head === null ? 'none' : head === 'detached' ? 'detached' : head.ref);
 
-// The unique real admin directory under the common dir's worktrees/ whose gitdir file names path's .git.
+// Require exactly one Git admin directory whose gitdir file points to this worktree's .git.
 async function adminDirOf(checkout: string, path: string): Promise<string> {
   const common = (await git(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
   const root = join(common, 'worktrees');
@@ -310,7 +283,7 @@ async function adminDirOf(checkout: string, path: string): Promise<string> {
   return matches[0]!;
 }
 
-// Each check's finding, or the check's own failure to inspect (named by what).
+// A check that cannot inspect its target contributes a finding too.
 async function findings(checks: Array<[what: string, check: () => Promise<string | undefined>]>): Promise<string[]> {
   const found: string[] = [];
   for (const [what, check] of checks) {
@@ -322,7 +295,6 @@ async function findings(checks: Array<[what: string, check: () => Promise<string
   return found;
 }
 
-// Whether the checkout's Git config holds a branch.<name>.* section; throws when Git cannot say.
 async function configUnder(checkout: string, name: string): Promise<boolean> {
   const args = ['config', '--get-regexp', `^branch\\.${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.`];
   const result = await runGit(checkout, args);
@@ -332,8 +304,6 @@ async function configUnder(checkout: string, name: string): Promise<boolean> {
   throw gitError(args, result);
 }
 
-// The recovery locations of the hold that exist now (the held worktree, the backup branch or its
-// settings left under its name, the held stale registration), and any that could not be inspected.
 function surviving(retired: RetiredWorktree): Promise<string[]> {
   const { checkout, held, branch, backup, admin } = retired;
   return findings([
@@ -343,22 +313,18 @@ function surviving(retired: RetiredWorktree): Promise<string[]> {
       if (tip !== null) {
         return `the old branch ${branch} is kept as ${backup} (${tip})`;
       }
-      // A move back cut off after the ref moved leaves the branch's settings under the backup name.
+      // An interrupted branch move can leave settings under the backup name after moving the ref.
       return branch !== null && (await configUnder(checkout, backup)) ? `the old branch ${branch}'s settings are kept under branch.${backup} in the checkout's Git config` : undefined;
     }],
     ['the held stale registration', async () => (admin !== null && (await lstatOrNull(admin.hold)) !== null ? `the old stale registration is held at ${admin.hold}` : undefined)],
   ]);
 }
 
-// What of the old run is not back as retirement found it, beside the hold's own locations
-// (surviving): the worktree's directory, its registration (and its lock), HEAD, the branch's tip and
-// settings, the stale registration, and the absent ref a retargeted HEAD was on (still absent), each
-// with the step that finishes it.
 async function notBack(retired: RetiredWorktree): Promise<string[]> {
   const { checkout, path, held, branch, tip, admin } = retired;
   const checks: Array<[string, () => Promise<string | undefined>]> = [];
   if (held !== null) {
-    // A worktree still in its hold is not back, whatever is at the path; surviving names the hold, its registration and HEAD go with it.
+    // A directory at the original path proves nothing while the held worktree exists.
     const stillHeld = async (): Promise<boolean> => (await lstatOrNull(held)) !== null;
     checks.push(['the old worktree', async () => (!(await stillHeld()) && (await lstatOrNull(path))?.isDirectory() === true ? undefined : `the old worktree is not back at ${path}`)]);
     checks.push(['the old worktree\'s registration', async () => {
@@ -387,7 +353,7 @@ async function notBack(retired: RetiredWorktree): Promise<string[]> {
       if (now !== tip) {
         return now === null ? `the branch ${branch} is not back` : `the branch ${branch} points at ${now}, not at ${tip}`;
       }
-      // A move back cut off part way can leave the branch's settings under neither name.
+      // An interrupted branch move can lose the settings even after restoring the ref.
       return retired.settings && !(await configUnder(checkout, branch)) ? `the old branch ${branch}'s settings are not back under branch.${branch} in the checkout's Git config` : undefined;
     }]);
   }
@@ -396,6 +362,7 @@ async function notBack(retired: RetiredWorktree): Promise<string[]> {
   }
   const absent = absentRef(retired);
   if (absent !== null) {
+    // A branch can appear after the initial name check. That makes restoration incomplete.
     checks.push([`the branch ${absent}`, async () => {
       const now = await tipOf(checkout, absent);
       return now === null ? undefined : `the branch ${absent} exists (${now}), though it was absent when the old worktree's HEAD was set aside`;
@@ -404,12 +371,10 @@ async function notBack(retired: RetiredWorktree): Promise<string[]> {
   return findings(checks);
 }
 
-// The branch name of the absent ref a retargeted held HEAD was on, null when HEAD was not retargeted.
 function absentRef(retired: RetiredWorktree): string | null {
   return retired.retarget === null ? null : retired.retarget.replace(/^refs\/heads\//, '');
 }
 
-// The recovery locations of the hold that exist now, as a sentence for an error message.
 export async function holdLocations(retired: RetiredWorktree): Promise<string> {
   const found = await surviving(retired);
   return found.length === 0 ? 'No recovery location of the old run is left.' : `Recovery: ${found.join('; ')}.`;
@@ -417,11 +382,9 @@ export async function holdLocations(retired: RetiredWorktree): Promise<string> {
 
 const refusal = (why: string): RetirementError => new RetirementError(`The restart was refused: ${why}. Nothing was changed.`, true, `The restart was refused: ${why}.`);
 
-// Work that changes nothing: any failure but a refusal becomes one (an inspection that failed).
+// Use only for checks that change nothing. Unexpected errors report that the old run is intact.
 const untouched = <T>(work: () => Promise<T>): Promise<T> => work().catch((error: unknown) => Promise.reject(error instanceof RetirementError ? error : refusal(`inspecting the old worktree failed: ${message(error)}`)));
 
-// The old worktree's registration and directory, refused when another checkout uses branch (null:
-// not checked), the registration is locked, or the path is not a directory or not a registered one.
 async function inspectOldWorktree(checkout: string, path: string, branch: string | null): Promise<{ own: Registration | undefined; info: Stats | null }> {
   const list = await registrations(checkout);
   const own = await registrationAt(list, path);
@@ -441,24 +404,14 @@ async function inspectOldWorktree(checkout: string, path: string, branch: string
   return { own, info };
 }
 
-// retireWorktree's checks of the old worktree's directory and registration alone, before a Restart
-// stages its kept files (under the workspace's Git lock): the same refusals, nothing changed.
+// Hold the workspace's Git lock. Check the directory and registration before staging kept files.
 export async function checkRetirable(checkout: string, path: string): Promise<void> {
   await untouched(() => inspectOldWorktree(checkout, path, null));
 }
 
-// Sets the old worktree and its branch aside for a Restart (under the workspace's Git lock): the
-// registration locked with a reason naming the hold, the directory renamed to a reserved sibling and
-// the registration repaired to it (index, tracked, untracked, ignored files and submodule metadata go
-// with it), the branch renamed to sf-retired/<workspace>/<ticket>-<nonce> (its config, reflog and
-// the attached HEAD with it), or a HEAD on an absent ref retargeted to that unused name. A missing
-// directory's stale registration is moved out of worktrees/ into a private hold. branch: the old
-// branch to move, null when it is absent; name: the old job's branch name, which no other checkout
-// may be on, its ref present or not (default: branch). Refused before any change (restored: true)
-// when another checkout is on that name, the directory exists unregistered or is not a directory, the
-// registration is locked, a branch passed as present has no tip, a name passed without a branch (as
-// absent) has one, or any of this cannot be inspected;
-// a failure part way is undone from the state found then.
+// Hold the workspace's Git lock. Pass null for branch when its ref is absent.
+// Pass the old branch name to catch another checkout using it even when the ref is absent.
+// Lock before moving so Git keeps the registration. A failure during retirement triggers restore.
 export async function retireWorktree(checkout: string, path: string, branch: string | null, workspace: string, ticket: string, name: string | null = branch): Promise<RetiredWorktree> {
   const nonce = randomBytes(4).toString('hex');
   const { retired, own, retarget } = await untouched(async () => {
@@ -469,7 +422,7 @@ export async function retireWorktree(checkout: string, path: string, branch: str
     if (branch !== null && tip === null) {
       throw refusal(`the branch ${branch} could not be found`);
     }
-    // A branch passed as absent is confirmed absent: one left in place would block the new run's branch.
+    // A branch left at the old name could block the new claim.
     if (branch === null && name !== null && (await tipOf(checkout, name)) !== null) {
       throw refusal(`the branch ${name} exists, though the branch check found none; run the restart again`);
     }
@@ -484,7 +437,7 @@ export async function retireWorktree(checkout: string, path: string, branch: str
       checkout, path, held, reason: held === null ? null : `sf restart: held at ${held}`, head: own === undefined ? null : headRef !== null ? { ref: headRef } : 'detached',
       branch, backup, tip, settings: branch !== null && (await configUnder(checkout, branch)), retarget: null, admin: null,
     };
-    // A held HEAD on a ref that does not exist is retargeted to the unused backup name; decided before any change.
+    // HEAD can reserve a branch name even when its ref is absent. Plan to move HEAD off that ref.
     const absent = tip === null && held !== null && headRef !== null && (await tipOf(checkout, headRef.replace(/^refs\/heads\//, ''))) === null;
     return { retired, own, retarget: absent ? headRef : null };
   });
@@ -511,6 +464,7 @@ export async function retireWorktree(checkout: string, path: string, branch: str
     }
     if (retired.branch !== null) {
       operation = `moving the branch ${retired.branch} aside`;
+      // Move the branch by name so Git carries its config, reflog and attached HEAD with it.
       await git(checkout, ['branch', '--move', retired.branch, retired.backup]);
     } else if (held !== null && retarget !== null) {
       operation = 'retargeting the held HEAD';
@@ -528,17 +482,9 @@ export async function retireWorktree(checkout: string, path: string, branch: str
   return retired;
 }
 
-// Puts a retirement back (under the workspace's Git lock): the branch moved back or the held HEAD
-// retargeted to its original ref, the directory renamed back, its registration repaired and the lock
-// retirement took released; a held stale registration moved back. Works from the state it finds, so
-// it also undoes a retirement cut off part way. Nothing occupied (the original path, also one taken
-// while the restore runs (moveBack), a registration of
-// it, the original branch, a branch created since on the absent ref a retargeted HEAD was on) is
-// overwritten or attached to, and a backup branch that no longer has the recorded tip is
-// not moved back. A step that fails does not stop the others; the result is then checked against
-// what retirement recorded (directory, registration and its lock, HEAD, branch tip and settings,
-// stale registration, an absent ref still absent): anything not back, or a step that failed with its effect missing, is restart_failed
-// (RetirementError, restored false) naming what is not back and the recovery locations left.
+// Hold the workspace's Git lock. This can undo a partial retirement.
+// Occupied names block restore. A backup with a changed tip stays put while other steps run.
+// A failed step leaves the rest to run. The final state decides whether restoration succeeded.
 export async function restoreRetiredWorktree(retired: RetiredWorktree): Promise<void> {
   const { checkout, path, held, branch, backup, tip, admin } = retired;
   const failed = async (doing: string, why: string | string[]): Promise<RetirementError> => new RetirementError(`Restoring the old worktree and branch failed while ${doing}: ${[why].flat().join('; ')}. ${await holdLocations(retired)}`, false);
@@ -577,7 +523,7 @@ export async function restoreRetiredWorktree(retired: RetiredWorktree): Promise<
   }
   if (held !== null) {
     await step('moving the old worktree back', async () => ((await lstatOrNull(held)) === null ? undefined : moveBack(held, path)));
-    // Only a worktree that left its hold is repaired: whatever else is at the path is not Git's to touch.
+    // Skip repair while the hold exists. A different directory may be at the original path.
     await step('repairing the original registration', async () => ((await lstatOrNull(held)) !== null || (await lstatOrNull(path)) === null ? undefined : git(checkout, ['worktree', 'repair', path])));
     await step('unlocking the original registration', async () => {
       const own = await registrationAt(await registrations(checkout), path);
@@ -587,7 +533,7 @@ export async function restoreRetiredWorktree(retired: RetiredWorktree): Promise<
   if (admin !== null) {
     await step('moving the stale registration back', async () => ((await lstatOrNull(admin.hold)) === null ? undefined : rename(admin.hold, admin.from)));
   }
-  // The state decides, not the commands' exit codes: a step that did its change and still failed counts as done.
+  // A command can report failure after making its change. Check what it left.
   const missing = await notBack(retired);
   const left = await surviving(retired);
   if (missing.length > 0 || left.length > 0) {
@@ -596,9 +542,8 @@ export async function restoreRetiredWorktree(retired: RetiredWorktree): Promise<
   }
 }
 
-// Renames held to path without replacing anything that appeared there: path is claimed first by a
-// mkdir, which fails on anything at it, so the rename only replaces that empty placeholder. After a
-// failed rename the placeholder is removed while still empty; something put into it stays.
+// Reserve the old path with mkdir so rename cannot replace an empty directory someone just made.
+// On rename failure, rmdir removes the placeholder only if it is empty.
 async function moveBack(held: string, path: string): Promise<void> {
   await mkdir(path).catch((error: NodeJS.ErrnoException) => Promise.reject(error.code === 'EEXIST' ? new Error('the old worktree\'s path is taken; what is there was left as it is') : error));
   await rename(held, path).catch(async (error: unknown) => {
@@ -607,9 +552,6 @@ async function moveBack(held: string, path: string): Promise<void> {
   });
 }
 
-// What restoring would overwrite: the original path or its registration (taken by anything but the
-// retirement's own still-locked registration), the original branch, the stale registration's folder,
-// and a branch now on the absent ref a retargeted HEAD goes back to.
 async function takenNames(retired: RetiredWorktree): Promise<string[]> {
   const { checkout, path, held, branch, backup, reason, admin } = retired;
   const taken: string[] = [];
@@ -628,7 +570,7 @@ async function takenNames(retired: RetiredWorktree): Promise<string[]> {
   if (adminBack && (await lstatOrNull(admin.from)) !== null) {
     taken.push(`the registration folder ${basename(admin.from)} is taken`);
   }
-  // The absent ref a retargeted HEAD goes back to: one created since would be attached to the old worktree.
+  // Restoring HEAD to this ref would attach the old worktree to a newly created branch.
   const absent = absentRef(retired);
   if (absent !== null && (await tipOf(checkout, absent)) !== null) {
     taken.push(`the branch ${absent} is taken, though the old worktree's HEAD was on it while it was absent`);
@@ -636,10 +578,9 @@ async function takenNames(retired: RetiredWorktree): Promise<string[]> {
   return taken;
 }
 
-// Drops a retirement once the new claim is recorded (under the workspace's Git lock): the held
-// worktree removed (only while its registration carries the exact lock reason retirement gave it),
-// then the backup branch deleted (only while it has the tip retirement recorded) and a held stale
-// registration removed. Throws naming what is left.
+// Discard under the workspace's Git lock after recording the new claim.
+// The lock reason and recorded tip identify the worktree and branch safe to remove.
+// A failure names what remains for recovery.
 export async function discardRetiredWorktree(retired: RetiredWorktree): Promise<void> {
   const failures: string[] = [];
   if (retired.held !== null) {

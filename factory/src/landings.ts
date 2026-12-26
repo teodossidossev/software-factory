@@ -1,21 +1,4 @@
-// The landings of a run and of a Task, as the archive's findings record, the bug links and the Goals
-// page read them, and the canonical identity of a merge request.
-//
-// A landing mark is an event of a job's events.jsonl: a merge_request event with mr_state merged
-// (its host, number and url name the merge request) or a merged_on_target event (its mr_host, mr and
-// mr_url). A mark whose ts is no time is undated. A Task's first landing is the earliest dated mark
-// of its runs by the mark's ts; on a tie, the run created last wins, then the first directory name,
-// then the first mark of the log. The host's merge time of a landing is the mark's valid merged_at
-// (src/merge-time.ts), else that of the same run's merged merge request in job.json when it is the
-// one the mark names (host, number and URL).
-//
-// A merge request's canonical identity: the forge kind, the lowercase host with a port that is not
-// the scheme's default, the project path and the number, a positive safe integer. GitHub:
-// https://github.com/<owner>/<repo>/pull/<n>, its path lowercased; GitLab: https://<host>/<group
-// [/subgroup]>/<repo>/-/merge_requests/<iid> (http on loopback too, for the tests' fake GitLab),
-// its case kept. A query, a fragment and a trailing slash are ignored; credentials, a raw or encoded
-// . or .. segment and an encoded / or \ are refused before anything is normalized, and the
-// segments are then decoded.
+// Read merge marks from job logs and identify merge requests across runs and URL spellings.
 import { constants } from 'node:fs';
 import { type FileHandle, open } from 'node:fs/promises';
 import type { ForgeKind } from './forge.js';
@@ -24,15 +7,12 @@ import { linesWith } from './log-lines.js';
 import { mergeTime } from './merge-time.js';
 import { STATS_MAX_EVENTS_BYTES } from './stats.js';
 
-// A merge request a landing names: its host, number and URL.
 export interface LandingMr {
   host: ForgeKind;
   number: number;
   url: string;
 }
 
-// One dated landing mark: its time, its kind, the host's merge time it holds (valid only, else null)
-// and the merge request it names (null when any of the three fields is missing or malformed).
 export interface Landing {
   ts: string;
   how: 'merge_request' | 'merged_on_target';
@@ -43,14 +23,12 @@ export interface Landing {
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const timeOf = (value: unknown): string | null => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null);
 
-// A record's host, number and URL fields as the merge request they name; null when any is malformed.
 export function landingMr(host: unknown, number: unknown, url: unknown): LandingMr | null {
   return (host === 'github' || host === 'gitlab') && typeof number === 'number' && Number.isSafeInteger(number) && number >= 1 && typeof url === 'string' && url !== ''
     ? { host, number, url } : null;
 }
 
-// One event record as a landing: the dated mark, 'undated' for a mark without a readable ts, or
-// undefined for any other record.
+// An undated merge mark is distinct from an unrelated event.
 export function readLanding(record: unknown): Landing | 'undated' | undefined {
   if (!isObject(record) || (record.type !== 'merge_request' && record.type !== 'merged_on_target')) {
     return undefined;
@@ -66,14 +44,10 @@ export function readLanding(record: unknown): Landing | 'undated' | undefined {
   return { ts, how: record.type, merged_at: mergeTime(record.merged_at) ?? null, mr };
 }
 
-// The types of the two landing marks. Only a line that holds one of them is parsed.
 const MARK_TYPES = ['merge_request', 'merged_on_target'];
 
-// The landing marks of an event log, in the log's order: its lines that hold a mark's type
-// (src/log-lines.ts, which passes over a line of more than 64 KiB), up to the size it had when
-// opened, each parsed (a mark written with spaces in its JSON is one too), without following a
-// symbolic link; skipped over the Stats page's STATS_MAX_EVENTS_BYTES, unreadable when it is not a
-// regular file or a read fails. A missing log has none. undated: a mark without a readable time was seen.
+// Scan only the size at open. Missing logs count as empty. Oversized logs are skipped.
+// Open without following a final symlink or waiting for a FIFO writer.
 export async function readLandings(path: string): Promise<{ status: 'read' | 'skipped' | 'unreadable'; landings: Landing[]; undated: boolean }> {
   const landings: Landing[] = [];
   let undated = false;
@@ -95,7 +69,7 @@ export async function readLandings(path: string): Promise<{ status: 'read' | 'sk
       let record: unknown;
       try {
         record = JSON.parse(line);
-      } catch { // a torn line, or one of no JSON, is no landing
+      } catch { // A torn or invalid JSON line cannot mark a merge.
         continue;
       }
       const landing = readLanding(record);
@@ -106,22 +80,21 @@ export async function readLandings(path: string): Promise<{ status: 'read' | 'sk
       }
     }
     return { status: 'read', landings, undated };
-  } catch { // a read that failed part way: unreadable, its marks dropped
+  } catch { // A failed log read discards any partial results.
     return { status: 'unreadable', landings: [], undated: false };
   } finally {
     await handle.close();
   }
 }
 
-// What firstLanding needs of a run: its creation time, its directory's name and its dated marks in
-// the log's order.
+// Supply dated marks in log order to break ties within a run.
 export interface LandingRun {
   created_at: string;
   dir: string;
   landings: readonly Landing[];
 }
 
-// The Task's first landing among its runs (see the top of the file), or undefined without a dated mark.
+// On equal event times, prefer the newest run, then the first directory name and log entry.
 export function firstLanding<R extends LandingRun>(runs: readonly R[]): { run: R; landing: Landing } | undefined {
   let found: { run: R; landing: Landing } | undefined;
   for (const run of runs) {
@@ -134,8 +107,6 @@ export function firstLanding<R extends LandingRun>(runs: readonly R[]): { run: R
   return found;
 }
 
-// Whether a mark comes before another: earlier ts, then the newer run, then the first directory
-// name; marks of one run keep the log's order (the first seen stays).
 function before(run: LandingRun, landing: Landing, otherRun: LandingRun, other: Landing): boolean {
   const time = Date.parse(landing.ts) - Date.parse(other.ts);
   if (time !== 0) {
@@ -151,8 +122,8 @@ function before(run: LandingRun, landing: Landing, otherRun: LandingRun, other: 
   return run.dir < otherRun.dir;
 }
 
-// The host's merge time of a landing: the mark's own, else that of the same run's merged merge
-// request (job.json) when the mark names it; null when unknown.
+// Fall back to the same run's request only if the host, number and URL match.
+// A missing state is allowed for callers that supply only the request identity and time.
 export function landingMergeTime(landing: Pick<Landing, 'merged_at' | 'mr'>, mr: (Pick<JobMr, 'host' | 'number' | 'url'> & { merged_at?: unknown; state?: unknown }) | null): string | null {
   if (landing.merged_at !== null) {
     return landing.merged_at;
@@ -163,8 +134,7 @@ export function landingMergeTime(landing: Pick<Landing, 'merged_at' | 'mr'>, mr:
   return mergeTime(mr.merged_at) ?? null;
 }
 
-// A merge request's canonical identity; key is the one string two equal identities share, url its
-// normalized page.
+// Equal requests share a key even if their normalized URLs have different schemes.
 export interface MrIdentity {
   kind: ForgeKind;
   host: string;
@@ -181,7 +151,7 @@ const NUMBER = /^[1-9]\d*$/;
 
 const keyOf = (kind: ForgeKind, host: string, project: string, number: number): string => `${kind}:${host}/${project}#${number}`;
 
-// A merge request URL's identity, or undefined when it is none (see the top of the file).
+// Check raw path segments before URL parsing can erase dot segments or normalize separators.
 export function mrIdentity(raw: string): MrIdentity | undefined {
   const shape = URL_SHAPE.exec(raw);
   if (shape === null) {
@@ -203,7 +173,7 @@ export function mrIdentity(raw: string): MrIdentity | undefined {
     let decoded: string;
     try {
       decoded = decodeURIComponent(segment);
-    } catch { // a malformed escape: no identity
+    } catch { // An invalid escape gives the URL no identity.
       return undefined;
     }
     if (segment === '.' || segment === '..' || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\') || /[\u0000-\u001f\u007f]/.test(decoded)) {
@@ -223,6 +193,7 @@ export function mrIdentity(raw: string): MrIdentity | undefined {
     }
     return identity('github', host, `${owner}/${repo}`.toLowerCase(), Number(number), 'https');
   }
+  // Allow plain HTTP on loopback for local GitLab test servers.
   if (scheme !== 'https' && !LOOPBACK.has(url.hostname.toLowerCase())) {
     return undefined;
   }
@@ -244,10 +215,7 @@ function identity(kind: ForgeKind, host: string, project: string, number: number
 
 const KEY_SHAPE = /^(github|gitlab):([^/\s]+)\/(.+)#([1-9]\d*)$/;
 
-// Whether a string is a canonical key (keyOf): one that mrIdentity gives back unchanged for its
-// merge request's URL over https or over http (a GitHub project lowercased, no . or .. segment, a
-// safe number). Both schemes, as mrIdentity accepts both: each drops only its own default port, so
-// a loopback http key keeps a :443 (127.0.0.1:443) and an https key a :80.
+// Try both schemes because a port can be the default in one and explicit in the other.
 export function isMrKey(key: string): boolean {
   const shape = KEY_SHAPE.exec(key);
   if (shape === null) {
@@ -260,20 +228,12 @@ export function isMrKey(key: string): boolean {
   });
 }
 
-// The identity of a landing's merge request: its URL's, when the URL's kind and number are the
-// record's; undefined when it names none or the two disagree.
 export function landingIdentity(mr: LandingMr | null): MrIdentity | undefined {
   const found = mr === null ? undefined : mrIdentity(mr.url);
   return found !== undefined && found.kind === mr!.host && found.number === mr!.number ? found : undefined;
 }
 
-// Whether an identity is of the project of an origin (chooseForge's kind, host and path of the
-// origin URL url): same kind, host and project (GitHub's case aside). The host, case aside: an
-// http(s) origin names its web host with its port when that is not the scheme's default, so the
-// two match exactly; an ssh, git or scp-like origin names no web port, so its host name matches the
-// identity's whatever the identity's port. The project, compared decoded like the identity's: a
-// URL origin's path keeps its escapes (my%20app), so each segment is decoded, and a segment that
-// does not decode or decodes to a separator matches nothing; a scp-like origin's path is raw.
+// Only an HTTP(S) origin specifies the web port. Compare other origins by hostname.
 export function ofProject(found: Pick<MrIdentity, 'kind' | 'host' | 'project'>, origin: { kind: ForgeKind; host: string; path: string }, url: string): boolean {
   const path = originProject(origin, url);
   if (path === undefined) {
@@ -285,22 +245,18 @@ export function ofProject(found: Pick<MrIdentity, 'kind' | 'host' | 'project'>, 
   return found.kind === origin.kind && sameHost && found.project === project;
 }
 
-// The project path of an origin (chooseForge's path of the origin URL url), decoded: a URL origin's
-// segments decoded (decodedPath), a scp-like origin's path as it is; undefined when a URL origin's
-// path does not decode.
+// Decode URL paths by segment. An scp-like origin supplies a literal path.
 export function originProject(origin: { path: string }, url: string): string | undefined {
   return /^(?:https?|ssh|git):\/\//i.test(url) ? decodedPath(origin.path) : origin.path;
 }
 
-// A URL path's segments decoded and joined by slashes; undefined when a segment holds a malformed
-// escape or decodes to a slash or a backslash.
 function decodedPath(path: string): string | undefined {
   const segments: string[] = [];
   for (const segment of path.split('/')) {
     let decoded: string;
     try {
       decoded = decodeURIComponent(segment);
-    } catch { // a malformed escape: no project
+    } catch { // An invalid escape gives the origin no project.
       return undefined;
     }
     if (decoded.includes('/') || decoded.includes('\\')) {

@@ -269,7 +269,7 @@ test('E2E-2: a failure is an E2E Fix with the failing tests; the third is e2e_fa
     assert.equal((await ofType(env, 'tests_started')).length, 3);
     const last = (await ofType(env, 'e2e')).at(-1)!;
     assert.deepEqual([last.outcome, last.failed_tests, last.iteration], ['accepted_failing', 1, 3]);
-    // For the workflow: the Accept qualifies over the proved failure and cites the failed attempt;
+    // Accept qualifies over the proved failure and cites the failed attempt;
     // the tests of the iteration passed and were not bypassed.
     const tree = await commitTree(env, 3);
     const proved = await storedJob(env);
@@ -311,7 +311,7 @@ test('E2E-3: exit 127 is command_unavailable; Retry runs the e2e command again, 
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
-    // The message offers no Accept, which this engine refuses here.
+    // The stop refuses Accept, so the message omits it.
     assert.equal(stopped.error.code, 'command_unavailable');
     assert.deepEqual(stopped.error.message.split('\n'), [
       'the command was not found (exit 127).',
@@ -331,7 +331,7 @@ test('E2E-3: exit 127 is command_unavailable; Retry runs the e2e command again, 
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
     assert.equal((await record(env, 'e2e', 1)).outcome, 'passed');
     assert.equal((await ofType(env, 'tests_started')).length, 1);
-    // The Retries bypassed the tests: for the workflow their pass on this iteration is a reused
+    // Retry bypassed the tests, so this iteration reuses the earlier
     // pass of the one run. The e2e completion holds only the last run's attempt.
     const tree = await commitTree(env, 1);
     const { jobs, job } = await storedJob(env);
@@ -610,12 +610,12 @@ test('E2E-10: the runner\'s report: a failure keeps its summary and failed-spec 
     // A pass with exclusions stays a pass and lists them (its command printed nothing: no log).
     assert.deepEqual([passed!.iteration, passed!.status, passed!.exclusions, passed!.evidence.map((entry) => entry.kind), passed!.omissions], [2, 'pass', ['known.cy.ts › skipped'], ['summary'], []]);
     assert.equal(await readFile(join(jobDir(env), passed!.evidence[0]!.path), 'utf8'), 'all passing\n');
-    // For the workflow the pass with its exclusions is a fresh pass; with no log, its summary is the evidence.
+    // The exclusions preserve a fresh pass. The summary supplies its evidence.
     const proved = await storedJob(env);
     const passCheck = await readCommandCheck(proved.jobs, proved.job, 'e2e', await commitTree(env, 2), command, 'completion', passed!.attempt);
     assert.deepEqual([passCheck.disposition, passCheck.result?.status, passCheck.floorEligible], ['fresh_pass', 'pass', true]);
     assert.deepEqual(await checkCommandEvidence(proved.jobs, proved.job, [passCheck]), { status: 'pass', attempt: { step: 'e2e', iteration: 2, attempt: passed!.attempt }, path: passed!.evidence[0]!.path });
-    // The classic side: the records, one E2E Fix with the failing test, and an MR text without any of the report.
+    // One E2E Fix gets the failing test. The MR text omits the report.
     const [first, second] = [await record(env, 'e2e', 1), await record(env, 'e2e', 2)];
     assert.deepEqual([first.outcome, first.failed_tests, second.outcome, second.failed_tests], ['failed', ['login.cy.ts › shows an error'], 'passed', []]);
     const task = await taskText(repo);
@@ -877,8 +877,7 @@ test('E2E-18: a state that can neither be read nor replaced (a folder in its pla
 
 // In the real bubblewrap (the fake has no network namespace for the forwarder): a run that times out
 // after its listed port stopped answering could not run: the job stops with command_unavailable. Its
-// result keeps fail (a timeout) and its proof the record's unavailable; for the workflow it is
-// unavailable, and an Accept over it is refused: only a new run earns credit.
+// result records a timeout and the proof marks it unavailable. Accept is refused. Only a new run earns credit.
 test('E2E-11: a timeout the port probe reclassified as unavailable: the result fails, the proof says unavailable, the check is unavailable, and Accept is refused and leaves it needing a human', { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
   const sleep = slowSleep();
   const host = createServer((socket) => socket.end('up\n'));
@@ -946,7 +945,7 @@ test('E2E-8: a workspace without e2e_command prepares the MR as before: no lock 
     await assert.rejects(readFile(lockFile(env)), { code: 'ENOENT' });
     assert.deepEqual((await readdir(jobDir(env))).filter((name) => name.startsWith('e2e-')), []);
     assert.equal((await events(env)).some((event) => typeof event.type === 'string' && event.type.startsWith('e2e')), false);
-    // For the workflow there is no e2e step: a skip, no result.
+    // With no e2e step, the skip has no result.
     const { jobs, job } = await storedJob(env);
     assert.deepEqual(await readCommandCheck(jobs, job, 'e2e', await commitTree(env, 1), undefined, 'bypass'), { result: null, disposition: 'skip', reason: 'e2e_unconfigured', floorEligible: false });
   } finally {

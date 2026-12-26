@@ -1,10 +1,5 @@
-// The plain explanation of each stop. When sf serve sees a job in needs_human, one
-// structured model session with no tools (as the morning digest's) reads the stop's data (the Task's
-// goal, the stop's message, its ledger entries, the last Report, the user's own messages and the
-// stop's real answers) and writes, in the user's language, a headline, a short explanation, the
-// choices and a recommendation, stored in <job dir>/explanation.json for the stop it explains. It
-// never acts: it writes no job file but its own, and the user still answers with the stop's own
-// buttons and commands. A usage-limit stop explains itself and gets none, and neither does an old run.
+// The explainer describes a job's stop in the user's language using a tool-free session.
+// It writes only explanation.json. The user answers through the stop's own actions.
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,15 +18,11 @@ import { type ActionId, canonicalStop, designHold, type JobFacts, jobActions, SE
 import { parseFrontMatter } from './task-file.js';
 
 export const EXPLANATION_FILE = 'explanation.json';
-// One model call's timeout; a failed call is tried once more.
 export const EXPLAIN_TIMEOUT_MS = 120_000;
 export const EXPLAIN_ATTEMPTS = 2;
-// Explanations written at once; the others wait in a queue of at most one per job.
 export const EXPLAIN_PARALLEL = 2;
 export const MAX_HEADLINE_CHARS = 140;
 export const MAX_EXPLANATION_WORDS = 120;
-
-// ---------- The model's output ----------
 
 const explainOutput = z.strictObject({
   headline: z.string().min(1).max(MAX_HEADLINE_CHARS).describe('One sentence: what is needed from the user.'),
@@ -47,9 +38,7 @@ export type ExplainOutput = z.output<typeof explainOutput>;
 const { $schema: _draft, ...explainSchema } = z.toJSONSchema(explainOutput, { target: 'draft-7' });
 export const EXPLAIN_SCHEMA: Record<string, unknown> = explainSchema;
 
-// Why an output the schema accepts is still a failed one (and is tried again), or null: the
-// explanation has at most MAX_EXPLANATION_WORDS words (runs of non-space), and exactly one choice is
-// recommended. JSON Schema cannot count words, so the schema only describes the limit.
+// JSON Schema only describes the word limit. Check it before accepting the model output.
 export function outputProblem(output: ExplainOutput): string | null {
   const words = output.explanation.split(/\s+/u).filter((word) => word !== '').length;
   if (words > MAX_EXPLANATION_WORDS) {
@@ -59,9 +48,6 @@ export function outputProblem(output: ExplainOutput): string | null {
   return recommended === 1 ? null : `The explanation recommends ${recommended} choices; exactly one must be recommended.`;
 }
 
-// ---------- The stop and its record ----------
-
-// A stop's identity: the job's updated_at and its error code at the stop.
 export interface StopId {
   at: string;
   code: string;
@@ -75,8 +61,7 @@ export const sameStop = (a: StopId, b: StopId): boolean => a.at === b.at && a.co
 const stopKey = (stop: StopId): string => `${stop.at}\n${stop.code}`;
 const jobKey = (job: Job): string => `${job.workspace}/${job.ticket}`;
 
-// A usage-limit stop: session_failed with a message the usage limit's test recognises (it explains
-// itself: the dashboard shows the reset and Tell it to go on).
+// Usage limits need no explanation because the dashboard shows when to try Go on.
 export function usageLimitStop(job: Job, now: Date): boolean {
   return job.error !== undefined && canonicalStop(job.error.code, job.error.message, now) === 'usage_limit';
 }
@@ -91,26 +76,24 @@ const recordSchema = z.strictObject({
   output: explainOutput.nullable(),
   error: z.string().nullable(),
 });
-// pending: output, error and ended_at null (the page says "Explaining…").
+// A pending record has null output, error and ended_at.
 export type ExplanationRecord = z.output<typeof recordSchema>;
 
 export function explanationPath(jobs: JobStore, workspace: string, ticket: string): string {
   return join(jobs.dir(workspace, ticket), EXPLANATION_FILE);
 }
 
-// The job's explanation file, or undefined when it is missing or unreadable.
+// Never throws. A missing, unreadable or invalid record gives undefined.
 export async function readExplanation(jobs: JobStore, workspace: string, ticket: string): Promise<ExplanationRecord | undefined> {
   try {
     const parsed = recordSchema.safeParse(JSON.parse(await readFile(explanationPath(jobs, workspace, ticket), 'utf8')));
     return parsed.success ? parsed.data : undefined;
-  } catch { // missing or not a record: no explanation
+  } catch { // Read or JSON parse failure means no explanation.
     return undefined;
   }
 }
 
-// The explanation of the job's current stop: the file while the job is in needs_human with the
-// stop's updated_at and code; null otherwise (no file, an older stop's, no stop, a pending one of an
-// old run, which nothing finishes).
+// Only show a record for the current stop. Hide pending records for old runs, which cannot finish.
 export async function currentExplanation(jobs: JobStore, job: Job): Promise<ExplanationRecord | null> {
   const stop = stopId(job);
   if (stop === null) {
@@ -120,14 +103,9 @@ export async function currentExplanation(jobs: JobStore, job: Job): Promise<Expl
   return record !== undefined && sameStop(record.stop, stop) && !(record.ended_at === null && oldRun(job)) ? record : null;
 }
 
-// ---------- The stop's answers (the stop panel's: src/stops.ts) ----------
-
-// The ledger entries a ledger stop is about (the stop panel's, dashboard.ts stopOf): the unsettled
-// ones (escalated, review_disputed), the open ones (review_churn), the open blocker and major ones
-// (iteration_limit: what an Accept leaves unapplied); null for any other stop. With the job's
-// iteration, a review_disputed or review_churn stop also lists, in ledger order, the entries an
-// Accept over it in that iteration settled (acceptedBy): an Accept whose MR preparation then failed
-// before the job moved on leaves the stop in place.
+// Keep entries settled by this iteration's Accept in the list for review_disputed and
+// review_churn. MR preparation can fail after Accept settles them, leaving the same stop.
+// Null means this stop has no ledger list.
 export function ledgerStopEntries(code: string, ledger: LedgerEntry[], iteration?: number): LedgerEntry[] | null {
   const settledHere = (entry: LedgerEntry): boolean => iteration !== undefined && acceptedBy(entry, code, iteration);
   if (code === 'escalated' || code === 'review_disputed') {
@@ -145,30 +123,18 @@ export interface StopAnswer {
   command: string;
 }
 
-// What stopAnswers reads of the job: its ledger and the Claude review of its last iteration (none
-// without the Claude review).
 export type StopFacts = Pick<JobFacts, 'ledger' | 'review'>;
 
-// The sf command of a shown action (the one the dashboard posts): goon says "Go on.", say a message;
-// every other action is sf <action>.
 export function actionCommand(job: Pick<Job, 'workspace' | 'ticket'>, action: ActionId): string {
   const args = action === 'goon' ? ['say', '"Go on."'] : action === 'say' ? ['say', '"<message>"'] : [action];
   return ['sf', args[0]!, job.workspace, job.ticket, ...args.slice(1)].join(' ');
 }
 
-// The stop's real answers, each a button label and its sf command: the actions the job page shows
-// for the stop (jobActions, without its Send and Abort), Accept risk and Must fix for each entry
-// to settle (settleEntries), labelled with the entry's id as the page shows them side by side
-// ("Must fix (R5)"), and always Send a message and Abort. A waiting workflow decision
-// (decision_requested) is answered from its list (sf decision list, then sf decision resolve) or
-// the job aborted: nothing else; a failed workflow hook (hook_failed) and a delivery without its
-// design proof (design_proof_required) take Restart or Abort alone.
 export function stopAnswers(job: Job, facts: StopFacts, now = new Date()): StopAnswer[] {
   const answer = (label: string, command: string): StopAnswer => ({ label, command });
   if (job.state === 'needs_human' && job.error?.code === 'decision_requested') {
     return [answer('List the decisions', `sf decision list ${job.workspace} ${job.ticket}`), answer('Abort', actionCommand(job, 'abort'))];
   }
-  // A failed workflow hook and a delivery without its design proof take no message: Restart or Abort, as their rows offer them.
   if (designHold(job) || (job.state === 'needs_human' && job.error?.code === 'hook_failed')) {
     return [answer('Restart', actionCommand(job, 'restart')), answer('Abort', actionCommand(job, 'abort'))];
   }
@@ -180,8 +146,6 @@ export function stopAnswers(job: Job, facts: StopFacts, now = new Date()): StopA
   return [...actions, ...settle, answer('Send a message', actionCommand(job, 'say')), answer('Abort', actionCommand(job, 'abort'))];
 }
 
-// ---------- The model's input ----------
-
 export interface ExplainInput {
   task: { title: string; goal: string };
   stop: { code: string; message: string };
@@ -191,7 +155,7 @@ export interface ExplainInput {
   answers: StopAnswer[];
 }
 
-// The level-1 and level-2 sections of a Markdown text outside code fences, each with its heading line.
+// Only lines starting with three backticks toggle fence handling.
 function sections(text: string): Array<{ heading: string; level: number; body: string }> {
   const found: Array<{ heading: string; level: number; lines: string[] }> = [];
   let fenced = false;
@@ -209,13 +173,11 @@ function sections(text: string): Array<{ heading: string; level: number; body: s
   return found.map(({ heading, level, lines }) => ({ heading, level, body: lines.join('\n').trim() }));
 }
 
-// The Task's title (its front matter's, else its first level-1 heading) and its goal: the first
-// level-2 section whose heading starts with "Goal", else the first level-2 section.
 export function taskGoal(task: string | undefined): { title: string; goal: string } {
   if (task === undefined) {
     return { title: '', goal: '' };
   }
-  // The body after the front matter, its closing line found as parseFrontMatter finds it.
+  // Use the same front matter boundary as parseFrontMatter.
   const lines = task.split(/\r?\n/);
   const end = lines[0] === '---' ? lines.indexOf('---', 1) : -1;
   const all = sections(end < 0 ? task : lines.slice(end + 1).join('\n'));
@@ -225,21 +187,19 @@ export function taskGoal(task: string | undefined): { title: string; goal: strin
   return { title, goal: goal === undefined ? '' : `## ${goal.heading}\n\n${goal.body}`.trim() };
 }
 
-// The Report's `## Done` and `## Open questions` sections, without their headings; "" when missing.
 export function reportSections(report: string | undefined): { done: string; open_questions: string } {
   const all = sections(report ?? '').filter((section) => section.level === 2);
   const body = (name: string): string => all.find((section) => section.heading === name || section.heading.startsWith(`${name} `))?.body ?? '';
   return { done: body('Done'), open_questions: body('Open questions') };
 }
 
-// The user's own messages to the job in its last two iterations: the prompts recorded as sent by the
-// user (jobUserMessages), the factory's rules block already cut, oldest first.
+// Use the recorded user messages with the factory's additions removed.
 export async function userMessages(jobs: JobStore, job: Job): Promise<ExplainInput['your_messages']> {
   const from = Math.max(1, job.iteration - 1);
   return (await jobUserMessages(jobs, job.workspace, job.ticket)).filter((m) => m.iteration >= from);
 }
 
-// The model's input for the job's stop, read now (the answers too).
+// Read the saved Task copy, which reflects what the Implementer received.
 export async function explainInput(jobs: JobStore, job: Job, now = new Date()): Promise<ExplainInput> {
   const ledger = await jobs.readLedger(job.workspace, job.ticket);
   const review = job.iteration >= 1 && claudeReviews(job) ? await jobs.readReview(job.workspace, job.ticket, job.iteration) : undefined;
@@ -261,7 +221,7 @@ export async function explainInput(jobs: JobStore, job: Job, now = new Date()): 
   };
 }
 
-// A text cut to at most limit characters, the last one "…", without splitting a surrogate pair.
+// If text needs cutting and the limit is at most one, return empty. Keep surrogate pairs intact.
 function shorten(text: string, limit: number): string {
   if (text.length <= limit) {
     return text;
@@ -277,17 +237,16 @@ function shorten(text: string, limit: number): string {
   return `${text.slice(0, end)}…`;
 }
 
-// The input within max characters of JSON, cut in this order: the user's messages (oldest first),
-// the Report's sections (from the end), the entries' expected texts (from the last entry). The
-// Task's title and goal, the stop's message, the entries' problems and responses and the answers
-// are never cut: null when they alone exceed max. The input itself is not changed.
+// Trim a copy, starting with the oldest user messages, then the Report's Open questions and
+// Done, then each finding's expected text from last to first. If the untrimmed fields alone
+// exceed the JSON character cap, return null.
 export function capExplainInput(input: ExplainInput, max: number): ExplainInput | null {
   const capped: ExplainInput = structuredClone(input);
   const size = (): number => JSON.stringify(capped).length;
   while (size() > max && capped.your_messages.length > 0) {
     capped.your_messages.shift();
   }
-  // Each text shortened by the excess (its JSON is at least as long as the text), until it fits or is empty.
+  // JSON escapes can make the text longer, so check the serialized size again after each cut.
   const cut = (get: () => string, set: (text: string) => void): void => {
     while (size() > max && get() !== '') {
       set(shorten(get(), get().length - (size() - max) - 1));
@@ -301,13 +260,11 @@ export function capExplainInput(input: ExplainInput, max: number): ExplainInput 
   return size() > max ? null : capped;
 }
 
-// ---------- The explainer ----------
-
-// The model call: one structured session; never throws.
+// Never throws. A failed session returns a failed outcome.
 export type ExplainModel = (prompt: string, options: { model: string; cwd: string; signal: AbortSignal }) => Promise<StructuredOutcome<ExplainOutput>>;
 
-// The session of the explanation, as the digest's: no tools besides the SDK's structured output, no
-// setting sources, an empty temporary directory as cwd.
+// Pass an empty working directory. Keep the session's output structured and settings disabled
+// so it cannot pick up project or user instructions.
 export function sdkExplainModel(claudePath: string | undefined): ExplainModel {
   return (prompt, { model, cwd, signal }) => runStructuredSession(prompt, digestSessionOptions(cwd, model, claudePath, signal), {
     schema: EXPLAIN_SCHEMA, output: explainOutput, noun: 'explanation', outputNoun: 'explanation',
@@ -318,12 +275,11 @@ export interface ExplainerOptions {
   jobs: JobStore;
   configDir?: string;
   claudePath?: string | undefined;
-  // The model call; the Agent SDK by default (tests give a fake).
   model?: ExplainModel;
   now?: () => Date;
   timeoutMs?: number;
   parallel?: number;
-  // The job's explanation file was written (pending, then final): the dashboard refreshes the job.
+  // Called after each write, including the pending record.
   onWritten?: (workspace: string, ticket: string) => void;
 }
 
@@ -347,13 +303,11 @@ export class Explainer {
   readonly #timeoutMs: number;
   readonly #parallel: number;
   readonly #onWritten: ExplainerOptions['onWritten'];
-  // The stop each job was last seen at, by "<workspace>/<ticket>".
   readonly #seen = new Map<string, string>();
-  // At most one waiting explanation per job, in arrival order.
+  // At most one queued explanation per job, in arrival order.
   readonly #queue = new Map<string, Queued>();
   readonly #running = new Set<Running>();
   readonly #tasks = new Set<Promise<unknown>>();
-  // The last write of each job, which the next one waits for.
   readonly #writes = new Map<string, Promise<void>>();
   #closed = false;
 
@@ -367,13 +321,12 @@ export class Explainer {
     this.#onWritten = options.onWritten;
   }
 
-  // sf serve's job follower: a job seen at a new stop gets an explanation; never throws.
+  // Never throws. Errors are logged by the tracked task.
   jobChanged(job: Job): void {
     this.#track(this.#consider(job));
   }
 
-  // At sf serve's start: every job in needs_human without a finished explanation of its current stop,
-  // but for an old run, gets one (a pending file of that stop is written again; a stored error is not retried).
+  // On startup, retry pending explanations. A saved error ends retries for that stop.
   async start(): Promise<void> {
     for (const job of await this.#jobs.list()) {
       if (job.state === 'needs_human') {
@@ -382,7 +335,6 @@ export class Explainer {
     }
   }
 
-  // sf serve's stop: every running explanation is aborted, the queue emptied.
   close(): void {
     this.#closed = true;
     this.#queue.clear();
@@ -391,7 +343,6 @@ export class Explainer {
     }
   }
 
-  // Tests: resolves once nothing is being considered, queued or written.
   async idle(): Promise<void> {
     while (this.#tasks.size > 0) {
       await Promise.allSettled([...this.#tasks]);
@@ -403,7 +354,6 @@ export class Explainer {
     this.#tasks.add(tracked);
   }
 
-  // A newer stop of the job (or none): its waiting explanation leaves the queue, its running one is aborted.
   #cancel(key: string): void {
     this.#queue.delete(key);
     for (const run of this.#running) {
@@ -415,7 +365,6 @@ export class Explainer {
 
   async #consider(job: Job): Promise<void> {
     const key = jobKey(job);
-    // sf serve starts no session for an old run, so its stops get no explanation.
     const stop = oldRun(job) ? null : stopId(job);
     if (stop === null) {
       if (this.#seen.delete(key)) {
@@ -433,7 +382,7 @@ export class Explainer {
     if (this.#closed || usageLimitStop(job, this.#now())) {
       return;
     }
-    // Read at each stop, so a change applies without a restart.
+    // Reread settings for each stop so edits take effect without restarting.
     const settings = explainSettings(await loadRegistry(this.#configDir));
     if (!settings.on || !current()) {
       return;
@@ -459,13 +408,11 @@ export class Explainer {
     }
   }
 
-  // Whether the run still explains the job's current stop.
   #live(run: Running): boolean {
     return !this.#closed && !run.controller.signal.aborted && this.#seen.get(run.key) === stopKey(run.stop);
   }
 
-  // Writes the record when allowed() still holds, the check and the write after every earlier one
-  // of the job's: two runs of a job never interleave between a check and its write.
+  // Serialize each job's check and write so a stale explanation cannot overwrite a newer one.
   #write(job: Job, record: ExplanationRecord, allowed: () => Promise<boolean>): Promise<void> {
     const key = jobKey(job);
     const step = (this.#writes.get(key) ?? Promise.resolve()).then(async () => {
@@ -498,7 +445,7 @@ export class Explainer {
       return;
     }
     const result = await this.#call(job, settings, run).catch((error: unknown) => ({ output: null, cost: null, error: error instanceof Error ? error.message : String(error) }));
-    // Compare before write: only over this stop's own file, never over a newer stop's.
+    // Finish only if the file on disk belongs to this stop.
     await this.#write(job, { ...pending, ended_at: this.#now().toISOString(), cost_usd: result.cost, output: result.output, error: result.error }, async () => {
       if (!this.#live(run)) {
         return false;
@@ -508,10 +455,9 @@ export class Explainer {
     });
   }
 
-  // The input, capped, and the model call, tried once more on a failure.
   async #call(job: Job, settings: ExplainSettings, run: Running): Promise<{ output: ExplainOutput | null; cost: number | null; error: string | null }> {
     const input = await explainInput(this.#jobs, job, this.#now());
-    // The prompt's own text counts against the cap too.
+    // Count the prompt's own text against the input cap.
     const overhead = explainPrompt(settings.language, null).length - 'null'.length;
     const capped = capExplainInput(input, MAX_MODEL_INPUT_CHARS - overhead);
     if (capped === null) {
@@ -542,8 +488,6 @@ export class Explainer {
   }
 }
 
-// sf explain: the lines of the current stop's explanation, or the line that there is none (with
-// why: still being written, failed, or no stop).
 export function explanationLines(record: ExplanationRecord | null): string[] {
   if (record === null || record.output === null) {
     const why = record === null ? [] : record.error !== null ? [`The explanation failed: ${record.error}`] : ['It is being written.'];

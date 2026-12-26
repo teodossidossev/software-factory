@@ -4,7 +4,7 @@
 // step the workflow stands on, or the one that ran last, with that step's effort as its --effort (none
 // without one in the file). A Claude reviewer's --effort and its result name its step's effort, else
 // SF_REVIEW_EFFORT's. Without literals each launch keeps the setting
-// its action binding names; a run pinned to the classic engine and a literal the loader refuses now, in
+// its action binding names; a marked old run and an invalid literal, in
 // an older snapshot, use the settings. Some cases read the selection alone from the
 // files a job left or holds while it runs.
 import assert from 'node:assert/strict';
@@ -364,7 +364,7 @@ test('the Fix of a conflict at Commit, which enters the frozen workflow\'s Fix s
   assert.deepEqual([resumed(turns[1]!), resumed(turns[2]!)], [turns[0]!.sessionId, undefined]);
   assert.deepEqual([modelArgs(turns), await turnResults(w)], [['own-implement', 'own-mr_text', 'own-fix'], ['own-implement', 'own-mr_text', 'own-fix']]);
   assert.deepEqual(await turnEfforts(w), ['low', 'medium', 'xhigh']);
-  // No turn is Commit's own, and the run is not pinned to the classic engine.
+  // Commit launches no turn.
   const { superseded, attempts } = await checkpointOf(w);
   assert.deepEqual([(await jobOf(w)).workflow_superseded, superseded, Object.values(attempts).filter((record) => record.turn_stamp !== undefined)], [undefined, undefined, []]);
 });
@@ -398,7 +398,7 @@ test('each kind of pin in job.json leaves the launches their settings, whatever 
   assert.deepEqual(await nextWork(w), workOf(60, 4, 25));
   // The stopped serve's runner may still be ending.
   await until('the runner to end', async () => (await runnerPids(w.jobs.dir('app', T))).every((pid) => !alive(pid)));
-  // The caller's copy, read before the pin.
+  // The caller’s copy predates the old-run marker.
   const unpinned = await jobOf(w);
   for (const kind of SUPERSEDED) {
     await w.jobs.write({ ...unpinned, workflow_superseded: kind });
@@ -482,7 +482,7 @@ test('each review rule comes from the frozen workflow where that states it and f
   assert.deepEqual(lines, [[`app/${T}: the workflow run cannot be read, so the review's rules are the factory's settings:`, 'snapshot_malformed']]);
 });
 
-test('without an overlay the settings the environment sets win over the template\'s limits on the workflow engine, and an unset one leaves the template\'s', TIMEOUT, async () => {
+test('without an overlay the settings the environment sets win over the template\'s limits, and an unset one leaves the template\'s', TIMEOUT, async () => {
   const { w } = await sevenSteps('step-limits-settings', undefined, { SF_MAX_TURNS: '40', SF_REVIEW_MAX_TURNS: '30' });
   assert.deepEqual(await caps(w), { turns: [40, 40, 40], reviews: [30, 30, 30, 30] });
   const { resolved_limits: resolved, workflow } = (await snapshotOf(w)).payload;

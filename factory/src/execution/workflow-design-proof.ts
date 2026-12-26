@@ -1,26 +1,6 @@
-// The design proof of a delivery (ADR 0006, "Principles and proof"): a run whose frozen policy has an
-// unwaived review principle delivers only the exact tree its fresh Design review passed.
-//
-// The tree to judge is kept on the review's checkpoint attempt before the reviewer runs (design_tree).
-// The proof (DesignProofV1, on that attempt) is written with the attempt's completion, from the
-// effective result after the step's hooks (designProofOf): a pass, findings, or unavailable for
-// everything else (no judgment, no publication or a reused one, an iteration or a worktree that is not
-// of the kept tree). A review without a pass follows no edge of the workflow: it is the run's hold
-// (reviewHold), needs_human with design_proof_required, which takes only Restart and Abort.
-//
-// Delivery reads the proof again each time (currentProof). The commit runs only on the job's branch
-// where the factory left it (ownStart), on a worktree of the proved tree, moves that branch alone, from
-// that very commit (ownCommits), and must leave that tree at HEAD, so a rebase that brings in the
-// target's changes holds, its commit left there as the factory's own (provedCommit); its OID is then kept beside the commit
-// result it is bound to (bindCommit). A hand-over, a push and the end of MR preparation deliver only
-// that commit (checkDelivered, checkBranchCommit), and a part moves onto its base only from it; a new
-// message (changedMr) takes the proof along only to the commit it makes of it. A commit the factory
-// left on the branch undelivered is known as its own (branch_tip), so a Restart goes on from the hold
-// and still refuses the user's. A job without a
-// principle to judge is asked for nothing and gains no field. Data that cannot be read is no proof,
-// nor that a run needs none (policyOf).
-//
-// The review itself runs outside the operation lock (DesignReviewStep), as the job's running review.
+// If the frozen policy has an unwaived design principle, deliver only the tree a fresh review
+// passed (ADR 0006, Principles and proof).
+// An unreadable checkpoint or snapshot cannot exempt a run from proof.
 import { createHash } from 'node:crypto';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
@@ -58,24 +38,19 @@ export const DESIGN_PROOF_REQUIRED = 'design_proof_required';
 const LAST_WORDS = 'Restart or abort the job.';
 const held = (why: string): FactoryError => new FactoryError(DESIGN_PROOF_REQUIRED, `${why.slice(0, 900)} ${LAST_WORDS}`);
 
-// Refuses (invalid_state) every command at the proof's hold: only Restart and Abort go on.
+// Only Restart and Abort are available at a design proof hold.
 export function refuseDesignHold(job: Pick<Job, 'state' | 'error'>): void {
   if (designHold(job)) {
     throw new FactoryError('invalid_state', DESIGN_HOLD_REFUSAL);
   }
 }
 
-// ---------- Whether a run needs the proof ----------
-
 const storeOf = (jobs: JobStore, job: Job): WorkflowCheckpointStore =>
   new WorkflowCheckpointStore(jobs.dir(job.workspace, job.ticket), job, READ_ONLY_SCRUB, (warning) => publishBudgetWarning(jobs, job, warning, { detach: true }));
 
-// Whether the frozen policy of the run has a principle to judge, with its records. Only a workflow
-// claim can (admission). The run's own checkpoint is what makes the snapshot its claim's: it names
-// the run (workspace, ticket, created_at) and the snapshot's digest, which its load verifies. Any
-// other snapshot, or either record missing or unreadable, or all of them gone, exempts nothing: a
-// workflow claim always wrote them before its job.json, so the claim is unknown and the proof is
-// needed. The job's copy of the Task says nothing of it either way (it follows the checkout's).
+// Only the verified checkpoint ties the snapshot to this claim.
+// Delivery requires proof if either record is missing or invalid.
+// The job's Task copy follows the checkout and cannot establish the frozen policy.
 interface Policy { required: boolean; records?: { snapshot: VerifiedSnapshot; checkpoint: WorkflowCheckpointV1 } }
 async function policyOf(jobs: JobStore, job: Job): Promise<Policy> {
   const checkpoint = await storeOf(jobs, job).load().catch(() => undefined);
@@ -87,32 +62,23 @@ async function policyOf(jobs: JobStore, job: Job): Promise<Policy> {
 }
 export const needsProof = async (jobs: JobStore, job: Job): Promise<boolean> => (await policyOf(jobs, job)).required;
 
-// The fact a gate adds for the workflow's Design review: due while the frozen policy has a principle
-// to judge; none otherwise, so another run's facts stay as they were. Read from the snapshot alone,
-// since the first gate comes before the checkpoint; the gate stops on records that do not verify.
+// Leave design_review_due unset when there is no verified snapshot or principle to judge.
+// Read the snapshot on its own because the first gate runs before the checkpoint exists.
 export async function designFacts(jobs: JobStore, job: Job): Promise<Record<string, boolean>> {
   const snapshot = await readVerifiedSnapshot(jobs.dir(job.workspace, job.ticket), 'workflow').catch(() => undefined);
   return reviewedPrinciples(snapshot?.payload.design_principles).length > 0 ? { design_review_due: true } : {};
 }
 
-// ---------- The review at the cursor ----------
-
-// Whether a published result is a judgment its own attempt made: one reused from another run judged
-// another tree and ran no hook, so it proves nothing (nor does the gate bind it: discoverResult).
+// A reused result cannot prove what a fresh review judged.
 export const freshJudgment = (result: ReviewResult | DeliveryResult): boolean => result.reused_from === null;
 
-// The bound Design review read back, only as a fresh result this review writes for the principles the
-// frozen policy asks for (publishedByReview); undefined for a binding that is not the attempt's own
-// of the iteration (ownReview), however well it reads back.
 async function boundReview(jobDir: string, record: AttemptRecord, attempt: string, iteration: number, snapshot: VerifiedSnapshot): Promise<ReviewResult | undefined> {
   const ref = ownReview(record, attempt, iteration);
   const result = ref === undefined ? undefined : (await readBoundResult(jobDir, ref, { evidence: true }))?.result as ReviewResult | undefined;
   return result?.step === DESIGN_REVIEW && freshJudgment(result) && publishedByReview(result, reviewedPrinciples(snapshot.payload.design_principles)) ? result : undefined;
 }
 
-// boundReview of an attempt that is not proved yet: a judgment's citations are checked too, against
-// the tree recorded for the attempt and the change it makes to the job's base (citesOnly). Without
-// that tree there was nothing to judge.
+// Check citations against the saved tree and its diff from the job's base.
 async function judgedReview(jobDir: string, job: Job, record: AttemptRecord, attempt: string, snapshot: VerifiedSnapshot): Promise<ReviewResult | undefined> {
   const result = await boundReview(jobDir, record, attempt, job.iteration, snapshot);
   if (result === undefined || result.status === 'needs_human') {
@@ -123,33 +89,26 @@ async function judgedReview(jobDir: string, job: Job, record: AttemptRecord, att
   return citable !== undefined && citesOnly(result.findings, citable) ? result : undefined;
 }
 
-// The Design review bound to an attempt, read back verified; undefined while none is bound, or one
-// judgedReview does not take. Only the bound one: whether another at the attempt's path is what the
-// reviewer's session wrote is known to that session's runner alone (DesignReviewStep's #ended binds it).
+// Only the runner that launched the reviewer can bind the result its session published.
 async function publishedReview(jobs: JobStore, job: Job, attempt: string, record: AttemptRecord, snapshot: VerifiedSnapshot): Promise<StepOutcome | undefined> {
   const result = await judgedReview(jobs.dir(job.workspace, job.ticket), job, record, attempt, snapshot);
   return result === undefined ? undefined : { status: result.status, findings: [...result.findings], attempt };
 }
 
-// Whether an attempt is bound to a publication that is not its own fresh Design review of the iteration
-// (ownReview), or its staged original is of another one than the bound: nothing of it is a judgment,
-// and no after hook reads it.
+// After hooks cannot use a result from another attempt or a staged result with a different binding.
 function foreignBinding({ attempts, hook_results: staged }: WorkflowCheckpointV1, attempt: string, iteration: number): boolean {
   const record = attempts[attempt]!;
   return (record.resultRef !== undefined && ownReview(record, attempt, iteration) === undefined) || (staged?.[attempt] !== undefined && canonical(staged[attempt].ref) !== canonical(record.resultRef ?? null));
 }
 
-// foreignBinding of a completing attempt, for a Design review of a run with a principle to judge alone.
 export async function foreignReview(store: WorkflowCheckpointStore, job: Job, checkpoint: WorkflowCheckpointV1, attempt: string): Promise<boolean> {
   const payload = (await store.snapshot())?.payload;
   const record = checkpoint.attempts[attempt];
   return payload !== undefined && record !== undefined && stepHandler(payload.workflow, record.stepId) === DESIGN_REVIEW && reviewedPrinciples(payload.design_principles).length > 0 && foreignBinding(checkpoint, attempt, job.iteration);
 }
 
-// What a gate at the Design review takes for its cursor's attempt: wait while no review is bound to it
-// (the boundary starts it); no judgment while a foreign or reused one is (foreignBinding); the original
-// its after hooks were reading when a cut stopped them (the completion checks its publication again); else
-// the review bound to it, or no judgment when it does not read back. Undefined without a principle to judge.
+// A missing binding lets the gate launch a review. A foreign binding yields no judgment.
+// Resume after hooks from the scrubbed original. Recheck its publication for proof.
 export async function reviewAtCursor(ports: WorkflowPorts, job: Job): Promise<StepOutcome | undefined> {
   const { snapshot, checkpoint } = await validateRecovery(ports, job);
   const attempt = checkpoint?.position.attempt ?? null;
@@ -168,10 +127,9 @@ export async function reviewAtCursor(ports: WorkflowPorts, job: Job): Promise<St
     : (await publishedReview(ports.store.jobs, job, attempt, record, snapshot)) ?? { status: 'needs_human' };
 }
 
-// The proof a completion of the attempt writes (the file's header), from the effective result, of the
-// tree recorded for the attempt before its reviewer ran (DesignReviewStep.start; null: none was),
-// usable only while the iteration and the worktree are still of it; undefined for any other step and
-// for a run without a principle to judge. Only under the operation lock.
+// Call under the operation lock. The published review and the result after hooks must both pass,
+// and the worktree must match the tree saved before launch.
+// A null tree means no tree was recorded before launch.
 export async function designProofOf(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, attempt: string, effective: WorkflowResult): Promise<DesignProofV1 | undefined> {
   const snapshot = await store.snapshot();
   const record = (await store.load())?.attempts[attempt];
@@ -188,8 +146,6 @@ export async function designProofOf(ports: WorkflowPorts, job: Job, store: Workf
   };
 }
 
-// The tree the job's iteration was published with, while the worktree is still of that tree;
-// undefined otherwise, or when either cannot be read.
 async function iterationTree(jobs: JobStore, job: Job, treeOf: (cwd: string, base: string) => Promise<string>): Promise<string | undefined> {
   const meta = await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined);
   if (job.worktree === null || meta?.iteration !== job.iteration || typeof meta.commit_tree !== 'string' || typeof meta.base_commit !== 'string') {
@@ -201,15 +157,13 @@ async function iterationTree(jobs: JobStore, job: Job, treeOf: (cwd: string, bas
 const lockedTree = (ports: WorkflowPorts, job: Job): Promise<string | undefined> =>
   iterationTree(ports.store.jobs, job, (cwd, base) => ports.locks.gitLocked(job.workspace, () => worktreeTree(cwd, base)));
 
-// Why a completed review's proof is no pass, for the stop's message: its first finding, when it kept one.
 function holdMessage(proof: Pick<DesignProofV1, 'iteration' | 'outcome'>, result: WorkflowResult | undefined): string {
   const finding = result?.findings.find((each) => each.severity !== 'advice')?.text ?? '';
   const words = finding === '' ? '.' : `: ${finding.trim().replace(/([^.!?])$/, '$1.')}`;
   return proof.outcome === 'findings' ? `The design review of iteration ${proof.iteration} has findings${words}` : `The design review of iteration ${proof.iteration} gave no usable proof${words}`;
 }
 
-// The hold of a completed Design review without a passing proof: the decision a gate or the pickup
-// follows in place of the workflow's edges, and its stop's pair; undefined for any other attempt.
+// This hold takes precedence over workflow edges when a completed design proof did not pass.
 export function reviewHold(checkpoint: WorkflowCheckpointV1, attempt: string | null): { decision: Extract<WorkflowDecision, { kind: 'needs_human' }>; classic: ClassicPair } | undefined {
   const record = attempt === null ? undefined : checkpoint.attempts[attempt];
   const proof = record?.design_proof;
@@ -222,8 +176,7 @@ export function reviewHold(checkpoint: WorkflowCheckpointV1, attempt: string | n
   return { decision: { source, findings: [], iterationDelta: 0, kind: 'needs_human', at: record.stepId, reason: { code: 'result_needs_human' } }, classic: { code: error.code, message: error.message } };
 }
 
-// The hold published for the cursor's completed review: its decision staged and applied once, then
-// the job stopped; whether there was one. Only under the operation lock, in the runner.
+// Apply the hold decision before publishing the stop so pickup can finish the publication.
 async function publishReviewHold(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1): Promise<boolean> {
   const hold = reviewHold(checkpoint, checkpoint.position.attempt);
   if (hold === undefined) {
@@ -235,14 +188,11 @@ async function publishReviewHold(ports: WorkflowPorts, job: Job, store: Workflow
     await store.applyDecision(id);
   }
   const core = ports.store;
-  // from: preparing_mr (the callers checked it)
   await core.transition({ ...job, workflow_decision: id }, 'needs_human', 'mr_turn_end', hold.classic);
   return true;
 }
 
-// The pickup at a completed Design review (src/execution/workflow-dispatch-recovery.ts's replay,
-// before its own evaluation): one without a pass publishes its hold; a pass whose decision was not
-// applied yet goes on from the MR text's gate (replay), which follows it. Whether it took the job.
+// Replay the MR text gate only when a passing review's decision has not been applied.
 export async function pickUpReview(ports: WorkflowPorts, job: Job, { snapshot, store, checkpoint }: Recovery, replay: ((job: Job) => Promise<void>) | undefined): Promise<boolean> {
   const attempt = checkpoint?.position.attempt ?? null;
   const record = attempt === null ? undefined : checkpoint!.attempts[attempt];
@@ -259,13 +209,10 @@ export async function pickUpReview(ports: WorkflowPorts, job: Job, { snapshot, s
   return true;
 }
 
-// Whether the metadata of the job's iteration reads back as its own: without it no gate can tell what
-// a review judged, so the review settles as unavailable instead of going on to one.
 const iterationReadable = (jobs: JobStore, job: Job): Promise<boolean> => jobs.readMeta(job.workspace, job.ticket, job.iteration).then((meta) => meta?.iteration === job.iteration, () => false);
 
-// The tree the reviewed iteration was published with, which MR preparation's commit is checked
-// against (undefined: its metadata names none). Metadata that cannot be read fails MR preparation,
-// but for a run that needs a proof: its review and its commit then hold it.
+// Unreadable metadata returns undefined for a run that needs proof, deferring to its proof hold.
+// For other runs the read error fails MR preparation.
 export async function reviewedTreeOf(jobs: JobStore, job: Job): Promise<string | undefined> {
   try {
     return (await jobs.readMeta(job.workspace, job.ticket, job.iteration)).commit_tree;
@@ -277,10 +224,8 @@ export async function reviewedTreeOf(jobs: JobStore, job: Job): Promise<string |
   }
 }
 
-// The cursor's active review completed without a proof (after its hooks), what it measured settled,
-// and the run's hold published. The original its after hooks were reading when a cut stopped them is
-// completed as it was staged: the proof is unavailable by its own checks (designProofOf). Only under
-// the operation lock, in the runner; the job preparing_mr.
+// Call under the operation lock in the runner while the job is preparing_mr.
+// Resume any staged after hooks from their original result before settling the attempt.
 async function settleUnavailable(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, { position, hook_results: staged }: WorkflowCheckpointV1): Promise<void> {
   const attempt = position.attempt!;
   const plain: WorkflowResult = staged?.[attempt]?.original ?? { stepId: position.stepId, attempt, status: 'needs_human', findings: [] };
@@ -292,9 +237,8 @@ async function settleUnavailable(ports: WorkflowPorts, job: Job, store: Workflow
   await publishReviewHold(ports, job, store, done.checkpoint);
 }
 
-// The pickup at an active Design review: settled as unavailable when its iteration's metadata cannot
-// be read (whether it was: nothing goes on then), else renewed (renewReview). Only under the
-// operation lock, in the runner.
+// Call under the operation lock. If iteration metadata is unreadable, try to settle the attempt.
+// True tells pickup to stop here, even if an after hook prevented settlement.
 export async function settledOrRenewed(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): Promise<boolean> {
   if (!(await iterationReadable(ports.store.jobs, job))) {
     await settleUnavailable(ports, job, store, workflow, checkpoint);
@@ -304,11 +248,8 @@ export async function settledOrRenewed(ports: WorkflowPorts, job: Job, store: Wo
   return false;
 }
 
-// The cursor's review replaced by a new attempt (no failure, no counter charged) unless its result is
-// bound (its session ended: the gate settles it, whatever became of its publication); one published
-// and not bound is judged again. A cut-off session is of unknown cost, one never admitted or refused
-// before it started costs nothing. An attempt a cut left interrupted here, or a refused admission of
-// the new one, is only replaced. The checkpoint then. Only under the operation lock, in the runner.
+// Call under the operation lock. An unbound publication is judged again on a new attempt.
+// Interrupted sessions cost an unknown amount. Attempts that never started cost zero.
 async function renewReview(job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): Promise<WorkflowCheckpointV1> {
   const attempt = checkpoint.position.attempt!;
   const record = checkpoint.attempts[attempt]!;
@@ -320,8 +261,7 @@ async function renewReview(job: Job, store: WorkflowCheckpointStore, workflow: E
   return store.beginAttempt(positionOf(interrupted), new Date().toISOString(), usageKeysOf(workflow, checkpoint.position.stepId));
 }
 
-// The recovery data of a job held before its Design review started (a sandbox refusal, a login): its
-// review the cursor's attempt, active or left interrupted by a cut-off Retry. Undefined for another stop.
+// A held review may have an interrupted attempt if a Retry was cut off.
 async function heldReview(ports: WorkflowPorts, job: Job): Promise<(Recovery & { checkpoint: WorkflowCheckpointV1 }) | undefined> {
   if (!atHeldStep(job) || job.mr_conflict_turn === true || job.worktree === null || job.prepared_commit !== null) {
     return undefined;
@@ -334,11 +274,9 @@ async function heldReview(ports: WorkflowPorts, job: Job): Promise<(Recovery & {
   return at ? { ...recovery!, checkpoint } : undefined;
 }
 
-// Whether Go on or a Retry at the job's stop runs its held Design review again, on the workflow.
 export const atHeldReview = async (ports: WorkflowPorts, job: Job): Promise<boolean> => (await heldReview(ports, job)) !== undefined;
 
-// The held Design review run again in a new attempt, MR preparation going on from it (replay: the
-// draft validated, then the gate); undefined at any other stop. Only under the job's lock.
+// Call under the operation lock.
 export async function resumeHeldReview(ports: WorkflowPorts, job: Job, replay: (job: Job) => Promise<void>): Promise<Pick<Job, 'state' | 'iteration' | 'branch'> | undefined> {
   const recovery = await heldReview(ports, job);
   if (recovery === undefined) {
@@ -346,31 +284,24 @@ export async function resumeHeldReview(ports: WorkflowPorts, job: Job, replay: (
   }
   const { workflow } = recovery.snapshot.payload;
   const readable = await iterationReadable(ports.store.jobs, job);
-  // Without metadata the attempt is settled, not run again; one left interrupted needs an active one for that.
+  // When metadata is unreadable, settlement still needs an active attempt.
   const settles = !readable && recovery.checkpoint.attempts[recovery.checkpoint.position.attempt!]!.disposition === 'active';
   const checkpoint = settles ? recovery.checkpoint : await renewReview(job, recovery.store, workflow, recovery.checkpoint);
   const core = ports.store;
-  // from: needs_human (atHeldStep)
   const resumed = await core.transition(job, 'preparing_mr', 'prepare_mr', undefined, undefined, { by: { command: 'retry', actor: 'unknown' } });
   await (readable ? replay(resumed) : settleUnavailable(ports, resumed, recovery.store, workflow, checkpoint));
   const { state, iteration, branch } = await core.job(job.workspace, job.ticket);
   return { state, iteration, branch };
 }
 
-// The replay of a consumed decision's command (the pickup's route, workflow-dispatch-pickup.ts's
-// guardedReplay) with a held Design review's Retry taken as the live dispatch takes it, whoever
-// answered: the review run again on the workflow (resumeHeldReview, replay). Any other command goes by
-// its route.
+// Replay Retry through the same held Design review route as a live answer.
 export function heldReviewReplay(ports: WorkflowPorts, route: AnswerRoute | undefined, replay: ((job: Job) => Promise<void>) | undefined): AnswerRoute | undefined {
   return route === undefined || replay === undefined ? route
     : async (job, key, kind) => (kind === 'retry' ? await ports.locks.locked(() => resumeHeldReview(ports, job, replay)) : undefined) ?? route(job, key, kind);
 }
 
-// ---------- The delivery's checks ----------
-
 type Proof = { kind: 'none' } | { kind: 'held'; error: FactoryError } | { kind: 'proved'; tree: string; snapshot: VerifiedSnapshot; checkpoint: WorkflowCheckpointV1 };
 
-// The run's current proof, verified again (the file's header). moving: standing's.
 async function currentProof(jobs: JobStore, job: Job, moving = false): Promise<Proof> {
   const { required, records } = await policyOf(jobs, job);
   if (!required) {
@@ -394,7 +325,8 @@ async function currentProof(jobs: JobStore, job: Job, moving = false): Promise<P
   if (!standing(checkpoint.results[proof.step], attempt, moving)) {
     return missing('the design review\'s effective result is not its pass');
   }
-  const published = await boundReview(jobs.dir(job.workspace, job.ticket), record!, attempt, job.iteration, snapshot); // proof.result is its binding (designProofCoherent)
+  // Checkpoint validation requires the proof's result reference to match the attempt's binding.
+  const published = await boundReview(jobs.dir(job.workspace, job.ticket), record!, attempt, job.iteration, snapshot);
   if (published?.status !== 'pass') {
     return missing('the design review\'s published result cannot be read back');
   }
@@ -405,14 +337,9 @@ async function currentProof(jobs: JobStore, job: Job, moving = false): Promise<P
   return { kind: 'proved', tree: proof.tree, snapshot, checkpoint };
 }
 
-// The commit and rebase of MR preparation under its proof: without one, on another branch or commit
-// than the factory left (ownStart), or on a worktree of another tree, nothing is committed or reset; a
-// commit that leaves another tree at HEAD (the target's changes rebased in) is no delivery either, and
-// stays there as the factory's own (keepBranchTip). A refusal is the commit's failure with the hold's pair. proved: the
-// proved commit, for bindCommit, and how it is taken back when that fails; absent for a run that needs
-// no proof. commit is given the recording of the commits it makes (ownCommits), a run that needs no
-// proof none; only the exact OID it made there (target: what it rebases onto) is proved, kept or taken
-// back: one the branch holds instead is left alone. Only under the workspace's Git lock, undo too.
+// Hold the workspace Git lock through commit and any undo. Only move the job's branch
+// from its verified tip so a user's commit cannot be overwritten.
+// A rebase that changes the reviewed tree holds delivery and records its exact tip for Restart.
 export async function provedCommit(jobs: JobStore, job: Job, cwd: string, commit: (own?: OwnCommits) => Promise<Prepared>, target?: string): Promise<{ prepared: Prepared; proved?: { oid: string; undo: () => Promise<void> } }> {
   const proof = await currentProof(jobs, job);
   if (proof.kind === 'none') {
@@ -429,30 +356,29 @@ export async function provedCommit(jobs: JobStore, job: Job, cwd: string, commit
     return failed(held(`The worktree is not on ${job.branch} at a commit the factory left there, so nothing was committed or changed.`));
   }
   if (!judged) {
-    await keepBranchTip(jobs, job, cwd, await recordedCommits(jobDir)); // one a crash left there: a Restart goes over it
+    await keepBranchTip(jobs, job, cwd, await recordedCommits(jobDir));
     return failed(held(`The worktree is not the tree the design review of iteration ${job.iteration} passed.`));
   }
-  // Where the branch goes back to: the base the change was uncommitted on; a pushed branch the landing recovers keeps its commits.
+  // Undo returns to the uncommitted change's base, or the starting tip during landing recovery.
   const before = job.landing_recovery === undefined && job.base_commit !== null ? job.base_commit : start;
   const { done: prepared, made } = await withMade(jobDir, () => commit(ownCommits(jobDir, cwd, job.branch, start)));
+  // The target can be the result if rebase drops a change it already contains.
   const oid = prepared.kind === 'ready' ? await leftAtHead(cwd, job, made, target) : undefined;
   if (oid === undefined) {
-    await keepBranchTip(jobs, job, cwd, made); // a rebase that stopped or failed leaves the commit on the branch, also once it is aborted
+    // A stopped rebase can leave the factory's commit on the branch after aborting the rebase.
+    await keepBranchTip(jobs, job, cwd, made);
     return prepared.kind === 'ready' || (prepared.kind === 'failed' && (await strayed(cwd, job, [before, start, ...made]))) ? failed(changedBranch(job)) : { prepared };
   }
   if ((await oidOf(cwd, `${oid}^{tree}`)) !== proof.tree) {
-    await keepBranchTip(jobs, job, cwd, [oid]); // its files hold the target's changes too: left there, the factory's own, which a Restart goes over
+    await keepBranchTip(jobs, job, cwd, [oid]);
     return failed(held(`The rebase onto the target changed the tree the design review of iteration ${job.iteration} passed.`));
   }
   return { prepared, proved: { oid, undo: () => undoCommit(jobs, job, cwd, oid, before) } };
 }
 
-// The factory's own commit of the judged tree (made) taken back once it could not be bound: the branch
-// alone goes back to before, only from made itself, so it holds no commit that would refuse a Restart.
-// The index and the worktree hold the judged change already and are never written, so an edit or a branch
-// switch made meanwhile stays; a checkout found changed (untouched) keeps its branch too. The hold stands
-// whatever happens here; a commit not taken back is logged, and made alone kept as the factory's
-// (keepBranchTip). Never throws. Only under the Git lock made was made under.
+// Hold the same Git lock as the commit. Undo moves only the branch ref, preserving staged edits
+// and worktree files. If the checkout changed or undo fails, log it and try to record the exact
+// factory commit for Restart. Never throws.
 async function undoCommit(jobs: JobStore, job: Job, cwd: string, made: string, before: string): Promise<void> {
   const failure = await (async (): Promise<string | undefined> => {
     if (!(await untouched(cwd, job, made))) {
@@ -468,14 +394,10 @@ async function undoCommit(jobs: JobStore, job: Job, cwd: string, made: string, b
   }
 }
 
-// The hold of a branch that changed while the factory committed or moved it (another commit is on it, or
-// the worktree left it): whatever is there now is left there.
 const changedBranch = (job: Job): FactoryError => held(`The branch ${job.branch} does not hold the commit the factory made of iteration ${job.iteration}, so the commit there was left as it is.`);
 
-// The commit the factory left on the branch without delivering it, kept as its own for a Restart
-// (restartedFrom), only while the tip is one of made, the exact OIDs it made; nothing for a run that needs
-// no proof, nor for a pushed branch the landing recovers. A failure is logged: the Restart then refuses
-// the commit as it would the user's. Only under the Git lock the commit was made under, in the runner.
+// Under the Git lock, record only a tip the factory made, so Restart can recognize it.
+// If recording fails, log it. Restart has no record here to prove the tip belongs to the factory.
 async function keepBranchTip(jobs: JobStore, job: Job, cwd: string, made: readonly string[]): Promise<void> {
   try {
     const oid = await branchTip(cwd, job);
@@ -488,22 +410,17 @@ async function keepBranchTip(jobs: JobStore, job: Job, cwd: string, made: readon
   }
 }
 
-// The job as a Restart's branch check counts its commits: at the proof's hold a branch whose tip is
-// exactly the factory's own commit, as the run's checkpoint knows it (the one bound to the proof, or
-// the last one left undelivered), has none of the user's beyond it, so the check counts from there.
-// The prepared commit of job.json is not enough: it may have moved with the branch to a commit made by
-// hand, so without a checkpoint that names it the Restart refuses it. Any other tip or stop: the job
-// as it is.
+// Treat the tip as Restart's base only if the checkpoint records it as the factory's own.
+// The job's prepared commit can change with the branch and is insufficient proof of ownership.
 export async function restartedFrom(jobs: JobStore, job: Job, checkout: string): Promise<Job> {
   const tip = designHold(job) ? await branchTip(checkout, job) : undefined;
   const checkpoint = tip === undefined ? undefined : await storeOf(jobs, job).load().catch(() => undefined);
   return tip !== undefined && [checkpoint?.delivered_commit?.oid, checkpoint?.branch_tip].includes(tip) ? { ...job, base_commit: tip } : job;
 }
 
-// The proved commit kept beside its passing result, before that result is written (its bytes'
-// SHA-256 are known): the result then says pass only of a commit that is bound, and a binding whose
-// result never came is refused at delivery. The hold when it could not be kept, since no later step
-// could tell what was proved. Only under the operation lock, in the runner.
+// Call under the operation lock. Bind the commit before publishing its passing result.
+// Delivery refuses a binding whose result is missing, for example after a crash between writes.
+// A failed binding returns the error for a design proof hold.
 export async function bindCommit(jobs: JobStore, job: Job, passed: DeliveryResult, oid: string): Promise<ClassicPair | undefined> {
   try {
     const { attempt, iteration } = passed;
@@ -519,22 +436,17 @@ export async function bindCommit(jobs: JobStore, job: Job, passed: DeliveryResul
   }
 }
 
-// The hold of a commit that is not kept beside its result.
 export function unboundCommit(job: Job): ClassicPair {
   const { code, message } = held(`The commit of iteration ${job.iteration} could not be recorded beside its design proof.`);
   return { code, message };
 }
 
-// Whether the step's result is the attempt's pass. moving: a part's open move dropped the results of the
-// delivery it takes back, so a step without one stands on its attempt's own record.
+// A part's open move can clear step results. During the move, fall back to the attempt record.
 const standing = (result: WorkflowCheckpointV1['results'][string] | undefined, attempt: string, moving: boolean): boolean =>
   (result === undefined ? moving : result.attempt === attempt && result.status === 'pass');
 
-// Whether the bound commit's attempt is one a delivery may rest on: the run's own Commit attempt,
-// completed on exactly the bound result with a pass still the step's result (standing); or, on no attempt
-// the checkpoint holds, a commit saved with the mark classic, which only a pinned run's had (a Restart
-// with the files knows it as the factory's own). completing: only at the end of MR preparation, whose
-// gate completes the attempt next: the cursor's, still active.
+// At the end of MR preparation, the Commit attempt at the cursor may be active.
+// A saved delivery marked classic can lack a Commit attempt in the checkpoint.
 function ownCommit(snapshot: VerifiedSnapshot, checkpoint: WorkflowCheckpointV1, delivered: DeliveredCommit, completing: boolean, moving: boolean): boolean {
   const { attempt } = delivered.result;
   const record = Object.hasOwn(checkpoint.attempts, attempt) ? checkpoint.attempts[attempt]! : undefined;
@@ -550,9 +462,8 @@ function ownCommit(snapshot: VerifiedSnapshot, checkpoint: WorkflowCheckpointV1,
   return record.disposition === 'completed' && canonical(record.resultRef) === canonical(delivered.result) && standing(checkpoint.results[record.stepId], attempt, moving);
 }
 
-// The refusal of delivering target for the job (the file's header), undefined when it may go: read
-// in cwd, a worktree or checkout of the repository. completing: ownCommit's; moving: standing's. Nothing
-// for a run that needs no proof.
+// The cwd may be either a worktree or the repository checkout.
+// Use completing before the Commit gate and moving when an open move has cleared step results.
 export async function deliveryRefusal(jobs: JobStore, job: Job, target: string, cwd: string, completing = false, moving = false): Promise<FactoryError | undefined> {
   const proof = await currentProof(jobs, job, moving);
   if (proof.kind !== 'proved') {
@@ -569,25 +480,21 @@ export async function deliveryRefusal(jobs: JobStore, job: Job, target: string, 
   return (await oidOf(cwd, `${target}^{tree}`)) === proof.tree ? undefined : held(`The commit to deliver (${target.slice(0, 12)}) does not hold the tree the design review of iteration ${job.iteration} passed.`);
 }
 
-// deliveryRefusal, thrown.
 export async function checkDelivered(jobs: JobStore, job: Job, target: string, cwd: string, moving = false): Promise<void> {
   const refusal = await deliveryRefusal(jobs, job, target, cwd, false, moving);
   if (refusal !== undefined) throw refusal;
 }
 
-// checkDelivered of the commit the job's branch holds now, not of the one its record names: a branch
-// edited since is refused before anything changes. A handed-over branch sits at its base, so its
-// saved commit is read. The commit checked (missing: none). Only under the Git lock.
+// Check the branch tip under the Git lock so a replacement commit is refused.
+// For a handed-over job use its saved commit because the branch is at its base.
+// Return 'missing' when there is no commit to check and no proof is required.
 export async function checkBranchCommit(jobs: JobStore, job: Job, checkout: string, moving = false): Promise<string> {
   const tip = (job.state === 'handed_over' ? job.handover?.saved : await branchTip(checkout, job)) ?? 'missing';
   await checkDelivered(jobs, job, tip, checkout, moving);
   return tip;
 }
 
-// The proved commit replaced by one of the same tree (a rewritten MR text, changedMr), made by the
-// caller under the Git lock it still holds: the binding follows it from the old
-// OID, or this fails with nothing bound anew (the hold's error for a proof that is not usable now, a
-// commit that was not the bound one or a new one of another tree). Nothing for a run that needs no proof.
+// The caller holds the Git lock from making the replacement commit through binding it.
 export async function rebindCommit(jobs: JobStore, job: Job, from: string, oid: string, cwd: string): Promise<void> {
   const proof = await currentProof(jobs, job);
   if (proof.kind === 'none') {
@@ -603,9 +510,8 @@ export async function rebindCommit(jobs: JobStore, job: Job, from: string, oid: 
 }
 const unmoved = (job: Job, oid: string): FactoryError => held(`The design proof of iteration ${job.iteration} could not follow to the commit ${oid.slice(0, 12)}.`);
 
-// The binding moved from one commit to another, read back to be sure; nothing when it is there already.
-// Fails when it names neither or did not move. Under the job's runner lock, taken here unless this
-// process holds it (runner_active when another does). Only under the operation lock.
+// Call under the operation lock. The function acquires the runner lock for the write unless
+// this process already holds it.
 export async function moveBinding(jobs: JobStore, job: Job, from: string, oid: string): Promise<void> {
   const bound = async (): Promise<string | undefined> => (await storeOf(jobs, job).load())?.delivered_commit?.oid;
   if ((await bound()) === oid) {
@@ -633,13 +539,9 @@ export async function moveBinding(jobs: JobStore, job: Job, from: string, oid: s
   }
 }
 
-// ---------- The review's run ----------
-
-// The Design review MR preparation starts once a gate waits for it (MrPart), as VisualStep runs the
-// paired screenshots: started under the lock, run outside it, its end taken under it again.
+// Start and finish under the operation lock. The reviewer runs outside it.
 export class DesignReviewStep {
   readonly #ports: VisualStepPorts;
-  // The job store, held apart so every state change of the step is written as this.#store.transition.
   readonly #store: VisualStepPorts['store'];
 
   constructor(ports: VisualStepPorts) {
@@ -651,10 +553,7 @@ export class DesignReviewStep {
     return { store: this.#store, locks: this.#ports.locks, settings: this.#ports.settings };
   }
 
-  // Starts the review of the attempt the gate began, once the budget admits it (a refusal publishes
-  // its own stop), as the job's running review: abort, pause and the runner's stop cancel it there.
-  // next: MR preparation's gate again, once the review is published; stopped: the job stopped instead.
-  // Only under the lock, in the runner.
+  // The running review is registered so Abort, Pause and runner shutdown can cancel it.
   async start(job: Job, attempt: DeliveryAttempt, next: (job: Job) => Promise<void>, stopped: () => Promise<void>): Promise<void> {
     const { runner, stop, sessions } = this.#ports;
     runner.runnerJob();
@@ -666,9 +565,8 @@ export class DesignReviewStep {
     }
     const key = `${job.workspace}/${job.ticket}`;
     sessions.reviews.get(key)?.controller.abort();
-    // The runner's name only tells the two reviewers of a round apart from MR preparation's own runs.
     const running: RunningReview = { reviewer: VISUAL_RUNNER, iteration: job.iteration, controller: new AbortController() };
-    // The tree to judge, kept on the attempt before the reviewer reads anything; none when the worktree is not the iteration's.
+    // Save the tree before the reviewer starts so its judgment can prove only that tree.
     const ports = this.#workflowPorts();
     const tree = await lockedTree(ports, job);
     if (tree !== undefined) {
@@ -680,9 +578,8 @@ export class DesignReviewStep {
       .catch((error: unknown) => console.error(error));
   }
 
-  // Whether the review is still the job's: not cancelled or replaced, the job in the same MR
-  // preparation, and the attempt the checkpoint's active cursor. recovery undefined: still the job's,
-  // but its recovery data was lost or cannot be read since it started.
+  // A returned job with undefined recovery is still this review's job and must be stopped
+  // because its recovery data is missing or unreadable.
   async #current(started: Job, attempt: string, running: RunningReview): Promise<{ job: Job; recovery: Recovery | undefined } | undefined> {
     const { sessions } = this.#ports;
     const key = `${started.workspace}/${started.ticket}`;
@@ -702,12 +599,8 @@ export class DesignReviewStep {
     return checkpoint.position.attempt === attempt && checkpoint.attempts[attempt]?.disposition === 'active' ? { job, recovery } : undefined;
   }
 
-  // The review's end: a hold from before its session started is the job's native stop. A published
-  // review is bound to the attempt by the very reference its publication was read back with, so no
-  // other bytes at that path are ever credited, and goes back to the gate; one without a publication,
-  // whose publication was replaced since, or whose iteration's metadata cannot be read completes with
-  // an unavailable proof, the run's hold; one whose recovery data is gone is the recovery's stop. Only
-  // under the lock.
+  // Bind the reviewer session's exact publication reference so replacement bytes cannot count.
+  // With no usable publication or iteration metadata, complete the attempt without proof.
   async #ended(started: Job, attempt: DeliveryAttempt, running: RunningReview, end: PrincipleReviewEnd, next: (job: Job) => Promise<void>, stopped: () => Promise<void>): Promise<void> {
     const current = await this.#current(started, attempt.id, running);
     if (current === undefined) {
@@ -722,7 +615,6 @@ export class DesignReviewStep {
       }
       const error = end.status === 'held' ? await heldError(this.#workflowPorts(), job, end.hold) : undefined;
       if (error !== undefined) {
-        // from: preparing_mr (the design review)
         await this.#store.transition(job, 'needs_human', 'mr_turn_end', error);
       } else {
         const { store, snapshot } = recovery;
@@ -740,7 +632,6 @@ export class DesignReviewStep {
       await stopped().catch((failure: unknown) => console.error(failure));
       const latest = await this.#store.jobs.read(job.workspace, job.ticket);
       if (latest?.state === 'preparing_mr' && latest.created_at === job.created_at) {
-        // from: preparing_mr (the design review)
         await this.#store.transition(latest, 'needs_human', 'mr_turn_end', { code: 'mr_failed', message: `MR preparation failed inside the factory: ${(error as Error).message}`.slice(0, 1000) });
       }
     }

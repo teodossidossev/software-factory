@@ -49,12 +49,6 @@ const BOUND = [
   '    disputes: { category_handler: reviewer_dispute, mode: human, rule_version: v1, actions: { settle_findings: settle_findings, rerun_review: rerun_review } }', '',
 ].join('\n');
 
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
 interface World { env: Env; jobs: JobStore; served: Served; frozen: Buffer }
 // code: the stop to reach. turns, reviews, gates: the Implementer's, Claude review's and Codex gate's
 // scripts (no gates: the gate is off). bound: the workspace binds the user's decisions at a dispute and at
@@ -88,8 +82,6 @@ const CHECK_FAILED: Setup = {
 // A job of the real flow at the setup's stop, sf serve running.
 async function stopped(name: string, { code, turns, reviews = [], gates, extra, bound, alone, tests = 'echo all tests passed' }: Setup): Promise<World> {
   const env = await newEnv(`again-${name}`, { SF_REVIEW: 'on', ...(gates === undefined ? {} : { SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex }), ...extra });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, `again-${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: tests } } }, env.config);
   if (bound === true) {

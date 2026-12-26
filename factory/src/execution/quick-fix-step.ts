@@ -1,16 +1,5 @@
-// A quick fix's judgement (ReviewsPart's): the change from the tree the user had (quick_fix.tree) to
-// the new iteration's commit_tree is read and judged (quickFixDecision, src/quick-fix.ts).
-// Small: the event, then MR preparation with the paths accepted before the quick fix, with no review,
-// gate, gate level record, simplification pass or last review; the guard's scan, the test step, the MR
-// text turn and the commit-tree check still run. Full: the event with its reasons, quick_fix removed,
-// and the round runs as for any iteration.
-//
-// The run plans its round at the gate before startReview,
-// so it is judged once, as its iteration is published (published): the job
-// keeps quick_fix only when the change is small, and that is what the gates' facts
-// (workflow-gate-reads.ts), decide and every replay go by, whatever the settings say since. The
-// iteration goes into job.json with it, before anything else can stop the job: that stop, or the
-// pickup after a cut, takes the job from there, at the iteration that was judged.
+// Judge quick fixes at publication, before the workflow plans review.
+// The saved quick_fix field tells later gates and replays whether the change qualified.
 import { type FileChange, type Job, now } from '../jobs.js';
 import { type DeltaEntry, quickFixDecision, readDelta, withoutQuickFix } from '../quick-fix.js';
 import { readVerifiedSnapshot } from '../workflow-snapshot.js';
@@ -18,17 +7,14 @@ import type { JobStorePort, SettingsPort } from './ports.js';
 import { disputeRoutes } from './workflow-dispute-settlement.js';
 import { quickFixLimits, reviewRules } from './workflow-step-model.js';
 
-// What QuickFixStep uses: ReviewsPart's ports, the Task's may_touch as the gate level reads it
-// (undefined when it cannot be read), and MR preparation with the accepted paths (MrPart's
-// prepareMr, reached late, its failure handed to the user as a verdict's is).
 export interface QuickFixStepPorts {
   store: JobStorePort;
   settings: SettingsPort;
-  mayTouch: (job: Job) => Promise<string[] | undefined>;
+  // Read the work checkout's may_touch. The Implementer can edit its worktree copy.
+  mayTouch: (job: Job) => Promise<string[] | undefined>; // Undefined when unreadable.
   prepare: (job: Job, accepted: string[]) => Promise<void>;
 }
 
-// The quick fix's judgement of one iteration, owned by ReviewsPart.
 export class QuickFixStep {
   readonly #ports: QuickFixStepPorts;
 
@@ -36,13 +22,9 @@ export class QuickFixStep {
     this.#ports = ports;
   }
 
-  // The job of an iteration just published, before anything is planned for it: a quick
-  // fix judged (the file's header), any other job as it is. The judged job is in job.json before its event,
-  // so a cut or a failure right after leaves it. In MR preparation (a conflict turn's end, an unreviewed
-  // change) no gate comes before the state change that follows, so until then job.json marks the iteration as
-  // code no reviewer saw (mr_conflict_turn): a stop there takes no Retry. The job given back has the flag as
-  // it was, and that state change writes it: there neither the write nor the event throws, a failure of either
-  // is reported only, since a throw could bring back the job from before the judgement. Only under the lock.
+  // Call under the lock. Save the iteration with its quick-fix decision before appending the event.
+  // During MR preparation, save mr_conflict_turn to block Retry on unreviewed code. Log write
+  // and event failures there because throwing can restore the job from before the decision.
   async published(job: Job): Promise<Job> {
     if (job.quick_fix === undefined) {
       return job;
@@ -61,17 +43,14 @@ export class QuickFixStep {
     return judged;
   }
 
-  // The end of the round of a job awaiting review with quick_fix, whose change was judged small
-  // already (published): the round, planned without a reviewer, passes at the review gate, and MR
-  // preparation takes the job on unless that gate stopped it. Only under the lock.
+  // Call under the lock after published confirms the quick fix is small.
   async decide(job: Job): Promise<void> {
     const { accepted } = job.quick_fix!;
     const gated = await this.#ports.settings.steps?.gate(job, 'review', { status: 'pass' }, { expect: ['clean'] });
     await (gated?.go === false ? undefined : this.#ports.prepare(job, accepted));
   }
 
-  // Why no change is small on the job's frozen workflow: one without the stock review routes may plan its
-  // reviewers whatever the facts say. One that cannot be read says nothing of its steps (the gate then stops the run).
+  // Require full review if custom routes can launch reviewers despite the quick-fix decision.
   async #ownReview(job: Job): Promise<string[]> {
     try {
       const snapshot = await readVerifiedSnapshot(this.#ports.store.jobs.dir(job.workspace, job.ticket));
@@ -83,7 +62,6 @@ export class QuickFixStep {
     }
   }
 
-  // Whether the change of the job's last iteration is small, and the writer of its event. others: the caller's own reasons why it is not.
   async #judge(job: Job, others: string[]): Promise<{ small: boolean; event: () => Promise<void> }> {
     const { workspace, ticket, iteration } = job;
     let files: FileChange[] | undefined;

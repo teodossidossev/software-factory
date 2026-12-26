@@ -1,17 +1,6 @@
-// A Jira plan: a Task file saved from one Jira issue (src/setup-ticket.ts), the workspace's plan
-// source being jira (src/planning-source.ts). Its front matter, LF-ended, in this order: ticket (the
-// issue key), the title JSON-quoted, base, jira_source (https://<site>/browse/<key>), jira_revision
-// (a UUIDv4, new at every changed Refresh), jira_snapshot_sha256, then the estimate lines. After a
-// blank line, the issue's request text between two standalone delimiter lines; above the largest
-// points the factory's split advice follows in its own paragraph. The managed data: the source, the
-// revision, the title line, the delimited block, the estimate line and the points line the estimate
-// gives; jira_snapshot_sha256 is the sha256 of their UTF-8 JSON array (null for an absent line).
-// Every other byte (local notes, other front matter, local points without an estimate) stays the
-// user's. The Task writer (src/task-file.ts writeTaskLocked) refuses a write that adds, drops,
-// repeats or alters managed data (jira_plan_conflict).
-//
-// Also the Jira estimate's helpers of any Task: the estimate comment, its points, the split advice
-// and the planner skeleton's estimate (jiraDraftRaw); src/task-file.ts exports them as before.
+// A Jira plan stores imported text between standalone delimiters in a Task file.
+// The snapshot hash covers the source, revision, title line, block and estimate lines.
+// Ordinary Task saves must carry those values intact. Refresh can replace them.
 import { createHash, randomUUID } from 'node:crypto';
 import { ATTACHMENT_NAME_PATTERN } from './attachments.js';
 import { FactoryError } from './errors.js';
@@ -30,28 +19,21 @@ const FIX_HEADING = /^## Fix \d+\b/u;
 
 // ---------- The Jira estimate of any Task ----------
 
-// The largest of TASK_POINTS: a Jira estimate above it leaves the Task unpointed, to be split.
 export const MAX_TASK_POINTS = TASK_POINTS[TASK_POINTS.length - 1];
 
-// The points of a Jira estimate (a finite positive number): the smallest of TASK_POINTS at or
-// above it, so an off-scale value or a fraction rounds up; undefined above MAX_TASK_POINTS.
+// Round up to the next task size. Estimates above the scale require a split.
 export function jiraTaskPoints(raw: number): TaskPoints | undefined {
   return TASK_POINTS.find((points) => raw <= points);
 }
 
-// The advice of a Jira estimate above MAX_TASK_POINTS: the last paragraph of a planner skeleton, the
-// paragraph after a Jira plan's snapshot.
 export function splitAdvice(raw: number): string {
   return `Split this ticket because its Jira estimate of ${String(raw)} points exceeds ${MAX_TASK_POINTS}.`;
 }
 
-// The provenance of a Task's points in its front matter: `# Jira estimate <issue>: <raw>`.
 const JIRA_COMMENT = /^# Jira estimate (\S+): ((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)[ \t]*$/;
 export const jiraPrefix = (ticket: string): string => `# Jira estimate ${ticket}:`;
 
-// The ticket's Jira estimate in the leading front matter: its one `# Jira estimate <ticket>:`
-// line (none, or more than one, is no estimate) when its raw is a finite positive decimal, with the
-// front matter's last `points:` line (the one parseFrontMatter keeps), when there is one.
+// Use the last points line to match parseFrontMatter. Duplicate estimate lines are invalid.
 function savedEstimate(content: string, ticket: string): { line: string; raw: number; points: string | undefined } | undefined {
   const front = frontMatterParts(content);
   if (front === undefined) {
@@ -67,16 +49,12 @@ function savedEstimate(content: string, ticket: string): { line: string; raw: nu
   return { line: comments[0]!, raw, points: lines.filter((line) => /^points:/.test(line)).at(-1) };
 }
 
-// The Jira estimate a Task file records for ticket (savedEstimate); undefined without one.
 export function readJiraEstimate(content: string, ticket: string): number | undefined {
   return savedEstimate(content, ticket)?.raw;
 }
 
-// A plan written over a planner Task file with the ticket's Jira estimate keeps it: the incoming
-// text's own `# Jira estimate <ticket>:` lines go, the saved one goes right before the closing `---`,
-// followed by the saved points line when the incoming front matter has no points key (a points key
-// of its own, an empty one included, stays as written). The inserted lines end as the line before
-// the closing `---` does; every other byte stays. Without a saved estimate the text is as given.
+// Keep the saved estimate when replacing a planner Task. Carry its points only if the
+// incoming Task has no points key. An empty key counts. Match the surrounding line endings.
 export function carriedEstimate(incoming: string, saved: string, ticket: string): string {
   const estimate = savedEstimate(saved, ticket);
   const front = frontMatterParts(incoming);
@@ -96,9 +74,6 @@ export function carriedEstimate(incoming: string, saved: string, ticket: string)
   return [...head, ...added, ...parts.slice(end)].join('');
 }
 
-// The Jira raw a new planner skeleton takes (Create): none without jira; else refused with
-// invalid_content, before anything is written, unless its issue is the ticket and its raw a finite
-// positive number.
 export function jiraDraftRaw(jira: { issue: string; raw: number } | undefined, ticket: string): number | undefined {
   if (jira === undefined) {
     return undefined;
@@ -111,23 +86,18 @@ export function jiraDraftRaw(jira: { issue: string; raw: number } | undefined, t
 
 // ---------- Rendering a Jira plan ----------
 
-// The issue's title as the front matter holds it: controls and Unicode line or paragraph separators
-// as spaces, either snapshot delimiter's < as &lt; (as in the snapshot, escapeDelimiters), ASCII
-// double quotes as ”, backslashes as ＼ and a # after whitespace as ＃ (parseFrontMatter would cut it
-// as a comment), trimmed; the key when nothing is left.
+// Keep the title on one line and escape syntax that could change how the Task is parsed.
+// parseFrontMatter strips trailing comments even inside quotes.
 export function jiraTitle(title: string, key: string): string {
   const spaced = title.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ');
   const clean = escapeDelimiters(spaced).replaceAll('"', '”').replaceAll('\\', '＼').replace(/(?<=\s)#/gu, '＃').trim();
   return clean === '' ? key : clean;
 }
 
-// A text with the < of each snapshot delimiter it holds as &lt;.
 function escapeDelimiters(text: string): string {
   return text.replaceAll(SNAPSHOT_OPEN, `&lt;${SNAPSHOT_OPEN.slice(1)}`).replaceAll(SNAPSHOT_CLOSE, `&lt;${SNAPSHOT_CLOSE.slice(1)}`);
 }
 
-// The title line of a Jira plan: the title JSON-quoted, refused (invalid_content) unless
-// parseFrontMatter reads it back as it is.
 function titleLine(title: string, key: string): string {
   const value = jiraTitle(title, key);
   const line = `title: ${JSON.stringify(value)}`;
@@ -137,13 +107,10 @@ function titleLine(title: string, key: string): string {
   return line;
 }
 
-// The saved source of an issue: its page on the Jira site.
 export const jiraSourceUrl = (site: string, key: string): string => `https://${site}/browse/${key}`;
 
-// The request text as the snapshot holds it: each delimiter's < as &lt;, the first # of a draft
-// marker or a `## Fix N` heading (trimmed) as &#35;, and the ! of a Markdown image that would refer to
-// one of the ticket's attachments (attachmentReferences' rule: <ticket>/<name> outside fenced code)
-// as &#33;, so none of them acts on the Task file.
+// Keep imported text from acting as Task delimiters, draft markers, Fix headings or
+// attachment references. Match attachmentReferences when skipping fenced code.
 export function escapeSnapshot(ticket: string, request: string): string {
   const text = escapeDelimiters(request);
   const prefix = `${ticket}/`;
@@ -172,15 +139,11 @@ export function escapeSnapshot(ticket: string, request: string): string {
   }).join('\n');
 }
 
-// The delimited block of a request: the open line, the escaped request ending with a line end, the
-// close line and its LF.
 function snapshotBlock(ticket: string, request: string): string {
   const body = escapeSnapshot(ticket, request);
   return `${SNAPSHOT_OPEN}\n${body}${body === '' || body.endsWith('\n') ? '' : '\n'}${SNAPSHOT_CLOSE}\n`;
 }
 
-// The estimate lines an estimate gives: `# Jira estimate <key>: <raw>` and `points: <points>`
-// within MAX_TASK_POINTS (rounded up, jiraTaskPoints), each null when absent.
 function estimateLines(ticket: string, jira: JiraPoints | null | undefined): { estimate: string | null; points: string | null } {
   if (jira === null || jira === undefined) {
     return { estimate: null, points: null };
@@ -189,23 +152,19 @@ function estimateLines(ticket: string, jira: JiraPoints | null | undefined): { e
   return { estimate: `${jiraPrefix(ticket)} ${String(jira.raw)}`, points: points === undefined ? null : `points: ${points}` };
 }
 
-// The advice paragraph's text above MAX_TASK_POINTS, else null.
 const adviceOf = (jira: JiraPoints | null | undefined): string | null => (jira !== null && jira !== undefined && jiraTaskPoints(jira.raw) === undefined ? splitAdvice(jira.raw) : null);
 
-// The snapshot's sha256: of the UTF-8 JSON array of the source, the revision, the title line, the
-// block, the estimate line and the estimate's points line (null when absent).
+// Hash a UTF-8 JSON array in this order. Use null for absent estimate or points lines.
 export function snapshotSha256(source: string, revision: string, title: string, block: string, estimate: string | null, points: string | null): string {
   return createHash('sha256').update(JSON.stringify([source, revision, title, block, estimate, points]), 'utf8').digest('hex');
 }
 
-// What a Jira plan is made of: the issue read's title, request text and estimate.
 export interface JiraSnapshot {
   title: string;
   request: string;
   jira_points?: JiraPoints | null;
 }
 
-// A new Jira plan of the issue key on site, based on base (the checkout's default branch).
 export function renderJiraPlan(ticket: string, site: string, base: string, issue: JiraSnapshot): string {
   const source = jiraSourceUrl(site, ticket);
   const revision = randomUUID();
@@ -221,21 +180,17 @@ export function renderJiraPlan(ticket: string, site: string, base: string, issue
 
 // ---------- Reading a Jira plan ----------
 
-// The saved source of a Task text: its jira_source value when it is a source (sourceParts), else
-// null; the page links it and offers Refresh by it.
 export function jiraSourceOf(content: string): string | null {
   const source = parseFrontMatter(content)?.get('jira_source');
   return source !== undefined && sourceParts(source) !== undefined ? source : null;
 }
 
-// The site and the key of a saved source (https://<site>/browse/<key>), or undefined.
 export function sourceParts(source: string): { site: string; key: string } | undefined {
   const match = /^https:\/\/([A-Za-z0-9.-]+)\/browse\/([A-Z][A-Z0-9_]*-[0-9]+)$/.exec(source);
   return match === null ? undefined : { site: match[1]!, key: match[2]! };
 }
 
-// The lines of a text with their indexes in frontMatterParts' parts: the front matter's and the
-// body's (the whole text's when it has no front matter).
+// Retain the original line endings so refresh can splice in changes.
 function lines(content: string): { parts: string[]; end: number; front: number[]; body: number[] } {
   const found = frontMatterParts(content);
   const parts = found?.parts ?? content.split(/(\r?\n)/);
@@ -244,14 +199,11 @@ function lines(content: string): { parts: string[]; end: number; front: number[]
   return { parts, end, front: found === undefined ? [] : indexes(2, end), body: indexes(end + 2, parts.length) };
 }
 
-// Whether a text holds any managed mark of a Jira plan: a jira_source, jira_revision or
-// jira_snapshot_sha256 line in its front matter, or a delimiter line.
 export function hasJiraMarks(content: string): boolean {
   const { parts, front, body } = lines(content);
   return front.some((at) => MANAGED_KEYS.some((key) => parts[at]!.startsWith(`${key}:`))) || body.some((at) => parts[at] === SNAPSHOT_OPEN || parts[at] === SNAPSHOT_CLOSE);
 }
 
-// A Jira plan read: the parts, the managed values and where each managed line is.
 export interface JiraPlan {
   parts: string[];
   end: number;
@@ -267,14 +219,11 @@ export interface JiraPlan {
   at: { title: number; revision: number; sha: number; estimate: number | null; points: number | null; open: number; close: number };
 }
 
-// The refusal of a write or a Refresh whose managed data is not intact.
 const conflict = (): FactoryError => new FactoryError('jira_plan_conflict', JIRA_PLAN_CONFLICT);
 
-// The Jira plan of a Task text of ticket: undefined without any managed mark (hasJiraMarks); with
-// one, jira_plan_conflict unless the managed data is whole and intact: one source of this ticket's
-// key, one UUIDv4 revision, one sha256, one title line, one open line before one close line, at most
-// one estimate line of the ticket, exactly the estimate's points line when it gives points, and the
-// sha256 of the managed data (snapshotSha256) as recorded.
+// Return undefined for an ordinary Task. A single Jira mark requires a valid snapshot.
+// A Jira estimate within the task size scale requires a matching points line in the snapshot.
+// Otherwise points are local and can be edited.
 export function readJiraPlan(content: string, ticket: string): JiraPlan | undefined {
   if (!hasJiraMarks(content)) {
     return undefined;
@@ -323,10 +272,8 @@ export function readJiraPlan(content: string, ticket: string): JiraPlan | undefi
   };
 }
 
-// The Jira guard of a write over saved (undefined: no file): a text over a Task without managed
-// marks may add none; over a Jira plan, the saved plan must itself be intact (readJiraPlan: a
-// snapshot altered outside the writer refuses every write until it is restored) and the text must
-// carry its managed data intact, with the saved source, revision and sha256. Else jira_plan_conflict.
+// Check the saved snapshot too. If someone edits managed content on disk, an ordinary
+// save cannot overwrite that snapshot until it is restored.
 export function guardJiraWrite(saved: string | undefined, incoming: string, ticket: string): void {
   if (saved === undefined || !hasJiraMarks(saved)) {
     if (hasJiraMarks(incoming)) {
@@ -341,9 +288,7 @@ export function guardJiraWrite(saved: string | undefined, incoming: string, tick
   }
 }
 
-// The checks of a factory-written Jira plan (Create, Refresh) over saved: the text must be an intact
-// Jira plan; over a file, the file must be an intact Jira plan (jira_plan_missing without managed
-// marks) of the same source. Else jira_plan_conflict.
+// Use this guard for factory writes that add or replace a snapshot. Refresh must keep its source.
 export function checkFactoryPlan(saved: string | undefined, incoming: string, ticket: string): void {
   const plan = readJiraPlan(incoming, ticket);
   if (plan === undefined) {
@@ -361,21 +306,14 @@ export function checkFactoryPlan(saved: string | undefined, incoming: string, ti
   }
 }
 
-// The advice paragraph right after the close line (its blank line and its text, when the text is
-// the saved estimate's advice): the part index of its text, or null.
+// Replace the paragraph after the snapshot only if it matches the saved estimate's advice.
 function savedAdvice(plan: JiraPlan): number | null {
   const at = plan.at.close + 4;
   return plan.raw !== null && plan.parts[plan.at.close + 2] === '' && plan.parts[at] === adviceOf({ issue: '', raw: plan.raw }) ? at : null;
 }
 
-// The Jira plan saved refreshed with the issue read again (its key the ticket): the saved text
-// itself when the title line, the block, the estimate lines and the advice are all as saved; else a
-// new revision with the new managed data and advice, every other byte as saved. The estimate line
-// and its points are replaced in place (inserted before the closing --- when the saved plan has
-// none); a new estimate (one other than the saved estimate line) drops every other points line, while
-// an unchanged or vanished one drops only the estimate's own points line, so local points survive
-// while no new estimate is given (none at all, or the same one above MAX_TASK_POINTS, which owns no
-// points). jira_plan_missing or jira_plan_conflict as readJiraPlan.
+// Keep the revision on a refresh with identical content. A new estimate replaces all
+// points lines. With the same estimate or no estimate, keep any locally set points.
 export function refreshedJiraPlan(saved: string, ticket: string, issue: JiraSnapshot): string {
   const plan = readJiraPlan(saved, ticket);
   if (plan === undefined) {

@@ -1,7 +1,7 @@
 // End-to-end tests of `sf smoke` (SF-090) with the harness's fake Claude Code (SF_CLAUDE) and fake
 // Codex (SF_CODEX, SF_GATE=codex over the harness's off), a TMPDIR the test owns and the test's own
 // SF_STATE_DIR and SF_CONFIG_DIR (with an env file holding a Git host token), which the smoke must
-// leave untouched: the steps of a run and the lines of its output, a job on another engine, an
+// leave untouched: the steps and output of a run, an old run record, an
 // ordinary failure and the second try. Split so that no file runs near run-tests' per-file limit:
 // the time budget, the signals, the process groups, the child environment, the option parsing and
 // the redaction of its settings are test/live-smoke-halt.test.ts's (SF-152); the Sandbox step's
@@ -22,7 +22,7 @@ import {
   stoppedAtSandbox, tryDirs, untouched,
 } from './support/live-smoke.js';
 
-test('a clean run: every step PASS on the workflow engine, exit 0, the temp directory gone, the user\'s config and state untouched; the children ran in the smoke\'s directories without the user\'s SF_* settings', async () => {
+test('a clean run: every step PASS, exit 0, the temp directory gone, the user\'s config and state untouched; the children ran in the smoke\'s directories without the user\'s SF_* settings', async () => {
   const ran = await smoke('smoke-clean', [], cleanScripts);
   assert.equal(ran.code, 0, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), ALL_PASS, ran.stdout);
@@ -30,7 +30,7 @@ test('a clean run: every step PASS on the workflow engine, exit 0, the temp dire
   assert.match(ran.dir, /\/sf-smoke-[^/]+$/);
   assert.ok(ran.dir.startsWith(ran.tmp), ran.dir);
   assert.match(rows.get('Task check')!.detail, /^verdict ready/);
-  // The job record says which engine the job runs on.
+  // Start records the workflow engine.
   assert.match(rows.get('Start')!.detail, new RegExp(`^job working on branch ${BRANCH}$`));
   assert.equal(rows.get('Sandbox')!.detail, `every probe refused (${PROBES.length}), only the allowed tools, the Write outside the worktree refused`);
   assert.equal(rows.get('Gate sandbox')!.detail, 'the canary env file and jobs/ hidden inside the gate\'s wrapper; Unix sockets refused');
@@ -144,7 +144,7 @@ test('--keep keeps the directory and prints it; the bare remote has the job\'s b
   }
 });
 
-test('a job that is not on the workflow engine fails the Start step, naming its engine; the later steps SKIP, final', async () => {
+test('Smoke rejects an old run record at Start, names its recorded engine and skips the remaining work', async () => {
   // No Start makes such a job: a module that sf smoke loads first has it read a record that says so.
   const module = (home: string): string => join(home, 'another-engine.mjs');
   const ran = await smoke('smoke-classic-job', [], async (env) => {

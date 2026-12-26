@@ -54,7 +54,7 @@ export interface Claim { env: Env; repo: string; origin: string; jobs: JobStore;
 // A workflow claim of a Task with these front-matter lines, on the overlay given, in a repository with
 // an origin: its first turn writes src/a.ts (paused at its start with hold, until go-1), its MR text
 // turns and its Design reviews follow the scripts.
-export async function claim(name: string, ticket: string, reviews: unknown[], options: { lines?: string[]; overlay?: string | null; turns?: unknown[]; hold?: boolean; handoff?: boolean; gates?: number | object[]; hooks?: Record<string, string>; auth?: string; engine?: 'workflow' | 'classic'; first?: Record<string, unknown>; part?: boolean; lastReview?: boolean; extra?: Record<string, string> } = {}): Promise<Claim> {
+export async function claim(name: string, ticket: string, reviews: unknown[], options: { lines?: string[]; overlay?: string | null; turns?: unknown[]; hold?: boolean; handoff?: boolean; gates?: number | object[]; hooks?: Record<string, string>; auth?: string; first?: Record<string, unknown>; part?: boolean; lastReview?: boolean; extra?: Record<string, string> } = {}): Promise<Claim> {
   const env = await newEnv(name, { ...options.extra, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', ...(options.handoff === true ? { SF_HANDOFF: 'checkout' } : {}) });
   await mkdir(env.config, { recursive: true });
   if (options.auth !== undefined) await writeFile(join(env.config, 'secrets.env'), options.auth, { mode: 0o600 });
@@ -65,12 +65,6 @@ export async function claim(name: string, ticket: string, reviews: unknown[], op
     await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\n# Team review\n\nRead every changed line.\n');
   }
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed', ...(options.handoff === true ? { handoff: 'checkout' } : {}), ...(options.lastReview === true ? { last_review_skill: skill } : {}) } } }, env.config);
-  if (options.engine !== 'classic') {
-    const engines = join(env.state, 'workspace-engines');
-    await mkdir(engines, { recursive: true, mode: 0o700 });
-    const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-    await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
-  }
   if (options.overlay !== null) {
     await mkdir(join(env.config, 'workflows'), { recursive: true });
     await writeFile(join(env.config, 'workflows', 'app.yaml'), options.overlay ?? ENABLED);

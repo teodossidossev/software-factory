@@ -1,18 +1,8 @@
-// The hand-over's proof of the checkout a managed preview may run in (src/managed-preview.ts):
-// preview-checkout.json in the job's folder, written by a workflow job's hand-over
-// (src/execution/handover-steps.ts) under the workspace's Git lock, right before the checkout
-// changes, with the hand-over's own time and commit. It names the job's run (workspace, ticket,
-// created_at), the hand-over (at, saved) and the checkout by one digest: the SHA-256 of the
-// checkout's canonical path and its directory's device and inode (no path is stored). A write that
-// fails is only logged: the hand-over never waits for it, and a job without its receipt shows no
-// preview.
-//
-// Read back (readPreviewCheckout), the file must be a regular file of one link, opened without
-// following a link and without blocking, holding exactly the version 1 fields. The checkout is
-// verified (verifyPreviewCheckout) only for a workflow job handed over and finished (no step): the
-// receipt of its run and hand-over, the checkout's digest unchanged, the checkout its Git
-// repository's top level, HEAD the symbolic ref of the hand-over's branch and the saved ref
-// (refs/factory/<ticket>) the hand-over's commit. Edits and commits on that branch keep it verified.
+// Bind a managed preview to the checkout used for its job's hand-over.
+// Hand-over writes preview-checkout.json under the Git lock before switching branches,
+// so the preview can verify which checkout received the branch.
+// The receipt matches the run and hand-over, and stores a digest in place of the path.
+// Hand-over awaits the write but can proceed without a receipt. The preview requires it.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, open, realpath, stat } from 'node:fs/promises';
@@ -37,8 +27,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exactly = (value: Record<string, unknown>, keys: readonly string[]): boolean => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 
-// The checkout's identity: the SHA-256 of its canonical (real) path and its directory's device and
-// inode; throws when the checkout cannot be resolved.
+// Include the device and inode to detect a checkout replaced at the same path.
 export async function checkoutDigest(checkout: string): Promise<string> {
   const real = await realpath(checkout);
   const info = await stat(real, { bigint: true });
@@ -48,26 +37,23 @@ export async function checkoutDigest(checkout: string): Promise<string> {
   return createHash('sha256').update(`${real}\0${info.dev}\0${info.ino}`, 'utf8').digest('hex');
 }
 
-// The hand-over's receipt for a workflow job, in its folder (dir), with the hand-over's time and
-// commit; any failure is logged without its detail and never refuses the hand-over.
 export async function recordPreviewCheckout(dir: string, job: Pick<Job, 'workspace' | 'ticket' | 'created_at'>, input: { checkout: string; at: string; saved: string }): Promise<void> {
   try {
     const receipt: PreviewCheckoutReceipt = {
       version: 1, workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, handover: { at: input.at, saved: input.saved }, checkout_sha256: await checkoutDigest(input.checkout),
     };
     await writeFileAtomic(join(dir, PREVIEW_CHECKOUT_FILE), Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`, 'utf8'), 0o600);
-  } catch { // the receipt is the preview's only: the hand-over goes on without it
+  } catch { // Continue hand-over if saving the receipt fails. Log no checkout details.
     console.error('Could not save the preview\'s checkout receipt.');
   }
 }
 
-// The receipt in the job's folder; undefined when it is missing, linked, not a regular file of one
-// link, unreadable or not exactly a version 1 receipt.
+// Open without following links or waiting on a pipe when checking preview eligibility.
 export async function readPreviewCheckout(dir: string): Promise<PreviewCheckoutReceipt | undefined> {
   let handle: FileHandle;
   try {
     handle = await open(join(dir, PREVIEW_CHECKOUT_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch { // missing, a link or unreadable: no receipt
+  } catch { // A missing, linked or unreadable file supplies no receipt.
     return undefined;
   }
   let value: unknown;
@@ -77,7 +63,7 @@ export async function readPreviewCheckout(dir: string): Promise<PreviewCheckoutR
       return undefined;
     }
     value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await handle.readFile()));
-  } catch { // unreadable, not UTF-8 or not JSON: no receipt
+  } catch { // A stat, read or decode failure leaves no usable receipt.
     return undefined;
   } finally {
     await handle.close();
@@ -91,14 +77,12 @@ export async function readPreviewCheckout(dir: string): Promise<PreviewCheckoutR
   return value as unknown as PreviewCheckoutReceipt;
 }
 
-// Whether a job may preview its checkout: the job's stored engine workflow, handed over with the
-// hand-over finished (no step).
 export function previewEligible(job: Job): job is Job & { handover: NonNullable<Job['handover']> } {
   return job.engine === 'workflow' && job.state === 'handed_over' && job.handover !== null && job.handover !== undefined && job.handover.step === null;
 }
 
-// Whether the job's hand-over still holds in the checkout (the file's header); dir: the job's
-// folder, checkout: the workspace's checkout as resolveWorkspace gives it now. Never throws.
+// Never throws. Edits and commits are allowed while HEAD stays on
+// the handed-over branch and its saved ref is intact.
 export async function verifyPreviewCheckout(job: Job, dir: string, checkout: string): Promise<boolean> {
   if (!previewEligible(job)) {
     return false;
@@ -121,7 +105,7 @@ export async function verifyPreviewCheckout(job: Job, dir: string, checkout: str
     }
     const saved = await runGit(real, ['rev-parse', '--verify', '-q', `${savedRef(job.ticket)}^{commit}`]);
     return saved.code === 0 && saved.stdout.toString('utf8').trim() === handover.saved;
-  } catch { // a checkout or a Git call that fails: not verified
+  } catch { // A receipt, checkout or Git failure leaves it unverified.
     return false;
   }
 }

@@ -1,43 +1,5 @@
-// sf planner setup <workspace>: the workspace's planning copy, the folder a Claude Code session
-// plans its tickets in. The copy is <SF_PLANNING_DIR or ~/planning>/<workspace>, a clone of the
-// workspace's origin made with the checkout's objects as a reference (dissociated), never a
-// registered checkout, never inside or around one. The steps, in this order:
-// 1. the copy's path, made real through its nearest existing folder, is refused when it is, holds or
-//    lies inside a registered workspace's checkout, and so is the workspace's prototypes folder
-//    (src/prototypes.ts; a link at it or at the prototypes folder is refused first, never followed,
-//    and so is a path there that cannot be checked; a workspace named prototypes gets no copy);
-// 2. the checkout's origin URL;
-// 3. the clone (into a temporary sibling, then renamed), or for an existing copy a check that it is a
-//    clone of that origin with a .git folder of its own, a fetch (a failure is a warning) and a
-//    fast-forward of the base branch when the copy is on it and has no changes (a note otherwise);
-// 3b. the repository's Claude Code configuration left out of the copy's working tree by a sparse
-//    checkout (src/repository-config.ts), at every run: a failure stops the setup, a path tracked as
-//    .claude itself is refused, a configuration file that stays is a warning;
-// 4. /.claude/ in the copy's .git/info/exclude;
-// 5. .claude and .claude/skills checked without following a link, and the paths written here (the
-//    planner's skills among them) refused when the repository tracks them;
-// 6. the factory's planning-tasks skill copied into .claude/skills, then the planner's skills
-//    (src/planning-skills.ts, read before step 3): the workflow's list for the planner, from the
-//    installed skills;
-// 6b. <planning folder>/prototypes/<workspace>, made 0700 when missing, never through a link;
-// 7. .claude/planning-copy.md: where the user's request, rules, the workspace's English vision and
-//    the ticket's prototypes folder are;
-// 7b. .claude/settings.local.json: permissions, sandbox and enableArtifact replaced with
-//    plannerSettings' (the copy read-only, Write and Edit in the prototypes folder alone, the shell
-//    in Claude Code's sandbox, the secrets denied, no artifacts), its hooks' Stop and Notification
-//    with sf planner waiting and UserPromptSubmit with sf planner answered (each once, the user's
-//    own entries of those events kept), skillOverrides switching off every skill but the planner's
-//    and syncClaudeAiSkills false, the file's other keys and hook events kept;
-// 8. the factory's MCP server registered for that folder only (claude mcp, local scope: the token
-//    stays in Claude Code's ~/.claude.json), removed and added again so a rotated token arrives;
-// 9. the result, and what the user does next: sf planner trust <workspace> while Claude Code does
-//    not trust the copy yet (the trust dialog is the user's, read here, never written). With
-//    SF_PLANNER_TRUST=auto (read before step 1), an untrusted copy's dialog is first answered here
-//    (acceptTrustDialog); when that fails, a warning with the reason, the sf planner trust line, and
-//    the setup still succeeds.
-// Every message names paths relative to the planning folder, never an absolute path, except the
-// result lines for the user's terminal; a file system error on the way is planning_copy_failed,
-// its paths shown with the same placeholders.
+// Set up a separate checkout for Claude Code to plan in.
+// The copy and prototypes folder must be outside registered checkouts and contain none of them.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat } from 'node:fs/promises';
@@ -69,11 +31,11 @@ import { tunnelProfile } from './tunnel.js';
 import { visionIndex, visionRoot } from './vision.js';
 
 export interface PlannerDeps {
-  env: NodeJS.ProcessEnv;           // process.env (SF_PLANNING_DIR, HOME, PATH)
-  stateDir: string;                 // config.ts stateDir(env)
-  configDir: string;                // registry.ts configDir(env)
-  mcpPort: () => Promise<number>;   // cli.ts mcpPort
-  print: (line: string) => void;    // one line to stdout
+  env: NodeJS.ProcessEnv;
+  stateDir: string;
+  configDir: string;
+  mcpPort: () => Promise<number>;
+  print: (line: string) => void; // Writes to stdout.
 }
 
 export const PLANNER_USAGE: readonly string[] = [
@@ -85,32 +47,24 @@ export const PLANNER_USAGE: readonly string[] = [
   "  sf planner trust <workspace>                          Once per planning copy: open Claude Code there, in this terminal, to accept its trust dialog (with SF_PLANNER_TRUST=auto, sf planner setup and start accept it for you); refused while the copy holds the repository's Claude Code configuration",
 ];
 
-// Every Git command here: never a prompt (the values of the digest's).
+// Disable interactive Git prompts so setup cannot hang waiting for credentials.
 const GIT_ENV = { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' };
-// Each claude mcp run may take this long; past it the child is killed.
 const CLAUDE_TIMEOUT_MS = 60_000;
-// The tail of a failed claude mcp's output that its error quotes, and what is kept of each stream.
 const OUTPUT_CHARS = 300;
 const KEPT_OUTPUT_CHARS = 64 * 1024;
 const SKILL = 'planning-tasks';
-// The factory's package folder (its messages' <factory>) and the skill copied from it.
 const FACTORY_DIR = fileURLToPath(PACKAGE_ROOT).replace(/\/+$/, '');
 const SKILL_SOURCE = join(FACTORY_DIR, 'skills', SKILL);
 const POINTERS = '.claude/planning-copy.md';
 const SETTINGS = '.claude/settings.local.json';
 const EXCLUDE_LINE = '/.claude/';
 
-// The planner's tools: the factory's MCP tools and reading tools (and Write and Edit in the
-// prototypes folder, plannerSettings); every other tool but the sandboxed shell asks first.
 const ALLOWED_TOOLS = [`mcp__${SERVER_NAME}`, 'Read', 'Grep', 'Glob', 'Skill', 'Agent', 'Task', 'TodoWrite', 'ToolSearch'];
-// Notebooks, the web (a search query or a fetched URL could carry what the planner read) and
-// artifacts (published to claude.ai without a prompt). Write and Edit are not denied by name: an
-// allow rule cannot carve the prototypes folder out of such a denial.
+// Web requests and published artifacts can expose what the planner reads.
+// A blanket Edit or Write denial would also block prototypes.
 const DENIED_TOOLS = ['NotebookEdit', 'WebFetch', 'WebFetch(domain:*)', 'WebSearch', 'Artifact'];
-// The folders of HOME_CREDENTIALS (its other entries are files).
 const HOME_CREDENTIAL_FOLDERS = new Set(['.ssh', '.codex', '.aws', '.config/gh']);
-// Credentials in the home directory beyond HOME_CREDENTIALS, true for a folder: GnuPG, Kubernetes,
-// GitLab's CLI and Docker's registry logins.
+// Extra credentials beyond HOME_CREDENTIALS. The boolean marks directories.
 const MORE_HOME_SECRETS: Array<[string, boolean]> = [['.gnupg', true], ['.kube', true], ['.config/glab-cli', true], ['.docker/config.json', false]];
 
 export interface PlannerSettings {
@@ -119,24 +73,12 @@ export interface PlannerSettings {
   enableArtifact: false;
 }
 
-// The settings of a planning copy for the environment env (SF_CONFIG_DIR through settingsFolderFiles, whose
-// three files are denied always, present or not, and SF_ENV_FILE through envFilePaths, its file denied
-// besides them; HOME, CLAUDE_CONFIG_DIR, TUNNEL_CLIENT_PROFILE_DIR, XDG_CONFIG_HOME) and the
-// factory's state directory stateDir (the token rules and denyRead follow this argument), the
-// copy's spellings copy (its path and its real path, each once) and the real path prototypes of
-// its workspace's prototypes folder, the one place Write and Edit reach.
-// Write and Edit: an Edit rule allows the prototypes folder (it covers Write) and one denies each
-// spelling of the copy; the folder is an additional directory (file access only, no configuration
-// loads from it), and blockWritesOutsideWorkingDirectories refuses every other path without a
-// prompt. The shell's boundary is the sandbox, not a list of commands: it writes nowhere, the
-// prototypes folder included (the factory is the copy's only writer), reaches no network and
-// cannot see the state folder (its socket, jobs and tokens); without a working sandbox the session
-// does not start. The Read tool still reads the user's request files under the state folder. The
-// secret files are denied to every tool. Artifacts are off, and denied.
+// Allow Write and Edit only in prototypes. Claude Code's Edit rule covers both tools.
+// Deny shell writes to the copy and prototypes. Hide state from the shell but let Read
+// open requests there. Deny the credential files separately.
 export function plannerSettings(env: NodeJS.ProcessEnv, stateDir: string, copy: readonly string[], prototypes: string): PlannerSettings {
   const home = env.HOME || homedir();
   const configDir = claudeConfigDir(env, home);
-  // Each secret path, true for a folder, in the order of the rules.
   const files = (paths: string[]): Array<[string, boolean]> => paths.map((path) => [path, false]);
   const secrets: Array<[string, boolean]> = [
     ...files([...settingsFolderFiles(env), ...envFilePaths(env)]),
@@ -148,7 +90,6 @@ export function plannerSettings(env: NodeJS.ProcessEnv, stateDir: string, copy: 
     ...MORE_HOME_SECRETS.map(([path, folder]): [string, boolean] => [join(home, path), folder]),
     ...files(tunnelProfileDirs(env, home).map((dir) => tunnelProfile({ TUNNEL_CLIENT_PROFILE_DIR: dir }))),
   ];
-  // A path an earlier step gave keeps its place and is not repeated.
   const seen = new Set<string>();
   const reads = secrets.filter(([path]) => !seen.has(path) && seen.add(path)).map(([path, folder]) => `Read(${absoluteRule(path)}${folder ? '/**' : ''})`);
   const copyEdits = [...new Set(copy)].map((path) => `Edit(${absoluteRule(path)}/**)`);
@@ -164,18 +105,15 @@ export function plannerSettings(env: NodeJS.ProcessEnv, stateDir: string, copy: 
       failIfUnavailable: true,
       autoAllowBashIfSandboxed: true,
       allowUnsandboxedCommands: false,
-      // The paths as they are: the sandbox's path lists have no escape for glob characters. denyWrite
-      // wins over the write access the Edit allow rule and the additional directory give the shell.
+      // Use literal paths because the sandbox's lists have no glob escaping.
+      // Keep denyWrite so the Edit grant does not let the shell write to prototypes.
       filesystem: { denyWrite: ['.', `/${prototypes}`], denyRead: [`/${stateDir}`] },
     },
     enableArtifact: false,
   };
 }
 
-// The skill folders a planning copy's settings switch off: each entry of personal (the user's
-// Claude Code skills folder) and of own (the copy's .claude/skills) whose name has SKILL_NAME's
-// form, is not in keep and holds a SKILL.md file (links followed); once each, sorted by name. A
-// folder that is missing or cannot be read adds no name.
+// Follow links to SKILL.md so linked skills are disabled too.
 export async function skillsOff(personal: string, own: string, keep: readonly string[]): Promise<string[]> {
   const names = new Set<string>();
   for (const folder of [personal, own]) {
@@ -188,14 +126,11 @@ export async function skillsOff(personal: string, own: string, keep: readonly st
   return [...names].sort();
 }
 
-// The planning copy's hooks: sf planner waiting and sf planner answered, whatever their arguments.
 export function isPlannerHook(args: readonly string[]): boolean {
   return args[0] === 'waiting' || args[0] === 'answered';
 }
 
-// The session's waiting mark (markWaiting, at the hook's time) under its own stderr prefix; after a
-// write that changed the record, sf serve is told (planner-changed) so the open pages get the
-// tickets again. No sf serve is fine: the pages read the record when it starts. Never rejects.
+// Notify serve only if the visible waiting mark changes. A stopped server can read it on startup.
 async function markAndTell(workspace: string, waiting: boolean, at: Date, env: NodeJS.ProcessEnv, state: string, say: (message: string) => void): Promise<void> {
   try {
     const ticket = await markWaiting(workspace, waiting, { env, stateDir: state, now: () => at });
@@ -207,15 +142,8 @@ async function markAndTell(workspace: string, waiting: boolean, at: Date, env: N
   }
 }
 
-// sf planner waiting <workspace> [permission] (src/planner-waiting.ts: the Stop and Notification
-// hooks) and sf planner answered <workspace> (the UserPromptSubmit hook, which clears the waiting
-// mark), the planning copy's hooks, which exit 0 whatever happens and print nothing on stdout
-// (Claude Code adds a UserPromptSubmit hook's output to the session): other arguments, setup (the
-// CLI's environment file and config folder) that throws, or a name checkName refuses, is one line
-// on stderr and nothing is done. Before it sends, waiting puts the session's link into its ticket's
-// record (recordLink, for a session sf planner start started). The mark's time is the hook's own
-// (at: its process's start, taken before anything here can delay it: reading the event, the link,
-// the lock), so a wait and an answer whose hooks overlap are ordered as Claude Code ran them.
+// Keep stdout silent because Claude Code adds UserPromptSubmit output to the session.
+// Use the hook's process start time so lock or I/O delays cannot reorder waits and answers.
 export async function plannerHookCommand(args: readonly string[], setup: () => { env: NodeJS.ProcessEnv; configDir: string }, at = new Date(performance.timeOrigin)): Promise<void> {
   const verb = args[0] === 'answered' ? 'answered' : 'waiting';
   const say = (message: string): void => console.error(`sf planner ${verb}: ${message.replace(/\s+/g, ' ')}`);
@@ -243,9 +171,6 @@ export async function plannerHookCommand(args: readonly string[], setup: () => {
   await plannerWaiting(workspace, args.length === 3, { ...deps, stdin: process.stdin, markWaiting: () => markAndTell(workspace, true, at, deps.env, state, say) });
 }
 
-// sf planner setup <workspace>, the hooks sf planner waiting <workspace> [permission] and answered
-// <workspace>, and sf planner start|stop <workspace> <ticket> and trust <workspace>
-// (src/planner-session.ts).
 export async function plannerCommand(args: string[], deps: PlannerDeps): Promise<void> {
   if (isPlannerHook(args)) {
     await plannerHookCommand(args, () => ({ env: deps.env, configDir: deps.configDir }));
@@ -265,17 +190,14 @@ export async function plannerCommand(args: string[], deps: PlannerDeps): Promise
   const trust = plannerTrustSetting(deps.env);
   const ws = await resolveWorkspace(name, deps.configDir);
 
-  // 1. Where: the copy and the workspace's prototypes folder.
   const dir = planningDir(deps.env);
   const copy = join(dir, name);
   const target = await nearestReal(copy);
   await refuseCheckouts(`The planning copy of ${name}`, target, deps.configDir);
-  // A link at either prototypes folder, or a path there that cannot be checked, is refused before
-  // the guard follows it and before anything is cloned or written.
+  // Check both prototypes directories for links before resolving the target or writing anything.
   await checkPrototypes(dir, name);
   await refuseCheckouts(`The prototypes folder of ${name}`, await nearestReal(join(prototypesRoot(dir), name)), deps.configDir);
 
-  // 2. The origin.
   const url = await originUrl(ws.readCheckout);
   if (url === undefined) {
     throw new FactoryError('no_origin', `${name}'s checkout has no origin remote to clone.`);
@@ -291,7 +213,6 @@ export async function plannerCommand(args: string[], deps: PlannerDeps): Promise
   try {
     await prepare(planning, deps);
   } catch (error) {
-    // A file system error names absolute paths: shown with the placeholders.
     if (error instanceof FactoryError) {
       throw error;
     }
@@ -299,7 +220,6 @@ export async function plannerCommand(args: string[], deps: PlannerDeps): Promise
   }
 }
 
-// One run's workspace, paths and the placeholders of its messages.
 interface Planning {
   name: string;
   checkout: string;
@@ -308,58 +228,44 @@ interface Planning {
   temp: string;
   url: string;
   relative: (text: string) => string;
-  trust: 'ask' | 'auto'; // SF_PLANNER_TRUST
+  trust: 'ask' | 'auto';
 }
 
-// Steps 3 to 9.
 async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
   const { name, copy } = planning;
-  // The planner's skills but the factory's own planning-tasks: a settings file that fails its checks and
-  // a skill of its list that is not installed stop the setup here.
+  // Validate skills before setup can change the copy.
   const planner = await plannerSkills(name, SKILL, deps);
 
-  // 3. Clone or refresh.
   const { base, notes } = await cloneOrRefresh(planning);
 
-  // 3b. The repository's Claude Code configuration left out.
   notes.push(...(await leaveConfigOut(planning)));
 
-  // 4. The exclude.
   await excludeClaude(copy);
 
-  // 5. The .claude folder, never through a link.
   await prepareClaudeFolder(copy, name, planner.names);
 
-  // 6. The skills. The warnings (the template's that are not installed) wait for step 9, so the trust
-  // dialog is answered before any line is printed; a later step that fails prints them before its error.
+  // Delay missing-skill warnings until after the trust dialog, or print them before a setup error.
   const skills = join(copy, '.claude', 'skills');
   await copyAfresh(SKILL_SOURCE, join(skills, SKILL));
   const { installed, lacking } = await installPlannerSkills(planner, skills, deps.env);
   let lines: string[];
   try {
-    // 6b. The prototypes folder: the one place the planner writes.
     const prototypes = await preparePrototypes(planning.dir, name);
 
-    // 7. The pointers.
     const text = await pointersText(name, base, deps, prototypes);
     await writeFileAtomic(join(copy, POINTERS), Buffer.from(text, 'utf8'), 0o644);
 
-    // 7b. The settings: permissions, sandbox and enableArtifact replaced at every run (the copy's
-    // spellings denied to Write and Edit, the prototypes folder allowed, artifacts off). Every skill
-    // but the ones copied here off for the planner, by name (the user's own of a missing one's name
-    // too), and the claude.ai account's skills; the factory sets both keys at every run.
+    // Keep the copied skill names. Disable other personal and local skills, including names
+    // of missing template skills.
     const settings = plannerSettings(deps.env, deps.stateDir, [...new Set([copy, await realpath(copy)])], prototypes);
     const home = deps.env.HOME || homedir();
     const off = await skillsOff(join(claudeConfigDir(deps.env, home), 'skills'), skills, [SKILL, ...installed]);
     await writeSettings(copy, name, settings, { skillOverrides: Object.fromEntries(off.map((skill) => [skill, 'off'])), syncClaudeAiSkills: false });
 
-    // 8. The MCP server.
     const token = await requireMcpToken(deps.stateDir);
     const port = await deps.mcpPort();
     await registerMcp(planning, token, port, deps.env);
 
-    // 9. The result, and with SF_PLANNER_TRUST=auto the trust dialog of a copy not trusted yet
-    // answered first.
     const short = out(await git(copy, ['rev-parse', '--short', 'HEAD']));
     const trusted = await copyTrusted(copy, deps.env);
     let trustLine = trusted ? 'Trust: Claude Code trusts this folder already' : `Next: let Claude Code trust the copy once: sf planner trust ${name}`;
@@ -395,8 +301,8 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
   }
 }
 
-// A missing copy cloned; an existing one checked, fetched and its base branch fast-forwarded. The
-// base branch, and the warning and note lines.
+// Clone into a temporary sibling so an incomplete clone never takes the copy's path.
+// Dissociate so the copy does not depend on the registered checkout's Git objects.
 async function cloneOrRefresh({ name, checkout, dir, copy, temp, url, relative }: Planning): Promise<{ base: string; notes: string[] }> {
   const existing = await lstat(copy).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
   if (existing === undefined) {
@@ -426,27 +332,24 @@ function git(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<G
 
 const out = (result: GitResult): string => result.stdout.toString('utf8').trim();
 
-// The copy's base branch, as setup.ts's defaultBranch reads a checkout's (the branch origin/HEAD
-// points at, else "main"), through this module's Git environment.
 async function baseBranch(copy: string): Promise<string> {
   const result = await git(copy, ['symbolic-ref', '--short', '--quiet', 'refs/remotes/origin/HEAD']);
   const match = /^origin\/(.+)$/.exec(out(result));
   return result.code === 0 && match !== null ? match[1]! : 'main';
 }
 
-// A failed Git command's reason: its error line, else that it timed out or its exit code.
 function why(result: GitResult): string {
   return reason(result.stderr) || (result.code === null ? 'timed out' : `exit code ${result.code}`);
 }
 
-// text with each of the given absolute paths shown as its placeholder, the longest path first.
+// Replace longer paths first so a nested path keeps its own placeholder.
 function relativeTo(paths: Array<[string, string]>): (text: string) => string {
   const sorted = paths.filter(([path]) => path !== '').sort(([a], [b]) => b.length - a.length);
   return (text) => sorted.reduce((result, [path, label]) => result.replaceAll(path, label), text);
 }
 
-// path made real through its nearest existing part: the real path of the longest prefix that
-// exists (a link there followed, a dangling one by its target), the rest joined to it.
+// Resolve missing paths through their nearest existing parent.
+// Follow dangling links too so the checkout guard sees where setup would write.
 async function nearestReal(path: string, depth = 0): Promise<string> {
   const rest: string[] = [];
   let prefix = path;
@@ -468,11 +371,8 @@ async function nearestReal(path: string, depth = 0): Promise<string> {
   }
 }
 
-// a is b or holds it.
 const holds = (a: string, b: string): boolean => a === b || b.startsWith(a.endsWith(sep) ? a : `${a}${sep}`);
 
-// Refuses a folder, named subject in the message, whose real path target is, holds or lies inside a
-// registered workspace's checkout (one whose path cannot be made real is skipped).
 async function refuseCheckouts(subject: string, target: string, configDir: string): Promise<void> {
   const { workspaces } = await loadRegistry(configDir);
   for (const [other, entry] of Object.entries(workspaces)) {
@@ -483,9 +383,7 @@ async function refuseCheckouts(subject: string, target: string, configDir: strin
   }
 }
 
-// copy is the root of a Git work tree whose origin is url, with a repository of its own: .git a
-// folder (not a link, not a worktree's file) that is its common Git directory, so a fetch never
-// writes another repository's refs or objects.
+// Require a private Git directory so fetching cannot update a shared repository's refs.
 async function isCloneOf(copy: string, url: string): Promise<boolean> {
   const real = await realpath(copy).catch(() => undefined);
   const dotGit = await lstat(join(copy, '.git')).catch(() => undefined);
@@ -500,8 +398,6 @@ async function isCloneOf(copy: string, url: string): Promise<boolean> {
     && common.code === 0 && resolve(real, out(common)) === join(real, '.git') && origin.code === 0 && out(origin) === url;
 }
 
-// After a fetch: the base branch fast-forwarded to origin's when the copy is on it without
-// changes; the lines that say what was not done.
 async function fastForward(copy: string, base: string, relative: (text: string) => string): Promise<string[]> {
   const branch = out(await git(copy, ['symbolic-ref', '--short', '--quiet', 'HEAD']));
   if (branch === '') {
@@ -518,12 +414,9 @@ async function fastForward(copy: string, base: string, relative: (text: string) 
   return merged.code === 0 ? [] : [`warning: ${base} could not be fast-forwarded (${relative(why(merged))}).`];
 }
 
-// The copy's sparse checkout set to COPY_SPARSE_PATTERNS, so its working tree loses the
-// repository's Claude Code configuration (untracked files, the factory's own, stay). A failure
-// stops the setup; a path tracked as .claude itself is refused; each configuration file the working
-// tree still holds is a warning line.
+// Keep CLAUDE.md but leave out repository configuration that Claude Code would load.
+// Warn about configuration left in the copy and refuse a path tracked as .claude itself.
 async function leaveConfigOut({ name, copy, relative }: Planning): Promise<string[]> {
-  // GIT_TIMEOUT_MS, git's default: 60 s.
   const set = await git(copy, ['sparse-checkout', 'set', '--no-cone', ...COPY_SPARSE_PATTERNS]);
   if (set.code !== 0) {
     throw new FactoryError('planning_copy_unsafe', `The planning copy of ${name} could not leave out the repository's Claude Code configuration: ${relative(why(set))}`);
@@ -536,7 +429,7 @@ async function leaveConfigOut({ name, copy, relative }: Planning): Promise<strin
   return left.map((path) => `warning: ${path} stays in the planning copy of ${name}: it has changes of yours, or Git does not track it. Claude Code would load it there: remove it and run sf planner setup ${name} again.`);
 }
 
-// The copy's .git/info/exclude holds the line /.claude/ (appended when missing; the file created).
+// Ignore the generated .claude folder locally so setup never edits the repository's ignore rules.
 async function excludeClaude(copy: string): Promise<void> {
   const file = join(copy, '.git', 'info', 'exclude');
   const text = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
@@ -547,9 +440,7 @@ async function excludeClaude(copy: string): Promise<void> {
   await appendFile(file, `${text === undefined || text === '' || text.endsWith('\n') ? '' : '\n'}${EXCLUDE_LINE}\n`);
 }
 
-// .claude and .claude/skills: each missing (made, mode 0700) or a folder, never a link; the paths
-// this command writes, the folders of the planner's skills among them, must not be tracked by the
-// repository.
+// Check for symlinks and tracked paths before setup writes under .claude.
 async function prepareClaudeFolder(copy: string, name: string, planner: readonly string[]): Promise<void> {
   const subs = ['', '/skills'];
   const missing: string[] = [];
@@ -572,15 +463,10 @@ async function prepareClaudeFolder(copy: string, name: string, planner: readonly
   }
 }
 
-// The text of .claude/planning-copy.md: the request's path, the user's rules files that exist
-// (rules/<workspace>.md, then rules/global.md, once), the workspace's English vision folder or
-// that none is stored, and last the ticket's folder under prototypes, the real path of the
-// workspace's prototypes folder.
 async function pointersText(name: string, base: string, deps: PlannerDeps, prototypes: string): Promise<string> {
   const candidates = [...new Set([join(deps.configDir, 'rules', `${name}.md`), join(deps.configDir, 'rules', 'global.md')])];
   const rules: string[] = [];
   for (const path of candidates) {
-    // A regular file (a link to one followed), as the rules reader takes it.
     if (await stat(path).then((info) => info.isFile(), () => false)) {
       rules.push(`\`${path}\``);
     }
@@ -601,7 +487,6 @@ async function pointersText(name: string, base: string, deps: PlannerDeps, proto
       `  them before any test plan: ${rules.join(' and ')}`,
     );
   }
-  // The store's English folder, read at each run; the Read tool reaches it, the sandboxed shell not.
   const visions = (await visionIndex(deps.stateDir)).visions;
   if (visions.some((entry) => entry.workspace === name && entry.languages.some((stored) => stored.lang === 'en'))) {
     lines.push(
@@ -620,19 +505,14 @@ async function pointersText(name: string, base: string, deps: PlannerDeps, proto
   return `${lines.join('\n')}\n`;
 }
 
-// The factory's sf, which the copy's hooks run.
 const SF_BIN = fileURLToPath(new URL('bin/sf', PACKAGE_ROOT));
-// The hooks' timeout, in seconds.
 const HOOK_TIMEOUT_S = 30;
 
-// text in single quotes for the shell, a ' inside written as '\''.
 const shellQuoted = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`;
 
 type HookEvent = 'Stop' | 'Notification' | 'UserPromptSubmit';
 
-// The copy's Stop and Notification (permission prompt) hooks: sf planner waiting tells the user
-// that the planner waits for them (src/planner-waiting.ts) and marks the session waiting; its
-// UserPromptSubmit hook: sf planner answered clears the mark. Hooks run outside the sandbox.
+// Hooks run outside the planner's shell sandbox.
 function plannerHooks(name: string): Record<HookEvent, unknown[]> {
   const planner = `${shellQuoted(SF_BIN)} planner`;
   const command = `${planner} waiting ${shellQuoted(name)}`;
@@ -643,9 +523,7 @@ function plannerHooks(name: string): Record<HookEvent, unknown[]> {
   };
 }
 
-// A hook command's first word as the shell reads it (one single-quoted word, '\'' inside, taken as
-// it is; or one bare word, a leading ~/ the home folder) and the rest after one space; null unless
-// it is an absolute path: a relative one runs from the hook's own folder, which setup cannot prove.
+// Require an absolute executable path because setup cannot verify a hook's working directory.
 function splitCommand(command: string): { file: string; rest: string } | null {
   const quoted = /^'((?:[^']|'\\'')*)'(?: (.*))?$/su.exec(command);
   const bare = quoted === null ? /^([^\s'"\\$`;&|<>()*?[\]{}]+)(?: (.*))?$/su.exec(command) : null;
@@ -655,11 +533,8 @@ function splitCommand(command: string): { file: string; rest: string } | null {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-// The commands of the copy's hooks that are the factory's: the whole command, trimmed, is an
-// executable whose real path (links followed) is the very file of the sf the hooks are written with
-// now (SF_BIN), then exactly the factory's arguments for the workspace. Never by path: another
-// executable at a path ending in bin/sf, one that does not resolve (an earlier factory's included),
-// or a command that runs the factory's hook and more, is the user's and stays.
+// Match the real path of sf and the exact arguments before replacing a hook.
+// Leave hooks that do extra work or whose executable cannot be resolved in place.
 async function factoryCommands(hooks: Record<string, unknown>, name: string): Promise<Set<string>> {
   const factory = await realpath(SF_BIN).catch(() => undefined);
   const args = [`planner waiting ${shellQuoted(name)}`, `planner waiting ${shellQuoted(name)} permission`, `planner answered ${shellQuoted(name)}`];
@@ -674,8 +549,6 @@ async function factoryCommands(hooks: Record<string, unknown>, name: string): Pr
   return ours;
 }
 
-// An entry of a hook event without the factory's hooks (ours): the user's hooks of a mixed entry
-// kept in their order with its other keys; undefined for one of factory hooks only; else as it is.
 function withoutFactoryHooks(entry: unknown, ours: ReadonlySet<string>): unknown {
   const factoryHook = (hook: unknown): boolean => isRecord(hook) && typeof hook.command === 'string' && ours.has(hook.command);
   const hooks = isRecord(entry) ? entry.hooks : undefined;
@@ -684,9 +557,7 @@ function withoutFactoryHooks(entry: unknown, ours: ReadonlySet<string>): unknown
   return own.length === 0 ? undefined : { ...entry, hooks: own };
 }
 
-// The settings' hooks with plannerHooks': each of its events holds the user's own entries and hooks
-// in their order (factoryCommands' taken out, of a mixed entry too), then the factory's entry once;
-// an event that is no list becomes the factory's alone; the other events kept, a new one last.
+// Preserve the user's hooks in order, even when mixed with factory hooks in one entry.
 async function withPlannerHooks(hooks: Record<string, unknown>, name: string): Promise<Record<string, unknown>> {
   const merged: Record<string, unknown> = { ...hooks };
   const ours = await factoryCommands(hooks, name);
@@ -697,13 +568,9 @@ async function withPlannerHooks(hooks: Record<string, unknown>, name: string): P
   return merged;
 }
 
-// .claude/settings.local.json, missing or a regular file (never a link), a JSON object: its
-// permissions, sandbox and enableArtifact replaced whole with settings' (plannerSettings'), its
-// hooks with plannerHooks' (withPlannerHooks: the user's own hooks kept), skillOverrides and
-// syncClaudeAiSkills replaced whole with skills', every other key kept in its place (a new key
-// last, in this order); written atomically with the file's mode, else 0600. The checks go by path:
-// the planner cannot write in the copy and the factory is its only writer, so a link there comes
-// only from the repository or an earlier tool.
+// Reject symlinks before reading local settings. Preserve unrelated keys and the file mode.
+// Setup checks by path because the planner cannot replace the file between the check and read.
+// Write atomically so an interrupted setup cannot leave partial settings.
 async function writeSettings(copy: string, name: string, settings: PlannerSettings, skills: { skillOverrides: Record<string, string>; syncClaudeAiSkills: false }): Promise<void> {
   const path = join(copy, SETTINGS);
   const found = await lstat(path).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
@@ -735,7 +602,7 @@ async function writeSettings(copy: string, name: string, settings: PlannerSettin
   }, mode);
 }
 
-// claude mcp remove (its exit code ignored), then claude mcp add, both in the copy, local scope.
+// Replace the local MCP registration so setup picks up a rotated token.
 async function registerMcp({ name, copy, relative }: Planning, token: string, port: number, env: NodeJS.ProcessEnv): Promise<void> {
   const failed = (output: string): FactoryError =>
     new FactoryError('planner_mcp_failed', `Registering the factory's MCP server for ${name}'s planning copy failed: ${relative(redactMcpToken(output, token))}`);
@@ -745,14 +612,12 @@ async function registerMcp({ name, copy, relative }: Planning, token: string, po
     ['mcp', 'add', '--scope', 'local', '--transport', 'http', SERVER_NAME, mcpBaseUrl(port), '--header', `Authorization: Bearer ${token}`], copy, childEnv, failed,
   );
   if (added.code !== 0) {
-    // Redacted whole before the tail is cut, so no part of the token survives the cut.
+    // Redact the token before taking the error tail so the cut cannot leave a token fragment.
     const tail = (text: string): string => redactMcpToken(text, token).trim().slice(-OUTPUT_CHARS);
     throw failed(tail(added.stderr) || tail(added.stdout));
   }
 }
 
-// One claude run: its exit code and output; claude_not_found when it is not on PATH, and
-// planner_mcp_failed past CLAUDE_TIMEOUT_MS (the child killed).
 function runClaude(args: string[], cwd: string, env: NodeJS.ProcessEnv, failed: (output: string) => FactoryError): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn('claude', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });

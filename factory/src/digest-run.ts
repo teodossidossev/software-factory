@@ -1,9 +1,5 @@
-// One morning digest run: the followed workspaces' mirrors and Git data (src/digest.ts),
-// one model call with a structured output (retried once; on a second failure the digest keeps the
-// Git data and the error), the stored record digest/<id>.json in the state directory, and for a
-// scheduled run one notification with counts only. A run that is going is not started twice
-// (digest_running). The digest's data stays on this machine: the state directory, the dashboard,
-// and the model.
+// Saves the morning digest locally and sends Git and daily data to the model.
+// Scheduled notifications carry only counts.
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
@@ -24,16 +20,13 @@ export const MODEL_TIMEOUT_MS = 10 * 60_000;
 export const DIGEST_MAX_TURNS = 3;
 export const TRIGGERS = ['scheduled', 'manual'] as const;
 export type Trigger = (typeof TRIGGERS)[number];
-// <YYYYMMDD>T<HHMMSS>Z-<trigger>[-N]: the run's start in UTC.
+// The ID embeds the UTC start time for pruning.
 export const DIGEST_ID = /^(\d{8}T\d{6}Z)-(scheduled|manual)(?:-([2-9]|[1-9]\d{1,3}))?$/;
 const DAY = 86_400_000;
 
-// ---------- The model's output ----------
-
-// Every text of the model twice: text in the settings' language, en the same in plain English.
+// Use the configured language for text and plain English for en.
 const bilingual = z.strictObject({ text: z.string(), en: z.string() });
 export type DigestText = z.output<typeof bilingual>;
-// A daily's themed item: its theme, what changed, and the ticket keys of the work (only there).
 const themed = z.strictObject({
   topic: bilingual.describe('The theme, two to five words, without ticket keys.'),
   text: bilingual.describe('What changed for the product\'s users or the team, one plain sentence, without ticket keys.'),
@@ -69,8 +62,7 @@ export { digestOutput };
 const { $schema: _draft, ...digestSchema } = z.toJSONSchema(digestOutput, { target: 'draft-7' });
 export const DIGEST_SCHEMA: Record<string, unknown> = digestSchema;
 
-// The output as a record stores it: a record written before the themed items holds plain strings
-// (the oldest) or {text, en} texts in yesterday and no today_done (read as []).
+// Stored daily items can also be plain strings or bilingual text.
 export type StoredText = DigestText | string;
 export type StoredDaily = Omit<DigestOutput['dailies'][number], 'yesterday' | 'problems' | 'plan' | 'next'> & {
   yesterday: Array<DigestItem | StoredText>;
@@ -80,8 +72,6 @@ export type StoredDaily = Omit<DigestOutput['dailies'][number], 'yesterday' | 'p
 };
 export type StoredOutput = Omit<DigestOutput, 'dailies'> & { dailies: StoredDaily[] };
 
-// ---------- The record ----------
-
 export interface Span {
   from: string;
   to: string;
@@ -90,15 +80,14 @@ export interface Span {
 export interface DigestWorkspace {
   name: string;
   app: string;
-  // The workspace's own description, else the one derived from the repository, or null.
   description: string | null;
   description_source: 'workspace' | 'repository' | null;
-  // Followed: a repository card and its data in the counts. my_work: my commits feed the daily.
+  // Repository cards and counts require track.
   track: boolean;
   my_work: boolean;
   fetch: Omit<MirrorResult, 'path'>;
   git: RepoData | null;
-  // Why the workspace has no Git data (its checkout, the extraction), or null.
+  // Why checkout verification, mirror sync or Git extraction failed.
   error: string | null;
 }
 
@@ -106,15 +95,11 @@ export interface DailyCommit extends MyCommit {
   workspace: string;
 }
 
-// The material of one daily: an app with a my_work workspace and my commits, the factory's jobs
-// for me or live branches.
 export interface DailySource {
   app: string;
   workspaces: string[];
   commits: DailyCommit[];
-  // The factory's jobs handed over, pushed or merged within the two days.
   jobs: DailyJob[];
-  // My open branches with recent work or a job going (src/digest-jobs.ts liveBranch).
   open_branches: Array<LiveBranch & { workspace: string }>;
 }
 
@@ -137,14 +122,11 @@ export interface DigestRecord {
   daily_sources: DailySource[];
   output: StoredOutput | null;
   cost_usd: number | null;
-  // The model call's failure (the page shows the Git data with a note), or null.
+  // The model failure or the reason no workspace supplied Git data.
   error: string | null;
-  // What the digest says about its data (the cap, the factory's jobs it could not read, the ticket
-  // keys removed from the dailies: supportedTickets).
   notes: string[];
   counts: DigestCounts;
-  // My factory jobs running or waiting at the run (src/digest-jobs.ts inProgressOf); never sent to
-  // the model. A record written before it has none: read as [].
+  // Kept out of the model input. Missing on disk means an empty list.
   in_progress: DigestInProgress[];
 }
 
@@ -158,9 +140,6 @@ export interface DigestSummary {
   error: string | null;
 }
 
-// The counts, from the Git data of the followed workspaces only, never from the model: what landed
-// in the period, the live branches not landed, and my branches not landed with shared files or more
-// than 10 commits behind.
 export function digestCounts(workspaces: DigestWorkspace[]): DigestCounts {
   const followed = workspaces.filter((workspace) => workspace.track && workspace.git !== null).map((workspace) => workspace.git!);
   return {
@@ -170,14 +149,10 @@ export function digestCounts(workspaces: DigestWorkspace[]): DigestCounts {
   };
 }
 
-// ---------- The days ----------
-
 const localDay = (date: Date, offset = 0): Date => new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset);
 const isWeekend = (date: Date): boolean => date.getDay() === 0 || date.getDay() === 6;
 
-// The daily's two days: yesterday, from 00:00 (local time) of the last working day before today to
-// 00:00 of today (Friday and the weekend on a Monday), and today until now. No moment falls between
-// them.
+// Yesterday starts at the last weekday's local midnight, so Monday includes the weekend.
 export function dailyDays(now: Date): { yesterday: Span; today: Span } {
   let yesterday = localDay(now, -1);
   while (isWeekend(yesterday)) {
@@ -190,10 +165,8 @@ export function dailyDays(now: Date): { yesterday: Span; today: Span } {
   };
 }
 
-// The period of every digest, scheduled or manual: from the earliest of the times (local time) on
-// the previous digest day before today, to now; so every run of a day covers the same start. A
-// digest day is any day, or a weekday with weekdays_only; so Friday on a Monday, a Saturday or a
-// Sunday. Past digests do not move it.
+// Start the window at the earliest scheduled time on the previous day, skipping weekends
+// when weekdays_only is set. The start does not depend on which digests actually ran.
 export function digestPeriod(now: Date, settings: Pick<DigestSettings, 'times' | 'weekdays_only'>): Span {
   let day = localDay(now, -1);
   while (settings.weekdays_only && isWeekend(day)) {
@@ -203,7 +176,6 @@ export function digestPeriod(now: Date, settings: Pick<DigestSettings, 'times' |
   return { from: atTime(day, earliest).toISOString(), to: now.toISOString() };
 }
 
-// The id's stamp: YYYYMMDDTHHMMSSZ of a time in UTC.
 export function stamp(date: Date): string {
   return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
 }
@@ -217,11 +189,9 @@ function stampTime(id: string): number {
   return Date.parse(`${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}T${s.slice(9, 11)}:${s.slice(11, 13)}:${s.slice(13, 15)}Z`);
 }
 
-// ---------- The store ----------
-
 export class DigestStore {
   readonly dir: string;
-  // The summaries of the records read so far, by id: a record never changes once written.
+  // Summaries can be cached because stored records are treated as immutable.
   readonly #summaries = new Map<string, DigestSummary & { started_at: string }>();
 
   constructor(stateDir: string) {
@@ -249,8 +219,7 @@ export class DigestStore {
     }
     try {
       const record = JSON.parse(await readFile(this.path(id), 'utf8')) as DigestRecord;
-      // A record written before in_progress, a daily's jobs or today_done has none; its plain or
-      // {text, en} texts stay as they are.
+      // Missing daily lists in saved records read as empty.
       const output = record.output === null || record.output === undefined ? record.output
         : { ...record.output, dailies: (record.output.dailies ?? []).map((daily) => ({ ...daily, today_done: daily.today_done ?? [] })) };
       const sources = (record.daily_sources ?? []).map((source) => ({ ...source, jobs: source.jobs ?? [] }));
@@ -260,7 +229,7 @@ export class DigestStore {
     }
   }
 
-  // Every record's summary, newest first (by start, then by id).
+  // Newest start first. Break ties with descending IDs, comparing run suffixes as numbers.
   async list(): Promise<Array<DigestSummary & { started_at: string }>> {
     const summaries = [];
     for (const id of await this.#ids()) {
@@ -278,7 +247,7 @@ export class DigestStore {
     return summaries.sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at) || b.id.localeCompare(a.id, 'en', { numeric: true }));
   }
 
-  // Writes the record under its id, or <id>-2, -3, ... when that file exists: never over a record.
+  // A numeric suffix avoids IDs seen in the directory scan. The write assumes one writer.
   async write(record: Omit<DigestRecord, 'id'>, base: string): Promise<DigestRecord> {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     const ids = new Set(await this.#ids());
@@ -291,7 +260,7 @@ export class DigestStore {
     return stored;
   }
 
-  // Deletes the records that started more than DIGEST_KEEP_DAYS before now.
+  // Age comes from the ID, so pruning need not open each record.
   async prune(now: Date): Promise<string[]> {
     const removed = [];
     for (const id of await this.#ids()) {
@@ -305,13 +274,9 @@ export class DigestStore {
   }
 }
 
-// ---------- The run ----------
-
-// The model call: one structured session; never throws.
+// Model calls must return failures as outcomes. A thrown error skips retry and saving the Git data.
 export type DigestModel = (prompt: string, options: { model: string; cwd: string; signal: AbortSignal }) => Promise<StructuredOutcome<DigestOutput>>;
 
-// The session of the digest: no tools besides the SDK's structured output, no setting sources (no
-// CLAUDE.md, AGENTS.md or user settings), an empty directory as cwd, three turns.
 export function digestSessionOptions(cwd: string, model: string, claudePath: string | undefined, signal: AbortSignal): ReviewOptions {
   return { cwd, claudePath, sandbox: undefined, model, maxTurns: DIGEST_MAX_TURNS, signal, tools: [], settingSources: [] };
 }
@@ -326,16 +291,13 @@ export interface DigestsOptions {
   stateDir: string;
   configDir?: string;
   claudePath?: string | undefined;
-  // The model call; the Agent SDK by default (tests give a fake).
   model?: DigestModel;
-  // Sends the notification of a scheduled digest; none without.
+  // Only scheduled runs send a notification.
   notify?: (notification: Notification) => Promise<ChannelResult[]>;
   now?: () => Date;
-  // The model call's timeout; MODEL_TIMEOUT_MS by default.
   modelTimeoutMs?: number;
-  // A run started or ended (the dashboard's pages).
+  // Called when a run starts or ends.
   onChange?: () => void;
-  // The factory's jobs, My daily's material; the state directory's by default.
   jobs?: JobStore;
 }
 
@@ -374,7 +336,6 @@ export class Digests {
     return this.#running !== null;
   }
 
-  // GET api/digests: whether a run is going, and every digest's summary, newest first.
   async list(): Promise<{ running: boolean; digests: DigestSummary[] }> {
     return { running: this.running, digests: (await this.store.list()).map(({ started_at: _started, ...summary }) => summary) };
   }
@@ -387,7 +348,7 @@ export class Digests {
     return (await this.list()).digests[0];
   }
 
-  // Whether a scheduled digest started at or after since (the scheduler: its due slot).
+  // The slot boundary is inclusive and only scheduled runs count.
   async scheduledSince(since: Date): Promise<boolean> {
     return (await this.store.list()).some((summary) => summary.trigger === 'scheduled' && Date.parse(summary.started_at) >= since.getTime());
   }
@@ -399,14 +360,13 @@ export class Digests {
     this.#running = trigger;
   }
 
-  // Starts a run and answers at once (POST api/digests/run, the scheduler); digest_running while one goes.
+  // Returns before the run finishes.
   start(trigger: Trigger): { started: true } {
     this.#claim(trigger);
     void this.#run(trigger).catch((error: unknown) => console.error(error));
     return { started: true };
   }
 
-  // Runs one digest to its end (sf digest --now).
   async run(trigger: Trigger): Promise<DigestRunResult> {
     this.#claim(trigger);
     const record = await this.#run(trigger);
@@ -498,7 +458,7 @@ export class Digests {
       error = workspaces.length === 0 ? 'No workspace is followed or has My daily on.' : 'No workspace gave Git data.';
     } else {
       const { input, cut } = modelInput(workspaces, dailySources, period, days, settings.language);
-      // The whole prompt, its rules too, stays within the cap.
+      // Reserve space for the prompt rules before trimming the JSON.
       const rules = digestPrompt(localDate(started), settings.language, null).length - 'null'.length;
       const note = capModelInput(input, cut, MAX_MODEL_INPUT_CHARS - rules);
       if (note !== null) {
@@ -544,10 +504,7 @@ export class Digests {
 const pad = (value: number): string => String(value).padStart(2, '0');
 const localDate = (date: Date): string => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 
-// One daily per app with a my_work workspace where I have commits in its two days, the factory's
-// jobs done for me in them (jobsOf) or live branches (mine, not landed, liveBranch), in the order of
-// the apps' first workspace. A parked branch stays out (the Repositories tab still shows it). A
-// workspace without Git data still gives its jobs.
+// Missing Git data does not exclude jobs done for a workspace.
 export function dailiesOf(workspaces: DigestWorkspace[], days: { yesterday: Span; today: Span }, jobs: DailyJobs): DailySource[] {
   const apps = new Map<string, DailySource>();
   for (const workspace of workspaces) {
@@ -569,17 +526,15 @@ export function dailiesOf(workspaces: DigestWorkspace[], days: { yesterday: Span
   return [...apps.values()].filter((source) => source.commits.length > 0 || source.jobs.length > 0 || source.open_branches.length > 0);
 }
 
-// The model's input: every workspace with Git data (a followed one with what landed, its live
-// branches and my commits of the period; a my_work-only one with my open branches only), the apps,
-// the dailies' material (my commits, the factory's jobs, my live branches), the period and the
-// daily's days. cut: the entries the cap may cut, in the input itself (a copy of the record's data).
+// Keep the same objects in cut and input so the cap can remove them from the input lists.
+// Trimming shared branch data or nested lists can also change what the digest saves.
 function modelInput(workspaces: DigestWorkspace[], dailies: DailySource[], period: Span, days: { yesterday: Span; today: Span }, language: string) {
   const strip = ({ full_sha: _full, ...entry }: RepoData['landed'][number]) => entry;
   const cut: Array<{ date: string; why: string; diff_excerpt?: string }> = [];
   const repos = workspaces.filter((workspace) => workspace.git !== null).map((workspace) => {
     const git = workspace.git!;
     const landed = workspace.track ? git.landed.map(strip) : [];
-    // The period is (from, to]: a commit at its start is only the daily's.
+    // The repository window excludes its start. The daily has its own bounds.
     const myCommits = workspace.track ? git.my_commits.filter((commit) => Date.parse(commit.date) > Date.parse(period.from) && within(commit.date, period)).map((commit) => ({ ...commit })) : [];
     cut.push(...landed, ...myCommits);
     return {
@@ -589,7 +544,6 @@ function modelInput(workspaces: DigestWorkspace[], dailies: DailySource[], perio
     };
   });
   const daily = dailies.map((source) => {
-    // landed: on the main branch; ticket: the first key of its subject, else of its branch.
     const commits = source.commits.map((commit) => ({ ...commit, landed: commit.landed === true, ticket: ticketKey(commit.subject, commit.ref) }));
     cut.push(...commits);
     const jobs = source.jobs.map((job) => ({ ...job }));
@@ -602,16 +556,12 @@ function modelInput(workspaces: DigestWorkspace[], dailies: DailySource[], perio
   return { input: { language, period, daily_days: days, apps, workspaces: repos, daily }, cut };
 }
 
-// Whether a time is in a daily's day: yesterday [from, to), today [from, to], so midnight belongs
-// to today.
+// Ticket evidence at today's local midnight counts for today only.
 function inDay(date: string, span: Span, closed: boolean): boolean {
   const time = Date.parse(date);
   return time >= Date.parse(span.from) && (closed ? time <= Date.parse(span.to) : time < Date.parse(span.to));
 }
 
-// The ticket keys merged work backs in one day of an app's daily: my commits on the main branch
-// (landed, by date; the first key of the subject, else of the branch) and the factory's merged jobs
-// (by at). A job in progress backs nothing.
 export function backedTickets(source: DailySource | undefined, span: Span, closed: boolean): Set<string> {
   const keys = new Set<string>();
   for (const commit of source?.commits ?? []) {
@@ -628,9 +578,6 @@ export function backedTickets(source: DailySource | undefined, span: Span, close
   return keys;
 }
 
-// The output with only the ticket keys merged work backs in each daily's yesterday and today_done
-// (its app's source, that day: backedTickets): every other entry of tickets goes, each with a note,
-// a repeated one each time; the items, their wording and the order of the keys kept stay.
 export function supportedTickets(output: DigestOutput, sources: DailySource[], days: { yesterday: Span; today: Span }): { output: DigestOutput; notes: string[] } {
   const notes: string[] = [];
   const dailies = output.dailies.map((daily) => {

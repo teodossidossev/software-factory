@@ -1,11 +1,5 @@
-// The ChatGPT tunnel as sf serve's child: scripts/sf-tunnel.sh run (or SF_TUNNEL_SCRIPT) in a
-// process group of its own, its output on stderr prefixed "tunnel | " with the MCP token shown as
-// <token>. Never two tunnels: before a start, the group a previous sf serve left (tunnel.pid in the
-// state directory) is ended when it still runs the tunnel script, and nothing starts when the
-// tunnel client's admin endpoint already answers (a tunnel started outside sf serve, which sf serve
-// never ends or restarts: it leaves it alone and remembers that it did). The health check tunnel's
-// recovery (src/recovery.ts) restarts the child, and starts one once a tunnel left alone no longer
-// answers; sf serve ends the child's group when it stops.
+// Runs the ChatGPT tunnel as an sf serve child and redacts its MCP token in logs.
+// Check tunnel.pid for a leftover child before probing the admin endpoint for an outside tunnel.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -19,37 +13,30 @@ import { redactMcpToken } from './server.js';
 
 export const TUNNEL_PID_FILE = 'tunnel.pid';
 export const TUNNEL_RUNBOOK = 'docs/runbooks/chatgpt-connection.md';
-// SIGTERM to the group, SIGKILL for what is still alive this long after.
 export const TUNNEL_STOP_GRACE_MS = 5_000;
-// A tunnel start() started may take this long to answer (three health passes): a restart in that
-// time leaves a child that still runs to come up, and restarts one that has died.
+// Allow a live child from start() three health passes to answer.
 export const TUNNEL_START_GRACE_MS = 90_000;
 const POLL_MS = 100;
 const SCRIPT_NAME = 'sf-tunnel.sh';
 
-// scripts/sf-tunnel.sh of this package (dist/src/tunnel.js is three levels below the repository
-// root), or SF_TUNNEL_SCRIPT.
 export function tunnelScript(env: NodeJS.ProcessEnv = process.env): string {
   return env.SF_TUNNEL_SCRIPT || fileURLToPath(new URL(`../../../scripts/${SCRIPT_NAME}`, import.meta.url));
 }
 
-// The tunnel client's profile, as scripts/sf-tunnel.sh resolves it.
+// Match the profile path in scripts/sf-tunnel.sh.
 export function tunnelProfile(env: NodeJS.ProcessEnv = process.env, home = env.HOME ?? ''): string {
   const dir = env.TUNNEL_CLIENT_PROFILE_DIR || join(env.XDG_CONFIG_HOME || join(home, '.config'), 'tunnel-client');
   return join(dir, 'software-factory.yaml');
 }
 
-// The tunnel client's admin endpoint (host:port), as sf info and the health check read it.
 export function tunnelHealthAddress(env: NodeJS.ProcessEnv = process.env): string {
   return env.SF_TUNNEL_HEALTH || '127.0.0.1:8790';
 }
 
-// A read error of a process that ended meanwhile.
 const gone = (error: unknown): boolean => ['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '');
 
-// The live (not zombie) processes of a process group and their command lines, from proc (default
-// /proc); undefined without a readable proc. strict: undefined also when a process's files fail to
-// read for another reason than its end, so the group cannot be checked.
+// Undefined means /proc could not be read. In strict mode, a read failure also
+// gives undefined unless the process disappeared.
 async function groupMembers(pgid: number, proc = '/proc', strict = false): Promise<string[][] | undefined> {
   let pids: string[];
   try {
@@ -61,7 +48,6 @@ async function groupMembers(pgid: number, proc = '/proc', strict = false): Promi
   const members = await Promise.all(pids.map(async (pid) => {
     try {
       const stat = await readFile(join(proc, pid, 'stat'), 'utf8');
-      // The fields after the command name: state, ppid, pgrp, ...
       const [state, , pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
       if (state === 'Z' || Number(pgrp) !== pgid) {
         return undefined;
@@ -75,8 +61,7 @@ async function groupMembers(pgid: number, proc = '/proc', strict = false): Promi
   return strict && unreadable ? undefined : members.filter((args) => args !== undefined);
 }
 
-// A process's start time, field 22 of <proc>/<pid>/stat: with the pid, who the process is (a reused
-// pid is another). undefined when the process is gone or a zombie; rejects on another read error.
+// The start time distinguishes PID reuse. Missing or zombie processes give undefined.
 async function startTime(pid: number, proc = '/proc'): Promise<string | undefined> {
   try {
     const stat = await readFile(join(proc, String(pid), 'stat'), 'utf8');
@@ -90,26 +75,24 @@ async function startTime(pid: number, proc = '/proc'): Promise<string | undefine
   }
 }
 
-// Whether the process is alive (not a zombie); without /proc, by a signal 0.
 async function processAlive(pid: number): Promise<boolean> {
   try {
     const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
-  } catch { // the stat cannot be read: gone when /proc exists, else by a signal 0
+  } catch { // stat read failed. Use signal 0 only when /proc is unavailable
     if (existsSync('/proc/self')) {
       return false;
     }
     try {
       process.kill(pid, 0);
       return true;
-    } catch { // the signal 0 fails: the process is taken as gone
+    } catch { // signal 0 failed. Treat the process as gone
       return false;
     }
   }
 }
 
-// Whether a process of the group is alive: from proc when every file of it reads, else by a signal 0
-// to the group (a zombie counts as alive then), so a group is never taken as ended unchecked.
+// Fall back to signal 0 if /proc is inconclusive. This can count zombies as alive.
 async function groupAlive(pgid: number, proc?: string): Promise<boolean> {
   const members = await groupMembers(pgid, proc, true);
   if (members !== undefined) {
@@ -118,12 +101,12 @@ async function groupAlive(pgid: number, proc?: string): Promise<boolean> {
   try {
     process.kill(-pgid, 0);
     return true;
-  } catch { // the signal 0 fails: no process of the group is taken as left
+  } catch { // signal 0 failed. Treat the group as gone
     return false;
   }
 }
 
-// Sends a signal to a pid (a group as its negative id); process.kill by default.
+// A negative PID addresses a process group.
 export type SignalSender = (pid: number, signal: NodeJS.Signals) => void;
 
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
@@ -131,31 +114,23 @@ const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(do
 export interface TunnelOptions {
   script: string;
   stateDir: string;
-  // The admin endpoint (host:port) asked for /readyz before a start.
   address: string;
-  // The MCP token, read at each start: its lines show it as <token>.
   token(): Promise<string | undefined>;
-  // Where the lines go; default console.error.
   log?: (line: string) => void;
   graceMs?: number;
-  // How a group is signalled; default process.kill.
   kill?: SignalSender;
-  // Where tunnel.pid's group is looked up; default /proc.
   proc?: string;
   now?: () => number;
 }
 
-// sf serve's tunnel: start() at its start, restart() for the recovery, stop() at the end.
 export class TunnelChild {
   readonly #options: TunnelOptions;
   readonly #log: (line: string) => void;
   readonly #now: () => number;
   readonly #kill: SignalSender;
-  // The children whose exit sf serve asked for: not reported as a failure.
+  // Suppress failure logs for requested exits.
   readonly #ended = new WeakSet<ChildProcess>();
   #child: ChildProcess | undefined;
-  // own: sf serve started the tunnel and so may end and restart it; outside: it found one started
-  // outside sf serve and left it alone; undefined: neither (no start yet, or a failed one).
   #holds: 'own' | 'outside' | undefined;
   #stopping = false;
   #startedAt: number | undefined;
@@ -172,25 +147,21 @@ export class TunnelChild {
     return this.#holds === 'own' && !this.#stopping;
   }
 
-  // Whether sf serve left a tunnel started outside it alone and has started none of its own since.
   get leftAlone(): boolean {
     return this.#holds === 'outside' && !this.#stopping;
   }
 
-  // The process group of the running child; undefined without one.
   get group(): number | undefined {
     return this.#child?.exitCode === null && this.#child.signalCode === null ? this.#child.pid : undefined;
   }
 
-  // How long ago start() started the tunnel, while it may still be coming up; undefined after.
   #starting(): number | undefined {
     const since = this.#startedAt === undefined ? undefined : this.#now() - this.#startedAt;
     return since !== undefined && since < TUNNEL_START_GRACE_MS ? since : undefined;
   }
 
-  // The start: the leftover of tunnel.pid ended, then the child unless something answers on the
-  // admin endpoint. A leftover that does not end is a failed start: nothing starts beside it, and
-  // tunnel.pid keeps it for the next start. Resolves with what it did; never rejects.
+  // Clean up the recorded group before checking the admin endpoint.
+  // If the group cannot be checked or stopped, keep tunnel.pid and refuse to start.
   async start(): Promise<'started' | 'outside' | 'failed'> {
     if (!(await this.#endLeftover())) {
       return 'failed';
@@ -202,7 +173,7 @@ export class TunnelChild {
     }
     try {
       await this.#spawn();
-    } catch { // start never rejects: a spawn that fails is 'failed', and #spawn logs why
+    } catch { // spawn or PID file write failed, so report 'failed'
       return 'failed';
     }
     this.#holds = 'own';
@@ -210,11 +181,9 @@ export class TunnelChild {
     return 'started';
   }
 
-  // The recovery: the child's group ended and a new child started, unless a tunnel started outside
-  // sf serve answers by then (sf serve then leaves that one alone). A child of start() that still
-  // runs within TUNNEL_START_GRACE_MS is left to come up (one line); a dead one is restarted. A
-  // tunnel left alone stays so while it answers; then start() starts sf serve's own. Rejects when
-  // the start fails; the next attempt tries again.
+  // Give a live child from start() its grace period to answer.
+  // Skip spawning a child if an outside tunnel answers.
+  // A failed restart rejects and leaves recovery free to try again.
   restart(): Promise<void> {
     const work = this.#busy.then(async () => {
       if (!this.owned && !this.leftAlone) {
@@ -243,13 +212,10 @@ export class TunnelChild {
     return work;
   }
 
-  // The end: the child's group ended (SIGKILL after the grace period) and tunnel.pid removed; a
-  // group that does not end stays in tunnel.pid, so the next start ends it before anything starts.
+  // Keep tunnel.pid if the group survives so the next start can try again.
   async stop(): Promise<void> {
     this.#stopping = true;
     await this.#busy;
-    // tunnel.pid is sf serve's to remove only when it names sf serve's own child, now ended: after a
-    // start that refused (a group that cannot be checked or did not end) it stays untouched.
     const group = this.#child?.pid;
     if (group === undefined) {
       return;
@@ -261,7 +227,7 @@ export class TunnelChild {
     }
   }
 
-  // SIGTERM to the child's group, synchronously (at the process's exit).
+  // Use at process exit, when there is no time to wait for the group.
   stopNow(): void {
     const group = this.group;
     if (group !== undefined) {
@@ -273,10 +239,7 @@ export class TunnelChild {
     return fetchText(`http://${this.#options.address}/readyz`, REQUEST_TIMEOUT_MS).then(() => true, () => false);
   }
 
-  // A group named in tunnel.pid whose leader still has the recorded pid and start time and runs the
-  // tunnel script: a crashed sf serve's tunnel, ended. A reused pid is left alone. Whether nothing
-  // of the tunnel is left: false (tunnel.pid kept, one line) when the group did not end, or cannot
-  // be checked (tunnel.pid or the proc files fail to read).
+  // Refuse startup if the recorded group cannot be checked or stopped.
   async #endLeftover(): Promise<boolean> {
     const path = join(this.#options.stateDir, TUNNEL_PID_FILE);
     const uncheckable = (): boolean => {
@@ -289,7 +252,7 @@ export class TunnelChild {
     } catch (error) {
       return gone(error) ? true : uncheckable();
     }
-    // "<pid> <start time>": the group leader as the previous sf serve started it.
+    // tunnel.pid holds the group leader PID and its optional /proc start time.
     const [pidText, recorded] = text.trim().split(/\s+/);
     const pgid = Number(pidText);
     if (!Number.isInteger(pgid) || pgid <= 1) {
@@ -306,9 +269,7 @@ export class TunnelChild {
       return uncheckable();
     }
     const runsScript = members.some((args) => args.some((arg) => arg === this.#options.script || basename(arg) === SCRIPT_NAME));
-    // Ended only when the leader is still the one recorded (pid and start time) and runs the
-    // script; anything else under that id is left alone, with tunnel.pid, and the start goes on to
-    // ask /readyz.
+    // Require the recorded leader and a script match in its group before signaling it.
     if (recorded === undefined || start !== recorded || !runsScript) {
       if (start !== undefined || members.length > 0) {
         this.#log(`tunnel: tunnel.pid names process group ${pgid}, which is not the tunnel it recorded; left alone`);
@@ -324,10 +285,9 @@ export class TunnelChild {
     return true;
   }
 
-  // The child's group ended; false when something of it is still alive, and the child is kept so a
-  // later restart or stop tries again. Once the child itself has exited, a live process under its
-  // pid is another program's (the pid was reused after the whole group ended: a pid in use as a
-  // group id is never given out), and nothing is signalled.
+  // Keep a child whose group survives so a later stop can retry.
+  // After the child exits, a live process with its PID means the group ID was freed and reused.
+  // The kernel reserves the group ID as long as any member remains.
   async #endChild(): Promise<boolean> {
     const child = this.#child;
     if (child?.pid === undefined) {
@@ -341,15 +301,13 @@ export class TunnelChild {
     return ended;
   }
 
-  // Sends the signal to the group, ignoring a group gone meanwhile.
   #signalGroup(pgid: number, signal: NodeJS.Signals): void {
     try {
       this.#kill(-pgid, signal);
-    } catch { // the group is already gone: nothing left to signal
+    } catch { // the group can exit before signaling. #endGroup checks liveness separately
     }
   }
 
-  // SIGTERM to the group; SIGKILL after the grace period to what is still alive. Whether it ended.
   async #endGroup(pgid: number): Promise<boolean> {
     this.#signalGroup(pgid, 'SIGTERM');
     const deadline = Date.now() + (this.#options.graceMs ?? TUNNEL_STOP_GRACE_MS);
@@ -365,8 +323,6 @@ export class TunnelChild {
     return !(await groupAlive(pgid, this.#options.proc));
   }
 
-  // The child in its own process group, its group written to tunnel.pid. Rejects (after one line)
-  // when the script is missing or cannot start, or sf serve is stopping.
   async #spawn(): Promise<void> {
     const { script, stateDir } = this.#options;
     if (!existsSync(script)) {
@@ -374,7 +330,7 @@ export class TunnelChild {
       throw new Error(`${script} is missing`);
     }
     const token = await this.#options.token().catch(() => undefined);
-    // The stop may have begun during any wait since the caller's own check; none is left before the spawn.
+    // Check for shutdown after the last wait before spawning.
     if (this.#stopping) {
       this.#log('tunnel: not started: sf serve is stopping');
       throw new Error('sf serve is stopping');
@@ -391,17 +347,15 @@ export class TunnelChild {
     }
     this.#child = child;
     child.once('exit', (code, signal) => {
-      // An exit sf serve did not ask for: the health check sees it.
       if (!this.#ended.has(child)) {
         this.#log(`tunnel | exited (${code ?? signal}); the dashboard works without it (${TUNNEL_RUNBOOK}).`);
       }
     });
-    // The leader's pid and start time; without the start time no later start ends the group.
+    // A future start cannot claim this group without its start time.
     const start = await startTime(child.pid!, this.#options.proc).catch(() => undefined);
     await writeFileAtomic(join(stateDir, TUNNEL_PID_FILE), Buffer.from(`${child.pid}${start === undefined ? '' : ` ${start}`}\n`), 0o600);
   }
 
-  // The stream's lines on the log, prefixed and with the token shown as <token>.
   #forward(stream: NodeJS.ReadableStream, token: string | undefined): void {
     let rest = '';
     stream.setEncoding('utf8');

@@ -1,23 +1,5 @@
-// The findings a stop offers the user to settle in one batch, and the batch itself.
-// - stopFindings: on a stop whose findings the user settles (src/stops.ts: the five rows of a batch
-//   Fix, and review_churn, whose settlement is only recorded), the iteration's verdict items (the
-//   Claude review's and the gate's, without the items the ledger dropped) with the ledger's open,
-//   escalated and contested entries, each finding once: an item that names a known entry (reopens),
-//   else one that says the same as an entry (sameText), is that entry's; one that matches an entry
-//   settled otherwise (fixed, left, an accepted risk, a fix the user decided) is left out. Duplicates
-//   (offered entries and items alike) are one finding at the highest severity with every reviewer,
-//   but on the churn stop, settled one entry at a time, each entry sf settle takes stays its own. A
-//   finding's id is its entry's, else a hash of its path and problem as sameText reads them. stop_id
-//   names the stop (the job, its iteration, the code and the time it stopped); offer_id names what
-//   the page offers (the stop, the findings, the Accept's count, the earlier fixes, whether Accept
-//   applies and whether a Fix is saved), so a batch settles only the offer the user saw.
-// - acceptUnapplied: what an Accept over the stop goes without (sf accept's gate override), and
-//   over a ledger stop the ledger it writes; the stop card shows its count. overrideUnapplied reads
-//   and writes the ledger around it for sf accept.
-// - settleBatch: the batch in the runner, under the job's lock: the offer derived again and
-//   matched, the ticked findings the user's fixes (one Fix), the others accepted risks.
-// Pure but for overrideUnapplied, findingFacts and settleBatch, whose reads and writes go through
-// the job store and the Execution's turns they are given.
+// Project the findings a stop offers and apply a user's batch under the job lock.
+// The offer ID binds the batch to the stop, its findings and the Accept availability shown.
 import { createHash } from 'node:crypto';
 import { acceptFindings } from './accepted-findings.js';
 import { FactoryError } from './errors.js';
@@ -36,32 +18,25 @@ export interface StopFinding {
   path: string;
   problem: string;
   expected: string;
-  // An escalated entry's question (the Implementer's response).
+  // The Implementer's response when the entry is escalated.
   question: string | null;
-  // A disputed contest's dispute, as the ledger holds it.
   dispute: { reviewer: string; iteration: number; reason: string } | null;
-  // Ticked when the card opens: blockers and majors.
   initially_ticked: boolean;
 }
 
 export interface StopFindings {
   stop_id: string;
   offer_id: string;
-  // How many findings an Accept over the stop leaves unapplied (acceptUnapplied).
   accept_unapplied: number;
-  // A batch without a tick still has the user's earlier fixes to apply (escalated: Accept
-  // remaining and apply earlier fixes).
+  // True if earlier user fixes would remain pending after accepting every offered finding.
   earlier_fixes: boolean;
-  // A Fix is saved at the stop and not applied yet (src/fix-history.ts hasStagedFix: a batch whose
-  // runner ended between the Fix's file and its turn): any batch of the offer, ticked or not, applies
-  // it as saved (settleBatch), so the card offers that without a tick.
+  // A saved, unapplied Fix takes precedence over any selection, including an empty one.
+  // A runner can stop after saving the Fix but before applying it.
   saved_fix: boolean;
   findings: StopFinding[];
 }
 
-// What the projection reads besides the job: the ledger, the iteration's Claude review and gate,
-// why Accept is off ('' when it applies: the job's availability.accept) and whether a Fix is saved
-// and not applied (hasStagedFix).
+// An empty accept reason means Accept is available.
 export interface FindingFacts {
   ledger: readonly LedgerEntry[];
   review: ReviewRecord | undefined;
@@ -70,40 +45,31 @@ export interface FindingFacts {
   saved_fix: boolean;
 }
 
-// A batch: the offer the page showed, the findings ticked (fixed) and the note for them.
 export interface StopBatch {
   offer_id: string;
   selected_ids: string[];
   note?: string;
 }
 
-// The stops that show their findings: the batch Fix rows, and the churn stop (settled one entry at a time, recorded only).
 const SHOWN: readonly StopCode[] = [...fixCodes(), ...settleCodes({ resumes: false })];
 const FIX_CODES: readonly StopCode[] = fixCodes();
 const LEDGER_STOPS: readonly string[] = ['review_churn', 'review_disputed'] satisfies LedgerStop[];
 const OFFERED: readonly string[] = ['open', 'escalated', 'contested'];
-// The note of the findings a batch accepted.
 export const BATCH_ACCEPT_NOTE = 'Accepted by stop selection.';
-// The longest note of a batch, in characters.
 export const MAX_BATCH_NOTE = 2000;
 
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 24);
-// The id of a finding no ledger entry holds: its path and problem as sameText compares them.
+// Use the same spacing and case rules as sameText so duplicates share an ID.
 const textId = (item: { path: string; problem: string }): string => `F${digest([oneLine(item.path), oneLine(item.problem).toLowerCase()]).slice(0, 12)}`;
 
-// The canonical code of the job's stop when it shows its findings; undefined otherwise.
 function shownStop(job: Job, now: Date): StopCode | undefined {
   const code = job.state === 'needs_human' ? canonicalStop(job.error?.code, job.error?.message, now) : undefined;
   return code !== undefined && SHOWN.includes(code) ? code : undefined;
 }
 
-// The gate's part of an override: its items, or its error; none without a gate.
 const gateUnapplied = (gate: GateRecord | undefined): GateOverride['unapplied'] => (gate === undefined ? [] : 'verdict' in gate ? gate.items : gate.error);
 
-// What an Accept over the stop code goes without, as sf accept's gate override lists it: over a
-// ledger stop (review_churn, review_disputed) acceptFindings' unapplied with the ledger it writes;
-// at the Fix round limit the ledger's open entries; an escalation nothing; any other stop the gate's
-// items as written, or its error. count: how many (a gate's error is one).
+// A gate error counts as one unapplied finding. At the round limit, even open nits count.
 export function acceptUnapplied(input: { code: string; ledger: readonly LedgerEntry[]; gate: GateRecord | undefined; iteration: number; at: string }): { unapplied: GateOverride['unapplied']; ledger?: LedgerEntry[]; count: number } {
   const counted = (unapplied: GateOverride['unapplied'], ledger?: LedgerEntry[]) => ({ unapplied, ...(ledger === undefined ? {} : { ledger }), count: typeof unapplied === 'string' ? 1 : unapplied.length });
   const { code, ledger, gate, iteration, at } = input;
@@ -117,9 +83,7 @@ export function acceptUnapplied(input: { code: string; ledger: readonly LedgerEn
   return counted(code === 'escalated' ? [] : gateUnapplied(gate));
 }
 
-// What sf accept's gate override lists for the job's stop code (acceptUnapplied): the ledger read
-// only where the count needs it (the Fix round limit, a ledger stop), and over a ledger stop the
-// ledger with the findings the Accept settles as accepted risks written.
+// Persist accepted risks before returning the override for a ledger stop.
 export async function overrideUnapplied(jobs: Pick<JobStore, 'readLedger' | 'writeLedger'>, job: Job, gate: GateRecord | undefined, code: string, at: string): Promise<GateOverride['unapplied']> {
   const ledger = code === 'iteration_limit' || LEDGER_STOPS.includes(code) ? await jobs.readLedger(job.workspace, job.ticket) : [];
   const accepted = acceptUnapplied({ code, ledger, gate, iteration: job.iteration, at });
@@ -129,25 +93,20 @@ export async function overrideUnapplied(jobs: Pick<JobStore, 'readLedger' | 'wri
   return accepted.unapplied;
 }
 
-// The iteration's verdict items, the ledger's drops aside, with who raised each: Claude's, then the gate's.
 function verdictItems(review: ReviewRecord | undefined, gate: GateRecord | undefined): Array<{ item: ReviewItem; reviewer: string }> {
   const of = (record: ReviewRecord | GateRecord | undefined, reviewer: string) => (record !== undefined && 'verdict' in record ? withoutDropped(record).items.map((item) => ({ item, reviewer })) : []);
   return [...of(review, REVIEWER), ...of(gate, GATE_REVIEWER)];
 }
 
 const offeredEntry = (entry: LedgerEntry): boolean => OFFERED.includes(entry.status);
-// An entry sf settle takes (src/stops.ts settleEntries): the churn card's Accept risk and Must fix.
+// Match the entries sf settle takes, so each keeps its own controls on the churn card.
 const settledAlone = (entry: LedgerEntry): boolean => entry.status === 'escalated' || entry.status === 'contested';
 
-// The findings of the stop, each once, in ledger order and then in the verdicts' order. Offered
-// entries that say the same (sameText) are one finding, the first one's id; on the churn stop
-// (perEntry), whose card settles one entry at a time (settle_ids), each entry sf settle takes keeps
-// a finding of its own and the others that say the same join the first of those, under its id, so
-// every one keeps its Accept risk and Must fix. An item that names or says the same as an offered
-// entry is that entry's finding (an offered entry before a settled one).
+// Keep a separate finding for each churn entry that sf settle takes, even with identical text.
+// Other duplicates join the first such entry if present. A known reopens ID wins over text.
+// With text alone, prefer an offered entry over a settled one.
 function findingsOf(ledger: readonly LedgerEntry[], review: ReviewRecord | undefined, gate: GateRecord | undefined, perEntry: boolean): StopFinding[] {
   const found = new Map<string, StopFinding>();
-  // Each offered entry's finding id.
   const alias = new Map<string, string>();
   const add = (id: string, item: { severity: Severity; path: string; problem: string; expected: string }, reviewer: string, extra: Pick<StopFinding, 'question' | 'dispute'>): void => {
     const known = found.get(id);
@@ -177,7 +136,7 @@ function findingsOf(ledger: readonly LedgerEntry[], review: ReviewRecord | undef
     const entry = (named === '' ? undefined : ledger.find((candidate) => candidate.id === named))
       ?? ledger.find((candidate) => alias.has(candidate.id) && sameText(candidate, item)) ?? ledger.find((candidate) => sameText(candidate, item));
     if (entry !== undefined && !alias.has(entry.id)) {
-      // An entry settled otherwise: the user or the Implementer decided it.
+      // A match to a settled entry is not offered again.
       continue;
     }
     add(entry === undefined ? textId(item) : alias.get(entry.id)!, item, reviewer, { question: null, dispute: null });
@@ -185,14 +144,13 @@ function findingsOf(ledger: readonly LedgerEntry[], review: ReviewRecord | undef
   return [...found.values()].map((each) => ({ ...each, initially_ticked: each.severity !== 'nit' }));
 }
 
-// The stop's findings and offer; null unless the job waits at a stop that shows them.
+// Null means the job is not at a stop that offers findings.
 export function stopFindings(job: Job, facts: FindingFacts, now: Date): StopFindings | null {
   const code = shownStop(job, now);
   if (code === undefined) {
     return null;
   }
   const findings = findingsOf(facts.ledger, facts.review, facts.gate, code === 'review_churn');
-  // The time it stopped: the job's updated_at on entering needs_human (src/explain.ts stopId).
   const stopId = digest([job.created_at, job.iteration, code, job.updated_at]);
   const acceptCount = acceptUnapplied({ code, ledger: facts.ledger, gate: facts.gate, iteration: job.iteration, at: job.updated_at }).count;
   const settledAll = buildStopFix({ ledger: facts.ledger, findings, stop_id: stopId, offer_id: '', selected: new Set(), note: '', at: job.updated_at, iteration: job.iteration });
@@ -203,12 +161,8 @@ export function stopFindings(job: Job, facts: FindingFacts, now: Date): StopFind
   };
 }
 
-// The ledger after a batch: each offered finding's entry (one the ledger holds, else a new one after
-// its highest id, raised in the job's iteration by its first reviewer) without a dispute, settled at
-// at with the batch's stop and offer: a ticked one is the user's fix (user_fix, the note, asked in
-// this iteration's Fix), any other an accepted risk. The offered entries findingsOf made one
-// finding with it (sameText) are settled alike. Entries the offer does not hold keep their
-// settlement. items: the ticked ones' entries, in the offer's order, as the Fix lists them.
+// Settle duplicate ledger entries along with the finding that represents them.
+// Leave entries outside the offer untouched.
 export function buildStopFix(input: {
   ledger: readonly LedgerEntry[]; findings: readonly StopFinding[]; stop_id: string; offer_id: string; selected: ReadonlySet<string>; note: string; at: string; iteration: number;
 }): { ledger: LedgerEntry[]; items: FixItem[] } {
@@ -227,7 +181,6 @@ export function buildStopFix(input: {
       }) - 1;
       number += 1;
     }
-    // The finding's entry, then the offered entries findingsOf made one finding with it.
     const twins = ledger.flatMap((entry, position) => (position !== index && !ids.has(entry.id) && offeredEntry(entry) && sameText(entry, finding) ? [position] : []));
     const fixed = selected.has(finding.id);
     for (const each of [index, ...twins]) {
@@ -244,9 +197,6 @@ export function buildStopFix(input: {
   return { ledger, items };
 }
 
-// The batch's own checks, in sf serve and in the runner: needs_human at a stop whose findings the
-// user settles in one batch (invalid_state); an offer id, the ids as distinct strings and a note of
-// at most MAX_BATCH_NOTE characters without NUL (invalid_content).
 export function checkBatch(job: Job, batch: StopBatch, now: Date): void {
   const code = job.state === 'needs_human' ? canonicalStop(job.error?.code, job.error?.message, now) : undefined;
   if (code === undefined || !FIX_CODES.includes(code)) {
@@ -265,9 +215,6 @@ export function checkBatch(job: Job, batch: StopBatch, now: Date): void {
   }
 }
 
-// What settleBatch reads and changes, under the job's lock: the job's files, the job now and the
-// Execution's turns: a Fix saved and not applied goes on as saved (resumeFix: whether there was
-// one), the user's Fix from the stop (fix), an escalation's go-on (goOn).
 export interface BatchDeps {
   jobs: Pick<JobStore, 'readLedger' | 'writeLedger' | 'readReview' | 'readGate' | 'readLegacyFixIndex' | 'readFix' | 'appendEvent' | 'dir' | 'eventsPath'>;
   job(): Promise<Job>;
@@ -278,9 +225,6 @@ export interface BatchDeps {
   };
 }
 
-// The facts of the job's stop now: its ledger, its iteration's review and gate, why Accept is off
-// as the job's actions say (src/stops.ts jobActions), and whether a Fix is saved and not applied
-// (hasStagedFix, which reads only the legacy Fix index and the iteration's Fix).
 export async function findingFacts(jobs: BatchDeps['jobs'], job: Job, now: Date): Promise<FindingFacts> {
   const { workspace, ticket, iteration } = job;
   const ledger = await jobs.readLedger(workspace, ticket);
@@ -290,16 +234,8 @@ export async function findingFacts(jobs: BatchDeps['jobs'], job: Job, now: Date)
   return { ledger, review, gate, accept, saved_fix: await hasStagedFix(jobs as JobStore, job) };
 }
 
-// The batch in the runner, under the job's lock: the offer derived again from the job and its
-// facts now; refused when it is not the page's (invalid_state: the stop, its findings, the
-// Accept's count or availability changed), for an id it does not offer, and for no tick outside an
-// escalation (invalid_content). A Fix saved and not applied goes on as saved. Otherwise the ticked
-// findings become the user's fixes and the others accepted risks (buildStopFix), and the job goes
-// on: with a tick, one Fix of exactly them (the user's, so no limit refuses it, and the limits'
-// counts stay); without one, the ledger written, then the escalation's go-on (the earlier fixes,
-// or the review again). One Settle per batch, recorded from the written ledger once it is written
-// (in the Fix and the go-on: src/user-actions.ts recordBatchSettles), and here first, for a batch
-// whose runner ended before its Settle was recorded.
+// Hold the job lock. Recover missing Settle events from the written ledger before checking the
+// offer. A saved Fix uses its staged inputs.
 export async function settleBatch(deps: BatchDeps, batch: StopBatch, now: Date): Promise<{ state: JobState }> {
   const job = await deps.job();
   const { workspace, ticket } = job;
@@ -330,6 +266,7 @@ export async function settleBatch(deps: BatchDeps, batch: StopBatch, now: Date):
     await deps.jobs.writeLedger(workspace, ticket, built.ledger);
     return { state: await deps.turns.goOn(job, built.ledger) };
   }
+  // A user-selected Fix bypasses the stalled-round check and leaves its counters alone.
   const ids = built.items.map((item) => item.id).join(', ');
   const content = fixContent(`The user settled the stop (${job.error?.code}): ${ids} to fix.`, built.items, 'the user');
   await deps.turns.fix(job, content, { ledger: built.ledger, fromStop: true, byUser: true }, { by: { command: 'settle', actor: 'user' } });

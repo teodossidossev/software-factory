@@ -1,22 +1,5 @@
-// The Stats page: the factory's numbers over 7, 30 or 90 local days, computed from the
-// state directory and only read from it, but for the saved event sums of archived jobs
-// (src/stats-event-cache.ts). What each review stage found and what of it was fixed,
-// how often the Codex gate caught what the Claude review passed (and the other way round), the
-// cost and the tokens per day, workspace and role, the jobs running and waiting now, the Claude
-// review experiment's two arms, the fresh and the resumed fix session, the jobs with and without
-// the recurring findings checklist (the arm tables: src/stats-arms.ts), the simplification's
-// offers taken, and the warnings when a job, a stage or a day is far from the usual. The payload
-// holds numbers, times, workspace names, tickets, job directory names, states, Task titles and
-// the warnings' own sentences; never a review's text, a prompt, a message or a setting.
-//
-// Every cost and token count is on the local day of its own record. What a job cost is the list of
-// src/job-cost.ts, the number the board and sf status show: an entry whose end is not known is on no
-// day and counts for its job alone, and a file only that list reads and cannot read makes the job's
-// cost incomplete instead of counting in the notes. Job directories are read once
-// and kept until a file of theirs changes (a signature of their stats); an event log is read on
-// from where the last read ended (an archived job's from byte zero, and only when its saved sums
-// do not match it); a payload is kept for STATS_CACHE_MS. An unreadable file never
-// stops a computation: it counts once in notes.unreadable and adds nothing.
+// Stats aggregates costs, reviews and job activity from factory state.
+// The payload may include Task titles but must exclude review text, prompts, messages and settings.
 import { type FileHandle, open, readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DIGEST_ID, DigestStore } from './digest-run.js';
@@ -35,39 +18,29 @@ import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
 import { parseFrontMatter } from './task-file.js';
 
-// The periods the page offers, in local days ending today.
+// Periods are in local days ending today.
 export const STATS_DAYS = [7, 30, 90] as const;
 export type StatsDays = (typeof STATS_DAYS)[number];
-// The most job directories one computation reads: the newest by created_at.
 export const STATS_MAX_JOBS = 1000;
-// An event log larger than this is not read: its job's tokens and time to ready are unknown.
 export const STATS_MAX_EVENTS_BYTES = 256 * 1024 * 1024;
-// How long a finished payload is served again.
 export const STATS_CACHE_MS = 10_000;
-// The warnings of a job: its reference is the last REFERENCE_JOBS finished jobs of its
-// workspace, and there is no warning with fewer than MIN_REFERENCE_JOBS of them.
+// Compare jobs with recent finished jobs in the same workspace.
 export const REFERENCE_JOBS = 30;
 export const MIN_REFERENCE_JOBS = 5;
-// A job is unusual on a measure above JOB_FACTOR times its reference's median, and on its cost
-// or iterations only from these floors.
 export const JOB_FACTOR = 3;
 const JOB_MIN_COST_USD = 5;
 const JOB_MIN_ITERATIONS = 5;
-// The job and review-churn warnings concern only the jobs last updated on the WARN_RECENT_DAYS
-// local days ending today, whatever the period.
+// Job and churn warnings use their own local-day window.
 export const WARN_RECENT_DAYS = 7;
-// A stage whose FAILING_RUNS newest runs all failed is a warning.
 export const FAILING_RUNS = 3;
 
-// The roles whose cost or tokens are counted, in the order of the page's rows.
 export const ROLES = ['implementer', 'claude_review', 'simplify', 'last_review', 'codex_gate', 'task_check', 'digest', 'explanation'] as const;
 export type Role = (typeof ROLES)[number];
-// The roles with a cost in USD (the Codex gate has tokens only).
 export type CostRole = Exclude<Role, 'codex_gate'>;
 const COST_ROLES: readonly CostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation'];
 
 export type Findings = Record<Severity, number>;
-// The tokens of a Claude session: input with the cache reads and writes, and output.
+// Claude input includes cache reads and writes.
 export interface ClaudeTokens {
   input: number;
   output: number;
@@ -75,7 +48,7 @@ export interface ClaudeTokens {
 
 export interface StatsQuery {
   days: StatsDays;
-  // One workspace, or null for every workspace.
+  // Null selects all workspaces.
   workspace: string | null;
 }
 
@@ -89,11 +62,11 @@ export interface DayRow {
 
 export interface RoleRow {
   role: Role;
-  // null for the Codex gate.
+  // Null for the gate.
   cost_usd: number | null;
-  // false when a record of the period had no cost.
+  // False if the cost omits unknown amounts.
   complete: boolean;
-  // null when the role records none.
+  // Null if role never logs tokens.
   tokens: ClaudeTokens | GateTokens | null;
   runs: number;
 }
@@ -102,7 +75,7 @@ export interface WorkspaceRow {
   workspace: string;
   cost: Record<Exclude<CostRole, 'digest'>, number>;
   total_usd: number;
-  // input + output.
+  // Codex input plus output. Input includes cached input.
   codex_tokens: number;
   jobs_started: number;
   median_time_to_ready_s: number | null;
@@ -115,34 +88,27 @@ export interface StageRow {
   runs: number;
   failed: number;
   findings: Findings;
-  // null for the plan check.
   outcomes: Outcomes | null;
-  // The plan check only: the checks with a blocker or major after which the Task was revised; null otherwise.
+  // Count successful plan checks ending in the period with blockers or majors if a check for the
+  // same ticket starts later with a different hash. That later check can be outside the period.
   revised: number | null;
-  // outcomes.fixed, or revised for the plan check.
+  // Plan checks use inferred revisions.
   fixed: number;
-  // The plan check only: the distinct tickets with a check record in the period; null otherwise.
   tickets: number | null;
   cost_usd: number | null;
   tokens: ClaudeTokens | GateTokens | null;
 }
 
-// The plan check by how its Claude check ran: full or follow_up; a record without mode counts as
-// full.
 export interface TaskCheckModeRow {
   mode: CheckMode;
-  // The checks of the mode that ended in the period, as the plan check's StageRow counts them: ok
-  // ones (runs) and failed ones; the sum of the known costs of both, false when one is unknown;
-  // cost_usd / runs, null with no run.
+  // USD per run includes failed attempts in the cost and divides by successful runs.
   runs: number;
   failed: number;
   cost_usd: number;
   cost_complete: boolean;
   usd_per_run: number | null;
-  // The quality signal: the tickets started in the period (each once, by its latest job started
-  // in it) whose last check that ended before that job's start, failed or not, ran in this mode
-  // (full for a ticket with no such check), and those of them whose job needed more than 2
-  // iterations; over_two / started, null with none.
+  // Use each ticket's latest job start in the period and the last check to end strictly before it.
+  // Failed checks count. Without a check, the ticket counts as full.
   started: number;
   over_two: number;
   over_two_share: number | null;
@@ -163,7 +129,6 @@ export interface SecondOpinion {
   caught: number;
   findings: number;
   fixed: number;
-  // The caught iterations, newest first, at most MAX_CASES.
   cases: SecondOpinionCase[];
 }
 
@@ -182,18 +147,14 @@ export interface JobRow {
   claude: Findings;
   codex: Findings;
   time_to_ready_s: number | null;
-  // The plan checks of its workspace and ticket, all-time: every record, failed ones
-  // included; the sum of their known costs; false when a cost is unknown.
+  // Plan check counts and costs cover all stored records for the ticket.
   plan_checks: number;
   plan_check_usd: number;
   plan_check_usd_complete: boolean;
-  // From job.json: whether the Claude review ran on the job; null for a job.json written before
-  // that field.
+  // Null means job.json has no claude_review setting.
   claude_review: boolean | null;
 }
 
-// The simplification pass in the period: the records with a suggestion, and the user's
-// choices.
 export interface SimplifyCounts {
   offered: number;
   taken: number;
@@ -210,17 +171,14 @@ export type WarningTarget =
 export interface StatsWarning {
   kind: WarningKind;
   text: string;
-  // The ISO time it concerns.
   at: string;
   target: WarningTarget | null;
 }
 
 export interface StatsNotes {
-  // The job directories left out beyond maxJobs.
   truncated: number;
   unreadable: number;
   events_skipped: number;
-  // A workspace is chosen: the digests (which have none) are not counted.
   digest_excluded: boolean;
 }
 
@@ -228,7 +186,7 @@ export interface StatsPayload {
   generated_at: string;
   days: StatsDays;
   workspace: string | null;
-  // Local days, inclusive.
+  // Both endpoints are inclusive local dates.
   period: { from: string; to: string };
   workspaces: string[];
   now: { running: number; waiting_for_you: number; paused: number; queued: number | null };
@@ -244,14 +202,10 @@ export interface StatsPayload {
   roles: RoleRow[];
   by_workspace: WorkspaceRow[];
   stages: StageRow[];
-  // Full, then follow_up.
   task_check_modes: TaskCheckModeRow[];
   second_opinion: { codex_after_claude: SecondOpinion; claude_after_codex: SecondOpinion };
-  // On, then off; a job without claude_review is in neither.
   arms: ArmRow[];
-  // Fresh, then resume; a job without fix_session is in neither.
   arms_fix_session: FixSessionArmRow[];
-  // With, then without; a job without findings_checklist is in neither.
   arms_findings_checklist: FindingsChecklistArmRow[];
   simplify: SimplifyCounts;
   jobs: JobRow[];
@@ -264,27 +218,20 @@ export interface StatsOptions {
   maxJobs?: number;
 }
 
-// The most cases per second-opinion card and rows in the jobs list.
 const MAX_CASES = 50;
 const MAX_JOB_ROWS = 200;
-// The days before the period the cost-spike rule looks at.
 const SPIKE_DAYS = 30;
 const WAITING_STATES = statesWith('waiting');
 const READY_STATES: readonly string[] = statesWith('ready');
 const CHURN_CODES: readonly string[] = codesWith('ledger');
-// Only the event lines with one of these are parsed.
 const EVENT_MARKS = ['"type":"result"', '"type":"review"', '"type":"review_failed"', '"type":"simplify_chosen"', '"state":{'];
 const CHECK_FILE = /^[0-9a-f]{16}\.json$/;
 const READ_CHUNK = 1024 * 1024;
 
-// ---------- Small helpers ----------
-
 const pad = (value: number): string => String(value).padStart(2, '0');
 const dateOf = (date: Date): string => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-// The local day of a stored time, or undefined.
 const dayOf = (ts: unknown): string | undefined => localTime(ts)?.slice(0, 10);
 
-// The count local days ending today, oldest first.
 function localDays(now: Date, count: number): string[] {
   const days: string[] = [];
   for (let back = count - 1; back >= 0; back -= 1) {
@@ -293,7 +240,6 @@ function localDays(now: Date, count: number): string[] {
   return days;
 }
 
-// The ISO time of a local day's midnight.
 function midnight(day: string): string {
   const [year, month, date] = day.split('-').map(Number) as [number, number, number];
   return new Date(year, month - 1, date).toISOString();
@@ -308,7 +254,6 @@ const noClaudeTokens = (): ClaudeTokens => ({ input: 0, output: 0 });
 const isTerminal = (state: JobState): boolean => TERMINAL_STATES.includes(state);
 const sumCosts = (cost: Record<string, number>): number => Object.values(cost).reduce((total, value) => total + value, 0);
 
-// The texts' formats: $ and two decimals; 1.2M, 340k or the plain number; a median count.
 export const money = (value: number): string => `$${value.toFixed(2)}`;
 export function tokenText(value: number): string {
   if (value >= 999_500) {
@@ -317,24 +262,18 @@ export function tokenText(value: number): string {
   return value >= 1000 ? `${Math.round(value / 1000)}k` : String(Math.round(value));
 }
 const countText = (value: number): string => (Number.isInteger(value) ? String(value) : value.toFixed(1));
-// "on YYYY-MM-DD at HH:MM" of a stored time.
 const onAt = (ts: string): string => {
   const local = localTime(ts) ?? ts;
   return `on ${local.slice(0, 10)} at ${local.slice(11, 16)}`;
 };
 
-// ---------- What one job directory holds (everything but its events) ----------
-
 interface ItemSummary {
   severity: Severity;
   outcome: Outcome;
-  // The ledger entry the item counts under, or null.
   entry: string | null;
-  // caused_by set: the item came from a fix.
   caused: boolean;
 }
 
-// A verdict record (review.json or gate.json): its time, whether its verdict is fix, and its items.
 interface VerdictSummary {
   at: string;
   fix: boolean;
@@ -344,26 +283,21 @@ interface VerdictSummary {
 interface JobSummary {
   signature: string;
   title: string | null;
-  // The cost of each fix round (every iteration after the first); null when its meta.json is
-  // missing, unreadable or malformed, or has no ended_at or no valid cost_usd.
+  // Each iteration after the first counts. Null means its cost is unknown.
   fixRounds: Array<number | null>;
-  // Every gate.json, a verdict or a failed run.
   gateRuns: Array<{ at: string; tokens: GateTokens }>;
   reviews: Map<number, VerdictSummary>;
   gates: Map<number, VerdictSummary>;
-  // Every simplify.json: failed, or how many suggestions it offered.
   simplifies: Array<{ at: string; failed: boolean; suggestions: number }>;
-  // Every last-review.json: failed or not.
   lastReviews: Array<{ at: string; failed: boolean }>;
   explanation: { at: string; failed: boolean } | null;
-  // The ledger entry reopened most (at least twice), or null.
   churn: { id: string; reopened: number } | null;
   unreadable: number;
 }
 
 interface EventsCache {
   size: number;
-  // The end of the last complete line read.
+  // Byte offset after the last complete line.
   offset: number;
   sums: EventSums;
 }
@@ -373,7 +307,6 @@ interface CheckRow {
   ticket: string;
   sha256: string;
   status: 'checked' | 'failed';
-  // full for a record without mode or with one not known.
   mode: CheckMode;
   findings: Findings;
   cost: number | null;
@@ -383,16 +316,13 @@ interface CheckRow {
 
 type ReadableDir = JobDir & { job: Job };
 
-// One job directory read for the computation.
 interface JobData {
   dir: ReadableDir;
   job: Job;
   key: string;
   summary: JobSummary;
-  // What its ended Claude sessions have cost, asked for at each computation: the summary's signature
-  // does not see a new result of the Implementer.
+  // Fetch costs separately because the summary signature can miss new Implementer results.
   costs: readonly CostEntry[];
-  // null when the events were not read (outside the window, too large, unreadable).
   events: EventSums | null;
 }
 
@@ -402,7 +332,6 @@ const copySums = (sums: EventSums): EventSums => ({
 });
 const tokenKey = (role: string, day: string): string => `${role}\n${day}`;
 
-// The tokens of an SDK result message, or undefined when it is not one.
 function resultTokens(message: unknown): ClaudeTokens | undefined {
   if (!isObject(message) || message.type !== 'result') {
     return undefined;
@@ -414,8 +343,7 @@ function resultTokens(message: unknown): ClaudeTokens | undefined {
   };
 }
 
-// Reads a log from offset (the end of a complete line) to size into a copy of sums, line by
-// complete line: the end of the last complete line and how far it read.
+// Copy cached sums so a failed scan cannot change them. Leave partial lines for the next scan.
 async function readOn(handle: FileHandle, size: number, from: number, kept: EventSums): Promise<{ offset: number; sums: EventSums; read: number }> {
   const sums = copySums(kept);
   let offset = from;
@@ -440,8 +368,7 @@ async function readOn(handle: FileHandle, size: number, from: number, kept: Even
   return { offset, sums, read: position };
 }
 
-// One line of events.jsonl into the sums; a line of another kind or shape adds nothing. A change
-// of what it adds raises EVENT_SUMS_VERSION (src/stats-event-cache.ts).
+// Bump EVENT_SUMS_VERSION in stats-event-cache.ts when this reduction changes.
 function addLine(sums: EventSums, line: string): void {
   if (!EVENT_MARKS.some((mark) => line.includes(mark))) {
     return;
@@ -449,7 +376,7 @@ function addLine(sums: EventSums, line: string): void {
   let record: unknown;
   try {
     record = JSON.parse(line);
-  } catch { // not a JSON line: adds nothing
+  } catch { // Invalid JSON. Skip the line.
     return;
   }
   if (!isObject(record) || typeof record.ts !== 'string' || typeof record.iteration !== 'number') {
@@ -518,7 +445,6 @@ const addFindings = (to: Findings, from: Findings): void => {
   to.nit += from.nit;
 };
 
-// A verdict record's items with their outcomes, or undefined when it is not a usable verdict.
 function verdictOf(record: unknown, iteration: number, reviewer: string, ledger: readonly LedgerEntry[] | undefined): VerdictSummary | undefined {
   if (!isObject(record) || !('verdict' in record) || !Array.isArray(record.items) || typeof record.ended_at !== 'string') {
     return undefined;
@@ -526,20 +452,16 @@ function verdictOf(record: unknown, iteration: number, reviewer: string, ledger:
   const items = (record.items as ReviewItem[]).filter(isObject).map((item): ItemSummary => {
     const entry = ledger === undefined ? undefined : entryOf(ledger, iteration, item, reviewer);
     const severity: Severity = item.severity ?? 'major';
-    // An unreadable ledger leaves every item open, as sf metrics does.
+    // A failed ledger read counts every item as open. A missing ledger preserves nits as nits.
     const outcome = ledger === undefined ? 'open' : outcomeOf(entry?.severity ?? severity, entry?.status);
     return { severity, outcome, entry: entry?.id ?? null, caused: typeof item.caused_by === 'string' && item.caused_by !== '' };
   });
   return { at: record.ended_at, fix: record.verdict === 'fix', items };
 }
 
-// The number of a ledger id (R12: 12), to order ids.
 const ledgerNumber = (id: string): number => Number(id.slice(1));
 
-// ---------- The computation ----------
-
 export class Stats {
-  // The full reads of a job directory's files (tests).
   jobReads = 0;
   readonly #stateDir: string;
   readonly #jobs: JobStore;
@@ -550,7 +472,7 @@ export class Stats {
   readonly #events = new Map<string, EventsCache>();
   readonly #checks = new Map<string, { signature: string; record: CheckRow | null }>();
   readonly #payloads = new Map<string, { at: number | null; payload: Promise<StatsPayload> }>();
-  // One computation at a time: the caches are never read and changed by two at once.
+  // Serialize computations because they mutate shared caches.
   #chain: Promise<unknown> = Promise.resolve();
 
   constructor(stateDir: string, jobs: JobStore, options: StatsOptions = {}) {
@@ -561,8 +483,6 @@ export class Stats {
     this.#digests = new DigestStore(stateDir);
   }
 
-  // The payload of the query: a finished one of the last STATS_CACHE_MS, the one being computed,
-  // or a new one.
   compute(query: StatsQuery): Promise<StatsPayload> {
     const key = `${query.days}\n${query.workspace ?? ''}`;
     const kept = this.#payloads.get(key);
@@ -588,7 +508,6 @@ export class Stats {
     return entry.payload;
   }
 
-  // The signature of a job directory's stats: mtimeMs:size of its files, mtimeMs of its iterations.
   async #signature(dir: ReadableDir): Promise<string> {
     const base = this.#jobs.dir(dir.workspace, dir.name);
     const file = async (path: string): Promise<string> => {
@@ -615,7 +534,6 @@ export class Stats {
     return parts.join('|');
   }
 
-  // The job directory's summary: kept while its signature holds, else read again.
   async #summary(dir: ReadableDir, key: string): Promise<JobSummary> {
     const signature = await this.#signature(dir);
     const kept = this.#summaries.get(key);
@@ -635,7 +553,7 @@ export class Stats {
     const attempt = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
       try {
         return await read();
-      } catch { // counted in the job's unreadable
+      } catch { // Read failed. Count the file as unreadable.
         unreadable += 1;
         return undefined;
       }
@@ -691,7 +609,7 @@ export class Stats {
       }
     }
     const explanation = await readExplanation(jobs, workspace, name);
-    // readExplanation reads an invalid file as none: one that exists counts as unreadable.
+    // An existing explanation that cannot be read counts as unreadable.
     if (explanation === undefined && await stat(explanationPath(jobs, workspace, name)).then(() => true, () => false)) {
       unreadable += 1;
     }
@@ -710,9 +628,8 @@ export class Stats {
     return summary;
   }
 
-  // The sums of a job's events.jsonl, read on from the last complete line (an archived job's from
-  // its saved sums or byte zero, never kept in #events); 'skipped' when it is too large, null when
-  // it cannot be read.
+  // Only unarchived jobs use the offset cache. Missing logs count as empty.
+  // Oversized logs return 'skipped'. Unreadable logs return null.
   async #eventSums(dir: ReadableDir, key: string): Promise<EventSums | 'skipped' | null> {
     const path = this.#jobs.eventsPath(dir.workspace, dir.name);
     let handle: FileHandle;
@@ -743,14 +660,13 @@ export class Stats {
       const { offset, sums } = await readOn(handle, size, kept.offset, kept.sums);
       this.#events.set(key, { size, offset, sums });
       return sums;
-    } catch { // a read error: null, as the file cannot be read
+    } catch { // Stat or scan failed. Count the log as unreadable.
       return null;
     } finally {
       await handle.close();
     }
   }
 
-  // Every Task check record under checks/<ws>/<ticket>/, kept by path while mtimeMs:size holds.
   async #checkRecords(): Promise<{ records: CheckRow[]; unreadable: number }> {
     const root = join(this.#stateDir, 'checks');
     const dirs = async (path: string): Promise<string[]> => {
@@ -803,9 +719,8 @@ export class Stats {
     return { records, unreadable };
   }
 
-  // The digests' summaries, and how many stored records could not be read: DigestStore.list()
-  // leaves out a record it cannot read, so each id named by a file of digest/ and missing from the
-  // list (or listed without an end) counts once; a failed list counts once.
+  // DigestStore.list omits unreadable records. Compare it with the files to count gaps.
+  // A stored digest without an end time also counts as unreadable.
   async #digestRecords(): Promise<{ records: Array<{ id: string; cost_usd: number | null; error: string | null; ended_at: string }>; unreadable: number }> {
     let listed;
     try {
@@ -842,7 +757,6 @@ export class Stats {
     const chosen = (name: string): boolean => workspace === null || name === workspace;
     const notes: StatsNotes = { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: workspace !== null };
 
-    // The job directories of the workspace filter, the newest maxJobs.
     const dirs = await this.#jobs.listAll();
     const present = new Set(dirs.map((dir) => `${dir.workspace}/${dir.name}`));
     for (const cache of [this.#summaries, this.#events]) {
@@ -884,6 +798,7 @@ export class Stats {
           events = sums;
         }
       }
+      // Files read only for cost can leave the total incomplete without adding to notes.unreadable.
       const costs = await keptJobCosts(this.#jobs, dir.workspace, dir.name, dir.job);
       read.push({ dir, job: dir.job, key, summary, costs, events });
     }
@@ -898,7 +813,6 @@ export class Stats {
       notes.unreadable += listed.unreadable;
     }
 
-    // The sums: cost and tokens by day, role and workspace.
     const rows = new Map<string, DayRow>(periodDays.map((day) => [day, {
       day, cost: { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0 }, codex_tokens: noGateTokens(), started: 0, finished: 0,
     }]));
@@ -911,7 +825,6 @@ export class Stats {
       workspace: name, cost: { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, explanation: 0 }, total_usd: 0, codex_tokens: 0, jobs_started: 0,
       median_time_to_ready_s: null, ready: [],
     }]));
-    // The cost of every day of the window (the cost-spike rule) and of each job on each day of the period.
     const windowCost = new Map<string, number>(windowDays.map((day) => [day, 0]));
     const jobDayCost = new Map<string, Map<JobData, number>>();
 
@@ -964,7 +877,6 @@ export class Stats {
     const readyTimes: number[] = [];
     const pushedIterations: number[] = [];
     const jobRows: Array<JobRow & { data: JobData }> = [];
-    // The plan checks of each ticket, all-time.
     const planChecks = new Map<string, { plan_checks: number; plan_check_usd: number; plan_check_usd_complete: boolean }>();
     for (const record of checks.records) {
       const key = `${record.workspace}/${record.ticket}`;
@@ -978,7 +890,7 @@ export class Stats {
     for (const data of read) {
       const { job, summary, costs, events, dir } = data;
       for (const cost of costs) {
-        // Without a time it counts for its job alone: its day, and so the period, is not known.
+        // A cost without an end time belongs to the job total only.
         if (cost.at !== null) {
           addCost(cost.role, cost.at, cost.usd, dir.workspace, data);
         }
@@ -1007,7 +919,6 @@ export class Stats {
           target.output += tokens.output;
         }
       }
-      // Load: started, finished, time to ready.
       const wsRow = byWorkspace.get(dir.workspace);
       const startedRow = rows.get(dayOf(job.created_at) ?? '');
       if (startedRow !== undefined) {
@@ -1017,8 +928,7 @@ export class Stats {
           wsRow.jobs_started += 1;
         }
       }
-      // A job's terminal finish is its first push when it was pushed (the automatic landing's recovery takes a pushed job
-      // back to work and pushes it again: the first finish stays), else its terminal state's last change.
+      // Use the first push when available so recovery cannot move the reported finish.
       const firstPush = events?.pushed ?? null;
       const finishedState = firstPush !== null ? 'pushed' : job.state;
       const finishedRow = firstPush !== null || isTerminal(job.state) ? rows.get(dayOf(firstPush ?? job.updated_at) ?? '') : undefined;
@@ -1037,7 +947,7 @@ export class Stats {
         wsRow?.ready.push(timeToReady);
       }
 
-      // Review stages: verdicts in the period, outcomes once per ledger entry, failures from the events.
+      // Count each ledger outcome once per entry and stage.
       for (const [stage, records, reviewer] of [[stages.claude_review, summary.reviews, REVIEWER], [stages.codex_gate, summary.gates, GATE_REVIEWER]] as const) {
         const byEntry = new Map<string, Outcome>();
         for (const record of records.values()) {
@@ -1060,7 +970,6 @@ export class Stats {
         stage.failed += (events?.runs ?? []).filter((run) => run.failed && run.reviewer === reviewer && inPeriod(run.ts)).length;
       }
 
-      // Second opinion: the gate after a clean Claude review, Claude after a clean gate.
       for (const [number, gate] of summary.gates) {
         const review = summary.reviews.get(number);
         if (inPeriod(gate.at) && review !== undefined && !review.items.some(blocks)) {
@@ -1077,6 +986,7 @@ export class Stats {
         const next = summary.reviews.get(number + 1);
         if (!gate.items.some(blocks) && next !== undefined && inPeriod(next.at)) {
           claudeAfterCodex.iterations += 1;
+          // A finding introduced by a later fix cannot count as a miss by the previous gate.
           const found = next.items.filter((item) => blocks(item) && !item.caused);
           if (found.length > 0) {
             const fixed = found.filter((item) => item.outcome === 'fixed').length;
@@ -1088,7 +998,6 @@ export class Stats {
         }
       }
 
-      // The simplification: the passes that offered a suggestion, and the user's choices.
       simplify.offered += summary.simplifies.filter((run) => run.suggestions > 0 && inPeriod(run.at)).length;
       for (const chosen of events?.chosen ?? []) {
         if (inPeriod(chosen.ts)) {
@@ -1096,7 +1005,6 @@ export class Stats {
         }
       }
 
-      // Per job: in the period when created or changed in it, or not finished.
       if (inPeriod(job.created_at) || inPeriod(job.updated_at) || !isTerminal(job.state)) {
         const claude = noFindings();
         const codex = noFindings();
@@ -1117,7 +1025,6 @@ export class Stats {
       }
     }
 
-    // The plan check: its cost, runs, findings, revisions and tickets.
     const checkedTickets = new Set<string>();
     const modes = new Map<CheckMode, TaskCheckModeRow>((['full', 'follow_up'] as const).map((mode) => [mode, {
       mode, runs: 0, failed: 0, cost_usd: 0, cost_complete: true, usd_per_run: null, started: 0, over_two: 0, over_two_share: null,
@@ -1145,9 +1052,6 @@ export class Stats {
         stages.task_check.revised! += 1;
       }
     }
-    // The quality signal: each ticket started in the period once, by its latest job started in it,
-    // under the mode of the ticket's last check (failed ones included) that ended before that
-    // job's start; full without one.
     const startedJobs = new Map<string, Job>();
     for (const { job, dir } of read) {
       const key = `${dir.workspace}/${job.ticket}`;
@@ -1196,7 +1100,6 @@ export class Stats {
       ...spikeWarnings(periodDays, rows, windowCost, jobDayCost),
     ].sort((a, b) => b.at.localeCompare(a.at) || warningTicket(a).localeCompare(warningTicket(b)));
 
-    // Now: the current job directories and the run queue.
     const current = dirs.filter((dir): dir is ReadableDir => !dir.archived && dir.job !== undefined && chosen(dir.workspace)).map((dir) => dir.job.state);
     let queued: number | null;
     try {
@@ -1237,7 +1140,6 @@ export class Stats {
   }
 }
 
-// A check record as the stats use it, or null when it cannot be read or has not the shape.
 async function readCheck(path: string, workspace: string, ticket: string): Promise<CheckRow | null> {
   let record: unknown;
   try {
@@ -1263,13 +1165,10 @@ async function readCheck(path: string, workspace: string, ticket: string): Promi
   };
 }
 
-// The ticket a warning names, '' for a day or a digest.
 const warningTicket = (warning: StatsWarning): string => (warning.target !== null && warning.target.kind !== 'digest' ? warning.target.ticket : '');
 const jobTarget = (data: JobData): WarningTarget => ({ kind: 'job', workspace: data.dir.workspace, ticket: data.job.ticket, archived: data.dir.archived });
 
-// The warnings of a job far above the usual (one per job, its unusual measures in one text) and
-// of review churn, both only for jobs last updated on a recent day: the stop form also takes its
-// stop line from those days.
+// A churn stop must also fall in the recent window.
 function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { data: JobData }>, recent: (ts: unknown) => boolean): StatsWarning[] {
   const warnings: StatsWarning[] = [];
   const finished = read.filter((data) => isTerminal(data.job.state)).sort((a, b) => b.job.updated_at.localeCompare(a.job.updated_at));
@@ -1287,7 +1186,6 @@ function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { da
       const measures: string[] = [];
       const usualCost = median(reference.map(costOfJob))!;
       if (row.cost_usd > JOB_FACTOR * usualCost && row.cost_usd >= JOB_MIN_COST_USD) {
-        // A part of the cost not known: the sum is a lower bound, in the job page's words (costWords).
         measures.push(`cost ${row.cost_complete ? '' : 'at least '}${money(row.cost_usd)} (usual ${money(usualCost)})`);
       }
       const usualTokens = median(reference.map((other) => other.job.gate_tokens))!;
@@ -1317,7 +1215,7 @@ function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { da
   return warnings;
 }
 
-// The warnings of a stage whose FAILING_RUNS newest runs all failed.
+// Only the latest failure in the streak must fall in the query period.
 function stageWarnings(
   read: readonly JobData[], checks: readonly CheckRow[], digests: ReadonlyArray<{ id: string; error: string | null; ended_at: string }>, inPeriod: (ts: unknown) => boolean,
 ): StatsWarning[] {
@@ -1345,7 +1243,7 @@ function stageWarnings(
   return warnings;
 }
 
-// The warnings of a day whose cost is far above the usual.
+// Use only days with recorded spend for the baseline.
 function spikeWarnings(periodDays: readonly string[], rows: ReadonlyMap<string, DayRow>, windowCost: ReadonlyMap<string, number>, jobDayCost: ReadonlyMap<string, ReadonlyMap<JobData, number>>): StatsWarning[] {
   const window = [...windowCost.keys()];
   const warnings: StatsWarning[] = [];

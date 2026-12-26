@@ -1,11 +1,6 @@
-// ticket-page.js, the dashboard's script right after home.js (DASHBOARD_SCRIPTS in
-// src/dashboard.ts), built from web/ticket-page.ts into dist/web/: the Markdown preview and the
-// planned ticket page; the images of a ticket are ticket-images.js's. A classic script, loaded in
-// order with defer, sharing the page's globals with the others. This file has no import or export on
-// purpose: the compiler keeps it a script, so its top-level names stay the page's globals.
+// ticket-page.js, planned ticket page and its Markdown preview.
 'use strict';
 
-// A link of the page that opens in a new tab, without the opener.
 function tabLink(className: string, text: string | undefined, href: string): HTMLAnchorElement {
   const link = el('a', className, text);
   link.href = href;
@@ -14,10 +9,7 @@ function tabLink(className: string, text: string | undefined, href: string): HTM
   return link;
 }
 
-// ---------- Markdown preview (the prototype's md and inl, as DOM nodes) ----------
-
-// Inline Markdown as nodes: `code`, **bold**, *italic* and [text](http(s) link); anything else is
-// text. Never HTML from the text; a link opens only an http(s) URL, in a new tab.
+// Render Task text as nodes to avoid running embedded HTML. Allow only HTTP and HTTPS links.
 const INLINE = /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|\*\*([^*\n]+)\*\*|(?<![*\w])\*([^*\n]+)\*(?!\w)/g;
 function inl(text: unknown): Node[] {
   const value = String(text);
@@ -27,8 +19,6 @@ function inl(text: unknown): Node[] {
     if (match.index > at) {
       nodes.push(document.createTextNode(value.slice(at, match.index)));
     }
-    // One of the five groups matched: a link's label comes with its href, and the last one is
-    // italic's.
     const [, code, label, href, bold, italic] = match;
     if (code !== undefined) {
       nodes.push(el('code', '', code));
@@ -47,11 +37,8 @@ function inl(text: unknown): Node[] {
   return nodes;
 }
 
-// The heading tags of # to ####, by the count of #.
 const HEADINGS = ['h1', 'h2', 'h3', 'h4'] as const;
 
-// A Markdown text as a div.md: headings (# to ####), lists and task lists, code fences, tables
-// and paragraphs, their text through inl. mark(line, body) may give a list item a class.
 function md(text: unknown, mark?: (line: string, body: string) => string): HTMLElement {
   const lines = String(text).replace(/\r/g, '').split('\n');
   const out = el('div', 'md');
@@ -70,7 +57,6 @@ function md(text: unknown, mark?: (line: string, body: string) => string): HTMLE
   const closeL = (): void => {
     list = null;
   };
-  // The line at an index of lines: every index read is below lines.length.
   const lineAt = (index: number): string => lines[index] ?? '';
   let i = 0;
   while (i < lines.length) {
@@ -94,7 +80,6 @@ function md(text: unknown, mark?: (line: string, body: string) => string): HTMLE
     if (heading !== null) {
       flushP();
       closeL();
-      // The pattern's groups always match: one to four #, then the text.
       out.append(withText(el(HEADINGS[(heading[1] ?? '').length - 1] ?? 'h4'), heading[2] ?? ''));
       i += 1;
       continue;
@@ -119,7 +104,6 @@ function md(text: unknown, mark?: (line: string, body: string) => string): HTMLE
     const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
     if (item !== null) {
       flushP();
-      // The pattern's groups always match: the marker, then the item's text.
       const kind = /\d/.test(item[2] ?? '') ? 'OL' : 'UL';
       if (list === null || list.tagName !== kind) {
         list = el(kind === 'OL' ? 'ol' : 'ul');
@@ -160,12 +144,10 @@ function md(text: unknown, mark?: (line: string, body: string) => string): HTMLE
   return out;
 }
 
-// The front matter of a Task file and its body (the prototype's fmParse): the page previews the body.
 function fmParse(text: string): { fm: Record<string, string>; body: string } {
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
   const fm: Record<string, string> = {};
   if (match !== null) {
-    // The pattern's group always matches: the front matter's lines.
     for (const line of (match[1] ?? '').split(/\r?\n/)) {
       const kv = /^(\w+):\s*(.*)$/.exec(line);
       if (kv !== null) {
@@ -176,9 +158,6 @@ function fmParse(text: string): { fm: Record<string, string>; body: string } {
   return { fm, body: match !== null ? text.slice(match[0].length) : text };
 }
 
-// ---------- The planned ticket page (the prototype's renderTicket, tkState, tkHistory, tkAction) ----------
-
-// The page's own record of a ticket (TK).
 interface TicketEditor {
   text: string;
   saved: string;
@@ -186,25 +165,20 @@ interface TicketEditor {
   tab: 'edit' | 'preview';
   edited: boolean;
   conflict: boolean;
-  // An Approve plan refused with task_changed: what the page says of it until a Reload; false without one.
+  // A stale approval refusal blocks another attempt until the editor reloads.
   approveConflict: false | string;
-  // A Refresh that changed the file under unsaved edits: the refreshed text, which Preview shows and
-  // which blocks Save until a Reload (planning-source.js); null without one.
+  // Text written by Refresh under unsaved edits. Preview shows it and Save waits for reload.
   refreshed: string | null;
-  // The sha256 a changed Refresh saved, until a page read showing it arrives (loadTicket); null without one.
+  // Match a page read to the revision written by Refresh before showing it in Preview.
   refreshSha: string | null;
 }
 
-// What the page keeps per ticket while the dashboard is open: the editor's text, the text and the
-// sha256 of the version it started from (Save sends it; another version on disk is task_changed),
-// the tab, whether this page saved it, and a conflict.
+// Each ticket retains its edits and starting digest while the dashboard is open.
 const TK: Record<string, TicketEditor> = {};
-// The words of a finding's kind and severity, and of a dependency's state.
 const KIND_WORD: Readonly<Record<string, string>> = { decision: 'Needs a decision', contradiction: 'Contradicts itself', missing: 'Something is missing', overreach: 'Does more than asked', unclear: 'Unclear' };
 const SEVERITY_WORD: Readonly<Record<string, string>> = { blocker: 'Blocker', major: 'Major', nit: 'Note' };
 const WAIT_WORD: Readonly<Record<string, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', planned: 'planned, not started', missing: 'unknown ticket' };
 const waitWord = (stateName: string): string => WAIT_WORD[stateName] ?? WAIT_WORD.missing ?? '';
-// The help lines of the page.
 const TK_HELP = {
   base: 'The job\'s branch is created from this branch. A feature branch when this ticket needs work that is not merged yet.',
   files: 'A change to a file outside this list needs your OK before it can ship.',
@@ -213,18 +187,14 @@ const TK_HELP = {
   check: 'A read-only session (Claude, Codex or both, as the workspace\'s Workflow chooses) reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50 when Claude checks. It only advises.',
   images: (ticket: string): string => `PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket. The Context owner reads them with read_attachment; the Task file refers to one as ![what it shows](${ticket}/<name>).`,
 };
-// The history kinds that record a version of the Task file (the Written stage counts them).
+// These history events count toward the Written stage's version total.
 const TK_VERSION_KINDS: readonly string[] = ['created', 'written', 'edited', 'fix_added', 'revised'];
-// "Nov 5, 14:03" of a timestamp, in the browser's time (the prototype's day); empty without one.
 const day = (ts: unknown): string => (typeof ts === 'string' && !Number.isNaN(Date.parse(ts))
   ? new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '');
 
-// The page's payload and its check, as loadTicket and tkReadCheck store them (core.ts types them
-// unknown): a TicketPage that passed loadTicket's check, and a CheckView.
 const tkData = (): TicketPage | null => state.tk.data as TicketPage | null;
 const tkCheckView = (): CheckView | null => state.tk.check as CheckView | null;
 
-// The page's state of a ticket (TK), made from the page's Task file the first time.
 function tkState(key: string): TicketEditor {
   let s = TK[key];
   if (s === undefined) {
@@ -235,31 +205,24 @@ function tkState(key: string): TicketEditor {
   return s;
 }
 
-// The page's History, newest first, as the factory recorded and read it (src/ticket-history.ts).
 function tkHistory(): TicketPage['history'] {
   const history = tkData()?.history;
   return Array.isArray(history) ? history : [];
 }
 
-// The ticket's row: the board's, which the stream keeps current, else the page's.
+// Prefer the board row because Stream updates reach it first.
 const tkRow = (): TicketEntry | null => ticketByKey(ui.ticket) ?? tkData()?.ticket ?? null;
 const tkDirty = (s: TicketEditor): boolean => s.text !== s.saved;
 const tkChecking = (key: string, view: CheckView | null): boolean => state.setupPending.has(`check:${key}`) || view?.running === true;
-// The tickets it lands after that are not merged yet, from its row (the stream keeps it current).
 const tkOutstanding = (row: TicketEntry): DependencyRow[] => (Array.isArray(row.lands_after) ? row.lands_after : []).filter((dep) => depState(dep) !== 'merged');
-// The ticket's place in the run queue: whether there is a queue, its queued row (null out of it) and
-// the count of queued tickets of every workspace.
 function tkQueue(key: string): { on: boolean; row: QueuedRow | null; total: number } {
   const queue = state.queue;
   const row = ticketByKey(key);
   return { on: queue !== null, row: queue !== null && row !== null && isQueued(row) ? row : null, total: queue?.queued_total ?? 0 };
 }
-// The only link the page makes of the conversation: the server's ChatGPT URL, only when ChatGPT
-// plans the ticket (Claude Code gets the message to copy).
+// The Plan button links only to a ChatGPT prefill URL.
 const tkConversationUrl = (row: TicketEntry): string | null => (row.owner !== 'claude_code' && typeof row?.conversation?.url === 'string' && row.conversation.url.startsWith(CHATGPT_PREFILL_URL) ? row.conversation.url : null);
 
-// Opens a planned ticket's page (the prototype's openTicket): the page is read from
-// api/tickets/<ws>/<ticket>/page; a ticket that is not planned any more goes back to the board.
 function openTicket(key: string): void {
   const row = ticketByKey(key);
   if (row === null) {
@@ -290,11 +253,9 @@ function openTicket(key: string): void {
   void loadTicket(key, false);
 }
 
-// Whether a read payload is the ticket page's: an object whose task has its text.
 const isTicketPage = (data: unknown): data is TicketPage => isRecord(data) && isRecord(data.task) && typeof data.task.text === 'string';
 
-// Reads the page's payload. The editor keeps unsaved changes and the version they started from;
-// without changes (or with reset, the conflict's Reload) it follows the file.
+// Keep the text and starting digest of unsaved edits unless the user reloads.
 async function loadTicket(key: string, reset: boolean): Promise<void> {
   const load = {};
   state.tk.load = load;
@@ -313,13 +274,11 @@ async function loadTicket(key: string, reset: boolean): Promise<void> {
   }
   state.tk.load = null;
   if (response?.status === 404) {
-    // Not planned any more (started, archived or deleted elsewhere).
     toast({ level: 'info', text: `${key} is not a planned ticket any more.` });
     back();
     return;
   }
   if (failure !== null || !isTicketPage(data)) {
-    // Without a failure the fetch answered: response is set.
     state.tk.error = failure !== null || response === null ? `The ticket could not be read (${failure}).` : `The ticket could not be read (HTTP ${response.status}).`;
     renderTicket();
     return;
@@ -333,19 +292,14 @@ async function loadTicket(key: string, reset: boolean): Promise<void> {
   if (reset || !tkDirty(s)) {
     Object.assign(s, { text: data.task.text, saved: data.task.text, sha256: data.task.sha256, conflict: false, approveConflict: false, refreshed: null, refreshSha: null });
   } else if (s.refreshSha !== null && data.task.sha256 === s.refreshSha) {
-    // A Refresh's file arrived under unsaved edits (also ones typed while it was read): they stay with
-    // their version, Preview shows it and Save waits for a Reload (planning-source.js tkRefresh).
+    // Any read matching Refresh's digest can update Preview while keeping unsaved edits.
     Object.assign(s, { refreshed: data.task.text, refreshSha: null, tab: 'preview' });
   }
   renderTicket();
 }
 
-// The tickets changed (the stream): the page follows its row (title, draft, check, dependencies).
-// When changed (the tickets the event names) is null or names the page's ticket, it reads
-// the check again, so a check that ends while the page is open shows at once, and reads the page
-// again (a plan written meanwhile, its history; unsaved edits stay, with the version they started
-// from). A ticket that left the Queue goes back to the board, unless its start is on the way to
-// its job.
+// A null changed list means every ticket may have changed. Reload detail only for affected tickets.
+// Leave the page when the ticket stops being planned, unless its job is opening.
 function refreshTicket(changed: ReadonlyArray<{ workspace: string; ticket: string }> | null = null): void {
   const data = tkData();
   if (ui.screen !== 'ticket' || data === null) {
@@ -361,7 +315,6 @@ function refreshTicket(changed: ReadonlyArray<{ workspace: string; ticket: strin
   }
   data.ticket = row;
   renderTicket();
-  // The page is open on a ticket: ui.ticket is its key.
   if (key === null || (changed !== null && !changed.some((other) => keyOf(other) === key))) {
     return;
   }
@@ -371,7 +324,6 @@ function refreshTicket(changed: ReadonlyArray<{ workspace: string; ticket: strin
   }
 }
 
-// GET api/tickets/<ws>/<ticket>/check: the check as it is now (none without the Task checks).
 async function tkReadCheck(key: string): Promise<void> {
   if (tkData()?.check === null) {
     return;
@@ -387,9 +339,7 @@ type CheckRecordView = NonNullable<CheckView['check']>;
 type CheckFinding = CheckOutput['findings'][number];
 const TK_SEVERITY_RANK: Readonly<Record<string, number>> = { nit: 0, major: 1, blocker: 2 };
 
-// A record's findings as the factory counts them (src/task-check-codex.ts revisionFindings): the
-// primary check's, then its supplemental Codex part's, a finding with the same kind, where and
-// problem once, at the higher severity, with the checkers that gave it ('Claude', 'Codex').
+// Match the deduplication in src/task-check-codex.ts (revisionFindings).
 function tkFindings(record: CheckRecordView): Array<CheckFinding & { checkers: string[] }> {
   const result: Array<CheckFinding & { checkers: string[] }> = [];
   const add = (item: CheckFinding, checker: string): void => {
@@ -405,13 +355,12 @@ function tkFindings(record: CheckRecordView): Array<CheckFinding & { checkers: s
       same.checkers.push(checker);
     }
   };
-  // A failed primary check holds no findings; its Codex part's still count.
+  // Supplemental findings count even if the primary check failed.
   (record.status === 'failed' ? [] : record.output?.findings ?? []).forEach((item) => add(item, record.executor === 'codex' ? 'Codex' : 'Claude'));
   (record.codex?.output?.findings ?? []).forEach((item) => add(item, 'Codex'));
   return result;
 }
 
-// The counts of a record's findings by severity, both checks' (tkFindings).
 function tkCounts(record: CheckRecordView): { blocker: number; major: number; nit: number } {
   const counts = { blocker: 0, major: 0, nit: 0 };
   for (const item of tkFindings(record)) {
@@ -420,21 +369,17 @@ function tkCounts(record: CheckRecordView): { blocker: number; major: number; ni
   return counts;
 }
 
-// What a plan check's findings leave to fix: both checks' blockers and majors.
 function tkToFix(record: CheckRecordView): number {
   const counts = tkCounts(record);
   return counts.blocker + counts.major;
 }
 
-// What a record counts as (src/task-check-output.ts recordVerdict): failed when the primary check
-// failed; not ready when its Codex part says so; else the primary check's verdict. A failed Codex part
-// holds nothing.
+// Match recordVerdict in src/task-check-output.ts. Failed supplemental checks leave no verdict.
 const tkVerdict = (record: CheckRecordView): 'failed' | 'ready' | 'not_ready' =>
   (record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict);
 
-// The plan check in a few words, by its state: draft, checking, not needed, not checked, failed,
-// ready or not ready with the count to fix; stale when the plan changed since. Null without the
-// Task checks.
+// A null view means checks are off. An enabled view can have no check record yet.
+// A changed dependency can make a check stale even if the Task text is the same.
 function tkCheckState(row: TicketEntry, view: CheckView | null): { state: 'draft' | 'checking' | 'not_needed' | 'none' | 'failed' | 'ready' | 'not_ready'; toFix: number; at: string | null; stale: boolean } | null {
   if (view === null) {
     return null;
@@ -448,7 +393,6 @@ function tkCheckState(row: TicketEntry, view: CheckView | null): { state: 'draft
   if (tkChecking(keyOf(row), view)) {
     return { ...base, state: 'checking' };
   }
-  // A Task that needs no check: the board's summary says so (checkNeed).
   if (row.check?.state === 'not_needed') {
     return { ...base, state: 'not_needed' };
   }
@@ -459,8 +403,6 @@ function tkCheckState(row: TicketEntry, view: CheckView | null): { state: 'draft
   return verdict === 'not_ready' ? { ...base, state: 'not_ready', toFix: tkToFix(record) } : { ...base, state: verdict };
 }
 
-// The header's readiness: "Plan not ready: N to fix" and the other states in words; '' without the
-// Task checks.
 function tkReadiness(row: TicketEntry, view: CheckView | null): string {
   const check = tkCheckState(row, view);
   if (check === null) {
@@ -473,8 +415,6 @@ function tkReadiness(row: TicketEntry, view: CheckView | null): string {
   return `${words[check.state]}${check.stale ? ' · the plan changed since' : ''}`;
 }
 
-// A ticket it lands after, where it can be followed: a planned ticket's page, a running or pushed
-// one's Stream; plain text when the board has no such row or job.
 function tkDepTarget(dep: DependencyRow, workspace: string): HTMLElement {
   const key = keyOf(dep);
   const label = depLabel(key, workspace);
@@ -490,7 +430,6 @@ function tkDepTarget(dep: DependencyRow, workspace: string): HTMLElement {
   return link;
 }
 
-// The status line's dependencies: "Lands after T-2, which is running", or each with its state.
 function tkLandsAfter(row: TicketEntry, open: DependencyRow[]): HTMLElement | null {
   const [first] = open;
   if (first === undefined) {
@@ -501,9 +440,6 @@ function tkLandsAfter(row: TicketEntry, open: DependencyRow[]): HTMLElement | nu
     : `Lands after ${open.map((dep) => `${label(dep)} (${waitWord(dep.state)})`).join(', ')}`);
 }
 
-// The four stages: Written (last edit, versions), Checked (time and verdict; a click goes to the Plan
-// check), Queued (enqueue time and global position) and Job (what it starts after, or its own last
-// job).
 function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLElement {
   const data = tkData();
   const list = el('ol', 'strip tk-stages');
@@ -526,7 +462,6 @@ function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLEl
   const checkNote = check === null ? 'Plan checks are off in sf serve.' : `${check.at !== null && check.state !== 'none' && check.state !== 'draft' ? `${day(check.at)} · ` : ''}${notes[check.state]}${check.stale ? ' · the plan changed since' : ''}`;
   const checked = stage('Checked', checkNote, check?.state === 'ready' ? 'done' : check?.state === 'not_ready' || check?.state === 'failed' ? 'stopped' : check?.state === 'checking' ? 'current' : '');
   if (check !== null) {
-    // The stage is a button that goes to the Plan check.
     const jump = button('step-jump', undefined, { tk: 'goto-check' });
     jump.setAttribute('title', 'Go to the Plan check');
     jump.append(...Array.from(checked.children));
@@ -551,8 +486,6 @@ function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLEl
   return list;
 }
 
-// The Ticket ▾ menu: Remove from queue… (queued) or Add to queue (not queued, with a run queue), and
-// Archive…; open while state.tk.menu is.
 function tkMenu(key: string, row: TicketEntry): HTMLElement {
   const wrap = el('div', 'job-more tk-more');
   const toggle = button('btn', 'Ticket ▾', { tk: 'menu' });
@@ -583,9 +516,6 @@ function tkMenu(key: string, row: TicketEntry): HTMLElement {
   return wrap;
 }
 
-// The header: Board › key, the key and the title, Start now… and Ticket ▾; the status line with the
-// queue dot (Waiting in the queue, Not in the queue or Draft; none without a run queue), the global position, what it lands
-// after, the plan's readiness and the workspace; then the four stages.
 function tkHead(key: string, row: TicketEntry, view: CheckView | null): HTMLElement {
   const crumbs = el('div', 'crumbs');
   const backButton = button('linkish back', 'Board', { back: '' });
@@ -602,7 +532,6 @@ function tkHead(key: string, row: TicketEntry, view: CheckView | null): HTMLElem
   tools.append(start, tkMenu(key, row));
   const t2 = el('div', 't2');
   const queue = tkQueue(key);
-  // The queue dot only with a run queue, a draft's too.
   if (queue.on) {
     const status = el('span', `sentence tk-status ${row.draft ? 'draft' : queue.row !== null ? 'queued' : 'unqueued'}`);
     status.append(el('i', 'dot'), document.createTextNode(row.draft ? 'Draft' : queue.row !== null ? 'Waiting in the queue' : 'Not in the queue'));
@@ -625,7 +554,7 @@ function tkHead(key: string, row: TicketEntry, view: CheckView | null): HTMLElem
   return head;
 }
 
-// The editor, kept across redraws so the caret and the scroll stay.
+// Reuse the textarea across redraws to keep its caret and scroll.
 function tkTextarea(key: string, s: TicketEditor): HTMLTextAreaElement {
   let box = state.tk.textarea;
   if (box === null || box === undefined) {
@@ -641,7 +570,6 @@ function tkTextarea(key: string, s: TicketEditor): HTMLTextAreaElement {
   return box;
 }
 
-// Edit | Preview, "Unsaved changes" and Save.
 function tkTabs(key: string, s: TicketEditor): HTMLElement {
   const bar = el('div', 'edtabs');
   bar.setAttribute('role', 'tablist');
@@ -661,8 +589,6 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   save.disabled = !tkDirty(s) || saving || s.refreshed !== null;
   save.setAttribute('title', 'Write the Task file (Ctrl+S while editing)');
   bar.append(save);
-  // Approve plan: the saved revision shown, with its approval time; off for a draft, during a
-  // request, with unsaved edits or after a refused approval until the page reads the file again.
   const approvedAt = tkData()?.plan_approved_at;
   if (typeof approvedAt === 'string' && !tkDirty(s) && s.sha256 === tkData()?.task.sha256) {
     bar.append(el('span', 'muted fs12 self-center', `Approved ${day(approvedAt)}`));
@@ -672,7 +598,7 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   approve.disabled = tkData() === null || tkRow()?.draft !== false || approving || tkDirty(s) || s.conflict || s.approveConflict !== false;
   approve.setAttribute('title', tkDirty(s) ? 'Save or drop your changes first: only the saved Task file is approved' : 'Approve this revision of the Task file (recorded in the History)');
   bar.append(approve);
-  // Approve plan and N points: the numeric proposal of the current revision's own check (even under a stale last check), of the saved revision in the editor; its id in the action.
+  // A proposal can belong to the editor's saved revision even when the last check is stale.
   const proposal = tkCheckView()?.points_proposal;
   if (typeof proposal?.points === 'number' && proposal.proposal_id !== null && proposal.sha256 === s.sha256) {
     bar.append(Object.assign(button('btn small', approving ? 'Approving…' : `Approve plan and ${proposal.points} points`, { tk: `approve:${proposal.proposal_id}` }), { disabled: approve.disabled }));
@@ -680,8 +606,6 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   return bar;
 }
 
-// The left card, The Task: its path, then the Task file previewed (the body, without the front
-// matter) or edited whole.
 function tkFileCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement {
   const card = el('div', 'card2 tk-task');
   const h3 = el('h3', '', 'The Task');
@@ -705,7 +629,6 @@ function tkFileCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement
   return card;
 }
 
-// A read-only card of the plan: its title, its content and a short help line.
 function tkCard(title: string | HTMLElement, help: string | null, ...content: Node[]): HTMLElement {
   const card = el('div', 'card2');
   card.append(typeof title === 'string' ? el('h3', '', title) : title, ...content);
@@ -715,8 +638,7 @@ function tkCard(title: string | HTMLElement, help: string | null, ...content: No
   return card;
 }
 
-// A fold of the page: its summary as a button (▸ closed, ▾ open) and its content, open while
-// state.tk.open has its id, so a redraw keeps it as the user left it.
+// Use the stored open state so redraws leave each fold as the user left it.
 function tkFold(id: string, summary: string, ...content: Node[]): HTMLElement {
   const open = state.tk.open.has(id);
   const box = el('div', `tk-fold${open ? ' open' : ''}`);
@@ -729,8 +651,6 @@ function tkFold(id: string, summary: string, ...content: Node[]): HTMLElement {
   return box;
 }
 
-// Paths grouped by folder ("" for the top level), in their first order: each folder, then its
-// entries as item(path, name) draws them.
 function tkByFolder<T extends { path: string }>(entries: readonly T[], item: (entry: T, name: string) => HTMLElement): HTMLElement {
   const groups = new Map<string, Array<[T, string]>>();
   for (const entry of entries) {
@@ -749,8 +669,6 @@ function tkByFolder<T extends { path: string }>(entries: readonly T[], item: (en
   return list;
 }
 
-// Files it will change: scope and may_touch by folder, 🔒 on a may_touch one; without a scope, the
-// no-list notice.
 function tkFiles(plan: TicketPlan): HTMLElement[] {
   const nodes: HTMLElement[] = [];
   if (plan.files.length > 0) {
@@ -773,8 +691,6 @@ function tkFiles(plan: TicketPlan): HTMLElement[] {
   return nodes;
 }
 
-// The files the last check expects to change, by folder, each with its action (+ create, ~ modify,
-// − delete).
 function tkExpected(files: CheckOutput['files']): HTMLElement {
   return tkByFolder(files, (file, name) => {
     const item = el('li', 'mono', `${file.action === 'create' ? '+' : file.action === 'delete' ? '−' : '~'} ${name}`);
@@ -783,9 +699,7 @@ function tkExpected(files: CheckOutput['files']): HTMLElement {
   });
 }
 
-// The plan-check rounds of the ticket, every version: "N rounds · $X" ("at least $X" when a
-// cost is unknown), or "no rounds yet"; under it each round, newest first: its date, mode,
-// verdict and cost.
+// Round totals span all Task revisions. A missing cost makes the sum a lower bound.
 function tkRounds(): HTMLElement {
   const data = tkData();
   const rounds = typeof data?.check_rounds === 'number' ? data.check_rounds : 0;
@@ -804,16 +718,11 @@ function tkRounds(): HTMLElement {
   }
   return box;
 }
-// A round's mode and verdict in words.
 const TK_ROUND_MODES: Readonly<Record<CheckRound['mode'], string>> = { full: 'full', follow_up: 'follow-up' };
 const TK_ROUND_VERDICTS: Readonly<Record<CheckRound['verdict'], string>> = { ready: 'ready', not_ready: 'not ready', failed: 'failed' };
 
-// Plan-check rounds and their cost in words: "N rounds · $X", "at least $X" when a cost
-// is unknown; format: the page's money or the Stats page's.
 const roundsText = (rounds: number, usd: number, complete: boolean, format: (value: number) => string): string => `${counted(rounds, 'round')} · ${complete ? format(usd) : `at least ${format(usd)}`}`;
 
-// A finding of the Plan check: its number (blockers and majors only), severity, kind in words (with
-// the checkers that gave it when both Claude and Codex checked), location, problem and expected result.
 function tkFinding(item: CheckFinding & { checkers: string[] }, number: number | null, both: boolean): HTMLElement {
   const entry = el('li', 'finding');
   const problem = el('div', 'problem');
@@ -831,19 +740,13 @@ function tkFinding(item: CheckFinding & { checkers: string[] }, number: number |
   return entry;
 }
 
-// The queue's reason for a queued ticket whose required plan approval is missing (src/queue-plan.ts
-// PLAN_APPROVAL_HOLD).
+// Match PLAN_APPROVAL_HOLD in src/queue-plan.ts.
 const TK_APPROVAL_HOLD = 'plan approval required';
 
-// What the start does for this ticket, by its queue place, its approval and its check: applicable
-// guidance only. A required approval comes first: nothing starts it before. A stale check (of an
-// earlier version) says nothing of the current plan: the queue starts the ticket only once a check
-// of the current plan says ready.
+// Required approval gates manual and queued starts. A stale check cannot make the queue ready.
 function tkStartGuidance(key: string, check: NonNullable<ReturnType<typeof tkCheckState>>): string | null {
   const queuedRow = tkQueue(key).row;
   const queued = queuedRow !== null;
-  // A required approval the queue reports (src/queue-plan.ts PLAN_APPROVAL_HOLD) holds both the
-  // queue's start and Start now (plan_approval_required) until the saved revision is approved.
   if (queuedRow?.queue_reason === TK_APPROVAL_HOLD && check.state !== 'draft') {
     const checkToo = check.state === 'ready' || check.state === 'not_needed' ? '' : ' The queue also waits for a ready check of the current plan.';
     return `Its workspace requires your approval of the saved revision: approve it (Approve plan) before it can start, from the queue or with Start now.${checkToo}`;
@@ -861,7 +764,6 @@ function tkStartGuidance(key: string, check: NonNullable<ReturnType<typeof tkChe
   return queued ? 'It starts on its own once the check says ready. Start now starts it anyway.' : 'The check only advises: Start now starts it anyway.';
 }
 
-// The supplemental Codex check beside Claude's, in words: its verdict and model; null without one.
 function tkCodexText(record: CheckRecordView): string | null {
   const codex = record.codex;
   if (codex === undefined) {
@@ -871,8 +773,6 @@ function tkCodexText(record: CheckRecordView): string | null {
   return `Codex (${codex.model ?? 'Codex\'s configured model'}): ${verdict}`;
 }
 
-// What the session of a step that read the plan took: "Opus 5.5 · $0.31 · 2 min". A part that is not known
-// is left out; empty when none is, or without a session.
 function tkStepTook(run: NonNullable<CheckView['step_lines']>[number]['run']): string {
   if (run === undefined) {
     return '';
@@ -885,13 +785,6 @@ function tkStepTook(run: NonNullable<CheckView['step_lines']>[number]['run']): s
   ].join(' · ');
 }
 
-// The Plan check card: the combined verdict of both checks (a not-ready Codex part makes it not
-// ready), their count to fix and notes, who checked and when (the Codex part's verdict beside), whether each
-// step of the workspace has read this plan and what its session took, the start guidance and Check again (unchecked too); both checks'
-// blockers and majors numbered, each with its kind, location, problem and expected result; what the check
-// understood, the notes and what a step found apart from them folded. Checking,
-// stale, failed and not needed say so; the current revision's points proposal or split advice
-// shows with its reason.
 function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElement {
   const check = tkCheckState(row, view);
   const record = view.check;
@@ -904,7 +797,6 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
     draft: ['tag', 'Not written'], checking: ['tag', 'Checking…'], not_needed: ['tag', 'Not needed'], none: ['tag', 'Not checked'],
     failed: ['verdict stop', 'Failed'], ready: ['verdict clean', 'Ready'], not_ready: ['verdict fix', 'Not ready'],
   } as const;
-  // Never null: the card is drawn with a check view.
   const phase = check?.state ?? 'none';
   line.append(el('span', tags[phase][0], tags[phase][1]));
   if (view.stale && record !== null) {
@@ -912,8 +804,7 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
     stale.setAttribute('title', 'The Task file changed after this check');
     line.append(stale);
   }
-  // Both checks' findings and counts: a not-ready Codex part makes the plan not ready; with the
-  // primary check failed (the verdict stays Failed) the Codex part's output still shows and counts.
+  // A failed primary check can still show the supplemental check's paraphrase and findings.
   const findings = record === null ? [] : tkFindings(record);
   const understood = output ?? record?.codex?.output ?? null;
   if (record !== null && understood !== null) {
@@ -961,7 +852,7 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
   const both = record?.codex !== undefined;
   const toFix = findings.filter((item) => item.severity !== 'nit');
   const notes = findings.filter((item) => item.severity === 'nit');
-  // The steps' lines speak of the plan as it is now: beside them a stale check's findings say that they are older.
+  // Step lines describe the current plan. Label older findings when both are shown.
   const older = view.stale && view.step_lines !== undefined ? ' before the plan changed' : '';
   if (toFix.length > 0) {
     const list = el('ul', 'findings');
@@ -973,8 +864,7 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
     list.append(...notes.map((item) => tkFinding(item, null, both)));
     card.append(tkFold('notes', `Notes${older} (${notes.length})`, list));
   }
-  // What each of the steps found that is not among the findings above, in a fold. listed: those of a step
-  // with findings: fix are above; id and when: the start of the folds' keys, and the words that date them.
+  // Skip step findings already included in the main findings list.
   const apart = (steps: CheckView['own_steps'], listed: boolean, id: string, when: string): void => {
     for (const step of steps ?? []) {
       const items = step.findings === 'fix' && listed ? [] : step.output?.findings ?? [];
@@ -985,20 +875,17 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
       }
     }
   };
-  // The lines speak of the current plan. When the last check is of another version, the steps of the current
-  // plan's own record come first, and what the last check's steps found is marked as older.
+  // Show the current revision's step findings first and label findings from the older revision.
   apart(view.stale ? view.own_steps : record?.own_steps, !view.stale && output !== null, 'step', '');
   if (view.stale) {
     apart(record?.own_steps, output !== null, 'before', ' before the plan changed');
   }
-  // The points the current revision's own check proposes, or its split advice, with the reason; said apart when the last check is of another revision.
   card.append(...[view.points_proposal].filter((p) => p !== undefined).map((p) => el('p', 'fs13', `${view.stale ? 'The current revision\'s own check: ' : ''}${p.points === null ? `Split advised: ${p.reason}` : `Proposed points: ${p.points}. ${p.reason}`}`)));
   card.append(el('span', 'hint', TK_HELP.check));
   return card;
 }
 
-// History, newest first: what the factory recorded and read (queued_by_itself among them), with the
-// current enqueue time when the ticket is queued and no recorded queueing has that time.
+// Add the current enqueue time when no history event has that timestamp.
 function tkHistoryList(key: string): HTMLElement {
   const entries: Array<{ ts: string | null; text: string }> = [...tkHistory()];
   const queuedAt = tkQueue(key).row?.queue_queued_at ?? null;
@@ -1020,9 +907,6 @@ function tkHistoryList(key: string): HTMLElement {
   return list;
 }
 
-// Details, folded: size, kind and points; Starts from; Files it will change and the files the check
-// expects, each by folder; Lands after and Needed by (the board's dependencyGraph); History; the
-// plan-check rounds and their cost.
 function tkDetails(key: string, row: TicketEntry, data: TicketPage, view: CheckView | null): HTMLElement {
   const plan = data.plan;
   const section = (title: string, ...content: Node[]): HTMLElement => {
@@ -1068,8 +952,6 @@ function tkDetails(key: string, row: TicketEntry, data: TicketPage, view: CheckV
   return card;
 }
 
-// The page (the approved prototype): the header with the stages, The Task on the left; on the right
-// the Plan check, Planning (or a Jira plan's source), Screenshots and the folded Details.
 function renderTicket(): void {
   if (ui.screen !== 'ticket') {
     return;
@@ -1077,7 +959,6 @@ function renderTicket(): void {
   const key = ui.ticket;
   const page = byId('ticket');
   const row = tkRow();
-  // A row is the page's ticket: ui.ticket is its key.
   if (row === null || key === null) {
     return;
   }
@@ -1118,8 +999,6 @@ function renderTicket(): void {
   }
 }
 
-// Opens or closes the Ticket ▾ menu; an opened one focuses its first item, a closed one its toggle
-// when focusToggle.
 function setTkMenu(open: boolean, focusToggle = false): void {
   if (state.tk.menu === open) {
     return;
@@ -1134,16 +1013,12 @@ function setTkMenu(open: boolean, focusToggle = false): void {
   }
 }
 
-// The Ticket ▾ menu's part of a click (routing.js onClick): a click outside it closes it.
 function tkMenuClick(clicked: HTMLElement | null): void {
   if (state.tk.menu && clicked !== null && clicked.closest('.tk-more') === null) {
     setTkMenu(false);
   }
 }
 
-// The ticket page's own keys (routing.js onKey): Escape closes the screenshot's dialog, else the
-// open Ticket ▾ menu (the focus back on its toggle); Arrow Down and Up move between the menu's items.
-// True when the key was the page's.
 function tkKeys(event: KeyboardEvent, target: HTMLElement | null): boolean {
   if (ui.screen !== 'ticket') {
     return false;
@@ -1169,8 +1044,6 @@ function tkKeys(event: KeyboardEvent, target: HTMLElement | null): boolean {
   return true;
 }
 
-// Add to queue: one POST api/queue/add with the workspace and the ticket, no confirmation; nothing
-// for a draft, without a run queue, for a queued ticket or while a queue request of it is out.
 function tkQueueAdd(key: string, row: TicketEntry): void {
   const queue = tkQueue(key);
   if (row.draft || !queue.on || queue.row !== null || state.setupPending.has(`queue:${key}`)) {
@@ -1181,16 +1054,9 @@ function tkQueueAdd(key: string, row: TicketEntry): void {
   renderTicket();
 }
 
-// The page's actions (the prototype's tkAction): save, approve, check (Check again), start (Start
-// now…, asked first), menu (Ticket ▾), queue-add, queue-remove and archive (its items), goto-check
-// (the Checked stage), fold:<id>, reload (the file as it is now), owner-<owner> (Plan with), copy
-// (the first message), refresh (a Jira plan's Refresh), plan (Plan: ChatGPT's link is an anchor, so
-// this is Claude Code's start or ChatGPT's copy fallback), planner-start, planner-stop (End, asked
-// first), pick (Add a screenshot) and view-close (the screenshot dialog's Close).
 function tkAction(action: string | undefined): void {
   const key = ui.ticket;
   const row = tkRow();
-  // A row is the page's ticket: ui.ticket is its key.
   if (ui.screen !== 'ticket' || row === null || key === null) {
     return;
   }
@@ -1198,7 +1064,6 @@ function tkAction(action: string | undefined): void {
     setTkMenu(!state.tk.menu);
     return;
   }
-  // Any other action closes the menu (its own items included).
   state.tk.menu = false;
   if (action === 'save') {
     void tkSave(key);
@@ -1209,8 +1074,7 @@ function tkAction(action: string | undefined): void {
       void checkTicket(row);
     }
   } else if (action === 'start') {
-    // Start stays on whatever it lands after and wherever it is in the queue: its confirmation says
-    // both (board-cards.js startNowText).
+    // Manual starts can bypass the queue and unmerged dependencies. Warn in the confirmation.
     const fresh = ticketByKey(key);
     if (!row.draft && state.ticketConfirm === null) {
       openTicketConfirm('start', row, fresh === null ? '' : startNowText(fresh));
@@ -1269,13 +1133,11 @@ function tkAction(action: string | undefined): void {
   }
 }
 
-// Copy of the first message (Copy, and Plan when ChatGPT's link would be too long): the copy's
-// outcome shows beside the first message, which opens so the fallback box can be reached.
+// Open the first message before copying so the fallback textarea is reachable.
 function tkCopyMessage(key: string, row: TicketEntry): void {
   const message = typeof row.conversation?.message === 'string' ? row.conversation.message : '';
   state.tk.open.add('message');
   renderTicket();
-  // The fallback textarea is drawn with the first message (tkConversation).
   copyValue(message, byIdAs('tk-copy-text', 'textarea'), (text) => {
     state.tk.copied = text;
     if (ui.screen === 'ticket' && ui.ticket === key) {
@@ -1284,9 +1146,7 @@ function tkCopyMessage(key: string, row: TicketEntry): void {
   });
 }
 
-// Edit | Preview: the editor gets the focus.
 function tkTab(tab: string | undefined): void {
-  // The tabs are drawn on the page of a ticket: ui.ticket is its key.
   if (ui.ticket === null) {
     return;
   }
@@ -1298,9 +1158,8 @@ function tkTab(tab: string | undefined): void {
   }
 }
 
-// Save: the whole text over the version the editor started from, once at a time. A version written
-// meanwhile (task_changed) is never overwritten: the page offers to reload. A saved file makes the
-// last check stale; the page is read again for its history and its check.
+// Compare against the starting digest so a concurrent write cannot be overwritten.
+// Record only the submitted text as saved because the editor can change during the request.
 async function tkSave(key: string): Promise<void> {
   const s = tkState(key);
   const id = `save:${key}`;
@@ -1340,13 +1199,11 @@ async function tkSave(key: string): Promise<void> {
   }
 }
 
-// What the page says of an approval refused with task_changed, in the toast and the file card: plan only, and with points.
 const TK_NOT_APPROVED = 'Not approved: the Task file changed since this page read it. Reload it, read it, then approve it again.';
 const TK_NOT_APPROVED_POINTS = 'Not approved: the Task file or its points estimate changed since this page read them. Reload, read them, then approve again.';
 
-// Approve plan: the saved revision shown (its sha256), once at a time, never over unsaved edits; proposalId: the points its button showed, written
-// first. A revision or estimate changed meanwhile (task_changed) is not approved: Reload, then a fresh click. Points saved without the approval
-// (plan_approval_receipt_failed) say so. The approval time marks only the sha256 returned (with points, a new revision); the page is read again.
+// The server writes accepted points first so the approval names the resulting revision.
+// If the approval receipt fails, the points are already saved.
 async function tkApprove(key: string, proposalId?: string): Promise<void> {
   const s = tkState(key);
   const id = `approve:${key}`;
@@ -1381,8 +1238,7 @@ async function tkApprove(key: string, proposalId?: string): Promise<void> {
   }
 }
 
-// One post of the page, once at a time per id (its control off meanwhile), the outcome in the
-// toast: done's text from the answer, or the refusal; failed names what may have happened.
+// A missing response leaves the write uncertain. An ActionError reports a refusal.
 async function tkPost(id: string, path: string, body: unknown, done: (result: unknown) => string, failed: string): Promise<void> {
   if (state.setupPending.has(id)) {
     return;
@@ -1396,7 +1252,6 @@ async function tkPost(id: string, path: string, body: unknown, done: (result: un
   renderTicket();
 }
 
-// Plan with: the answer, the ticket's row with its new conversation, is drawn at once.
 const tkOwner = (key: string, owner: TicketOwner): Promise<void> => tkPost(`owner:${key}`, `api/tickets/${jobPath(key)}/owner`, { owner }, (result) => {
   const fresh = isRecord(result) && result.owner === owner && isRecord(result.conversation) ? { owner, conversation: result.conversation } : {};
   [ticketByKey(key), tkData()?.ticket].forEach((row) => Object.assign(row ?? {}, fresh));

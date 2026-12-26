@@ -1,8 +1,5 @@
-// My daily's factory material: the jobs of the my_work workspaces that the factory finished for me
-// within the daily's two days (handed over to the checkout, pushed, or merged), current and
-// archived, and which open branches of mine are live. The factory's work counts as mine, though
-// I commit a hand-over later; a branch with no recent work and no job going is parked and stays out
-// of the daily. And the jobs in progress now: the current ones not in a terminal state.
+// Collects delivered and in-progress factory jobs for the daily digest.
+// Delivered work counts even if the user has yet to commit a handover.
 import { readFile, stat } from 'node:fs/promises';
 import type { Span } from './digest-run.js';
 import type { LiveBranch, MyCommit } from './digest.js';
@@ -11,22 +8,18 @@ import { mergeTime } from './merge-time.js';
 import { FileCache } from './setup-display.js';
 import { parseFrontMatter } from './task-file.js';
 
-// One of my factory jobs running or waiting when the digest ran.
 export interface DigestInProgress {
   workspace: string;
   app: string;
   ticket: string;
-  // The Task copy's title, else the ticket.
   title: string;
   state: JobState;
-  // The stop's code while needs_human, else null.
   stop_code: string | null;
   iteration: number;
-  // The job's updated_at.
+  // Time of the last job update.
   since: string;
 }
 
-// The order of In progress now: waiting for the user, then running, then paused or parked.
 const PROGRESS_GROUPS: ReadonlyArray<readonly JobState[]> = [
   ['needs_human', 'ready_for_human_review', 'handed_over'],
   ['starting', 'working', 'awaiting_review', 'preparing_mr'],
@@ -34,15 +27,11 @@ const PROGRESS_GROUPS: ReadonlyArray<readonly JobState[]> = [
 ];
 const progressGroup = (state: JobState): number => PROGRESS_GROUPS.findIndex((group) => group.includes(state));
 
-// The title of a job in its directory (dir): its Task copy's title, else its ticket.
 async function titleOf(store: JobStore, workspace: string, dir: string, ticket: string): Promise<string> {
   const task = await store.readTaskCopy(workspace, dir).catch(() => undefined);
   return (task === undefined ? undefined : parseFrontMatter(task)?.get('title')) ?? ticket;
 }
 
-// The current jobs (jobsOf's current) not in a terminal state, as In progress rows: by group
-// (PROGRESS_GROUPS), within a group oldest since first. A job's app is its workspace's, else the
-// workspace's name.
 export async function inProgressOf(store: JobStore, current: Job[], workspaces: ReadonlyArray<{ name: string; app: string }>): Promise<DigestInProgress[]> {
   const rows: DigestInProgress[] = [];
   for (const job of current) {
@@ -61,18 +50,14 @@ export async function inProgressOf(store: JobStore, current: Job[], workspaces: 
 export interface DailyJob {
   workspace: string;
   ticket: string;
-  // The Task's title, else the ticket.
   title: string;
-  // merged: pushed, its merge request merged, or found on its target by sf serve (merged_on_target).
   state: 'handed_over' | 'pushed' | 'merged';
-  // When it entered that state.
   at: string;
   branch: string;
 }
 
 type Days = { yesterday: Span; today: Span };
 
-// done: the jobs handed over, pushed or merged within the two days; current: every current job.
 export interface DailyJobs {
   done: DailyJob[];
   current: Job[];
@@ -93,19 +78,16 @@ interface EventLine {
   merged_at?: unknown;
 }
 
-// The events.jsonl lines of a state change, a merge request or merged_on_target; [] when the file is
-// missing or cannot be read.
 async function events(path: string): Promise<EventLine[]> {
   let text: string;
   try {
     text = await readFile(path, 'utf8');
-  } catch { // missing or unreadable: no events
+  } catch { // Missing or unreadable logs give no events.
     return [];
   }
   return eventLines(text);
 }
 
-// The lines events keeps of an events.jsonl's text.
 function eventLines(text: string): EventLine[] {
   const lines: EventLine[] = [];
   for (const line of text.split('\n')) {
@@ -117,7 +99,7 @@ function eventLines(text: string): EventLine[] {
       if (typeof record === 'object' && record !== null) {
         lines.push(record as EventLine);
       }
-    } catch { // a torn line: the others still count
+    } catch { // Skip malformed lines and keep the readable events.
     }
   }
   return lines;
@@ -125,21 +107,15 @@ function eventLines(text: string): EventLine[] {
 
 const onTarget = (line: EventLine): boolean => line.type === 'merged_on_target';
 
-// mergedOnTarget's answer per events.jsonl path, read again whenever the log's identity changed
-// (src/setup-display.ts FileCache); its reads count the full reads of a log (tests).
 export const targetMarks = new FileCache((text) => eventLines(text).some(onTarget));
 
-// Whether a job directory's events.jsonl (path) records that sf serve's pass of merged jobs found
-// its pushed commit on its target (merged_on_target): the job counts as merged. The answer depends
-// only on the log's content: kept while the log's identity stays (targetMarks); false when the log
-// is missing or cannot be read. The digest's own read (jobsOf) reads the log each time.
+// Missing or unreadable logs give false. Cached answers expire when the file changes.
 export async function mergedOnTarget(path: string): Promise<boolean> {
   return targetMarks.get(path).catch(() => false);
 }
 
-// The ts of the last event that matches, or undefined; for a merge found by hand (merged_on_target,
-// how hand), its commit's committer date (merged_at) when valid, so a merge found days later is
-// dated when it happened.
+// Use the committer date for a detected manual merge so it counts on the commit's date.
+// Fall back to the event timestamp if that date is absent or invalid.
 function lastTs(lines: EventLine[], matches: (line: EventLine) => boolean): string | undefined {
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index]!;
@@ -150,7 +126,6 @@ function lastTs(lines: EventLine[], matches: (line: EventLine) => boolean): stri
   return undefined;
 }
 
-// The jobs of the workspaces: done in the order they got there; current for the live branches.
 export async function jobsOf(store: JobStore, workspaces: string[], days: Days): Promise<DailyJobs> {
   const done: DailyJob[] = [];
   const current: Job[] = [];
@@ -167,9 +142,8 @@ export async function jobsOf(store: JobStore, workspaces: string[], days: Days):
       continue;
     }
     const path = store.eventsPath(dir.workspace, dir.name);
-    // A state change writes its event with the job's updated_at, so an older updated_at is an older
-    // state; a merge (of the merge request, or found on the target) is an event after it: an
-    // events.jsonl untouched since the two days began holds none in them.
+    // The handover event uses job.updated_at, so that timestamp can rule out an old handover.
+    // A merge can follow the last state write. Check the log's age before skipping a pushed job.
     if (job.state === 'pushed' ? await stat(path).then((info) => info.mtimeMs < since, () => false) : Date.parse(job.updated_at) < since) {
       continue;
     }
@@ -187,9 +161,7 @@ export async function jobsOf(store: JobStore, workspaces: string[], days: Days):
   return { done: done.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)), current };
 }
 
-// Whether an open branch of mine (not landed) is live: a commit of mine on it within the two days,
-// or a current job of the workspace on it (or continuing it) that is not failed or aborted, and,
-// when pushed, whose merge request is still open (it waits for review).
+// A pushed job keeps its branch live while its merge request is open or absent.
 export function liveBranch(branch: LiveBranch, workspace: string, myCommits: MyCommit[], current: Job[], days: Days): boolean {
   const recent = myCommits.some((commit) => (commit.ref === branch.name || commit.ref === `${branch.name} (local)`) && inDays(commit.date, days));
   return recent || current.some((job) => job.workspace === workspace && (job.branch === branch.name || job.continues === branch.name)

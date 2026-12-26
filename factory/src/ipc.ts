@@ -1,5 +1,5 @@
-// The CLI's channel to `sf serve`: a Unix socket <state dir>/sf.sock (0600), one JSON request
-// and one JSON response per connection.
+// The CLI talks to sf serve over a mode 0600 Unix socket. Send one newline-terminated
+// JSON request per connection. Read the JSON response when the server ends the stream.
 import { chmod, mkdir, rm } from 'node:fs/promises';
 import { connect, createServer, type Server } from 'node:net';
 import { join } from 'node:path';
@@ -8,19 +8,17 @@ import { internalError } from './http.js';
 import type { RequestSender } from './job-events.js';
 
 const MAX_REQUEST_BYTES = 128 * 1024;
-// sun_path holds 108 bytes on Linux (104 on macOS), including the terminating NUL.
+// Leave one byte in sun_path for its terminating NUL.
 const MAX_SOCKET_PATH_BYTES = process.platform === 'linux' ? 107 : 103;
 
 export interface IpcRequest {
   command: string;
   args: string[];
-  // Who sent it, as the caller says (requestSender); only recorded in the job's log (src/acted.ts),
-  // never a right. Absent on the factory's own requests (sf update's pause and resume).
+  // Caller-supplied attribution for the job log. It grants no permissions.
   by?: RequestSender;
 }
 
-// Who sends what this shell's sf commands ask: SF_ACTOR, chat or user; unset or empty, the chat in a
-// shell Claude Code started (it sets CLAUDECODE), else the user. Any other value is refused.
+// Claude Code sets CLAUDECODE in shells it starts.
 export function requestSender(env: NodeJS.ProcessEnv): RequestSender {
   const actor = env.SF_ACTOR ?? '';
   if (actor === '') {
@@ -36,8 +34,7 @@ export type IpcResponse = { ok: true; result: unknown } | { ok: false; error: { 
 
 export type IpcHandler = (request: IpcRequest) => Promise<unknown>;
 
-// The planning copy's hooks to sf serve: a ticket's planner session record changed (its waiting
-// mark), args [workspace, ticket]; no command of the CLI's table.
+// The planner hook sends [workspace, ticket] when its session record changes.
 export const PLANNER_CHANGED = 'planner-changed';
 
 export function socketPath(stateDir: string): string {
@@ -100,7 +97,7 @@ export async function listenSocket(stateDir: string, handler: IpcHandler): Promi
           throw new Error('bad request');
         }
         request = data;
-      } catch { // not JSON or not a request: answered bad_request
+      } catch { // Reply bad_request for invalid JSON or request fields.
         socket.end(`${JSON.stringify({ ok: false, error: { code: 'bad_request', message: 'Expected {"command", "args"}.' } })}\n`);
         return;
       }
@@ -129,9 +126,7 @@ export async function listenSocket(stateDir: string, handler: IpcHandler): Promi
   };
 }
 
-// Sends one request; a missing socket or refused connection means no server is running.
-// timeoutMs: with it, a response not complete within that many milliseconds closes the connection
-// and rejects with serve_timeout; without it, the call waits as long as the connection stays open.
+// Without timeoutMs, the caller waits until the connection ends.
 export function callSocket(stateDir: string, request: IpcRequest, options: { timeoutMs?: number } = {}): Promise<IpcResponse> {
   const path = socketPath(stateDir);
   return new Promise((resolve, reject) => {
@@ -157,7 +152,7 @@ export function callSocket(stateDir: string, request: IpcRequest, options: { tim
     socket.once('end', () => {
       try {
         resolve(JSON.parse(output) as IpcResponse);
-      } catch { // not JSON: rejected as bad_response
+      } catch { // Reject invalid JSON as bad_response.
         reject(new FactoryError('bad_response', 'sf serve sent an unreadable response.'));
       }
     });

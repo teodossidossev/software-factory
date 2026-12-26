@@ -31,7 +31,7 @@ const NAME = 'T-1.20261104T120000Z';
 const MINUTE = 60_000;
 const ROOT = process.getuid?.() === 0; // no permission holds root back
 const url = (number: number): string => `https://github.com/acme/app/pull/${number}`;
-// A pushed job's record on the workflow engine.
+// A pushed job record.
 const pushedJob = (...given: Parameters<typeof pushedRecord>): Job => ({ ...pushedRecord(...given), engine: 'workflow' });
 
 type Entry = MessagesRecord['messages'][number];

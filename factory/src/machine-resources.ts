@@ -1,10 +1,4 @@
-// The machine's resources as the run queue's starts see them: the load, the available memory and
-// the free space of the state directory's file system, each against a threshold (SF_QUEUE_MAX_LOAD,
-// SF_QUEUE_MIN_MEMORY_GB, SF_QUEUE_MIN_DISK_GB; 0 turns a metric off, its reading too). While one is
-// breached, the queue starts no ticket of any workspace (QueueResourceGate) and looks again every
-// minute. A metric that cannot be read never blocks: the queue decides on the others and says which
-// one it could not read. Starts by hand, running jobs and the resumes at a usage limit's reset do
-// not wait.
+// Resource checks gate new queue starts. Unreadable metrics leave other checks to decide.
 import { existsSync } from 'node:fs';
 import { readFile, stat, statfs } from 'node:fs/promises';
 import { availableParallelism, freemem, loadavg } from 'node:os';
@@ -13,8 +7,7 @@ import type { TicketRef } from './task-file.js';
 
 export type FreeSpace = (path: string) => Promise<{ device: number; free: number; total: number }>;
 
-// The file system of path (of its nearest existing parent when it does not exist yet): its device,
-// the bytes available to an unprivileged user (bavail * bsize) and its size.
+// Use the nearest existing parent and report bytes available to an unprivileged user.
 export const freeSpace: FreeSpace = async (path) => {
   let existing = path;
   while (!existsSync(existing) && dirname(existing) !== existing) {
@@ -24,19 +17,17 @@ export const freeSpace: FreeSpace = async (path) => {
   return { device: info.dev, free: fs.bavail * fs.bsize, total: fs.blocks * fs.bsize };
 };
 
-// Bytes in a GB, for the memory and disk thresholds.
+// Thresholds labeled GB use powers of 1024.
 export const GB = 1024 ** 3;
 export const DEFAULT_QUEUE_MIN_MEMORY_GB = 6;
 export const DEFAULT_QUEUE_MIN_DISK_GB = 15;
-// How often the queue looks again while the machine is busy.
 export const RESOURCE_RECHECK_MS = 60_000;
 
-// SF_QUEUE_MAX_LOAD's default: 1.5 times the CPUs this process may use.
 export function defaultQueueMaxLoad(): number {
   return 1.5 * availableParallelism();
 }
 
-// The thresholds; an absent one takes its default (a Config made by hand has none).
+// Omitted thresholds use defaults. Zero disables the metric and its read.
 export interface QueueResourceSettings {
   stateDir: string;
   maxLoad?: number | undefined;
@@ -44,7 +35,6 @@ export interface QueueResourceSettings {
   minDiskGb?: number | undefined;
 }
 
-// Where the readings come from; node:os, /proc/meminfo and freeSpace by default (tests inject them).
 export interface ResourceInputs {
   platform?: NodeJS.Platform;
   readMeminfo?: () => Promise<string>;
@@ -56,26 +46,20 @@ export interface ResourceInputs {
 export const RESOURCE_METRICS = ['load', 'memory', 'disk'] as const;
 export type ResourceMetric = (typeof RESOURCE_METRICS)[number];
 
-// One sample: the first breach in load, memory, disk order (its reason, such as "memory 4.1 GB
-// under 6"; null without one) and every enabled metric that could not be read, in the same order.
+// Use load, memory, disk order to pick the first breach and list unreadable metrics.
 export interface ResourceSample {
   breach: string | null;
   unreadable: ResourceMetric[];
 }
 export type QueueResourceCheck = () => Promise<ResourceSample>;
 
-// A reading counts when it is a finite number of zero or more; anything else is unreadable.
 const readable = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
-// MemAvailable of /proc/meminfo, in bytes; undefined when the file has none.
 function memAvailable(text: string): number | undefined {
   const match = /^MemAvailable:[ \t]*(\S+)[ \t]+kB[ \t]*$/m.exec(text);
   return match === null ? undefined : Number(match[1]) * 1024;
 }
 
-// The sampler of the queue's resource gate: each enabled metric read (in parallel), compared
-// unrounded with its threshold; a read that fails or gives no finite reading of zero or more is
-// unreadable. The readings are shown to one decimal, the thresholds as given.
 export function createQueueResourceCheck(settings: QueueResourceSettings, inputs: ResourceInputs = {}): QueueResourceCheck {
   const platform = inputs.platform ?? process.platform;
   const readMeminfo = inputs.readMeminfo ?? (() => readFile('/proc/meminfo', 'utf8'));
@@ -106,7 +90,7 @@ export function createQueueResourceCheck(settings: QueueResourceSettings, inputs
   ];
   return async () => {
     const enabled = metrics.filter((metric) => metric.threshold > 0);
-    // A read that throws, even before its first await, is unreadable like one that rejects.
+    // Start each read in a promise so a synchronous throw counts as unreadable too.
     const readings = await Promise.all(enabled.map((metric) => Promise.resolve().then(metric.read).then((value) => (readable(value) ? value : undefined), () => undefined)));
     let breach: string | null = null;
     const unreadable: ResourceMetric[] = [];
@@ -125,22 +109,18 @@ export function createQueueResourceCheck(settings: QueueResourceSettings, inputs
 export type ResourceGateOutcome = 'allow' | 'blocked' | 'stopped';
 
 export interface QueueResourceGateOptions {
-  // The sampler; without it every start is allowed and the gate shows nothing.
   check?: QueueResourceCheck | undefined;
-  // Asks the queue for a pass (the wake-up).
   schedule: () => void;
-  // Whether starts must stop now: the queue closed or the factory being updated.
+  // Tell the gate whether shutdown or a factory update forbids starting a job.
   stopped: () => boolean;
-  // Told after a pass that changed the queue (the pass says so) or the gate's text; never throws.
+  // Must not throw. Called after a pass changes the queue or gate state.
   onChange: () => void;
   recheckMs?: number;
 }
 
 const refText = (ref: TicketRef): string => `${ref.workspace}/${ref.ticket}`;
 
-// The run queue's resource gate: the ticket a breach blocks with its reason, the unreadable metrics
-// of the latest sample and one timer that wakes the queue a minute after a pass found a breach.
-// Passes run one at a time (the queue's chain); runPass wraps each.
+// Wrap each serialized queue pass in runPass before sampling tickets.
 export class QueueResourceGate {
   readonly #check: QueueResourceCheck | undefined;
   readonly #schedule: () => void;
@@ -148,7 +128,6 @@ export class QueueResourceGate {
   readonly #onChange: () => void;
   readonly #recheckMs: number;
   #blocked: { ref: TicketRef; reason: string } | null = null;
-  // The breach the running pass found; null until it finds one.
   #found: { ref: TicketRef; reason: string } | null = null;
   #unreadable: ResourceMetric[] = [];
   #timer: NodeJS.Timeout | undefined;
@@ -162,10 +141,8 @@ export class QueueResourceGate {
     this.#recheckMs = options.recheckMs ?? RESOURCE_RECHECK_MS;
   }
 
-  // Runs one pass (it returns whether it changed the queue), then, however it ends, sets the gate
-  // by what it found: a breach blocks its ticket and arms the wake-up unless one is pending; none
-  // clears the block and the wake-up. onChange when the pass changed the queue or the gate's state
-  // changed.
+  // The pass returns whether it changed the queue. Keep an existing wake-up so repeated passes
+  // cannot delay the resample.
   async runPass(pass: () => Promise<boolean>): Promise<void> {
     const before = this.#key();
     this.#found = null;
@@ -192,9 +169,7 @@ export class QueueResourceGate {
     }
   }
 
-  // Samples the machine for a ticket about to start: allow, blocked (a breach: nothing starts in this
-  // pass) or stopped (the queue closed or the update marker appeared during the sample: nothing is
-  // claimed and the sample is dropped). Only a published sample replaces the unreadable metrics.
+  // Discard a sample if the queue closes or updates while the read is in flight.
   async check(ref: TicketRef): Promise<ResourceGateOutcome> {
     if (this.#check === undefined) {
       return 'allow';
@@ -211,9 +186,7 @@ export class QueueResourceGate {
     return 'blocked';
   }
 
-  // The queue's next line: the breach while it blocks next and visible (a slot free, the queue not
-  // held, parked, updating or closed), else next or "nothing ready", each with "; <metric>
-  // unreadable" for the latest sample's unreadable metrics; nothing without either.
+  // Show a breach only if the next ticket could otherwise start. Always show unreadable metrics.
   view(next: TicketRef | null, visible: boolean): { next_text?: string; resource_blocked?: true } {
     const notes = this.#unreadable.map((metric) => `; ${metric} unreadable`).join('');
     const blocked = this.#blocked;
@@ -223,14 +196,12 @@ export class QueueResourceGate {
     return notes === '' ? {} : { next_text: `${next === null ? 'nothing ready' : refText(next)}${notes}` };
   }
 
-  // The wake-up goes, and no pending sample arms it again.
   close(): void {
     this.#closed = true;
     clearTimeout(this.#timer);
     this.#timer = undefined;
   }
 
-  // What the gate's words depend on, for runPass's comparison: the block and the unreadable metrics.
   #key(): string {
     return JSON.stringify([this.#blocked, this.#unreadable]);
   }

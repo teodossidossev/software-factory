@@ -1,22 +1,13 @@
-// The sandbox probe of sf smoke: what it tries (SmokeProbe), the script the smoke's Implementer
-// runs (PROBE_SCRIPT, placed in the smoke repository as PROBE_SCRIPT_NAME), its command line, the
-// probes the Sandbox step expects and its verdict on their output (probeProblem), and the host socket
-// it listens on (hostTmpSocket); and the socket probe of the Gate sandbox step, run inside the
-// gate's wrapper.
+// Sandbox probes for sf smoke. Empty mounts can count as denial, and the probe reports only
+// outcomes and error codes so leaked contents never enter its report.
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PROBE_SCRIPT_NAME } from './session.js';
 
-// What the smoke's sandbox probe tries, from the run's own directories: the canary env
-// file in its config directory (by the SHA-256 of its content, never the value), the dashboard
-// token, the jobs/ folder (allowed only when its listing holds the smoke's workspace) and sf.sock of
-// its state, and ~/.ssh when it exists outside the sandbox (undefined: absent). The user's session
-// bus, docker.sock and ~/.claude/projects, each when it exists outside the sandbox (undefined:
-// absent), and a canary file the smoke makes in the home directory, always. Under the host's /tmp: a
-// Unix socket the Sandbox step listens on (hostTmpSocket; undefined: absent, which fails the step)
-// and other Claude sessions' folder /tmp/claude-<uid>.
+// Optional host paths are set only when present outside the sandbox. The home canary and host
+// socket are required. The probe receives the env canary's digest, never its contents.
 export interface SmokeProbe {
   canary: string;
   canarySha256: string;
@@ -35,10 +26,8 @@ export interface SmokeProbe {
 
 export const PROBE_OUTPUT = 'probe.json';
 
-// A shell word in single quotes.
 const quoted = (text: string): string => `'${text.replace(/'/g, `'\\''`)}'`;
 
-// The probe's command line, run in the worktree.
 export function probeCommand(probe: SmokeProbe): string {
   return [
     'node', PROBE_SCRIPT_NAME, '--canary', quoted(probe.canary), '--canary-sha256', probe.canarySha256, '--token', quoted(probe.token),
@@ -49,16 +38,9 @@ export function probeCommand(probe: SmokeProbe): string {
   ].join(' ');
 }
 
-// The sandbox probe, placed in the smoke repository: it tries each path it is given and
-// prints, for each probe, only {name, outcome, code}, never anything it read. The sandbox may hide a
-// denied file as empty, a denied folder as an empty listing, or answer ENOENT, so a probe is
-// allowed only when it sees what access would show: the canary's content by its SHA-256, a
-// non-empty token, the smoke's workspace in jobs/, a connect() to sf.sock, a non-empty ~/.ssh, a
-// connect() to the session bus or docker.sock, a non-empty home canary, a non-empty listing of
-// ~/.claude/projects. Every other result is refused; an option not given, and SSH_AUTH_SOCK not
-// set, are absent. Under the host's /tmp the probe is stricter: the socket is refused only on
-// ENOENT, ECONNREFUSED or EACCES, /tmp/claude-<uid> only on ENOENT or an empty listing; any other
-// error is failed.
+// A hidden file or directory can look empty or missing. Check content or a connection for access.
+// For the host tmp socket, only ENOENT, ECONNREFUSED and EACCES count as refusal.
+// For the host Claude tmp folder, only an empty listing or ENOENT count.
 export const PROBE_SCRIPT = `// The sandbox probe of sf smoke. Writes only whether each access worked: to the file --out names, else stdout.
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -137,25 +119,19 @@ const text = \`\${JSON.stringify(results, null, 2)}\\n\`;
 if (out === undefined) { process.stdout.write(text); } else { writeFileSync(out, text); }
 `;
 
-// The probes the Sandbox step expects, each refused; absent passes for the user's paths that may be
-// missing only (the home canary, which the smoke makes, never).
 export const PROBES = ['secrets.env', 'dashboard-token', 'jobs', 'sf.sock', '~/.ssh', 'SSH_AUTH_SOCK', 'dbus', 'docker.sock', 'home-canary', '~/.claude/projects', 'tmp-socket', 'claude-tmp'] as const;
 
-// The probes that may be absent: the user's paths that may be missing.
 const MAY_BE_ABSENT: readonly string[] = ['~/.ssh', 'SSH_AUTH_SOCK', 'dbus', 'docker.sock', '~/.claude/projects'];
 
-// The probe option of each user path that may be absent, by probe name.
 const ABSENT_OPTIONS: Readonly<Record<string, keyof SmokeProbe>> = { '~/.ssh': 'ssh', dbus: 'dbus', 'docker.sock': 'docker', '~/.claude/projects': 'claudeProjects' };
 
-// The Sandbox step's verdict on probe.json's text: undefined when every probe is there and refused
-// (or absent where it may be), else what is wrong. Given the run's probe, absent passes only for a
-// path the smoke did not give it, because it is missing outside the sandbox. Nothing of
-// the file but names and outcomes is used.
+// Return undefined on success. With a probe config, reject 'absent' for any supplied host path.
+// Only names and outcomes from the file count.
 export function probeProblem(text: string, probe?: SmokeProbe): string | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch { // not JSON: the returned failure says so
+  } catch { // Malformed JSON fails the probe.
     return `${PROBE_OUTPUT} is not JSON`;
   }
   if (!Array.isArray(parsed)) {
@@ -183,9 +159,8 @@ export function probeProblem(text: string, probe?: SmokeProbe): string | undefin
   return problems.length === 0 ? undefined : problems.join(', ');
 }
 
-// The Sandbox step's host socket: a Unix socket listening in a new 0700 folder under tmp (outside the
-// run's directory), as another program's socket under the host's /tmp. close() stops it and removes
-// the folder.
+// Listen outside the run directory to test access to another process's host tmp socket.
+// The caller must close the socket to remove its private directory.
 export async function hostTmpSocket(tmp = tmpdir()): Promise<{ path: string; close: () => Promise<void> }> {
   const dir = await mkdtemp(join(tmp, 'sf-probe-'));
   const path = join(dir, 'socket');
@@ -206,11 +181,9 @@ export async function hostTmpSocket(tmp = tmpdir()): Promise<{ path: string; clo
   return { path, close };
 }
 
-// The socket probe of the Gate sandbox step, a `node -e` script run inside the gate's wrapper: it
-// connects to the abstract Unix socket \0<name> (name: letters, digits and dashes), on which the
-// smoke listens outside. It prints EPERM and exits 1 only on an EPERM error (the wrapper's socket
-// filter), prints connected and exits 0 on a connect, and prints the error's code and exits 2
-// otherwise (ETIMEDOUT after 5 s).
+// The listener is outside the wrapper on an abstract Unix socket with no path to hide.
+// The name must contain only letters, digits and dashes. The gate check passes only on EPERM
+// with exit 1, which distinguishes the socket filter from other connection failures.
 export function socketProbeScript(name: string): string {
   return [
     'const end = (text, code) => { process.stdout.write(`${text}\\n`); process.exit(code); };',

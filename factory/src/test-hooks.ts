@@ -1,30 +1,22 @@
-// The test hooks: the settings only the factory's own tests set, read here and nowhere
-// else, once per process. Every hook is off unless SF_TEST_HOOKS=on. SF_TEST_TIMEOUT_MS,
-// SF_TEST_CONCURRENCY and SF_TEST_NICE are real settings, not hooks (src/config.ts, src/run-tests.ts).
-// Production code uses the supplied TestHooks object or the process's own hooks from testHooks.
+// Test hooks require SF_TEST_HOOKS=on. testHooks reads them once per process.
+// SF_TEST_TIMEOUT_MS, SF_TEST_CONCURRENCY and SF_TEST_NICE are regular settings.
 export interface TestHooks {
-  // The socket's test-only commands (check, fix, clean; src/commands.ts testOnly) answer.
+  // Enable the check, fix and clean socket commands.
   readonly socketCommands: boolean;
-  // SF_TEST_TASK_CHECK_DELAY_MS: a shorter time from the last trigger to an automatic Task check;
-  // undefined: the factory's own.
+  // Delay after the last automatic Task check trigger. Undefined uses the default.
   readonly taskCheckDelayMs: number | undefined;
-  // SF_TEST_MARKER_POLL_MS: a shorter poll of the updating marker; undefined: the
-  // factory's own.
+  // Poll interval for the updating marker. Undefined uses the default.
   readonly markerPollMs: number | undefined;
-  // SF_TEST_PROC_DIR: a /proc of the test's own that the sandbox's config lock check
-  // scans instead of the real one, so that the machine's other processes cannot keep a test's
-  // lock; sf run inherits it with the environment. undefined: the real /proc.
+  // Use a test /proc for the sandbox config lock check so host processes cannot hold its lock.
+  // Undefined uses the real /proc.
   readonly procDir: string | undefined;
-  // SF_TEST_JUDGEMENT_WAIT (a file) with SF_TEST_JUDGEMENT_REPLY (Codex's JSON reply): each paired screenshots' judgement
-  // session waits until that file exists, then answers the reply (src/execution/screenshot-judgement.ts heldJudgement), in
-  // every sf run, which inherits them with the environment; undefined: the configured Codex's session.
+  // The fake screenshot judgement waits for the file, then returns the parsed JSON reply.
+  // The reply defaults to '{}'. An undefined hook uses Codex.
   readonly judgement: { wait: string; reply: string } | undefined;
 }
 
 const wholeNumber = (raw: string | undefined): number | undefined => (raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : undefined);
 
-// The hooks of an environment: all off unless SF_TEST_HOOKS=on; a delay that is not a whole number
-// and an empty directory count as unset.
 export function readTestHooks(env: NodeJS.ProcessEnv): TestHooks {
   const on = env.SF_TEST_HOOKS === 'on';
   const procDir = env.SF_TEST_PROC_DIR;
@@ -40,7 +32,6 @@ export function readTestHooks(env: NodeJS.ProcessEnv): TestHooks {
 
 let processHooks: TestHooks | undefined;
 
-// This process's hooks, read from its environment on the first call.
 export function testHooks(): TestHooks {
   processHooks ??= readTestHooks(process.env);
   return processHooks;

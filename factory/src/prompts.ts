@@ -1,7 +1,4 @@
-// The fixed block the factory appends to every prompt it sends to the Implementer: the factory's
-// rules and the Report template, which the Implementer cannot read anywhere else; and the prompts
-// of the MR text turn and the automatic landing's merge conflict turn; the Task check's prompt; the
-// user's messages as the prompts of the sessions that read a change hold them.
+// Build prompts for factory turns, plan checks, digests and stop explanations.
 import type { CheckChain, PreparedPoint } from './builds-on.js';
 import { checkDecisionLines, type DecisionDocs } from './decisions.js';
 import type { UserMessage } from './job-stream.js';
@@ -13,12 +10,10 @@ import { SKILL_BLOCKS_LINE } from './skills.js';
 import type { CheckFinding } from './task-check.js';
 import { TASK_DIR } from './task-file.js';
 
-// The tests line of FACTORY_PROMPT_RULES, and the one that replaces it when the workspace has a test
-// command: the factory then runs the whole suite itself at Clean, so the Implementer does not, even
-// where a recurring check or the Task's Acceptance names it.
 const OWN_SUITE_TESTS_LINE = "- While working, run the tests of the files you change; run the repository's full test suite once, before the report.";
 const FACTORY_SUITE_TESTS_LINE = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite, even where a recurring check or the Task's Acceptance names it: the factory runs it itself once the reviews are clean, and a failure comes back to you as a Tests Fix.";
 
+// Include these rules and the Report template in prompts because the Implementer has no copy.
 export const FACTORY_PROMPT_RULES = `Rules from the Software Factory:
 - Do not commit, stage, stash, push or switch branches; the factory handles Git after review.
 - Do not edit .software-factory/<ticket>.md; the Context owner owns it.
@@ -35,16 +30,12 @@ ${OWN_SUITE_TESTS_LINE}
 - Answer each Fix item: fixed; contested only with evidence a reviewer can check without you (a path:line in the worktree, a test name, a §section of the Task file, or the user's own message to this job quoted as: user message "<its exact words, at least 8 characters>"), else it reads as open; escalated only when it turns on something only the user knows, outside the repository and the Task file (the note is the question); left for nits only. An item that conflicts with the Task file only because the user's message asked for what you did is contested with that message, never escalated.
 - When a skill needs a fixed point, it is the base commit <base>, and the change is the uncommitted worktree against it; the spec is the Task file; there is no issue tracker. Never ask the user; where a skill's step conflicts with these rules (commit, push, ask), these rules win.`;
 
-// The line of factoryPrompt that names the Task's images; the job stream recognises it.
+// Keep the format in sync with the image line that job-stream strips.
 export function imagesLine(dir: string, names: readonly string[]): string {
   return `The Task's images are in ${dir}: ${names.join(', ')}. Read them when you need them.`;
 }
 
-// first: the command or the user's message; iteration: the number of the iteration to be published.
-// images: the job's images, dir the absolute path of their folder in the worktree; with
-// any, one line names them before the rules. base: the job's base commit, null when it has none.
-// testCommand: the job's workspace has a test command; the tests line then leaves the whole suite to
-// the factory.
+// With a workspace test command, leave the full suite to the factory.
 export function factoryPrompt(first: string, ticket: string, iteration: number, images?: { dir: string; names: string[] }, base: string | null = null, testCommand = false): string {
   const line = images !== undefined && images.names.length > 0 ? `${imagesLine(images.dir, images.names)}\n\n` : '';
   const block = testCommand ? FACTORY_PROMPT_RULES.replace(OWN_SUITE_TESTS_LINE, FACTORY_SUITE_TESTS_LINE) : FACTORY_PROMPT_RULES;
@@ -52,23 +43,18 @@ export function factoryPrompt(first: string, ticket: string, iteration: number, 
   return `${first}\n\n${line}${rules}`;
 }
 
-// The cost record of an iteration (meta.json) the next one is measured from.
 export interface CostMark {
   cost_usd_total: number | null;
-  // Absent in a meta.json written without it.
   session_id?: string | undefined;
 }
 
-// A cost in dollars rounded to millionths.
 export function roundUsd(usd: number): number {
   return Math.round(usd * 1e6) / 1e6;
 }
 
-// This iteration's cost from the SDK's cumulative total of session sessionId, plus carried (the spend
-// of sessions a fresh fix round ended after their last published iteration). The previous
-// iteration's total is subtracted when it is of the same session (a previous meta.json without
-// session_id counts as the same) and not above this total; otherwise a new session started, and its
-// total is this iteration's cost. Without a total, the carried spend alone (null when none).
+// The SDK total is cumulative. Subtract the previous total for the same session if it
+// does not exceed the new total. A missing previous session ID counts as the same session.
+// Add unpublished spend carried from sessions that ended before it could be recorded.
 export function iterationCost(total: number | null, previous: CostMark | undefined, sessionId: string | undefined, carried = 0): number | null {
   if (total === null) {
     return carried > 0 ? roundUsd(carried) : null;
@@ -78,8 +64,7 @@ export function iterationCost(total: number | null, previous: CostMark | undefin
   return roundUsd((sameSession && previousTotal !== null && total >= previousTotal ? total - previousTotal : total) + carried);
 }
 
-// One level-2 section of the Handbook, from its heading up to the next level-2 heading outside a
-// fenced code block (the MR template's fence contains "## " lines of its own).
+// Ignore headings inside fences because the MR template contains its own headings.
 export function handbookSection(text: string, heading: string): string {
   const lines = text.split('\n');
   const start = lines.findIndex((line) => line.trimEnd() === heading);
@@ -106,24 +91,17 @@ export interface MrPromptInput {
   targetRef: string;
   targetCommit: string;
   attempt: number;
-  // The error message of the previous attempt, on a retry.
   previousError?: string | undefined;
-  // The loaded Handbook text; its Git rules and MR template are sent verbatim.
+  // Send the Git rules as written, along with the default MR template if selected.
   handbook: string;
-  // A quick fix's MR preparation: the job's MR text, to write back as it is but where the fix
-  // makes it wrong; null when it could not be read; undefined otherwise, and when the job has none.
+  // Null means the quick fix's prior MR text could not be read.
   mrText?: string | null | undefined;
-  // The job's form of the title and the text; the factory's when left out.
   form?: MrForm;
-  // The ### Checks lines of the factory's own runs on this change (src/test-command.ts's checksLine),
-  // whether or not the form has a place for them.
+  // Include factory checks even when the form has no Checks section.
   checks?: readonly string[];
 }
 
-// The note after the user's message in a quick fix's turn (sf quickfix): the fix stays small and
-// away from the paths that send it to the full loop, and only fast checks run. Its first line
-// (QUICK_FIX_LEAD) and its last (QUICK_FIX_END) are fixed: the Stream cuts the note
-// (src/job-stream.ts) and shows the user's words alone.
+// Keep the boundary lines around the note so the Stream can strip it.
 export const QUICK_FIX_LEAD = 'This is a quick fix of the change the user has for review: make only the change asked above.';
 export const QUICK_FIX_END = 'Report those checks in ## Checks, each with its result.';
 export function quickFixNote(maxLines: number, maxFiles: number): string {
@@ -135,10 +113,8 @@ export function quickFixNote(maxLines: number, maxFiles: number): string {
   ].join('\n');
 }
 
-// The slice line of the MR text: the writer reads the keys from the Task file in its worktree.
 const mrSliceRule = (heading: string): string => `If the Task file's front matter has both \`part_of:\` and \`slice: N/M\`, begin \`${heading}\` with the bullet \`- Slice N of M of <part_of>.\``;
 
-// The section that a workspace's template puts in the place of the Handbook's "MR template".
 const templateSection = (template: string): string => [
   '## MR template',
   '',
@@ -146,15 +122,11 @@ const templateSection = (template: string): string => [
   '<mr_template>', template.replace(/\n+$/, ''), '</mr_template>',
 ].join('\n');
 
-// The paragraph on a workspace's own form of the title, the prompt's last.
 const titleParagraph = (form: string, ticket: string): string => [
   `This workspace has its own form of the title. It takes the place of the header that the Git rules and the MR template name: \`${askedTitle(form, ticket)}\`. At most ${MAX_HEADER_CHARS} characters, no trailing period.`,
   ...(titleTypes(form).length > 0 ? [`\`<type>\` is one of ${titleTypes(form).join(', ')}, chosen from what the Task file asks for.`] : []),
 ].join(' ');
 
-// The prompt of the MR text turn at Clean. FACTORY_PROMPT_RULES is not sent here: this turn writes
-// the MR text only; the Task-file rule and the Report form are restated instead. The Handbook's
-// sections go whole; what a workspace's form changes stands beside them, or in the place of a whole one.
 export function mrPrompt(input: MrPromptInput): string {
   const { ticket, branch, targetRef, targetCommit, form = DEFAULT_MR_FORM, checks = [] } = input;
   const path = `${TASK_DIR}/${ticket}.mr.md`;
@@ -196,14 +168,10 @@ export interface ConflictPromptInput {
   ticket: string;
   targetRef: string;
   targetCommit: string;
-  // The files the stopped merge left unmerged.
   files: string[];
 }
 
-// The prompt of the merge conflict turn of the automatic landing's recovery
-// (src/execution/auto-land-recovery.ts): the factory merged the base into the pushed branch and the
-// merge stays in progress; the Implementer only edits the listed files, the factory stages them and
-// commits the merge. No rebase, no amend, no force push: the branch was pushed.
+// Resolve the merge in progress on the pushed branch to avoid rewriting its history.
 export function mergeConflictPrompt(input: ConflictPromptInput): string {
   const { ticket, targetRef, targetCommit, files } = input;
   return [
@@ -222,25 +190,8 @@ export function mergeConflictPrompt(input: ConflictPromptInput): string {
   ].join('\n');
 }
 
-// The prompt of the Task check (src/task-check.ts): what it is and how to answer, then, when the
-// workspace has decision documents, how to check against them and their list (src/decisions.ts),
-// the <skill> blocks of the checker's list and the <rules> block when there are any, then, for a Task
-// with builds_on whose chain is not all merged, the <builds_on_task> blocks of the Tasks it builds on
-// (src/builds-on.ts: checkChain; nearest first, the ones the cap left out named and taken as given),
-// then the Task file. Nothing else: no conversation, job, review or ledger. Without a chain the
-// prompt has neither the blocks nor their lines. With prepared (the checkout is at the prepared
-// commit of the ticket the Task builds on) the chain is not read: the second line says the checkout
-// holds that ticket's change, and a "- Builds on:" line after the Codebase line says to check the
-// claims about it against the checkout, a path:line that only moved being a nit.
-//
-// With followUp (a follow-up check, src/task-check.ts) it is the same prompt plus the follow-up
-// lines after the verdict line and, before <task_file>, the <previous_findings> block (each finding
-// of the previous check as F<n>, in its order) and the <task_file_diff> block (the unified diff from
-// the text that check read to the current one).
-//
-// With step (a workspace's step that reads the plan beside the check, src/plan-steps.ts) its opening takes
-// the place of the check's, and its lines that of every line from the paraphrase to the verdict but the
-// "- Builds on:" ones, which stay as they are, as does everything else.
+// Omit the dependency Task blocks when the checkout already contains the change they describe.
+// A custom plan step replaces the check instructions but keeps the dependency context.
 export function checkPrompt(
   ticket: string, task: string, rules = '', skills = '', decisions?: DecisionDocs, chain?: CheckChain, prepared?: Pick<PreparedPoint, 'ticket' | 'commit'>, followUp?: FollowUpContext, step?: StepReading,
 ): string {
@@ -287,14 +238,12 @@ export function checkPrompt(
   ].join('\n');
 }
 
-// What a follow-up check is given of the previous check: its findings, in order (F1, F2, ...), and
-// the unified diff from the Task text it read to the current one.
+// Keep findings in their original order so the prompt and result handling assign the same F<n> IDs.
 export interface FollowUpContext {
   findings: readonly CheckFinding[];
   diff: string;
 }
 
-// The follow-up check's own instructions (checkPrompt with followUp).
 export const FOLLOW_UP_LINES: readonly string[] = [
   '- Follow-up: an earlier check of this Task file found the problems in <previous_findings>, numbered F1, F2, …; the Task file was revised since, and <task_file_diff> is the unified diff from the text that check read to the current Task file below.',
   '- previous: for each previous finding, decide whether the current Task file resolves it, verifying against the repository as for any claim, and answer it with its id, `resolved` or `open`, and a note saying why. A finding you cannot verify as resolved is `open`.',
@@ -303,7 +252,6 @@ export const FOLLOW_UP_LINES: readonly string[] = [
   '- previous_id: on each finding, the F<n> of the previous finding it restates (when that finding is still open, possibly reworded or with another severity), or null for a new one. A previous finding you answer `open` and restate under no previous_id is kept as it was.',
 ];
 
-// The <previous_findings> and <task_file_diff> blocks of a follow-up check's prompt.
 function followUpBlocks(followUp: FollowUpContext): string[] {
   return [
     '<previous_findings>',
@@ -321,12 +269,11 @@ function followUpBlocks(followUp: FollowUpContext): string[] {
   ];
 }
 
-// The caps of <user_decisions>, in characters: one message's text, and all the texts sent.
+// The limits count UTF-16 code units in message text only.
 export const MAX_USER_MESSAGE_CHARS = 4000;
 export const MAX_USER_DECISIONS_CHARS = 16000;
 
-// A text cut to at most limit characters, the last one "…", without splitting a surrogate pair (as
-// cut in src/job-stream.ts).
+// Keep surrogate pairs intact when truncating.
 function cutText(text: string, limit: number): string {
   if (text.length <= limit) {
     return text;
@@ -339,22 +286,14 @@ function cutText(text: string, limit: number): string {
   return `${text.slice(0, end)}…`;
 }
 
-// The rule on <user_decisions> of every prompt that holds it, a line's first sentence: the reviewers'
-// (src/review.ts), the last review's and an own step's (src/last-review.ts) and the simplification
-// pass's (src/simplify.ts) each go on with what it means for them.
 export const USER_DECISIONS_RULE = "- The user's messages to the job (<user_decisions>, below) are the user's decisions: where one and the Task file disagree, the message wins, and a later message wins over an earlier one.";
 
-// The lines inside those prompts' <user_decisions>: one <user_message> per message,
-// oldest first, each text cut to MAX_USER_MESSAGE_CHARS; the newest messages whose texts fit in
-// MAX_USER_DECISIONS_CHARS (the newest always), after a line counting the older ones left out;
-// "None." without messages. Every "</user_" in a text, in any case, is written "<\/user_", so a
-// message can close neither its <user_message> nor the <user_decisions> block early.
+// Escape closing user tags so a message cannot terminate its own block or the outer block.
 export function userDecisionLines(messages: UserMessage[]): string[] {
   if (messages.length === 0) {
     return ['None.'];
   }
   const texts = messages.map((message) => cutText(message.text.trimEnd().replace(/<\/(user_)/giu, '<\\/$1'), MAX_USER_MESSAGE_CHARS));
-  // The newest is always kept; then older ones while they fit, up to the first that does not.
   let first = texts.length - 1;
   let size = texts[first]!.length;
   while (first > 0 && size + texts[first - 1]!.length <= MAX_USER_DECISIONS_CHARS) {
@@ -369,9 +308,6 @@ export function userDecisionLines(messages: UserMessage[]): string[] {
   return lines;
 }
 
-// The prompt of the morning digest: the rules, today's date and the Git data of every
-// workspace, with the factory's jobs for My daily, as JSON (src/digest-run.ts builds it, capped at 150,000 characters). The model has no
-// tools but the structured output.
 export function digestPrompt(today: string, language: string, data: unknown): string {
   return [
     'You write the user\'s morning digest of their repositories and a draft of their stand-up ("my daily"), from the Git data and the factory\'s jobs below only. You have no tools besides the structured output.',
@@ -401,11 +337,6 @@ export function digestPrompt(today: string, language: string, data: unknown): st
   ].join('\n');
 }
 
-// The prompt of a stop's plain explanation: the rules, then the stop's data as JSON
-// (src/explain.ts builds and caps it): the Task's title and goal, the stop's code and message, the
-// ledger entries of the stop, the last Report's Done and Open questions, the user's own messages and
-// the stop's real answers. The model has no tools but the structured output; it explains and
-// recommends, it never decides or acts.
 export function explainPrompt(language: string, data: unknown): string {
   return [
     'A job of the Software Factory stopped and waits for the user. Explain to the user, in plain words, what is needed from them, from the data below only. You have no tools besides the structured output. You explain and recommend; you never decide or act.',

@@ -1,24 +1,12 @@
-// One run of a command in bubblewrap, as the test and e2e runners (src/test-command.ts) and the
-// guarded workflow launch (src/execution/workflow-command-launch.ts) start it: bwrap spawned
-// detached (its process group is the sandbox's, killed whole), stdout and stderr piped to the
-// caller's reader as they come, the sandbox's handshake on fd 3 (the start script writes to it once
-// every mount is made, then closes it), stdin given as a buffer or none, one deadline by the clock
-// and the caller's cancellation, and the process group killed on either and when the runner's
-// process exits (--die-with-parent covers a runner that is killed). The deadline is checked by the
-// clock as well as by a timer: Node's timers stand still while the machine is suspended, so a run
-// the machine slept through past its deadline ends within DEADLINE_CHECK_MS of the resume.
-// This module knows processes; it knows nothing about records, jobs or what the command means.
+// Runs one command in a detached bubblewrap process group so cancellation can kill the group.
+// Pass --die-with-parent in the arguments to cover abrupt termination of the runner.
 import { spawn } from 'node:child_process';
 
-// How often a run compares the clock with its deadline.
 export const DEADLINE_CHECK_MS = 1000;
 
-// The stderr a run keeps before its handshake, for the sandbox's own error (bwrap: …).
 const EARLY_STDERR_BYTES = 4096;
 
-// What one spawn is given: bwrap's path and arguments, the working directory, the whole environment,
-// the deadline (ms of the clock), the clock, the signal that cancels it, the stdin bytes (none: an
-// empty stdin), and the reader of the output, chunk by chunk, by its stream.
+// Both deadline and clock() use milliseconds.
 export interface SandboxSpawn {
   bwrap?: string;
   args: readonly string[];
@@ -29,22 +17,18 @@ export interface SandboxSpawn {
   signal: AbortSignal;
   stdin?: Buffer;
   onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
-  // Told once when the handshake comes on fd 3.
+  // Called on the first fd 3 chunk.
   onStarted?: () => void;
-  // Every chunk that comes on fd 3, raw, the handshake included (the e2e comparison's run at the
-  // target reads its command's ending there, src/e2e-command.ts); any of them marks the start.
+  // Includes the handshake. The e2e target also sends its command's outcome on fd 3.
   onFd3?: (chunk: Buffer) => void;
 }
 
-// How a spawn ended: bwrap could not be spawned (its error), or it ended with an exit code or a
-// signal; started: the handshake came on fd 3 (the command ran); timedOut: the deadline killed it;
-// aborted: the signal did; earlyStderr: what stderr said before the handshake (at most 4 KiB).
+// started means we received the handshake that the setup script sends after mounting.
 export type SandboxEnd =
   | { kind: 'spawn_error'; error: Error; aborted: boolean }
   | { kind: 'exited'; code: number | null; signal: NodeJS.Signals | null; started: boolean; timedOut: boolean; aborted: boolean; earlyStderr: string };
 
-// Runs bwrap once (the file's header). Never throws; resolves once the process group's leader has
-// closed its streams, the timers cleared and the listeners removed.
+// Spawn errors emitted by the child are returned as results.
 export function spawnCommandSandbox(options: SandboxSpawn): Promise<SandboxEnd> {
   return new Promise((resolve) => {
     let started = false;
@@ -60,15 +44,15 @@ export function spawnCommandSandbox(options: SandboxSpawn): Promise<SandboxEnd> 
       }
       try {
         process.kill(-child.pid, 'SIGKILL');
-      } catch { // the group is already gone
+      } catch { // The group may have exited before the signal arrived.
       }
     };
     const expire = (): void => {
       timedOut = true;
       killGroup();
     };
-    // A timer of the time left at the spawn stays, for a clock that is set back; a clock set
-    // forward past the deadline ends the run early, as a sleep would.
+    // The timer covers a clock set back. Poll the clock to catch a deadline passed during
+    // suspend or a forward clock jump.
     const timer = setTimeout(expire, Math.max(0, options.deadline - options.clock()));
     const check = setInterval(() => {
       if (options.clock() >= options.deadline) {
@@ -80,19 +64,20 @@ export function spawnCommandSandbox(options: SandboxSpawn): Promise<SandboxEnd> 
       killGroup();
     };
     options.signal.addEventListener('abort', onAbort, { once: true });
-    // An abort while the caller prepared the sandbox fired before the listener.
+    // Catch an abort that fired before the listener was attached.
     if (options.signal.aborted) {
       onAbort();
     }
     process.once('exit', killGroup);
     if (options.stdin !== undefined && child.stdin !== null) {
-      // A command that does not read its input closes the pipe early: that is its business.
+      // A command can close stdin before reading the whole buffer.
       child.stdin.on('error', () => undefined);
       child.stdin.end(options.stdin);
     }
     child.stdout!.on('data', (chunk: Buffer) => options.onOutput?.(chunk, 'stdout'));
     child.stderr!.on('data', (chunk: Buffer) => {
       options.onOutput?.(chunk, 'stderr');
+      // Keep whole decoded chunks, so the final chunk can take the text past the threshold.
       if (!started && earlyStderr.length < EARLY_STDERR_BYTES) {
         earlyStderr += chunk.toString('utf8');
       }
@@ -117,6 +102,7 @@ export function spawnCommandSandbox(options: SandboxSpawn): Promise<SandboxEnd> 
       resolve(end);
     };
     child.once('error', (error) => done({ kind: 'spawn_error', error, aborted }));
+    // Wait for the streams to close so the result includes output buffered at process exit.
     child.once('close', (code, signal) => done({ kind: 'exited', code, signal, started, timedOut, aborted, earlyStderr }));
   });
 }

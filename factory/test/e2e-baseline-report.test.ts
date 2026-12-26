@@ -5,7 +5,7 @@
 // status, proves nothing) and the order of the checks before the report, the agreement of the
 // target's exit code with its report, and the
 // comparison's evidence text with its labels redacted (an ordinal for a withheld one), read back.
-// Classic runs read no spec report and gain no field.
+// Without opt-in, the collector reads no spec report and adds no field.
 import assert from 'node:assert/strict';
 import { link, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -179,7 +179,7 @@ test('order: a timeout before a run that could not happen, that before no exit s
   assert.equal(compareTarget(['a'], record(143), { absent: true }, TARGET, term).reason, 'the run at the target ended on SIGTERM');
 });
 
-test('file: read only when asked, as a regular file of a single link within 256 KiB; a link, a hard link, a folder or a larger file is refused; classic reads none', async () => {
+test('Only an opted-in report is read, and only from a regular single-link file within 256 KiB', async () => {
   let count = 0;
   const folder = async (): Promise<string> => {
     count += 1;
@@ -194,7 +194,7 @@ test('file: read only when asked, as a regular file of a single link within 256 
   assert.ok(asked.specReport !== undefined && 'bytes' in asked.specReport);
   assert.equal(asked.specReport.bytes.toString('utf8'), valid);
   assert.deepEqual(asked.omissions, []);
-  // A classic run: no field, no omission, whatever the folder holds.
+  // Without opt-in, the report adds neither a field nor an omission.
   const classic = await collectArtifacts(plain);
   assert.equal('specReport' in classic, false);
   assert.deepEqual(classic.omissions, []);

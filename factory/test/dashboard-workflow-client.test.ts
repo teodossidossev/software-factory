@@ -1787,8 +1787,7 @@ function reviewRows(page: Page, key: string): string[] {
   return first === -1 ? [] : all.slice(first).map(([name, text]) => `${name}|${text}`);
 }
 type Classic = Awaited<ReturnType<typeof classic>>;
-// The answer of a server that tells two engines apart: each launch setting, limit and review once for
-// each of them, and the workspace's engine in form.
+// A legacy response with engine-keyed settings and a workspace engine field.
 function ofTwoEngines(selection: Classic, engine: string): Record<string, unknown> {
   const twice = <T>(value: T): { classic: T; workflow: T } => ({ classic: value, workflow: value });
   return {

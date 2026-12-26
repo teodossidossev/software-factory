@@ -1,22 +1,8 @@
-// The checkpoint of a job's frozen workflow (ADR 0006): workflow.checkpoint.json in the job's
-// folder, beside workflow.snapshot.json (src/workflow-snapshot.ts), so a job resumes where it was
-// after an interruption or a takeover (src/workflow-recovery.ts). Its types, its validation, the
-// derivation of an effect's key and the checks of a join or plan against the snapshot (nodeIds,
-// joinFits, planFits, freshAttempt); src/workflow-checkpoint.ts reads and writes it.
-//
-// The evaluator's types are reused (src/workflow-evaluator.ts): the position is WorkflowPosition
-// split into the cursor (position: stepId, attempt) and the counters (iterations, edgeUses); the
-// context keeps WorkflowContext's facts, edgeCapSettings and providerLimit, with its usage and
-// results beside it; decisions are WorkflowDecision.
-//
-// Nothing in it is a credential, a prompt, a transcript or an absolute path: findings are kept as
-// review-results.ts keeps them (safeText, safePath, a withheld path's line cleared), an artifact is
-// a path relative to the job's folder, a session reference is the provider's opaque handle.
-//
-// An effect is a Git write a delivery step makes: a commit or a push. Its intent is recorded
-// before it runs, its receipt once it ran, and a proof is what a probe of the repository found
-// when the outcome was not recorded. The key names the effect whatever the attempt: the canonical
-// SHA-256 (src/workflow-snapshot.ts's canonicalSha256) of the intent's fields but key and attempt.
+// workflow.checkpoint.json records progress against the job's frozen snapshot (ADR 0006).
+// Keep credentials, prompts, transcripts and absolute paths out of this file.
+// The store scrubs findings and clears the line when it withholds a path.
+// Record Git effect intent before the write and the receipt after it. If the receipt is
+// missing after a crash, probe the repository before repeating a potentially completed write.
 import { z } from 'zod';
 import type { DeliveryResultRef } from './review-result-store.js';
 import { BASELINE_DISPOSITIONS, type E2eBaselineDisposition } from './e2e-baseline-report.js';
@@ -39,27 +25,23 @@ import { budgetEventId, type BudgetWarning, budgetWarningSchema, USAGE_OF } from
 
 export const CHECKPOINT_FILE = 'workflow.checkpoint.json';
 
-// A provider whose usage an attempt is expected to report: Claude in SDK USD, Codex in input plus
-// output tokens.
+// Claude usage is SDK USD. Codex counts input plus output tokens.
 export type UsageKey = LimitProvider;
-// An attempt's readings by provider; a missing or null reading of an expected provider leaves its
-// total incomplete.
+// A missing or null reading of an expected provider leaves its total incomplete.
 export type Usage = Partial<Record<UsageKey, number | null>>;
 
-// A session an attempt left: its provider, the step whose attempt left it and the opaque handle.
 export interface SessionReference {
   provider: LimitProvider;
   sourceStepId: string;
+  // Opaque handle issued by the provider.
   reference: string;
 }
 
-// The unified result an attempt's adapter published, bound by its canonical path relative to the
-// job's folder (src/review-result-store.ts's helpers), its step and iteration, and the lowercase
-// SHA-256 of the sidecar's bytes as read when it was bound.
+// The result path is relative to the job folder. The digest covers the exact bytes
+// read when the adapter result was bound.
 export type BoundResultRef = DeliveryResultRef & { step: ResultStep | DeliveryStep; iteration: number; sha256: string };
 
-// The user's Accept over a proved failure: when, the stop's code it answered, and the attempt of
-// the unified result it accepts (the attempt's own adapterAttempt, or a joined child's).
+// Accept targets the adapter's attempt ID, which can belong to a joined child.
 export interface AcceptRecord {
   at: string;
   code: string;
@@ -71,44 +53,37 @@ export interface AttemptRecord {
   startedAt: string;
   usageKeys: UsageKey[];
   disposition: 'active' | 'interrupted' | 'completed';
-  // Files the attempt kept, relative to the job's folder.
+  // Paths are relative to the job folder.
   artifacts: string[];
-  // The unified result's attempt id the adapter published (resultRef names the same).
   adapterAttempt?: string;
   resultRef?: BoundResultRef;
-  // A reused check: the original passing run, by its iteration and attempt.
+  // The original passing run of a reused check.
   sourceRef?: CommandSource;
   accept?: AcceptRecord;
-  // When a stock launch of the attempt passed the final budget admission (src/execution/workflow-stock-launch.ts).
+  // When the launch passed budget admission.
+  // With admitted_turn, this is the Implementer turn's start.
   admitted_at?: string;
-  // A fused run's Implementer turn stamped at its dequeue (src/execution/implementer-adapter.ts's
-  // stampImplementerTurn): its id; admitted_at then holds the turn's start.
+  // The Implementer turn ID stamped at dequeue.
   admitted_turn?: string;
-  // The sessions of the attempt already charged to the totals, by their records' ids (src/execution/workflow-sessions.ts).
+  // IDs of sessions already charged to usage.
   settled_sessions?: string[];
-  // A failed e2e attempt's comparison with the job's frozen delivery target (src/workflow-e2e-baseline.ts).
+  // Compared against the frozen delivery target.
   e2eBaseline?: E2eBaselineRecord;
-  // These three are only in an older checkpoint, whose Commit ran a turn of its own for a rebase conflict.
-  // Nothing writes them or acts on them; they are here so that such a checkpoint loads. The SHA-256 of
-  // the conflict's rollback record:
+  // Keep these three fields so old rebase conflict checkpoints load.
+  // conflict_record holds the digest of the rollback record.
   conflict_record?: { sha256: string };
-  // The turn: its role, its id and start, the iteration its Implementer record carries and the workflow
-  // iteration (the checkpoint's counter) it ran at.
+  // iteration comes from the Implementer turn. iterations is the checkpoint's workflow counter.
   turn_stamp?: TurnStamp;
-  // The turn's sandbox refusal from before its provider started: the refusal record's job-relative path
-  // and SHA-256, the turn, the Commit attempt, the snapshot and the workflow iteration.
+  // Proof that the sandbox refused the turn before the provider started.
   turn_refusal?: TurnRefusal;
-  // The tree a Design review judges, recorded before its reviewer runs: the only one its proof may pass.
+  // Record before launch to bind the review to this tree.
   design_tree?: string;
-  // A completed Design review's proof, written with its completion (only where the run's frozen
-  // policy has a principle to judge).
+  // Written at completion if frozen policy requires review.
   design_proof?: DesignProofV1;
 }
 
-// What a completed Design review proves: its run, snapshot, iteration, step and checkpoint attempt,
-// the tree recorded for it to judge (null: none), the attempt's own publication bound to it (null: none, an unavailable proof) and the
-// outcome of the effective result (after the step's hooks). Only pass lets a delivery go on
-// (src/execution/workflow-design-proof.ts).
+// Null tree or result means that input could not be bound. Only unavailable allows either.
+// Bind the original publication. The outcome accounts for after hooks and must pass for delivery.
 export interface DesignProofV1 {
   version: 1;
   workspace: string;
@@ -123,16 +98,13 @@ export interface DesignProofV1 {
   outcome: 'pass' | 'findings' | 'unavailable';
 }
 
-// The delivered commit of a run whose delivery needs a design proof: its full OID beside the exact
-// passing commit result it was made by, an attempt of the run. classic: made by the classic fallback
-// of a run pinned to it, whose attempt the checkpoint does not hold.
+// On old runs, classic marks a result whose attempt is outside the checkpoint.
 export interface DeliveredCommit {
   result: BoundResultRef;
   oid: string;
   classic?: true;
 }
 
-// AttemptRecord.turn_refusal: only in an older checkpoint; nothing writes it.
 export interface TurnRefusal {
   path: string;
   sha256: string;
@@ -142,7 +114,6 @@ export interface TurnRefusal {
   iterations: number;
 }
 
-// AttemptRecord.turn_stamp: only in an older checkpoint; nothing writes it.
 export interface TurnStamp {
   role: 'rebase';
   turn: string;
@@ -151,9 +122,8 @@ export interface TurnStamp {
   iterations: number;
 }
 
-// The comparison a completed e2e attempt carries: its verdict, the target commit it ran at, and its
-// evidence file as bound: the path relative to the job's folder and the SHA-256 of its bytes (both
-// null when the file could not be kept or read back, which proves nothing).
+// The evidence path is relative to the job folder. If the file could not be kept
+// or read back, both path and digest are null and the comparison proves nothing.
 export interface E2eBaselineRecord {
   disposition: E2eBaselineDisposition;
   target_commit: string;
@@ -161,17 +131,13 @@ export interface E2eBaselineRecord {
   sha256: string | null;
 }
 
-// A parallel group's attempt as it runs: its plan, each planned child's current attempt, and the
-// completions so far (src/workflow-parallel.ts), keyed by the group's attempt.
 export interface JoinRecord {
   plan: ParallelPlan;
   childAttempts: ChildAttempts;
   completions: ParallelCompletion[];
 }
 
-// Why a run left the workflow for the classic engine, for good: a quick fix, the move of a part, the
-// classic recovery of an interrupted delivery step, or a command the workflow does not declare
-// handled by its classic handler.
+// Saved pin reasons kept so old runs can be read.
 export const SUPERSEDED = ['quick_fix', 'move', 'delivery', 'command'] as const;
 export type Superseded = (typeof SUPERSEDED)[number];
 
@@ -184,19 +150,16 @@ export interface EffectIntent {
   key: string;
   stepId: string;
   attempt: string;
-  // A fully qualified ref (refs/...).
   targetRef: string;
-  // The full commit the effect starts from (a push: the commit pushed).
+  // For a push, the commit being pushed.
   inputCommit: string;
-  // The SHA-256 of the remaining immutable inputs (a commit's: the reviewed tree, the target
-  // commit and its message's digest).
+  // For a commit, binds the reviewed tree, target commit and message digest.
   inputDigest: string;
   kind: 'commit' | 'push';
-  // A push's: the SHA-256 of the remote's credential-free identity; null for a commit.
+  // Digest of the remote's credential-free identity. Null for a commit.
   remoteBinding: string | null;
 }
 
-// The effect as it ran: its full output commit (a push: inputCommit).
 export type EffectReceipt = EffectIntent & { commit: string };
 
 export type EffectProof = { kind: 'present'; receipt: EffectReceipt } | { kind: 'absent' | 'conflicting' | 'unavailable' };
@@ -212,65 +175,51 @@ export interface WorkflowCheckpointV1 {
   workspace: string;
   ticket: string;
   created_at: string;
-  // The digest of the snapshot it was made against.
   snapshot_digest: string;
   position: Pick<WorkflowPosition, 'stepId' | 'attempt'>;
   counters: Pick<WorkflowPosition, 'iterations' | 'edgeUses'>;
   context: Pick<WorkflowContext, 'facts' | 'edgeCapSettings' | 'providerLimit'>;
   usage: WorkflowContext['usage'];
   results: Record<string, WorkflowResult>;
-  // In the order they were allocated (an attempt ID is never an array index).
+  // Keep allocation order so session writes can identify the latest attempt.
   attempts: Record<string, AttemptRecord>;
   decisions: { pending: DecisionEntry | null; last: DecisionEntry | null; applied: string[] };
-  // Each effect's records in order, one per attempt that intended it.
+  // One record per attempt, in order.
   effects: Record<string, EffectRecord[]>;
-  // By provider, then by the step whose attempt left the session: the last one reported,
-  // each by the step's latest attempt at the time (src/workflow-checkpoint.ts's recordSession).
+  // Keep the latest handle per provider and step. Earlier attempts cannot replace it.
   sessions: Partial<Record<LimitProvider, Record<string, { attempt: string; reference: string }>>>;
-  // The parallel groups' attempts, by group attempt.
   joins?: Record<string, JoinRecord>;
-  // Set once the run went to the classic engine (a quick fix, a move); job.json mirrors it.
+  // Saved pin also recorded in job.json for old runs.
   superseded?: Superseded;
-  // The decision requests of the run and their resolutions, by request ID
-  // (src/workflow-decision-records.ts); absent reads as none.
+  // Absent means no requests.
   decision_requests?: DecisionRequests;
-  // What carries out a user's answer or command, by decision:<resolution ID> or
-  // command:<kind>:<attempt> (ContinuationRecord); absent reads as none.
+  // Keys are decision:<resolution ID> or command:<kind>:<attempt>. Absent means none.
   continuations?: Record<string, ContinuationRecord>;
-  // The arbiter's attempts at a request, by request ID (src/workflow-arbiter.ts); absent reads as none.
+  // Absent means no arbitration attempts.
   arbitrations?: Record<string, ArbitrationRecordV1>;
-  // The notice of each resolution the arbiter made, by resolution ID; absent reads as none.
+  // Absent means no notices.
   arbitration_notices?: Record<string, WorkflowArbitrationNoticeV1>;
-  // The run's frozen decision batches, by batch ID (src/workflow-decision-records.ts); absent (a
-  // checkpoint written before batches) reads as none.
+  // Absent means no frozen batches.
   decision_batches?: Record<string, WorkflowDecisionBatchV1>;
-  // The receipts of the run's hook runs, in the order they ran, and the original result each
-  // attempt's after hooks read, by attempt (src/workflow-hook-checkpoint.ts); absent reads as none.
+  // Receipts are in execution order.
   hook_receipts?: HookReceiptV1[];
+  // After hooks read the saved original result.
   hook_results?: Record<string, HookStagedResult>;
-  // The run's budget warning, committed with the first settlement that reached a frozen warning
-  // (src/workflow-checkpoint-budget.ts); absent: none reached.
+  // Committed with the totals that first reached the threshold.
   budget_warning?: BudgetWarning;
-  // The latest passing commit of a delivery that needs a design proof; absent reads as none.
+  // May be recorded before the attempt binds its result or completes.
   delivered_commit?: DeliveredCommit;
-  // The commit the factory last left on the branch of such a run without delivering it (a rebase that
-  // stopped, a resolved conflict, a move that changed the tree): its own, not the user's, at a Restart.
+  // Restart uses this undelivered tip to distinguish factory commits from the user's.
   branch_tip?: string;
 }
 
-// The actions a continuation carries out, and where it goes: the workflow's decision (its classic
-// handler run as the decision's adapter), the classic handler pinned, or the stop (Core's Abort).
-// select_comments and dismiss_comments: the last review's triage, settled with its consumption.
 export const CONTINUATION_ACTIONS = ['accept', 'skip', 'simplify', 'retry', 'settle_findings', 'rerun_review', 'stop', 'say', 'select_comments', 'dismiss_comments'] as const;
 export type ContinuationAction = (typeof CONTINUATION_ACTIONS)[number];
 export const CONTINUATION_ROUTES = ['workflow', 'classic', 'stop'] as const;
 
-// A continuation: its action, the stop it answers as that was published (code and message), when it
-// was carried out (null until then), its route; a workflow route's decision (staged in the same
-// write) and the destination's attempt once begun (null before); a Say's queued request (its ID and
-// the SHA-256 of its bytes), the message the continuation delivers; its journal (intent: the job's
-// iteration at its first staging and its effects, src/workflow-continuation-journal.ts), absent on
-// one staged before the journal.
+// Stage the decision with the continuation. A null destination means no attempt yet.
+// A null continued_at means unfinished. Say binds the queued request by its byte digest.
+// Absent intent means the continuation has no journal.
 export type ContinuationRecord = {
   action: ContinuationAction;
   original_stop: { code: string; message: string };
@@ -279,23 +228,21 @@ export type ContinuationRecord = {
   intent?: ContinuationIntent;
 } &({ route: 'workflow'; decision: WorkflowDecision; destination_attempt: string | null } | { route: 'classic' | 'stop' });
 
-// A continuation's key: decision:<resolution ID> or command:<kind>:<attempt>.
 export const CONTINUATION_KEY = new RegExp(`^(?:decision:[0-9a-f]{64}|command:(?:${COMMAND_KINDS.join('|')}):${ATTEMPT_ID.source.slice(1, -1)})$`);
 
-// The providers whose usage and sessions a checkpoint keeps, in that order.
 export const PROVIDERS = ['claude', 'codex'] as const satisfies readonly LimitProvider[];
 
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 const id = z.string().min(1);
-// A UTC timestamp as jobs.ts keeps its own: ISO 8601 ending in Z, no local time or other offset.
+// Matches the job record's UTC timestamps with a trailing Z.
 const time = z.iso.datetime().refine((text) => Number.isFinite(Date.parse(text)));
 const count = z.int().min(0);
 const attemptId = z.string().regex(ATTEMPT_ID);
 const provider = z.enum(PROVIDERS);
 const edgeUses = z.record(z.string().regex(/^(?:0|[1-9][0-9]*)$/), count);
 const finding = z.strictObject({ severity: z.enum(RESULT_SEVERITIES), path: z.string().nullable(), line: z.int().min(1).nullable(), text: z.string(), source: z.string() });
-// A result's status, or skipped: the step never ran (src/workflow-conditions.ts's SKIPPED).
+// Skipped means the step never ran.
 const result = z.strictObject({ stepId: id, attempt: z.string(), status: z.enum([...RESULT_STATUSES, 'skipped']), findings: z.array(finding), evidence: z.array(resultEvidenceSchema).optional() });
 const source = z.strictObject({ stepId: id, attempt: z.string().nullable(), iterations: count, edgeUses });
 const providerLimit = z.strictObject({ provider, resets_at: time, policy: z.enum(['auto', 'manual']) });
@@ -306,7 +253,6 @@ const stopReason = z.union([
   z.strictObject({ code: z.enum(['edge_cap', 'iteration_cap']), cap: z.int().min(1), ...edgeRef }),
   z.strictObject({ code: z.literal('unresolved_edge_cap'), ...edgeRef }),
   z.strictObject({ code: z.enum(['cost_cap', 'usage_incomplete']), usage: z.enum(['claude_usd', 'codex_tokens']) }),
-  // An enriched cost stop (src/workflow-budget.ts): its usage the provider's, its total at or over the cap.
   z.strictObject({
     code: z.literal('cost_cap'), usage: z.enum(['claude_usd', 'codex_tokens']), provider, measured_total: z.number().min(0), effective_cap: z.number().positive(), source: z.enum(['absolute', 'calibrated']),
   }).refine((reason) => USAGE_OF[reason.provider] === reason.usage && reason.measured_total >= reason.effective_cap),
@@ -325,7 +271,6 @@ const intentFields = {
   key: z.string().regex(SHA256), stepId: id, attempt: attemptId, targetRef: z.string().regex(/^refs\/\S+$/), inputCommit: z.string().regex(COMMIT),
   inputDigest: z.string().regex(SHA256), kind: z.enum(['commit', 'push']), remoteBinding: z.string().regex(SHA256).nullable(),
 };
-// A commit names no remote, a push names one; a push's output is the commit it pushed.
 const intentSchema = z.strictObject(intentFields).refine((intent) => (intent.kind === 'commit') === (intent.remoteBinding === null));
 const receiptSchema = z.strictObject({ ...intentFields, commit: z.string().regex(COMMIT) })
   .refine((receipt) => (receipt.kind === 'commit') === (receipt.remoteBinding === null) && (receipt.kind === 'commit' || receipt.commit === receipt.inputCommit));
@@ -395,29 +340,23 @@ const checkpointSchema = z.strictObject({
   branch_tip: z.string().regex(COMMIT).optional(),
 });
 
-// The key of an effect: the canonical SHA-256 of its intent's fields but key and attempt.
+// The same Git effect keeps its key across replacement attempts.
 export function effectKey(intent: Omit<EffectIntent, 'key' | 'attempt'>): string {
   const { stepId, targetRef, inputCommit, inputDigest, kind, remoteBinding } = intent;
   return canonicalSha256({ stepId, targetRef, inputCommit, inputDigest, kind, remoteBinding });
 }
 
-// Whether a receipt is the outcome of exactly this intent, of the same attempt.
 export function receiptMatches(intent: EffectIntent, receipt: EffectReceipt): boolean {
   const fields = ['key', 'stepId', 'attempt', 'targetRef', 'inputCommit', 'inputDigest', 'kind', 'remoteBinding'] as const;
   return fields.every((field) => intent[field] === receipt[field]) && receiptSchema.safeParse(receipt).success;
 }
 
-// A path relative to the job's folder that stays in it: non-empty /-separated parts, none empty,
-// . or .., no backslash, no leading ~, no control character.
 export function safeArtifactPath(path: string): boolean {
   return path !== '' && !path.startsWith('~') && !/[\\\u0000-\u001f\u007f]/.test(path) && path.split('/').every((part) => part !== '' && part !== '.' && part !== '..');
 }
 
-// Whether an effect is settled as its attempt's disposition requires. A receipt stands beside no
-// proof but the present one it came with: a recorded absence is final, and a conflicting or
-// unavailable stop is settled only by an explicit resolution. An active attempt's effect may
-// still be open; a completed attempt's ran (a receipt) or is proven absent; an interrupted
-// attempt's is proven absent (it ended without it).
+// A completed attempt needs a receipt or proof of absence. An interrupted attempt
+// needs proof of absence. A conflicting or unavailable proof blocks settlement until resolved.
 export function effectSettled({ receipt, proof }: EffectRecord, disposition: AttemptRecord['disposition']): boolean {
   const absent = proof?.kind === 'absent';
   if (receipt !== undefined && proof !== undefined && proof.kind !== 'present') {
@@ -426,13 +365,6 @@ export function effectSettled({ receipt, proof }: EffectRecord, disposition: Att
   return disposition === 'active' || absent || (disposition === 'completed' && receipt !== undefined);
 }
 
-// The rules the shape alone does not hold: the cursor's attempt is an attempt of its step and the
-// only active one; each result is keyed by its step; decision IDs are distinct and the staged one
-// is not applied; artifacts stay in the job's folder; an effect's records carry its key, each
-// derived from its intent, a receipt or present proof matching its intent, each of an attempt of
-// the intent's step and settled as that attempt's disposition requires (effectSettled); a session
-// is of an attempt of its source step; each decision request holds together and binds this run and
-// snapshot (src/workflow-decision-records.ts's entryCoherent), and so does each decision batch (batchCoherent).
 function coherent(checkpoint: WorkflowCheckpointV1): boolean {
   return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint)
     && Object.entries(checkpoint.decision_batches ?? {}).every(([key, batch]) => batchCoherent(key, batch, checkpoint))
@@ -442,16 +374,11 @@ function coherent(checkpoint: WorkflowCheckpointV1): boolean {
     && deliveredCoherent(checkpoint);
 }
 
-// The publication an attempt is bound to, when it is the attempt's own Design review of the iteration;
-// undefined for none, for another step's, attempt's or iteration's, and for one the attempt says it
-// reused (sourceRef: no hook reads it), which no proof may rest on.
+// Design proof requires the attempt's own publication. Returns undefined for a missing,
+// reused or foreign result.
 export const ownReview = ({ resultRef: ref, sourceRef }: AttemptRecord, attempt: string, of: number): BoundResultRef | undefined =>
   (sourceRef === undefined && ref?.step === 'design_review' && ref.attempt === attempt && ref.iteration === of ? ref : undefined);
 
-// A design proof holds together: on its own completed attempt of this run and snapshot, naming the
-// attempt's step and exactly its own bound publication (ownReview; null: none, or a foreign one) and
-// the tree recorded before its reviewer ran (null: none was). A pass or findings needs both; an
-// unavailable one may lack either.
 function designProofCoherent(checkpoint: WorkflowCheckpointV1, attempt: string, record: AttemptRecord, proof: DesignProofV1): boolean {
   const { result: ref } = proof;
   return record.disposition === 'completed' && proof.attempt === attempt && proof.step === record.stepId
@@ -460,10 +387,8 @@ function designProofCoherent(checkpoint: WorkflowCheckpointV1, attempt: string, 
     && proof.tree === (record.design_tree ?? null) && (proof.outcome === 'unavailable' || (proof.tree !== null && ref !== null));
 }
 
-// The delivered commit names a commit's result of an attempt of the run, bound to exactly it once it
-// is bound; one of no attempt of the run is the classic fallback's, on a run pinned to it. Whether
-// that attempt completed and passed is the delivery's own check (src/execution/workflow-design-proof.ts):
-// the commit is recorded before its attempt completes, and an attempt cut off there is interrupted.
+// Bind the commit before publishing its result so a pass always names a recorded commit.
+// A crash can leave the binding alone. Delivery also requires the passing result.
 function deliveredCoherent({ delivered_commit: delivered, attempts, superseded }: WorkflowCheckpointV1): boolean {
   if (delivered === undefined) {
     return true;
@@ -473,9 +398,6 @@ function deliveredCoherent({ delivered_commit: delivered, attempts, superseded }
     : own !== undefined && (own.resultRef === undefined || canonical(own.resultRef) === canonical(delivered.result)));
 }
 
-// The arbiter's records hold together: each arbitration is of a request of the run, under its ID,
-// its attempts numbered from 1 and bound to that request and the run, a resolution it names one the
-// arbiter recorded on that request; each notice is of a resolution the arbiter recorded, under its ID.
 function arbitrationCoherent(checkpoint: WorkflowCheckpointV1): boolean {
   const requests = checkpoint.decision_requests ?? {};
   const byArbiter = (requestId: string, resolution: string): boolean => Object.hasOwn(requests, requestId) && requests[requestId]!.resolutions.some((each) => each.id === resolution && each.actor === 'arbiter');
@@ -485,11 +407,6 @@ function arbitrationCoherent(checkpoint: WorkflowCheckpointV1): boolean {
     && Object.entries(checkpoint.arbitration_notices ?? {}).every(([key, notice]) => notice.resolution_id === key && byArbiter(notice.request_id, key));
 }
 
-// A continuation holds together: a Say's alone carries its request, and a stop's alone goes the stop
-// route; a decision's answers a consumed resolution of the run, a command's names an attempt of the
-// run; a workflow route's decision is staged or applied under its key, and its destination (once
-// begun) an attempt of the step the decision moves to; a journal's Say effect is its own request's,
-// with that request's SHA-256.
 function continuationCoherent(checkpoint: WorkflowCheckpointV1, key: string, record: ContinuationRecord): boolean {
   const [kind, ...rest] = key.split(':');
   const named = rest.at(-1)!;
@@ -526,8 +443,7 @@ function coherentRun(checkpoint: WorkflowCheckpointV1): boolean {
     && Object.values(sessions).every((bySource) => Object.entries(bySource ?? {}).every(([stepId, entry]) => ofStep(entry.attempt, stepId)));
 }
 
-// The attempts that may be active: the cursor's, and each current child attempt of a join whose
-// group attempt may be active (a nested group's children within its active branch too).
+// A join can run its current children only while its group attempt can run.
 export function activeAttempts(checkpoint: Pick<WorkflowCheckpointV1, 'position' | 'joins'>): Set<string> {
   const allowed = new Set<string>(checkpoint.position.attempt === null ? [] : [checkpoint.position.attempt]);
   const joins = checkpoint.joins ?? {};
@@ -548,8 +464,7 @@ export function activeAttempts(checkpoint: Pick<WorkflowCheckpointV1, 'position'
   return allowed;
 }
 
-// The unified results an Accept on this attempt may target: its own adapter's, and for a group's
-// attempt the adapter attempts of its joined children (the child attempts its completions name).
+// A group Accept can target the adapter attempt of a child whose completion was joined.
 export function acceptTargets(checkpoint: Pick<WorkflowCheckpointV1, 'attempts' | 'joins'>, attempt: string): Set<string> {
   const record = Object.hasOwn(checkpoint.attempts, attempt) ? checkpoint.attempts[attempt] : undefined;
   const targets = new Set<string>(record?.adapterAttempt === undefined ? [] : [record.adapterAttempt]);
@@ -563,18 +478,12 @@ export function acceptTargets(checkpoint: Pick<WorkflowCheckpointV1, 'attempts' 
   return targets;
 }
 
-// An attempt's bound fields agree: the result reference names the adapter's attempt (a reference
-// needs one), and an Accept targets an attempt id.
 function boundCoherently(record: AttemptRecord): boolean {
   const { adapterAttempt, resultRef } = record;
   return resultRef === undefined || (adapterAttempt !== undefined && resultRef.attempt === adapterAttempt && resultRef.path.length > 0);
 }
 
-// A join's record holds together: keyed by its plan's group attempt, an attempt of the group; its
-// plan's children distinct and each given one current attempt, an attempt of that child; each
-// completion of this group attempt, of a planned child at its current attempt, once per child
-// attempt, its descendants' results each of an attempt of their own step (that each lies in the
-// child's subtree is the store's check against the snapshot).
+// The store checks descendant results against the child's subtree in the frozen snapshot.
 function joinCoherent(groupAttempt: string, join: JoinRecord, ofStep: (attempt: string, stepId: string) => boolean): boolean {
   const { plan, childAttempts, completions } = join;
   const keys = Object.keys(childAttempts);
@@ -592,9 +501,7 @@ function joinCoherent(groupAttempt: string, join: JoinRecord, ofStep: (attempt: 
     });
 }
 
-// A checkpoint read back: an object whose schema_version is a number other than 1 is
-// unsupported; anything that is not exactly version 1's shape, or breaks its rules, is
-// malformed.
+// Another numeric version is unsupported. Shape or consistency failures are malformed.
 export function parseCheckpoint(value: unknown): WorkflowCheckpointV1 {
   if (isRecord(value) && typeof value.schema_version === 'number' && value.schema_version !== 1) {
     throw stateError('checkpoint', 'unsupported');
@@ -606,14 +513,12 @@ export function parseCheckpoint(value: unknown): WorkflowCheckpointV1 {
   return parsed.data as WorkflowCheckpointV1;
 }
 
-// A continuation withdrawn on a checkpoint copy, with the Accept it staged on its source attempt (a
-// check Accept's, so a withdrawn one leaves no credit): drop, while its decision is only staged (the
-// staging cleared); abandon, once its decision was applied but its handler failed with the job still
-// at the stop it answers: the destination's attempt and its active children interrupted (nothing ran
-// on them), the cursor back at the source attempt, the decision no longer applied, so the next command
-// is evaluated where the stop is. inert: no such continuation; conflict: carried out, or not in the
-// state the withdrawal needs. A journaled continuation (intent) is withdrawn only by a drop before any
-// effect but its Say's was recorded: the refusal of its handler before its first change.
+// Drop before the decision is applied. Abandon only after a handler fails at the original stop
+// and before any work on the destination attempt.
+// Abandon interrupts the active destination and its direct children and restores the cursor.
+// Remove the staged Accept so a failed continuation gives no credit.
+// A journal allows only a drop. A recorded intent for any effect except Say bars it.
+// Inert means absent. Conflict includes an already carried-out continuation.
 export function withdrawContinuation(checkpoint: WorkflowCheckpointV1, key: string, abandon: boolean): 'inert' | 'changed' | 'conflict' {
   const record = checkpoint.continuations?.[key];
   if (record === undefined) {
@@ -644,7 +549,6 @@ export function withdrawContinuation(checkpoint: WorkflowCheckpointV1, key: stri
   return 'changed';
 }
 
-// A fresh attempt id of the start, one the checkpoint has not allocated.
 export function freshAttempt(checkpoint: Pick<WorkflowCheckpointV1, 'attempts'>, startedAt: string): string {
   let id = newAttemptId(startedAt);
   while (Object.hasOwn(checkpoint.attempts, id)) {
@@ -653,14 +557,10 @@ export function freshAttempt(checkpoint: Pick<WorkflowCheckpointV1, 'attempts'>,
   return id;
 }
 
-// Every node ID of the snapshot's workflow.
 export function nodeIds(snapshot: VerifiedSnapshot): Set<string> {
   return new Set(place(snapshot.payload.workflow.flow).map((placed) => placed.node.id));
 }
 
-// Whether a join is its group's in the snapshot: a parallel group whose direct children the plan
-// names, each once, in declaration order, and each completion's descendant results of proper
-// descendants of its child.
 export function joinFits(snapshot: VerifiedSnapshot, join: Pick<JoinRecord, 'plan' | 'completions'>): boolean {
   const placed = place(snapshot.payload.workflow.flow);
   const byId = new Map(placed.map((each) => [each.node.id, each]));
@@ -673,8 +573,7 @@ export function joinFits(snapshot: VerifiedSnapshot, join: Pick<JoinRecord, 'pla
     && join.completions.every((completion) => completion.descendantResults.every((descendant) => inSubtree(descendant.stepId, completion.result.stepId)));
 }
 
-// Whether a plan is its group's in the snapshot: a parallel group whose direct children the plan
-// names, each once, in declaration order.
+// A join may plan a subset of direct children in declaration order.
 export function planFits(snapshot: VerifiedSnapshot, plan: ParallelPlan): boolean {
   const node = place(snapshot.payload.workflow.flow).find((placed) => placed.node.id === plan.groupId)?.node;
   if (node === undefined || !isGroup(node) || node.kind !== 'parallel') {
@@ -692,11 +591,9 @@ export function planFits(snapshot: VerifiedSnapshot, plan: ParallelPlan): boolea
   return true;
 }
 
-// The rules WorkflowCheckpointStore's changes check on the checkpoint read (src/workflow-checkpoint.ts).
 const conflict = (): FactoryError => new FactoryError('checkpoint_conflict', 'The checkpoint has changed.');
 
-// The Accept set on the cursor's completed attempt (recordAccept's rules): true when set, false when
-// the same one is there already; checkpoint_conflict for another target or another Accept.
+// Repeating the same Accept returns false. A different Accept throws checkpoint_conflict.
 export function applyAccept(checkpoint: WorkflowCheckpointV1, accept: AcceptRecord): boolean {
   const attempt = checkpoint.position.attempt;
   const record = attempt === null ? undefined : checkpoint.attempts[attempt];
@@ -713,7 +610,6 @@ export function applyAccept(checkpoint: WorkflowCheckpointV1, accept: AcceptReco
   return true;
 }
 
-// The join of a group attempt that may run (activeAttempts); checkpoint_conflict otherwise.
 export function activeJoin(checkpoint: WorkflowCheckpointV1, groupAttempt: string): JoinRecord {
   const join = checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, groupAttempt) ? checkpoint.joins[groupAttempt] : undefined;
   if (join === undefined || checkpoint.attempts[groupAttempt]?.disposition !== 'active' || !activeAttempts(checkpoint).has(groupAttempt)) {
@@ -722,7 +618,6 @@ export function activeJoin(checkpoint: WorkflowCheckpointV1, groupAttempt: strin
   return join;
 }
 
-// The checkpoint a change other than initialize needs; checkpoint_conflict without one.
 export function existing(checkpoint: WorkflowCheckpointV1 | undefined): WorkflowCheckpointV1 {
   if (checkpoint === undefined) {
     throw conflict();
@@ -730,7 +625,6 @@ export function existing(checkpoint: WorkflowCheckpointV1 | undefined): Workflow
   return checkpoint;
 }
 
-// The cursor's attempt when it is this one and active; checkpoint_conflict otherwise.
 export function activeAttempt(checkpoint: WorkflowCheckpointV1, attempt: string): AttemptRecord {
   const record = checkpoint.position.attempt === attempt ? checkpoint.attempts[attempt] : undefined;
   if (record === undefined || record.disposition !== 'active') {
@@ -739,10 +633,8 @@ export function activeAttempt(checkpoint: WorkflowCheckpointV1, attempt: string)
   return record;
 }
 
-// A completed attempt's record on the checkpoint's copy: completed, the artifacts it kept added once,
-// a Design review's proof kept with it, and a completion's E2E comparison kept (a copy) only on an e2e child's or a standalone e2e step's
-// attempt, never a parallel group's, which keeps its joined result alone (checkpoint malformed, before
-// anything changes).
+// Keep E2E comparisons on the E2E attempt. A group keeps the joined result.
+// Reject a comparison on a group before changing its record.
 export function markCompleted(checkpoint: WorkflowCheckpointV1, record: AttemptRecord, attempt: string, artifacts: readonly string[], baseline: E2eBaselineRecord | undefined, proof?: DesignProofV1): void {
   if (baseline !== undefined && checkpoint.joins?.[attempt] !== undefined) {
     throw stateError('checkpoint', 'malformed');
@@ -757,15 +649,12 @@ export function markCompleted(checkpoint: WorkflowCheckpointV1, record: AttemptR
   }
 }
 
-// Refuses (checkpoint_conflict) ending the attempt this way while an effect it intended is not
-// settled as that disposition requires (effectSettled).
 export function requireSettled(checkpoint: WorkflowCheckpointV1, attempt: string, disposition: 'interrupted' | 'completed'): void {
   if (Object.values(checkpoint.effects).some((records) => records.some((record) => record.intent.attempt === attempt && !effectSettled(record, disposition)))) {
     throw conflict();
   }
 }
 
-// The record of an effect's intent by an attempt; checkpoint_conflict when there is none.
 export function effectRecordOf(checkpoint: WorkflowCheckpointV1, key: string, attempt: string): EffectRecord {
   const record = (Object.hasOwn(checkpoint.effects, key) ? checkpoint.effects[key]! : []).find((item) => item.intent.attempt === attempt);
   if (record === undefined) {
@@ -774,7 +663,6 @@ export function effectRecordOf(checkpoint: WorkflowCheckpointV1, key: string, at
   return record;
 }
 
-// A decision as the checkpoint keeps it; malformed otherwise.
 export function parseDecision(value: unknown): WorkflowDecision {
   const parsed = decisionSchema.safeParse(value);
   if (!parsed.success) {

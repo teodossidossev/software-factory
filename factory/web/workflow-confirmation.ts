@@ -1,41 +1,22 @@
-// workflow-confirmation.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right before
-// job-page.js, built from web/workflow-confirmation.ts into dist/web/: the job page's confirmation of
-// the workflow's proposals, above the Stream's composer, from the job detail's workflow_confirmation
-// (src/workflow-confirmation.ts). Each pending batch shows its proposals in order (what the action does
-// in plain words, by its resolved handler, the arbiter's reason and the payload as JSON text) and asks Yes or No; selectors and record
-// IDs are under Details. Only a pending batch has controls: both are disabled while its answer is out,
-// and a batch the server refused as changed (decision_batch_stale) loses them, the detail read again,
-// until a detail of its job read after the refusal omits it or marks it stale, even while another job
-// is shown: offered again after that, it has them back for
-// a fresh click. Switching jobs empties the panel at once. Answered, manual and changed batches are in the
-// folded History, and a corrected dispute that needs a manual follow-up says so. Every string is set as
-// text. A classic script, loaded in order with defer, sharing the page's globals with the others. This
-// file has no import or export on purpose: the compiler keeps it a script, so its top-level names stay
-// the page's globals.
+// workflow-confirmation.js, render workflow proposals and their confirmation history on the job page.
+// A stale refusal blocks another click until a fresh detail stops listing the batch as pending.
 'use strict';
 
-// The batches whose answer is out, by selector, and those the server refused as changed: selector to
-// its job's key and its place in wcClock, until a later detail of that job omits the selector or marks
-// it stale.
 const wcInFlight = new Set<string>();
 const wcRefused = new Map<string, { key: string; at: number }>();
-// The order of refusals and detail reads: a detail ends only the refusals recorded before its read
-// started (a Stream event's, before it arrived).
+// Record refusals on receipt and reads on start. Stream details count on arrival.
 let wcClock = 0;
-// The details a read gave, whose refusals that read already ended.
+// Mark fetched details so rendering them cannot expire refusals that arrived during the fetch.
 const wcReads = new WeakSet<JobDetail>();
-// What the panel last drew (its signature), so a detail that did not change it leaves it alone.
+// Keep the DOM when the signature matches so open folds and focus survive.
 let wcDrawn = '';
 
-// The proposals' handlers in plain words, by what the action does (never by its local ID: a workflow
-// may name any handler's action stop or retry).
+// Use resolved handlers because a workflow can give any local action ID to a handler.
 const WC_HANDLERS: Readonly<Record<string, string>> = {
   settle_findings: 'Settle the disputed findings', rerun_review: 'Run the review again', accept: 'Accept and go on', skip: 'Skip the simplification',
   simplify: 'Apply the simplification', retry: 'Retry the check', stop: 'Stop the job', select_comments: 'Fix the selected review comments',
 };
 
-// A proposal's action in plain words: its resolved handler's text, else the handler's words,
-// capitalized; one the request no longer offers says so. The local action ID is under Details.
 function wcActionText(proposal: Pick<WorkflowDecisionBatchView['proposals'][number], 'handler'>): string {
   const { handler } = proposal;
   if (handler === null) {
@@ -45,14 +26,12 @@ function wcActionText(proposal: Pick<WorkflowDecisionBatchView['proposals'][numb
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-// The shown job's confirmation view, when it has a batch or a manual follow-up.
 function wcShown(): { key: string; view: WorkflowConfirmationView } | null {
   const detail = state.detail !== null && keyOf(state.detail.job) === state.key ? state.detail : null;
   const view = detail?.workflow_confirmation ?? null;
   return detail === null || view === null || (view.batches.length === 0 && view.manual_follow_up.length === 0) ? null : { key: keyOf(detail.job), view };
 }
 
-// A Details fold with lines of text.
 function wcDetails(lines: readonly string[]): HTMLElement {
   const fold = el('details', 'wc-details');
   const list = el('ul', 'wc-ids');
@@ -61,12 +40,11 @@ function wcDetails(lines: readonly string[]): HTMLElement {
   return fold;
 }
 
-// A batch's record lines for Details: its selector, each proposal's request, local action ID and head.
 const wcIds = (batch: WorkflowDecisionBatchView): string[] => [
   `Selector: ${batch.selector}`, ...batch.proposals.map((each) => `Request ${each.request_id}, action ${each.action}, head ${each.head ?? 'none'}`),
 ];
 
-// One proposal: the action in plain words, the reason, the payload as JSON text (none when null).
+// Render the proposal reason and payload as text so neither can insert page markup.
 function wcProposal(proposal: WorkflowDecisionBatchView['proposals'][number]): HTMLElement {
   const item = el('li', 'wc-proposal');
   item.append(el('b', 'wc-action', wcActionText(proposal)), el('p', 'wc-reason', proposal.reason));
@@ -76,7 +54,6 @@ function wcProposal(proposal: WorkflowDecisionBatchView['proposals'][number]): H
   return item;
 }
 
-// A pending batch with its question and Yes and No (disabled while its answer is out).
 function wcPending(batch: WorkflowDecisionBatchView): HTMLElement {
   const box = el('section', 'wc-batch');
   const list = el('ol', 'wc-proposals');
@@ -90,12 +67,10 @@ function wcPending(batch: WorkflowDecisionBatchView): HTMLElement {
     button.disabled = busy;
     acts.append(button);
   }
-  // An urgent batch holds its one proposal; an ordinary one the run's batch.
   box.append(list, el('p', 'wc-ask', batch.kind === 'urgent' ? 'Approve this proposal?' : 'Approve these proposals?'), acts, wcDetails(wcIds(batch)));
   return box;
 }
 
-// What a batch without controls came to: a timestamped Yes or No, Manual resolution, Proposal changed.
 function wcOutcome(batch: WorkflowDecisionBatchView): string {
   if (batch.receipt !== null) {
     return `${batch.receipt.answer === 'yes' ? 'Yes' : 'No'} · ${localTime(batch.receipt.answered_at)}`;
@@ -103,7 +78,6 @@ function wcOutcome(batch: WorkflowDecisionBatchView): string {
   return batch.disposition === 'manual' ? 'Manual resolution' : 'Proposal changed';
 }
 
-// The folded History of the batches without controls.
 function wcHistory(batches: readonly WorkflowDecisionBatchView[]): HTMLElement {
   const fold = el('details', 'wc-history');
   const list = el('ul', 'wc-past');
@@ -116,8 +90,6 @@ function wcHistory(batches: readonly WorkflowDecisionBatchView[]): HTMLElement {
   return fold;
 }
 
-// The panel's parts: the title with the user's ring and tag, the pending batches, the manual
-// follow-ups and the History.
 function wcBlock(view: WorkflowConfirmationView): HTMLElement[] {
   const head = el('div', 'wc-head');
   head.append(el('span', 'youdot'), el('h3', 'wc-title', 'Confirm workflow proposals'), el('span', 'wc-you', 'You'));
@@ -135,9 +107,8 @@ function wcBlock(view: WorkflowConfirmationView): HTMLElement[] {
   return parts;
 }
 
-// A detail of its job whose read started at since: each refusal of that job recorded before then whose
-// selector it no longer lists as pending is over, so the batch's next pending offer has Yes and No
-// again. A refusal it still lists as pending, a later one and any other job's stay.
+// A fetch started before the refusal cannot clear it, even if it finishes later.
+// Require a newer detail from the same job with the batch absent or no longer pending.
 function wcExpire(fresh: JobDetail, since: number): void {
   const key = keyOf(fresh.job);
   const pending = new Set((fresh.workflow_confirmation?.batches ?? []).filter((batch) => batch.disposition === 'pending').map((batch) => batch.selector));
@@ -148,8 +119,7 @@ function wcExpire(fresh: JobDetail, since: number): void {
   }
 }
 
-// A read of a job's detail, its text asked for now (job-page.js's readDetail): the detail, having
-// ended the refusals of its job recorded before now, whichever job is shown when it answers.
+// Timestamp before awaiting text. Expire refusals even if the job is no longer shown.
 async function wcRead(text: Promise<string>): Promise<JobDetail> {
   const since = ++wcClock;
   const detail = payload<JobDetail>(await text);
@@ -158,10 +128,7 @@ async function wcRead(text: Promise<string>): Promise<JobDetail> {
   return detail;
 }
 
-// The panel drawn again when what it shows changed, hidden and empty without a batch or a follow-up
-// or while the shown job's detail loads. job-page.js's renderDetail passes the detail it received:
-// a Stream event's ends the refusals it no longer offers (a read's did on its answer, wcRead);
-// routing.js's renderJobScreen passes none.
+// Stream details have no read timestamp. Process them on arrival.
 function renderWorkflowConfirmation(fresh?: JobDetail): void {
   if (fresh !== undefined && !wcReads.has(fresh)) {
     wcExpire(fresh, ++wcClock);
@@ -177,7 +144,6 @@ function renderWorkflowConfirmation(fresh?: JobDetail): void {
   panel.replaceChildren(...(shown === null ? [] : wcBlock(shown.view)));
 }
 
-// A click on Yes or No (data-wc: <yes|no>:<selector>) of a pending batch of the shown job, once.
 function workflowConfirmationAct(value: string): void {
   const at = value.indexOf(':');
   const answer = value.slice(0, at);
@@ -190,8 +156,7 @@ function workflowConfirmationAct(value: string): void {
   void wcAnswer(shown.key, selector, answer);
 }
 
-// The answer posted (decide), the controls disabled meanwhile; a changed batch loses its controls;
-// any other refusal shows on the job's outcome line. The detail is read again after it.
+// A stale refusal hides the controls immediately while the detail refreshes.
 async function wcAnswer(key: string, selector: string, answer: 'yes' | 'no'): Promise<void> {
   wcInFlight.add(selector);
   renderWorkflowConfirmation();

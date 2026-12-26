@@ -1011,21 +1011,21 @@ async function bugLinks(state: string, workspace: string, ticket: string, conten
 }
 const bug = (id: string, reportedAt: string, createdAt: string, landedAt: string): Record<string, unknown> => ({ bug_id: id, reported_at: reportedAt, selector: 'T', created_at: createdAt, landed_at: landedAt, mr_key: null });
 
-test('engines: each Task under the engine of its first landing (archived runs included, a later rerun on the other engine ignored, a legacy job classic); the weeks again per engine, each cohort over its own Tasks', async () => {
+test('Goals groups Tasks by their first recorded landing, including archived runs, and counts a missing engine as classic', async () => {
   const env = await newEnv('goals-engines');
   const jobs = new JobStore(env.state);
   const engine = (record: Job, value: 'classic' | 'workflow'): Job => ({ ...record, engine: value }) as Job;
-  // E-1: an archived classic run landed Tuesday; its workflow rerun, created after, landed again Thursday.
+  // E-1: the first landing is in the archived classic record, Tuesday.
   await makeJob(jobs, 'app', 'E-1.20261103T120000Z', engine(job('app', 'E-1', { state: 'aborted', points: 2, created_at: on('2026-11-02', '09:00') }), 'classic'), [1]);
   await event(jobs, 'app', 'E-1.20261103T120000Z', on('2026-11-03'), merged);
   await makeJob(jobs, 'app', 'E-1', engine(job('app', 'E-1', { points: 2, created_at: on('2026-11-04', '09:00') }), 'workflow'), [5]);
   await event(jobs, 'app', 'E-1', on('2026-11-05'), onTarget);
-  // E-2: an archived workflow run landed Tuesday; its classic rerun landed in the next week.
+  // E-2: the first landing is in the archived workflow record, Tuesday.
   await makeJob(jobs, 'app', 'E-2.20261103T120000Z', engine(job('app', 'E-2', { state: 'aborted', points: 1, created_at: on('2026-11-02', '10:00') }), 'workflow'), [2]);
   await event(jobs, 'app', 'E-2.20261103T120000Z', on('2026-11-03', '13:00'), merged);
   await makeJob(jobs, 'app', 'E-2', engine(job('app', 'E-2', { points: 1, created_at: on('2026-11-09', '09:00') }), 'classic'), [9]);
   await event(jobs, 'app', 'E-2', on('2026-11-10'), onTarget);
-  // E-3: a job claimed before the engine was recorded: classic.
+  // E-3: without an engine field, the landing counts in the classic cohort.
   await makeJob(jobs, 'app', 'E-3', job('app', 'E-3', { points: 3, created_at: on('2026-11-03', '09:00') }), [3]);
   await event(jobs, 'app', 'E-3', on('2026-11-04'), onTarget);
   // E-4: workflow, one point, the next week; E-5: workflow without points.

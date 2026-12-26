@@ -1,6 +1,3 @@
-// sf update [--check|--abandon] [--no-smoke]: the install is the Git top level of this package's root; npm runs in the package.
-// sf update --auto: the update that sf serve starts by itself, detached, for what it has landed (runAutoUpdate). The command's
-// arguments and options; the update itself is src/update.ts.
 import { spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { join, relative } from 'node:path';
@@ -15,8 +12,6 @@ import { callSocket } from './ipc.js';
 import { updateService } from './service.js';
 import { type CommandResult, runUpdate, type UpdateOptions, type UpdateServer } from './update.js';
 
-// What the command needs of the CLI: the settings files loaded, which gives the shell's environment for the service, whether sf serve
-// answers and the pid it reports, and this package's root.
 export interface UpdateCommandDeps {
   loadEnv: () => NodeJS.ProcessEnv;
   serveAnswers: () => Promise<boolean>;
@@ -33,15 +28,14 @@ export async function updateCommand(args: string[], deps: UpdateCommandDeps): Pr
     throw new UsageError('update takes no arguments, and --check or --abandon at most (with --no-smoke), or --auto alone.');
   }
   const server = (state: string): UpdateServer => ({ answers: serveAnswers, request: (command, commandArgs) => callSocket(state, { command, args: commandArgs }) });
-  // What can fail before the update itself begins.
   const prepare = async (): Promise<UpdateOptions> => {
     const env = deps.loadEnv();
     const mode = values.check === true ? 'check' : values.abandon === true ? 'abandon' : 'update';
-    // The memory drop-in the restart or start rewrites (src/service.ts): an invalid
-    // SF_SERVICE_MEMORY_MAX refuses a normal update before the install is looked up, anything is
-    // written or a job is drained; --check and --abandon restart nothing and do not read it.
+    // Validate SF_SERVICE_MEMORY_MAX before a normal update can drain jobs.
+    // Check and abandon skip it because they never restart the service.
     const memoryMax = mode === 'update' ? serviceMemoryMax(process.env) : undefined;
-    const install = await (values.auto === true ? installedClone : gitToplevel)(packageRoot); // by itself, a Git that does not start is told as that
+    // Auto update distinguishes Git failure from an install outside a clone.
+    const install = await (values.auto === true ? installedClone : gitToplevel)(packageRoot);
     if (install === undefined) {
       throw new FactoryError('install_not_git', 'install_not_git: this factory is not in a Git clone; sf update updates a Git install only.');
     }
@@ -55,7 +49,7 @@ export async function updateCommand(args: string[], deps: UpdateCommandDeps): Pr
       server: server(state),
       service: updateService({ env, serveAnswers, servePid, memoryMax }),
       npm: (npmArgs, cwd) => runCommand('npm', npmArgs, cwd),
-      // The new code's smoke, in a process of its own.
+      // Run the installed CLI in a fresh process so smoke exercises the new build.
       runSmoke: () => new Promise((resolve) => {
         const child = spawn(sf, ['smoke'], { stdio: 'inherit' });
         child.once('error', (error) => {
@@ -71,19 +65,18 @@ export async function updateCommand(args: string[], deps: UpdateCommandDeps): Pr
     process.exitCode = await runUpdate(await prepare());
     return;
   }
-  // By itself, a failure before the update begins is told like one of the update.
   const options = await prepare().catch((error: unknown) => failedAutoUpdate(withoutEnvLine(error), { stateDir: stateDir(), server: server(stateDir()), print }));
   process.exitCode = await runAutoUpdate(options);
 }
 
-// The failure as sf update --auto tells it: a line that is not KEY=VALUE by its file, without the line's number; any other as it is.
+// For auto update, report malformed settings by file and omit the line number.
 function withoutEnvLine(error: unknown): unknown {
   return error instanceof EnvFileError && error.line !== undefined
     ? new FactoryError(error.code, `invalid_env_file: ${error.file} has a line that is not KEY=VALUE; correct it.`) : error;
 }
 
-// npm with stdout and stderr together. It runs code of other people's packages, so it gets none of the
-// factory's settings (SF_*, the Git host tokens too); the rest stays, as npm may need it (a proxy, a registry's token).
+// Package scripts receive no SF_* settings, including the Git host tokens.
+// Keep npm's proxy and registry settings.
 function runCommand(file: string, args: string[], cwd: string): Promise<CommandResult> {
   return new Promise((resolve) => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SF_')));

@@ -1,30 +1,9 @@
-// The managed preview (ADR 0006): sf serve's owner of the preview of each handed-over workflow job
-// whose frozen workflow (workflow.snapshot.json) gives its builtin handover step a preview. It runs
-// the workspace's preview command in the handed-over checkout, in a sandbox without network
-// (src/preview-launch.ts), and relays 127.0.0.1:<port> to it (src/preview-relay.ts). The preview is
-// advisory: delivery, the checklist, the quality floor and the approval never wait for it or read it.
-//
-// Reconciled at start and every RECONCILE_MS: a job is eligible while its stored engine is workflow,
-// it is handed_over and its hand-over finished (src/preview-checkout.ts previewEligible); a hand-over
-// is its run's created_at with its at and saved. Each hand-over gets one attempt for the lifetime of
-// this service: the snapshot read (snapshot_unavailable when it cannot be), the checkout verified
-// against the hand-over's receipt (checkout_unverified), then the port reserved (port_busy), the
-// sandbox started (sandbox_unavailable when isolation is off, missing or refused; startup_failed),
-// and the readiness path probed through the relay until a direct 2xx answer or the timeout
-// (readiness_timeout); ownership is checked again before ready is published. While it runs, each
-// pass verifies the checkout again: a branch switch, a lost receipt or anything else unverified
-// stops it with checkout_unverified; an exit of the process or of its bridge is process_exited. A
-// launch that ends after the timeout is killed, and its attempt ends only then. Every failure is
-// latched for that hand-over until sf serve restarts or a new hand-over comes, a snapshot_unavailable
-// too, even when the job leaves its hand-over and comes back to it. A job that is no longer eligible
-// (Take back, Ask for changes once transferred, push, abort, removal) loses its preview and shows
-// none; a refused action that leaves the hand-over as it was changes nothing. An Ask for changes under
-// way (handover.step asking, the same hand-over) shows none but keeps the preview while each pass
-// still verifies the checkout as that hand-over's (once the branch or any other proof no longer
-// matches, checkout_unverified stops it), and a readiness reached meanwhile waits for its outcome
-// before ownership is checked again. One refused with the job left as it was never comes to that step:
-// such a refusal comes before its record is written, so none restores the hand-over. The command's output
-// and the probe's answers are never kept.
+// Run the optional hand-over preview in a network-isolated sandbox with a loopback relay.
+// Delivery, the checklist, the quality floor and approval never depend on the preview.
+// Each hand-over gets one attempt per service lifetime.
+// Check the checkout receipt during reconciliation and again before publishing readiness.
+// Preview output and readiness response bodies are never kept.
+// See ADR 0006, Last-review triage, screenshots and hand-over.
 import { homedir } from 'node:os';
 import { findBwrap } from './gate.js';
 import { previewEligible, verifyPreviewCheckout } from './preview-checkout.js';
@@ -42,16 +21,12 @@ const PROBE_EVERY_MS = 250;
 export const PREVIEW_REASONS = ['snapshot_unavailable', 'checkout_unverified', 'port_busy', 'sandbox_unavailable', 'startup_failed', 'readiness_timeout', 'process_exited'] as const;
 export type PreviewReason = (typeof PREVIEW_REASONS)[number];
 
-// A hand-over's preview: its identity and its status (the port while ready).
 export type PreviewView = { created_at: string; at: string; saved: string } & (
   | { status: 'starting' }
   | { status: 'ready'; port: number; url: string }
   | { status: 'unavailable'; reason: PreviewReason }
 );
 
-// What the owner needs: the jobs, each workspace's checkout now, the launcher (undefined: no isolation
-// on this host, SF_SANDBOX=off or no bwrap), the sandbox's folders and environment, who hears of a
-// change (the dashboard's refreshJob) and the pass interval.
 export interface ManagedPreviewDeps {
   jobs: JobStore;
   checkout: (workspace: string) => Promise<string>;
@@ -67,7 +42,6 @@ interface Run {
   relay?: PreviewRelay;
   process?: PreviewProcess;
   stopped: boolean;
-  // The attempt's own work (#launch), settled once whatever it acquired after a stop is released.
   done?: Promise<void>;
 }
 interface Entry {
@@ -76,9 +50,9 @@ interface Entry {
   identity: Identity;
   status: Status;
   run?: Run;
-  // The attempt's own work (Run.done), kept after its run stopped: a late launch it still kills.
+  // Keep the launch promise after clearing run so shutdown can await a late process's exit.
   done?: Promise<void>;
-  // The stop of its run (#stop), kept after the run is cleared: every later stop awaits it too.
+  // Later stops share the same cleanup promise.
   stopping?: Promise<void>;
 }
 
@@ -87,14 +61,9 @@ const identityOf = (job: Job & { handover: NonNullable<Job['handover']> }): Iden
 const same = (a: Identity, b: Identity): boolean => a.created_at === b.created_at && a.at === b.at && a.saved === b.saved;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const TIMED_OUT = Symbol('timed out');
-// Whether the job is that hand-over's, with its Ask for changes under way: it may still be refused
-// and give the hand-over back as it was.
 const asking = (job: Job, identity: Identity): boolean => job.engine === 'workflow' && job.state === 'handed_over' && job.handover?.step === 'asking'
   && same(identityOf(job as Job & { handover: NonNullable<Job['handover']> }), identity);
 
-// sf serve's owner: bwrap's launcher when isolation is on (sandboxOn: SF_SANDBOX is not off) on Linux
-// and bwrap is on PATH, else none (every attempt sandbox_unavailable); each workspace's checkout as
-// the registry in configDir resolves it now.
 export function servePreview(options: { jobs: JobStore; stateDir: string; worktreeRoot: string; configDir: string; sandboxOn: boolean; onChange: ManagedPreviewDeps['onChange']; env?: NodeJS.ProcessEnv }): ManagedPreview {
   const env = options.env ?? process.env;
   const bwrap = options.sandboxOn && process.platform === 'linux' ? findBwrap(env) : undefined;
@@ -104,8 +73,6 @@ export function servePreview(options: { jobs: JobStore; stateDir: string; worktr
   });
 }
 
-// The preview of a frozen workflow: the builtin handover step's policy and its command's shell text;
-// undefined when it has none.
 export function previewOf(workflow: { bindings: Parameters<typeof previewCommand>[0]; flow: Node }): { policy: PreviewPolicy; command: string } | undefined {
   const steps: Step[] = [];
   const visit = (node: Node): void => (isGroup(node) ? node.children.forEach(visit) : void steps.push(node));
@@ -118,11 +85,10 @@ export function previewOf(workflow: { bindings: Parameters<typeof previewCommand
 export class ManagedPreview {
   readonly #deps: ManagedPreviewDeps;
   readonly #entries = new Map<string, Entry>();
-  // The hand-overs whose one attempt this service made, with the reason it ended on, if it did.
+  // Keep attempt outcomes even after the job leaves its hand-over.
   readonly #attempted = new Map<string, PreviewReason | undefined>();
   #timer: NodeJS.Timeout | undefined;
   #pass: Promise<void> = Promise.resolve();
-  // The passes queued or running.
   #pending = 0;
   #closed = false;
 
@@ -130,8 +96,7 @@ export class ManagedPreview {
     this.#deps = deps;
   }
 
-  // The first pass now, then one every interval; a tick while a pass is queued or running is skipped,
-  // so slow passes never pile up.
+  // Skip interval ticks while a pass is pending so slow passes cannot pile up.
   start(): void {
     if (this.#closed || this.#timer !== undefined) {
       return;
@@ -145,7 +110,6 @@ export class ManagedPreview {
     this.#timer.unref();
   }
 
-  // One pass, queued after the running one; resolves when it ended.
   reconcile(): Promise<void> {
     this.#pending += 1;
     this.#pass = this.#pass.then(() => (this.#closed ? undefined : this.#reconcile()))
@@ -156,8 +120,6 @@ export class ManagedPreview {
     return this.#pass;
   }
 
-  // The job's preview as the dashboard shows it, locally (with port and url); undefined when the job
-  // has none (not eligible, not configured, not yet seen, or another hand-over's).
   statusFor(job: Job): PreviewView | undefined {
     if (!previewEligible(job)) {
       return undefined;
@@ -170,7 +132,7 @@ export class ManagedPreview {
     return { ...entry.identity, ...(status.status === 'ready' ? { status: 'ready', port: status.port, url: `http://127.0.0.1:${status.port}/` } : status) } as PreviewView;
   }
 
-  // Every preview stopped and awaited; no pass after.
+  // Wait for in-flight work, including any late launch cleanup.
   async close(): Promise<void> {
     this.#closed = true;
     clearInterval(this.#timer);
@@ -183,8 +145,7 @@ export class ManagedPreview {
     const seen = new Set<string>();
     for (const job of await this.#deps.jobs.list()) {
       if (!previewEligible(job)) {
-        // An Ask for changes under way keeps its hand-over's entry while the checkout still holds the
-        // hand-over (the header): verified as the hand-over it came from.
+        // While Ask for changes hides the preview, keep it only while the receipt proves ownership.
         const kept = this.#entries.get(keyOf(job));
         if (kept !== undefined && asking(job, kept.identity)) {
           seen.add(keyOf(job));
@@ -201,7 +162,7 @@ export class ManagedPreview {
       seen.add(key);
       let entry = this.#entries.get(key);
       if (entry !== undefined && !same(entry.identity, identity)) {
-        // The old hand-over's attempt ends whole (its port free) before the new one begins.
+        // Free the previous hand-over's port before starting the next one.
         await this.#halt(entry);
         this.#entries.delete(key);
         entry = undefined;
@@ -230,27 +191,24 @@ export class ManagedPreview {
     return JSON.stringify([entry.workspace, entry.ticket, entry.identity.created_at, entry.identity.at, entry.identity.saved]);
   }
 
-  // Whether the job is still the eligible owner of its checkout (preview-checkout.ts).
   async #owned(job: Job): Promise<boolean> {
     try {
       return await verifyPreviewCheckout(job, this.#deps.jobs.dir(job.workspace, job.ticket), await this.#deps.checkout(job.workspace));
-    } catch { // a workspace that no longer resolves: not owned
+    } catch { // An unresolved workspace or failed check means ownership is unverified.
       return false;
     }
   }
 
-  // A hand-over seen for the first time in this pass: its policy, then its one attempt, or the
-  // reason its attempt ended on.
   async #begin(job: Job & { handover: NonNullable<Job['handover']> }, identity: Identity): Promise<void> {
     const entry: Entry = { workspace: job.workspace, ticket: job.ticket, identity, status: { status: 'not_configured' } };
     this.#entries.set(keyOf(job), entry);
-    // The hand-over's attempt, made in this service lifetime (a snapshot that was unavailable too):
-    // its reason, never a second one.
+    // A failed snapshot read also consumes the hand-over's attempt.
     const attempt = this.#attemptKey(entry);
     if (this.#attempted.has(attempt)) {
       this.#latch(entry, this.#attempted.get(attempt) ?? 'checkout_unverified');
       return;
     }
+    // Use the job's workflow snapshot so workspace edits cannot change its preview command.
     let preview: ReturnType<typeof previewOf>;
     try {
       const snapshot = await readWorkflowSnapshot(this.#deps.jobs.dir(job.workspace, job.ticket));
@@ -258,7 +216,7 @@ export class ManagedPreview {
         throw new Error('no snapshot');
       }
       preview = previewOf(snapshot.workflow);
-    } catch { // a snapshot that is missing or does not verify: the preview cannot be known
+    } catch { // A missing or unreadable snapshot leaves the preview unavailable.
       this.#attempted.set(attempt, 'snapshot_unavailable');
       this.#latch(entry, 'snapshot_unavailable');
       return;
@@ -282,9 +240,8 @@ export class ManagedPreview {
     entry.done = run.done;
   }
 
-  // The attempt's sandbox and readiness (the file's header); every failure latched. The timeout
-  // counts from here: a launch or a sandbox that never acknowledges ends at it too. What it acquires
-  // after a stop it releases itself.
+  // Launch and sandbox acknowledgment share the readiness deadline. Release anything
+  // acquired after a stop.
   async #launch(entry: Entry, run: Run, job: Job, preview: { policy: PreviewPolicy; command: string }): Promise<void> {
     const { port, readiness_path: path, timeout_ms: timeoutMs } = preview.policy;
     const deadline = Date.now() + timeoutMs;
@@ -320,8 +277,7 @@ export class ManagedPreview {
       return;
     }
     if (launched === TIMED_OUT) {
-      // Latched now; the launch that ends after the timeout is killed as it ends, and the attempt
-      // (run.done, which a stop, a new hand-over and close() await) ends only after that kill.
+      // Publish the timeout. A replacement hand-over waits for the late process to be killed.
       await this.#fail(entry, run, 'readiness_timeout');
       await launching.then((late) => late.kill(), () => undefined);
       return;
@@ -336,8 +292,6 @@ export class ManagedPreview {
       await this.#fail(entry, run, started === TIMED_OUT ? 'readiness_timeout' : 'sandbox_unavailable');
       return;
     }
-    // The process's exit, or the bridge's (its pipes ended or failed, a malformed frame): either way
-    // no request reaches the preview again.
     const mux = new BridgeMux(launched.stdin, launched.stdout);
     run.relay.attach(mux);
     void Promise.race([launched.exited, mux.closed]).then(() => this.#fail(entry, run, 'process_exited'));
@@ -347,7 +301,7 @@ export class ManagedPreview {
           return;
         }
         let current = await this.#deps.jobs.read(job.workspace, job.ticket);
-        // An Ask for changes under way: its outcome first (a transfer stops this run).
+        // Wait for Ask for changes to finish before publishing readiness for this hand-over.
         while (!run.stopped && current !== undefined && asking(current, entry.identity)) {
           await sleep(PROBE_EVERY_MS);
           current = await this.#deps.jobs.read(job.workspace, job.ticket);
@@ -373,8 +327,6 @@ export class ManagedPreview {
     }
   }
 
-  // The attempt run ended on reason: stopped, latched for its hand-over, published. Nothing when the
-  // run was already stopped (a stop, a replaced hand-over or an earlier failure decided its end).
   async #fail(entry: Entry, run: Run, reason: PreviewReason): Promise<void> {
     if (run.stopped || entry.run !== run) {
       return;
@@ -383,8 +335,7 @@ export class ManagedPreview {
     this.#latch(entry, reason);
   }
 
-  // #stop, then the attempt's own work awaited, a stopped one's too (a late launch it still kills):
-  // nothing of it is left once this resolves.
+  // Stop the relay and process, then wait for the launch to clean up anything acquired late.
   async #halt(entry: Entry): Promise<void> {
     await this.#stop(entry);
     await entry.done;
@@ -399,9 +350,7 @@ export class ManagedPreview {
     this.#deps.onChange(entry.workspace, entry.ticket);
   }
 
-  // The entry's sandbox and relay ended: listeners, pipes and connections closed, the process group
-  // killed and its exit awaited. A stop already under way (a failure's, a close's) is awaited, not
-  // skipped: whoever stops the entry returns only once that cleanup is over.
+  // Reuse the cleanup promise so concurrent callers wait even after run has been cleared.
   async #stop(entry: Entry): Promise<void> {
     const run = entry.run;
     if (run !== undefined) {

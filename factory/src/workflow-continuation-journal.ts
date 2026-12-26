@@ -1,17 +1,7 @@
-// The journal of a workflow continuation (ADR 0006, an interrupted step): ContinuationRecord.intent,
-// kept in workflow.checkpoint.json (src/workflow-checkpoint-schema.ts) and changed only through
-// WorkflowCheckpointStore's recordContinuationEffect and markContinuationEffect; a part's move whose
-// gate runs again also withdraws the state changes it saved and never made (withdrawStateChanges).
-//
-// An intent carries the job's iteration when the continuation was first staged and its effects in
-// the order they were recorded. Each effect names its kind and selector (one per continuation), the
-// SHA-256 of its saved input (a sidecar under continuation-inputs/, src/continuation-inputs.ts; a
-// Say's: the bytes of its held request; null: none) and whether a durable proof of it was seen
-// (done). An effect is recorded before its write and marked done once that write's proof was seen:
-// a cut between the two leaves it recorded and not done, and the recovery probes it before it writes
-// it again from its saved input.
-//
-// A continuation without intent (staged before the journal) has none and is replayed as before.
+// Records continuation effects in the checkpoint (ADR 0006, Snapshot and restart).
+// Journal changes go through the checkpoint store.
+// Record each effect before writing it. If a crash leaves it pending, check durable proof before
+// repeating the write from the saved input. A continuation without intent runs without the journal.
 import { z } from 'zod';
 import { FactoryError } from './errors.js';
 import { JOB_STATES } from './jobs.js';
@@ -20,28 +10,27 @@ import { canonical, SHA256, stateError } from './workflow-snapshot.js';
 export const JOURNAL_KINDS = ['branch', 'ledger', 'gate_override', 'skip', 'check_waiver', 'fix', 'fix_history', 'review_reset', 'job_write', 'event', 'launch', 'say'] as const;
 export type JournalKind = (typeof JOURNAL_KINDS)[number];
 
-// An effect of a continuation as the journal keeps it.
 export interface JournalEffect {
   kind: JournalKind;
   selector: string;
+  // SHA-256 of the sidecar or held Say request. Null means no saved input.
   input_sha256: string | null;
   done: boolean;
 }
 
-// What a continuation intends: the job's iteration at its first staging and its effects in order.
 export interface ContinuationIntent {
+  // The job's iteration when the continuation was first staged.
   iteration: number;
   effects: JournalEffect[];
 }
 
 const NUMBER = '[1-9][0-9]*';
 const STATE = `(?:${JOB_STATES.join('|')})`;
-// A runner request's queue ID (src/runner.ts's enqueue).
+// Runner queue request ID.
 export const REQUEST_ID = /^[0-9]{15}-[0-9]{9}-[0-9a-f]{8}$/;
 const REQUEST = REQUEST_ID.source.slice(1, -1);
 const LEDGER = 'R[1-9][0-9]{0,5}';
 
-// The selectors each kind takes.
 const SELECTORS: Readonly<Record<JournalKind, RegExp>> = {
   branch: /^(?:go_on|fix|prepare)$/,
   ledger: /^(?:accept|settle|fix)$/,
@@ -57,30 +46,23 @@ const SELECTORS: Readonly<Record<JournalKind, RegExp>> = {
   say: new RegExp(`^${REQUEST}$`),
 };
 
-// Whether a selector is one its kind takes.
 export const validSelector = (kind: JournalKind, selector: string): boolean => Object.hasOwn(SELECTORS, kind) && SELECTORS[kind].test(selector);
 
-// An effect's identity within its continuation, as job.json's continuation_write and an event's
-// effect tag name it: <kind>:<selector>.
+// job.json and events use this ID to match proof to the recorded effect.
 export const effectId = (kind: JournalKind, selector: string): string => `${kind}:${selector}`;
 
 export const journalEffectSchema = z.strictObject({
   kind: z.enum(JOURNAL_KINDS), selector: z.string(), input_sha256: z.string().regex(SHA256).nullable(), done: z.boolean(),
 }).refine((entry) => validSelector(entry.kind, entry.selector));
 
-// An intent: its iteration and its effects, no two of one kind and selector.
 export const intentSchema = z.strictObject({ iteration: z.int().min(0), effects: z.array(journalEffectSchema) })
   .refine((intent) => new Set(intent.effects.map((entry) => effectId(entry.kind, entry.selector))).size === intent.effects.length);
 
 const conflict = (): FactoryError => new FactoryError('checkpoint_conflict', 'The checkpoint has changed.');
 
-// What the journal reads of a continuation record.
 type Journaled = { continued_at: string | null; intent?: ContinuationIntent };
 
-// An effect recorded on a continuation (recordContinuationEffect's rules): appended with done false;
-// the same kind, selector and input again is inert, even once the continuation was carried out;
-// another input under them, a continuation without intent and a new effect on a carried-out one are
-// checkpoint_conflict. True when appended.
+// An exact repeat is allowed even after the continuation finishes.
 export function appendEffect(record: Journaled | undefined, entry: Omit<JournalEffect, 'done'>): boolean {
   if (!validSelector(entry.kind, entry.selector) || (entry.input_sha256 !== null && !SHA256.test(entry.input_sha256))) {
     throw stateError('checkpoint', 'malformed');
@@ -103,8 +85,7 @@ export function appendEffect(record: Journaled | undefined, entry: Omit<JournalE
   return true;
 }
 
-// An effect marked done (markContinuationEffect's rules): once; a repeat is inert, a missing effect
-// checkpoint_conflict. True when marked.
+// Mark an effect done only after observing durable proof of its write.
 export function markEffect(record: Journaled | undefined, kind: JournalKind, selector: string): boolean {
   const found = record?.intent?.effects.find((each) => each.kind === kind && each.selector === selector);
   if (found === undefined) {
@@ -117,9 +98,8 @@ export function markEffect(record: Journaled | undefined, kind: JournalKind, sel
   return true;
 }
 
-// The state changes of a journal without a proof (job_write transition/<to>/<n>) withdrawn, each with its event
-// state/<to>/<n>: for a caller that knows them never made and makes the choice before them again, whose own change
-// then takes the name; kept, one that is not made again would hold the continuation open. True when one was.
+// Withdraw only after verifying the transition was never written. Remove its pending event too,
+// or the old effects can keep the journal open if the gate chooses a different transition.
 export function withdrawStateChanges(record: Journaled | undefined): boolean {
   const intent = record?.intent;
   const saved = new Set((intent?.effects ?? []).filter((entry) => entry.kind === 'job_write' && !entry.done && entry.selector.startsWith('transition/')).map((entry) => entry.selector.slice('transition/'.length)));
@@ -130,8 +110,8 @@ export function withdrawStateChanges(record: Journaled | undefined): boolean {
   return true;
 }
 
-// A record as staging compares it: its continued_at, a workflow route's decision and destination and
-// its journal's effects left out; whether it has an intent, and the intent's iteration, kept.
+// Ignore completion time and journal progress on a staging replay, but keep the intent's iteration.
+// For workflow routes, also ignore the decision and destination so replay keeps the saved ones.
 export function stagedForm(record: Record<string, unknown> & { route: string; intent?: ContinuationIntent }): string {
   const { intent, ...rest } = record;
   return canonical({
@@ -140,6 +120,5 @@ export function stagedForm(record: Record<string, unknown> & { route: string; in
   });
 }
 
-// The effect of a kind and selector on a record's journal; undefined without one.
 export const journalEntry = (intent: ContinuationIntent | undefined, kind: JournalKind, selector: string): JournalEffect | undefined =>
   intent?.effects.find((each) => each.kind === kind && each.selector === selector);

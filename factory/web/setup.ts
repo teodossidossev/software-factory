@@ -1,26 +1,16 @@
-// setup.js, the dashboard's eighth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/setup.ts into dist/web/: the drawer of an archived ticket's Task, the setup's requests and
-// the ticket actions, and the create of the New ticket page (its page itself: planning-source.js;
-// the workspaces and the morning digest's settings: settings.js). A classic script, loaded in order
-// with defer, sharing the page's globals with the others. This file has no import or export on purpose: the compiler keeps it a script, so its
-// top-level names stay the page's globals.
+// setup.js, handles ticket actions, ticket creation, and the archived Task drawer.
+// A ticket can be created even if its image uploads fail.
 'use strict';
 
-// The ticket Start or Delete asks about (openTicketConfirm): a ticket of the board or of the planned
-// ticket page, or an archived one (the drawer's Delete…, archivedRow), which has no check and no base.
 type ConfirmedTicket = (TicketEntry & { archivedRow?: false }) | (ArchivedRow & { archivedRow: true; check?: undefined; base?: undefined });
-// What a ticket confirmation asks about.
 type TicketConfirmAction = 'start' | 'delete' | 'planner-stop' | 'queue-remove' | 'archive';
-// A ticket an action names: its workspace and key.
 interface TicketKey {
   workspace: string;
   ticket: string;
 }
 
-// ---------- The drawer: an archived ticket's Task ----------
+// Archived Task drawer
 
-// The job opens as its page (#job), a planned ticket as its page (#ticket), New ticket as its page
-// (#new-ticket), the workspaces in Settings (#settings); the drawer stays for an archived ticket's Task.
 type DrawerKind = NonNullable<PageState['drawer']>;
 
 function showDrawer(kind: DrawerKind, kicker: string, title: string): void {
@@ -40,7 +30,6 @@ function hideDrawer(): void {
   byId('scrim').hidden = true;
 }
 
-// The drawer's ✕, its scrim and Escape.
 function closeDrawer(): void {
   if (state.drawer === null) {
     return;
@@ -49,7 +38,7 @@ function closeDrawer(): void {
   renderBoard();
 }
 
-// The job page closes: no job is followed any more; drafts and outcomes stay with their jobs.
+// Reopen the event stream without the selected job. Drafts and outcomes belong to the job key.
 function leaveJob(): void {
   closeConfirm();
   state.key = null;
@@ -69,8 +58,7 @@ function openWantedConfirm(): void {
   openConfirm(wanted.action);
 }
 
-// An archived ticket's Task text in the drawer, as text: headings bold by a line rule, never HTML
-// from the file; above it Restore and Delete… (its confirmation). A planned ticket opens as its page.
+// Render the archived Task as text so its contents cannot add HTML to the dashboard.
 async function openTask(row: ArchivedRow): Promise<void> {
   const key = `${row.workspace}/${row.ticket}`;
   const task = { key, row };
@@ -89,8 +77,6 @@ async function openTask(row: ArchivedRow): Promise<void> {
   }
 }
 
-// The archived Task's Restore and Delete… in the drawer: shown while it shows an archived Task, off
-// while a request for the ticket is out or a confirmation is open.
 function renderTaskActions(): void {
   const task = state.drawer === 'task' ? state.task : null;
   byId('task-actions').hidden = task === null;
@@ -102,7 +88,7 @@ function renderTaskActions(): void {
   byIdAs('task-delete', 'button').disabled = busy;
 }
 
-// Restore of the archived Task shown: one request (ticketAction), the drawer closes once it is back.
+// Close the drawer only if it still shows the restored Task.
 async function restoreShownTask(): Promise<void> {
   const task = state.task;
   if (task === null) {
@@ -114,7 +100,6 @@ async function restoreShownTask(): Promise<void> {
   }
 }
 
-// Delete… of the archived Task shown: the existing confirmation (openTicketConfirm).
 function deleteShownTask(): void {
   const task = state.task;
   if (task !== null) {
@@ -122,8 +107,6 @@ function deleteShownTask(): void {
   }
 }
 
-// A landed or archived row's click on the board: the archived Task of that key, from the archive
-// list or the search's answer; nothing when neither has it.
 function openArchivedTask(key: string): void {
   const row = state.archived.find((entry) => keyOf(entry) === key) ?? state.found?.data.archived.find((entry) => keyOf(entry) === key);
   if (row !== undefined) {
@@ -131,7 +114,7 @@ function openArchivedTask(key: string): void {
   }
 }
 
-// ---------- Setup: workspaces (settings.js), new ticket, ticket actions ----------
+// Requests and ticket actions
 
 function renderSetup(): void {
   renderWorkspaces();
@@ -140,7 +123,6 @@ function renderSetup(): void {
   renderTicket();
 }
 
-// A status line of a form in the drawer, or the board's message ('toast').
 function setSetupStatus(id: string, outcome: Outcome | null): void {
   if (id === 'toast') {
     toast(outcome);
@@ -151,7 +133,7 @@ function setSetupStatus(id: string, outcome: Outcome | null): void {
   node.textContent = outcome === null ? '' : outcome.text;
 }
 
-// One request for one form or ticket; the page sends nothing twice.
+// Return the result for an OK outcome, or undefined for a pending duplicate or any other outcome.
 async function setupRequest(what: string, path: string, body: unknown, statusId: string, describe: (result: unknown) => Outcome): Promise<unknown> {
   if (state.setupPending.has(what)) {
     return undefined;
@@ -175,14 +157,9 @@ async function setupRequest(what: string, path: string, body: unknown, statusId:
   return outcome.level === 'ok' ? result : undefined;
 }
 
-// New ticket's Create and plan (plan) and Create only, in a workspace planners plan: the page's
-// checks first (ntInput focuses the first invalid field; nothing is sent), then the create with the
-// images (createWithImages). Create and plan opens the ChatGPT tab in the click's own call, before
-// any wait (a browser blocks a tab opened later; every failure closes it), and points it at the
-// conversation once the images are up; with Claude it starts the ticket's planner session
-// (planner.js), as Create only does too when the create's answer says auto_planner. The Jira estimate
-// of the last Fill of this workspace and issue (main.js) goes with it: kept on a failure, gone once
-// created.
+// Open the ChatGPT tab before waiting so the browser allows it.
+// Fetch the prefill URL after uploads so its first message can name the attached images.
+// Use the Jira estimate only for the matching workspace and issue.
 async function submitTicket(plan = false): Promise<void> {
   if (ntBusy()) {
     return;
@@ -215,7 +192,6 @@ async function submitTicket(plan = false): Promise<void> {
   finishCreate(submission, done, created, note, planned);
 }
 
-// What a create left: its answer, the ticket's key and its images' outcome.
 interface CreatedDraft {
   result: unknown;
   key: string;
@@ -223,16 +199,11 @@ interface CreatedDraft {
   failed: string[];
 }
 
-// The create of a New ticket submission and its images: it waits for the images still being read
-// (newImagesSettled: one refused stops it), then sends the images of that moment with it (one
-// pasted while it is created stays for the next ticket). A refusal keeps the draft and says it under
-// the field it is about (ntRefusal, source: the key's field). Created: the workspace is the form's
-// next default, the fields still as sent clear (one edited meanwhile stays: ntClearSent), the card is highlighted, and the images go up one by one; one that
-// fails leaves the ticket created. A draft discarded while it was created or while its images went
-// up gets undefined either way: a refusal is not shown, and a created ticket only gets a toast
-// (createdBeforeDiscard: no further images, no status, tab, planner, check or page).
+// Wait for pending image reads. An image refused while waiting cancels this attempt.
+// Snapshot images before creating the ticket so later pastes belong to the next draft.
+// A discarded submission returns undefined even if the server created the ticket.
 async function createWithImages(submission: number, body: Readonly<Record<string, unknown>> & { workspace: string; ticket: string }, source: string): Promise<CreatedDraft | undefined> {
-  // Pending from the call itself, before any wait: a second action meanwhile sends nothing (ntBusy).
+  // Mark the submission pending before the first wait to prevent a duplicate create.
   state.setupPending.add('ticket');
   const sent = ntSent();
   if (await newImagesSettled() || submission !== state.ticketSubmits) {
@@ -249,7 +220,7 @@ async function createWithImages(submission: number, body: Readonly<Record<string
   } catch (error) {
     state.setupPending.delete('ticket');
     releaseNewImages();
-    // A refusal of a discarded draft says nothing on the form that replaced it.
+    // Report a refusal only on the draft that sent the request.
     if (submission === state.ticketSubmits) {
       ntRefusal(error, source);
     }
@@ -258,8 +229,7 @@ async function createWithImages(submission: number, body: Readonly<Record<string
   }
   state.setupPending.delete('ticket');
   if (submission !== state.ticketSubmits) {
-    // Discarded while it was created (no newer submission can start meanwhile: ntBusy): the
-    // ticket exists, but its images stay off and nothing opens or starts; the toast says so.
+    // The server completed the create. Report it and skip uploads for the discarded draft.
     releaseNewImages();
     createdBeforeDiscard(result, body.workspace, null);
     renderSetup();
@@ -279,7 +249,7 @@ async function createWithImages(submission: number, body: Readonly<Record<string
     state.setupPending.delete('ticket-images');
   }
   releaseNewImages();
-  if (submission !== state.ticketSubmits) { // discarded while its images went up
+  if (submission !== state.ticketSubmits) {
     createdBeforeDiscard(result, body.workspace, uploaded);
     renderSetup();
     return undefined;
@@ -289,8 +259,7 @@ async function createWithImages(submission: number, body: Readonly<Record<string
   return { result, key, ...uploaded };
 }
 
-// Archive, restore or delete one ticket; one request per ticket at a time, the outcome in the
-// board's status line; true once the server did it.
+// Return true when the server confirms the action.
 async function ticketAction(action: 'archive' | 'restore' | 'delete', row: TicketKey): Promise<boolean> {
   const key = `${row.workspace}/${row.ticket}`;
   const id = `ticket:${key}`;
@@ -309,20 +278,14 @@ async function ticketAction(action: 'archive' | 'restore' | 'delete', row: Ticke
   return (await setupRequest(id, `api/tickets/${jobPath(key)}/${action}`, {}, 'toast', (data) => ({ level: 'ok', text: texts[action](data ?? {}) }))) !== undefined;
 }
 
-// Start, Delete, Remove from queue, Archive (the ticket page's) and End (a ticket's planner session)
-// ask first: Start names the Task, the workspace and the base branch, with the Task check's note;
-// Delete cannot be undone; Remove from queue names the Task; Archive says the board's search still
-// finds it; End stops Claude Code even in the middle of an answer. extra: what the caller adds to
-// Start's text (what it waits for, the queued tickets it passes). The focus goes to Cancel, which sends nothing.
 function openTicketConfirm(action: TicketConfirmAction, row: ConfirmedTicket, extra = ''): void {
   const key = `${row.workspace}/${row.ticket}`;
   if (state.ticketConfirm !== null) {
     return;
   }
   state.ticketConfirm = { action, key, row };
-  // The Task check only advises: its note is part of Start's text, Start stays on.
+  // The check note advises. The server enforces plan approval separately.
   const note = typeof row.check?.start_note === 'string' ? ` Task check: ${row.check.start_note}.` : '';
-  // Each confirmation's title, text, confirming button and its look.
   const asks: Readonly<Record<TicketConfirmAction, readonly [string, string, string, string]>> = {
     start: [`Start ${row.ticket} in ${row.workspace}?`, `Starts a job on the Task “${row.title}” (.software-factory/${row.ticket}.md) of workspace ${row.workspace}: a new branch from ${row.base} in its own worktree, where the Implementer runs iteration 1. Claude reviews it, the Codex gate checks it, and the branch comes back to you to approve.${note}${extra}`, 'Start the job', 'btn btn-primary'],
     'queue-remove': [`Remove ${row.ticket} from the queue?`, `The Task “${row.title}” of workspace ${row.workspace} leaves the run queue: the factory does not start it by itself. Its Task file stays; Add to queue puts it back at the end.`, 'Remove from queue', 'btn btn-danger'],
@@ -364,15 +327,13 @@ async function submitTicketConfirm(): Promise<void> {
     removeFromQueue(confirm.row);
   } else {
     const done = await ticketAction(confirm.action, confirm.row);
-    // The archived Task deleted from its drawer: the drawer closes.
     if (done && confirm.action === 'delete' && state.task?.key === confirm.key) {
       closeDrawer();
     }
   }
 }
 
-// The confirmed Remove from queue: one POST api/queue/remove with the workspace and the ticket;
-// nothing, said in the toast, when the queue went or the ticket left it while the confirmation was open.
+// Check the current queue after confirmation because the ticket may have left it.
 function removeFromQueue(row: TicketKey): void {
   const key = `${row.workspace}/${row.ticket}`;
   const fresh = ticketByKey(key);
@@ -383,8 +344,8 @@ function removeFromQueue(row: TicketKey): void {
   void setupRequest(`queue:${key}`, 'api/queue/remove', { workspace: row.workspace, ticket: row.ticket }, 'toast', () => ({ level: 'ok', text: `${key} is out of the queue.` }));
 }
 
-// One start per confirmation, never re-sent. A refusal is shown as it comes; an answer that does
-// not settle the outcome holds Start for the ticket until the board is read again.
+// A lost response may mean the job started. Hold Start until the board is read again.
+// Resending Start requires a new confirmation.
 async function startTicket(row: TicketKey): Promise<void> {
   const key = `${row.workspace}/${row.ticket}`;
   const id = `ticket:${key}`;
@@ -397,8 +358,7 @@ async function startTicket(row: TicketKey): Promise<void> {
   renderTicket();
   let outcome: Outcome | undefined;
   let unknown: string | undefined;
-  // Started from its planned ticket page: the page goes to the new job's Stream, whether
-  // the stream brings the job before or after this answer.
+  // Record the target before posting because the job can arrive before the Start response.
   if (ui.screen === 'ticket' && ui.ticket === key) {
     state.goAfterStart = key;
   }
@@ -420,16 +380,14 @@ async function startTicket(row: TicketKey): Promise<void> {
     await holdStart(key, unknown);
     return;
   }
-  // Set by now: the request answered, or was refused.
   setSetupStatus('toast', outcome ?? null);
   renderBoard();
   renderTicket();
   goToStarted();
 }
 
-// The start may have created the job: Start stays off for the ticket until api/jobs is read
-// after this moment (or, when that read fails, until the stream's next jobs event); the page
-// sends nothing by itself.
+// Keep Start disabled until a fresh jobs read succeeds.
+// If it fails, the next jobs event clears the hold.
 async function holdStart(key: string, reason: string): Promise<void> {
   const hold = { reason, failed: false };
   state.startHolds.set(key, hold);

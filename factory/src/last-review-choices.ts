@@ -1,20 +1,5 @@
-// The last review's comments (iterations/NNN/last-review.json, src/last-review.ts) while a job waits
-// for the User, and the User's choice of which go back to the Implementer.
-// - Shown only while the job waits for the User at the iteration the last review read
-//   (shownLastReview); a job that moves on shows none, and the record stays as the session wrote it.
-// - Send (sendShownComments): the stored texts of the comments the page named (by id, at the
-//   iteration it showed), in the record's order, as one message through say, the User's own (on a
-//   handed_over job, Ask for changes). While its say runs, <job dir>/last-review-send.json says what
-//   is being sent, and the job's runner refuses it where it takes the message unless the job still
-//   waits for the User at the same iteration (checkLastReviewSend). Only once say answered, the ids
-//   are recorded sent and the page's other shown comments dismissed, in one write; the page names
-//   every comment it showed, and a Send is refused when the job shows other ones (review_changed).
-// - Dismiss (dismissShownComments): the ids recorded dismissed; they are no longer shown.
-// - The choices: iterations/NNN/last-review-choices.json, { sent: [{id, at}], dismissed: [{id, at}] },
-//   replaced atomically.
-// A Send and a Dismiss of one job's comments run one at a time within the process. While a workflow
-// decision request holds the job (decision_requested) no review is shown, so both are refused; the
-// workflow's triage of the comments renders its Fix with formatLastReviewTriageFix.
+// Show advisory review comments and save the user's choices in each iteration directory.
+// Send and Dismiss share a per-job lock within the service.
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
@@ -28,15 +13,10 @@ import { oneLine } from './review.js';
 import { orderedSubset } from './workflow-decision-policy.js';
 import { DECISION_REQUESTED } from './stops.js';
 
-// The choices' file in the iteration's directory, beside last-review.json.
 export const CHOICES_FILE = 'last-review-choices.json';
-// <job dir>/last-review-send.json while a Send's say runs: the message's sha256 and the iteration it
-// was checked at. Removed when the say answered; a Dismiss removes one an interrupted Send left.
+// The runner reads this marker during Send to catch a changed state or iteration.
 export const SENDING_FILE = 'last-review-send.json';
 
-// What the dashboard shows of the last review of the job's iteration: a success's summary and the
-// comments neither sent nor dismissed (in the record's order) with the counts of the others; a
-// failure's error and timed_out, with nothing to send or dismiss.
 export interface LastReviewView {
   iteration: number;
   summary: string | null;
@@ -61,8 +41,6 @@ const choicesPath = (jobs: Pick<JobStore, 'iterationDir'>, workspace: string, ti
   join(jobs.iterationDir(workspace, ticket, iteration), CHOICES_FILE);
 const sendingPath = (jobs: Pick<JobStore, 'dir'>, workspace: string, ticket: string): string => join(jobs.dir(workspace, ticket), SENDING_FILE);
 
-// The tail of the work on each job's comments, keyed by the job directory: a Send and a Dismiss of
-// one job run one at a time (the pattern of src/planner.ts).
 const pending = new Map<string, Promise<unknown>>();
 
 function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -77,7 +55,6 @@ function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
   return result;
 }
 
-// The file's JSON, or undefined when it is missing or not JSON.
 async function readJson(path: string): Promise<unknown> {
   let text: string;
   try {
@@ -90,13 +67,12 @@ async function readJson(path: string): Promise<unknown> {
   }
   try {
     return JSON.parse(text);
-  } catch { // not JSON: read as none
+  } catch { // Invalid JSON counts as an absent record.
     return undefined;
   }
 }
 
-// The choices of an iteration; a file that is missing, cannot be read (logged) or is not of their
-// shape is no choice, so one bad file never fails a payload.
+// Missing, unreadable or invalid choices count as empty so the review can still be shown.
 async function readChoices(jobs: Pick<JobStore, 'iterationDir'>, workspace: string, ticket: string, iteration: number): Promise<Choices> {
   let data: unknown;
   try {
@@ -108,8 +84,7 @@ async function readChoices(jobs: Pick<JobStore, 'iterationDir'>, workspace: stri
   return parsed.success ? parsed.data : { sent: [], dismissed: [] };
 }
 
-// The record of the job's iteration; undefined without one, and for one that cannot be read or
-// parsed or is of neither shape (logged), so one bad file never fails a payload.
+// An unreadable or malformed review is logged and hidden.
 async function readRecord(jobs: Pick<JobStore, 'readLastReview'>, job: Job): Promise<LastReviewRecord | undefined> {
   let record: LastReviewRecord | undefined;
   try {
@@ -130,10 +105,7 @@ async function readRecord(jobs: Pick<JobStore, 'readLastReview'>, job: Job): Pro
   return record;
 }
 
-// The last review the dashboard shows for the job: only while the job waits for the User and its
-// iteration has a record; else null. Null too while a workflow decision request holds the job
-// (decision_requested, whatever its category): the user answers it with sf decision list and
-// resolve, and the review shows again once it is answered.
+// A pending workflow decision hides the review and prevents actions on its comments.
 export async function shownLastReview(jobs: Pick<JobStore, 'iterationDir' | 'readLastReview'>, job: Job): Promise<LastReviewView | null> {
   if (!waits(job.state) || job.iteration < 1 || job.error?.code === DECISION_REQUESTED) {
     return null;
@@ -160,15 +132,12 @@ export async function shownLastReview(jobs: Pick<JobStore, 'iterationDir' | 'rea
   };
 }
 
-// The board row's count of the shown comments; null without a view.
 export function lastReviewCount(view: LastReviewView | null): { comments: number } | null {
   return view === null ? null : { comments: view.comments.length };
 }
 
-// The comments of the last review of the job's iteration that are neither sent nor dismissed, in
-// any state of the job (the board names them on a pushed job too). Every comment of the record is
-// the factory's own: none goes to the merge request. 0 before the first iteration, without a
-// record, for a failed run, and for a record that cannot be read (logged by readRecord).
+// Count pending comments even when the job has moved past a state that shows the review.
+// These comments are for factory users only and stay out of the merge request.
 export async function pendingReviewComments(jobs: Pick<JobStore, 'iterationDir' | 'readLastReview'>, job: Job): Promise<number> {
   if (job.iteration < 1) {
     return 0;
@@ -182,18 +151,14 @@ export async function pendingReviewComments(jobs: Pick<JobStore, 'iterationDir' 
   return record.comments.filter((item) => !chosenIds.has(item.id)).length;
 }
 
-// How the message writes a comment's kind.
 const KIND_WORDS: Record<CommentKind, string> = { change: 'change', question: 'question', follow_up: 'follow-up' };
 
-// The message a Send gives the Implementer: a heading line, then one line per comment, in the order given.
 export function lastReviewMessage(iteration: number, comments: LastReviewComment[]): string {
   const lines = comments.map((item) => `- \`${oneLine(item.path)}:${item.line}\` (${KIND_WORDS[item.kind]}): ${oneLine(item.text)}`);
   return [`From the last review of iteration ${iteration}:`, ...lines].join('\n');
 }
 
-// A comment of the last review's published result as the triage keeps it: its ID (C1 onward, in the
-// review's order), its stored, redacted text ("[change] …"), and its file and line (null when the
-// result withheld or never had them).
+// The published result carries redacted text. A missing or withheld location is null.
 export interface TriageComment {
   id: string;
   text: string;
@@ -201,34 +166,22 @@ export interface TriageComment {
   line: number | null;
 }
 
-// The kind a comment's stored text starts with ("[change] …", as its published result keeps it); null
-// for any other text.
 export const commentKind = (text: string): CommentKind | null => (/^\[(change|question|follow_up)\] /u.exec(text)?.[1] as CommentKind | undefined) ?? null;
 
-// The Fix the triage's chosen comments become: "From the last review of iteration N:", then one
-// bullet per comment in the given order, its ID, its place (`path:line`, the path alone without a
-// line, nothing without a path) and its stored text, each on one line.
 export function formatLastReviewTriageFix(iteration: number, comments: readonly TriageComment[]): string {
   const place = (item: TriageComment): string => (item.path === null ? '' : ` \`${oneLine(item.path)}${item.line === null ? '' : `:${item.line}`}\``);
   return [`From the last review of iteration ${iteration}:`, ...comments.map((item) => `- ${item.id}${place(item)}: ${oneLine(item.text)}`)].join('\n');
 }
 
-// Whether the triage's Fix of the chosen comments fits a user's message (at most
-// MAX_USER_MESSAGE_CHARS UTF-16 units); the text when it does.
+// The user-message limit is measured in UTF-16 code units.
 export function triageFixText(iteration: number, comments: readonly TriageComment[]): { ok: true; text: string } | { ok: false; length: number } {
   const text = formatLastReviewTriageFix(iteration, comments);
   return text.length > MAX_USER_MESSAGE_CHARS ? { ok: false, length: text.length } : { ok: true, text };
 }
 
-// The HTTP status of this module's own refusal (the dashboard's last-review-send and -dismiss).
 export const LAST_REVIEW_STATUS: Readonly<Record<string, number>> = { review_changed: 409 };
 
-// The view the job shows now at the page's iteration and the comments the page chose, in the
-// record's order. Refused: the job shows no last review now (it moved on or never had one) or shows
-// one of another iteration than the page acted on (review_changed, a page older than the job); with
-// pageIds (a Send: every comment the page showed), those ids given twice, not holding every chosen id,
-// or not the very comments the job shows now (review_changed); no ids, an id given twice or not
-// among the shown comments (invalid_content).
+// Send supplies the complete set of shown IDs so it cannot dismiss comments the page never saw.
 async function chosen(jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, ids: string[], job: Job, pageIds?: readonly string[]): Promise<LastReviewComment[]> {
   const view = await shownLastReview(jobs, job);
   if (view === null || view.iteration !== iteration) {
@@ -238,7 +191,6 @@ async function chosen(jobs: ChoicesJobs, workspace: string, ticket: string, iter
   if (pageIds !== undefined && (page.size !== pageIds.length || ids.some((id) => !page.has(id)) || page.size !== view.comments.length || view.comments.some((item) => !page.has(item.id)))) {
     throw new FactoryError('review_changed', `The last review of ${workspace}/${ticket} at iteration ${iteration} shows other comments than the page did: reload the page.`);
   }
-  // The shared ordered-subset check (the triage's select_comments takes the same).
   const picked = orderedSubset(view.comments.map((item) => item.id), ids);
   if (!picked.ok) {
     throw new FactoryError('invalid_content', picked.reason === 'empty' ? 'Choose at least one comment.' : `${picked.id ?? 'A comment'} is not a comment the page can send: it was sent, dismissed or is not of this review.`);
@@ -246,7 +198,6 @@ async function chosen(jobs: ChoicesJobs, workspace: string, ticket: string, iter
   return view.comments.filter((item) => picked.ids.includes(item.id));
 }
 
-// The ids added to the iteration's choices as sent or dismissed, at the time now, in one write.
 async function recordChoices(jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, added: Partial<Record<keyof Choices, string[]>>): Promise<void> {
   const choices = await readChoices(jobs, workspace, ticket, iteration);
   const at = new Date().toISOString();
@@ -256,12 +207,8 @@ async function recordChoices(jobs: ChoicesJobs, workspace: string, ticket: strin
   await writeFileAtomic(choicesPath(jobs, workspace, ticket, iteration), Buffer.from(`${JSON.stringify(choices, null, 2)}\n`, 'utf8'));
 }
 
-// Send: in one step under the job's lock, the job read now (job), the page's ids checked against
-// the comments it shows at the page's iteration (picked.ids, among picked.shownIds: every comment the
-// page showed), their stored texts given to send (say) as one message, and, once send answered, in
-// one write the ids recorded sent and the other shown ones dismissed. A Dismiss waits for the whole
-// step. Refused without sending: the refusals of chosen, and a message over MAX_USER_MESSAGE_CHARS
-// (invalid_content). A refused or failed send records nothing; the sending file goes either way.
+// After Send succeeds, mark selected comments sent and the other shown comments dismissed.
+// Save both choices in one write while Dismiss waits for the job lock.
 export function sendShownComments<T>(
   jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, picked: { ids: string[]; shownIds: string[] }, job: () => Promise<Job>, send: (message: string) => Promise<T>,
 ): Promise<T> {
@@ -273,7 +220,7 @@ export function sendShownComments<T>(
     if (message.length > MAX_USER_MESSAGE_CHARS) {
       throw new FactoryError('invalid_content', `The chosen comments make a message of ${message.length} characters, at most ${MAX_USER_MESSAGE_CHARS}: send fewer at once.`);
     }
-    // What is being sent, for the runner's check where it takes the message (checkLastReviewSend).
+    // The runner rechecks the job when it receives this message (checkLastReviewSend).
     const sending = sendingPath(jobs, workspace, ticket);
     const sendingRecord: SendingRecord = { sha256: noteSha256(message), iteration };
     await writeFileAtomic(sending, Buffer.from(`${JSON.stringify(sendingRecord)}\n`, 'utf8'));
@@ -288,10 +235,7 @@ export function sendShownComments<T>(
   });
 }
 
-// Dismiss: under the job's lock, a sending file an interrupted Send left removed, then the page's
-// ids checked as a Send's are (chosen) and recorded dismissed; dismissed: how many this call recorded.
-// check: run first under the lock, before the sending file is removed (the caller's pending-decision
-// refusal); a refusal changes nothing.
+// The pending-decision check runs before removing a marker left by an interrupted Send.
 export function dismissShownComments(
   jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, ids: string[], job: () => Promise<Job>, check: () => Promise<void> = async () => undefined,
 ): Promise<{ dismissed: number }> {
@@ -304,9 +248,7 @@ export function dismissShownComments(
   });
 }
 
-// Where the job's runner takes a message (sayInRunner, before anything changes): a message that is
-// the one a Send is sending goes only while the job still waits for the User at the iteration the
-// Send checked; else invalid_state and nothing is sent. Any other message passes.
+// Apply the iteration and waiting-state check only to the message identified by the marker.
 export async function checkLastReviewSend(jobs: Pick<JobStore, 'dir'>, job: Job, message: string): Promise<void> {
   const sending = sendingSchema.safeParse(await readJson(sendingPath(jobs, job.workspace, job.ticket)));
   if (!sending.success || sending.data.sha256 !== noteSha256(message)) {

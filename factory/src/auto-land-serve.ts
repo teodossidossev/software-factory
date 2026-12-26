@@ -1,7 +1,5 @@
-// sf serve's side of the automatic landing (src/execution/auto-land.ts) and of the automatic update (src/auto-update.ts): both made after the
-// recovery with the ports sf serve gives them, the timer of the landing's passes with a look of the update after each, and the release of a
-// hold that a landing of an earlier version left on the run queue. The timer also starts the looks of the sender of the workspaces' messages
-// after the merge (src/landing-messages.ts), beside each pass and not after it, as a pass can last long.
+// Wire automatic landing and updates after serve recovery.
+// Send merge messages independently so a long landing pass cannot delay them.
 import { type AutoUpdatePorts, AutoUpdate, installedClone, notifyUpdate } from './auto-update.js';
 import { FactoryError } from './errors.js';
 import type { Execution } from './execution.js';
@@ -15,16 +13,13 @@ import type { Setup } from './setup.js';
 
 export interface ServeLanding {
   stateDir: string; queueStore: QueueStore; runQueue: RunQueue; setup: Setup;
-  // What the update must not cut off: the plan checks and revisions, the digest and the worklog.
   checks: { runningCount(): number }; revisions: { running: boolean }; digests: { running: boolean }; worklog: { running: boolean; writing: boolean };
-  // This package's root, in the clone that is updated, and the cli.js the updater runs (sf update --auto) with its environment.
   packageRoot: string; cli: string; updaterEnv: NodeJS.ProcessEnv;
 }
 
-// The hold that a landing of an earlier version took for its own update: nobody else releases it.
 const OLD_HOLD = /^auto_land:[^/\s]+\/\S+ [0-9a-f]{12} holds the run queue until its update's outcome is applied$/u;
 
-// That hold released, in one step of the queue. Every other hold stays: a user's, a usage limit's, a failed update's.
+// Check for OLD_HOLD inside the queue change so a concurrent hold cannot be cleared by mistake.
 export async function releaseOldHold(queue: Pick<RunQueue, 'changeHold'>): Promise<void> {
   await queue.changeHold((hold) => {
     if (hold.held && OLD_HOLD.test(hold.hold_reason ?? '')) {
@@ -33,15 +28,14 @@ export async function releaseOldHold(queue: Pick<RunQueue, 'changeHold'>): Promi
   });
 }
 
-// The automatic landing, the automatic update and the sender of the messages after the merge, made after the recovery: once an old hold is
-// released, a pass of the landing now and every PASS_EVERY_MS until stop, after each one a look of the update, and beside it a look of the sender. An archived job's Task file no longer there is done.
 export function startAutoLand(execution: Execution, serve: ServeLanding): { autoLand: AutoLand; updates: AutoUpdate; stop: () => void } {
   const { stateDir, queueStore, setup } = serve;
   const notify = landingNotifier(notifyConfig(), workspaceNotifyMode);
   const queueHeld = async (): Promise<boolean> => (await queueStore.read()).held;
   const ports: AutoUpdatePorts = {
     stateDir, cli: serve.cli, env: serve.updaterEnv, clone: () => installedClone(serve.packageRoot), registry: () => loadRegistry(),
-    // A usage limit holds the queue too, without a word in queue.json (src/queue.ts). The jobs first: a reset may hold it by hand after its resume.
+    // Jobs parked at a usage limit hold the queue even when queue.json says it is free.
+    // Read jobs first so the queue read can see an explicit hold set after a job resumes.
     queueHeld: async () => parkedJobs(await execution.jobs.list()).length > 0 || (await queueHeld()),
     planning: () => serve.checks.runningCount() > 0 || serve.revisions.running, handingOver: () => execution.handoversRunning().length > 0,
     mergeChecking: () => execution.mergeChecksRunning() > 0, reporting: () => serve.digests.running || serve.worklog.running || serve.worklog.writing,
@@ -51,6 +45,7 @@ export function startAutoLand(execution: Execution, serve: ServeLanding): { auto
   const autoLand = execution.autoLand({
     dependencyStates: (refs, how) => setup.dependencyStates(refs, how), updating: updates.moving, queueHeld,
     notify: (workspace, ticket, action, detail) => void notify(workspace, ticket, action, detail),
+    // A missing Task file can mean a previous archive attempt already moved it.
     archiveTask: async (workspace, ticket, id) => void await setup.archiveTicket(workspace, ticket, id).catch((error: unknown) => (error instanceof FactoryError && error.code === 'task_not_found' ? undefined : Promise.reject(error))),
   });
   const messages = new LandingMessages({

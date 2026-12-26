@@ -1,36 +1,6 @@
-// The workflow engine's side of a job's runner (src/execution/workflow-dispatch.ts routes to it):
-// the validation of a job's recovery data, the pickup after each lock the runner takes, the stop of a
-// job whose recovery data is invalid, the first turn, the user's commands, and the workflow's own reset
-// of a parked job.
-//
-// Validation: the job's frozen workflow (src/workflow-snapshot.ts's readWorkflowSnapshot) and its
-// checkpoint as the store loads it (src/workflow-checkpoint.ts: the snapshot's digest, the job's
-// run). A job with a verified snapshot and no checkpoint is valid only on its initial working run
-// (working, no published iteration) while the queue's head is its first turn; any other missing or
-// refused data is invalid. The pickup validates every job that runs (working, awaiting_review,
-// preparing_mr); a paused or parked one only on Resume or the reset. An invalid job stops
-// (stopInvalidRecovery: the job read again under the operation lock, still the run and in a state
-// with a recover row) with workflow_recovery_invalid, and Send refuses with that error while the data
-// stays invalid.
-//
-// The pickup, under the operation lock as the runner's owner: src/workflow-recovery.ts's recoverWorkflow replays
-// the checkpoint (an interrupted attempt replaced without a failure, a join's settled children
-// kept, usage settled once per attempt, a decision staged and applied once per ID). An interrupted
-// delivery step is marked interrupted, then left to the classic recovery (mr_serve_restarted, the
-// hand-over's repair, the push's recorded state), after which the run goes on: no intent, no
-// receipt, never a new push, never a new attempt here. A stock command edge's continuation a cut left
-// behind is picked up first, at any state (src/execution/workflow-continuations.ts's
-// pickUpContinuations), but for a message whose turn ended at an agent's hold: it waits there (heldStep).
-// A working job whose applied message is lost stops instead of running its turn again without it
-// (workflow-command.ts's refuseLostSay).
-//
-// The run stays on its frozen workflow. A Guard Fix enters its Fix step (workflow-guard-fix.ts). A command or
-// a decision answer that no edge takes is refused (workflow-dispatch.ts's noRoute,
-// workflow-decision-continue.ts's noAnswerRoute), but a message at a stop that misses enters an Implementer
-// step (workflow-command.ts), except at the stops with a rule of their own. An automatic landing's recovery,
-// its push and its landing keep the run there too (workflow-landing-recovery.ts), and a part's move onto its
-// base goes back to Clean (workflow-command.ts's movePart). An old run (oldRun) takes none of these routes: WorkflowDispatch
-// refuses its requests and calls no pickup for it, so the reads of the runner's job here do not ask again.
+// Recover a runner's job on its frozen workflow. WorkflowDispatch filters out old runs.
+// With a verified snapshot and no checkpoint, only the first working turn may run.
+// ADR 0006, Delivery amendment. Pickup never starts a new attempt for an interrupted delivery.
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
@@ -76,25 +46,19 @@ export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
 const invalid = (): FactoryError => new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
 
-// The states a job may stop from with workflow_recovery_invalid (the recover rows of JOB_TRANSITIONS).
+// These states have a recover transition in JOB_TRANSITIONS.
 const RECOVER_FROM: readonly JobState[] = ['working', 'preparing_mr', 'awaiting_review', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over'];
-// The states the pickup validates: the job runs.
 export const PICKUP_STATES: readonly JobState[] = ['working', 'awaiting_review', 'preparing_mr'];
 
-// What the workflow's side uses: the job store, the operation lock and the settings.
 export interface WorkflowPorts {
   store: JobStorePort;
-  // gitLocked: the workspace's Git lock (a declared Accept's delivered tree, authorizedAccept).
   locks: Pick<LockPort, 'locked' | 'gitLocked' | 'lockedJob' | 'inFlight' | 'applyInFlight' | 'unlocked'>;
-  // resolve: the workspace as the registry holds it now (absent in a port made by hand: none known).
-  settings: Pick<SettingsPort, 'config'> & Partial<Pick<SettingsPort, 'resolve' | 'steps'>>; // steps: the dispatch's trusted launch (agentLaunchFor)
+  // resolve reads the workspace registry. steps can supply a trusted launch.
+  settings: Pick<SettingsPort, 'config'> & Partial<Pick<SettingsPort, 'resolve' | 'steps'>>;
 }
 
-// A job's recovery data as validated: its snapshot, its store and its checkpoint (none on the
-// initial working run).
 export interface Recovery { snapshot: VerifiedSnapshot; store: WorkflowCheckpointStore; checkpoint: WorkflowCheckpointV1 | undefined }
 
-// The ids of the requests queued for the job's runner, oldest first.
 async function queueHead(jobDir: string): Promise<RunnerRequest | undefined> {
   const names = (await readdir(join(jobDir, 'queue')).catch(() => [] as string[])).filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort();
   const first = names[0];
@@ -103,27 +67,25 @@ async function queueHead(jobDir: string): Promise<RunnerRequest | undefined> {
   }
   try {
     return JSON.parse(await readFile(join(jobDir, 'queue', first), 'utf8')) as RunnerRequest;
-  } catch { // a request being taken or not JSON is no first turn
+  } catch { // A dequeued or unreadable request cannot prove this is the first turn.
     return undefined;
   }
 }
 
-// The job's checkpoint store, its redaction the job's worktree and the factory's tokens.
 export async function checkpointStore(ports: WorkflowPorts, job: Job): Promise<WorkflowCheckpointStore> {
   const scrub = await checkpointRedactor({ worktree: job.worktree ?? '', stateDir: ports.settings.config.stateDir });
-  // The run's first budget warning appended as it is committed, its notification sent after the change (src/execution/workflow-budget.ts).
+  // Append the warning after the checkpoint write. Notify without holding up that change.
   return new WorkflowCheckpointStore(ports.store.jobs.dir(job.workspace, job.ticket), job, scrub, (warning) => publishBudgetWarning(ports.store.jobs, job, warning, { detach: true }));
 }
 
-// The job's recovery data, validated (the file's header); invalid (workflow_recovery_invalid)
-// otherwise. firstTurn: the caller is the first turn itself (the queue's head was taken).
+// firstTurn means the runner has already dequeued the initial turn.
 export async function validateRecovery(ports: WorkflowPorts, job: Job, firstTurn = false): Promise<Recovery> {
   const dir = ports.store.jobs.dir(job.workspace, job.ticket);
   let snapshot: VerifiedSnapshot | undefined;
   let checkpoint: WorkflowCheckpointV1 | undefined;
   const store = await checkpointStore(ports, job);
   try {
-    snapshot = await readVerifiedSnapshot(dir, job.engine ?? 'classic'); // the recorded engine: a fuse it requires or refuses
+    snapshot = await readVerifiedSnapshot(dir, job.engine ?? 'classic');
     checkpoint = snapshot === undefined ? undefined : await store.load();
   } catch (error) {
     if (error instanceof FactoryError) {
@@ -143,51 +105,34 @@ export async function validateRecovery(ports: WorkflowPorts, job: Job, firstTurn
   return { snapshot, store, checkpoint };
 }
 
-// The numbers of the edge caps that name a setting (classic.yaml's review_fix names SF_MAX_ITERATIONS):
-// for each the limit of the same number (CAP_LIMITS) when the claim froze it (payload: the snapshot's),
-// else the setting. What the first turn freezes in the checkpoint's context.
 export function edgeCapSettings(ports: WorkflowPorts, payload: FrozenLimits): Record<CapSetting, number> {
   const capOf = (setting: CapSetting): number => frozenLimit(payload, CAP_LIMITS[setting]) ?? factoryLimit(CAP_LIMITS[setting], ports.settings.config);
   return { SF_MAX_ITERATIONS: capOf('SF_MAX_ITERATIONS'), SF_GATE_MAX_ROUNDS: capOf('SF_GATE_MAX_ROUNDS') };
 }
 
-export { contextOf, sessionUsable }; // they live in src/workflow-recovery.ts, re-exported here for their importers
+export { contextOf, sessionUsable };
 
-// The steps MR preparation goes on from, by their action's handler: a gate's in passing (the last review's triage among them, run
-// again where it stands), the capture, the MR text outside mr_prep, the paired screenshots (replayed by replayVisual, as the
-// evidence check after them).
 const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence', 'last_review_triage', 'dashboard_screenshots', 'mr_text', 'visual'];
 
-// A declared Accept's authorization lives with the adapters (src/execution/workflow-dispatch-adapters.ts).
 export { authorizedAccept };
 
-// A decision staged and applied under its ID.
 async function decide(store: WorkflowCheckpointStore, id: string, decision: WorkflowDecision): Promise<WorkflowCheckpointV1> {
   await store.stageDecision(id, decision);
   return store.applyDecision(id);
 }
 
-// The workflow's side of the runner of one job (WorkflowSide). runnerJob: runner mode's job.
 export class WorkflowRecovery implements WorkflowSide {
   readonly #ports: WorkflowPorts;
-  // The job store, held apart so every state change of this class is written as this.#store.transition.
   readonly #store: JobStorePort;
   readonly #runnerJob: () => { workspace: string; ticket: string };
   readonly #resume: (job: Job) => Promise<unknown>;
   readonly #guard: (job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>) => void;
   readonly #adapters: SettlementAdapters;
-  // A continuation's handler run again by this reconcile (pickUpContinuations' replay): it launched the job's next step here, which the pickup's own replay leaves alone.
   #replayed = false;
-  // A confirmed batch's members this pickup replayed: a reconcile right after carries out their last one's journal.
   #batchReplayed = false;
-  // While recover reconciles: the round a settlement goes back to is the runner's resume's to start, never started here too.
   #recovering = false;
-  // A consumed Retry carried out while recover reconciles took the job off its agent's hold (heldStep): the same pickup goes on with the step.
   #leftHold = false;
 
-  // resume: the classic Resume of a paused or parked job without a message (the reset's); guard: the
-  // classic request's state checks (ControlPart.checkRequest), the owner's before a declared command;
-  // adapters: the classic entry points the pickup replays an interrupted step with.
   constructor(ports: WorkflowPorts, runnerJob: () => { workspace: string; ticket: string }, resume: (job: Job) => Promise<unknown>, guard: (job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>) => void = () => undefined, adapters: SettlementAdapters = {}) {
     this.#ports = ports;
     this.#store = ports.store;
@@ -197,7 +142,6 @@ export class WorkflowRecovery implements WorkflowSide {
     this.#resume = resume;
   }
 
-  // The runner's job as job.json holds it now; undefined when it is gone.
   #readJob(): Promise<Job | undefined> {
     const { workspace, ticket } = this.#runnerJob();
     return this.#store.jobs.read(workspace, ticket);
@@ -207,12 +151,9 @@ export class WorkflowRecovery implements WorkflowSide {
     return stopInvalidRecovery(this.#ports, job);
   }
 
-  // The continuations a cut left open, at any state and outside the operation lock (a replay runs
-  // the classic handler, which takes it): the pickup's first step, and the runner's before each
-  // request. Invalid recovery data is the pickup's stop to report (Send refuses on it); any other
-  // failure is logged. Then a confirmed batch's Yes a cut left at its stop (replayAtStop), and the consumed decisions a cut left
-  // in their journal, carried on from their saved resolutions (resumeDecisions): also on an aborted run (its Stop), whose other
-  // continuations are archival. request: the one the runner is about to judge.
+  // Call outside the operation lock so command handlers can take it.
+  // Leave invalid recovery data for the caller to handle.
+  // Replay consumed answers from saved resolutions, even on an aborted run.
   async reconcile(request?: RunnerRequest): Promise<void> {
     const open = await this.#readJob();
     const stopped = open === undefined ? undefined
@@ -220,17 +161,17 @@ export class WorkflowRecovery implements WorkflowSide {
     if (open === undefined || stopped?.checkpoint === undefined) {
       return;
     }
-    // A consumed triage answer a cut left before it was carried out goes first (replayTriage), then a dispute's settlement (resumeSettlements); the others are reconciled against the checkpoint they left.
+    // Generic replay needs the checkpoint left by triage and settlement recovery.
     const checkpoint = await resumeSettlements(this.#ports, this.#continuations(), open, await replayTriage(this.#ports, this.#continuations(), open, stopped.checkpoint));
     const replay = this.#adapters.replay;
     const replaying: ReplayContinuation | undefined = replay === undefined ? undefined : async (job, key, command) => {
+      // At pickup, a message whose turn ended at an agent hold waits for Go on or Retry.
       if ((await import('./agent-holds.js')).keptAtHold(job, checkpoint, key, this.#recovering, request)) return undefined;
       this.#replayed = true;
       return replay(job, key, command);
     };
     await pickUpContinuations(this.#ports, open, withoutRefused(open, checkpoint), replaying && carriedReplay(checkpoint, restoredReplay(this.#ports, this.#continuations(), replaying)));
     await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
-    // An answer's command by the route the live dispatch takes; a Retry that took the job off its stop launched its next step here.
     const { retry, replayVisual } = this.#adapters;
     const retried = retry && (async () => {
       const answered = await retry();
@@ -241,22 +182,22 @@ export class WorkflowRecovery implements WorkflowSide {
     await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, heldReviewReplay(this.#ports, route, replayVisual && ((job) => ((this.#replayed = true), replayVisual(job)))));
   }
 
-  // The pickup (the file's header). Only in the runner, as the lock's owner.
+  // Requires the runner lock and takes the operation lock after reconciling continuations.
   async recover(): Promise<void> {
     this.#replayed = false;
     this.#batchReplayed = false;
     this.#recovering = true;
     this.#leftHold = false;
-    // Off an agent's hold by a consumed Retry (heldStep), a message that waited there is sent by a second pass.
+    // If replayed Retry releases an agent hold, reconcile again to send the waiting user message.
     await this.reconcile().then(() => (this.#leftHold ? this.reconcile() : undefined)).finally(() => (this.#recovering = false));
     if (this.#replayed) {
-      // A handler run again launched the job's next step here: the checkpoint's replay would launch it twice.
+      // The continuation handler owns the next step. Replaying the cursor could start it twice.
       return;
     }
     await this.#ports.locks.locked(async () => {
       const job = await this.#readJob();
       if (job === undefined || !PICKUP_STATES.includes(job.state)) {
-        // A held job's missing budget notes (a decision stop's arbiter settlement), replayed all the same.
+        // Held jobs can also have missing warnings, for example after an arbiter settlement.
         await (job === undefined ? undefined : replayBudgetNotes(this.#ports, job));
         return;
       }
@@ -270,67 +211,60 @@ export class WorkflowRecovery implements WorkflowSide {
         }
         throw error;
       }
-      await publishBudgetNotes(this.#ports.store.jobs, job, recovery.snapshot, recovery.checkpoint); // a note the log lacks, replayed
+      await publishBudgetNotes(this.#ports.store.jobs, job, recovery.snapshot, recovery.checkpoint);
       if (recovery.checkpoint === undefined) {
         return;
       }
       if (hookStopOf(recovery.checkpoint) !== undefined) {
-        // A failed hook (a branch's included) is the run's durable stop: published, nothing replayed.
+        // A failed hook stops replay even when it belongs to a branch.
         await publishHookStop(this.#ports, job);
         return;
       }
       try {
-        // An interrupted turn whose message is lost is never run without it: the job stops below.
+        // Stop an interrupted turn if its bound message cannot be recovered.
         await (job.state === 'working' ? refuseLostSay(this.#store.jobs.dir(job.workspace, job.ticket), recovery.checkpoint) : undefined);
         await this.#replay(job, recovery);
       } catch (error) {
         if (error instanceof BudgetRefusal) {
-          // An attempt the final admission refused (a settlement raced the replay): the budget stop, published as a decision's.
+          // A settlement can reach the cap between replay and final admission.
           await publishBudgetStop(this.#ports, job, error);
           return;
         }
-        // A replay that fails stops the job with its own reason; the runner goes on answering.
-        // One at the answer of a workspace's own step keeps that answer (loaded when asked: own-step.ts reads this module).
+        // Preserve a workspace step's saved answer if recovery fails while carrying it out.
         const kept = await (await import('./own-step.js')).leftAnswerStop(this.#ports, job, error).catch((unread: unknown) => (console.error(unread), undefined));
         const failure = kept ?? (error instanceof FactoryError ? { code: error.code, message: error.message } : { code: 'workflow_recovery_failed', message: `Workflow recovery failed: ${(error as Error).message}`.slice(0, 1000) });
         console.error(error);
         await stopRecovery(this.#ports, job, failure);
       }
     });
-    await (this.#leftHold ? this.#startHeldRound() : undefined); // the runner's resume finds it running; one that resumed already starts none
-    await (this.#batchReplayed ? this.reconcile() : undefined); // a confirmed batch's last member's journal, carried out
+    await (this.#leftHold ? this.#startHeldRound() : undefined);
+    // Reconcile the last batch member's journal after replaying the confirmed batch.
+    await (this.#batchReplayed ? this.reconcile() : undefined);
   }
 
-  // The checkpoint replayed as the lock's owner (src/workflow-recovery.ts's recoverWorkflow), with the
-  // steps run by the classic parts (ownedElsewhere: an attempt they run is never replaced, none is
-  // allocated; a delivery step that did not complete is marked interrupted, and the classic recovery
-  // has it: serve's recover stops it as mr_serve_restarted or repairs the hand-over; a commit that is
-  // due begins); then what it decided is published once: a stop it holds, or the last
-  // decision of a command a crash left unpublished. manualReset: the user's Resume, which releases a
-  // manual reset's hold at the position. Only under the operation lock.
+  // Call under the operation lock. manualReset lets Resume release the reset hold.
+  // Leave active attempts intact so step handlers can recover their saved results.
   async #replay(job: Job, recovery: Recovery, manualReset = false): Promise<void> {
-    if (await pickUpReview(this.#ports, job, recovery, this.#adapters.replayVisual)) return; // a completed Design review: its hold published, or its gate gone on from
+    if (await pickUpReview(this.#ports, job, recovery, this.#adapters.replayVisual)) return;
     const workflow = recovery.snapshot.payload.workflow;
     if (job.state === 'awaiting_review' && isDeliveryStep(workflow, recovery.checkpoint!.position.stepId)) {
-      await enterReview(this.#ports, job); // a change published at Commit for a review, cut before the round was entered: the runner's resume starts it
+      await enterReview(this.#ports, job); // Commit published the review before entering its round.
       return;
     }
     const now = Date.now();
-    // A recorded session is usable while the job's own (sessionUsable) and this run's scratch owns it (ownedImplementerSession).
+    // Resume only the job's session when this run's scratch also owns it.
     const owned = await ownedImplementerSession(this.#store.jobs.dir(job.workspace, job.ticket), job);
     const usable = (of: Job, reference: string | null): boolean => sessionUsable(of, reference) && reference === owned;
     const outcome = await recoverWorkflow(recovery.store, {
       now, worktree: job.worktree ?? '', usageKeys: (stepId) => usageKeysOf(workflow, stepId), ownedElsewhere: true,
-      // The recorded session probed by the classic Go on's check and the owned state (usable); the replay
-      // below sends the turn on it, or fresh, by the same check.
       probeSession: async (_worktree, saved) => (usable(job, saved.reference) ? 'usable' : 'unavailable'),
-      // Delivery writes no intents: there is never an effect to probe.
+      // Delivery writes no effect intent. There is nothing to probe.
       probeEffect: async () => ({ kind: 'unavailable' }),
       isDelivery: (stepId) => isDeliveryStep(workflow, stepId),
-      // A confirmed batch's Yes a cut left (workflow-confirmation.ts), then a request's hold: a held job replays nothing (workflow-decisions.ts).
+      // Apply a confirmed batch before checking for a decision hold that would block replay.
       replayConfirmed: async (checkpoint) => (this.#batchReplayed = await replayConfirmed(this.#ports, job, checkpoint, this.#adapters.admit)),
       restoreHold: (checkpoint) => restoreDecisionHold(this.#ports, job, checkpoint),
-      ...baselineRecovery(this.#ports, job, workflow), // an e2e comparison's routing and its proof's recheck (else the recovery stop below)
+      ...baselineRecovery(this.#ports, job, workflow),
       ...(manualReset && recovery.checkpoint !== undefined ? { manualReset: positionOf(recovery.checkpoint) } : {}),
     });
     if (outcome.kind === 'no_checkpoint' || outcome.kind === 'held') {
@@ -340,14 +274,11 @@ export class WorkflowRecovery implements WorkflowSide {
     const last = outcome.checkpoint.decisions.last;
     const commits = dismissedToCommit(workflow, outcome.checkpoint) ? this.#adapters.replayPreparation : this.#adapters.replayVisual;
     if (outcome.kind === 'dispatch' && current.state === 'preparing_mr' && commitDue(workflow, outcome.checkpoint) && commits !== undefined) {
-      // A dismissal's MR preparation cut off before its MR text's gate began the commit goes on (settled checks skipped); a Retry's commit
-      // likewise, with the MR text there is. That gate begins the commit's attempt: begun here, a later cut would be an interrupted delivery's.
+      // Commit has yet to begin. Once its attempt exists, delivery recovery owns any interruption.
       await commits(current);
       return;
     }
     if (outcome.kind === 'dispatch' && ['working', 'awaiting_review', 'preparing_mr'].includes(current.state)) {
-      // A decision applied (by its gate or by this recovery) whose next attempt was never begun: begun
-      // now (a parallel group with its plan), and replayed as an attempt the runner had begun.
       const at = new Date(now).toISOString();
       const begun = await recovery.store.beginAttempt(positionOf(outcome.checkpoint), at, usageKeysOf(workflow, outcome.stepId));
       const node = place(workflow.flow).find((placed) => placed.node.id === outcome.stepId)?.node;
@@ -361,37 +292,32 @@ export class WorkflowRecovery implements WorkflowSide {
     }
     const join = outcome.kind === 'running' ? outcome.checkpoint.joins?.[outcome.attempt] : undefined;
     if (outcome.kind === 'running' && current.state === 'working' && implementerStep(workflow, outcome.stepId) && this.#adapters.resend !== undefined) {
-      // The runner that ran the turn ended (sf serve handed the job here): the interrupted attempt is
-      // replaced without a failure or a counter charged, and the turn sent again on the Implementer's
-      // session when it is usable, else fresh: the session the turn ran in (job.session_id) once its
-      // init is logged (ranInSession), or while none is recorded; else the newest one an implement or
-      // fix step recorded. A turn its sandbox refused gets the same prompt again (refusedPrompt).
+      // The job records a new session at init. The checkpoint gets it when the turn ends.
+      // Prefer the job's session when the log proves this turn used it.
       const recorded = Object.entries(outcome.checkpoint.sessions.claude ?? {}).filter(([id]) => implementerStep(workflow, id)).map(([, saved]) => saved).sort((a, b) => a.attempt.localeCompare(b.attempt)).at(-1);
       const reference = recorded === undefined || (await ranInSession(this.#store.jobs, current, outcome.checkpoint)) ? current.session_id : recorded.reference;
-      // A Fix whose turn was never sent (workflow-guard-fix.ts's neverSent) is in no session: none is resumed.
+      // A session that never received the Fix cannot resume it.
       const session = !(await neverSent(this.#store.jobs, current, outcome.checkpoint)) && usable(current, reference) ? 'resume' : 'fresh';
-      // A new session that works on the Fix its iteration applied is told it whole (toldWhole), job.json's session cleared before the turn is sent.
+      // A fresh session needs the whole saved Fix, even when it is already in the Task.
       const whole = session === 'fresh' && current.last_applied_fix?.n === current.iteration;
-      await this.#adapters.resend(whole ? toldWhole(current) : current, async () => { // the cut-off turn's sessions settled first, each once (its lost record: unknown, keyed by its id)
+      await this.#adapters.resend(whole ? toldWhole(current) : current, async () => {
+        // Settle usage before replacing the interrupted attempt without charging a failure.
         const interrupted = await settleActive(this.#store.jobs, current, recovery.store, workflow).then(() => recovery.store.interruptAttempt(outcome.attempt, {}));
         await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
         if (whole && current.session_id !== null) await this.#store.jobs.write({ ...current, session_id: null });
       }, session, await (await import('./agent-holds.js')).refusedPrompt(this.#store.jobs, current));
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join !== undefined && this.#adapters.replayPreparation !== undefined) {
-      // MR preparation's runner ended during a check or a frozen join's MR text turn: each child not completed is replaced (no failure,
-      // no counter), and the preparation goes on from its first step not settled; a capture older than the preparation runs afresh,
-      // as does a replaced e2e child that opts into the E2E comparison (replaceUnfinished). The children's sessions are settled first, each once.
+      // Settle usage before replacing unfinished children. Redo captures older than the join.
+      // A replacement E2E child with a baseline comparison must run fresh.
       const fresh = await settleActive(this.#store.jobs, current, recovery.store, workflow).then(() => replaceUnfinished(this.#ports, current, recovery.store, workflow, outcome.checkpoint, outcome.attempt, new Date(now).toISOString()));
-      if (await stoppedUntested(this.#ports, current, workflow, outcome.checkpoint, outcome.attempt)) return; // the workspace has no test command any more
+      if (await stoppedUntested(this.#ports, current, workflow, outcome.checkpoint, outcome.attempt)) return;
       await this.#adapters.replayPreparation(current, outcome.checkpoint.attempts[outcome.attempt]!.startedAt, fresh);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join === undefined && stepHandler(workflow, outcome.stepId) === 'e2e' && this.#adapters.replayPreparation !== undefined) {
-      // A standalone e2e step whose runner ended during its run: its attempt replaced (no failure, no counter) and run afresh.
       const interrupted = await recovery.store.interruptAttempt(outcome.attempt, {});
       await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
       await this.#adapters.replayPreparation(current, undefined, 'e2e');
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && this.#adapters.replayVisual !== undefined && visualReplay(workflow, outcome.stepId)) {
-      // The paired screenshots (or the evidence check after them): a published capture is settled at its gate, never captured
-      // again; an interrupted one is replaced (no failure, no counter) and captured again; the MR draft is not written again. A Design review likewise.
+      // A published screenshot capture can settle at its gate. Replaying it reuses the MR draft.
       if (stepHandler(workflow, outcome.stepId) === 'design_review' && (await settledOrRenewed(this.#ports, current, recovery.store, workflow, outcome.checkpoint))) return;
       if (stepHandler(workflow, outcome.stepId) === 'visual' && (await visualOutcome(this.#store.jobs, current, outcome.attempt)) === undefined) {
         const interrupted = await recovery.store.interruptAttempt(outcome.attempt, {});
@@ -399,17 +325,15 @@ export class WorkflowRecovery implements WorkflowSide {
       }
       await this.#adapters.replayVisual(current);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && PASSING_HANDLERS.includes(stepHandler(workflow, outcome.stepId) ?? '') && this.#adapters.replayPreparation !== undefined) {
-      // A gate cut off in passing (the last review, the evidence check), or a runner that ended in the capture (its attempt's start given) or
-      // the MR text turn: MR preparation goes on (settled checks skipped), and the next gate completes the step where it stands, no failure charged.
+      // Reuse settled checks and let the next gate complete the interrupted step in place.
       await this.#adapters.replayPreparation(current, stepHandler(workflow, outcome.stepId) === 'dashboard_screenshots' ? outcome.checkpoint.attempts[outcome.attempt]!.startedAt : undefined);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && implementerStep(workflow, outcome.stepId) && this.#adapters.replayCheckFix !== undefined) {
-      // A check's Fix decision (tests_fix, e2e_fix) applied, its Fix turn never sent: sent now.
       await this.#adapters.replayCheckFix(current);
     } else if (outcome.kind === 'running' && current.state === 'working' && phaseOf(workflow, outcome.stepId) === 'awaiting_review' && this.#adapters.republishTurn !== undefined) {
-      // The turn's decision (the review round) was applied but its publication cut off: published now.
+      // The checkpoint entered review before the job's state was published.
       await this.#adapters.republishTurn(current);
     } else if (outcome.kind === 'delivery_interrupted') {
-      return; // its attempt is marked interrupted: sf serve's recovery has the job (mr_serve_restarted, the hand-over's repair)
+      return; // Delivery recovery stops an interrupted commit or repairs the hand-over.
     } else if (outcome.kind === 'needs_human' || outcome.kind === 'proof_lost') {
       await stopInvalidRecovery(this.#ports, current);
     } else if ((outcome.kind === 'human_stop' || outcome.kind === 'cost_stop') && last !== null) {
@@ -419,8 +343,6 @@ export class WorkflowRecovery implements WorkflowSide {
     }
   }
 
-  // The first turn: the checkpoint initialized at the frozen workflow's root, its entry decided and
-  // its first step's attempt begun. Under the operation lock; a run whose data is invalid stops.
   firstTurn(job: Job): Promise<void> {
     return this.#ports.locks.locked(async () => {
       let recovery: Recovery;
@@ -445,14 +367,12 @@ export class WorkflowRecovery implements WorkflowSide {
       checkpoint = await decide(store, 'entry:start', entry);
       if (entry.kind === 'advance' && entry.to !== null) {
         const begun = (await store.beginAttempt(positionOf(checkpoint), new Date(at).toISOString(), usageKeysOf(workflow, entry.to))).position.attempt!;
-        // Unfused, its first turn's launch admitted (admitted_at: no record, unknown cost); fused, its dequeue stamps it (stampImplementerTurn).
+        // Stamp unfused launches for usage recovery. A fused turn gets its stamp at dequeue.
         await (recovery.snapshot.payload.budget_fuse !== undefined ? undefined : store.amend((next) => (next.attempts[begun]!.admitted_at = new Date(at).toISOString(), true)));
       }
     });
   }
 
-  // Send while the data is invalid refuses (workflow_recovery_invalid), after a pending decision's.
-  // Send past the frozen budget refuses too (a cost stop is Stop-only: src/execution/workflow-budget.ts's refuseOverBudget).
   checkSend(job: Job): Promise<void> {
     return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
       const recovery = await validateRecovery(this.#ports, job);
@@ -460,9 +380,7 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // Resume validates a paused or parked job: invalid data stops it and refuses the Resume. Resume
-  // releases a hold (before the reset too) only within the cost caps: a cap reached refuses it with
-  // the cap's message (invalid_state), the job left as it is.
+  // Check pending usage before clearing the hold. A budget refusal leaves the job at the hold.
   checkResume(job: Job): Promise<void> {
     return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
       let recovery: Recovery;
@@ -474,20 +392,17 @@ export class WorkflowRecovery implements WorkflowSide {
         }
         throw error;
       }
-      // The totals with what a parked attempt measured before it parked (its turn, its pass), unknown ones incomplete.
       const stop = await budgetStopNow(this.#store.jobs, job, recovery.snapshot, recovery.checkpoint);
       const published = stop === undefined ? undefined : workflowStop(stop, recovery.checkpoint!.position.stepId);
       if (published?.kind === 'stop') {
         throw new FactoryError('invalid_state', published.error.message);
       }
-      // The Resume releases a manual reset's hold at the position (at or after the reset).
       if (recovery.checkpoint !== undefined) {
         await this.#replay(job, recovery, true);
       }
     });
   }
 
-  // What workflow-command.ts uses of this side.
   #site(): CommandSite {
     return {
       ports: this.#ports, guard: this.#guard, continuations: () => this.#continuations(),
@@ -495,19 +410,16 @@ export class WorkflowRecovery implements WorkflowSide {
     };
   }
 
-  // The move of a finished part onto its base, staged (workflow-command.ts's movePart) under the job's lock.
   move(job: Job): Promise<string> {
     const scope = { workspace: job.workspace, ticket: job.ticket };
     return lockedJob(this.#ports.locks, scope, () => movePart(this.#site(), scope));
   }
 
-  // A user's command, routed on the frozen workflow (workflow-command.ts's routeCommand) under the
-  // job's lock. requestId: the runner request's ID (a Say's owned request).
+  // requestId binds a Say to the runner's saved request.
   command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind, requestId?: string): Promise<CommandRoute> {
     return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
       if (kind === 'review' || kind === 'say') {
-        // An own step's answer that a failed write kept from its Fix or its round goes on first, unless the
-        // command is refused, which changes nothing (own-step.ts reads this module).
+        // Carry out the workspace step's saved answer first, after the command's state checks.
         const current = await this.#store.job(job.workspace, job.ticket);
         await (await import('./own-step.js')).followLeftAnswer(this.#ports, current, () => this.#guard(current, request));
       }
@@ -515,22 +427,19 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // An answer to a decision request, the user's or the arbiter's with its grant (src/execution/workflow-decisions.ts), under the lock.
   resolveDecision(job: Job, request: DecisionAnswer, grant?: ArbiterGrant): Promise<Resolved> {
     return this.#ports.locks.locked(() => resolveDecision(this.#ports, this.#continuations(), job, request, grant));
   }
 
-  // The user's answer to a decision batch, under the lock (confirmBatch; its preflight admits a continuation off the workflow by the adapters' admit).
   confirmDecisionBatch(job: Job, request: BatchRequest): Promise<Confirmed> {
     return this.#ports.locks.locked(() => confirmBatch(this.#ports, this.#continuations(), job, request, this.#adapters.admit));
   }
 
-  // What a decision's continuation, or a dispute's settlement, goes on with (decisionContinuations): this side's publication among it.
   #continuations(): SettlementContinuations {
     return decisionContinuations(this.#adapters, (current, workflow, id, decision) => this.publish(current, workflow, id, decision), this.#recovering, () => (this.#replayed = true));
   }
 
-  // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing, nor is an answer the native budget stop refused (withoutRefused).
+  // Filter out budget-refused journals before generic finalization.
   async finalize(): Promise<void> {
     const job = await this.#readJob();
     const recovery = job === undefined ? undefined : await validateRecovery(this.#ports, job).catch(() => undefined);
@@ -538,7 +447,7 @@ export class WorkflowRecovery implements WorkflowSide {
       const { store, checkpoint } = recovery;
       await this.#ports.locks.locked(async () => {
         await finalizeJournals(this.#ports, job, withoutRefused(job, checkpoint));
-        // An answered Say whose turn failed at a stop of the same code (settleAnsweredSay): read again, as those just finalized are done.
+        // Reload after finalization so a delivered message cannot answer another stop of that code.
         const left = checkpoint.continuations === undefined ? undefined : await store.load();
         for (const key of Object.keys(left?.continuations ?? {})) {
           await settleAnsweredSay(this.#ports, job, store, left!, key);
@@ -547,31 +456,24 @@ export class WorkflowRecovery implements WorkflowSide {
     }
   }
 
-  // A held Say's journal binding (src/execution/continuation-effects.ts's sayBindingOf).
   sayBinding(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined> {
     return sayBindingOf(this.#ports, job, id);
   }
 
-  // Go on at a review round's hold (agent-holds.ts's heldRoundGoOn; loaded when asked: agent-holds.ts reads this module).
   async heldRoundGoOn(job: Job, message: string): Promise<boolean> {
     return (await import('./agent-holds.js')).heldRoundGoOn(this.#ports, job, message);
   }
-  heldReview = (job: Job): Promise<boolean> => atHeldReview(this.#ports, job); // Go on or a Retry at a Design review that never started
+  heldReview = (job: Job): Promise<boolean> => atHeldReview(this.#ports, job);
 
-  // Go on or a Retry at an agent's hold (agent-holds.ts's atHeldStep): the held step runs again on the frozen workflow. The job goes
-  // back to the phase the hold was published from (agent-holds.ts's leaveHold, its refusals first), then the pickup goes on with the unfinished
-  // attempt as after a restart, a message that waited at the hold among it, and a review round starts: only its reviewers without a
-  // stored verdict. No command edge, no continuation, no counter. In the reconcile the pickup itself begins with (a consumed
-  // Retry), the state change alone: that pickup goes on. Undefined, nothing changed, at any other stop
-  // and where the recovery data is invalid. Not under the lock, which it takes; only in the runner, whose turns have ended.
-  // A Retry at a failed step of MR preparation (atPreparationStop) likewise: that step runs again; native: Clean does, by the
-  // classic handler, which the dispatch calls.
+  // Call in the runner with its turns ended, outside the operation lock.
+  // Undefined leaves the job as it was. Native delegates a Retry to the handler that reruns Clean.
+  // A replayed Retry leaves the hold without taking an edge. Pickup runs the step.
   async heldStep(given: Job, command: HeldCommand): Promise<{ state: JobState } | 'native' | undefined> {
     const next = await this.#ports.locks.locked(async () => (await import('./agent-holds.js')).leaveHold(this.#ports, await this.#readJob(), given, command, this.#guard));
     if (next === undefined || next === 'native') {
       return next;
     }
-    handedSays.clear(); // no turn of this process still runs: a message handed on before the hold is sent again
+    handedSays.clear(); // The old turn has ended. Let recovery send its bound Say again.
     if (this.#recovering) {
       this.#leftHold = true;
       return { state: next.state };
@@ -581,8 +483,6 @@ export class WorkflowRecovery implements WorkflowSide {
     return { state: (await this.#store.job(next.workspace, next.ticket)).state };
   }
 
-  // The round of a held reviewer, or of the simplification pass both stored verdicts lead to again, started (heldStep), while the
-  // job still awaits review.
   #startHeldRound(): Promise<void> {
     return this.#ports.locks.locked(async () => {
       const job = await this.#readJob();
@@ -590,70 +490,55 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // A classic-route continuation whose command ran: it and its request carried out, under the lock.
   classicContinued(job: Job, requestId: string, key: string): Promise<void> {
     return this.#ports.locks.locked(() => classicRouteEnded(this.#ports, job, requestId, key));
   }
 
-  // A classic-route continuation whose command was refused, under the lock (classicRouteEnded).
+  // Restore the request's hold when the command refused at the saved stop.
   classicRefused(job: Job, requestId: string): Promise<void> {
     return this.#ports.locks.locked(() => classicRouteEnded(this.#ports, job, requestId));
   }
 
-  // A decision's publication on job.json, once per decision ID (workflow_decision, written with the
-  // change): a stop's error and row from working, awaiting_review or preparing_mr; a hold keeps the
-  // state; a move between phases its transition; same-phase routing nothing. Only under the lock.
+  // Call under the operation lock. Write the decision ID with the job change so replay is safe.
   async publish(job: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision): Promise<Job> {
     if (job.workflow_decision === id) {
       return job;
     }
     const marked: Job = { ...job, workflow_decision: id };
     if (decision.kind === 'needs_human') {
-      // Tests without a test command keep tests_unavailable, an e2e run that could not run e2e_unavailable, a workspace's own step that failed review_failed (loaded when asked: own-step.ts reads this module).
+      // Preserve specific failure codes when their result records prove them.
       const untested = recoveredUntestedStop(workflow, (await validateRecovery(this.#ports, job).catch(() => undefined))?.checkpoint, decision.source.attempt);
       const classic = untested ?? (await recoveredE2eStop(this.#ports, job, decision)) ?? (await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision));
       const stop = workflowStop(decision.reason, decision.at, classic);
-      // A bound, proved stop is staged as a decision request (src/execution/workflow-decisions.ts).
       const error = stop.kind === 'stop' ? (await decisionRequestFor(this.#ports, job, decision, stop.error)) ?? stop.error : undefined;
       switch (error === undefined ? undefined : stopAction(job.state)) {
         case 'publish':
-          // from: working (stopAction)
           return this.#store.transition(marked, 'needs_human', 'publish', error);
         case 'verdict':
-          // from: awaiting_review (stopAction)
           return this.#store.transition(marked, 'needs_human', 'verdict', error);
         case 'mr_turn_end':
-          // from: preparing_mr (stopAction)
           return this.#store.transition(marked, 'needs_human', 'mr_turn_end', error);
       }
-      const held: Job = job.state === 'needs_human' && error?.code === 'decision_requested' ? { ...marked, error } : marked; // already stopped: the request's hold, with the mark
+      const held: Job = job.state === 'needs_human' && error?.code === 'decision_requested' ? { ...marked, error } : marked;
       await this.#store.jobs.write(held);
       return held;
     }
     const to = decision.kind === 'wait' ? undefined : decision.to;
     switch (to === null || to === undefined ? undefined : phaseMove(job.state, phaseOf(workflow, to))?.action) {
       case 'publish':
-        // from: working (phaseMove)
         return this.#store.transition(marked, 'awaiting_review', 'publish');
       case 'fix':
-        // from: awaiting_review (phaseMove)
         return this.#store.transition(marked, 'working', 'fix');
       case 'prepare_mr':
-        // from: awaiting_review, needs_human (phaseMove)
         return this.#store.transition(marked, 'preparing_mr', 'prepare_mr');
       case 'tests':
-        // from: preparing_mr (phaseMove)
         return this.#store.transition(marked, 'working', 'tests');
     }
     await this.#store.jobs.write(marked);
     return marked;
   }
 
-  // The workflow's reset of a parked job, in its runner (the file's header): skipped unless still
-  // parked as the queue saw it (waiting_limit, its paused.at, its limit not yet seen); before the
-  // reset it waits; the auto policy resumes it as Resume does without a message, within the cost
-  // caps (a cap stops it), and a parked MR preparation then goes on from its cursor (recover), failed when
-  // that stopped the job; the manual one stamps reset_seen and notified_at and holds.
+  // Match the queued reset to its parking timestamp so it cannot wake a later hold.
   limitReset(job: Job, request: Extract<RunnerRequest, { kind: 'limit_reset' }>): Promise<unknown> {
     return this.#ports.locks.locked(async () => {
       const current = await this.#ports.store.jobs.read(job.workspace, job.ticket);
@@ -677,9 +562,8 @@ export class WorkflowRecovery implements WorkflowSide {
         }
         throw error;
       }
-      const stop = await budgetStopNow(this.#store.jobs, current, recovery.snapshot, recovery.checkpoint); // with the parked attempts' pending charges
+      const stop = await budgetStopNow(this.#store.jobs, current, recovery.snapshot, recovery.checkpoint);
       if (stop !== undefined) {
-        // The wake denied: the durable budget stop, published as a decision's (Stop-only cap_reached when bound), from: waiting_limit (the guard above).
         await publishBudgetStop(this.#ports, current, new BudgetRefusal(stop), undefined, { state: 'waiting_limit', action: 'limit_reset' });
         return 'failed';
       }
@@ -688,7 +572,7 @@ export class WorkflowRecovery implements WorkflowSide {
       if (outcome !== 'resume' && outcome !== 'replay') {
         return outcome;
       }
-      // The classic Resume takes the lock itself: outside the reset's acquisition.
+      // Resume takes the operation lock itself.
       await this.#resume(job);
       if (outcome === 'resume') {
         return 'resumed';
@@ -699,15 +583,12 @@ export class WorkflowRecovery implements WorkflowSide {
   }
 }
 
-// The job stops with workflow_recovery_invalid: read again (still the run given, in a state with a
-// recover row; one stopped already is left). Only under the operation lock.
 export function stopInvalidRecovery(ports: WorkflowPorts, job: Job): Promise<void> {
   return stopRecovery(ports, job, { code: RECOVERY_INVALID, message: RECOVERY_INVALID_MESSAGE });
 }
 
-// The job stops with a recovery's failure (its own code and message), as stopInvalidRecovery does.
-// A job held by a workflow decision (needs_human, decision_requested) takes the failure in place of
-// that hold's stop; a job stopped for any other reason is left as it is. Only under the operation lock.
+// Call under the operation lock. Reread the job so a stale failure cannot stop a replacement run.
+// A recovery failure can replace a decision hold.
 export async function stopRecovery(ports: WorkflowPorts, job: Job, failure: { code: string; message: string }): Promise<void> {
   const current = await ports.store.jobs.read(job.workspace, job.ticket);
   if (current === undefined || current.created_at !== job.created_at) return;
@@ -716,25 +597,20 @@ export async function stopRecovery(ports: WorkflowPorts, job: Job, failure: { co
     return;
   }
   if (!RECOVER_FROM.includes(current.state)) return;
-  // Core implements the job store port; the call keeps the form the transitions test finds.
+  // The transitions test looks for this call on core.
   const core = ports.store;
-  // from: working, preparing_mr, awaiting_review, paused, waiting_limit, ready_for_human_review, handed_over (RECOVER_FROM)
   await core.transition(current, 'needs_human', 'recover', failure);
 }
 
-// sf serve's side of the pickup lives in src/execution/workflow-dispatch-pickup.ts.
 export { servePickup, workflowReplay } from './workflow-dispatch-pickup.js';
 
-// Whether a node is an Implementer step: its action's handler is implement or fix.
 export function implementerStep(workflow: EffectiveWorkflow, stepId: string): boolean {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
   const actions = workflow.bindings.actions ?? {};
   return node !== undefined && !isGroup(node) && Object.hasOwn(actions, node.action) && ['implement', 'fix'].includes(actions[node.action]!.handler);
 }
 
-// Whether the cursor's step is replayed by replayVisual: a step after the MR text, which has passed (the
-// last review, its triage, the paired screenshots, a Design review, the evidence check). The saved draft
-// is validated again and the walk goes on from the cursor; no MR text turn is sent.
+// Revalidate the saved draft and replay from the cursor without another MR text turn.
 function visualReplay(workflow: EffectiveWorkflow, stepId: string): boolean {
   return ['last_review', 'last_review_triage', 'visual', 'design_review', 'evidence'].includes(stepHandler(workflow, stepId) ?? '');
 }

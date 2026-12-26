@@ -1,8 +1,4 @@
-// A stored review round judged again on the ledger a dispute's settlement leaves
-// (src/execution/workflow-dispute-settlement.ts), with nothing written: the round without what its
-// accepted findings brought, its outcome by the round's own rules (roundOutcome), and what a Fix of it
-// counts for and lists. And the one judgement of any round that asks for a Fix against the limit of the
-// rounds without progress (judgeRound), with the counter of the workflow's edges it gives (stalledUses).
+// Rejudge saved review rounds on the settled ledger and apply the stalled-round limit.
 import type { Job } from '../jobs.js';
 import { entryItem, isFactoryProblem, type LedgerEntry, type RoundProgress, roundProgress, verdictTarget } from '../ledger.js';
 import { fixContent, type ReviewItem } from '../review.js';
@@ -15,12 +11,11 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import type { PreparedRound } from './review-round.js';
 import type { RoundFix } from './workflow-dispute-settlement.js';
 
-// The limits of the gate and of the Fix rounds. The stop card's batch there is always the user's Fix,
-// which reuses no review. Held here because SETTLEMENT_STOPS reads it as workflow-dispute-settlement.ts loads.
+// At these stops a batch uses the user's Fix without reusing review. Keep the constant here
+// because workflow-dispute-settlement.ts reads it at module load.
 export const LIMIT_STOPS: readonly string[] = ['gate_rounds', 'gate_budget', 'iteration_limit'];
 
-// A saved round as the settled ledger finds it: the factory's own items of a finding accepted since
-// left out of what each reviewer brings, as a round prepared after the settlement would.
+// Drop factory findings marked accepted_risk so replay does not ask for them again.
 function settledRound(round: PreparedRound, ledger: LedgerEntry[]): PreparedRound {
   const kept = <R extends { extra: PreparedRound['outside']['claude'] }>(end: R | undefined): R | undefined => (end === undefined ? undefined : {
     ...end, extra: end.extra.filter((item) => verdictTarget(ledger, item, true)?.status !== 'accepted_risk'),
@@ -28,9 +23,7 @@ function settledRound(round: PreparedRound, ledger: LedgerEntry[]): PreparedRoun
   return { ...round, input: { ...round.input, ledger, claude: kept(round.input.claude), gate: kept(round.input.gate) } };
 }
 
-// The saved round judged again on the settled ledger by its own rules (roundOutcome). The blocker and
-// major findings the hooks of the stopped round's (attempt) reviewers returned count with their
-// reviewer's own (ADR 0006, Hooks: one turns a pass into findings); no reviewer's record holds them.
+// Reviewer records omit blocking hook findings. Restore them from receipts (ADR 0006, Hooks).
 export function judgedAgain(saved: PreparedRound, checkpoint: WorkflowCheckpointV1, attempt: string, ledger: LedgerEntry[]): { round: PreparedRound; outcome: RoundOutcome } {
   const round = settledRound(saved, ledger);
   const children = checkpoint.joins?.[attempt]?.childAttempts ?? {};
@@ -44,9 +37,8 @@ export function judgedAgain(saved: PreparedRound, checkpoint: WorkflowCheckpoint
   return { round, outcome: outcome.kind === 'clean' ? openLeft(outcome, round) : outcome };
 }
 
-// A clean outcome whose ledger still holds an open blocker or major entry (a rule finding of an earlier
-// Fix that the iteration's checks cannot tell is gone, ruleKept) is a Fix of those: a settlement goes
-// to Clean with no such entry left.
+// Return a Fix outcome if blockers or majors stay open after a clean verdict.
+// Rule findings can stay open when the iteration's checks cannot show they are gone.
 function openLeft(outcome: Extract<RoundOutcome, { kind: 'clean' }>, { input }: PreparedRound): RoundOutcome {
   const open = outcome.ledger.filter(isOpen);
   const ledger = outcome.ledger.map((entry) => (isOpen(entry) ? { ...entry, asked: input.iteration } : entry));
@@ -57,30 +49,19 @@ function openLeft(outcome: Extract<RoundOutcome, { kind: 'clean' }>, { input }: 
 }
 const isOpen = (entry: LedgerEntry): boolean => entry.status === 'open' && entry.severity !== 'nit';
 
-// What a Fix of the round counts for: a gate fix in gate_fixes and, after the gate's first, in
-// gate_stalled when its round made no progress.
 export const fixCounts = (job: Job, { gateFix, progress }: Extract<RoundOutcome, { kind: 'fix' }>): RoundFix['counts'] => (!gateFix ? {} : {
   gate_fixes: job.gate_fixes + 1, ...(!progress.progress && job.gate_fixes > 0 ? { gate_stalled: (job.gate_stalled ?? 0) + 1 } : {}),
 });
 
-// How the stop at a limit the job's claim froze begins, and its command's error.
 export const stalledRoundsText = (stalled: number, max: number): string => `${stalled} of the job's review rounds made no progress, reaching the workflow's limit of ${max} stalled review rounds (stalled_review_rounds).`;
 
-// The stop at the Fix round limit: stalled the job's review rounds without progress, max the limit,
-// round the judgement of the refused round (its open blocker and major findings, those it raised and
-// reopened), iteration the one an Accept takes; frozen: the job's claim froze the limit
-// (stalled_review_rounds), else it is SF_MAX_ITERATIONS.
 export function iterationLimitMessage(stalled: number, max: number, round: RoundProgress, iteration: number, frozen = false): string {
   const reached = frozen ? `${stalledRoundsText(stalled, max)} Each left no fewer open blocker or major findings`
     : `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${max}): each left no fewer open blocker and major findings`;
   return `${reached} than the fewest before, or reopened a fixed or left one. Open blocker or major findings: ${round.open} (${round.raised} raised by the last review, ${round.reopened} of them reopened; ${round.open - round.raised} carried from earlier rounds). The user decides how to go on: sf accept takes iteration ${iteration} as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.`;
 }
 
-// A round that asks for a Fix, judged against the limit of the rounds without progress: the job's count
-// and low with this round in them, written with the Fix or with the stop; uses, the number for the
-// counter of the workflow's edges (stalledUses): the count, but 0 for a round that made progress and in
-// an important job, which that limit never stops; message, the stop's, only where the round reached the
-// limit. Pure.
+// Important jobs count stalled rounds but bypass the limit.
 export interface RoundJudgement { counts: Required<Pick<Job, 'stalled_fixes' | 'least_open'>>; uses: number; message?: string }
 export function judgeRound(job: Pick<Job, 'stalled_fixes' | 'important' | 'iteration'>, round: RoundProgress, { value: max, frozen }: JobLimit<'stalled_review_rounds'>): RoundJudgement {
   const stalled = (job.stalled_fixes ?? 0) + (round.progress ? 0 : 1);
@@ -88,15 +69,12 @@ export function judgeRound(job: Pick<Job, 'stalled_fixes' | 'important' | 'itera
   return { counts: { stalled_fixes: stalled, least_open: round.least }, uses, ...(uses > 0 && uses >= max ? { message: iterationLimitMessage(stalled, max, round, job.iteration, frozen) } : {}) };
 }
 
-// The edges' counters with the number of a judged round (uses) at every edge that leaves the round's step
-// on findings under the cap SF_MAX_ITERATIONS: that cap counts the rounds without progress. Every other
-// edge, one of the round with a number for its cap too, keeps the count of its uses.
+// Only findings edges capped by SF_MAX_ITERATIONS count stalled rounds instead of traversals.
 export function stalledUses({ transitions = [] }: Pick<EffectiveWorkflow, 'transitions'>, round: string, edgeUses: WorkflowPosition['edgeUses'], uses: number): WorkflowPosition['edgeUses'] {
   const counted = transitions.flatMap(({ from, cap }, index) => (from.node === round && from.status === 'findings' && typeof cap === 'object' && cap?.setting === 'SF_MAX_ITERATIONS' ? [[index, uses]] : []));
   return { ...edgeUses, ...Object.fromEntries(counted) as WorkflowPosition['edgeUses'] };
 }
 
-// The findings of a round that asks for a Fix: the settled ledger's open blocker and major entries.
 export function openFindings(ledger: LedgerEntry[], scrub: Scrub): ResultFinding[] {
   const open = ledger.filter(isOpen).map((entry) => itemFinding(entryItem(entry), isFactoryProblem(entry.problem) ? 'factory' : entry.reviewer, scrub));
   return open.length > 0 ? open : [{ severity: 'major', path: null, line: null, text: 'The review round asked for a Fix.', source: 'factory' }];

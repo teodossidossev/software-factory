@@ -1,11 +1,6 @@
-// The skill sources' content, read offline from each source's bare mirror
-// (<config dir>/skill-repositories/<id>) and published as sealed bundles under the state folder:
-// <state dir>/skill-sources/<id>/<commit>/<content_sha256>/<skill-id>/, its directories and
-// executables mode 0555, its other files 0444. Git runs isolated from every configuration but the
-// mirror's own (no system or global file, no replace objects, no lazy fetch, no protocol, no
-// attributes file); a skill's tree is its NUL-delimited recursive listing and its raw blobs, each
-// within LIMITS. The content digest is the SHA-256 of one JSON row per file, sorted:
-// [skillId, path in the skill's directory, "100644" | "100755", SHA-256 of the blob].
+// Read pinned skill files offline from bare Git mirrors. Publish sealed bundles under
+// <state dir>/skill-sources/<id>/<commit>/<content_sha256>/<skill-id>/. Build each bundle in a
+// temporary folder so readers only see complete copies.
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
@@ -19,7 +14,7 @@ import {
 } from './skill-source-registry.js';
 
 const GIT_TIMEOUT_MS = 300_000;
-// Git's environment beside git.ts's minimal one: nothing read from outside the mirror.
+// Disable network protocols, lazy fetch, replace objects and system and global Git configuration.
 const GIT_ENV: Record<string, string> = {
   GIT_NO_REPLACE_OBJECTS: '1',
   GIT_NO_LAZY_FETCH: '1',
@@ -33,19 +28,16 @@ const SMALL_OUTPUT = 64 * 1024;
 
 export const defaultRoots = (): SkillSourceRoots => ({ configRoot: configDir(), stateRoot: stateDir() });
 
-// A verified mirror: a real bare repository at its fixed path, and its object format's hex length.
 export interface Mirror {
   path: string;
   hexLength: number;
 }
 
-// Git in the mirror; the result's stdout whole, at most maxBytes (truncated past it).
 export function mirrorGit(mirror: string, args: string[], maxBytes = SMALL_OUTPUT): ReturnType<typeof runGit> {
   return runGit(mirror, ['-c', 'core.attributesFile=/dev/null', `--git-dir=${mirror}`, ...args], maxBytes, GIT_TIMEOUT_MS, GIT_ENV);
 }
 
-// Git's whole stdout within LIMITS[kind] (Git given one byte more, so going past it shows): past
-// it, the limit's error; a failed run is failure.
+// Allow Git one extra byte so output exactly at the limit can succeed.
 export async function limitedGit(mirror: Mirror, args: string[], kind: LimitKind, failure: string): Promise<Buffer> {
   const result = await mirrorGit(mirror.path, args, LIMITS[kind] + 1);
   if (result.truncated || result.stdout.length > LIMITS[kind]) {
@@ -54,15 +46,12 @@ export async function limitedGit(mirror: Mirror, args: string[], kind: LimitKind
   return result.code === 0 ? result.stdout : fail(failure);
 }
 
-// Git's stdout as text when it exited 0 within SMALL_OUTPUT; a failure otherwise.
 async function gitText(mirror: string, args: string[]): Promise<string> {
   const result = await mirrorGit(mirror, args);
   return result.code === 0 && !result.truncated ? result.stdout.toString('utf8') : fail('git failed');
 }
 
-// The source's mirror, refused unless the settings folder, skill-repositories and the mirror
-// itself are real directories this user owns (never links, nor any folder above the settings
-// folder) and Git reads it as a bare repository.
+// Check ownership and reject linked directories from the config root through the mirror.
 export async function openMirror(configRoot: string, source: string): Promise<Mirror> {
   await checkRoot(configRoot);
   for (const path of [join(configRoot, MIRRORS_DIR), mirrorPath(configRoot, source)]) {
@@ -77,7 +66,6 @@ export async function openMirror(configRoot: string, source: string): Promise<Mi
   return { path, hexLength };
 }
 
-// The mirror's own configuration names exactly one origin, the pin's.
 export async function verifyOrigin(mirror: Mirror, origin: string): Promise<void> {
   const urls = await gitText(mirror.path, ['config', '--local', '--no-includes', '--null', '--get-all', 'remote.origin.url']);
   if (urls !== `${origin}\0`) {
@@ -85,7 +73,6 @@ export async function verifyOrigin(mirror: Mirror, origin: string): Promise<void
   }
 }
 
-// commit is a full ID in the mirror's object format and names a commit object in it.
 export async function verifyCommit(mirror: Mirror, commit: string): Promise<void> {
   if (!COMMIT_PATTERN.test(commit) || commit.length !== mirror.hexLength) {
     fail('the commit does not match the object format');
@@ -95,7 +82,6 @@ export async function verifyCommit(mirror: Mirror, commit: string): Promise<void
   }
 }
 
-// One file of a skill: its path in the skill's directory, its Git mode and its bytes.
 export interface SkillFile {
   skill: string;
   path: string;
@@ -103,14 +89,11 @@ export interface SkillFile {
   bytes: Buffer;
 }
 
-// ignoreBOM keeps a leading U+FEFF in a Git path, so '﻿SKILL.md' never reads as SKILL.md.
+// Preserve a leading U+FEFF so a differently named file cannot pass as SKILL.md.
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-// The blob's raw bytes, within LIMITS.blob.
 const readBlob = (mirror: Mirror, oid: string): Promise<Buffer> => limitedGit(mirror, ['cat-file', 'blob', oid], 'blob', 'missing blob');
 
-// One skill's entries (path, mode, blob ID) from its tree's recursive listing, within
-// LIMITS['tree listing']: regular files only, with safe UTF-8 paths, and a root SKILL.md.
 async function listSkill(mirror: Mirror, commit: string, dir: string): Promise<{ path: string; mode: SkillFile['mode']; oid: string }[]> {
   const tree = dir === '.' ? `${commit}^{tree}` : `${commit}:${dir}`;
   const listing = await limitedGit(mirror, ['ls-tree', '-r', '-z', '--end-of-options', tree], 'tree listing', 'the skill\'s tree cannot be listed');
@@ -124,7 +107,7 @@ async function listSkill(mirror: Mirror, commit: string, dir: string): Promise<{
     let path: string;
     try {
       path = UTF8.decode(record.subarray(tab + 1));
-    } catch { // a name that is not UTF-8: refused
+    } catch { // Invalid UTF-8 rejects the path.
       return fail('a file name is not UTF-8');
     }
     if (path === '.' || !PATH_PATTERN.test(path)) {
@@ -138,7 +121,6 @@ async function listSkill(mirror: Mirror, commit: string, dir: string): Promise<{
   return entries;
 }
 
-// The NUL-terminated records of a listing; the last must be terminated too.
 function splitNul(bytes: Buffer): Buffer[] {
   if (bytes.at(-1) !== 0) {
     fail('truncated listing');
@@ -152,7 +134,6 @@ function splitNul(bytes: Buffer): Buffer[] {
   return records;
 }
 
-// Every file of the skills at commit, within LIMITS (the bundle counts each destination file).
 export async function readSkillFiles(mirror: Mirror, commit: string, skills: Record<string, string>): Promise<SkillFile[]> {
   const blobs = new Map<string, Buffer>();
   const files: SkillFile[] = [];
@@ -174,14 +155,14 @@ export async function readSkillFiles(mirror: Mirror, commit: string, skills: Rec
   return files;
 }
 
-// The content digest of the files.
+// Hash newline-terminated JSON rows of [skill, path, mode, blob SHA-256].
+// Sort by the raw UTF-8 bytes of skill and path.
 export function contentDigest(files: readonly Pick<SkillFile, 'skill' | 'path' | 'mode' | 'bytes'>[]): string {
   const rows = files.map((file) => ({ skill: Buffer.from(file.skill), path: Buffer.from(file.path), row: `${JSON.stringify([file.skill, file.path, file.mode, sha256(file.bytes)])}\n` }));
   rows.sort((a, b) => Buffer.compare(a.skill, b.skill) || Buffer.compare(a.path, b.path));
   return sha256(rows.map((entry) => entry.row).join(''));
 }
 
-// The pins materializeSkillSource takes: a full pin, or one without its origin.
 const bundlePinSchema = pinSchema.partial({ origin: true });
 
 export interface Materialized {
@@ -191,9 +172,8 @@ export interface Materialized {
 
 const bundleDir = (stateRoot: string, pin: BundlePin): string => join(resolve(stateRoot), 'skill-sources', pin.id, pin.commit, pin.content_sha256);
 
-// The pin's sealed bundle, published from the mirror when it is missing and verified when it is
-// there (also when another process published it first); a corrupt bundle is refused and left as
-// it is. files: the pin's files already read from the mirror, when the caller has them.
+// Verify existing bundles, including one published by a concurrent writer.
+// Leave a corrupt bundle in place. If given, files must be the pin's mirror content.
 export async function materializeSkillSource(pin: BundlePin, roots: SkillSourceRoots = defaultRoots(), files?: readonly SkillFile[]): Promise<Materialized> {
   if (!bundlePinSchema.safeParse(pin).success) {
     fail('invalid pin');
@@ -231,8 +211,7 @@ export async function materializeSkillSource(pin: BundlePin, roots: SkillSourceR
   return { pin, directories };
 }
 
-// Writes the files under root (root/<skill>/<path>), then seals every directory and executable
-// at 0555 and every other file at 0444, deepest first, root last.
+// Seal the bundle only after writing it. Seal children before their parent.
 async function writeBundle(root: string, files: readonly SkillFile[]): Promise<void> {
   await mkdir(root, { mode: 0o700 });
   const dirs = new Set<string>();
@@ -260,7 +239,7 @@ async function writeBundle(root: string, files: readonly SkillFile[]): Promise<v
   await chmod(root, 0o555);
 }
 
-// Removes a tree this module wrote, sealed or not; nothing when it is gone.
+// Make sealed directories writable before removing the temporary tree.
 async function removeTree(path: string): Promise<void> {
   let info;
   try {
@@ -282,9 +261,8 @@ async function removeTree(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
 }
 
-// The bundle at root matches the pin: the root and each skill's tree real directories of mode
-// 0555, holding only regular files of mode 0444 or 0555, no empty directory, no link and nothing
-// else, owned by this user, and their digest is the pin's.
+// A bundle holds only owned directories (0555) and regular files (0444 or 0555).
+// Reject empty directories within each skill, which the file digest cannot detect.
 export async function verifyBundle(root: string, pin: BundlePin): Promise<void> {
   if (!SHA256_PATTERN.test(pin.content_sha256)) {
     fail('invalid digest');
@@ -331,7 +309,6 @@ export async function verifyBundle(root: string, pin: BundlePin): Promise<void> 
   }
 }
 
-// The names in a sealed directory: refused unless it is a real directory of mode 0555 this user owns.
 async function sealedDir(path: string): Promise<string[]> {
   const info = await lstat(path);
   if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o555) {

@@ -1459,7 +1459,7 @@ async function mrTextWorld(name: string, admit?: MrTextStepPorts['admit']): Prom
   // The prompts quote the Handbook's Git rules and MR template: the real one.
   const handbook = (await loadHandbook(fileURLToPath(new URL('../../HANDBOOK.md', import.meta.url)))).text;
   const ports = { store: { jobs }, sessions: { live: new Map([['app/T-1', live]]) }, settings: { handbook }, session: () => session, ...(admit === undefined ? {} : { admit }) } as unknown as MrTextStepPorts;
-  // The step reads its form from this run; a job off the workflow engine has none.
+  // The step reads the form from the frozen snapshot. The old record has none.
   assert.deepEqual((await frozenRun(ports, job))?.steps.map((each) => [each.step.id, each.handler]), [['words', 'mr_text'], ['commit', 'commit']]);
   const draft = async (text: string | undefined): Promise<void> => {
     const path = join(cwd, '.software-factory', 'T-1.mr.md');

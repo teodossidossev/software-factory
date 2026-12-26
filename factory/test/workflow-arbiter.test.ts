@@ -420,7 +420,7 @@ test('in software-factory the arbiter resolves as the arbiter: a version 2 recor
   const entry = checkpoint.decision_requests![current.request.id]!;
   const resolution = entry.resolutions[0]!;
   assert.deepEqual([resolution.actor, 'schema_version' in resolution ? resolution.schema_version : 1, entry.consumed, entry.continued], ['arbiter', 2, resolution.id, true]);
-  // Carried out by the workflow's settle edge, the run not pinned to classic.
+  // The answer takes the declared settlement edge.
   assert.deepEqual([checkpoint.position.stepId, checkpoint.superseded, (await current.core.jobs.read(FACTORY, 'T-1'))!.workflow_superseded], ['fix', undefined, undefined]);
   const attempt = checkpoint.arbitrations![current.request.id]!.attempts[0]!;
   assert.deepEqual([attempt.n, attempt.outcome, attempt.resolution, attempt.usage, attempt.receipt.vendor, attempt.receipt.head], [1, 'resolved', resolution.id, { codex_tokens: 1200 }, 'codex', null]);
@@ -1318,14 +1318,10 @@ const found = (...items: Array<[string, Record<string, unknown>?]>) => ({
 const turnOf = (greeting: string, ...rows: string[]) => ({ write: { 'README.md': `${greeting}\n` }, text: rows.map((row) => `| ${row} |`).join('\n') });
 const drafted = (ticket: string) => ({ write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Greet the reader`) }, text: 'prepared' });
 
-// A job claimed on the workflow engine, at its stop of the code or, without one, ready, with a risk
+// A job at the given stop or ready, with a risk
 // the arbiter accepted in iteration 1 in the ledger (id) and its acceptance in the log.
 async function acceptedOnWorkflow(name: string, ticket: string, id: string, options: { code?: string; turns: unknown[]; reviews: unknown[]; gates?: unknown[]; extra?: Record<string, string> }) {
   const env = await newEnv(name, { ...(options.gates === undefined ? { SF_REVIEW: 'on' } : gateEnv()), ...options.extra });
-  const engines = join(env.state, 'workspace-engines');
-  await mkdir(engines, { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   const repo = await newRepo(env, `${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, ticket, 'Greet the reader');
@@ -1371,7 +1367,7 @@ async function reopenedBy(current: Awaited<ReturnType<typeof acceptedOnWorkflow>
 const reopenedPrompt = (id: string, iteration: number): string =>
   `The user reopened ${id}, a risk the arbiter accepted, to fix.\n\nFix this finding, and answer it in the Report's \`## Fix ${iteration} items\` table, as for a Fix section:\n- [${id}, major] \`README.md\`: It greets the world.`;
 
-test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted at ready_for_human_review as a message: its turn has the finding with the note, the Report answers it and the job gets ready again; a fix of a risk the user accepted is refused, and so is any other settlement there', async () => {
+test('sf settle fix reopens a risk the arbiter accepted at ready_for_human_review as a message: its turn has the finding with the note, the Report answers it and the job gets ready again; a fix of a risk the user accepted is refused, and so is any other settlement there', async () => {
   const current = await acceptedOnWorkflow('reopen-ready', 'A-1', 'R1', { turns: [turnOf('hello world'), drafted('A-1'), turnOf('hello reader', 'R1 | fixed | The reader now.'), drafted('A-1')], reviews: [found(), found()] });
   const { env, jobs, served } = current;
   try {
@@ -1392,7 +1388,7 @@ test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted 
   }
 });
 
-test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted at a review_churn stop: its turn has the finding with the note, the Report answers it and the job gets ready', async () => {
+test('sf settle fix reopens a risk the arbiter accepted at a review_churn stop: its turn has the finding with the note, the Report answers it and the job gets ready', async () => {
   // The gate's finding is contested, and the Fix is blamed for what the gate finds next.
   const current = await acceptedOnWorkflow('reopen-churn', 'A-1', 'R1', {
     code: 'review_churn', reviews: [found(), found(), found()], gates: [found(['README.md']), found(['b.txt', { problem: 'The Fix broke b.', caused_by: 'R1' }]), found()],
@@ -1410,7 +1406,7 @@ test('on the workflow engine, sf settle fix reopens a risk the arbiter accepted 
   }
 });
 
-test('on the workflow engine, sf settle fix of a risk the arbiter accepted at the Fix round limit: the turn has it once, among the findings the limit held back', async () => {
+test('sf settle fix of a risk the arbiter accepted at the Fix round limit: the turn has it once, among the findings the limit held back', async () => {
   const current = await acceptedOnWorkflow('reopen-limit', 'A-1', 'R9', {
     code: 'iteration_limit', reviews: [found(['README.md']), found(['a.txt']), found()], extra: { SF_MAX_ITERATIONS: '1' },
     turns: [turnOf('hello world'), turnOf('hello all', 'R1 | fixed | Done.'), turnOf('hello reader', 'R2 | fixed | Done.', 'R9 | fixed | The reader now.'), drafted('A-1')],
@@ -1427,7 +1423,7 @@ test('on the workflow engine, sf settle fix of a risk the arbiter accepted at th
   }
 });
 
-test('on the workflow engine, a reopening whose message the workflow answers with a stop of its own reopens nothing: the settlement answers accepted_risk', async () => {
+test('a reopening whose message the workflow answers with a stop of its own reopens nothing: the settlement answers accepted_risk', async () => {
   const risk = ledgerEntry('R1', 'accepted_risk', 'major', { settled: { decision: 'accept', note: 'n', at: STARTED, by: 'arbiter', reason: 'Rare.', resolution: 'f'.repeat(64) } });
   const { core } = await world('app', { ledger: [risk, ledgerEntry('R2', 'escalated')] });
   const asked: unknown[] = [];

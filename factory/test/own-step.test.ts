@@ -1,4 +1,4 @@
-// A workspace's own step after Implement (src/execution/own-step.ts) on the workflow engine, through the
+// A workspace's own step after Implement (src/execution/own-step.ts), through the
 // real sf serve, runner and CLI with the fake Claude and Codex: what its answer leads to (the review round,
 // one Fix before it, the stop review_failed and the two ways on from there), when it runs and when it does
 // not, what its session gets, and every interruption while it runs: one attempt of the step, one result
@@ -49,12 +49,6 @@ const overlay = (lines: string[] = [], more: string[] = []): string => [
   ...lines.map((line) => `      ${line}`), ...more, '',
 ].join('\n');
 
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
 interface World { env: Env; repo: string; jobs: JobStore; dir: string; served: Served }
 // turns, reviews (the own step's sessions and the Claude reviews in one order) and gates (none: the gate
 // is off): the scripts. own: the workflow file. alone: the gate is the Task's only reviewer.
@@ -74,11 +68,9 @@ async function writeSkills(): Promise<void> {
   await writeFile(join(skillsSourceDir(), '..', '.skill-lock.json'), JSON.stringify({ version: 3, skills }));
 }
 
-// A job of workspace app started on the workflow engine with the setup, the work on it, sf serve stopped.
+// A started job in workspace app after sf serve stops.
 async function flow(name: string, { turns, reviews, gates, own = overlay(), extra, alone }: Setup, work: (w: World) => Promise<void>): Promise<void> {
   const env = await newEnv(`own-${name}`, { SF_REVIEW: 'on', ...(gates === undefined ? {} : gateEnv()), SF_CLAUDE: await signInClaude(name), ...extra });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, `own-${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await mkdir(join(env.config, 'workflows'), { recursive: true, mode: 0o700 });

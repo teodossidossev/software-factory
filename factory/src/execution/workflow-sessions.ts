@@ -1,24 +1,5 @@
-// The paid sessions a step's attempt runs, and what each measured (ADR 0006, "Budget fuse"). One
-// attempt may run several: the Implementer's turns of its chain (a continuation after the turn limit,
-// a stall's resend), the MR text's guard rewrites, a last review's retry. Each session leaves its own
-// record: an Implementer turn implementer.result-<id>.json in the job's folder (by kind: an MR text
-// turn is the MR text step's, a fix's or rebase's the Implementer step's, a question none), a
-// reviewer's, the simplification's, the last review's or an own step's attempt result in the iteration's folder.
-//
-// A record is the attempt's session when its id (its file name) started at or after the attempt began.
-// It is read without following a link and verified: a valid record of its kind (parseImplementerResult,
-// parseResult) whose own attempt is that id, of the step, and of the iteration (an Implementer turn's:
-// the job's iteration or the next it publishes). An applicable record that does not verify or cannot be
-// read, a folder that cannot be listed, and a launch (admitted_at) that has ended with no session since
-// it (its record lost) are sessions of unknown cost; a launch still running is none (attemptSessions).
-// A fused run's Implementer turn stamped at its dequeue (admitted_turn, its start in admitted_at) is
-// matched by its id alone: once ended without a record of that id, it is one session of unknown Claude
-// cost keyed by that id, so it is settled once; an attempt without admitted_turn reads admitted_at.
-//
-// Settlement (settleSessions): each session charged once, under the checkpoint's ownership, its id kept
-// on the attempt (settled_sessions): its known readings added, an unknown one leaving its total
-// incomplete beside what the others measured. Pending (pendingOf): the active attempts' sessions not
-// settled yet, which the budget sees before they are (Resume, the reset, Send, a retry's admission).
+// Account for each paid session of an attempt (ADR 0006, Budget fuse).
+// An attempt can span several sessions. Unknown readings mark the known totals incomplete.
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readOwnBytes } from '../decision-settings.js';
@@ -33,22 +14,20 @@ import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 
 export type Readings = Partial<Record<'claude' | 'codex', number | null>>;
-// A session: its record's id (none for a session whose record is missing or a folder not listed).
+// An ID can come from admission even when the session's record is missing.
 export interface Session { id?: string; readings: Readings }
 
 type Where = { stem: string; kinds: readonly ImplementerKind[]; step?: undefined } | { stem: string; step: string; kinds?: undefined };
-// Where an attempt's sessions leave their records, by its step's handler.
 const SESSIONS: Readonly<Record<string, Where>> = {
   implement: { stem: 'implementer', kinds: ['implementation', 'rebase'] }, fix: { stem: 'implementer', kinds: ['implementation', 'rebase'] }, mr_text: { stem: 'implementer', kinds: ['mr_text'] },
   claude_review: { stem: 'review', step: 'claude_review' }, codex_gate: { stem: 'gate', step: 'codex_gate' }, simplify: { stem: 'simplify', step: 'simplify' }, last_review: { stem: 'last-review', step: 'last_review' },
   skill: { stem: 'skill', step: 'skill' },
 };
 
-// Whether the handler's attempts run sessions this file reads.
 export const hasSessions = (handler: string | undefined): boolean => handler !== undefined && Object.hasOwn(SESSIONS, handler);
 
-// One record's readings for the providers expected: Claude's cost, Codex's input plus output tokens;
-// null where it holds none (all-zero tokens are none: a launch that reported nothing).
+// Claude usage is in USD. Codex counts input plus output tokens. All-zero token fields
+// mean unknown usage.
 export function readingsOf(metrics: unknown, keys: readonly string[]): Readings {
   const read = metrics !== null && typeof metrics === 'object' ? metrics as { cost_usd?: unknown; tokens?: { input?: unknown; cached_input?: unknown; output?: unknown } | null } : {};
   const tokens = read.tokens;
@@ -59,9 +38,8 @@ export function readingsOf(metrics: unknown, keys: readonly string[]): Readings 
   };
 }
 
-// The record named id, verified (the file's header): its readings; unknown ones when it does not
-// verify; undefined when it is another step's (an Implementer record of another kind, a skill result
-// that names another step than stepId).
+// Read without following a symlink. Invalid records give unknown usage. Implementer records
+// of another kind and skill records for another step are skipped.
 async function verified(dir: string, name: string, id: string, where: Where, job: Pick<Job, 'iteration'>, keys: readonly string[], stepId: string | undefined): Promise<Readings | undefined> {
   const value = await readOwnBytes(join(dir, name)).then((bytes) => (bytes === undefined ? undefined : JSON.parse(bytes.toString('utf8')) as unknown)).catch(() => undefined);
   if (where.kinds !== undefined) {
@@ -80,11 +58,8 @@ async function verified(dir: string, name: string, id: string, where: Where, job
   return readingsOf(own ? result.metrics : undefined, keys);
 }
 
-// The sessions the attempt ran so far (the file's header), in the order they started; undefined for a
-// handler without sessions. ended: the attempt's last launch has ended (an attempt no longer active;
-// else the caller records its end: a relaunch's admission, the step's end, a stop's settlement). Only
-// then is a launch with no record a missing session of unknown cost: a session still running has
-// written none yet, and changes no budget check while it runs.
+// Include records dated at or after the attempt's start. Set ended when the last launch is over.
+// Only then does the absence of a launch record count as unknown usage.
 export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, job: Job, handler: string | undefined,
   record: Pick<AttemptRecord, 'startedAt' | 'usageKeys' | 'admitted_at'> & Partial<Pick<AttemptRecord, 'disposition' | 'admitted_turn' | 'stepId'>>,
   ended = record.disposition !== undefined && record.disposition !== 'active'): Promise<Session[] | undefined> {
@@ -98,8 +73,7 @@ export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir
   try {
     names = await readdir(dir);
   } catch (error) {
-    // No folder yet: no session wrote a record; one that cannot be listed hides what ran (an ended
-    // stamped turn's record among it: that unknown keyed by the turn's id, so it is settled once).
+    // Treat an absent directory as empty. Other read errors may hide paid sessions.
     names = [];
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       return [ended && record.admitted_turn !== undefined ? { id: record.admitted_turn, readings: { claude: null } } : { readings: unknown }];
@@ -122,14 +96,14 @@ export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir
   if (!ended) {
     return sessions;
   }
-  // A stamped turn that ended with no record of its own id: that turn's record is missing, keyed by its id (settled once).
+  // Match a stamped turn by ID. A later record for another turn cannot account for it.
+  // Charge missing usage under that same ID so it is settled only once.
   if (record.admitted_turn !== undefined) {
     if (!sessions.some((session) => session.id === record.admitted_turn)) {
       sessions.push({ id: record.admitted_turn, readings: { claude: null } });
     }
     return sessions;
   }
-  // A launch that ended with no session since it: that session's record is missing.
   const launched = record.admitted_at === undefined ? undefined : Date.parse(record.admitted_at);
   if (launched !== undefined && !sessions.some((session) => Date.parse(attemptStart(session.id!)!) >= launched)) {
     sessions.push({ readings: unknown });
@@ -137,11 +111,10 @@ export async function attemptSessions(jobs: Pick<JobStore, 'dir' | 'iterationDir
   return sessions;
 }
 
-// The sessions the attempt has not settled yet.
 export const unsettled = (record: Pick<AttemptRecord, 'settled_sessions'>, sessions: readonly Session[]): Session[] =>
   sessions.filter((session) => session.id === undefined || !(record.settled_sessions ?? []).includes(session.id));
 
-// The sessions charged once to the checkpoint's totals (the file's header); true when one was.
+// Only sessions with an ID can be deduplicated across settlements.
 export function settleSessions(next: WorkflowCheckpointV1, record: AttemptRecord, sessions: readonly Session[]): boolean {
   const open = unsettled(record, sessions);
   for (const session of open) {
@@ -153,12 +126,9 @@ export function settleSessions(next: WorkflowCheckpointV1, record: AttemptRecord
   return open.length > 0;
 }
 
-// The job states in which an Implementer turn may be running.
 const TURN_STATES: ReadonlySet<JobState> = new Set(['starting', 'working', 'preparing_mr']);
 
-// The unsettled sessions of the job's active attempts (the file's header), each one's readings; only:
-// those attempts alone. An active attempt's stamped turn has ended once the job is in no state a turn
-// runs in (parked on a usage limit, paused): its missing record is then pending unknown cost.
+// Outside the states that can run an Implementer turn, an admitted turn counts as ended.
 export async function pendingOf(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, only?: ReadonlySet<string>): Promise<Readings[]> {
   const readings: Readings[] = [];
   for (const [id, record] of Object.entries(checkpoint.attempts)) {
@@ -170,14 +140,14 @@ export async function pendingOf(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, jo
   return readings;
 }
 
-// The active attempts' unsettled sessions charged now, each once (a budget stop published from pending
-// spend, a wake's or a Send's: the totals then hold what the stop names). Only under the runner's lock.
+// Call under the runner's lock once the launches have ended, before publishing a stop.
+// The checkpoint must include the spend that the stop reports.
 export async function settleActive(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, job: Job, store: Pick<WorkflowCheckpointStore, 'load' | 'amend'>, workflow: EffectiveWorkflow): Promise<void> {
   const read = await store.load();
   const sessions = new Map<string, Session[]>();
   for (const [id, record] of Object.entries(read?.attempts ?? {})) {
     if (record.disposition === 'active' && record.usageKeys.length > 0) {
-      sessions.set(id, unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, true)) ?? [])); // at a stop: its sessions ended
+      sessions.set(id, unsettled(record, (await attemptSessions(jobs, job, stepHandler(workflow, record.stepId), record, true)) ?? []));
     }
   }
   if ([...sessions.values()].some((open) => open.length > 0)) {
@@ -185,8 +155,6 @@ export async function settleActive(jobs: Pick<JobStore, 'dir' | 'iterationDir'>,
   }
 }
 
-// The checkpoint's totals with pending sessions: each known reading added, an unknown one leaving its
-// total incomplete beside what the others measured.
 export function withPending(usage: WorkflowCheckpointV1['usage'], pending: readonly Readings[]): WorkflowCheckpointV1['usage'] {
   const add = (total: { total: number; complete: boolean }, value: number | null | undefined): { total: number; complete: boolean } =>
     (value === undefined ? { ...total } : value === null ? { ...total, complete: false } : { ...total, total: total.total + value });

@@ -1091,10 +1091,6 @@ async function refusedOnWorkflow(name: string, settings: unknown, weakening: (en
   // Named outright, so the guard and Claude Code read the settings of this folder alone.
   const claudeDir = join(env.home, '.claude');
   env.extra = { ...env.extra, CLAUDE_CONFIG_DIR: claudeDir };
-  const engines = join(env.state, 'workspace-engines');
-  await mkdir(engines, { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   const repo = await newRepo(env, `${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, 'G-4', 'Guarded workflow', 'main\nscope: [README.md]');

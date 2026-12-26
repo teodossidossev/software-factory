@@ -429,7 +429,7 @@ test('settledLimit in MR preparation honors usage limits for MR text turns', () 
   const failed = (message: string, code = 'turn_failed', extra: { diagnostics?: string[]; status?: number } = {}): FinishedTurn => finished({ kind: 'failed', code, message, ...extra });
   const parsed = { at, provider: 'claude', resets_at: '2026-12-12T12:00:00.000Z' };
   const fallback = { at, provider: 'claude', resets_at: new Date(Date.parse(at) + LIMIT_RETRY_MS).toISOString() };
-  // The limit is taken for the MR text turn, with session_failed or turn_failed, including a record with canary_revision.
+  // The MR text turn takes the limit for session_failed or turn_failed, even with a legacy canary_revision.
   // Not for a conflict turn, not without the recorded kind or for an implementation turn, not for another code or a failure without the limit.
   for (const extra of [{}, { canary_revision: 0 }]) {
     const job = { ...preparing, ...extra } as Job;

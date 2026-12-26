@@ -1,4 +1,4 @@
-// The order of a workflow's steps for the workflow engine (src/workflow-order.ts), through the check that a
+// Step order (src/workflow-order.ts), through the check that a
 // claim, Preview, Save and sf workflow validate share (validateWorkflowLayers), on files in a settings
 // folder of its own. First what a job can run and is never refused: the template with each of its optional
 // steps on and off, and every added step that another test runs a job with, in that test's words. Then what
@@ -92,7 +92,7 @@ test('SF_REVIEW=off: the template passes, and a workspace\'s own reading after t
   assert.deepEqual(await lines(text, { review: false }), [`workflows/demo.yaml:${at(text, 'action:')}: insert_after.0.step.action: No job can run the step proofread here: to have the finished change read once more, name the skill at steps.last_review.skills.`]);
 });
 
-test('every added step that a test runs a job with on the workflow engine passes, word for word from that test', async () => {
+test('every added step that a test runs a job with passes, word for word from that test', async () => {
   // The skill of a workspace's own step, an action that the template binds.
   const own = (fields: string[], more: string[] = []): string => [
     'schema_version: 1', 'extends: classic', 'insert_after:', '  - after: implement', '    step:', '      id: human_review', '      executor: claude', '      action: skill', '      skills: [human-review]',

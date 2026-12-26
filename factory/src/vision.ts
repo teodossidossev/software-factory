@@ -1,17 +1,6 @@
-// A workspace's vision: its Markdown files in English (the source) and in Bulgarian (the
-// translation), kept in the state directory as the folder one would commit, and the page built from
-// them (src/vision-page.ts). The layout, folders 0700 and files 0600:
-//   <state dir>/vision/<workspace>/<lang>/VISION.md, CODEMAP.md, chapters/<name>.md
-//   <state dir>/vision/<workspace>/page.html, built from en and bg at each put and remove
-// sf serve makes <state dir>/vision at its start, so that every agent session denies it; only the
-// sf vision commands, run by sf serve one write at a time, change the store. A put checks the whole
-// folder before it writes anything, and replaces a language's files all or nothing (two gaps: sf
-// serve killed between the swap's two renames, and a failed write of page.html; see putVision).
-// Every folder of the store is opened without following a link and reached through its handle,
-// so no read or write follows a link put anywhere in it (inFolder).
-// The dashboard serves page.html at vision/<workspace> (src/dashboard-reads.ts) and links it from
-// the Workspaces drawer. Below the store, the sf vision commands of src/commands.ts's table (spread
-// into its COMMANDS) and how the CLI prints their answers.
+// Stores Markdown in <state dir>/vision/<workspace>/<lang> and page.html beside the languages.
+// Agent sandboxes hide the state directory. Store writes take turns. Use folder handles
+// so a folder swapped for a symlink cannot redirect reads or writes.
 import { constants, mkdirSync } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
@@ -28,13 +17,11 @@ export const VISION_FILE = 'VISION.md';
 export const CODEMAP_FILE = 'CODEMAP.md';
 export const CHAPTERS_DIR = 'chapters';
 export const PAGE_FILE = 'page.html';
-// A chapter's file name: a lower-case letter or digit, then up to 60 lower-case letters, digits or "-", then .md.
 export const CHAPTER_PATTERN = /^[a-z0-9][a-z0-9-]{0,60}\.md$/;
 export const MAX_VISION_CHAPTERS = 64;
 export const MAX_VISION_FILE_BYTES = 512 * 1024;
-export const MAX_VISION_BYTES = 2 * 1024 * 1024; // one language, its files together
-// The page's own policy: a sandbox with scripts only (an opaque origin, without the dashboard's
-// cookie, storage or API) that loads nothing and that no page may show in a frame.
+export const MAX_VISION_BYTES = 2 * 1024 * 1024; // Total per language.
+// An opaque origin isolates the dashboard cookies, storage and API. Forbid framing.
 export const VISION_PAGE_CSP = "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'";
 
 export interface StoredLanguage { lang: VisionLanguage; files: number; updated: string }
@@ -44,12 +31,9 @@ export interface VisionPaths { stateDir: string; configDir: string }
 
 export const visionRoot = (stateDir: string): string => join(stateDir, VISION_DIR);
 
-// <state dir>/vision, and the state directory when it is missing, both 0700; nothing that exists changes.
 export function ensureVisionRoot(stateDir: string): void {
   mkdirSync(visionRoot(stateDir), { recursive: true, mode: 0o700 });
 }
-
-// ------------------------------------------------------------------ the checks of a folder
 
 const isLanguage = (lang: string): lang is VisionLanguage => (VISION_LANGUAGES as readonly string[]).includes(lang);
 
@@ -61,7 +45,6 @@ function checkLanguage(lang: string): VisionLanguage {
 }
 
 const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException).code ?? 'error';
-// An entry's path relative to the folder, as the refusals write it.
 const shown = (entry: string): string => JSON.stringify(entry.slice(0, 80));
 const entryError = (entry: string, text: string): FactoryError => new FactoryError('vision_entry', `${shown(entry)}: ${text}`);
 const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -74,8 +57,6 @@ async function listed(dir: string) {
   }
 }
 
-// The files of a folder to put, by their paths relative to it (VISION.md, CODEMAP.md, chapters/<name>.md),
-// checked by their listing: no link, no other name, the right kind.
 async function folderPaths(dir: string): Promise<string[]> {
   if (!isAbsolute(dir) || dir.includes('\0')) {
     throw new FactoryError('vision_folder', 'The folder must be an absolute path: sf serve reads it, not your terminal. Give the whole path, such as "$PWD/vision".');
@@ -120,14 +101,12 @@ async function folderPaths(dir: string): Promise<string[]> {
   if (chapterPaths.length > MAX_VISION_CHAPTERS) {
     throw new FactoryError('vision_too_large', `The folder has ${chapterPaths.length} chapters; at most ${MAX_VISION_CHAPTERS}.`);
   }
-  // VISION.md, CODEMAP.md, the chapters by name.
   return [VISION_FILE, ...paths.filter((path) => path === CODEMAP_FILE), ...chapterPaths];
 }
 
 const tooLarge = (path: string, bytes: number): FactoryError => new FactoryError('vision_too_large', `${shown(path)}: ${bytes} bytes; at most ${MAX_VISION_FILE_BYTES}.`);
 
-// One file's bytes, opened without following a link or waiting on a pipe, a regular file of at
-// most MAX_VISION_FILE_BYTES.
+// Open without following links or blocking on a pipe swapped in after listing.
 async function fileBytes(dir: string, path: string): Promise<Buffer> {
   let handle: FileHandle;
   try {
@@ -143,7 +122,7 @@ async function fileBytes(dir: string, path: string): Promise<Buffer> {
     if (stats.size > MAX_VISION_FILE_BYTES) {
       throw tooLarge(path, stats.size);
     }
-    // One byte more than the bound tells a file that grew since its size was read.
+    // Read one extra byte to detect growth past the limit after stat.
     const buffer = Buffer.alloc(MAX_VISION_FILE_BYTES + 1);
     let length = 0;
     for (;;) {
@@ -164,8 +143,6 @@ async function fileBytes(dir: string, path: string): Promise<Buffer> {
 
 interface VisionFile { path: string; bytes: Buffer; text: string }
 
-// The folder's files with their bytes and their text, once the folder, its entries, the files'
-// sizes and their text are checked.
 async function readFolder(dir: string): Promise<VisionFile[]> {
   const files: VisionFile[] = [];
   let total = 0;
@@ -188,15 +165,10 @@ async function readFolder(dir: string): Promise<VisionFile[]> {
   return files;
 }
 
-// ------------------------------------------------------------------ the store
-
-// Every folder under <state dir>/vision is opened without following a link, and what is in it is
-// reached only through that handle (Linux's /proc/self/fd/<fd>): a folder swapped for a link
-// meanwhile sends no read or write anywhere else.
 const FOLDER_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-// Runs work with the folder at path open, given its handle's path; undefined when the folder is
-// missing, a link or no folder. Any other failure is thrown.
+// Pass the folder's /proc/self/fd path and keep its descriptor open through the callback.
+// Pass undefined for a missing folder, symlink or non-directory. Other open errors reject.
 async function inFolder<T>(path: string, work: (dir: string | undefined) => Promise<T>): Promise<T> {
   let handle: FileHandle;
   try {
@@ -214,11 +186,9 @@ async function inFolder<T>(path: string, work: (dir: string | undefined) => Prom
   }
 }
 
-// A workspace's folder, open through the vision root's handle (undefined as inFolder's).
 const inWorkspace = <T>(stateDir: string, workspace: string, work: (home: string | undefined) => Promise<T>): Promise<T> =>
   inFolder(visionRoot(stateDir), (root) => (root === undefined ? work(undefined) : inFolder(join(root, workspace), work)));
 
-// A store entry (its path relative to the state directory) that is not what it must be.
 const unsafe = (entry: string, kind: 'plain folder' | 'regular file'): FactoryError =>
   new FactoryError('vision_unsafe', `${shown(entry)} in the store is not a ${kind}; nothing was changed.`);
 
@@ -231,7 +201,6 @@ async function isKind(path: string, kind: 'file' | 'dir'): Promise<boolean> {
   }
 }
 
-// The regular files of a chapters folder (its handle's path) whose names match, by name.
 async function chapterNames(chapters: string): Promise<string[]> {
   try {
     return (await readdir(chapters, { withFileTypes: true }))
@@ -245,12 +214,8 @@ async function chapterNames(chapters: string): Promise<string[]> {
 
 interface Stored { paths: string[]; texts: Map<string, string> | undefined; updated: Date }
 
-// A stored language as it is read back, through its folders' handles: VISION.md, a regular
-// CODEMAP.md and the regular chapters whose names match, with their texts when read, and its
-// folder's modification time; undefined when the language is not stored (its folder, no link,
-// holds no regular VISION.md). Each file is read through a handle opened without following a link
-// or waiting on a pipe, and only when that handle is a regular file: a file swapped since the
-// listing ends the put or remove, which has changed nothing yet (vision_unsafe).
+// Require a regular VISION.md. texts is undefined when read is false.
+// Reject symlinks and special files swapped in after listing.
 async function storedLanguage(home: string, workspace: string, lang: VisionLanguage, read: boolean): Promise<Stored | undefined> {
   return inFolder(join(home, lang), async (langDir) => {
     if (langDir === undefined || !(await isKind(join(langDir, VISION_FILE), 'file'))) {
@@ -283,7 +248,7 @@ async function storedLanguage(home: string, workspace: string, lang: VisionLangu
 
 const writePage = (home: string, page: string): Promise<void> => writeFileAtomic(join(home, PAGE_FILE), Buffer.from(page));
 
-// The writes one after the other, puts and removes alike: each sees what the one before left.
+// Queue both puts and removes so a page is built from the preceding write.
 let writes: Promise<unknown> = Promise.resolve();
 function inTurn<T>(write: () => Promise<T>): Promise<T> {
   const done = writes.then(write);
@@ -291,11 +256,8 @@ function inTurn<T>(write: () => Promise<T>): Promise<T> {
   return done;
 }
 
-// Replaces the files of <workspace>/<lang> with those of the folder dir and builds the page again.
-// Nothing is written before the language, the workspace, the folder and its files are checked and
-// the page is built. The swap leaves <lang> as it was on a failure, but two gaps: sf serve killed
-// between its two renames leaves <lang> missing (its old files in .<lang>.old until the next put
-// or remove), and a failed write of page.html leaves the new files with the old page.
+// Validate and render before writing. A crash between renames leaves .<lang>.old and no <lang>.
+// If writing page.html fails after the swap, the new files are paired with the old page, if any.
 export async function putVision(paths: VisionPaths, workspace: string, lang: string, dir: string, now = new Date()): Promise<StoredLanguage & { workspace: string }> {
   const language = checkLanguage(lang);
   if (!Object.hasOwn((await loadRegistry(paths.configDir)).workspaces, workspace)) {
@@ -328,8 +290,7 @@ export async function putVision(paths: VisionPaths, workspace: string, lang: str
   });
 }
 
-// The files written into <home>/.<lang>.new, through the staging folder's handle (and its
-// chapters folder's), each created anew (a link there is not followed), then the folder's times set.
+// Create each staged file exclusively so a planted symlink cannot redirect a write.
 async function stage(staging: string, entry: string, files: readonly VisionFile[], now: Date): Promise<void> {
   await inFolder(staging, async (dir) => {
     if (dir === undefined) {
@@ -355,8 +316,7 @@ async function stage(staging: string, entry: string, files: readonly VisionFile[
   });
 }
 
-// Stages the files and swaps them in for <home>/<lang>; a failure leaves <lang> as it was and
-// removes the staging folder.
+// If the second rename fails, try to restore the previous directory before removing staging.
 async function swapIn(home: string, entry: string, language: VisionLanguage, files: readonly VisionFile[], now: Date): Promise<void> {
   const target = join(home, language);
   const staging = join(home, `.${language}.new`);
@@ -370,7 +330,7 @@ async function swapIn(home: string, entry: string, language: VisionLanguage, fil
     await rm(staging, { recursive: true, force: true });
     throw error;
   }
-  // Whatever is in <lang>'s place, a link too (moved aside and removed, never followed).
+  // Rename a symlink in the target slot itself so it cannot redirect the swap.
   const exists = await lstat(target).then(() => true, () => false);
   let moved = false;
   try {
@@ -391,13 +351,12 @@ async function swapIn(home: string, entry: string, language: VisionLanguage, fil
   }
   try {
     await rm(old, { recursive: true, force: true });
-  } catch { // the new files are in place: a leftover .<lang>.old goes with the next put or remove
+  } catch { // old files could not be removed. The next put of this language clears them
   }
 }
 
-// Removes one language of a workspace's vision, or every one without lang. When no language is
-// left, the workspace's folder goes whole; when en stays, the page is built from it first. The
-// registry is not read: the vision of a workspace that left it can be removed.
+// Removal works for workspaces outside the registry.
+// If English stays, render before deleting Bulgarian. A write failure can leave a stale page.
 export async function removeVision(stateDir: string, workspace: string, lang?: string): Promise<{ workspace: string; removed: VisionLanguage[] }> {
   const language = lang === undefined ? undefined : checkLanguage(lang);
   const none = (): FactoryError => new FactoryError('vision_not_found', `${workspace} has no vision.`);
@@ -426,10 +385,9 @@ export async function removeVision(stateDir: string, workspace: string, lang?: s
       }
       const removed = language === undefined ? stored : [language];
       if (stored.every((stays) => removed.includes(stays))) {
-        // Through the root's handle: a link put in the workspace folder's place is removed, not followed.
+        // Remove through the root handle so a symlink swap cannot redirect removal.
         await rm(join(root, workspace), { recursive: true, force: true });
       } else {
-        // bg goes, en stays.
         const en = (await storedLanguage(home, workspace, 'en', true))?.texts;
         if (en === undefined) {
           throw unsafe(`${VISION_DIR}/${workspace}/en`, 'plain folder');
@@ -443,8 +401,6 @@ export async function removeVision(stateDir: string, workspace: string, lang?: s
   }));
 }
 
-// The workspace folders of the vision root (its handle's path) whose names are workspace names, by
-// name; none when it cannot be read.
 async function workspaceFolders(root: string | undefined): Promise<string[]> {
   try {
     return root === undefined ? [] : (await readdir(root, { withFileTypes: true }))
@@ -456,8 +412,7 @@ async function workspaceFolders(root: string | undefined): Promise<string[]> {
   }
 }
 
-// Runs look on each workspace folder of the vision root, open, by name; a folder that is not one
-// or cannot be read is skipped, a root that cannot be read is none. Never throws.
+// Never throws. Skip unreadable workspaces and return [] for an unreadable root.
 async function eachWorkspace<T>(stateDir: string, look: (workspace: string, home: string) => Promise<T | undefined>): Promise<T[]> {
   try {
     return await inFolder(visionRoot(stateDir), async (root) => {
@@ -478,8 +433,7 @@ async function eachWorkspace<T>(stateDir: string, look: (workspace: string, home
   }
 }
 
-// What is stored: each workspace with a stored language, by name; its languages, bg before en,
-// with their counts of files and their folders' modification times. Never refused.
+// Never throws. Omit unreadable workspaces.
 export async function visionIndex(stateDir: string): Promise<VisionIndex> {
   const visions = await eachWorkspace(stateDir, async (workspace, home): Promise<VisionEntry | undefined> => {
     const languages: StoredLanguage[] = [];
@@ -494,14 +448,14 @@ export async function visionIndex(stateDir: string): Promise<VisionIndex> {
   return { visions };
 }
 
-// The workspaces whose folder holds a regular page.html, sorted. Never throws.
+// Never throws. Omit unreadable workspaces.
 export function visionPages(stateDir: string): Promise<string[]> {
   return eachWorkspace(stateDir, async (workspace, home) => ((await isKind(join(home, PAGE_FILE), 'file')) ? workspace : undefined));
 }
 
-// The bytes of a workspace's page.html, through the folders' handles and opened without following
-// a link; undefined when the name is no workspace name, its folder is missing or no folder (a
-// link), or there is no such regular file. Any other failure is thrown.
+// Return undefined for an invalid workspace name or a missing, symlinked or nonregular page.
+// A missing, symlinked or non-directory store root or workspace also gives undefined.
+// Other I/O errors reject.
 export async function readVisionPage(stateDir: string, workspace: string): Promise<Buffer | undefined> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     return undefined;
@@ -527,10 +481,6 @@ export async function readVisionPage(stateDir: string, workspace: string): Promi
   });
 }
 
-// ------------------------------------------------------------------ the commands
-
-// The commands of the table in src/commands.ts (spread into its COMMANDS): sf serve runs them, the
-// writes one at a time.
 export const VISION_COMMANDS = {
   vision: {
     name: 'vision', args: [], openWhileUpdating: true,
@@ -549,7 +499,6 @@ export const VISION_COMMANDS = {
   },
 } satisfies Record<string, Command>;
 
-// sf vision's lines: a row per workspace and language, each column padded to its widest cell.
 export function visionLines(index: VisionIndex): string[] {
   if (index.visions.length === 0) {
     return ['No workspace has a vision (sf vision put <workspace> en <dir> stores one).'];
@@ -562,7 +511,6 @@ export function visionLines(index: VisionIndex): string[] {
   return rows.map((row) => row.map((cell, column) => cell.padEnd(widths[column]!)).join('  ').trimEnd());
 }
 
-// How the CLI shows the commands' answers (src/commands.ts ANSWERS).
 export const VISION_ANSWERS: ReadonlyArray<[Command, (result: Result) => Answer]> = [
   [VISION_COMMANDS.vision, (result) => ({ lines: visionLines(result as unknown as VisionIndex), failed: false })],
   [VISION_COMMANDS.visionPut, (result) => ({

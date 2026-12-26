@@ -534,17 +534,9 @@ async function proposedCheck(env: { state: string }, text: string, points: 5): P
   return id;
 }
 
-// The workspace app on the workflow engine, its settings as a switch writes them (src/workspace-engine.ts).
-const WORKFLOW_ENGINE = JSON.stringify({
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
-});
-
 test('sf plan approve --proposal (SF-379): plan only with a current proposal keeps the bytes; --sha256 and --proposal write points: 5 and approve that revision; stale retries and refusals', E2E, async () => {
   const env = await newEnv('commands-plan-points');
   const repo = await newRepo(env, 'commands-plan-points-repo', false);
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), WORKFLOW_ENGINE);
   await putTask(env, repo, 'T-1', 'Point me');
   const path = join(repo, '.software-factory', 'T-1.md');
   const text = await readFile(path, 'utf8');
@@ -593,8 +585,6 @@ test('sf plan approve --proposal (SF-379): plan only with a current proposal kee
 test('sf plan approve --proposal and the page\'s Approve plan and N points at once (SF-379): through sf serve\'s run queue, one writes points: 5 and approves, the other is task_changed; either may go first', E2E, async () => {
   const env = await newEnv('commands-plan-race');
   const repo = await newRepo(env, 'commands-plan-race-repo', false);
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), WORKFLOW_ENGINE);
   await putTask(env, repo, 'T-1', 'Point me');
   const path = join(repo, '.software-factory', 'T-1.md');
   const history = new TicketHistory(env.state);
@@ -635,9 +625,6 @@ test('plan approval required (sf serve): check: skip still waits for it; Force i
   const repo = await newRepo(env, 'commands-approval-repo', false);
   await mkdir(join(env.config, 'workflows'), { recursive: true });
   await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  approval: {mode: required}\n');
-  // On the workflow engine, the check proposes points (SF-379).
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), WORKFLOW_ENGINE);
   const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
   const jobs = new JobStore(env.state);
   const front = (ticket: string, line: string): string => `---\nticket: ${ticket}\ntitle: Task ${ticket}\nbase: main\n${line}\n---\n\n# ${ticket}: Task ${ticket}\n\nChange the README.\n`;

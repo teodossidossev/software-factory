@@ -1,6 +1,5 @@
-// Bounded path and content search over a read checkout. Candidates come from Git
-// (tracked plus untracked, ignored files and .git excluded) and pass the read_file deny list.
-// Both modes match case-insensitively.
+// Both search modes use the read_file path deny list and match without regard to case.
+// Git includes tracked files and skips ignored untracked files.
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
 import { isForbidden, normalizeRequestPath } from './repo-files.js';
@@ -30,7 +29,7 @@ export interface SearchResult {
   query: string;
   path_prefix: string | null;
   matches: SearchMatch[];
-  // True when more matches exist than were returned, or Git output hit its bound.
+  // Git hit its output bound or some allowed matches were omitted.
   truncated: boolean;
 }
 
@@ -39,7 +38,8 @@ function truncateLine(text: string): string {
   return chars.length > MAX_LINE_CHARS ? chars.slice(0, MAX_LINE_CHARS).join('') : text;
 }
 
-// Parses `git grep -z -n` records: <path> NUL <line> NUL <text> LF.
+// Git grep -z -n emits path, NUL, line number, NUL, text, then LF.
+// Accept a final record without LF only when Git's output is complete.
 function parseGrep(output: Buffer, complete: boolean): SearchMatch[] {
   const matches: SearchMatch[] = [];
   let at = 0;
@@ -49,7 +49,6 @@ function parseGrep(output: Buffer, complete: boolean): SearchMatch[] {
     let textEnd = lineEnd < 0 ? -1 : output.indexOf(10, lineEnd + 1);
     if (textEnd < 0) {
       if (lineEnd < 0 || !complete) {
-        // A record cut off by the output bound.
         break;
       }
       textEnd = output.length;
@@ -74,7 +73,7 @@ export async function search(root: string, request: SearchRequest): Promise<Sear
     throw new FactoryError('invalid_range', `max_results must be an integer from 1 to ${MAX_RESULTS}.`);
   }
   const prefix = request.path_prefix === undefined ? null : normalizeRequestPath(request.path_prefix);
-  // Literal pathspecs: a prefix is a directory or file path, never pathspec magic.
+  // Treat the prefix as a literal file or directory path.
   const pathspec = prefix === null ? [] : [prefix];
 
   let candidates: SearchMatch[];
@@ -90,7 +89,7 @@ export async function search(root: string, request: SearchRequest): Promise<Sear
     }
     const paths = result.stdout.toString('utf8').split('\0');
     if (result.truncated) {
-      // The last entry may be cut off.
+      // Drop the final entry if Git may have cut it off.
       paths.pop();
     }
     const needle = query.toLowerCase();

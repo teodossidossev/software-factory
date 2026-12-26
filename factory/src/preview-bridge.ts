@@ -1,18 +1,8 @@
-// The managed preview's bridge (src/managed-preview.ts): run read-only by the factory's Node inside
-// the preview's sandbox, whose network namespace has only its own loopback. It carries the relay's
-// connections (src/preview-relay.ts) to the preview command's port on that loopback, over its
-// stdin and stdout, the pipes bwrap inherited from the factory.
-//
-// The protocol: length-prefixed frames, each a type byte, a stream ID (uint32, big-endian) and the
-// payload's length (uint32, big-endian), then the payload (at most MAX_FRAME_PAYLOAD bytes): open
-// a stream (empty), data, end (one side's half-close, empty) and cancel (the stream is gone, empty).
-// The relay opens streams; the bridge connects each to 127.0.0.1:<port> and to nothing else, at most
-// MAX_STREAMS at once (another open is cancelled). Backpressure: a socket that cannot take more
-// pauses the input until it drains, and output that the pipe cannot take pauses every socket; a
-// stream whose buffer passes MAX_BUFFERED_BYTES anyway is cancelled. A malformed frame or the
-// input's end ends the bridge and every connection.
-//
-// This module imports Node's built-ins only: the launch binds the compiled file alone into the sandbox.
+// Connect the relay's streams to the preview's loopback over stdin and stdout.
+// Use only Node built-ins because the sandbox gets just this compiled file.
+// Each frame starts with a type byte, a uint32 stream ID and a uint32 payload length.
+// Both integers are big-endian. Only data frames carry a payload.
+// End signals EOF in one direction. Cancel drops the stream.
 import { connect, type Socket } from 'node:net';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +21,6 @@ export interface Frame {
   payload: Buffer;
 }
 
-// One frame's bytes; a payload longer than MAX_FRAME_PAYLOAD is the caller's error (frames splits).
 export function encodeFrame(type: FrameType, id: number, payload: Buffer = Buffer.alloc(0)): Buffer {
   if (payload.length > MAX_FRAME_PAYLOAD) {
     throw new RangeError('A frame\'s payload is too long.');
@@ -43,7 +32,6 @@ export function encodeFrame(type: FrameType, id: number, payload: Buffer = Buffe
   return Buffer.concat([header, payload]);
 }
 
-// Data as data frames of at most MAX_FRAME_PAYLOAD bytes each.
 export function dataFrames(id: number, data: Buffer): Buffer[] {
   const frames: Buffer[] = [];
   for (let offset = 0; offset < data.length; offset += MAX_FRAME_PAYLOAD) {
@@ -52,9 +40,7 @@ export function dataFrames(id: number, data: Buffer): Buffer[] {
   return frames;
 }
 
-// The frames of a byte stream as they come; at most one frame's bytes are kept between chunks. A
-// frame of an unknown type, a payload past MAX_FRAME_PAYLOAD, or a payload on a frame that takes
-// none throws.
+// Keep at most one incomplete frame between chunks.
 export class FrameDecoder {
   #pending: Buffer = Buffer.alloc(0);
 
@@ -77,8 +63,7 @@ export class FrameDecoder {
   }
 }
 
-// The bridge between input (frames from the relay) and output (frames to it), connecting streams to
-// 127.0.0.1:port; resolves once the input ended or failed and every connection is closed.
+// On EOF, malformed input or a pipe error, destroy all sockets before resolving.
 export function runBridge(input: Readable, output: Writable, port: number): Promise<void> {
   const sockets = new Map<number, Socket>();
   const decoder = new FrameDecoder();
@@ -151,6 +136,7 @@ export function runBridge(input: Readable, output: Writable, port: number): Prom
           input.resume();
         }
       });
+      // A closed socket cannot drain. Release the input pause anyway.
       socket.once('close', () => socket.emit('drain'));
     }
   };
@@ -169,7 +155,7 @@ export function runBridge(input: Readable, output: Writable, port: number): Prom
       let frames: Frame[];
       try {
         frames = decoder.push(chunk);
-      } catch { // a malformed frame: the bridge ends with every connection
+      } catch { // A malformed frame closes the bridge and all its sockets.
         finish();
         return;
       }
@@ -191,7 +177,6 @@ export function runBridge(input: Readable, output: Writable, port: number): Prom
   });
 }
 
-// Run as a script: node <this file> <port>, input on stdin and output on stdout.
 if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1]) {
   const port = Number(process.argv[2]);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {

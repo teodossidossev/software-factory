@@ -332,7 +332,7 @@ test('explain: at sf serve\'s start a stopped job without an explanation gets on
   assert.equal(fake.calls.length, count + 1);
 });
 
-test('explain: an old run of each kind starts no model call, at sf serve\'s start and at a later stop; a finished explanation of its stop stays readable, a pending one is no "being written"; a run that becomes an old one at its stop has its call aborted; the same stops on the workflow engine are explained', async () => {
+test('explain: an old run of each kind starts no model call, at sf serve\'s start and at a later stop; a finished explanation of its stop stays readable, a pending one is no "being written"; a run that becomes an old one at its stop has its call aborted; the same stops on workflow records are explained', async () => {
   const kinds: Array<[kind: string, old: (job: Job) => Job]> = [
     ['no engine', ({ engine: _engine, ...rest }) => rest],
     ['engine: classic', (job) => ({ ...job, engine: 'classic' })],

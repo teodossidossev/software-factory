@@ -1,19 +1,5 @@
-// What a workflow job's hooks leave in its checkpoint (ADR 0006, hooks; the runtime:
-// src/execution/workflow-hooks.ts): the receipts of its hook runs, the original result an attempt's
-// after hooks read, and the result routing takes once the hooks added to it. Also the scrubbing of a
-// result as the checkpoint keeps it (scrubFinding, scrubResult).
-//
-// A receipt (HookReceiptV1) is keyed by the attempt, the trigger (before, during, after), the event
-// (started, during alone; else null) and the hook's ID, in the order the hooks ran; it keeps the
-// UTC start and end and either what the hook added (findings, each with the hook's ID as its source;
-// an after hook's evidence citations) or the fixed reason it failed (HOOK_FAILURE_REASONS), never
-// its streams. A receipt of an attempt that may no longer run (stale) or one whose key is there
-// already (a duplicate) is refused (checkpoint_conflict). The first failed receipt of a run is its
-// durable stop: nothing routes on that run again (hookStopOf).
-//
-// The effective result (effectiveResult): the original's findings, then each receipt's additions in
-// trigger order, its evidence the original's, then each after hook's citations; a pass that gains a
-// blocker or major finding becomes findings.
+// Record workflow hook receipts and stage scrubbed results for replay (ADR 0006, Hooks).
+// Receipts never contain hook streams. The first recorded failure stops the run.
 import { z } from 'zod';
 import { FactoryError } from './errors.js';
 import { ATTEMPT_ID, EVIDENCE_KINDS, RESULT_SEVERITIES, type ResultEvidence, type ResultFinding, safeLine, safePath, safeText, type Scrub } from './review-results.js';
@@ -27,20 +13,14 @@ export const HOOK_TRIGGERS = ['before', 'during', 'after'] as const;
 export type HookTrigger = (typeof HOOK_TRIGGERS)[number];
 export type HookEvent = 'started' | null;
 
-// Why a hook failed: its script's ID, a missing or unusable script (not a regular file of one link
-// in the settings' own hooks folder), bytes that are not the registered ones, the guard's refusal,
-// a nonzero exit, its limit, an input or output over its bound, output that is not the protocol's
-// object, and evidence it cites that is not the attempt's own.
 export const HOOK_FAILURE_REASONS = [
   'invalid_script_id', 'script_missing', 'script_invalid', 'script_changed', 'guard_refused', 'exit_nonzero', 'timeout', 'input_overflow', 'output_overflow', 'invalid_output', 'invalid_evidence',
 ] as const;
 export type HookFailureReason = (typeof HOOK_FAILURE_REASONS)[number];
 
-// The stop of a failed hook, its row's words in src/stops.ts and web/stop-words.ts.
 export const HOOK_FAILED = 'hook_failed' as const;
 export const HOOK_FAILED_MESSAGE = 'A workflow hook failed.';
 
-// What a hook added: its findings and an after hook's evidence citations.
 export interface HookAdditions {
   findings: ResultFinding[];
   evidence: ResultEvidence[];
@@ -61,17 +41,16 @@ export interface HookReceiptV1 {
   additions: HookAdditions | null;
 }
 
-// The original result an attempt's after hooks read, as kept (scrubbed, its evidence the bound
-// result's own), and the bound result it came from (none for a step that publishes none).
+// After hooks read the saved, scrubbed original. Its evidence comes from the bound result.
+// A null ref means the attempt has no bound result.
 export interface HookStagedResult {
   original: WorkflowResult;
   ref: BoundResultRef | null;
 }
 
-// A receipt's key: the attempt, the trigger, the event (none: -) and the hook's ID.
 export const receiptKey = (attempt: string, trigger: HookTrigger, event: HookEvent, hookId: string): string => `${attempt}/${trigger}/${event ?? '-'}/${hookId}`;
 
-// A receipt's canonical SHA-256 (a hook_failed request binds it).
+// A hook_failed request binds the digest of the saved receipt.
 export const receiptSha256 = (receipt: HookReceiptV1): string => canonicalSha256(receipt);
 
 const time = z.iso.datetime().refine((text) => Number.isFinite(Date.parse(text)));
@@ -83,8 +62,6 @@ export const hookReceiptSchema = z.strictObject({
   hook_id: z.string().regex(HOOK_ID_PATTERN), started_at: time, ended_at: time, outcome: z.enum(['ok', 'failed']), reason: z.enum(HOOK_FAILURE_REASONS).nullable(), additions: additionsSchema.nullable(),
 });
 
-// Whether a receipt holds together: its key derived, the event only during's, a failure with its
-// reason and no additions, a success with additions and no reason, evidence only an after hook's.
 export function receiptCoherent(receipt: HookReceiptV1): boolean {
   const failed = receipt.outcome === 'failed';
   return receipt.key === receiptKey(receipt.attempt, receipt.trigger, receipt.event, receipt.hook_id) && (receipt.event === 'started') === (receipt.trigger === 'during')
@@ -92,13 +69,13 @@ export function receiptCoherent(receipt: HookReceiptV1): boolean {
     && (receipt.additions?.findings ?? []).every((finding) => finding.source === receipt.hook_id);
 }
 
-// A finding as kept: its text and source redacted, a path that is not safe withheld with its line.
+// Withhold the line number when the path cannot be shown.
 export function scrubFinding(finding: ResultFinding, scrub: Scrub): ResultFinding {
   const path = finding.path === null ? null : safePath(finding.path, scrub);
   return { severity: finding.severity, path, line: path === null ? null : safeLine(finding.line), text: safeText(finding.text, scrub), source: safeText(finding.source, scrub) };
 }
 
-// A result as kept: its findings scrubbed, its evidence (when it has any) as it is.
+// Redact findings. Preserve evidence entries as supplied.
 export const scrubResult = (result: WorkflowResult, scrub: Scrub): WorkflowResult => ({
   stepId: result.stepId, attempt: result.attempt, status: result.status, findings: result.findings.map((finding) => scrubFinding(finding, scrub)),
   ...(result.evidence !== undefined ? { evidence: result.evidence.map((entry) => ({ ...entry })) } : {}),
@@ -106,7 +83,8 @@ export const scrubResult = (result: WorkflowResult, scrub: Scrub): WorkflowResul
 
 const conflict = (): FactoryError => new FactoryError('checkpoint_conflict', 'The checkpoint has changed.');
 
-// The attempts a hook may still record for: active, the cursor's or a current child of its join.
+// A hook can record only for the cursor's attempt or one reached through its current joins.
+// The attempt must be active.
 function runnable(checkpoint: WorkflowCheckpointV1, attempt: string): boolean {
   const allowed = new Set<string>(checkpoint.position.attempt === null ? [] : [checkpoint.position.attempt]);
   for (let grown = true; grown;) {
@@ -120,8 +98,7 @@ function runnable(checkpoint: WorkflowCheckpointV1, attempt: string): boolean {
   return allowed.has(attempt) && checkpoint.attempts[attempt]?.disposition === 'active';
 }
 
-// A receipt appended to the checkpoint copy (the file's header): its findings scrubbed; a stale or
-// duplicate one, or one that does not hold together, is checkpoint_conflict.
+// Reject stale, duplicate or invalid receipts with checkpoint_conflict.
 export function addReceipt(next: WorkflowCheckpointV1, receipt: HookReceiptV1, scrub: Scrub): void {
   const kept: HookReceiptV1 = {
     ...receipt,
@@ -135,18 +112,19 @@ export function addReceipt(next: WorkflowCheckpointV1, receipt: HookReceiptV1, s
   next.hook_receipts = [...receipts, kept];
 }
 
-// The receipt of a key, when the checkpoint holds it.
 export const receiptOf = (checkpoint: Pick<WorkflowCheckpointV1, 'hook_receipts'>, key: string): HookReceiptV1 | undefined => (checkpoint.hook_receipts ?? []).find((each) => each.key === key);
 
-// The run's durable hook stop: its first failed receipt; undefined when none failed.
+// The first recorded failure is the durable stop.
 export const hookStopOf = (checkpoint: Pick<WorkflowCheckpointV1, 'hook_receipts'>): HookReceiptV1 | undefined => (checkpoint.hook_receipts ?? []).find((each) => each.outcome === 'failed');
 
-// The ok receipts of an attempt, in the order they were recorded (trigger order).
+// Successful receipts retain their checkpoint order.
 export const attemptReceipts = (checkpoint: Pick<WorkflowCheckpointV1, 'hook_receipts'>, attempt: string): HookReceiptV1[] => (checkpoint.hook_receipts ?? []).filter((each) => each.attempt === attempt && each.outcome === 'ok');
 
 const TRIGGER_ORDER: Readonly<Record<HookTrigger, number>> = { before: 0, during: 1, after: 2 };
 
-// The effective result (the file's header) of an original and its attempt's ok receipts.
+// Order additions by trigger, keeping receipt order within each trigger.
+// A hook's blocker or major finding changes a pass to findings.
+// Supply only successful receipts from the original result's attempt.
 export function effectiveResult(original: WorkflowResult, receipts: readonly HookReceiptV1[]): WorkflowResult {
   const ordered = [...receipts].sort((a, b) => TRIGGER_ORDER[a.trigger] - TRIGGER_ORDER[b.trigger]);
   const findings = [...original.findings, ...ordered.flatMap((receipt) => receipt.additions?.findings ?? [])];
@@ -161,7 +139,8 @@ export function effectiveResult(original: WorkflowResult, receipts: readonly Hoo
   };
 }
 
-// The original kept for an attempt's after hooks, by the store's amend (inert when the same is kept).
+// Stage before running after hooks so they read the saved, scrubbed result.
+// Return false if the scrubbed result and reference already match. Conflicting data is refused.
 export function stageResult(next: WorkflowCheckpointV1, attempt: string, staged: HookStagedResult, scrub: Scrub): boolean {
   if (!runnable(next, attempt)) {
     throw conflict();
@@ -178,9 +157,7 @@ export function stageResult(next: WorkflowCheckpointV1, attempt: string, staged:
   return true;
 }
 
-// Whether a hook_failed request is proved by its receipt: the receipt its key names, failed, whose
-// canonical SHA-256 is the one bound, of the request's step and attempt, on the request's run and
-// snapshot. A request of any other cause: true.
+// A hook_failed request needs a matching failed receipt. This check passes for other causes.
 export function hookReceiptProved(checkpoint: Pick<WorkflowCheckpointV1, 'hook_receipts' | 'created_at' | 'snapshot_digest'> | undefined, request: WorkflowDecisionRequestV1): boolean {
   const { cause } = request;
   if (cause.kind !== 'infrastructure' || cause.code !== HOOK_FAILED) {
@@ -191,10 +168,7 @@ export function hookReceiptProved(checkpoint: Pick<WorkflowCheckpointV1, 'hook_r
     && receipt.step_id === request.origin.step_id && checkpoint!.created_at === request.created_at && checkpoint!.snapshot_digest === request.snapshot_digest;
 }
 
-// Whether the hook records of a checkpoint hold together: each receipt of an attempt of the run and
-// of that attempt's step, coherent, keys distinct; each staged original of an attempt of the run;
-// each hook_failed request proved by its receipt (hookReceiptProved), so one that is not is refused
-// where it is staged, and a checkpoint that holds one fails its checks at pickup (invalid recovery data).
+// A missing or mismatched hook_failed receipt invalidates the checkpoint on write and pickup.
 export function hooksCoherent(checkpoint: WorkflowCheckpointV1): boolean {
   const keys = new Set<string>();
   return (checkpoint.hook_receipts ?? []).every((receipt) => {

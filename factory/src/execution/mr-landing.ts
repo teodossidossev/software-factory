@@ -1,22 +1,17 @@
-// The landing of a merge request through sf mr merge, once the merge check let it go (under the
-// lock, src/merge-check.ts MergeChecks.merge), and the merge_request event every merge request
-// record writes. The landing captures when the factory saw the merge as soon as the host's merge
-// returns, and the host's own merge time: GitLab's merge reply carries it; GitHub's never does,
-// so one status read after the merge asks for it (GitLab's too when its reply has no valid time).
-// A read that fails or answers for another merge request leaves the time unknown: the merge, its
-// event and the deletion of the pushed branch go on.
+// Record when the merge returns separately from the host's merge time.
+// GitHub's merge reply has no merge time. GitLab's can omit it.
+// If a status read cannot fill in the time, finish recording the merge anyway.
 import { pushedBranch } from '../continues.js';
 import type { Forge, MergeRequestStatus } from '../forge.js';
 import { type Job, type JobMr, type JobState, now, sameMr } from '../jobs.js';
 import type { JobStorePort, NoticePort } from './ports.js';
 
-// What became of the pushed branch on the host after sf mr merge: reason only with kept.
+// reason is only set when the branch was kept.
 export interface RemoteBranch { name: string; outcome: 'deleted' | 'gone' | 'kept'; reason?: string }
 
 export type MrAction = 'created' | 'reused' | 'merged' | 'updated' | 'found';
 
-// The job's merge_request event, at ts (default: now), with the record's merge commit and merge
-// time when known.
+// The caller must supply a job with a recorded MR.
 export async function writeMrEvent(store: JobStorePort, job: Job, action: MrAction, ts: string = now()): Promise<void> {
   const mr = job.mr!;
   await store.jobs.appendEvent(job.workspace, job.ticket, {
@@ -26,7 +21,6 @@ export async function writeMrEvent(store: JobStorePort, job: Job, action: MrActi
   });
 }
 
-// Whether a status the host gave is of the recorded merge request: same host, number and URL.
 export const sameRequest = (mr: Pick<JobMr, 'host' | 'number' | 'url'>, host: Forge['kind'], status: Pick<MergeRequestStatus, 'number' | 'url'>): boolean =>
   sameMr(mr, { host, number: status.number, url: status.url });
 
@@ -35,11 +29,7 @@ export interface MrLandingPorts {
   notice: NoticePort;
 }
 
-// The merge, under the lock, only into the job's base, which the request was opened for: the host
-// merges (head: the commit the merge check tested), the record
-// becomes merged with its merge commit and the host's merge time when known (a time the record
-// already holds stays: the first one recorded), the merged event goes
-// out at the time the merge returned, and the pushed branch is deleted on the host.
+// Call under the lock. head is the commit the merge check tested.
 export async function landMergeRequest(ports: MrLandingPorts, job: Job & { mr: JobMr }, forge: Forge, head: string | undefined): Promise<{ state: JobState; branch: string; mr: JobMr; remote_branch: RemoteBranch }> {
   const { store, notice } = ports;
   const merged = await forge.merge(job.mr.number, job.base, head);
@@ -57,8 +47,6 @@ export async function landMergeRequest(ports: MrLandingPorts, job: Job & { mr: J
   return { state: next.state, branch: next.branch, mr: next.mr!, remote_branch: remote };
 }
 
-// The host's merge time from one status read after the merge: only from a merged status of the
-// recorded merge request; a failed read is logged and leaves it unknown.
 async function statusTime(job: Job & { mr: JobMr }, forge: Forge): Promise<string | undefined> {
   try {
     const status = await forge.status(job.mr.number);

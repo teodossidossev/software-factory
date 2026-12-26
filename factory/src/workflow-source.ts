@@ -1,15 +1,5 @@
-// The files a workspace's workflow is built from (src/workflow.ts): the repository's templates
-// (factory/workflows/<id>.yaml), and in the settings folder's workflows folder the workspace's own
-// file (<workspace>.yaml) and the settings all workspaces share (SHARED_FILE). Here they are read,
-// parsed as YAML and pointed into: a diagnostic names a file, the one-based line and column of a
-// field in it and the field's path. No diagnostic quotes a supplied value or an excerpt of a file.
-//
-// The YAML read is narrow: one YAML 1.2 document of the core schema, string keys and
-// JSON-compatible values only (finite numbers); duplicate keys, aliases, merge keys (<<) and tags
-// beyond the core ones are refused. A file of the settings folder is opened without following a
-// symbolic link, and must be a regular file in a workflows folder that is not a symbolic link
-// either; the shared file must also have no other hard link. Only a file (or its folder) that does
-// not exist counts as absent.
+// Read workflow templates and settings as YAML restricted to JSON-compatible data.
+// Read and parse errors report locations where available and omit source values and excerpts.
 import { constants, existsSync } from 'node:fs';
 import { type FileHandle, lstat, open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,16 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { type Document, isAlias, isMap, isScalar, isSeq, LineCounter, type Node as YamlNode, parseDocument } from 'yaml';
 import type { Path } from './workflow-graph.js';
 
-// The repository's templates, beside the compiled sources' package.
 const TEMPLATES = fileURLToPath(new URL('../../workflows/', import.meta.url));
 const CORE_TAGS: ReadonlySet<string> = new Set(['str', 'int', 'float', 'bool', 'null', 'map', 'seq'].map((name) => `tag:yaml.org,2002:${name}`));
 
-// The shared settings file's name in the workflows folder (no workspace can have it:
-// WORKSPACE_NAME_PATTERN takes no underscore), and the word a workspace file extends it by, which is
-// never a template's ID.
+// The underscore keeps the shared filename outside the workspace name pattern.
 export const SHARED_FILE = '_shared';
 export const SHARED_BASE = 'shared';
-// A settings file's label in diagnostics, by its name in the workflows folder.
 export const settingsLabel = (name: string): string => `workflows/${name}.yaml`;
 
 export type Diagnostic = { file: string; line?: number; column?: number; path: string; message: string };
@@ -34,7 +20,6 @@ export type Diagnostic = { file: string; line?: number; column?: number; path: s
 export class WorkflowError extends Error {
   readonly diagnostics: readonly Diagnostic[];
 
-  // diagnostics: each line once, in their order.
   constructor(diagnostics: Diagnostic[]) {
     const lines = new Set<string>();
     const distinct = diagnostics.filter((diagnostic) => !lines.has(formatDiagnostic(diagnostic)) && lines.add(formatDiagnostic(diagnostic)));
@@ -44,22 +29,17 @@ export class WorkflowError extends Error {
   }
 }
 
-// <file>:<line>:<column>: <field.path>: <message>, without the coordinates when they are unknown.
 export function formatDiagnostic(diagnostic: Diagnostic): string {
   const at = diagnostic.line !== undefined && diagnostic.column !== undefined ? `:${diagnostic.line}:${diagnostic.column}` : '';
   return `${diagnostic.file}${at}: ${diagnostic.path}: ${diagnostic.message}`;
 }
 
-// A file read for a workflow: its label in diagnostics, its YAML document and line counter, and
-// its value.
 export type Source = { label: string; doc: Document | undefined; lines: LineCounter | undefined; value: unknown };
 export type Origin = { source: Source; path: Path };
 
 export const fieldPath = (path: Path): string => (path.length === 0 ? '(root)' : path.join('.'));
 
-// The one-based position of a path's field in a source: the key of a mapping's field, an item of a
-// sequence, or the deepest existing node on the way when the field is missing; none without a
-// document.
+// Report one-based coordinates for the deepest location available when a field is missing.
 function position(source: Source, path: Path): { line?: number; column?: number } {
   let node: unknown = source.doc?.contents;
   let offset: number | undefined = (node as YamlNode | null | undefined)?.range?.[0];
@@ -89,9 +69,7 @@ export function diagnostic(origin: Origin, message: string): Diagnostic {
   return { file: origin.source.label, ...position(origin.source, origin.path), path: fieldPath(origin.path), message };
 }
 
-// The refusals of the YAML read beyond the parser's own errors: aliases, merge keys, tags beyond
-// the core ones, keys that are not strings, numbers that are not finite. A refused value is found
-// at its path (cited at its field, as every diagnostic); a refused key at its own offset.
+// A rejected key may have no usable path, so cite its offset.
 type Unsafe = { path: Path; offset?: number; message: string };
 
 function unsafeNodes(node: unknown, path: Path, found: Unsafe[]): void {
@@ -136,7 +114,6 @@ const YAML_MESSAGES: Record<string, string> = {
   MULTIPLE_DOCS: 'Only one YAML document is allowed.',
 };
 
-// The file's text read as one safe YAML document, or its diagnostics.
 export function parseSource(label: string, text: string): Source {
   const lines = new LineCounter();
   const doc = parseDocument(text, { lineCounter: lines, prettyErrors: false, uniqueKeys: true, merge: false, version: '1.2', schema: 'core', strict: true });
@@ -145,7 +122,7 @@ export function parseSource(label: string, text: string): Source {
     const where = offset === undefined ? undefined : lines.linePos(offset);
     return { file: label, ...(where !== undefined ? { line: where.line, column: where.col } : {}), path: fieldPath(path), message };
   };
-  // An unresolved tag's warning is left to unsafeNodes, which names the field.
+  // Let unsafeNodes report unresolved tags at the offending field.
   const problems = [...doc.errors, ...doc.warnings.filter((warning) => warning.code !== 'TAG_RESOLVE_FAILED')]
     .map((error) => at(error.pos[0], [], YAML_MESSAGES[error.code] ?? `Invalid YAML (${error.code}).`));
   if (doc.directives?.yaml.version !== '1.2') {
@@ -165,8 +142,7 @@ export function parseSource(label: string, text: string): Source {
 
 const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException).code ?? 'unknown error';
 
-// The repository's template <id>.yaml; undefined when it does not exist, as for the reserved word
-// SHARED_BASE whatever the folder holds.
+// Undefined means no template. `shared` in `extends` refers to shared settings, so skip that ID.
 export async function readTemplate(id: string): Promise<string | undefined> {
   if (id === SHARED_BASE) {
     return undefined;
@@ -181,12 +157,9 @@ export async function readTemplate(id: string): Promise<string | undefined> {
   }
 }
 
-// The text of <name>.yaml in the settings folder's workflows folder, or undefined when the folder
-// or the file does not exist. The folder is opened without following a link and the file is opened
-// through that handle (/proc/self/fd), itself without following a link and without blocking on a
-// FIFO: a folder or a file swapped for a link between the two opens is never followed. Without
-// /proc the file is opened by its path, the same way, and only that swap of the folder goes
-// unguarded. SHARED_FILE is refused with more than one hard link; a workspace's own file is not.
+// Only ENOENT counts as absent. Open relative to the folder handle so a replacement folder
+// cannot redirect the file read. Where /proc/self/fd is absent, use the path with that race.
+// Reject extra hard links on _shared.yaml. The file open rejects symlinks and avoids FIFO blocks.
 export async function readOverlay(root: string, name: string): Promise<string | undefined> {
   const fail = (message: string): WorkflowError => new WorkflowError([{ file: settingsLabel(name), path: '(root)', message }]);
   let folder: FileHandle;
@@ -197,7 +170,7 @@ export async function readOverlay(root: string, name: string): Promise<string | 
     if (code === 'ENOENT') {
       return undefined;
     }
-    // Linux answers ENOTDIR for a link as for a file; lstat only words the refusal.
+    // Linux can return ENOTDIR for a symlink. Use lstat only to choose the error text.
     const link = code === 'ELOOP' || (code === 'ENOTDIR' && (await lstat(join(root, 'workflows')).then((stats) => stats.isSymbolicLink(), () => false)));
     throw fail(link ? 'The workflows folder is a symbolic link.' : code === 'ENOTDIR' ? 'The workflows folder is not a folder.' : `The workflows folder could not be read (${code}).`);
   }

@@ -617,7 +617,7 @@ test('sf health computes the checks without sf serve: one row per check, --json 
   assert.equal(rows.stdout.trim().split('\n').length, HEALTH_CHECKS.length);
   assert.match(rows.stdout, /^DOWN {7}MCP endpoint/m);
   once(rows.stderr);
-  // An old proof of the classic engine in the state directory changes no row, and stays as it is.
+  // The stale proof file is ignored and preserved.
   const proofPath = join(env.state, 'classic-proof.json');
   const proof = '{"schema_version":1,"completed_at":"2026-12-13T10:00:00.000Z","source":"smoke"}\n';
   await mkdir(env.state, { recursive: true });

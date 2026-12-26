@@ -1,18 +1,11 @@
-// ticket-images.js, the dashboard's script right after ticket-page.js (DASHBOARD_SCRIPTS in
-// src/dashboard.ts), built from web/ticket-images.ts into dist/web/: a ticket's images, on the
-// planned ticket page's Images card and in New ticket: chosen, pasted or dropped, checked, sent,
-// shown, copied and removed. A classic script, loaded in order with defer, sharing the page's
-// globals with the others. This file has no import or export on purpose: the compiler keeps it a
-// script, so its top-level names stay the page's globals.
+// ticket-images.js, ticket screenshots and image uploads. New ticket keeps images local until creation succeeds.
 'use strict';
 
-// The server's rules (src/attachments.ts), checked here too so the page says at once why an image
-// is not taken; the server checks every upload again.
+// Match src/attachments.ts for early feedback. The server validates every upload.
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGES = 10;
 
-// The extension of an image from its first bytes (PNG, JPEG, WebP, GIF), as the server tells it;
-// null for anything else.
+// Match the signatures in src/attachments.ts.
 function sniffImage(bytes: Uint8Array): 'png' | 'jpg' | 'gif' | 'webp' | null {
   const at = (offset: number, values: readonly number[]): boolean => values.every((value, index) => bytes[offset + index] === value);
   const word = (offset: number, text: string): boolean => at(offset, [...text].map((char) => char.charCodeAt(0)));
@@ -32,8 +25,6 @@ async function imageExtension(file: Blob): Promise<string | null> {
   return sniffImage(new Uint8Array(await file.slice(0, 12).arrayBuffer()));
 }
 
-// The files of a paste (clipboardData) or a drop (dataTransfer), never its text: a text paste
-// finds none and goes on as usual.
 function eventFiles(data: DataTransfer | null | undefined): File[] {
   if (data === null || data === undefined) {
     return [];
@@ -45,24 +36,19 @@ function eventFiles(data: DataTransfer | null | undefined): File[] {
   return Array.from(data.items ?? []).filter((item) => item.kind === 'file').map((item) => item.getAsFile()).filter((file): file is File => file !== null && file !== undefined);
 }
 
-// A paste into a text field that carries text too (cells copied from a spreadsheet or a word
-// processor come with a picture of them) stays a text paste; a screenshot has no text.
+// Text copied from a spreadsheet can carry an image too. Keep it a text paste in inputs.
 function pastesText(event: ClipboardEvent): boolean {
   const target = event.target;
   const tag = target !== null && target !== undefined && 'tagName' in target ? target.tagName : undefined;
   return (tag === 'TEXTAREA' || tag === 'INPUT') && Array.from(event.clipboardData?.types ?? []).includes('text/plain');
 }
 
-// Whether a drag carries files.
 const dragsFiles = (data: DataTransfer | null | undefined): boolean => Array.from(data?.types ?? []).includes('Files');
 const fileLabel = (file: File): string => (typeof file.name === 'string' && file.name !== '' ? file.name : 'the image');
 const refusalText = (error: unknown): string => (error instanceof ActionError ? `${error.code}: ${error.message}` : `${errorMessage(error)}; it may have been attached`);
 const attachmentPath = (key: string, name: string): string => `api/tickets/${jobPath(key)}/attachments/${encodeURIComponent(name)}`;
 const tkRemoveImage = (key: string, name: string): Promise<void> => tkPost(`image:${key}/${name}`, `${attachmentPath(key, name)}/remove`, {}, () => `Removed ${name}.`, 'The removal failed');
 
-// Screenshots: the ticket's images from its row (the stream keeps it current), each opening whole in
-// the page's dialog, with Copy image and ×; then Add a screenshot (a file picker) and the drop area. A
-// paste anywhere on the page lands there too; the three go through tkAddImages.
 function tkImagesCard(key: string, row: TicketEntry): HTMLElement {
   const images = Array.isArray(row.attachments) ? row.attachments : [];
   const content: HTMLElement[] = [];
@@ -102,8 +88,8 @@ function tkImagesCard(key: string, row: TicketEntry): HTMLElement {
   return tkCard('Screenshots', TK_HELP.images(row.ticket), ...content);
 }
 
-// Add a screenshot's file picker: one hidden input kept across redraws (a redraw while the browser's
-// picker is open must not lose its choice); what it chooses goes to the ticket the page shows then.
+// Reuse the input across redraws so an open picker can finish.
+// Its files go to the ticket shown when the picker closes.
 let tkPickInput: HTMLInputElement | null = null;
 function tkPicker(): HTMLInputElement {
   if (tkPickInput !== null) {
@@ -129,7 +115,6 @@ function tkPicker(): HTMLInputElement {
 
 function tkImageAction(action: string | undefined, name: string | undefined): void {
   const key = ui.ticket;
-  // The Screenshots card is drawn on the page of a ticket: ui.ticket is its key.
   if (ui.screen !== 'ticket' || typeof name !== 'string' || key === null) {
     return;
   }
@@ -142,8 +127,6 @@ function tkImageAction(action: string | undefined, name: string | undefined): vo
   }
 }
 
-// Shows a screenshot whole in the page's dialog (null closes it); the focus goes to its Close, and
-// back to its thumbnail once closed.
 function tkViewImage(name: string | null): void {
   const was = state.tk.viewing;
   state.tk.viewing = name;
@@ -160,8 +143,6 @@ function tkViewImage(name: string | null): void {
   }
 }
 
-// The dialog of the screenshot shown whole, with Close (Escape too); null without one, or once the
-// screenshot left the ticket.
 function tkImageDialog(key: string): HTMLElement | null {
   const name = state.tk.viewing;
   const images = tkRow()?.attachments ?? [];
@@ -181,8 +162,7 @@ function tkImageDialog(key: string): HTMLElement | null {
   return dialog;
 }
 
-// Each image goes up at once, in order and without a name: the server tells its type and numbers
-// it. The outcome is a toast; the new images reach the card through the stream.
+// Queue uploads in selection order. The server names each image from its number and type.
 let tkUploads: Promise<void> = Promise.resolve();
 function tkAddImages(key: string, files: File[]): Promise<void> {
   if (files.length === 0) {
@@ -194,9 +174,6 @@ function tkAddImages(key: string, files: File[]): Promise<void> {
   return tkUploads;
 }
 
-// Each file is checked as New ticket's are (addNewImages): at most MAX_IMAGES per ticket (those it
-// has, then those attached here), at most 5 MB, and a PNG, JPEG, WebP or GIF by its first bytes; the
-// server checks every upload again.
 async function tkUpload(key: string, files: File[]): Promise<void> {
   const done: string[] = [];
   const failed: string[] = [];
@@ -225,8 +202,7 @@ async function tkUpload(key: string, files: File[]): Promise<void> {
   renderTicket();
 }
 
-// JPEG, WebP and GIF go on the clipboard as PNG, the image type browsers take there: drawn on a
-// canvas.
+// Convert to PNG so browsers can write the image to the clipboard.
 async function asPng(blob: Blob): Promise<Blob> {
   if (blob.type === 'image/png') {
     return blob;
@@ -235,7 +211,6 @@ async function asPng(blob: Blob): Promise<Blob> {
   const canvas = document.createElement('canvas');
   canvas.width = bitmap.width;
   canvas.height = bitmap.height;
-  // A new canvas always has its 2d context; without one the copy fails as a failed drawing does.
   const context = canvas.getContext('2d');
   if (context === null) {
     throw new Error('the image could not be drawn');
@@ -244,8 +219,7 @@ async function asPng(blob: Blob): Promise<Blob> {
   return new Promise((resolve, reject) => canvas.toBlob((png) => (png ? resolve(png) : reject(new Error('the image could not be drawn'))), 'image/png'));
 }
 
-// Copy image: the image on the clipboard as PNG, so it can be pasted into ChatGPT by hand. The
-// ClipboardItem gets the PNG as a promise, so the copy stays within the click.
+// Pass a promise to ClipboardItem so clipboard.write runs before the click activation expires.
 async function tkCopyImage(key: string, name: string): Promise<void> {
   const say = (text: string): void => {
     state.tk.imageStatus = text;
@@ -273,8 +247,6 @@ async function tkCopyImage(key: string, name: string): Promise<void> {
   }
 }
 
-// The page's paste and drop: only files are taken (a text paste into the editor goes on as
-// usual); New ticket's form has its own.
 function onPagePaste(event: ClipboardEvent): void {
   if (ui.screen !== 'ticket' || state.drawer !== null || event.defaultPrevented || tkData() === null || pastesText(event) || ui.ticket === null) {
     return;
@@ -301,32 +273,22 @@ function onPageDrop(event: DragEvent): void {
   if (drop !== null) {
     event.preventDefault();
     drop.classList.remove('over');
-    // The drop area is drawn on the page of a ticket: ui.ticket is its key.
     if (ui.ticket !== null) {
       void tkAddImages(ui.ticket, eventFiles(event.dataTransfer));
     }
   }
 }
 
-// New ticket's images: pasted anywhere in the form, dropped on it or chosen (Choose files), shown
-// from blob: URLs and named 1.png, 2.png, … in paste order with the extension of their real type;
-// uploaded once the ticket is created (setup.js createWithImages).
 type NewImage = PageState['newImages'][number];
-// The index is one of state.newImages.
 const newImageName = (index: number): string => `${index + 1}.${state.newImages[index]?.ext ?? ''}`;
 let newImagesQueue: Promise<void> = Promise.resolve();
-// The pastes and drops still being read, and what they refused since none was (Create waits for
-// them: Fix 3).
 let newImagesReading = 0;
 let newImagesRefused: string[] = [];
-// The draft the images belong to: one more on each discard (discardNewImages), so a read still under
-// way adds nothing, counts in no later draft's reads and holds up neither its reads nor its Create.
+// Discard resets the queue so old image reads cannot add files or delay the next draft's Create.
 let newImagesDraft = 0;
-// Ends the wait of a Create of the draft for its reads (newImagesSettled) when the draft is discarded.
+// Discard wakes Create even if an image read never finishes.
 let newImagesDropped = (): void => undefined;
 
-// A pasted, dropped or chosen file read for New ticket, in order: refused past the count or the
-// size, or when it is not an image the factory takes; a read that ends after a discard adds nothing.
 function addNewImages(files: File[]): Promise<void> {
   if (newImagesReading === 0) {
     newImagesRefused = [];
@@ -366,9 +328,9 @@ function addNewImages(files: File[]): Promise<void> {
   return newImagesQueue;
 }
 
-// Create waits for the images still being read, so each one pasted before it goes up with this
-// ticket. True when one was refused meanwhile: the form says which, and Create is not sent (a second
-// Create goes on without it); true too, at once and saying nothing, when the draft is discarded.
+// Wait for pending reads before Create snapshots the images.
+// True stops this Create if one of those reads refused an image or the draft was discarded.
+// Show and clear refusals so the next click can proceed. Discard stops silently.
 async function newImagesSettled(): Promise<boolean> {
   if (newImagesReading === 0) {
     return false;
@@ -447,10 +409,8 @@ function onFormDrop(event: DragEvent): void {
   }
 }
 
-// After a create of New ticket: each image in order under the name it showed. A failed upload leaves
-// the ticket created; what failed and why is returned for the form to say.
-// The images Create was pressed with (Fix 4), each with the name it showed then; the form keeps
-// them in place, × off, until they are uploaded or the create is refused.
+// Keep the names shown when Create was clicked so Task references survive later pastes.
+// Keep those images locked against removal through Create and upload.
 interface SentImage {
   image: NewImage;
   name: string;
@@ -470,8 +430,8 @@ function releaseNewImages(): void {
   renderNewImages();
 }
 
-// images: snapshotNewImages's list, taken before the ticket was created; once all went up (or
-// failed), their previews are released and they leave the form (one pasted meanwhile stays).
+// Pass the pre-Create snapshot. A failed upload leaves the ticket created.
+// Release only the snapshot's previews so images added during Create stay in the form.
 async function uploadNewImages(key: string, images: SentImage[]): Promise<{ count: number; failed: string[] }> {
   const failed: string[] = [];
   for (const image of images) {

@@ -1,21 +1,16 @@
-// Runs Git with a fixed argv, no shell, a minimal environment and a bounded output. The only
-// module that starts a `git` process (test/git.test.ts scans src/ for any other).
+// Runs the factory's Git commands without a shell and with a minimal inherited environment.
+// Start Git only here so every call gets the safety settings. test/git.test.ts enforces this.
 import { spawn } from 'node:child_process';
 import type { Hash } from 'node:crypto';
 
-// Put before every caller's arguments, with no way to leave it out: the factory runs Git
-// as the user, outside the sandbox, so neither the repository's hooks (a core.hooksPath such as
-// .husky resolves into files a job wrote) nor an fsmonitor program ever runs from here.
+// Git runs as the user outside the sandbox. Disable hooks and fsmonitor so it cannot run code
+// from the checkout through those settings.
 export const GIT_SAFETY_ARGS: readonly string[] = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
 
-// The one value of each GIT_SAFETY_ARGS key a caller may repeat (live-smoke.ts's wrapper does).
 const SAFE_VALUES: ReadonlyMap<string, string> = new Map([['core.hookspath', '/dev/null'], ['core.fsmonitor', 'false']]);
 
-// The argv of a factory Git call: GIT_SAFETY_ARGS, then the caller's. A caller's own -c or
-// --config-env would come later and win, so one that sets core.hooksPath or core.fsmonitor to
-// anything else throws. Every argument is checked, not only those before the command (an option
-// such as -C <dir> takes a value): a later `-c <name>` (`switch -c`) is refused only when it
-// names one of those keys.
+// Later config flags can override the safety settings, so scan the entire argument list.
+// A subcommand such as switch can use -c for a branch name. Only guard the protected keys.
 function gitArgs(args: string[]): string[] {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -45,7 +40,7 @@ export interface GitResult {
   code: number | null;
   stdout: Buffer;
   stderr: string;
-  // True when stdout reached maxBytes and Git was stopped early.
+  // The stdout limit was reached and Git was signalled.
   truncated: boolean;
 }
 
@@ -60,17 +55,11 @@ function gitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-// After the SIGTERM of a process group (below), SIGKILL follows after this long, for a process of
-// it that ignores SIGTERM.
+// Escalate a group stop to SIGKILL if Git's close event has not arrived.
 export const GIT_KILL_AFTER_MS = 5_000;
 
-// timeoutMs, when given, stops Git with SIGTERM; the result then has code null. env: variables
-// added to the minimal environment (e.g. GIT_INDEX_FILE for a snapshot in a temporary index).
-// input, when given, is Git's whole stdin (e.g. for `check-attr --stdin`); stdin is closed otherwise.
-// signal, when given, stops Git and what it started (the ssh of a fetch) with SIGTERM on its abort: Git
-// runs in a process group of its own, which every stop kills whole (the abort, the timeout, an output
-// past maxBytes), SIGKILL following after GIT_KILL_AFTER_MS; the result, code null, comes once they
-// all exited.
+// With a signal, send stop signals to the process group to reach children such as SSH.
+// Without a signal, timeout and output limits target Git alone. The result follows Git's close.
 export function runGit(
   cwd: string, args: string[], maxBytes = 1024 * 1024, timeoutMs?: number, env: Record<string, string> = {}, input?: string, signal?: AbortSignal,
 ): Promise<GitResult> {
@@ -78,13 +67,13 @@ export function runGit(
     const group = signal !== undefined;
     const child = spawn('git', gitArgs(args), {
       cwd, env: { ...gitEnv(), ...env }, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-      // A process group's timeout is this function's own, so it kills the whole group.
+      // Use our own timer for a group because the spawn timeout stops only Git.
       ...(group ? { detached: true } : { timeout: timeoutMs, killSignal: 'SIGTERM' as const }),
     });
     const signalGroup = (name: NodeJS.Signals): void => {
       try {
         process.kill(-child.pid!, name);
-      } catch { // already gone, or never started (the error event says so)
+      } catch { // Group gone or never started. Spawn errors arrive through the error event.
       }
     };
     let killTimer: NodeJS.Timeout | undefined;
@@ -108,7 +97,7 @@ export function runGit(
       signal?.removeEventListener('abort', onAbort);
     };
     if (input !== undefined) {
-      // Git may exit before it reads it all; its exit code tells, not the broken pipe.
+      // Git can close stdin early. Use its exit status instead of the broken pipe.
       child.stdin!.on('error', () => {});
       child.stdin!.end(input);
     }
@@ -144,7 +133,7 @@ export function runGit(
   });
 }
 
-// Runs Git and feeds its whole stdout into hash, unbounded and never held in memory.
+// Hash stdout as it arrives, with no output cap.
 export function runGitToHash(cwd: string, args: string[], hash: Hash): Promise<{ code: number | null; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn('git', gitArgs(args), { cwd, env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
@@ -162,11 +151,9 @@ export function runGitToHash(cwd: string, args: string[], hash: Hash): Promise<{
   });
 }
 
-// Runs Git and hands its stdout to onRecord one record at a time, the records split at the byte
-// separator (a byte that cannot occur inside a UTF-8 character, such as 0x1e), the last one
-// without it too. Unbounded and never held whole in memory (e.g. the morning digest's log of my
-// commits). timeoutMs and env as for runGit; a timeout gives code null. An onRecord that throws
-// stops Git and rejects with its error.
+// Choose a separator byte that cannot split a UTF-8 character, such as 0x1e.
+// Deliver a final nonempty record even if it has no separator.
+// The run rejects with a callback error. A timeout that kills Git yields a null exit code.
 export function streamGitRecords(
   cwd: string, args: string[], separator: number, onRecord: (record: string) => void, timeoutMs?: number, env: Record<string, string> = {},
 ): Promise<{ code: number | null; stderr: string }> {
@@ -218,13 +205,12 @@ export function streamGitRecords(
   });
 }
 
-// The Git work tree root containing cwd, or undefined (not a repository, bare, or Git failed).
 export async function gitToplevel(cwd: string): Promise<string | undefined> {
   try {
     const result = await runGit(cwd, ['rev-parse', '--show-toplevel']);
     const top = result.stdout.toString('utf8').trim();
     return result.code === 0 && top !== '' ? top : undefined;
-  } catch { // Git failed: undefined, as for no repository
+  } catch { // Git failed. Treat the worktree root as unknown.
     return undefined;
   }
 }

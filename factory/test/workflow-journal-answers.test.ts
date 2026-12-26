@@ -2,8 +2,8 @@
 // beside the direct command it stands for, at the same proved stock stop: Accept at the Fix round
 // limit, Skip and Simplify at the simplification's offer, Retry after a test run that could not be
 // applied (its merge's worktree cannot be removed). The workspace's overlay binds the stop's category for the answer and is absent for the direct
-// command: both take the same stock command edge, with the same effects, on a run never pinned to
-// classic. Then each answer's runner SIGKILLed (test/support/fault.ts's kill mode) between the
+// command: both take the same stock command edge with the same effects.
+// Then each answer's runner is killed with SIGKILL (test/support/fault.ts) between the
 // answer's consumption and its command, and a Retry's at its command's own checkpoint writes: sf
 // serve's restart carries the answer out once, with nothing answered again; a second start adds nothing.
 // A Skip cut so whose budget is spent since, with no request bound for it: the restart publishes the

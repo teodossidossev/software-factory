@@ -252,7 +252,7 @@ test('exit 127 stops the job as command_unavailable; Retry runs the command agai
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
-    // The message offers no Accept, which this engine refuses here.
+    // The stop refuses Accept, so the message omits it.
     assert.deepEqual((await waitFor(served, 'T-1', 'needs_human', 1)).error, {
       code: 'command_unavailable', message: "the command was not found (exit 127).\nThe workspace's test command `exit 127` could not run on iteration 1. Fix it on this machine and run sf retry.",
     });
@@ -278,7 +278,7 @@ test('Retry after tests_unavailable runs the command again (its stock continuati
   const { env, repo, served } = await mergedJob('tests-retry-stock', { command: STUCK, merged: true });
   try {
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
-    // The message offers no Accept, which this engine refuses here.
+    // The stop refuses Accept, so the message omits it.
     const { error } = await waitFor(served, 'T-1', 'needs_human', 1);
     assert.equal(error.code, 'tests_unavailable');
     assert.equal(error.message.split('\n').slice(1).join('\n'), `The workspace's test command \`${STUCK}\` could not run on iteration 1. Fix it on this machine and run sf retry.`);
@@ -492,7 +492,7 @@ test('a workspace without test_command stops with tests_unavailable before the M
     assert.equal((await prompts(env)).length, 1, 'no MR text turn');
     assert.deepEqual((await readdir(jobDir(env))).filter((name) => name.startsWith('tests-')), []);
     assert.equal((await events(env)).some((event) => event.type === 'tests' || event.type === 'tests_started'), false);
-    // For the workflow the required tests check stays unavailable: no result, never met.
+    // The required tests check stays unavailable without a result.
     const { jobs, job } = await stored(env);
     const unavailable = { result: null, disposition: 'unavailable', reason: 'test_command_missing', floorEligible: false };
     assert.deepEqual(await readCommandCheck(jobs, job, 'tests', await commitTree(env, 1), undefined, 'bypass'), unavailable);

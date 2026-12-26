@@ -477,15 +477,6 @@ const sha = (value: unknown[]): string => createHash('sha256').update(JSON.strin
 const revisionOf = (text: string): string => parseFrontMatter(text)!.get('jira_revision')!;
 const isConflict = (error: unknown): boolean => error instanceof FactoryError && error.code === 'jira_plan_conflict' && error.message === JIRA_PLAN_CONFLICT;
 
-// The engine state file of a workspace on the workflow engine, under the test's JobStore root.
-async function onWorkflowEngine(workspace: string): Promise<void> {
-  await mkdir(join(temp, 'state', 'workspace-engines'), { recursive: true });
-  await writeFile(join(temp, 'state', 'workspace-engines', `${workspace}.json`), JSON.stringify({
-    schema_version: 1, workspace, mode: 'workflow', revision: 1,
-    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
-  }));
-}
-
 test('a Jira plan: the LF front matter in its order, the title JSON-quoted with every escape and read back as it is, the key without a title', () => {
   const text = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 4, '  A "quoted" \\back #tag line\tx\u0007 C#   '));
   const title = 'A ”quoted” ＼back ＃tag line x  C#';
@@ -547,55 +538,49 @@ test('a Jira plan: the snapshot block after a blank line, each delimiter escaped
   assert.equal(readJiraPlan(big.replace(splitAdvice(21), 'My own words.'), KEY)!.sha256, parseFrontMatter(big)!.get('jira_snapshot_sha256'));
 });
 
-test('the Jira guard: Save, write_task and the plan revision refuse an added, missing, repeated or altered managed field on both engines, before carriedEstimate; local notes, other front matter and attachments stay editable; Create never replaces a file', async () => {
-  for (const engine of ['classic', 'workflow'] as const) {
-    const workspace = await newWorkspace(`jira-guard-${engine}`);
-    if (engine === 'workflow') {
-      await onWorkflowEngine(workspace.name);
-    }
-    const text = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 4));
-    assert.equal((await writeTask(workspace, KEY, text, jobs, { createOnly: true, refreshJira: true })).status, 'created');
-    await assert.rejects(writeTask(workspace, KEY, text, jobs, { createOnly: true, refreshJira: true }), (error: unknown) => error instanceof FactoryError && error.code === 'ticket_exists');
-    const path = join(workspace.workCheckout, '.software-factory', `${KEY}.md`);
-    const edits = [
-      text.replace('title: "Export the report"', 'title: "Mine"'), text.replace('points: 5\n', ''), text.replace('points: 5\n', 'points: 8\n'),
-      text.replace('points: 5\n', 'points: 5\npoints: 5\n'), text.replace(`# Jira estimate ${KEY}: 4\n`, ''), text.replace(`# Jira estimate ${KEY}: 4\n`, `# Jira estimate ${KEY}: 4\n# Jira estimate ${KEY}: 4\n`),
-      text.replace('Imported.', 'Imported!'), text.replace(`${SNAPSHOT_CLOSE}\n`, ''), text.replace(`${SNAPSHOT_CLOSE}\n`, `${SNAPSHOT_CLOSE}\n${SNAPSHOT_CLOSE}\n`),
-      text.replace(/jira_revision: .*\n/, ''), text.replace(/jira_snapshot_sha256: .*\n/, 'jira_snapshot_sha256: 0000\n'), text.replace('base: main\n', `base: main\njira_source: ${SOURCE}\n`),
-      text.replace(`${SNAPSHOT_OPEN}\n`, ''), text.replace(/\n$/, '\r\n'),
-    ];
-    for (const edit of edits) {
-      assert.notEqual(edit, text);
-      await assert.rejects(writeTask(workspace, KEY, edit, jobs), isConflict, `${engine}: ${edit}`);
-    }
-    // The plan revision's write: the saved front matter kept, a changed snapshot refused.
-    await assert.rejects(writeTask(workspace, KEY, text.replace('Imported.', 'Revised.'), jobs, { preserveFrontMatter: true }), isConflict);
-    assert.equal(await readFile(path, 'utf8'), text);
-    // A snapshot altered outside the writer, its metadata intact: every write is refused, the earlier intact text too, until the file is restored.
-    for (const corrupt of [text.replace('Imported.', 'Altered by hand.'), text.replace('points: 5\n', 'points: 8\n'), text.replace(`${SNAPSHOT_CLOSE}\n`, '')]) {
-      await writeFile(path, corrupt);
-      await assert.rejects(writeTask(workspace, KEY, text, jobs), isConflict, `${engine}: ${corrupt}`);
-      await assert.rejects(writeTask(workspace, KEY, text, jobs, { preserveFrontMatter: true }), isConflict, `${engine}: ${corrupt}`);
-      assert.equal(await readFile(path, 'utf8'), corrupt);
-    }
-    await writeFile(path, text);
-    // Local edits: another front matter key and a note after the block; the revision may edit the note.
-    const local = `${text.replace('base: main\n', 'base: main\nscope: [src/a.ts]\n')}\n## Notes\n\nMy note.\n`;
-    assert.equal((await writeTask(workspace, KEY, local, jobs)).status, 'replaced');
-    const revised = local.replace('My note.', 'My revised note.');
-    assert.equal((await writeTaskWithText(workspace, KEY, revised.replace(/^---[\s\S]*?\n---\n/, '---\nticket: ABC-1\ntitle: x\nbase: y\n---\n'), jobs, { preserveFrontMatter: true })).text, revised);
-    // A planner Task cannot gain managed data.
-    const planner = '---\nticket: P-1\ntitle: Plan\nbase: main\n---\n\nThe plan.\n';
-    await writeTask(workspace, 'P-1', planner, jobs);
-    for (const added of [planner.replace('base: main\n', `base: main\njira_source: ${SOURCE}\n`), planner.replace('base: main\n', 'base: main\njira_revision: x\n'), `${planner}${SNAPSHOT_OPEN}\n`]) {
-      await assert.rejects(writeTask(workspace, 'P-1', added, jobs), isConflict, added);
-    }
+test('the Jira guard: Save, write_task and the plan revision refuse an added, missing, repeated or altered managed field, before carriedEstimate; local notes, other front matter and attachments stay editable; Create never replaces a file', async () => {
+  const workspace = await newWorkspace('jira-guard');
+  const text = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 4));
+  assert.equal((await writeTask(workspace, KEY, text, jobs, { createOnly: true, refreshJira: true })).status, 'created');
+  await assert.rejects(writeTask(workspace, KEY, text, jobs, { createOnly: true, refreshJira: true }), (error: unknown) => error instanceof FactoryError && error.code === 'ticket_exists');
+  const path = join(workspace.workCheckout, '.software-factory', `${KEY}.md`);
+  const edits = [
+    text.replace('title: "Export the report"', 'title: "Mine"'), text.replace('points: 5\n', ''), text.replace('points: 5\n', 'points: 8\n'),
+    text.replace('points: 5\n', 'points: 5\npoints: 5\n'), text.replace(`# Jira estimate ${KEY}: 4\n`, ''), text.replace(`# Jira estimate ${KEY}: 4\n`, `# Jira estimate ${KEY}: 4\n# Jira estimate ${KEY}: 4\n`),
+    text.replace('Imported.', 'Imported!'), text.replace(`${SNAPSHOT_CLOSE}\n`, ''), text.replace(`${SNAPSHOT_CLOSE}\n`, `${SNAPSHOT_CLOSE}\n${SNAPSHOT_CLOSE}\n`),
+    text.replace(/jira_revision: .*\n/, ''), text.replace(/jira_snapshot_sha256: .*\n/, 'jira_snapshot_sha256: 0000\n'), text.replace('base: main\n', `base: main\njira_source: ${SOURCE}\n`),
+    text.replace(`${SNAPSHOT_OPEN}\n`, ''), text.replace(/\n$/, '\r\n'),
+  ];
+  for (const edit of edits) {
+    assert.notEqual(edit, text);
+    await assert.rejects(writeTask(workspace, KEY, edit, jobs), isConflict, edit);
+  }
+  // The plan revision's write: the saved front matter kept, a changed snapshot refused.
+  await assert.rejects(writeTask(workspace, KEY, text.replace('Imported.', 'Revised.'), jobs, { preserveFrontMatter: true }), isConflict);
+  assert.equal(await readFile(path, 'utf8'), text);
+  // A snapshot altered outside the writer, its metadata intact: every write is refused, the earlier intact text too, until the file is restored.
+  for (const corrupt of [text.replace('Imported.', 'Altered by hand.'), text.replace('points: 5\n', 'points: 8\n'), text.replace(`${SNAPSHOT_CLOSE}\n`, '')]) {
+    await writeFile(path, corrupt);
+    await assert.rejects(writeTask(workspace, KEY, text, jobs), isConflict, corrupt);
+    await assert.rejects(writeTask(workspace, KEY, text, jobs, { preserveFrontMatter: true }), isConflict, corrupt);
+    assert.equal(await readFile(path, 'utf8'), corrupt);
+  }
+  await writeFile(path, text);
+  // Local edits: another front matter key and a note after the block; the revision may edit the note.
+  const local = `${text.replace('base: main\n', 'base: main\nscope: [src/a.ts]\n')}\n## Notes\n\nMy note.\n`;
+  assert.equal((await writeTask(workspace, KEY, local, jobs)).status, 'replaced');
+  const revised = local.replace('My note.', 'My revised note.');
+  assert.equal((await writeTaskWithText(workspace, KEY, revised.replace(/^---[\s\S]*?\n---\n/, '---\nticket: ABC-1\ntitle: x\nbase: y\n---\n'), jobs, { preserveFrontMatter: true })).text, revised);
+  // A planner Task cannot gain managed data.
+  const planner = '---\nticket: P-1\ntitle: Plan\nbase: main\n---\n\nThe plan.\n';
+  await writeTask(workspace, 'P-1', planner, jobs);
+  for (const added of [planner.replace('base: main\n', `base: main\njira_source: ${SOURCE}\n`), planner.replace('base: main\n', 'base: main\njira_revision: x\n'), `${planner}${SNAPSHOT_OPEN}\n`]) {
+    await assert.rejects(writeTask(workspace, 'P-1', added, jobs), isConflict, added);
   }
 });
 
 test('points approval on a Jira plan: local points over an estimate above 13 are written and stay outside the hash; a points line over the estimate\'s own is refused', async () => {
   const workspace = await newWorkspace('jira-points-approval');
-  await onWorkflowEngine(workspace.name);
   const big = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 21));
   await writeTask(workspace, KEY, big, jobs, { createOnly: true, refreshJira: true });
   const approved = withPointsLine(big, 13);

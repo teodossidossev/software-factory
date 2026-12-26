@@ -1,13 +1,6 @@
-// The user's settlement of an escalation (a Fix whose Report asks the user about its findings) on the
-// frozen workflow: what it stands on and where it goes once every question is accepted. The settlement
-// itself is src/execution/workflow-dispute-settlement.ts's. No review of the iteration has run at this
-// stop, so there is no round to prove or to judge again: the proof is the turn's own result, and the
-// iteration goes to its review round as it would have after a turn that asked nothing, on the settled
-// ledger alone (roundUnsettled).
-//
-// Beside it, what else goes on from a stop without a stored round: the proof of the user's Fix at a
-// limit (limitUnproved), and the iteration's review round, or the own step that failed before it, once
-// more with the ledger as it is (againDecision), for Retry review (workflow-command.ts) and for a rerun_review answer (enterAgain, startAgain).
+// Routes escalation settlements and review reruns on the frozen workflow.
+// An escalation has no captured review round for its iteration. Its proof is the Implementer
+// turn's bound result. If the settlement enters review, the round starts on the settled ledger.
 import { existsSync } from 'node:fs';
 import { FactoryError } from '../errors.js';
 import type { Job, JobStore } from '../jobs.js';
@@ -27,9 +20,7 @@ import { applyContinuation, attemptProved } from './workflow-continuations.js';
 import { contextOf, implementerStep, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { disputeRoutes } from './workflow-dispute-settlement.js';
 
-// Why a settlement at an escalation has no proof; undefined when it has: the cursor at a completed
-// Implementer turn that ended needs_human, no other decision waiting to be applied, and the turn's bound
-// result read back with its recorded bytes.
+// Undefined means the stop's proof checks passed.
 export async function escalationUnproved(jobDir: string, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): Promise<string | undefined> {
   const { attempt, stepId } = checkpoint.position;
   const result = checkpoint.results[stepId];
@@ -42,18 +33,15 @@ export async function escalationUnproved(jobDir: string, workflow: EffectiveWork
   return (await attemptProved(jobDir, checkpoint)) ? undefined : 'the result of the turn that asked the questions changed or is missing';
 }
 
-// The decision that takes the iteration to its review round: where the workflow goes from the turn when
-// it passes with no findings, on the checkpoint's own context. Undefined when that is anywhere else.
+// Match the route of a passing turn with no findings, even when the actual turn escalated.
 export function roundDecision({ snapshot, checkpoint }: { snapshot: Pick<VerifiedSnapshot, 'payload'>; checkpoint: WorkflowCheckpointV1 }): WorkflowDecision | undefined {
   const source = positionOf(checkpoint);
   const decision = evaluateSequential(snapshot.payload.workflow, source, { stepId: source.stepId, attempt: source.attempt!, status: 'pass', findings: [] }, contextOf(checkpoint, Date.now(), budgetOf(snapshot)));
   return startsRound(decision) ? decision : undefined;
 }
 
-// Why the user's Fix at a limit (the stop card's ticks) has no proof; undefined when it has: the cursor
-// at the review round that stopped (one the gate budget held before any reviewer ran has no results), no
-// other decision waiting to be applied, and the round's bound results read back with their recorded
-// bytes. No review is reused, so no verdict is proved.
+// A budget hold before any reviewer ran can have no bound results to verify.
+// Undefined means the available proof checks passed.
 export async function limitUnproved(jobDir: string, checkpoint: WorkflowCheckpointV1): Promise<string | undefined> {
   const { attempt, stepId } = checkpoint.position;
   if (attempt === null || stepId !== REVIEW_ROUND_GROUP) {
@@ -65,10 +53,8 @@ export async function limitUnproved(jobDir: string, checkpoint: WorkflowCheckpoi
   return (await attemptProved(jobDir, checkpoint)) ? undefined : 'a result of the review round changed or is missing';
 }
 
-// The own step whose findings led to the Fix the cursor stands at, before that Fix's turn began: by its own
-// decision, or by one that entered the Fix again (again: true), a Retry review's or a message's that a cut
-// kept from sending it; then no Fix may have ended since the step ran, or the findings were sent long ago.
-// Undefined anywhere else.
+// On re-entry to Fix, ignore the own step's findings if a completed Fix began at or after
+// that own step attempt. Otherwise the findings may still need sending.
 export function ownStepFixOf(workflow: EffectiveWorkflow, { position, decisions, results, attempts }: WorkflowCheckpointV1): { stepId: string; again: boolean } | undefined {
   const decision = decisions.last?.decision;
   if (decision === undefined || !('to' in decision) || decision.to !== position.stepId || stepHandler(workflow, position.stepId) !== 'fix') {
@@ -85,12 +71,8 @@ export function ownStepFixOf(workflow: EffectiveWorkflow, { position, decisions,
   return unsent ? { stepId: stepId!, again } : undefined;
 }
 
-// The decision that runs the iteration's review round once more, in a new attempt and charging no edge:
-// from the round that stopped that step again by the entry rule, from an escalation the round its turn
-// leads to (roundDecision). From a workspace's own step (OWN_STEP_HANDLER) that failed, that step
-// itself, which the round follows; from the Fix that its findings led to and that could not start, that
-// Fix (OwnStep.start sends it), or its change comments would never reach the Implementer. Undefined where
-// the frozen workflow does not enter the round now, and on one without the stock review routes (disputeRoutes).
+// Retry a failed workspace step or the Fix that still needs to send its findings.
+// Going straight to review could skip those findings.
 export function againDecision(site: { snapshot: Pick<VerifiedSnapshot, 'payload'>; checkpoint: WorkflowCheckpointV1 }): WorkflowDecision | undefined {
   const { payload } = site.snapshot;
   const source = positionOf(site.checkpoint);
@@ -107,8 +89,7 @@ export function againDecision(site: { snapshot: Pick<VerifiedSnapshot, 'payload'
   return startsRound(entered) ? { source, findings: [], iterationDelta: 0, kind: 'retry', to: REVIEW_ROUND_GROUP, rule: { kind: 'entry' } } : undefined;
 }
 
-// Whether an answer's continuation is such a new round (againDecision's), and not the decision of a
-// review edge the workflow declares, a stop of that edge included.
+// A rerun through a declared command edge takes the ordinary publication path.
 export function runsAgain(record: ContinuationRecord | undefined, { transitions }: EffectiveWorkflow): boolean {
   if (record?.action !== 'rerun_review' || record.route !== 'workflow' || (record.decision.kind !== 'retry' && !startsRound(record.decision))) {
     return false;
@@ -117,9 +98,8 @@ export function runsAgain(record: ContinuationRecord | undefined, { transitions 
   return rule.kind !== 'edge' || !isCommandEdge(transitions![rule.edgeIndex]!);
 }
 
-// An answer's new round entered, in the answer's journal: the decision applied and the round's attempts
-// begun, both stored verdicts removed (a result binds only to an attempt begun before it, so both
-// reviewers judge again), and the job published as awaiting review. startAgain starts it.
+// Clear both stored verdicts in the answer's journal before publishing awaiting_review
+// so the rerun can only use fresh verdicts.
 export async function enterAgain(ports: WorkflowPorts, job: Job, key: string): Promise<void> {
   if (job.worktree === null || !existsSync(job.worktree)) {
     throw new FactoryError('worktree_missing', `The worktree of ${job.workspace}/${job.ticket} is missing; sf reset the ticket and start again.`);
@@ -127,15 +107,12 @@ export async function enterAgain(ports: WorkflowPorts, job: Job, key: string): P
   await applyContinuation(ports, job, key);
   await journaledReset(ports.store.jobs, job, 'review');
   await journaledReset(ports.store.jobs, job, 'gate');
-  // from: needs_human (the answered stop)
   await ports.store.transition({ ...job, workflow_decision: key }, 'awaiting_review', 'go_on');
 }
 
-// The round an answer entered, started outside its journal: a stop the round comes to at once (the gate
-// budget, before any reviewer ran) is the round's own. Only when this carry-out changed the state
-// (before: the job as it found it), so a repeated answer never starts a running round again. start:
-// absent in the runner's recovery, whose own resume starts the round. A failure is logged, as a
-// settlement's round's is (resumeSettledRound): the runner's pickup starts the round again.
+// Start outside the answer's journal so an immediate stop belongs to the round.
+// Only the carry-out that changed the state can start it here. Recovery can omit start and
+// let the runner resume the round.
 export async function startAgain(ports: WorkflowPorts, start: ((job: Job) => Promise<unknown>) | undefined, before: Job, key: string): Promise<void> {
   const job = await ports.store.job(before.workspace, before.ticket);
   if (before.state === 'needs_human' && job.state === 'awaiting_review' && job.workflow_decision === key) {
@@ -143,13 +120,10 @@ export async function startAgain(ports: WorkflowPorts, start: ((job: Job) => Pro
   }
 }
 
-// Whether a settlement's decision starts the iteration's review round (roundDecision's): no stored
-// round stands behind it. A dispute's settlement leaves that round, so its decision never does.
 export const startsRound = (decision: WorkflowDecision): boolean => decision.kind === 'advance' && decision.to === REVIEW_ROUND_GROUP;
 
-// Why the round of a published settlement (record, its attempt begun) cannot start: the ledger is no
-// longer the settled one (keptLedger, which writes a lost one again). Undefined when it can, and once
-// the round was captured since its attempt began: from then on its own outcome changes the ledger.
+// A new round needs its settlement ledger until a round is captured at or after its attempt starts.
+// After capture the round may change the ledger itself. keptLedger can restore a lost write.
 export async function roundUnsettled(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, record: Extract<ContinuationRecord, { route: 'workflow' }>): Promise<{ reason: string } | undefined> {
   const began = checkpoint.attempts[record.destination_attempt!]!.startedAt;
   const captured = await latestRound(jobs, job);

@@ -1,7 +1,6 @@
-// The mount-point placeholders Claude Code's sandbox (bubblewrap) leaves in the work checkout:
-// zero-byte files with mode exactly 0444 for masked paths that did not exist, in the root (names
-// starting with ".") and in .claude/ (any name), plus the empty .claude/.cc-writes directory.
-// This module knows only the file system; callers decide when to clean and what to log.
+// Clean up Claude Code sandbox mount points. Placeholder files are empty with mode 0444.
+// They can be root dotfiles or direct entries in .claude/.
+// The sandbox creates these files for masked paths that were absent.
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -14,8 +13,6 @@ function missing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-// A relative path at which the sandbox creates placeholders: ".<name>" in the root or
-// ".claude/<name>".
 function placeholderName(path: string): boolean {
   const parts = path.split('/');
   if (parts.length === 1) {
@@ -36,7 +33,7 @@ async function placeholderFile(absolute: string): Promise<boolean> {
   }
 }
 
-// True when path (relative to cwd, "/"-separated) currently is a sandbox placeholder.
+// Use a slash-separated path relative to cwd.
 export async function isPlaceholder(cwd: string, path: string): Promise<boolean> {
   return placeholderName(path) && placeholderFile(join(cwd, path));
 }
@@ -64,7 +61,6 @@ async function remove(absolute: string, removeIt: (path: string) => Promise<void
   }
 }
 
-// Removes an empty, real directory; false when it is absent, not a directory, or not empty.
 async function removeEmptyDir(absolute: string): Promise<boolean> {
   try {
     const stats = await lstat(absolute);
@@ -80,8 +76,7 @@ async function removeEmptyDir(absolute: string): Promise<boolean> {
   return remove(absolute, rmdir);
 }
 
-// Removes every placeholder in the root of cwd and in cwd/.claude/, then .claude/.cc-writes and
-// .claude when they are empty. Returns the relative paths removed, sorted.
+// Remove .claude/.cc-writes first so an empty .claude/ can also be removed.
 export async function removeSandboxPlaceholders(cwd: string): Promise<string[]> {
   const removed: string[] = [];
   const candidates = [
@@ -101,7 +96,7 @@ export async function removeSandboxPlaceholders(cwd: string): Promise<string[]> 
   return removed.sort();
 }
 
-// The entries of .claude/ when it is a real directory (a symbolic link is not followed).
+// Check .claude/ itself before listing it so cleanup skips a symlink.
 async function claudeNames(cwd: string): Promise<string[]> {
   try {
     if (!(await lstat(join(cwd, CLAUDE_DIR))).isDirectory()) {

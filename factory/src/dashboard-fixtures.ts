@@ -1,25 +1,7 @@
-// The dashboard capture's fixture replies (src/dashboard-screenshots.ts): every read the page makes
-// on the pages a capture takes, answered with synthetic data of fixed dates, typed by the page's own
-// payload types (web/types.d.ts, which test/web-types/check.ts holds to the server's). One
-// workspace, "fixture", with a ready job (one iteration, a Stream message, one modified text file,
-// an MR draft, its last review's two comments), a working one, a pushed and merged one, one stopped
-// at the Codex check's round limit (its stop card's three findings of both reviewers), three in MR
-// preparation (one running the end-to-end tests with Cypress progress, one running the tests, one
-// writing the MR text), four handed over with their managed preview ready (seen here and from
-// another device), starting and unavailable, and a planned ticket; the factory's own workspace
-// (auto_land on) with a ready job the factory lands (its rail at the rebase) and an archived, landed
-// earlier run of it (its rail through the updated install); the installed classic
-// workflow's projection; two Goals weeks with points and timings (one Task of them the factory's own
-// workspace's), the Stats of the same costs and
-// runs, and one record on each other data page. No file of the factory's state is read: the data is
-// all here, but the jobs' Streams (src/dashboard-fixture-streams.ts) and the workflow's
-// (src/dashboard-fixture-workflow.ts), from the package's own classic template.
-// Also the pages a capture takes, each with what it shows of this data once it is drawn (PAGES),
-// and which pages a change of a dashboard file shows (WEB_PAGES, SHARED).
-// A capture compiles this module from the reviewed worktree and runs it in a sandbox of its own
-// (src/dashboard-capture-host.ts): the data side of the capture is the change's; only
-// runFixtureWorker (src/dashboard-capture.ts) imports it there, and reads its exports as they are
-// here: WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
+// Read-only dashboard capture data and page readiness checks. Capture builds this module
+// from the reviewed worktree and runs it in its own sandbox, without live factory state.
+// The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
+// The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
 import { at, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowView } from './dashboard-fixture-workflow.js';
@@ -27,13 +9,11 @@ import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js
 import { MAX_HEADER_CHARS } from './rules.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
-// The fixture's workspace.
 export const FIXTURE_WORKSPACE = 'fixture';
 const WS = FIXTURE_WORKSPACE;
 
-// What a page shows once it is drawn: an element of selector that is visible and has content (text,
-// a value or graphics), at least min of them, one holding text when given; value: an input whose
-// value is not empty.
+// Count visible matches with text or graphics. With value, require a nonempty input instead.
+// min defaults to one. If text is given, every counted match must contain it.
 export interface Readiness {
   selector: string;
   text?: string;
@@ -41,98 +21,63 @@ export interface Readiness {
   value?: true;
 }
 
-// A page's readiness: one check, or a list of them when versions of the page draw the same data
-// differently; the page is drawn once any of them holds.
+// A page is ready when any one of its checks passes.
 export type PageReadiness = Readiness | readonly Readiness[];
 
-// Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
-// shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's step that reads
-// a plan, Implement's effort and who checks a plan with the link to that step, each with its controls, that effort for all workspaces
-// with the ones it reaches, when the Codex gate runs in full, a message after the merge with its last results, the workspace's file with Implement beside it, that effort in the columns of all three, both Goals weeks (on a
-// Goals page with tiles, this week's landings tile beside last week's; on the older one with
-// one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
-// worklog's list read after the digest), the Stats tiles,
-// Settings with the workspace's row and its Edit, its Skills with the steps that use two of them, the worklog's day, what Plan security took on the planned ticket's plan, New ticket's plan
-// checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
-// last review's comments and its design rationales, its MR title and added line, the stopped job's stop card, the e2e job's
-// strip with its whole Cypress note, and the landing rails of the factory's own job and of its
-// archived run, there with the message that went out.
 const J = `#${WS}/SF-1`;
 const S5 = `#${WS}/SF-5`;
 const S6 = `#${WS}/SF-6`;
-// The e2e run of the preparing job whose page is S6: its Cypress progress on the board and on its strip.
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
 const L = `#${FACTORY_WORKSPACE}/SF-6`;
 const ARCHIVED_PAGE = `#archive/${FACTORY_WORKSPACE}/SF-6/${encodeURIComponent('2026-12-09T09:00:00.000Z')}/mr`;
-// The fixture's one commit: the ready job's prepared commit (the one its push buttons approve), merge commit and base.
+// Use the same prepared commit in the ready job's push action and its screenshot check.
 const BASE = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+// Capture uses this order, independent of the order of changed files.
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
-  // The board drawn with the preparing job's progress line (the cards are drawn together).
   ['#board', { selector: `#cols .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
   ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
   ['#workflow/plan:task_check', { selector: '.wf-inspector:has([data-wfact="plan_security"]) .fm:has([data-wf^="fm:planning.task_check.executor="]) [data-wf="fm:planning.task_check.executor:back"]' }],
   ['#workflow/_shared:implement', { selector: '.wf-inspector [data-wf="row:steps.implement.effort"] > p:last-child', text: 'Changes 1 of 2 workspaces' }],
-  // The Codex gate's rows with the workspace's list of paths, up to its last one.
   ['#workflow/codex_gate', { selector: '.wf-inspector .wf-dl dd', text: '**/*.proto · set for this workspace' }],
-  // A message's last results, under its text and its sample, beside the rail with the rows of both messages.
   ['#workflow/tell_team', { selector: '#workflow:has([data-wfrow="tell_boss"]):has([data-wfrow="tell_team"]) .wf-inspector:has(.wl-text ~ .wl-text) p:has(> a[href^="#archive/"])', text: 'sent', min: 2 }],
-  // The file's text up to its last line, once the step at the cursor stands beside it: Implement, the first the file names.
   ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '50' }],
   ['#workflow?view=compare', { selector: `.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:${WS}:"]) [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'max' }],
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
-  // The Worklog's Approve in Waits on you; a page from before it, its Brief's first section.
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
   ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
-  // The workspace's row with its Edit.
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/skills', { selector: '#set-skills .sk-use', text: WS, min: 2 }],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#tk-check p.muted', text: 'Opus 5.5 · $0.31 · 2 min' }],
   ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],
-  // The Stream drawn with the last review's two comments above it (one list per kind), and the Design
-  // review's two rationales in Review results, which the screenshots still to confirm open (the text
-  // a check asks for is every counted element's: each rationale names the file).
+  // Wait for both comment groups and the design rationales in the opened Review results.
+  // Pending screenshot confirmation opens Review results automatically.
   [J, { selector: '#scrStream:has(#stream li.e):has(#last-review .findings ~ .findings) #review-results[open] [data-step="design_review"] .problem li.finding', text: 'src/greeting.ts', min: 2 }],
-  // The stopped job's stop card with its three findings, the one both reviewers raised among them.
   [S5, { selector: '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', text: 'Claude and Codex' }],
-  // The preparing job's strip: the running Tests step with the e2e run's whole note.
   [S6, { selector: '#jhead .strip .step.current', text: E2E_NOTE }],
-  // The ready job's Merge request screen: the commit its push approves beside it in the actions' card (the
-  // prepared commit's first 12 hex digits); an older screen, which shows none, with its title filled.
+  // Either the approved commit label or the filled title satisfies this check.
   [`${J}/mr`, [{ selector: '#mrActions .approved-commit', text: BASE.slice(0, 12) }, { selector: '#mrTitle', value: true }]],
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
   [`#${WS}/SF-9`, { selector: '#stopblock', text: 'Agent sign-in required' }],
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
-  // The factory's landing of its own job: the rail at the rebase; the archived earlier run's rail
-  // through the updated install, and its message with the closed fold of its text.
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
   [ARCHIVED_PAGE, { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' }],
-  // The managed preview's card on the Merge request screen of four handed-over jobs: ready on this
-  // machine (its link), ready seen from another device, starting and unavailable.
   [`#${WS}/SF-11/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],
   [`#${WS}/SF-12/mr`, { selector: '[data-preview="ready"] .hint', text: 'Available on the factory machine' }],
   [`#${WS}/SF-13/mr`, { selector: '[data-preview="starting"] .hint', text: 'Starting preview…' }],
   [`#${WS}/SF-14/mr`, { selector: '[data-preview="unavailable"] .hint', text: 'The preview port is already in use.' }],
 ]);
-// The job pages of the stops of a workflow job's agents (the login hold, the sandbox refusal, a pinned
-// skill's) and of a failed workflow hook.
 const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`, `#${WS}/SF-15`, `#${WS}/SF-16`];
-// The Merge request screens of the four previews.
 const PREVIEW_PAGES = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#${WS}/${ticket}/mr`);
-// The job page of a workflow job stopped at a pinned skill that is missing or corrupt.
 const SKILL_HOLD_PAGE = `#${WS}/SF-15`;
 
-// The pages a file of factory/web/ shows, by its name; any other file there, and every file of
-// factory/static/, shows the shared ones (SHARED: the three Merge request screens among them, the
-// landing job's and the archived run's too, so a change of the shared styles shows each). Each a page
-// of PAGES.
+// Use SHARED for unmapped web files and every static file. All hashes must be in PAGES.
 export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/changes`, `${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
-// The Merge request screens: the ready job's, the landing job's and the archived run's.
 const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
@@ -147,11 +92,9 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
   'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
-  // The commit a push approves: beside the ready job's pushes on its Merge request screen, and in its confirmation.
   'push-approval.ts': [J, `${J}/mr`],
 };
 
-// The themes each page is drawn in, light first, and how long one page in one theme may take.
 export const THEMES = ['light', 'dark'] as const;
 export type Theme = (typeof THEMES)[number];
 export const PAGE_TIMEOUT_MS = 10_000;
@@ -160,7 +103,6 @@ const MR_TITLE = 'feat(SF-1): Greet the whole world';
 const MR_BODY = '## Summary\n\nThe greeting names the whole world.\n\n## Testing\n\n### Checks\n\n- Workspace tests passed.';
 const TASK_TEXT = '---\nticket: SF-4\ntitle: Fixture planned ticket\nbase: main\n---\n\n# SF-4\n\nFixture task body: the planned ticket the capture opens.\n';
 
-// A job of the board, from its ticket, state and the few fields that differ.
 function jobRow(ticket: string, title: string, state: JobState, extra: Partial<JobRow> = {}): JobRow {
   return {
     workspace: WS, ticket, title, branch: `${ticket}-fixture`, base: 'main', continues: null, state, iteration: 1, updated_at: at('11:00'), created_at: at('09:00'),
@@ -183,7 +125,6 @@ const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
   updated_at: at('16:00', '2026-12-09'), created_at: at('10:00', '2026-12-09'),
   mr: { host: 'github', number: 42, url: 'https://example.invalid/fixture/pull/42', state: 'merged', merge_commit: BASE, merged_at: at('16:00', '2026-12-09') },
 });
-// A job stopped at the Codex check's round limit, its stop card offering findings of both reviewers.
 const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'needs_human', {
   iteration: 3, claude_review: true, review: null, error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_kind: 'decision', stop_group: 'gate',
   actions: [
@@ -192,24 +133,18 @@ const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'ne
   ],
   availability: { accept: '', goon: '', say: '', settle: '', abort: '' },
 });
-// Jobs in MR preparation: one runs the end-to-end tests (the Factory, with Cypress progress), one
-// runs the tests (the Factory), one writes the MR text (the MR writer).
 const preparing = (ticket: string, title: string, now: { who: string; what: string }, extra: Partial<JobRow> = {}): JobRow => jobRow(ticket, title, 'preparing_mr', {
   review: 'clean', now: { ...now, ts: at('10:37') }, preparation_label: `${now.what.charAt(0).toUpperCase()}${now.what.slice(1)}`, ...extra,
 });
 const E2E_RUNNING = preparing('SF-6', 'Count the Cypress specs on the board', { who: 'Factory', what: 'running the end-to-end tests' }, { cypress_progress: E2E_BOARD });
-// The factory's own workspace's ready job, which the factory lands by itself (auto_land): its
-// landing claimed, the rebase onto main stopped at conflicts the agent resolves.
 const LANDING = jobRow('SF-6', 'The factory lands its own ready jobs', 'ready_for_human_review', {
   workspace: FACTORY_WORKSPACE, branch: 'SF-6-the-factory-lands-its-own-ready-jobs', prepared_commit: BASE, claude_review: true, landing: 'pending',
   availability: { abort: '', say: '' }, actions: [{ action: 'abort', label: 'Abort…', primary: false, danger: true }],
 });
-// The e2e job's strip: the reviews clean, the tests passed, the e2e run with its whole Cypress note.
 const E2E_FACTS: NonNullable<JobDetail['steps_facts']> = {
   gate_level: 'full', enabled: { claude_review: false, codex_gate: true, tests: true, e2e: true, mr_text: true }, active: ['e2e'], checks: { tests: 'passed', e2e: 'running' },
   mr_prompt: false, landing: { ownership: 'free', outcome: null }, cypress_progress: E2E_NOTE,
 };
-// The two stops of a workflow job's agents: its login hold, and its sandbox refusal's decision request.
 const SIGN_IN = 'Sign in to the agent on this machine, then tell it to go on.';
 const SANDBOX_REQUEST = 'The workflow agent sandbox could not start. Waiting for a decision: sf decision list fixture SF-10';
 const LOGIN_HOLD = jobRow('SF-9', 'Count the greetings', 'needs_human', {
@@ -220,19 +155,16 @@ const SANDBOX_HOLD = jobRow('SF-10', 'Translate the greeting', 'needs_human', {
   review: null, error: { code: 'decision_requested', message: SANDBOX_REQUEST }, stop_code: 'decision_requested', stop_kind: 'decision',
   actions: [{ action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { abort: '' },
 });
-// A workflow job whose pinned skill is missing or corrupt: an error that offers Restart and Abort alone.
 const SKILL_MISSING = 'A skill pinned to this job is missing or corrupt. Restart with the current selection, or abort.';
 const SKILL_HOLD = jobRow('SF-15', 'Pin the greeting skills', 'needs_human', {
   review: null, error: { code: 'skill_unavailable', message: SKILL_MISSING }, stop_code: 'skill_unavailable', stop_kind: 'error',
   actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { restart: '', abort: '' },
 });
-// A workflow job a failed hook stopped: Restart or Abort.
 const HOOK_HOLD = jobRow('SF-16', 'Check the greeting', 'needs_human', {
   review: null, error: { code: 'hook_failed', message: 'A workflow hook failed.' }, stop_code: 'hook_failed', stop_kind: 'error',
   actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { restart: '', abort: '' },
 });
-// Four handed-over workflow jobs, each with its preview in one state (as the local port sees it;
-// the second as the remote one does, without port and link), after a ready-to-test card.
+// The remote preview omits the local port and URL.
 const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
 const PREVIEW_CASES: ReadonlyArray<{ ticket: string; title: string; preview: NonNullable<JobDetail['preview']> }> = [
   { ticket: 'SF-11', title: 'Preview the greeting', preview: { ...PREVIEW_OF, status: 'ready', port: 4173, url: 'http://127.0.0.1:4173/' } },
@@ -244,10 +176,8 @@ const PREVIEWS: Readonly<Record<string, NonNullable<JobDetail['preview']>>> = Ob
 const PREVIEW_READY: NonNullable<JobDetail['ready_to_test']> = {
   status: 'ready', run: at('09:00'), reason: null, tree: BASE, criteria: ['The greeting names the whole world.'], gaps: [], evidence: [],
 };
-// Whether a job is one of the four handed over with a preview (the fixture workspace's).
 const previewedJob = (row: JobRow): boolean => row.workspace === WS && Object.hasOwn(PREVIEWS, row.ticket);
-// Their Git host is off with why: a handed-over job without a merge request otherwise has its status
-// read (a POST of mr-status) as its screen opens, which the read-only fixture server refuses.
+// Disable MR polling here because it would POST mr-status to the read-only fixture server.
 const PREVIEW_JOBS = PREVIEW_CASES.map(({ ticket, title }) => jobRow(ticket, title, 'handed_over', {
   prepared_commit: BASE, handover: { at: PREVIEW_OF.at }, mr_host: { host: 'github', reason: 'the fixture reads no Git host' },
 }));
@@ -257,7 +187,6 @@ const JOBS: JobRow[] = [
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
   LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, LANDING, ...PREVIEW_JOBS,
 ];
-// The stop each held job's Stream ends with.
 const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD].map((row) => [row.ticket, [
   { k: '0', ts: at('10:40'), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: row.error!.code, msg: row.error!.message, stop_code: row.stop_code!, stop_kind: row.stop_kind! },
 ]]));
@@ -292,7 +221,6 @@ const HEALTH: HealthCheck[] = [{ label: 'Runners', status: 'ok', detail: 'Every 
 
 const COORDINATOR: CoordinatorState = { status: { text: 'Fixture status: one ticket ready for review.', at: at('10:30') }, questions: [], link: null, status_requested_at: null };
 
-// The ready job's one iteration: a clean review and gate.
 const ITERATION: IterationRow = {
   number: 1, files: [{ additions: 1, deletions: 1 }], review: { verdict: 'clean', summary: 'The change does what the Task asks.', items: [] },
   gate: { verdict: 'clean', summary: 'No findings.', items: [], model: null }, gate_override: null, simplify: null,
@@ -308,7 +236,6 @@ const RESULTS: ResultRow[] = [
     schema_version: 1, step: 'tests', attempt: TESTS_ATTEMPT, iteration: 1, status: 'pass', reason: null, classic_reason: null, reused_from: null, omissions: [], findings: [], metrics: METRICS,
     evidence: [{ kind: 'log', path: `evidence/tests/${TESTS_ATTEMPT}/output.log`, note: "the command's combined stdout and stderr, redacted", producer: 'tests', created_at: at('10:11') }],
   },
-  // An e2e attempt of a workflow that opts into the comparison with the frozen target: its failure compared, the comparison one click away.
   {
     schema_version: 1, step: 'e2e', attempt: E2E_ATTEMPT, iteration: 1, status: 'fail', reason: 'exited with 1', classic_reason: null, reused_from: null, omissions: [], findings: [], metrics: METRICS,
     evidence: [
@@ -322,8 +249,6 @@ const RESULTS: ResultRow[] = [
   },
 ];
 
-// The ready job's paired screenshots: three cases differ (Codex's verdict on two: expected, unexpected;
-// none yet on the third), one is equal and one failed; their differences still to confirm.
 const VISUAL_ATTEMPT = '20261210T101700000Z-2a3b4c5d';
 const VISUAL_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const visualCase = (index: number, id: string, label: string, status: 'equal' | 'different' | 'failed') => ({
@@ -337,7 +262,6 @@ const VISUAL_RESULT: ResultRow = {
   evidence: VISUAL_CASES.flatMap((entry) => Object.entries(entry.files).map(([role, path]) => ({ kind: 'screenshot' as const, path, note: role, producer: 'visual', created_at: at('10:17') }))),
   visual: { target_commit: BASE, change_tree: BASE, profile_sha256: 'c'.repeat(64), cases: VISUAL_CASES },
 };
-// The ready job's Design review: one principle found wanting, the other passed, each with its rationale.
 const DESIGN_RESULT: ResultRow = {
   schema_version: 1, step: 'design_review', attempt: '20261210T101600000Z-3a4b5c6d', iteration: 1, status: 'findings', reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [],
   metrics: { ...METRICS, role: 'advisory' },
@@ -354,7 +278,6 @@ const VISUAL_JUDGEMENT: NonNullable<JobDetail['visual_judgement']> = {
   },
 };
 
-// The ready job's last review, its two comments shown.
 const LAST_REVIEW: LastReviewView = {
   iteration: 1, summary: 'Two small things before you push.', sent: 0, dismissed: 0, error: null, timed_out: false, ended_at: at('10:18'),
   comments: [
@@ -363,8 +286,6 @@ const LAST_REVIEW: LastReviewView = {
   ],
 };
 
-// The stopped job's iteration: Claude's clean review, the gate's fix; and its stop card's offer:
-// a Codex finding of the ledger, one both reviewers raised and Claude's nit.
 const QUEUE_HOLD = 'src/queue-hold.ts';
 const STOP_ITEMS: ReviewItem[] = [
   { severity: 'major', path: QUEUE_HOLD, problem: 'A finish that stops between writing the record and releasing the hold leaves the run queue held.', expected: 'Release the hold before the record says finished, so a replay always ends with the release.' },
@@ -387,13 +308,10 @@ const STOP_FINDINGS: StopFindings = {
   ],
 };
 
-// How a job reaches its target: the fixture's own jobs by hand, with their tests proved.
 const MANUAL_DELIVERY: DeliveryView = {
   auto_land: false, update_pending: false, mode: 'manual', reason: null, test_passed_at: at('10:11'), conflict_files: [], steps: [],
   evidence: { tests: 'passed', e2e: 'not_required' },
 };
-// The factory's landing of its own job (LANDING), at the rebase onto main: stopped at conflicts the
-// agent resolves in the Stream.
 const LANDING_CONFLICTS = ['factory/src/execution/auto-land.ts', 'factory/web/job-screens.ts'];
 const LANDING_STEP = (label: string, state: LandingStep['state'], detail: string | null = null): LandingStep => ({ label, state, detail });
 const LANDING_DELIVERY: DeliveryView = {
@@ -406,7 +324,6 @@ const LANDING_DELIVERY: DeliveryView = {
     LANDING_STEP('Archive the job and its Task', 'waiting'),
   ],
 };
-// The landed and archived earlier run of the landing job's ticket: merged, archived and the install updated.
 const ARCHIVED_RUN = at('09:00', '2026-12-09');
 const ARCHIVED_DELIVERY: DeliveryView = {
   ...LANDING_DELIVERY, conflict_files: [],
@@ -423,17 +340,11 @@ const ARCHIVED_MR: ArchivedMrView = {
   mr: { host: 'github', number: 405, url: 'https://example.invalid/software-factory/pull/405', state: 'merged', merge_commit: BASE, merged_at: at('11:00', '2026-12-09') },
   delivery: ARCHIVED_DELIVERY, messages: [sentMessage(LANDING.ticket, 'The factory lands its own ready jobs', 'https://example.invalid/software-factory/pull/405', at('11:01', '2026-12-09'))],
 };
-// The archived runs that the last results of the workflow's message lead to, and every archived run with a reply.
 const MESSAGE_RUNS = messageRuns(WS, ARCHIVED_MR);
 const ARCHIVED_RUNS = [ARCHIVED_MR, ...MESSAGE_RUNS];
-// The Board's landed Tasks: the archived run of the landing job's ticket.
 const LANDINGS: LandingRow[] = [{ workspace: FACTORY_WORKSPACE, ticket: LANDING.ticket, title: 'The factory lands its own ready jobs', created_at: ARCHIVED_RUN, merged_at: at('11:00', '2026-12-09'), landing: null, archived_run: true }];
 
-// A job's detail: the ready one's with its iteration, MR draft and last review; the stopped one's with
-// its iteration, ledger and stop card; the e2e one's with its strip's facts; the landing one's with
-// its iteration, MR text and rail; the handed-over ones' with their MR text, ready-to-test card and
-// preview; the others' with none. A job is known by its workspace and ticket (the e2e job and the
-// landing job share a ticket key in two workspaces).
+// Match both workspace and ticket because the e2e and landing jobs share a ticket key.
 function detail(row: JobRow): JobDetail {
   const is = (other: JobRow): boolean => row.workspace === other.workspace && row.ticket === other.ticket;
   const ready = is(READY);
@@ -450,7 +361,6 @@ function detail(row: JobRow): JobDetail {
   };
 }
 
-// The stopped job's workflow proposals: one pending ordinary batch of two, above its composer.
 const BATCH_ID = 'b'.repeat(64);
 const STOP_CONFIRMATION: WorkflowConfirmationView = {
   batches: [{
@@ -463,7 +373,6 @@ const STOP_CONFIRMATION: WorkflowConfirmationView = {
   manual_follow_up: [],
 };
 
-// The factory's form of a title, as mr-view sends it for the ticket.
 const titleOf = (ticket: string): MrView['rules']['title'] => {
   const { source, flags } = titleRule(DEFAULT_MR_FORM.title, ticket);
   return { source, flags, shown: shownTitle(DEFAULT_MR_FORM.title, ticket) };
@@ -478,7 +387,6 @@ const MR_VIEW: MrView = {
   },
   commit: { title: MR_TITLE, body: MR_BODY }, commit_differs: false, push_commit: BASE, notes: '',
 };
-// The landing job's MR text: the factory's, read-only while the factory lands it.
 const LANDING_MR_VIEW: MrView = {
   ...MR_VIEW, title: LANDING_TITLE, body: LANDING_BODY, factory: { title: LANDING_TITLE, body: LANDING_BODY }, branch: LANDING.branch, branch_editable: false,
   branch_reason: 'The factory lands this job.', base_editable: false, base_reason: 'The factory lands this job.', editable: false, readonly_reason: 'The factory lands this job on its own.',
@@ -500,14 +408,10 @@ const TICKET_PAGE: TicketPage = {
   history: [{ ts: at('08:30'), kind: 'checked', by: 'factory', text: 'Checked: ready' }, { ts: at('08:00'), kind: 'created', by: 'context_owner', text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
 };
 
-// ---------- Goals and Stats: two weeks of the same tickets, costs and runs ----------
-
 const measure = (value: number): GoalsMeasure => ({ value, known: 1, unknown: 0 });
 const series = (sum: number, points: number, tasks: number): GoalsSeries => ({ sum, points, tasks, per_point: points === 0 ? null : sum / points, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
-// An elapsed time's series: none of its Tasks timed from an estimated first write.
 const interval = (sum: number, points: number, tasks: number) => ({ ...series(sum, points, tasks), estimated: 0 });
 const ACTIONS: GoalsActions = { say: 1, settle: 0, accept: 0, quick_fix: 0 };
-// Every fixture Task's first write is recorded, not estimated from a Task check.
 const RECORDED_WRITE = { first_write_estimated: false };
 
 function goalsTicket(ticket: string, points: number, day: string, usd: number, hours: number, workspace = WS): GoalsTicket {
@@ -534,14 +438,11 @@ function goalsWeek(week: string, tickets: GoalsTicket[]): GoalsWeek {
   };
 }
 
-// The weeks by their Monday, newest first: this one (of DAY) and the one before, whose first Task is
-// the factory's own workspace's (the Goals page's factory group).
 const WEEKS: GoalsWeek[] = [
   goalsWeek('2026-12-07', [goalsTicket('SF-3', 3, '2026-12-09', 4.5, 3)]),
   goalsWeek('2026-11-30', [goalsTicket('SF-90', 5, '2026-12-02', 7.25, 5, FACTORY_WORKSPACE), goalsTicket('SF-91', 2, '2026-12-03', 2.1, 2)]),
 ];
 
-// A group's Tasks with their median hours from the first Start to ready and to landed.
 function goalsGroup(tickets: readonly GoalsTicket[]) {
   const median = (end: (ticket: GoalsTicket) => string | null): number | null => {
     const hours = tickets.flatMap((ticket) => {
@@ -554,8 +455,6 @@ function goalsGroup(tickets: readonly GoalsTicket[]) {
   return { completed: tickets.length, median_start_to_ready_h: median((ticket) => ticket.first_ready), median_start_to_landed_h: median((ticket) => ticket.landed_at) };
 }
 
-// The overview's 12 Mondays up to this week's, newest first, each week's Tasks split into the
-// factory's own workspace's and the product workspaces'; the two weeks above hold the landings.
 const GOALS_OVERVIEW = {
   overview: {
     first_pointed_week: WEEKS.at(-1)!.week,
@@ -617,10 +516,6 @@ const STATS: StatsPayload = {
   warnings: [], notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
 };
 
-// ---------- The other data pages: one record each ----------
-
-// The digest: two hand-overs waiting (one six days old), a risk, the dailies of both workspaces
-// (done today, an item of 20 tickets), two pauses older than a week, five colleagues' landings.
 const en = (text: string): { text: string; en: string } => ({ text, en: text });
 const theme = (topic: string, text: string, tickets: string[]): DigestItem => ({ topic: en(topic), text: en(text), tickets });
 const colleague = (n: number, time: string, day: string, subject: string): DigestLanded => ({
@@ -679,8 +574,6 @@ const DIGEST: DigestRecord = {
 };
 const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger: 'scheduled', ended_at: DIGEST.ended_at }] };
 
-// Two skills in use and one that is not, a listed one that is not installed, and the factory's own
-// workspace, whose workflow could not be read.
 const usedAt = (...places: SkillPlace[]): SkillUse[] => [{ places, workspaces: [WS], all: false }];
 const jobPlace = (step: string): SkillPlace => ({ step, label: null, agent: null });
 const SKILLS: SkillsPayload = {
@@ -709,16 +602,11 @@ const WORKLOG_DAY: WorklogDay = {
   left_out: [], dismiss_reason: null, failure: null, corrections: [], total_minutes: 480,
 };
 
-// ---------- The replies ----------
-
-// One event of the change feed (GET api/stream): its name and its data, sent as JSON.
 export interface FixtureEvent {
   event: string;
   data: unknown;
 }
 
-// The feed's events on connect: the health checks, the coordinator, the jobs, the workspaces and the
-// tickets; for a page that follows a job (job: "<ws>/<ticket>"), its detail too.
 export function streamEvents(job: string | null): FixtureEvent[] {
   const events: FixtureEvent[] = [
     { event: 'health', data: HEALTH }, { event: 'coordinator', data: {} }, { event: 'jobs', data: { jobs: JOBS, landings: LANDINGS, remote: false } satisfies JobsPayload },
@@ -728,28 +616,23 @@ export function streamEvents(job: string | null): FixtureEvent[] {
   return row === undefined ? events : [...events, { event: 'job', data: detail(row) }];
 }
 
-// The jobs' Reports by their reads' paths: a Stream's round reads its Done section for its row and its end.
+// The Stream takes its round summaries from the Done sections of these reports.
 const REPORTS: Readonly<Record<string, string>> = {
   [`/api/jobs/${WS}/${READY.ticket}/iterations/1/report`]: '# Report: SF-1, iteration 1\n\n## Done\n\n- **Greeting:** `greeting()` names the whole world.\n- The page shows it in two places:\n  - the header of each screen\n- The old text is gone.\n\n## Checks\n\nnpm test: pass\n',
   [`/api/jobs/${WS}/${E2E_RUNNING.ticket}/iterations/1/report`]: '# Report: SF-6, iteration 1\n\n## Done\n\n- **Progress:** the card counts the specs with `specsDone()`.\n- The note shows in two places:\n  - the card on the board\n- The old text is gone.\n\n## Checks\n\nnpm test: pass\n',
   [`/api/jobs/${WS}/${STOPPED.ticket}/iterations/3/report`]: '# Report: SF-5, iteration 3\n\n## Done\n\nThe landing holds the run queue while it updates.\n\n## Checks\n\nnpm test: pass\n',
 };
 
-// A reply of the fixture, of an explicit kind: JSON (body: the value, sent as
-// application/json; charset=utf-8), or text (body: the text, sent as contentType).
 export type FixtureReply = { kind: 'json'; body: unknown } | { kind: 'text'; body: string; contentType: string };
 export const json = (body: unknown): FixtureReply => ({ kind: 'json', body });
 export const text = (body: string, contentType: string): FixtureReply => ({ kind: 'text', body, contentType });
 
-// The reply to a GET of the page (path: after the origin, without its query), or undefined for a
-// path it does not read: a 404. The Report as Markdown text, as the real route sends it; every
-// other reply JSON.
+// path excludes the query. Undefined makes the fixture server return 404.
 export function fixtureReply(path: string, query: URLSearchParams): FixtureReply | undefined {
   const found = jsonReply(path, query);
   return Object.hasOwn(REPORTS, path) ? text(REPORTS[path]!, 'text/markdown; charset=utf-8') : found === undefined ? undefined : json(found);
 }
 
-// The JSON value of a reply (fixtureReply), or undefined for a path the page does not read.
 function jsonReply(path: string, query: URLSearchParams): unknown {
   if (path.endsWith('/archived-mr')) {
     return ARCHIVED_RUNS.find(({ workspace, ticket, created_at }) => path === `/api/jobs/${workspace}/${ticket}/archived-mr` && created_at === query.get('run'));

@@ -1,42 +1,9 @@
-// The worklog's writes to Jira: an approved day's added rows written as new worklogs, its rows
-// already in Jira whose time or comment changed written as updates of their worklogs, its deleted
-// Jira rows deleted (their worklogs edited to 0h: no worklog delete is documented) and its Jira
-// rows moved to another issue deleted, then added on the new issue, through Claude Code's
-// Atlassian MCP server (`atlassian`, signed in by the user; the factory holds no Jira token), in
-// one short structured session per approval with that server alone, no built-in tool, no setting
-// sources and the permission mode dontAsk, which may call only executeRead and executeWrite of it.
-// Every call first goes through two guards in the session's PreToolUse callback: the factory's own
-// check (a read is listJiraIssueWorklogs of one of the day's issues for the day; an add is
-// addOrEditJiraIssueWorklog without a worklogId whose arguments equal one expected add still
-// unwritten, exactly, once its issue's worklogs of the day were read and show no such worklog of
-// the user yet, no other row that is the same worklog was sent or is being sent in this session,
-// and, for a move's add, its delete is confirmed or the read showed the old worklog gone; an update
-// is addOrEditJiraIssueWorklog with the worklogId and issue of a row's own Jira snapshot, the row's
-// timeSpent and comment and nothing else, exactly, once, after its issue's read showed the worklog
-// there, the user's and not yet equal to the row; a delete is the same operation with that
-// worklogId and issue and timeSpent "0h" and nothing else, exactly, once, after the reads of its
-// issue (and of a move's new issue) succeeded and showed the worklog there and the user's), then the
-// user's allowlist hook (runAllowlistHook), which fails closed. The user's worklog is one whose
-// author's accountId the read shows exactly equal to the jira_account_id setting (accountId); one
-// of someone else, or without a readable author, is never matched, changed, nor counted as already
-// updated or deleted. A PostToolUse callback records the answer of every call that passed; the
-// factory, not the model, decides each row's result from those answers and the reads: written
-// with the new worklog's id, updated when the answer holds the worklog (or the read shows the
-// user's worklog already equal to the row), deleted when the answer holds the worklog at 0
-// seconds, a read made after it no longer shows it or shows the user's at 0 seconds, or the read
-// shows it gone already, skipped as a duplicate of a worklog of the user Jira already has (the
-// same started instant to the minute and the same time), taking that worklog's id and comment
-// (redacted), or failed with the recorded reason, redacted, and
-// whether Jira may hold the row's write all the same (unconfirmed: the caller keeps such an add's
-// issue, time and start until a retry checks Jira for it, and keeps such an update's, delete's or
-// move's action). A move is decided by its delete, then by its add: a move whose delete is done
-// and whose add failed fails with deleted, so the caller makes it an add. A worklog belongs to one
-// row: a row whose worklog another row holds, or another row of the session sent, is not written
-// and fails. An update, delete or move whose worklog another row of the day holds too is not
-// sent: it fails before the session.
-// The model's structured output is only compared with them, and never gives a reason. The pure
-// rules (the values, the answers, the read's verdicts, a delete's outcome) are in
-// src/worklog-jira-answers.ts.
+// Writes approved rows through Claude Code using the user's Atlassian MCP sign-in.
+// The factory holds no Jira token.
+// The session allows executeRead, executeWrite and StructuredOutput. Jira calls pass the
+// factory's scope checks before the user's allowlist hook, which fails closed.
+// Only worklogs owned by the configured account can be matched or changed.
+// Recorded answers and reads decide the results. Structured output only checks for disagreement.
 import { access, constants, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -61,7 +28,6 @@ export const READ_TOOL = `${TOOL_PREFIX}executeRead`;
 export const WORKLOG_ALLOWED_TOOLS = [WRITE_TOOL, READ_TOOL, 'StructuredOutput'];
 export const ADD_WORKLOG = 'addOrEditJiraIssueWorklog';
 export const LIST_WORKLOGS = 'listJiraIssueWorklogs';
-// The session's limits: a base and a share per row (a move counts as two rows).
 export const WRITE_TIMEOUT_MS = { base: 120_000, perRow: 30_000 } as const;
 export const WRITE_MAX_TURNS = { base: 4, perRow: 2 } as const;
 const STRUCTURED_OUTPUT_TOOL = 'StructuredOutput';
@@ -74,29 +40,23 @@ export const UNCONFIRMED = 'unconfirmed';
 export const HELD = 'held by another row';
 export const NOT_AN_UPDATE = 'the arguments do not equal an update of a row, exactly';
 
-// ---------- The rows and the session's output ----------
-
 type AddFields = { timeSpent: string; started: string; minute: number };
-// A row with an add: an add, or a move (its second call).
 type ExpectedAdd = (AddRow | MoveRow) & AddFields;
 type ExpectedUpdate = UpdateRow & { timeSpent: string };
-// A row with a delete: a delete, or a move (its first call).
 type ExpectedDelete = DeleteRow | (MoveRow & AddFields);
 type Expected = ExpectedAdd | ExpectedUpdate | DeleteRow;
 
 const hasAdd = (row: Expected): row is ExpectedAdd => row.action === 'add' || row.action === 'move';
 const hasDelete = (row: Expected): row is ExpectedDelete => row.action === 'delete' || row.action === 'move';
-// The key each call of a row is claimed and refused by: the row's id, a move's delete its own.
+// Claim the delete separately so a move can also claim its add.
 const deleteKey = (row: ExpectedDelete): string => (row.action === 'move' ? `${row.id}:delete` : row.id);
-// The issues whose worklogs of the day the session reads for the row: a Jira row's snapshot's
-// issue, an add's issue, both for a move.
 const readIssues = (row: WriteRow): string[] => (row.action === 'add' ? [row.issue] : row.action === 'move' ? [row.jiraIssue, row.issue] : [row.jiraIssue]);
-// The rows' share of the session's limits: a move makes two calls.
+// A move has two writes to budget for.
 const weightOf = (rows: readonly WriteRow[]): number => rows.reduce((sum, row) => sum + (row.action === 'move' ? 2 : 1), 0);
 
 export interface WriteResult {
   rows: RowResult[];
-  // Why the session as a whole failed (redacted), or null.
+  // Null if there is no session-level failure.
   failure: string | null;
 }
 
@@ -112,8 +72,6 @@ export type WriteOutput = z.output<typeof writeOutput>;
 const { $schema: _draft, ...writeSchema } = z.toJSONSchema(writeOutput, { target: 'draft-7' });
 export const WRITE_SCHEMA: Record<string, unknown> = writeSchema;
 
-// An add's call (a move's second); an update's: the snapshot's issue and worklogId, the row's time
-// and comment, no start; a delete's (a move's first): that worklog edited to 0h, nothing else.
 const addCall = (row: ExpectedAdd, site: string) =>
   ({ name: ADD_WORKLOG, cloudId: site, inputs: { issueIdOrKey: row.issue, timeSpent: row.timeSpent, started: row.started, comment: row.comment } });
 const updateCall = (row: ExpectedUpdate, site: string) =>
@@ -123,7 +81,6 @@ const deleteCall = (row: ExpectedDelete, site: string) =>
 const readCall = (issue: string, site: string, bounds: { after: number; before: number }) =>
   ({ name: LIST_WORKLOGS, cloudId: site, inputs: { issueIdOrKey: issue, startedAfter: bounds.after, startedBefore: bounds.before, maxResults: LIST_MAX_RESULTS } });
 
-// A row's lines of step 2: its calls in order, and after a delete the read that confirms it.
 function callLines(row: Expected, site: string, bounds: { after: number; before: number }): string[] {
   if (row.action === 'add') {
     return [`   Row ${row.id}: ${JSON.stringify(addCall(row, site))}`];
@@ -165,35 +122,20 @@ function expectedOf(date: string, row: WriteRow): Expected {
   return { ...row, timeSpent: timeSpentOf(row.minutes), started: startedOf(date, row.start), minute: Math.floor(moment.getTime() / 60_000) };
 }
 
-// The worklogs of the list that are the row: the user's own, the same started minute and the same
-// seconds (never 0: a row has 1 minute at least, so a deleted worklog is none).
 const duplicatesOf = (row: ExpectedAdd, list: WorklogList | undefined, accountId: string): JiraWorklog[] =>
   list?.ok === true ? list.worklogs.filter((worklog) => isOwned(worklog, accountId) && worklog.minute === row.minute && worklog.seconds === row.minutes * 60) : [];
 
-// Two rows that are the same worklog: the same issue, started minute and time.
 const sameWorklog = (a: ExpectedAdd, b: ExpectedAdd): boolean => a.issue === b.issue && a.minute === b.minute && a.minutes === b.minutes;
 
-// The other add (or move's add) that is the same worklog as the row and whose write this session
-// claimed: being sent (pending) or sent, or only sent.
 const twinOf = (row: ExpectedAdd, scope: Scope, sentOnly: boolean): Expected | undefined =>
   scope.rows.find((other) => other.id !== row.id && hasAdd(other) && sameWorklog(other, row) && (sentOnly ? scope.record.claims.get(other.id) === 'sent' : scope.record.claims.has(other.id)));
 
-// ---------- The guards ----------
-
 const deny = (reason: string): HookJSONOutput => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
 
-// What the callbacks saw: each passed call by its tool use id (a read with the count of delete
-// answers recorded when it was made), each call's claim by its key (pending while the hook runs,
-// sent once it passed), the reads' latest lists by issue, the answers of the adds and updates by
-// row (an add's new worklog id, an update's worklog id when the answer shows it), the deletes'
-// answers by row (confirmed by the answer, or by a read of the issue made after it), the
-// refusals of the user's hook by call key and by issue, and the factory's own last refusal of
-// each call by its key.
 interface CallRecord {
   calls: Map<string, { kind: 'write'; key: string; row: string; call: 'add' | 'update' | 'delete' } | { kind: 'read'; issue: string; since: number; order: number }>;
   claims: Map<string, 'pending' | 'sent'>;
   reads: Map<string, WorklogList>;
-  // The order of the read each issue's list came from, and the reads made so far.
   readOrder: Map<string, number>;
   readsMade: number;
   answers: Map<string, { id: string | undefined; message: string }>;
@@ -205,8 +147,6 @@ interface CallRecord {
 
 const sameNumber = (value: unknown, expected: number): boolean => value === expected || (typeof value === 'string' && value === String(expected));
 
-// Why the call is not one the session may make (the factory's own check), with the key of the
-// call it refuses when the refusal is that row's own; or the call's target.
 type Checked = { refusal: string; key?: string } | { kind: 'write'; row: Expected; key: string; call: 'add' | 'update' | 'delete' } | { kind: 'read'; issue: string };
 
 interface Scope {
@@ -214,10 +154,8 @@ interface Scope {
   rows: readonly Expected[];
   bounds: { after: number; before: number };
   record: CallRecord;
-  // The user's Jira accountId: only the worklogs of that author are matched or changed.
   accountId: string;
-  // The worklog ids the day's other rows already hold: a row that matches only these is not
-  // written, and takes none of them, since a worklog belongs to one row.
+  // A matching worklog held by another row blocks the add as well as reuse of its ID.
   held: ReadonlySet<string>;
 }
 
@@ -245,7 +183,6 @@ function checkCall(tool: string, input: unknown, scope: Scope): Checked {
   if (given !== undefined && Object.hasOwn(given, 'visibility')) {
     return { refusal: 'this session never sets a worklog\'s visibility' };
   }
-  // A 0h edit is a delete, and nothing else is: an add or an update never carries 0h.
   if (given?.timeSpent === DELETE_TIME_SPENT) {
     return checkDelete(input, scope);
   }
@@ -266,7 +203,7 @@ function checkCall(tool: string, input: unknown, scope: Scope): Checked {
   if (row === undefined) {
     return { refusal: matches.length > 0 ? 'this row was already written in this session' : 'the arguments do not equal a row to write, exactly' };
   }
-  // A move's add follows its delete: never a second worklog while the first may still be there.
+  // Confirm removal first, or the move could leave two worklogs.
   if (row.action === 'move' && !deleteDone(row, scope)) {
     return { refusal: `the add of a moved row follows its delete: worklog ${row.worklogId} of ${row.jiraIssue} is not shown deleted yet`, key: row.id };
   }
@@ -275,13 +212,11 @@ function checkCall(tool: string, input: unknown, scope: Scope): Checked {
     return { refusal: unread, key: row.id };
   }
   const list = record.reads.get(row.issue);
-  // Every worklog of the user that is the row stops the write, also one another row holds.
   const duplicate = duplicatesOf(row, list, scope.accountId)[0];
   if (duplicate !== undefined) {
     return { refusal: `Jira already has this worklog (${duplicate.id}): it is not written again`, key: row.id };
   }
-  // A row that is the same worklog as one this session sends or sent is not written twice; the
-  // claims are taken synchronously, so concurrent calls see each other.
+  // Check pending claims too, or concurrent calls could send the same worklog twice.
   const twin = twinOf(row, scope, false);
   if (twin !== undefined) {
     return { refusal: `row ${twin.id} writes the same worklog (the same issue, start and time) in this session: it is not written twice`, key: row.id };
@@ -289,11 +224,6 @@ function checkCall(tool: string, input: unknown, scope: Scope): Checked {
   return { kind: 'write', row, key: row.id, call: 'add' };
 }
 
-// A call with a worklogId: an update that equals one expected update exactly (the operation, the
-// top-level keys and the cloudId once as for an add, its snapshot's worklogId and issue, the row's
-// timeSpent and comment, no other input), not yet claimed in this session, after its issue's read
-// showed the worklog there, the user's, and not yet equal to the row. Any other call with a
-// worklogId is refused as NOT_AN_UPDATE.
 function checkUpdate(input: unknown, scope: Scope): Checked {
   const { site, record } = scope;
   const shape = shapeProblem(input, ADD_WORKLOG, undefined);
@@ -304,8 +234,7 @@ function checkUpdate(input: unknown, scope: Scope): Checked {
   const onlyUpdateKeys = Object.keys(inputs).every((key) => UPDATE_KEYS.has(key));
   const matches = !onlyUpdateKeys ? [] : scope.rows.filter((row): row is ExpectedUpdate => row.action === 'update'
     && inputs.worklogId === row.worklogId && inputs.issueIdOrKey === row.jiraIssue && inputs.timeSpent === row.timeSpent && inputs.comment === row.comment);
-  // No two rows share a worklog (writeWorklogs fails them before the session), so claiming the
-  // row claims its worklog.
+  // Rows sharing an existing worklog fail before the session, so the row claim covers its ID.
   const row = matches.find((each) => !record.claims.has(each.id));
   if (row === undefined) {
     return { refusal: matches.length > 0 ? 'this update was already sent in this session' : NOT_AN_UPDATE };
@@ -327,11 +256,7 @@ function checkUpdate(input: unknown, scope: Scope): Checked {
   return { kind: 'write', row, key: row.id, call: 'update' };
 }
 
-// A 0h edit: a delete that equals one expected delete exactly (the operation, the top-level keys
-// and the cloudId once as for an add, its snapshot's worklogId and issue, timeSpent "0h", no other
-// input), not yet claimed in this session, after the reads of every issue of its row succeeded (a
-// move's new issue too, so its add can be checked) and showed the worklog there and the user's.
-// Any other 0h call is refused as NOT_A_DELETE.
+// Read the destination before removing the old worklog, or a failed read could block the add.
 function checkDelete(input: unknown, scope: Scope): Checked {
   const { site, record } = scope;
   const shape = shapeProblem(input, ADD_WORKLOG, undefined);
@@ -358,8 +283,6 @@ function checkDelete(input: unknown, scope: Scope): Checked {
   return { kind: 'write', row, key, call: 'delete' };
 }
 
-// Why a write that needs the issue's worklogs of the day may not go yet: the issue is not read, or
-// its read could not be checked; undefined once a read succeeded.
 function readRefusal(issue: string, record: CallRecord): string | undefined {
   const list = record.reads.get(issue);
   if (list === undefined) {
@@ -368,10 +291,7 @@ function readRefusal(issue: string, record: CallRecord): string | undefined {
   return list.ok ? undefined : `the worklogs of the day of ${issue} could not be checked: ${list.problem}`;
 }
 
-// Whether a row's delete is done in this session: its 0h edit sent and confirmed (by its answer or
-// a read made after it), or not sent and the issue's read showing the worklog gone (never one of
-// someone else's or with an unreadable author). A read made while the edit was pending or
-// unconfirmed shows nothing about it.
+// A read can confirm a sent delete only if it started after the delete answer was recorded.
 function deleteDone(row: ExpectedDelete, { record, accountId }: Scope): boolean {
   const claim = record.claims.get(deleteKey(row));
   if (claim !== undefined) {
@@ -381,8 +301,6 @@ function deleteDone(row: ExpectedDelete, { record, accountId }: Scope): boolean 
   return list !== undefined && deleteVerdict(list, row.worklogId, accountId).kind === 'gone';
 }
 
-// The worklog ids no further row may take: those the day's other rows hold and those this
-// session wrote.
 function usedIds(scope: Scope): Set<string> {
   const used = new Set(scope.held);
   for (const answer of scope.record.answers.values()) {
@@ -395,9 +313,8 @@ function usedIds(scope: Scope): Set<string> {
 
 type Redact = (text: string) => string;
 
-// The PreToolUse callback: the answer tool passes; every other call takes the factory's check,
-// then the user's hook; a write's call is claimed before the hook runs, so a second write of it
-// meanwhile is refused, and released when the hook refuses. Never throws.
+// Claim writes before waiting for the allowlist hook so concurrent calls cannot claim them.
+// Release the claim on refusal. Never throws. An unexpected check failure denies the call.
 function preCallback(hook: string, scope: Scope, redact: Redact, sessionSignal: AbortSignal): HookCallback {
   return async (input, toolUseId, { signal }) => {
     let claimed: string | undefined;
@@ -436,13 +353,13 @@ function preCallback(hook: string, scope: Scope, redact: Redact, sessionSignal: 
         claimed = undefined;
         scope.record.calls.set(id, { kind: 'write', key: checked.key, row: checked.row.id, call: checked.call });
       } else {
-        // The read is made now: it confirms only the deletes whose answers were recorded before,
-        // and its list is the issue's latest unless a read made after it answered first.
+        // Save the delete answer count so a read started before an answer cannot confirm it.
+        // Use call order for each issue so a slow answer cannot replace a newer read.
         scope.record.readsMade += 1;
         scope.record.calls.set(id, { kind: 'read', issue: checked.issue, since: scope.record.deleteAnswers, order: scope.record.readsMade });
       }
       return {};
-    } catch { // anything the checks did not foresee: the call is refused
+    } catch { // a check failed unexpectedly, so deny the call
       return deny('The worklog session could not check this call; it is refused.');
     } finally {
       if (claimed !== undefined) {
@@ -452,9 +369,7 @@ function preCallback(hook: string, scope: Scope, redact: Redact, sessionSignal: 
   };
 }
 
-// The PostToolUse and PostToolUseFailure callback: the answer of every call that passed is
-// recorded; a read of a delete's issue made after its answer, that no longer shows the worklog,
-// confirms that delete.
+// A later read also confirms a delete when the worklog is absent or owned and at zero seconds.
 function postCallback(scope: Scope, redact: Redact): HookCallback {
   return async (input: HookInput) => {
     try {
@@ -492,20 +407,17 @@ function postCallback(scope: Scope, redact: Redact): HookCallback {
       const confirmed = row?.action === 'update' ? (confirmsWorklog(answer, row.worklogId) ? row.worklogId : undefined) : createdWorklogId(answer);
       const id = passed ? confirmed : undefined;
       record.answers.set(call.row, { id, message: id === undefined ? reason(messageOf(answer, objectsOf(answer)), redact) : '' });
-    } catch (error) { // the answer stays unrecorded: its row ends unconfirmed, its issue unread
+    } catch (error) { // an unrecorded write answer leaves the write uncertain
       console.error(error);
     }
     return {};
   };
 }
 
-// A text as a stored reason: redacted, on one line, cut to MAX_REASON_CHARS code points with a mark.
 const reason = (text: string, redact: Redact): string => {
   const points = Array.from(oneLine(redact(text)));
   return points.length > MAX_REASON_CHARS ? `${points.slice(0, MAX_REASON_CHARS - 1).join('')}…` : points.join('');
 };
-
-// ---------- The session ----------
 
 export type WorklogSession = (prompt: string, options: ReviewOptions, session: StructuredSession<WriteOutput>) => Promise<StructuredOutcome<WriteOutput>>;
 
@@ -513,29 +425,24 @@ export interface WriteOptions {
   date: string;
   site: string;
   hook: string;
-  // The user's Jira accountId (the jira_account_id setting), exactly as Jira gives it.
   accountId: string;
   rows: readonly WriteRow[];
-  // The worklog ids the day's other rows already hold: a row that matches one is still not
-  // written, but it does not take that id.
+  // Worklog IDs already held by any row on the day.
   held: readonly string[];
   claudePath: string | undefined;
   model: string | undefined;
-  // runStructuredSession by default (tests give a fake).
   session?: WorklogSession | undefined;
-  // The whole session's time; WRITE_TIMEOUT_MS's base plus its share per row by default.
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
 }
 
-// Writes the rows (see the header) and gives each row's result, in the rows' order; never throws.
+// Returns results in input order. Operational failures are reported per row.
+// Invalid timeouts and temporary directory cleanup errors can reject the call.
 export async function writeWorklogs(options: WriteOptions): Promise<WriteResult> {
   const { date, site, hook } = options;
   if (options.rows.length === 0) {
     return { rows: [], failure: null };
   }
-  // An update, delete or move without a Jira worklog id, or of a worklog another row holds too,
-  // fails before the session; the other rows go to it.
   const preSessionRedactor = new Redactor({ cwd: tmpdir() });
   const holders = holdersOf(options.rows, options.held);
   const badIdFailures = new Map<string, RowResult>();
@@ -556,7 +463,7 @@ export async function writeWorklogs(options: WriteOptions): Promise<WriteResult>
   if (sending.length === 0) {
     return { rows: inOrder([]), failure: null };
   }
-  // Nothing was sent or read: a row unconfirmed before stays so.
+  // Without a read or a write, prior uncertainty carries over.
   const failAll = (failure: string): WriteResult => ({ rows: inOrder(sending.map((row) => ({ row: row.id, result: 'failed', reason: failure, unconfirmed: row.unconfirmed === true }))), failure });
   let rows: Expected[];
   try {
@@ -569,10 +476,10 @@ export async function writeWorklogs(options: WriteOptions): Promise<WriteResult>
       throw new Error('not a file');
     }
     await access(hook, constants.X_OK);
-  } catch { // missing, not a file or not executable: nothing is written without the hook
+  } catch { // a missing or unusable hook prevents every write
     return failAll('The worklog\'s "hook" is not an executable file; nothing is written without it.');
   }
-  if (options.accountId === '') { // no worklog could be shown the user's: nothing is written
+  if (options.accountId === '') {
     return failAll('The worklog\'s "jira_account_id" is empty; nothing is written without it.');
   }
   const weight = weightOf(sending);
@@ -629,10 +536,9 @@ export async function writeWorklogs(options: WriteOptions): Promise<WriteResult>
   }
 }
 
-// The comment a row takes from the worklog Jira already has: the row's own when the two are the
-// same (nothing new from Jira is kept), else Jira's redacted; undefined when Jira's cannot be read,
-// is over MAX_COMMENT_CHARS once redacted, or equals the row's only once redacted (the snapshot
-// would hide the difference, and with it the update the row still needs).
+// Use the row's own comment if it matches Jira's. Redact any different comment before storing it.
+// Return undefined if Jira's comment is unreadable, too long after redaction, or becomes equal
+// to the row after redaction. An equal snapshot would hide the need for an update.
 function snapshotComment(row: ExpectedAdd, worklog: JiraWorklog, redact: Redact): string | undefined {
   if (worklog.comment === undefined || worklog.comment === row.comment) {
     return worklog.comment;
@@ -645,17 +551,12 @@ interface Decision {
   output: WriteOutput | undefined;
   failure: string | null;
   date: string;
-  // The rows an earlier approval left unconfirmed.
   unconfirmedBefore: ReadonlySet<string>;
   redact: Redact;
 }
 
-// An update's result from the recorded answers and the read alone: a sent update whose answer
-// shows its worklog is updated, one without is unconfirmed; one not sent is updated when its
-// issue's read shows the user's worklog already equal to the row, else failed with the read's
-// verdict (its problem, the worklog missing, or not the user's), else with the hook's refusal, the
-// session's failure or the factory's refusal, in that order. A failed update not sent stays
-// unconfirmed (its snapshot unsure) as it was before.
+// Only its own answer confirms a sent update. If unsent, the read can show it was already done.
+// For an unsent failure, prefer the read's reason and retain any prior uncertainty.
 function updateResult(row: ExpectedUpdate, { record, accountId }: Scope, failure: string | null, unsureBefore: boolean): RowResult {
   if (record.claims.get(row.id) === 'sent') {
     const answer = record.answers.get(row.id);
@@ -678,17 +579,8 @@ function updateResult(row: ExpectedUpdate, { record, accountId }: Scope, failure
   return { row: row.id, result: 'failed', reason: why, unconfirmed: unsureBefore };
 }
 
-// Each row's result from the recorded answers alone (an update's: updateResult; a delete's:
-// deleteOutcome, deleted once done): a sent write with an id is written, one without is
-// unconfirmed; a row the issue's read shows in Jira (the user's own worklogs only) is a duplicate
-// of the first such worklog no other row holds, with that worklog's comment (snapshotComment;
-// failed when it gives none), and failed when other rows hold them all; a row whose twin's write was sent fails as held; any other
-// is failed with the hook's refusal, the read's problem, the session's failure or the factory's
-// refusal of its write, in that order, never with the model's words. A failed row is unconfirmed
-// when its write was sent, or when it was unconfirmed before and this session has no readable list
-// of its issue's worklogs to show it is not in Jira, or the list shows a worklog that is the row
-// (maybe its own write) whose comment the row cannot take. A move whose delete is not done fails
-// with the delete's outcome and keeps its snapshot; once done, it is an add, failed with deleted.
+// Reserve each matched ID even if its comment cannot be kept, so another row cannot adopt it.
+// The model's output is used only to log discrepancies with the recorded results.
 function decide(scope: Scope, { output, failure, date, unconfirmedBefore, redact }: Decision): RowResult[] {
   const { record } = scope;
   const used = usedIds(scope);
@@ -709,6 +601,7 @@ function decide(scope: Scope, { output, failure, date, unconfirmedBefore, redact
       return sent;
     }
     const list = record.reads.get(row.issue);
+    // Without a usable list, a retry cannot rule out a write from an earlier approval.
     const failed = (reason: string): RowResult => ({ row: row.id, result: 'failed', reason, unconfirmed: unconfirmedBefore.has(row.id) && list?.ok !== true });
     const duplicates = duplicatesOf(row, list, scope.accountId);
     const duplicate = duplicates.find((worklog) => !used.has(worklog.id));
@@ -719,7 +612,7 @@ function decide(scope: Scope, { output, failure, date, unconfirmedBefore, redact
         return { row: row.id, result: 'skipped_duplicate', worklog_id: duplicate.id, comment };
       }
       const why = `Jira already has this worklog (${duplicate.id}), but its comment is not a text of at most ${MAX_COMMENT_CHARS} characters the factory can read and keep, so the row cannot take it.`;
-      // A row unconfirmed before: the worklog found may be its own write, so the row stays unconfirmed.
+      // The match may be the earlier write. Keep its saved issue, time and start for the retry.
       return unconfirmedBefore.has(row.id)
         ? { row: row.id, result: 'failed', unconfirmed: true, reason: `${why} It may be this row's own write, so the row keeps its issue, time and start: check the worklog in Jira, then dismiss the day once Jira is right.` }
         : failed(`${why} Check the worklog in Jira, then delete this row or change its start or time.`);

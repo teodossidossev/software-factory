@@ -1,8 +1,5 @@
-// What the run queue needs to take a ticket by itself (RunQueue.addByItself, a workspace with
-// auto_queue): the user's removals, <state>/queue-removed.json, a list of {workspace, ticket,
-// sha256} with the sha256 of the Task file's text when the user took the ticket out of the queue,
-// the place of a part of a ticket (part_of, slice) among the queued entries, and the look that
-// decides whether a ticket joins (lookByItself).
+// Auto-queue admission and <state>/queue-removed.json. Each removal records the Task text's
+// SHA-256 so the removal blocks auto-queueing only for that version.
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import * as z from 'zod/v4';
@@ -18,26 +15,19 @@ export const QUEUE_REMOVED_FILE = 'queue-removed.json';
 const removedSchema = z.array(z.strictObject({ workspace: z.string().regex(WORKSPACE_NAME_PATTERN), ticket: z.string().regex(TICKET_PATTERN), sha256: z.string().regex(/^[0-9a-f]{64}$/) }));
 export type QueueRemoval = z.infer<typeof removedSchema>[number];
 
-// Why addByItself left a ticket out: auto_queue_off (the workspace has no auto_queue), task_changed
-// (the Task file is not the version the ready check read), removed_by_user (taken out of the queue
-// since its Task file last changed), or the code add refuses with (already_queued, task_not_found,
-// task_draft, job_exists, workspace_not_found, ...).
 export type ByItself = { queued: true; position: number } | { queued: false; reason: string };
 
-// Whether two references name the same ticket of the same workspace.
 export const sameTicket = (a: TicketRef, b: TicketRef): boolean => a.workspace === b.workspace && a.ticket === b.ticket;
 
-// <state>/queue-removed.json. Missing is none; one that cannot be read or is invalid counts as none
-// too (logged), as the factory alone writes it.
+// Only the factory writes this file. Unreadable or invalid contents count as empty and are logged.
+// A missing file counts as empty without a warning.
 export class RemovedStore {
   readonly path: string;
 
-  // The store in the state directory, beside queue.json.
   constructor(stateDir: string) {
     this.path = join(stateDir, QUEUE_REMOVED_FILE);
   }
 
-  // Every recorded removal, in the order recorded.
   async read(): Promise<QueueRemoval[]> {
     let text: string;
     try {
@@ -53,26 +43,23 @@ export class RemovedStore {
       if (parsed.success) {
         return parsed.data;
       }
-    } catch { // not JSON: counts as empty, below
+    } catch { // Invalid JSON counts as an empty file and is logged below.
     }
     console.error(`warning: ${QUEUE_REMOVED_FILE} is invalid; it counts as empty.`);
     return [];
   }
 
-  // Replaces the file with removed, atomically.
   async #write(removed: QueueRemoval[]): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     await writeFileAtomic(this.path, Buffer.from(`${JSON.stringify(removed, null, 2)}\n`));
   }
 
-  // The user took the ticket out of the queue while its Task file's text had this sha256.
   async record(ref: TicketRef, sha256: string): Promise<void> {
     const others = (await this.read()).filter((item) => !sameTicket(item, ref));
     await this.#write([...others, { workspace: ref.workspace, ticket: ref.ticket, sha256 }]);
   }
 
-  // The ticket's removals: whether one is of the text whose sha256 is kept; every other one goes
-  // (all of them without kept).
+  // Clear a ticket's removals except the one matching kept. Return whether that removal exists.
   async forget(ref: TicketRef, kept?: string): Promise<boolean> {
     const removed = await this.read();
     const others = removed.filter((item) => !sameTicket(item, ref) || item.sha256 === kept);
@@ -83,10 +70,8 @@ export class RemovedStore {
   }
 }
 
-// Where a Task of content goes among the queued entries (0-based): for a part of a ticket (part_of X,
-// slice N), right after the last entry of the workspace whose Task is a part of X with a lower number,
-// else at the first one with a higher number, else the end; any other Task at the end. A queued Task
-// file that cannot be read counts as no part.
+// Insert after the last queued sibling with a lower slice number, even if siblings are out of
+// order. The position is zero-based. Unreadable Tasks do not count as siblings.
 export async function partIndex(entries: TicketRef[], workspace: Workspace, content: string): Promise<number> {
   const own = taskSlice(parseFrontMatter(content) ?? new Map());
   if (own.part_of === undefined || own.slice === undefined) {
@@ -111,9 +96,7 @@ export async function partIndex(entries: TicketRef[], workspace: Workspace, cont
   return lastLower !== undefined ? lastLower + 1 : (firstHigher ?? entries.length);
 }
 
-// What the look of addByItself needs of the run queue: the workspace of a ticket, add's refusals
-// (admit throws them, else gives the Task file's text), the user's removals and the workspace's plan
-// check gate, read afresh (src/task-check-settings.ts; none: always on).
+// admit throws FactoryError for a refusal. An absent gate reader defaults to on.
 export interface ByItselfDeps {
   resolve: (name: string) => Promise<Workspace>;
   admit: (resolved: Workspace) => Promise<string>;
@@ -121,12 +104,8 @@ export interface ByItselfDeps {
   gate?: ((workspace: string) => Promise<CheckGate>) | undefined;
 }
 
-// RunQueue.addByItself's look, under the queue's chain and the ticket's lock (see there): where ref
-// goes among entries (partIndex) with the sha256 of its Task file's text, or why it is left out:
-// auto_queue_off, a FactoryError's code (add's refusals), task_check_policy_invalid (the workspace's
-// plan check policy cannot be read now), task_changed (not the version checkSha256 names; without it,
-// a Task that now needs a check: its workspace's plan checks are on and checkNeed says so) or
-// removed_by_user.
+// Hold the queue and ticket locks while checking the text and clearing stale removals.
+// An omitted digest means no check was needed. Recheck that against the saved Task and policy.
 export async function lookByItself(deps: ByItselfDeps, entries: TicketRef[], ref: TicketRef, checkSha256: string | undefined): Promise<{ index: number; textSha256: string } | { reason: string }> {
   let resolved: Workspace;
   let content: string;

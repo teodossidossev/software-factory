@@ -8,7 +8,7 @@
 // with no iteration or edge charged by its stops; the stop table's rows, codes and Accept; the
 // comparison kept on the completed attempt of a real checkpoint (never a group's), verified against
 // the job's target (a moved target or changed bytes prove nothing) and routed again by the recovery;
-// the classic isolation: no comparison, no field, no floor credit; and the isolation of the job's e2e
+// isolation without a comparison: no field or floor credit; and the isolation of the job's e2e
 // state from the run at the target, through the e2e step itself.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -608,7 +608,7 @@ async function job(): Promise<{ store: WorkflowCheckpointStore; dir: string; att
   return { store, dir, attempt: begun.position.attempt!, workflow };
 }
 
-// The e2e attempt's failed result with its comparison (and none: a classic or uncompared run), published and bound.
+// The e2e attempt's failed result, with or without a comparison, published and bound.
 async function published(store: WorkflowCheckpointStore, dir: string, attempt: string, comparison?: E2eBaselineComparison): Promise<string> {
   const startedAt = new Date(NOW).toISOString();
   const adapter = await recordCommandResult({ workspace: 'app', ticket: 'T-1', stateDir: root, cwd: '/wt/T-1' }, { step: 'e2e', jobDir: dir, iteration: 1, startedAt, output: undefined, ...(comparison !== undefined ? { comparison } : {}) },
@@ -757,7 +757,7 @@ test('recovery: a completed e2e attempt awaiting its decision is routed by its v
   const held = await recoverWorkflow(lost.store, recovery(async (checkpoint, attempt) => verifiedBaseline(lost.dir, { target_commit: 'd'.repeat(40) }, checkpoint, e2eAttemptOf(checkpoint, lost.workflow, attempt))));
   assert.equal(held.kind, 'human_stop');
   assert.deepEqual(((held as { decision: WorkflowDecision }).decision as { reason: unknown }).reason, { code: 'e2e_baseline_inconclusive' });
-  // Classic isolation: without the option, the evaluator decides alone (the Fix).
+  // Without comparison evidence, the evaluator takes the ordinary Fix.
   const classic = await job();
   await published(classic.store, classic.dir, classic.attempt);
   await classic.store.completeAttempt({ stepId: 'e2e', attempt: classic.attempt, status: 'fail', findings: [] }, {});
@@ -766,7 +766,7 @@ test('recovery: a completed e2e attempt awaiting its decision is routed by its v
   assert.equal((plain as { stepId: string }).stepId, 'fix');
 });
 
-test('classic isolation: a run without a comparison keeps no comparison evidence, and its file name is not evidence of any other step', async () => {
+test('a run without a comparison keeps no comparison evidence, and its file name is not evidence of any other step', async () => {
   const { store, dir, attempt } = await job();
   const adapter = await published(store, dir, attempt);
   const result = parseResult(JSON.parse(await readFile(join(dir, canonicalResultPath('e2e', 1, adapter)!), 'utf8')));
@@ -820,7 +820,7 @@ test('Retry pin: Clean\'s checks run but no target is resolved (no fetch): a pin
     assert.equal((resolved as { target: { commit: string } }).target.commit, at.base);
     // Pinned again with origin there: still the stored target, nothing resolved.
     assert.deepEqual((await prepareWorkflowClean(deps, job, [], { retry: true, pinned: pin }) as { target: unknown }).target, pin);
-    // The pin itself: an opted-in workflow claim at e2e_unavailable only (classic and other stops: none).
+    // Only a readable, opted-in workflow at e2e_unavailable can use the stored target.
     const { e2eRetryPin } = await import('../src/execution/e2e-baseline.js');
     const ports = { store: { jobs }, locks: {}, settings: { config: { stateDir: at.stateDir } } } as unknown as import('../src/execution/workflow-dispatch-recovery.js').WorkflowPorts;
     assert.equal(await e2eRetryPin(ports, { ...job, engine: 'classic' } as typeof job), undefined);
@@ -1896,7 +1896,7 @@ test('more than one e2e step: a join whose compared child completed on its faile
   await store.completeChild(group, { stepId: 'e2e_compared', attempt: compared, status: 'fail', findings: [] }, [], {},
     await completionBaseline(dir, store, (await store.load())!, compared, { disposition: 'fixable', target_commit: TARGET }));
   const options = { ...recovery(), lostJoinProof: (checkpoint: WorkflowCheckpointV1, at: string) => lostJoinProof(dir, workflow, checkpoint, at) };
-  // With its completion the join waits for its sibling: left running (another engine runs it).
+  // With its completion recorded, the join waits for the sibling owned by another runner.
   assert.equal(await lostJoinProof(dir, workflow, (await store.load())!, group), false);
   assert.equal((await recoverWorkflow(store, { ...options, ownedElsewhere: true })).kind, 'running');
   await editCheckpoint(dir, dropCompletion(group, 'e2e_compared'));
@@ -1941,12 +1941,12 @@ test('opted-in Retry: with no declared route it is refused before any classic fa
   const { WorkflowRecovery } = await import('../src/execution/workflow-dispatch-recovery.js');
   const { workflowRetryRequest } = await import('../src/execution/e2e-baseline.js');
   const stopped = { code: 'e2e_unavailable', message: 'The run at the target timed out.' };
-  // The mini workflow declares no command edge at all: an opted-in step's Retry is refused, never handed to the classic Retry (a pin).
+  // The opted-in Retry is refused because the workflow declares no command edge.
   const opted = await twoJob(build(template()), 'e2e', stopped);
   const side = new WorkflowRecovery(opted.ports, () => ({ workspace: 'app', ticket: 'M-1' }), async () => undefined);
   await assert.rejects(side.command(opted.job, { kind: 'retry' }, 'retry'), (error: Error & { code?: string }) => error.code === 'invalid_state' && /declares from this step/u.test(error.message));
   assert.equal((await opted.store.load())!.superseded, undefined);
-  // A step that does not opt in: the classic fallback as before.
+  // Without opt-in, dispatch returns fallback.
   const plain = await twoJob(build(template({ commands: { e2e: { setting: 'e2e_command' } } })), 'e2e', stopped);
   const plainSide = new WorkflowRecovery(plain.ports, () => ({ workspace: 'app', ticket: 'M-1' }), async () => undefined);
   assert.deepEqual(await plainSide.command(plain.job, { kind: 'retry' }, 'retry'), { kind: 'fallback' });
@@ -2030,7 +2030,7 @@ test('inconclusive comparison stop: an owned Say matches the stock say_e2e_unava
   const from = await comparisonRetryFrom(gated.dir, gated.job, owned, gated.workflow, 'say', 'e2e_unavailable');
   assert.equal(from?.status, 'needs_human');
   assert.equal(commandRouted(payload, owned, 'say', 'e2e_unavailable', say, from), true);
-  // The owned Say (a held queue request) through WorkflowRecovery.command: its stock edge's continuation is staged, never the pinned fallback.
+  // Say on a held queue request stages the stock edge's continuation.
   const requestId = '001765792800000-000000001-0a1b2c3d';
   await mkdir(join(gated.dir, 'queue'), { recursive: true });
   await writeFile(join(gated.dir, 'queue', `.say-${requestId}.json`), JSON.stringify({ kind: 'say', message: 'The target server was down; run it again.' }));

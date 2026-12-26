@@ -1,39 +1,30 @@
-// The morning digest's Git data: a bare mirror per workspace under the state directory,
-// fetched from origin and from the read checkout's local branches, and the extraction over it (what
-// landed on the main branch in the period, the live branches, mine, my commits). No model and no
-// stored state of its own: each function takes the paths it works on. Nothing here writes to the
-// read checkout: it is only read (its origin URL, its user.email, its objects as the clone's
-// reference, its branches by a fetch into the mirror). Dates are committer dates throughout.
+// Builds the morning digest's Git data from a bare mirror per workspace.
+// Git writes to the mirror only. Dates are committer dates.
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { runGit, streamGitRecords } from './git.js';
 
-// Every Git command of the digest: never a prompt, and a timeout per kind of command.
 const DIGEST_GIT_ENV = { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' };
 export const CLONE_TIMEOUT_MS = 10 * 60_000;
 export const FETCH_TIMEOUT_MS = 2 * 60_000;
 export const GIT_TIMEOUT_MS = 60_000;
 const MAX_GIT_OUTPUT = 16 * 1024 * 1024;
 
-// A branch is live when its tip is at most this old.
 export const LIVE_BRANCH_DAYS = 14;
 const DAY_MS = 86_400_000;
-// A "why" shorter than this sends a diff excerpt of at most DIFF_EXCERPT_CHARS to the model.
 export const SHORT_WHY_CHARS = 40;
 export const DIFF_EXCERPT_CHARS = 2500;
 export const MAX_DERIVED_DESCRIPTION_CHARS = 300;
-// The model's input is capped at this many characters (capModelInput).
 export const MAX_MODEL_INPUT_CHARS = 150_000;
-// The "why" of one entry and the files listed per entry, at most.
 const MAX_WHY_CHARS = 1500;
 const MAX_FILES = 40;
 export const TICKET_KEY = /[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-\d+/;
 
 export class DigestGitError extends Error {}
 
-// Runs Git for the digest: the output as text, or DigestGitError with the reason (a timeout too).
+// Preserve partial stdout when the output limit stops Git.
 async function git(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS, maxBytes = MAX_GIT_OUTPUT): Promise<string> {
   const result = await runGit(cwd, args, maxBytes, timeoutMs, DIGEST_GIT_ENV);
   if (result.code === null && !result.truncated) {
@@ -45,16 +36,15 @@ async function git(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS, maxB
   return result.stdout.toString('utf8');
 }
 
-// Whether a Git command succeeds (exit 0), never throwing.
 async function gitOk(cwd: string, args: string[]): Promise<boolean> {
   try {
     return (await runGit(cwd, args, 1024, GIT_TIMEOUT_MS, DIGEST_GIT_ENV)).code === 0;
-  } catch { // Git cannot run: not ok, never throwing
+  } catch { // Git could not start, so the check failed.
     return false;
   }
 }
 
-// A Git error's last meaningful line, credentials of a URL masked, at most 300 characters.
+// Prefer the first fatal or error line, then the last line apart from hints.
 export function reason(stderr: string): string {
   const lines = stderr.split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('hint:'));
   const fatal = lines.find((line) => /^(fatal|error):/.test(line)) ?? lines.at(-1) ?? '';
@@ -67,9 +57,6 @@ export function maskCredentials(text: string): string {
 
 const message = (error: unknown): string => maskCredentials(error instanceof Error ? error.message : String(error));
 
-// ---------- The text of a commit message ----------
-
-// The first ticket key (TICKET_KEY: "DOCS-AUDIT-1" whole, not "AUDIT-1") of the texts, in order, or null.
 export function ticketKey(...texts: Array<string | undefined>): string | null {
   for (const text of texts) {
     const match = text === undefined ? null : TICKET_KEY.exec(text);
@@ -80,13 +67,11 @@ export function ticketKey(...texts: Array<string | undefined>): string | null {
   return null;
 }
 
-// A text as a regular expression that matches only itself.
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const HEADING = /^#{1,6}\s/;
 
-// The "why" of a commit message: the text under its `## Why` heading, else under `## What` (any
-// level, any case), else the first paragraph of its body (the message after the subject line).
+// Prefer a nonempty Why or What section to the first paragraph of the commit body.
 export function whyOf(text: string): string {
   const lines = text.replace(/\r\n/g, '\n').split('\n').slice(1);
   for (const word of ['why', 'what']) {
@@ -103,11 +88,6 @@ export function whyOf(text: string): string {
   return (body.split(/\n\s*\n/)[0] ?? '').trim().slice(0, MAX_WHY_CHARS);
 }
 
-// ---------- The derived description ----------
-
-// The description the repository gives of itself: the first paragraph of its README.md (headings,
-// images, badges, HTML and rules skipped), else the description of its root package.json; at most
-// 300 characters, on one line. null when there is none.
 export async function derivedDescription(checkout: string): Promise<string | null> {
   const readme = await readHead(join(checkout, 'README.md'));
   const paragraph = readme === undefined ? undefined : firstParagraph(readme);
@@ -118,13 +98,11 @@ export async function derivedDescription(checkout: string): Promise<string | nul
   try {
     const description = pkg === undefined ? undefined : (JSON.parse(pkg) as { description?: unknown }).description;
     return typeof description === 'string' && description.trim() !== '' ? shorten(description) : null;
-  } catch { // package.json is not JSON: no description
+  } catch { // Invalid package data supplies no description.
     return null;
   }
 }
 
-// The first 64 KB of a regular file as text (the Setup reads it for every workspaces payload), or
-// undefined when it cannot be read.
 async function readHead(path: string): Promise<string | undefined> {
   try {
     if (!(await lstat(path)).isFile()) {
@@ -138,7 +116,7 @@ async function readHead(path: string): Promise<string | undefined> {
     } finally {
       await handle.close();
     }
-  } catch { // missing or unreadable: undefined
+  } catch { // A missing or unreadable file supplies no text.
     return undefined;
   }
 }
@@ -163,7 +141,7 @@ function firstParagraph(markdown: string): string | undefined {
     }
   }
   for (const block of blocks) {
-    // A setext heading (Title, then === or ---) is no paragraph.
+    // Skip setext headings before picking the first paragraph.
     if (block.length >= 2 && /^(=+|-+)\s*$/.test(block[1]!.trim())) {
       continue;
     }
@@ -181,9 +159,7 @@ function shorten(text: string): string {
   return line.length <= MAX_DERIVED_DESCRIPTION_CHARS ? line : `${line.slice(0, MAX_DERIVED_DESCRIPTION_CHARS - 1).trimEnd()}…`;
 }
 
-// ---------- The mirror ----------
-
-// digest/mirrors/<workspace>.json: where the mirror was cloned from and its last fetch.
+// Stored at digest/mirrors/<workspace>.json.
 export interface MirrorMeta {
   checkout: string;
   origin_url: string;
@@ -191,15 +167,12 @@ export interface MirrorMeta {
   last_error: string | null;
 }
 
-// The mirror of one workspace for this run. ok: fetched from origin; fetch_failed: the mirror's
-// older data is used (message says so); skipped: no data for this run (no origin remote, or the
-// first clone failed). notes: what else did not work (the read checkout's local branches).
+// A failed origin fetch can use the existing mirror. A skipped workspace supplies no Git data.
 export interface MirrorResult {
   status: 'ok' | 'fetch_failed' | 'skipped';
   message: string | null;
   last_fetch_ok_at: string | null;
   notes: string[];
-  // The mirror's path; undefined when skipped.
   path?: string;
 }
 
@@ -212,7 +185,7 @@ async function readMeta(mirrorsDir: string, name: string): Promise<MirrorMeta | 
     if (typeof data.checkout === 'string' && typeof data.origin_url === 'string') {
       return { checkout: data.checkout, origin_url: data.origin_url, last_fetch_ok_at: data.last_fetch_ok_at ?? null, last_error: data.last_error ?? null };
     }
-  } catch { // missing or unreadable: the mirror is cloned again
+  } catch { // Missing, unreadable or invalid JSON metadata makes this sync reclone.
   }
   return undefined;
 }
@@ -225,35 +198,28 @@ async function exists(path: string): Promise<boolean> {
   try {
     await lstat(path);
     return true;
-  } catch { // lstat fails: nothing exists there
+  } catch { // On a missing or inaccessible path, treat the mirror as absent.
     return false;
   }
 }
 
-// The read checkout's origin URL, a relative path made absolute against the checkout; undefined
-// without an origin remote.
 export async function originUrl(checkout: string): Promise<string | undefined> {
   let url: string;
   try {
     url = (await git(checkout, ['config', '--get', 'remote.origin.url'])).trim();
-  } catch { // git config fails without an origin remote: undefined
+  } catch { // If Git cannot read the origin, skip the workspace.
     return undefined;
   }
   if (url === '') {
     return undefined;
   }
-  // A local path (not a URL, not scp-like host:path) relative to the checkout.
+  // Resolve local paths against the checkout before cloning from another directory.
   if (!url.includes('://') && !/^[^/]+:/.test(url) && !isAbsolute(url)) {
     return resolve(checkout, url);
   }
   return url;
 }
 
-// The mirror of a workspace, ready for this run: cloned on first use (bare, with the checkout's
-// objects as a reference, dissociated), then fetched from origin (prune) and from the read
-// checkout's local branches into refs/sf-local/heads/*. A changed origin URL is set on the mirror;
-// a changed checkout path clones it again. A failed fetch is not fatal; a failed first clone or a
-// missing origin skips the workspace for this run.
 export async function syncMirror(mirrorsDir: string, name: string, checkout: string, now: () => Date = () => new Date()): Promise<MirrorResult> {
   await mkdir(mirrorsDir, { recursive: true, mode: 0o700 });
   const mirror = mirrorPath(mirrorsDir, name);
@@ -276,7 +242,7 @@ export async function syncMirror(mirrorsDir: string, name: string, checkout: str
       await writeMeta(mirrorsDir, name, { checkout, origin_url: url, last_fetch_ok_at: null, last_error: `mirror not created: ${why}` });
       return { status: 'skipped', message: `mirror not created: ${why}`, last_fetch_ok_at: null, notes: [] };
     }
-    // The clone fetched origin: its data is as of now.
+    // Count the clone as a fetch in case the following fetch fails.
     meta = { checkout, origin_url: url, last_fetch_ok_at: now().toISOString(), last_error: null };
   } else if (meta.origin_url !== url) {
     await git(mirror, ['remote', 'set-url', 'origin', url]).catch(() => undefined);
@@ -294,7 +260,7 @@ export async function syncMirror(mirrorsDir: string, name: string, checkout: str
     meta = { ...meta, last_error: `fetch failed: ${failure}` };
   }
   try {
-    // Reads the checkout, writes only to the mirror.
+    // Keep checkout branches in their own namespace so origin pruning cannot remove them.
     await git(mirror, ['fetch', '--quiet', '--prune', '--no-recurse-submodules', '--no-tags', checkout, '+refs/heads/*:refs/sf-local/heads/*'], FETCH_TIMEOUT_MS);
   } catch (error) {
     notes.push(`local branches not read: ${message(error)}`);
@@ -307,16 +273,13 @@ export async function syncMirror(mirrorsDir: string, name: string, checkout: str
   };
 }
 
-// ---------- The extraction ----------
-
 export interface LandedEntry {
   sha: string;
   full_sha: string;
   author: string;
   mine: boolean;
-  // Committer date, ISO 8601.
   date: string;
-  // A merge commit's subject keeps both: the merged tip's subject, then the merge's own.
+  // A merge puts the merged tip subject first if available.
   subject: string;
   merge: boolean;
   ticket: string | null;
@@ -325,7 +288,6 @@ export interface LandedEntry {
   files_total: number;
   dirs: string[];
   stat: string;
-  // Only when the "why" is shorter than SHORT_WHY_CHARS.
   diff_excerpt?: string;
 }
 
@@ -336,23 +298,23 @@ export interface HitBy {
 
 export interface LiveBranch {
   name: string;
-  // Only in the read checkout (refs/sf-local/heads/*, no remote branch of the name).
+  // No remote branch has this name.
   local: boolean;
   author: string;
   mine: boolean;
-  // The tip's committer date (the newer of the remote and the local tip).
+  // Newer committer date of the remote and local tips.
   date: string;
   age_days: number;
   ahead: number;
   behind: number;
-  // A remote branch with a local one of the same name: the local commits not on the remote.
+  // Commits exclusive to a local branch that has a remote counterpart.
   local_only: number;
   subject: string;
   ticket: string | null;
   landed: boolean;
+  // Main's first-parent history names the ticket, even if this branch has unlanded work.
   earlier_merge: boolean;
-  // Mine and not landed: the files changed against the merge base, those main changed since it
-  // too, and the period's landed commits after the merge base that touched them.
+  // Set for my unlanded branches with a merge base.
   files?: string[];
   overlap?: string[];
   hit_by?: HitBy[];
@@ -360,43 +322,41 @@ export interface LiveBranch {
 
 export interface MyCommit {
   sha: string;
-  // The branch it was found on: "name", or "name (local)".
+  // The Git source ref, with a suffix for checkout branches.
   ref: string;
   date: string;
   subject: string;
   why: string;
   stat: string;
-  // Its full SHA is reachable from the main branch (merged work); a record written before has none.
+  // Reachable from main by full SHA. May be absent in saved records.
   landed?: boolean;
 }
 
 export interface RepoData {
   main: string;
-  // My identity: the read checkout's user.email, or null.
+  // The read checkout's user.email.
   me: string | null;
   landed: LandedEntry[];
   branches: LiveBranch[];
   my_commits: MyCommit[];
-  // What could not be read (a branch Git failed on); the rest is there.
   notes: string[];
 }
 
 export interface ExtractOptions {
-  // The period of the repositories part: (from, to].
+  // The repository window is (from, to].
   from: Date;
   to: Date;
-  // My commits from here, inclusive (the earlier of from and the daily's yesterday), until to.
+  // The commit window is [since, to].
   since: Date;
   me: string | null;
   myWork: boolean;
 }
 
-// The read checkout's user.email, or null.
 export async function myEmail(checkout: string): Promise<string | null> {
   try {
     const email = (await git(checkout, ['config', '--get', 'user.email'])).trim();
     return email === '' ? null : email;
-  } catch { // no user.email set (git config fails): null
+  } catch { // If Git cannot read user.email, there is no author to match.
     return null;
   }
 }
@@ -406,13 +366,12 @@ const inPeriod = (date: string, from: Date, to: Date): boolean => {
   const time = Date.parse(date);
   return time > from.getTime() && time <= to.getTime();
 };
-// My commits' span, [since, to]: since is the daily's yesterday's midnight, which is in its window.
+// Include the start so a daily beginning at midnight can count a commit made then.
 const fromSince = (date: string, since: Date, to: Date): boolean => {
   const time = Date.parse(date);
   return time >= since.getTime() && time <= to.getTime();
 };
 
-// The mirror's main branch: its HEAD, else main, else master.
 export async function mainBranch(mirror: string): Promise<string | undefined> {
   const head = await git(mirror, ['symbolic-ref', '--quiet', '--short', 'HEAD']).then((text) => text.trim(), () => '');
   for (const name of [head, 'main', 'master']) {
@@ -434,7 +393,7 @@ interface CommitFacts {
 
 const RS = '\x1e';
 const US = '\x00';
-// The same separators as Git's format escapes (an argv has no NUL).
+// Pass the NUL separator as a Git format escape because argv cannot hold NUL.
 const RS_FORMAT = '%x1e';
 const US_FORMAT = '%x00';
 
@@ -454,8 +413,6 @@ async function commitFacts(mirror: string, rev: string): Promise<CommitFacts | u
   return parseCommits(await git(mirror, ['log', '-1', COMMIT_FORMAT, rev, '--']))[0];
 }
 
-// The two trees an entry's change is between: its first parent (the empty tree for a root
-// commit) and itself.
 async function emptyTree(mirror: string): Promise<string> {
   return (await git(mirror, ['hash-object', '-t', 'tree', '/dev/null'])).trim();
 }
@@ -470,7 +427,6 @@ async function changeOf(mirror: string, base: string, sha: string, wantExcerpt: 
   return { files, stat, excerpt: result.stdout.toString('utf8').slice(0, DIFF_EXCERPT_CHARS) };
 }
 
-// The top directories of a file list, by how many files each holds, at most three ("." for the root).
 export function topDirs(files: string[]): string[] {
   const counts = new Map<string, number>();
   for (const file of files) {
@@ -481,9 +437,8 @@ export function topDirs(files: string[]): string[] {
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 3).map(([dir]) => dir);
 }
 
-// What landed on the main branch in the period: its first-parent commits, newest first. A merge
-// commit's author and message come from the merged side's tip; its subject keeps both.
-// landedFiles gets each entry's whole file list (the entry keeps at most MAX_FILES), for hit_by.
+// Attribute a merge to the merged tip when available, but diff against the first parent.
+// Keep full file lists so hit_by can find a shared file even past the display limit.
 async function landedOf(mirror: string, main: string, options: ExtractOptions, landedFiles: Map<string, string[]>): Promise<LandedEntry[]> {
   const after = new Date(options.from.getTime() - 1000).toISOString();
   const commits = parseCommits(await git(mirror, ['log', '--first-parent', `--since=${after}`, COMMIT_FORMAT, `refs/heads/${main}`, '--'])).filter((commit) => inPeriod(commit.date, options.from, options.to));
@@ -542,12 +497,6 @@ async function count(mirror: string, range: string): Promise<number> {
   return Number((await git(mirror, ['rev-list', '--count', range, '--'])).trim()) || 0;
 }
 
-// The live branches of the mirror: every remote branch and every local-only branch of the read
-// checkout but the main branch, whose tip is at most LIVE_BRANCH_DAYS old and that has commits not on
-// the main branch. Mine: the tip's author or the author of a commit not on main. landed: every
-// commit's patch is on main (git cherry), or a first-parent commit of main since the merge base names
-// its ticket key (a squash merge; a merge of an earlier tip of this branch does not count).
-// earlier_merge: its ticket key is in a first-parent commit of main at all.
 async function branchesOf(mirror: string, main: string, landed: LandedEntry[], landedFiles: Map<string, string[]>, options: ExtractOptions, notes: string[]): Promise<LiveBranch[]> {
   const { remote, local } = await refsOf(mirror);
   const mainRef = `refs/heads/${main}`;
@@ -561,17 +510,14 @@ async function branchesOf(mirror: string, main: string, landed: LandedEntry[], l
         branches.push(branch);
       }
     } catch (error) {
-      // One branch that Git cannot read leaves the others and what landed.
       notes.push(`branch ${name} not read: ${message(error)}`);
     }
   }
   return branches;
 }
 
-// One live branch, or undefined when it is not live. A remote branch with a local one of the same
-// name is read at the local tip when that holds commits the remote does not (they are my work, not
-// pushed yet): ahead/behind, the merge base, landed and the files. A local-only branch is mine: it
-// exists only in my checkout.
+// Use the local tip for comparisons when it has unpushed commits. The displayed subject and
+// author come from the remote tip when it exists.
 async function branchOf(
   mirror: string, mainRef: string, name: string, own: RefFacts | undefined, mine: RefFacts | undefined, landed: LandedEntry[], landedFiles: Map<string, string[]>,
   options: ExtractOptions, mainChanged: Map<string, string[]>,
@@ -597,6 +543,7 @@ async function branchOf(
   if (ticket !== null) {
     const named = lines(await git(mirror, ['log', '--first-parent', '-E', `--grep=(^|[^A-Za-z0-9])${escapeRegExp(ticket)}([^0-9]|$)`, '--format=%H %P', mainRef, '--']));
     earlier = named.length > 0;
+    // A squash can combine patches, so look for the ticket on main since the branches split.
     if (!isLanded && named.length > 0 && base !== '') {
       const since = new Set(lines(await git(mirror, ['rev-list', '--first-parent', `${base}..${mainRef}`, '--'])));
       for (const line of named) {
@@ -604,7 +551,7 @@ async function branchOf(
         if (sha === undefined || !since.has(sha)) {
           continue;
         }
-        // A merge of an earlier tip of this branch is not this branch's landing.
+        // A merge of an ancestor of this tip cannot prove that the branch landed.
         if (merged !== undefined && (await gitOk(mirror, ['merge-base', '--is-ancestor', merged, tip]))) {
           continue;
         }
@@ -637,19 +584,14 @@ async function branchOf(
   return branch;
 }
 
-// My non-merge commits on every ref of the mirror (refs/sf-local/* too), each once, from since
-// (included) until to, newest first; all of them (only the model's input is capped, capModelInput). Git keeps
-// only commits whose author line holds my email, so the output is mine; the check here is exact.
-// The whole history is walked, without --since: Git stops walking past a commit dated before
-// --since, and committer dates need not fall along the history (clock skew, rewritten history),
-// so an older-dated commit could hide a parent of mine in the window. Each commit's own date decides.
-// landed: the commit is an ancestor of the main branch (mainRef).
+// Walk the full log. Git's --since can stop at an older child and hide a parent in the window.
+// Git searches the whole author line. Check the email field separately.
 async function myCommitsOf(mirror: string, mainRef: string, options: ExtractOptions): Promise<MyCommit[]> {
   if (options.me === null) {
     return [];
   }
   const me = options.me;
-  // The log is read as a stream, record by record, without a size limit: only my commits are kept.
+  // Stream the log so an output limit cannot cut off matching commits.
   const found: Array<Omit<MyCommit, 'stat'> & { full: string }> = [];
   const args = [
     'log', '--all', '--no-merges', '--source', '--fixed-strings', '--regexp-ignore-case', `--author=<${me.trim()}>`,
@@ -673,8 +615,6 @@ async function myCommitsOf(mirror: string, mainRef: string, options: ExtractOpti
   return commits;
 }
 
-// Whether commit is reachable from ref: git merge-base --is-ancestor answers 0 (yes) or 1 (no);
-// any other answer is Git's failure, thrown with its reason.
 async function isAncestor(mirror: string, commit: string, ref: string): Promise<boolean> {
   const result = await runGit(mirror, ['merge-base', '--is-ancestor', commit, ref], 1024, GIT_TIMEOUT_MS, DIGEST_GIT_ENV);
   if (result.code === 0 || result.code === 1) {
@@ -690,7 +630,6 @@ function refName(ref: string): string {
   return ref.replace(/^refs\/(heads|tags)\//, '');
 }
 
-// The Git data of one mirror for the period and the dailies.
 export async function extractRepo(mirror: string, options: ExtractOptions): Promise<RepoData> {
   const main = await mainBranch(mirror);
   if (main === undefined) {
@@ -704,28 +643,19 @@ export async function extractRepo(mirror: string, options: ExtractOptions): Prom
   return { main, me: options.me, landed, branches, my_commits: myCommits, notes };
 }
 
-// ---------- The counts and the model's input cap ----------
-
-// A branch of mine that needs attention: not landed, and files shared with main or more than 10
-// commits behind.
 export const BEHIND_FLAG = 10;
 export function needsAttention(branch: LiveBranch): boolean {
   return branch.mine && !branch.landed && ((branch.overlap?.length ?? 0) > 0 || branch.behind > BEHIND_FLAG);
 }
 
-// The pieces of the model's input the cap may cut: each landed entry and my commit with its date.
 interface Cuttable {
   date: string;
   diff_excerpt?: string;
   why: string;
 }
 
-// Caps the model's input (its JSON) at max characters, a hard bound. In order, each step only while
-// the input is still over: the diff excerpts of the oldest entries, then their "why" texts, then the
-// oldest entries themselves (out of their lists), then the last items of the longest lists left
-// (files, branches, ...), and last the longest texts, cut in half. Deterministic: the same input
-// is cut the same way. Returns the note that says what was left out, or null when nothing was. The
-// input is changed in place.
+// Trim the JSON in place and report what was removed. Entries must belong to input.
+// The size can remain over max when there are no more list items or strings to trim.
 export function capModelInput(input: unknown, entries: Cuttable[], max = MAX_MODEL_INPUT_CHARS): string | null {
   const sizeOf = (): number => JSON.stringify(input).length;
   let size = sizeOf();
@@ -756,7 +686,6 @@ export function capModelInput(input: unknown, entries: Cuttable[], max = MAX_MOD
     }
   }
   size = sizeOf();
-  // The oldest entries, whole.
   const dropped = new Set<unknown>();
   for (const entry of oldest) {
     if (size <= max) {
@@ -772,7 +701,6 @@ export function capModelInput(input: unknown, entries: Cuttable[], max = MAX_MOD
     }
     size = sizeOf();
   }
-  // The last items of the longest lists.
   let items = 0;
   while (size > max) {
     const list = listsOf(input).filter((candidate) => candidate.length > 0).sort((a, b) => b.length - a.length)[0];
@@ -783,7 +711,6 @@ export function capModelInput(input: unknown, entries: Cuttable[], max = MAX_MOD
     items += 1;
     size = sizeOf();
   }
-  // The longest texts, in half.
   let texts = 0;
   while (size > max) {
     const longest = longestText(input);
@@ -807,7 +734,6 @@ export function capModelInput(input: unknown, entries: Cuttable[], max = MAX_MOD
   return `The Git data was over ${max} characters: ${parts.join(', then ')} were left out.`;
 }
 
-// Every list in a JSON value, outer ones first.
 function listsOf(value: unknown, lists: unknown[][] = []): unknown[][] {
   if (Array.isArray(value)) {
     lists.push(value);
@@ -818,7 +744,6 @@ function listsOf(value: unknown, lists: unknown[][] = []): unknown[][] {
   return lists;
 }
 
-// The longest string of a JSON value, with where it is; the first one found among equals.
 function longestText(value: unknown, best?: { holder: Record<string, unknown>; key: string; length: number }): { holder: Record<string, unknown>; key: string; length: number } | undefined {
   if (value === null || typeof value !== 'object') {
     return best;

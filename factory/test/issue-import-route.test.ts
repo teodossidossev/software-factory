@@ -5,7 +5,7 @@
 // for the allowed Atlassian call only, the hook's refusal, the server's sign-in, the checks before
 // any session). Then the Jira points: the points_field setting, the estimate's field and value from
 // the approved reads' results only, the read end to end, and the estimate through Create, write_task
-// and the page's Save, in a workspace whose engine file says classic too.
+// and the page's Save with a stale workspace engine file.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';

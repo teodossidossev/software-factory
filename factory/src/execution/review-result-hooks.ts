@@ -1,11 +1,6 @@
-// The execution's side of the unified review results (src/review-results.ts): one call at the end
-// of each attempt of the Claude review, the gate, the last review's sessions, a workspace's own step
-// and the simplification pass, with what the attempt ended with and the settings it ran under, after the classic code's own
-// checks that the attempt still counts (not cancelled, the same job). Each call writes the attempt's
-// result beside its classic file (src/review-result-store.ts) and never throws: a failure is logged
-// as a gap, and the classic verdicts, records, transitions and counters go on as they would. And the
-// writers of the user's answers over those results: the Skip of the simplification's suggestions
-// (writeSkip) and the gate override of an Accept over a review stop (writeGateOverride).
+// Review result publication and continuation effects for Skip and Accept.
+// A failed result publication logs a gap so verdict recording can proceed.
+// Publish the result before the verdict that cites it so the reference has a target.
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { continuationScope } from './workflow-dispatch.js';
@@ -25,16 +20,12 @@ import type { SimplifyOutput, Suggestion } from '../simplify.js';
 import type { EventRecord } from '../job-events.js';
 import type { TestsRecord } from '../test-command.js';
 
-// The settings of the Claude sessions (the review, the simplification pass, the last review).
 export type ClaudeSettings = Pick<Config, 'reviewModel' | 'reviewEffort'>;
 
 const siteOf = (jobs: JobStore, job: Job): ResultSite => ({ workspace: job.workspace, ticket: job.ticket, stateDir: dirname(jobs.root), cwd: job.worktree ?? '' });
 const classicFile = (jobs: JobStore, job: Job, iteration: number, name: string): string => join(jobs.iterationDir(job.workspace, job.ticket, iteration), name);
 
-// A Claude review's attempt of the iteration; job: the job its end belongs to (#ended), undefined
-// when it was cancelled or the ticket's job is another one: then nothing is recorded. role: joint in
-// a joint round with the gate, else only. Returns the attempt's reference (recordPublishedResult),
-// undefined when nothing was recorded.
+// An undefined job means the attempt was cancelled or belongs to a replaced run.
 export async function recordClaudeReview(jobs: JobStore, job: Job | undefined, iteration: number, outcome: ReviewOutcome, role: ResultRole, settings: ClaudeSettings): Promise<ResultAttemptRef | undefined> {
   if (job === undefined) {
     return undefined;
@@ -44,9 +35,7 @@ export async function recordClaudeReview(jobs: JobStore, job: Job | undefined, i
   }, scrub), scrub, attempt));
 }
 
-// A gate run of the iteration, as recordClaudeReview; its tokens, and the model and effort its
-// settings read as it started (codexRunSettings). ledger: the ledger the run was given; a finding
-// whose item reopens one of its entries keeps that entry's id (ledger_id).
+// Pass the ledger the gate saw so reopened findings cite the right entry.
 export async function recordGate(jobs: JobStore, job: Job | undefined, iteration: number, outcome: GateOutcome, role: ResultRole, settings: CodexRunSettings, ledger: readonly LedgerEntry[] = []): Promise<ResultAttemptRef | undefined> {
   if (job === undefined) {
     return undefined;
@@ -55,7 +44,7 @@ export async function recordGate(jobs: JobStore, job: Job | undefined, iteration
     const made = verdictResult('codex_gate', iteration, outcome.ok ? outcome.output : undefined, GATE_REVIEWER, metricsOf({
       startedAt: outcome.startedAt, endedAt: outcome.endedAt, tokens: outcome.tokens, model: settings.model, effort: settings.reasoning_effort, role,
     }, scrub), scrub, attempt);
-    // verdictResult gives one finding per item, in the items' order.
+    // Match items by index because verdictResult preserves their order.
     const items = outcome.ok ? outcome.output.items : [];
     return { ...made, findings: made.findings.map((finding, index) => {
       const entry = ledger.find((each) => each.id === items[index]?.reopens?.trim());
@@ -64,12 +53,8 @@ export async function recordGate(jobs: JobStore, job: Job | undefined, iteration
   });
 }
 
-// The verdict a review's event records: the reviewer's own and, when the factory's checks change it, the effective one.
 type VerdictOf = (job: Job, output: ReviewOutput) => Promise<{ verdict: Verdict; effective?: Verdict }>;
 
-// A Claude review's end published for the job it belongs to (ReviewsPart's #reviewed, after its
-// result): review.json, with the review method's record and the attempt's reference, and its event
-// (review, or review_failed), ignored when the job no longer awaits review of the iteration.
 export async function publishReviewEnd(jobs: JobStore, job: Job, iteration: number, outcome: ReviewOutcome, method: RecordedSkills, ref: ResultAttemptRef | undefined, verdictOf: (output: ReviewOutput) => ReturnType<VerdictOf>): Promise<void> {
   const ignored = job.state === 'awaiting_review' && job.iteration === iteration ? {} : { ignored: true as const };
   const attempt = ref === undefined ? {} : { result_attempt: ref };
@@ -82,10 +67,6 @@ export async function publishReviewEnd(jobs: JobStore, job: Job, iteration: numb
     : { ts: now(), iteration, type: 'review_failed', reviewer: REVIEWER, error: outcome.message, ...ignored });
 }
 
-// A gate run's end published for the job it belongs to (ReviewsPart's #gated, after its result): its
-// tokens counted for the job, gate.json (the settings it started with, its tokens, times, the
-// attempt's reference and the review method's record) and its event (naming a skill it omitted),
-// ignored when the job no longer awaits review of the iteration.
 export async function publishGateEnd(jobs: JobStore, read: Job, iteration: number, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, ref: ResultAttemptRef | undefined, verdictOf: VerdictOf): Promise<void> {
   const current = read.state === 'awaiting_review' && read.iteration === iteration;
   let job = read;
@@ -106,25 +87,15 @@ export async function publishGateEnd(jobs: JobStore, read: Job, iteration: numbe
     : { ts: now(), iteration, type: 'review_failed', reviewer: GATE_REVIEWER, error: outcome.message, ...ignored });
 }
 
-// A simplification pass of the iteration that ended for this job: offered, the suggestions the ledger
-// guard kept (undefined when the pass failed). Returns the published attempt (recordPublishedResult),
-// which the suggestions' simplify.json binds (SimplifyRecord.result_attempt); undefined when nothing
-// was recorded.
+// Pass only suggestions the ledger guard kept.
 export async function recordSimplify(jobs: JobStore, job: Job, iteration: number, outcome: StructuredOutcome<SimplifyOutput>, offered: readonly Suggestion[] | undefined, settings: ClaudeSettings): Promise<ResultAttemptRef | undefined> {
   return recordPublishedResult(jobs, job, 'simplify', iteration, outcome.startedAt, (scrub, attempt) => simplifyResult(iteration, outcome.ok ? offered : undefined, SIMPLIFIER, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.ok ? outcome.costUsd : null, model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort, role: 'advisory',
   }, scrub), scrub, attempt));
 }
 
-// The user's Skip of the simplification's suggestions (Accept at simplify_offered), once every check
-// of MR preparation passed: the iteration's simplify.json marked skipped (suggestions saved only) and
-// the simplify_chosen event with how many it skipped. record: simplify.json as the Skip read it.
-// Run as a continuation's adapter (continuationScope), the record and the event carry its key; a
-// replay finds the Skip recorded (the iteration's simplify.json skipped) and writes it no more, and
-// appends the event only when none of that continuation is in the log (a cut between the two).
-// In a continuation's journal (src/execution/continuation-journal.ts) both are its effects: skip <iteration>
-// (the skipped_at and the digest of the suggestions it skips, which must still be those saved) and
-// event simplify_chosen.
+// Call after MR preparation checks pass. Replay can append the event if interrupted
+// after writing simplify.json. The journal binds the Skip to the saved suggestions.
 export async function writeSkip(jobs: JobStore, job: Job, record: SimplifyRecord | undefined): Promise<void> {
   const journal = journalOf(job);
   if (journal !== undefined && record !== undefined && 'suggestions' in record) {
@@ -157,12 +128,8 @@ export async function writeSkip(jobs: JobStore, job: Job, record: SimplifyRecord
   });
 }
 
-// The unapplied items of an override, each with the ledger entry it stands for (ledger_id, null for
-// none): a ledger-backed item its own id, an item copied from the stopped verdict (gate) the one its
-// finding holds in the verdict's linked result. A copy may be redacted, reordered or one of a part of
-// the verdict's items, so it is found by its content, redacted alike; equal items reopen the same
-// entry. A linked result that is missing, unreadable or of other items gives none. A failed gate's
-// error stays a string.
+// Compare equally redacted item text because an override can reorder or omit verdict items.
+// Use the linked findings only when their count matches the verdict.
 async function withLedgerIds(jobs: JobStore, job: Job, listed: GateOverride['unapplied'], gate: GateRecord | undefined): Promise<GateOverride['unapplied']> {
   const unapplied = scrubTexts(job, listed);
   if (!Array.isArray(unapplied)) {
@@ -175,11 +142,8 @@ async function withLedgerIds(jobs: JobStore, job: Job, listed: GateOverride['una
   return unapplied.map((item) => ({ ...item, ledger_id: item.id ?? findings[digests.indexOf(digestOf(item))]?.ledger_id ?? null }));
 }
 
-// The user's Accept over a review stop: the iteration's gate override (the findings the Accept waives,
-// as listed, each with its ledger entry: withLedgerIds) and its gate_overridden event; once per
-// iteration, as writeSkip (a continuation's key on both; a replay writes the override no more, and its
-// event only when the log has none of it). gate: the verdict the job stopped with. In a continuation's
-// journal: gate_override <iteration> (the exact override, its text redacted) and event gate_overridden.
+// Write the override before its event so replay can finish a partial write.
+// Pass the verdict the job stopped on to recover linked ledger IDs.
 export async function writeGateOverride(jobs: JobStore, job: Job, override: GateOverride, gate?: GateRecord): Promise<void> {
   const journal = journalOf(job);
   if (journal !== undefined) {
@@ -205,11 +169,8 @@ export async function writeGateOverride(jobs: JobStore, job: Job, override: Gate
   });
 }
 
-// The user's Accept over a failed or unavailable check (kind tests or e2e), once every check of MR
-// preparation passed: the iteration's record accepted_failing (accepted_at, accepted_from, the run's
-// proof and payload kept) and its event (eventOf). In a continuation's journal: check_waiver <kind>
-// (the original record's digest, accepted_at, accepted_from; a record no longer the original refuses
-// the write) and event <kind>.
+// Call after MR preparation checks pass to waive a failed or unavailable check. The journal
+// binds the waiver to the original check record so replay cannot waive a different run.
 export async function writeCheckWaiver(jobs: JobStore, job: Job, kind: 'tests' | 'e2e', record: TestsRecord, from: TestsRecord['outcome'], eventOf: (at: string, waived: TestsRecord) => EventRecord): Promise<void> {
   const iteration = job.iteration;
   const waived = (at: string, accepted: 'failed' | 'unavailable'): TestsRecord => ({ ...record, outcome: 'accepted_failing', accepted_at: at, accepted_from: accepted });
@@ -224,32 +185,25 @@ export async function writeCheckWaiver(jobs: JobStore, job: Job, kind: 'tests' |
   await journaledEvent(jobs, job, kind, () => eventOf(saved.accepted_at, waived(saved.accepted_at, saved.accepted_from)));
 }
 
-// The waiver a journaled Accept saved for the check: what its replay stands on, the record it waived
-// being written already; undefined outside a journal or before the waiver was recorded.
+// A saved waiver can exist before its check record was written.
 export async function savedWaiver(job: Job, kind: 'tests' | 'e2e'): Promise<{ accepted_from: 'failed' | 'unavailable' } | undefined> {
   const scope = journalOf(job);
   return scope === undefined ? undefined : (await savedEffect<{ accepted_from: 'failed' | 'unavailable' }>(scope, 'check_waiver', kind))?.input;
 }
 
-// Whether the job's log holds an event of the type recorded against the continuation.
 export async function hasEvent(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket'>, type: string, continuation: string): Promise<boolean> {
   const text = await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch(() => '');
   return text.split('\n').some((line) => line.includes(`"type":"${type}"`) && line.includes(`"continuation":${JSON.stringify(continuation)}`));
 }
 
-// A simplification pass whose runner ended while it ran, recorded as failed when the job is picked up
-// again (at: the time of that record). How long it ran and the model it reported are unknown.
+// Use the pickup time because the interrupted attempt's duration is unknown.
 export async function recordSimplifyInterrupted(jobs: JobStore, job: Job, iteration: number, at: string, settings: ClaudeSettings): Promise<void> {
   await recordResult(siteOf(jobs, job), 'simplify', classicFile(jobs, job, iteration, 'simplify.json'), at, (scrub, attempt) => simplifyResult(iteration, undefined, SIMPLIFIER, metricsOf({
     startedAt: at, endedAt: '', model: settings.reviewModel, effort: settings.reviewEffort, role: 'advisory',
   }, scrub), scrub, attempt));
 }
 
-// One session of the last review of the iteration (the first one too when it failed and runs once
-// more), for the job it still belongs to, into that iteration's directory as it is (never made
-// here); its tokens and USD as its session measured them (StructuredOutcome.usage). cancelled: a
-// session launched and then cancelled (abort, reset, stop(), a newer iteration's run). Returns the
-// publication that won its name (recordPublishedResult), undefined after a gap (logged).
+// Record each session separately, including a failed session that gets retried.
 export async function recordLastReview(jobs: JobStore, job: Job, iteration: number, outcome: StructuredOutcome<LastReviewOutput>, settings: ClaudeSettings, cancelled = false): Promise<ResultAttemptRef | undefined> {
   return recordPublishedResult(jobs, job, 'last_review', iteration, outcome.startedAt, (scrub, attempt) => lastReviewResult(iteration, outcome.ok ? outcome.output : undefined, LAST_REVIEWER, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null,
@@ -257,8 +211,6 @@ export async function recordLastReview(jobs: JobStore, job: Job, iteration: numb
   }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined));
 }
 
-// One session of the workspace's own step stepId that read the iteration, as recordLastReview; fix:
-// the step's changes go to a Fix (ownStepResult); settings: what the session ran with.
 export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number, stepId: string, outcome: StructuredOutcome<LastReviewOutput>, fix: boolean, settings: ClaudeSettings, cancelled = false): Promise<ResultAttemptRef | undefined> {
   return recordPublishedResult(jobs, job, 'skill', iteration, outcome.startedAt, (scrub, attempt) => ownStepResult(iteration, stepId, outcome.ok ? outcome.output : undefined, fix, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null,

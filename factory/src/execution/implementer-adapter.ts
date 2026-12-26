@@ -1,20 +1,5 @@
-// The Implementer session of a job (createImplementerSession): the session driver with the job's
-// options and hooks. The hooks write the prompt, message, stall and turn-limit events, decide a turn
-// limit's continuation, record the session id and a missing implement skill, and record each turn
-// as an attempt (src/implementer-results.ts): at its dequeue, a fused workflow run's turn stamped on
-// its step's attempt (stampImplementerTurn), then the receipt of the turn running
-// (implementer.active.json) with its iteration and kind; at its settlement, without the job's lock
-// (close() settles while abort holds it), its record, the usage limit or the expired Claude login a
-// working turn's failure reports, or the usage limit of an MR text turn that parks on one
-// (mrTurnParks; its absolute reset, shared with the park), and the receipt removed (a fused run's stamped turn
-// whose record could not be written settled as unknown: settleUnrecordedTurn);
-// the SDK messages go to events.jsonl scrubbed of the login's secrets; the first one that answers a
-// workflow continuation's prompt closes that continuation (#closeContinuation). The session
-// is given the messages that wait for the working job (working-messages.ts): each is
-// recorded as a prompt of the user once the session has it, and its file goes at the first answer after
-// it (#told, #message); an outcome gets the earlier texts of its iteration that a cut kept from
-// publication (#withUnpublished). A record or a
-// receipt that cannot be written is logged as one line and changes nothing of the turn.
+// Connects Implementer turns to job records and pending messages. Abort can hold the operation
+// lock while closing the session, so hooks must not wait for writes queued on that lock.
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { readFile, stat } from 'node:fs/promises';
 import { type ImageRef, withoutImageData } from '../attachments.js';
@@ -51,12 +36,8 @@ import { turnModel, type TurnSelection } from './workflow-step-model.js';
 import { messageAnswered, unpublishedTexts, waitingMessages } from './working-messages.js';
 import { joinedTexts, type WaitingMessage } from '../turn-input.js';
 
-// A turn that ended with its chain going on (a continuation after the turn limit, a
-// stall's resend): the next paid turn passes the final admission first (admittedLaunch: this turn's
-// session settled, from its record, or unknown when its record is missing), mandatory. The refusal the
-// session's chain fails with (SettledTurn.refused, src/session.ts): the budget's, its stop published;
-// or, when the admission or the publication itself fails, workflow_admission_failed, so no next turn
-// starts unadmitted. Undefined: the chain may go on, or the turn's chain does not go on.
+// Recheck the budget before a turn-limit continuation or stall resend. If admission or stop
+// publication fails, refuse the next turn.
 export async function chainAdmission(ports: AdapterPorts, job: Job, end: TurnEnd): Promise<SettledTurn['refused']> {
   const goesOn = (end.kind === 'turn_limit' && end.continued) || (end.kind === 'stall' && end.resent);
   if (!goesOn) {
@@ -70,24 +51,16 @@ export async function chainAdmission(ports: AdapterPorts, job: Job, end: TurnEnd
   }
 }
 
-// The kinds a turn starts as (turnKind). A saved record may also say rebase (TURN_KINDS), the conflict turn of an earlier run.
+// Saved turn records can also contain rebase.
 type LiveTurnKind = Exclude<TurnKind, 'rebase'>;
 
-// The workflow handlers whose attempt a turn of each kind runs as: an implementation the
-// Implementer step's (implement or fix), an MR text turn the MR text step's (a join's child too).
 const STAMPED: Readonly<Record<LiveTurnKind, readonly string[]>> = { implementation: ['implement', 'fix'], mr_text: ['mr_text'] };
 
-// A fused workflow run's turn taken from the queue, stamped on the one active attempt its kind runs as
-// (ADR 0006, "Budget fuse"): in one change of the checkpoint, the attempt's earlier sessions settled
-// (an earlier stamped turn that ended without its record: unknown cost, src/execution/workflow-sessions.ts),
-// then the turn's id in admitted_turn and its start in admitted_at. Once the turn ended without a
-// readable record of that id, its cost is unknown. The same turn again changes nothing. A job
-// whose snapshot is missing, unverifiable or unfused is left unstamped and the
-// call resolves; a checkpoint that cannot be read or changed (checkpoint_conflict too), or no single
-// attempt to stamp, rejects: the caller logs the gap and the turn runs unstamped. Budget checks stay
-// at the stock admission, chainAdmission and the dispatch.
+// Settle earlier sessions in the same checkpoint write that stamps a new turn (ADR 0006, Budget
+// fuse). The stamp lets settlement record unknown cost when the turn's result is missing.
+// A missing, unverifiable or unfused snapshot needs no stamp.
 export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: LiveTurnKind, started: StartedTurn): Promise<void> {
-  const snapshot = await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket), 'workflow').catch(() => undefined); // the recovery's validation judges it
+  const snapshot = await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket), 'workflow').catch(() => undefined);
   if (snapshot?.payload.budget_fuse === undefined) {
     return;
   }
@@ -105,7 +78,7 @@ export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: 
   if (record.admitted_turn === started.attempt) {
     return;
   }
-  const sessions = (await attemptSessions(ports.store.jobs, job, stepHandler(workflow, record.stepId), record, true)) ?? []; // a new turn: the earlier ones ended
+  const sessions = (await attemptSessions(ports.store.jobs, job, stepHandler(workflow, record.stepId), record, true)) ?? [];
   await store.amend((next) => {
     const current = next.attempts[id];
     if (current?.admitted_turn === started.attempt) {
@@ -122,11 +95,7 @@ export async function stampImplementerTurn(ports: AdapterPorts, job: Job, kind: 
   });
 }
 
-// A fused workflow run's stamped turn that ended with no record of its own (its publication failed),
-// settled at once: the active attempt stamped with turn has its sessions settled in ended mode, each
-// once, that turn's unknown keyed by its id (src/execution/workflow-sessions.ts). Otherwise only the
-// budget's pending view would hold it, and an Abort from a park would drop it. An
-// unfused snapshot or no attempt stamped with turn: nothing. A read or a change that fails rejects.
+// Record unknown cost under the turn ID. Aborting a parked job can discard pending costs.
 export async function settleUnrecordedTurn(ports: AdapterPorts, job: Job, turn: string): Promise<void> {
   const store = await checkpointStore(ports, job);
   const snapshot = await store.snapshot();
@@ -136,11 +105,10 @@ export async function settleUnrecordedTurn(ports: AdapterPorts, job: Job, turn: 
     return;
   }
   const record = read!.attempts[id]!;
-  const sessions = (await attemptSessions(ports.store.jobs, job, stepHandler(snapshot!.payload.workflow, record.stepId), record, true)) ?? []; // the turn ended
+  const sessions = (await attemptSessions(ports.store.jobs, job, stepHandler(snapshot!.payload.workflow, record.stepId), record, true)) ?? [];
   await store.amend((next) => next.attempts[id]?.disposition === 'active' && next.attempts[id].admitted_turn === turn && settleSessions(next, next.attempts[id], sessions));
 }
 
-// The skill the Implementer's first prompt runs (/implement, firstPrompt) when chosen, and the event of its absence.
 const IMPLEMENT_SKILL = 'implement';
 const SKILL_MISSING = 'skill_missing';
 
@@ -150,31 +118,23 @@ export interface AdapterPorts {
   settings: SettingsPort;
 }
 
-// A turn's kind as at its dequeue, by the job's state alone: a turn of MR preparation writes the MR text, any other implements.
 export function turnKind(job: Job): LiveTurnKind {
   return job.state === 'preparing_mr' ? 'mr_text' : 'implementation';
 }
 
-// The parks on an expired Claude login a job may make in LOGIN_RETRY_WINDOW_MS; the next failure
-// in that window stops it with LOGIN_EXHAUSTED_CODE and LOGIN_EXHAUSTED_MESSAGE.
+// A job can park this many times for an expired login within LOGIN_RETRY_WINDOW_MS.
 export const LOGIN_RETRY_BUDGET = 3;
 export const LOGIN_RETRY_WINDOW_MS = 30 * 60_000;
 export const LOGIN_EXHAUSTED_CODE = 'session_failed';
 export const LOGIN_EXHAUSTED_MESSAGE = 'The Claude login expired and was not renewed: log in to Claude Code again, then Go on.';
 
-// A failed turn as the settlement (its TurnEnd) and the idle outcome both give it.
 type Failure = { code: string; message: string } & Diagnostics;
 
-// Whether a failure of the job may park it: a turn of a working job that failed with session_failed or turn_failed.
 function parkable(failure: Failure, job: Job | undefined): job is Job {
   return job?.state === 'working' && (failure.code === 'session_failed' || failure.code === 'turn_failed');
 }
 
-// What an expired Claude login does to a failed turn of a working job of the factory's own workspace
-// at at (ISO): park, with the job's login_retries kept from the last LOGIN_RETRY_WINDOW_MS and at
-// appended, while fewer than LOGIN_RETRY_BUDGET are kept; else exhausted. Undefined when the failure
-// is no expired login (loginExpired on its diagnostics) or the job may not park on one. The
-// settlement and the locked idle both decide by it, the idle on the job as it is then.
+// The settlement and idle paths use the same retry window. Pass at as an ISO timestamp.
 export function loginRecovery(failure: Failure, job: Job | undefined, at: string): { kind: 'park'; limit: UsageLimit; retries: string[] } | { kind: 'exhausted' } | undefined {
   if (!parkable(failure, job) || job.workspace !== FACTORY_WORKSPACE) {
     return undefined;
@@ -188,21 +148,16 @@ export function loginRecovery(failure: Failure, job: Job | undefined, at: string
   return kept.length >= LOGIN_RETRY_BUDGET ? { kind: 'exhausted' } : { kind: 'park', limit, retries: [...kept, at] };
 }
 
-// Whether a usage limit that cuts a turn of kind in MR preparation parks its job: the MR text turn alone.
 function mrTurnParks(kind: TurnKind | undefined): boolean {
   return kind === 'mr_text';
 }
 
-// Whether a usage limit may park a failed turn of MR preparation: its MR text turn where that parks
-// (mrTurnParks; kind as the turn's dequeue recorded it), failed with session_failed or turn_failed. An
-// expired login does not.
+// Use the kind recorded when the turn was dequeued. MR text parks only for usage limits.
 export function mrLimitParkable(failure: Failure, job: Job | undefined, kind: TurnKind | undefined): job is Job {
   return job?.state === 'preparing_mr' && mrTurnParks(kind) && (failure.code === 'session_failed' || failure.code === 'turn_failed');
 }
 
-// The limit a failed turn reports, seen at at, with its absolute reset: a working job's usage limit
-// first, else an expired login that may still park (loginRecovery); a turn of kind of
-// MR preparation (mrLimitParkable) only its usage limit.
+// The recorded limit includes the absolute reset time used to park the job.
 export function settledLimit(turn: FinishedTurn, job: Job | undefined, at: string, kind?: TurnKind): SettledTurn['limit'] {
   const { end } = turn;
   const mr = end.kind === 'failed' && mrLimitParkable(end, job, kind);
@@ -220,7 +175,6 @@ export function settledLimit(turn: FinishedTurn, job: Job | undefined, at: strin
   return login?.kind === 'park' ? { at, ...resolveParkLimit(login.limit, at) } : undefined;
 }
 
-// An SDK message for events.jsonl: every string in it scrubbed of the login's secrets; keys and shape kept.
 function scrubbed(value: unknown): unknown {
   if (typeof value === 'string') {
     return scrubCredentials(value);
@@ -234,12 +188,7 @@ function scrubbed(value: unknown): unknown {
   return value;
 }
 
-// The job's session with its worktree as cwd; idle: the end of its queue (TurnsPart's #idle).
-// The guarded launch of an Implementer turn of kind (agentLaunchFor in its role). An Implement or Fix
-// turn's (an implementation, a resumed one too) carries the run's frozen design policy from the snapshot its recovery verified and
-// bound to the checkpoint, the one its context names (design: null without one; unbound or unverified without that recovery, and
-// the launch then refuses, mount_unsafe). Without the step's hooks after MR preparation published a change that no reviewer saw
-// (mr_conflict_turn), and in a job with a target commit while a rebase is open in its worktree.
+// Skip hooks on a conflict turn or a rebase with a delivery target.
 export async function implementerLaunch(ports: AdapterPorts, job: Job, kind: LiveTurnKind): Promise<AgentLaunch | undefined> {
   const { agentLaunch } = await agentLaunchFor(ports, job, kind === 'implementation' ? 'implementer' : kind);
   if (agentLaunch === undefined) {
@@ -249,9 +198,8 @@ export async function implementerLaunch(ports: AdapterPorts, job: Job, kind: Liv
   return hookless ? { ...agentLaunch, hooks: undefined } : agentLaunch;
 }
 
-// The system prompt of every Implementer session of a job, whatever turn opens it: the <rules> block
-// stored at the job's Start, as it is, so jobs with the same rule files share one cached prefix; '' for a job without rules.
-// A rules.md that is there and cannot be read fails the turn: a session without its rules would run and nothing would say so.
+// Read the saved rules verbatim so sessions can share the cached prefix. A missing file is fine.
+// Other read failures stop the turn so it cannot run without its rules.
 async function jobSystemPrompt(jobDir: string): Promise<string> {
   try {
     return await readJobRules(jobDir);
@@ -270,23 +218,16 @@ class ImplementerAdapter {
   readonly #name: string;
   readonly #ticket: string;
   readonly #cwd: string;
-  // The job the session belongs to: records and receipts only while job.json is still it.
   readonly #createdAt: string;
   #iteration: number;
-  // The worktree at the start of the turn running, for its turn limit.
   #start: WorktreeState | undefined;
-  // The model, the limits and the watch the turn running took; undefined before the session's first turn.
   #selected: TurnSelection | undefined;
-  // The turn running, as its dequeue recorded it; undefined when the job could not be read.
   #turn: { attempt: string; iteration: number; kind: LiveTurnKind } | undefined;
-  // The Implementer's step the turn under way belongs to (turnStep), as #turnStarted read the job.
   #step: TurnStep = 'implement';
-  // The attempt of the turn running while its prompt carries a workflow continuation (its launch, or
-  // a Say's continuation) the provider has not answered yet; undefined otherwise.
+  // Attempt awaiting the first answer to a continuation.
   #carrying: string | undefined;
-  // The messages the turn running was given (their requests' IDs) that the agent has not answered after yet.
+  // IDs of messages this turn received and has yet to answer.
   readonly #unanswered = new Set<string>();
-  // The iteration's texts from before the session's run under way (#withUnpublished), read by its first turn.
   #unpublished: { texts: string | undefined } | undefined;
 
   constructor(ports: AdapterPorts, job: Job, workspace: Workspace, idle: (outcome: IdleOutcome) => Promise<void>) {
@@ -305,25 +246,18 @@ class ImplementerAdapter {
         cwd, maxTurns: config.maxTurns, claudePath: config.claudePath, sessionId: job.session_id ?? undefined, sandbox: config.sandbox,
         turnLimitContinues: config.turnLimitContinues,
         systemPrompt: () => jobSystemPrompt(jobs.dir(name, ticket)),
-        // Each turn's model, limits and watch of its Bash calls: those its workflow froze while the run is on the workflow engine, else the settings (workflow-step-model.ts).
         turnOptions: async () => (this.#selected = await turnModel(ports, job)),
-        // sf smoke's probe only, in mode dontAsk: undefined and false for every real job's state directory.
+        // The smoke probe runs in dontAsk mode and stays inside the sandbox.
+        // The probe allowance is scoped to the smoke run's state directory.
         allowCommands: probe !== undefined ? [probe] : undefined,
         smokeMode: probe !== undefined,
-        // The Implementer's skills the job's start recorded for the turn's step, in the folder it recorded (else the
-        // snapshot link), bound read-only under the wrapper of each turn: a later sync or choice does not change them.
-        // A pin-bearing job has none recorded (its pinned skills are its guarded launch's).
+        // Pinned skill instructions come from the guarded launch, so omit the session's skill list.
         skills: async () => ((await pinBearing(jobs.dir(name, ticket))) ? [] : implementerSkills(config.stateDir, jobs.eventsPath(name, ticket), this.#step)),
-        // Built by the session's first turn, again for every session the factory creates, with
-        // the session's own temporary folder kept; under the wrapper (the sandbox on) its skills readable.
-        // A workflow run's Implement and Fix turns read the prototype their guarded launch mounts (mounted: agent-runs.ts's
-        // launchMounts of the turn's own launch, from the policy that launch carries; never a snapshot read of its own).
+        // Use the guarded launch's mounts so path denials match what the turn can read.
         pathDenials: (sessionTmp, mounted) => pathDenials({
           session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: cwd, sessionTmp, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot,
           wrappedSkills: config.sandbox !== undefined, mounted,
         }),
-        // The guarded launch of each turn, in the turn's role (turnKind), from the job as
-        // it is then (the claim's job when it can no longer be read).
         agentLaunch: () => this.#agentLaunch(job),
       },
       {
@@ -334,16 +268,12 @@ class ImplementerAdapter {
         turnFinished: (turn) => this.#turnFinished(turn),
         prompt: (prompt, continued, images, by, said, say, attempt, launch) => this.#prompt(prompt, continued, images, by, said, say, attempt, launch),
         turnLimit: (turn) => this.#turnLimit(turn),
-        // The session ended a stream stuck after its result; the turn goes on with that result.
         streamStuck: (waitedS) => jobs.appendEvent(name, ticket, { ts: now(), iteration: this.#iteration, type: 'turn_stream_stuck', waited_s: waitedS }),
-        // The session ended a turn whose Bash call hung: its instruction goes again, or the job stops.
         toolStalled: (stall, action) => jobs.appendEvent(name, ticket, {
           ts: now(), iteration: this.#iteration, type: 'tool_stalled', tool: stall.tool, command: stall.command, open_s: stall.openS, reason: stall.reason, action,
         }),
-        // A turn's sandbox failed to start on a denied entry gone since and starts again: one event each.
         sandboxRestarted: (restart) => jobs.appendEvent(name, ticket, { ts: now(), iteration: this.#iteration, type: 'sandbox_restarted', ...restart }),
         message: (message, attempt) => this.#message(message, attempt),
-        // The user's messages to the working job.
         waiting: () => this.#waiting(),
         told: (message, attempt) => this.#told(message, attempt),
         idle: (outcome) => idle(this.#withUnpublished(outcome)),
@@ -359,13 +289,11 @@ class ImplementerAdapter {
     console.error(resultGapLine({ workspace: this.#name, ticket: this.#ticket }, 'implementer'));
   }
 
-  // The job as job.json holds it, while it is still the session's; undefined otherwise or unreadable.
   async #ownJob(): Promise<Job | undefined> {
     const job = await this.#ports.store.jobs.read(this.#name, this.#ticket).catch(() => undefined);
     return job?.created_at === this.#createdAt ? job : undefined;
   }
 
-  // A turn taken from the queue: its iteration (the job's next) and kind, and its receipt.
   async #turnStarted(started: StartedTurn): Promise<void> {
     this.#turn = undefined;
     try {
@@ -376,16 +304,15 @@ class ImplementerAdapter {
       const turn = { attempt: started.attempt, iteration: job.iteration + 1, kind: turnKind(job) };
       this.#turn = turn;
       this.#step = turnStep(job, turn.kind === 'mr_text');
-      // The stamp before the receipt and any result; best effort: a gap is logged and the turn runs unstamped.
+      // Stamp before writing the receipt so recovery can account for a missing result.
       await stampImplementerTurn(this.#ports, job, turn.kind, started).catch(() => this.#gap());
       await writeReceipt(this.#dir, { created_at: this.#createdAt, started_at: started.startedAt, ...turn });
-    } catch { // the receipt only: logged, and the turn runs as it would
+    } catch { // Receipt or turn setup failed. Log the gap and let the turn run.
       this.#gap();
     }
   }
 
-  // A turn ended: its record (with the usage limit a working job's failure reports), then its receipt
-  // removed. at: the one time of the settlement, its end and the limit's.
+  // Publish before clearing implementer.active.json so recovery can detect an interrupted turn.
   async #turnFinished(finished: FinishedTurn): Promise<SettledTurn | undefined> {
     const at = now();
     const job = await this.#ownJob();
@@ -398,30 +325,28 @@ class ImplementerAdapter {
       try {
         const scrub = new Redactor({ cwd: this.#cwd, secrets: await factoryTokens({ stateDir: config.stateDir }) });
         ref = await recordImplementerResult(this.#dir, turnResult(finished, { iteration: turn.iteration, kind: turn.kind, endedAt: at, model: finished.requested, limit }, scrub));
-      } catch { // the record only: logged, the classic outcome stands
+      } catch { // Result publication failed. Log the gap and continue settlement.
         this.#gap();
       }
       await clearReceipt(this.#dir, this.#createdAt, finished.attempt).catch(() => this.#gap());
-      // No record of the turn: a fused run's stamped turn charged unknown now, so a park or an Abort cannot lose it.
       await (ref === undefined ? settleUnrecordedTurn(this.#ports, job, finished.attempt).catch(() => this.#gap()) : undefined);
     }
     const refused = job === undefined ? undefined : await chainAdmission(this.#ports, job, finished.end);
     return { ref, at, limit, ...(refused !== undefined ? { refused } : {}) };
   }
 
-  // say: a held Say's delivery evidence (runner.ts's sayMarker), kept on the prompt's record with the
-  // turn's attempt; launch: a journaled continuation's launch of the turn (its key), kept there too.
+  // Keep the Say marker or continuation launch key with the attempt for delivery proof.
   async #prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said: string | undefined, say?: string, attempt?: string, launch?: string): Promise<void> {
     const { jobs } = this.#ports.store;
     const current = await jobs.read(this.#name, this.#ticket);
     this.#iteration = (current?.iteration ?? 0) + 1;
-    // The images by name, type and size only, never their bytes.
+    // Keep prompt image contents out of the event log. Record only name, type and size.
     const sent = images === undefined ? undefined : await Promise.all(images.map(async (image) => ({
       name: image.name, type: image.type,
       bytes: current?.attachments?.find((record) => record.name === image.name)?.bytes ?? (await stat(image.path).then((info) => info.size, () => 0)),
     })));
     await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(launch !== undefined ? { launch } : {}) });
-    // A message that is the turn's own prompt is answered as one told in it; those of a turn that ended wait on.
+    // Treat a Say used as the prompt like a message delivered during the turn.
     this.#unanswered.clear();
     const own = sayRequestOf(say);
     if (own !== undefined) {
@@ -429,30 +354,28 @@ class ImplementerAdapter {
     }
     this.#carrying = launch !== undefined || own?.continuation !== undefined ? attempt : undefined;
     this.#start = await this.#worktreeState(current);
-    // A prompt sent starts a new chain: the continuations of the last one no longer show.
+    // Clear the saved count when a prompt starts a new chain.
     if (continued === 0 && current?.turn_limit !== undefined) {
       void this.#recordTurnLimit(undefined).catch(console.error);
     }
   }
 
-  // The messages that wait for the job, while it is the session's own and in working (MR preparation's turns take none),
-  // but those the turn running was given already, its own prompt among them (a request applied again after a crash).
+  // Exclude messages already delivered to this turn, including a Say that supplied its prompt.
   async #waiting(): Promise<WaitingMessage[]> {
-    const given = new Set(this.#unanswered); // a copy: #message removes IDs from the set while the folder is read here
+    // Copy the IDs so an answer during the file read cannot cause redelivery to this turn.
+    const given = new Set(this.#unanswered);
     const job = await this.#ports.store.jobs.read(this.#name, this.#ticket);
     return job?.created_at === this.#createdAt && job.state === 'working' ? (await waitingMessages(this.#dir)).filter(({ id }) => !given.has(id)) : [];
   }
 
-  // The turn's session has a message: its prompt's record alone. The turn it came into goes on as it was.
   async #told({ id, text, say }: WaitingMessage, attempt: string): Promise<void> {
     await this.#ports.store.jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt: text, by: 'user', say, attempt });
     this.#unanswered.add(id);
   }
 
-  // The outcome of a working job's turns, its text followed by the iteration's earlier ones that no publication had
-  // (unpublishedTexts: a message followed them or waited, then a failure, a limit, a Pause or a dead runner): the answers to a Fix
-  // may stand there alone. A log that cannot be read stops the job as a failed publication does, so none goes missing unseen.
-  // It awaits nothing: the session is not busy any more, and a runner that finds nothing under way ends.
+  // Include earlier unpublished text, which may contain the only answers to a Fix. If the log
+  // cannot be read, fail publication instead of silently losing those answers.
+  // Keep this synchronous. The session looks idle by this point and runner shutdown can begin.
   #withUnpublished(outcome: IdleOutcome): IdleOutcome {
     const earlier = this.#unpublished?.texts;
     this.#unpublished = undefined;
@@ -463,7 +386,6 @@ class ImplementerAdapter {
       : { ok: false, code: 'publish_failed', message: 'The Report and Patch could not be published.', startedAt: outcome.startedAt, settled: outcome.settled };
   }
 
-  // Those texts, read as the session's run begins; undefined when the job or its log cannot be read (logged).
   async #readUnpublished(): Promise<string | undefined> {
     const { jobs } = this.#ports.store;
     try {
@@ -479,41 +401,35 @@ class ImplementerAdapter {
     }
   }
 
-  // attempt: the turn's (StartedTurn.attempt), kept on the record (a Say's delivery proof reads it).
+  // Keep the attempt on each answer so Say delivery proof can match it to its prompt.
   async #message(message: SDKMessage, attempt?: string): Promise<void> {
     const { jobs } = this.#ports.store;
     const { stateDir } = this.#ports.settings.config;
-    // No image bytes in events.jsonl: a Read of an image returns them; no secret of the login either.
+    // SDK messages may contain image bytes or login credentials.
     await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, message: scrubbed(withoutImageData(message)) as SDKMessage, ...(attempt !== undefined ? { attempt } : {}) });
     if (answered(message)) {
-      // The answer's record first: a message whose file is gone was answered. A file that cannot be removed fails the
-      // turn, or the message would start turn after turn.
+      // Log the answer first so a removed file proves it was answered. Fail the turn if the
+      // file cannot be removed, or the message could be delivered again and again.
       for (const id of [...this.#unanswered]) {
         await messageAnswered(this.#dir, id);
         this.#unanswered.delete(id);
       }
     }
     if (attempt !== undefined && attempt === this.#carrying && answered(message)) {
-      // Once for each prompt, its answer's record written (the proof reads it there). Queued, not awaited, as #recordSession.
+      // The journal needs the logged answer as proof. Queue finalization without waiting.
       this.#carrying = undefined;
       void this.#closeContinuation().catch((error: unknown) => console.error(error));
     }
     if (message.type === 'system' && message.subtype === 'init' && message.permissionMode === this.session.permissionMode) {
-      // Queued, not awaited: the session must never wait for the lock (abort holds it while
-      // it closes the session).
+      // Abort holds the operation lock while it waits for this session to close.
       void this.#recordSession(message.session_id);
     }
-    // A pin-bearing job asks for no implement skill by its command (its pinned skills are read, never invoked).
     if (message.type === 'system' && message.subtype === 'init' && !message.slash_commands.includes(IMPLEMENT_SKILL) && !(await pinBearing(this.#dir)) && turnSkills(await jobSkills(stateDir, jobs.eventsPath(this.#name, this.#ticket)), this.#step).includes(IMPLEMENT_SKILL)) {
       await this.#recordSkillMissing();
     }
   }
 
-  // The provider answered a continuation's prompt: the job's journaled continuations whose effects all
-  // have their proof now are closed as the runner closes them before it ends (finalizeJournals; no
-  // handler runs), so the job takes commands while the turn goes on. One left open, or a failure (a
-  // job.json that cannot be read among them: rejected, never taken for a job that is gone), is the
-  // gate's at the turn's end.
+  // Finalize journals with recorded proof so the job can take commands during the turn.
   #closeContinuation(): Promise<void> {
     return this.#ports.locks.locked(async () => {
       const job = await this.#ports.store.jobs.read(this.#name, this.#ticket);
@@ -525,7 +441,6 @@ class ImplementerAdapter {
     });
   }
 
-  // The worktree's state for the turn limit; undefined (no change seen) when Git fails.
   async #worktreeState(job: Job | undefined): Promise<WorktreeState | undefined> {
     if (job?.base_commit === null || job?.base_commit === undefined) {
       return undefined;
@@ -538,10 +453,7 @@ class ImplementerAdapter {
     }
   }
 
-  // A turn of the job ended at maxTurns: go on with a continuation when the worktree
-  // changed since start and the turn was not repeating itself, and the chain has one left (the
-  // session's bound, turn.allowed); else the plain reason it stops. The cap is the one the turn ran
-  // with (#selected: a turn at its limit has taken its selection). Never waits for the lock.
+  // Use the same cap the turn ran with. Queue the count update without waiting for the lock.
   async #turnLimit(turn: LimitedTurn): Promise<LimitAnswer> {
     const { maxTurns, frozenCap: frozen } = this.#selected!;
     const end = await this.#worktreeState(await this.#ports.store.jobs.read(this.#name, this.#ticket));
@@ -558,8 +470,6 @@ class ImplementerAdapter {
     return { prompt: CONTINUE_PROMPT };
   }
 
-  // Writes the continuations of the job's current chain (undefined: a new chain began). Queued,
-  // not awaited by the session's hooks, as #recordSession.
   #recordTurnLimit(turnLimit: Job['turn_limit']): Promise<void> {
     const { jobs } = this.#ports.store;
     return this.#ports.locks.locked(async () => {
@@ -572,16 +482,14 @@ class ImplementerAdapter {
     });
   }
 
-  // The session's init message lists no implement skill: /implement reaches the model as plain text.
-  // Recorded once per job (none when the event log has one); the job carries on.
+  // Without the skill, Claude receives /implement as plain text.
   async #recordSkillMissing(): Promise<void> {
     const { jobs } = this.#ports.store;
-    // A log not there yet has no record.
     const log = await readFile(jobs.eventsPath(this.#name, this.#ticket), 'utf8').catch(() => '');
     const recorded = (line: string): boolean => {
       try {
         return (JSON.parse(line) as { type?: unknown }).type === SKILL_MISSING;
-      } catch { // a line that is not JSON is no record of it
+      } catch { // A malformed log line cannot prove the event was recorded.
         return false;
       }
     };
@@ -597,7 +505,6 @@ class ImplementerAdapter {
       if (job !== undefined && job.session_id !== sessionId) {
         await jobs.write({ ...job, session_id: sessionId });
       }
-      // The run's verified session: its opaque handle saved with its scratch's reference.
       if (job?.created_at === this.#createdAt) {
         const owner = { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, vendor: 'claude' as const, step_id: IMPLEMENTER_SESSION };
         await recordScratchSession(this.#dir, scratchKey(IMPLEMENTER_SESSION, IMPLEMENTER_SESSION), owner, sessionId).catch((error: unknown) => console.error(error));
@@ -605,7 +512,6 @@ class ImplementerAdapter {
     });
   }
 
-  // The guarded launch of the turn about to start (the job as it is now, else the claim's), in its role (implementerLaunch).
   async #agentLaunch(claimed: Job): Promise<AgentLaunch | undefined> {
     const job = (await this.#ownJob()) ?? claimed;
     return implementerLaunch(this.#ports, job, turnKind(job));

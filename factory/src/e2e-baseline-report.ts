@@ -1,19 +1,9 @@
-// The E2E comparison's report contract and its verdict (src/execution/e2e-baseline.ts runs it): a run
-// of a workflow claim whose e2e command opts into the comparison (baseline: frozen_target) leaves
-// E2E_ARTIFACT_DIR/spec-results.json, an E2eSpecReportV1: UTF-8 JSON, schema_version 1 and a
-// nonempty specs list of { id, outcome } rows, each id a nonempty string of at most
-// MAX_SPEC_ID_CHARS characters and unique in the list, at most MAX_REPORT_SPECS rows, the file at
-// most MAX_SPEC_REPORT_BYTES (src/e2e-artifacts.ts reads it as a regular file of a single link). The
-// job's run lists every spec that failed as failed. The run at the job's frozen delivery target
-// (target_commit) is given exactly those IDs (E2E_SPEC_SELECTION) and reports each of them, and
-// nothing else, as passed, failed, missing or skipped; it exits normally, with 0 exactly when every
-// one passed. The verdict: every selected spec failed on the target too (reproduced: no Fix, the
-// e2e_failed stop), at least one passed there and none is missing or skipped (fixable: an E2E Fix
-// that names the specs that pass on the target), or anything else (inconclusive: the
-// e2e_unavailable stop, its reason). The E2E-FAILED lines of the output stay display-only.
-// The comparison is kept as baseline-comparison.txt beside the job's e2e attempt (src/result-evidence.ts):
-// the target commit, the times known, the verdict, its reason and each selected spec's two
-// outcomes, every label redacted (comparisonText) and an ordinal in place of a withheld one.
+// Compares a job's failed specs with the same IDs at its frozen delivery target.
+// For frozen_target, write E2eSpecReportV1 JSON in UTF-8 to E2E_ARTIFACT_DIR/spec-results.json.
+// The job's report must list every spec that failed.
+// At the target, run exactly the IDs in E2E_SPEC_SELECTION and report an outcome for each.
+// Exit normally with 0 exactly when all selected specs pass. E2E-FAILED lines are display only.
+// Evidence, when saved, goes in baseline-comparison.txt with redacted or numbered labels.
 import { constants as osConstants } from 'node:os';
 import { MAX_SPEC_REPORT_BYTES, type SpecReportRead } from './e2e-artifacts.js';
 import type { E2eRecord, TargetEnding } from './e2e-command.js';
@@ -21,10 +11,8 @@ import type { Redactor } from './redact.js';
 import { cleanOutput, fence, fixEnding, inlineCommand } from './test-command.js';
 
 export { MAX_SPEC_REPORT_BYTES };
-// The rows a report holds at most, and the characters of an ID.
 export const MAX_REPORT_SPECS = 50;
 export const MAX_SPEC_ID_CHARS = 500;
-// The outcomes a row may have.
 export const SPEC_OUTCOMES = ['passed', 'failed', 'missing', 'skipped'] as const;
 export type SpecOutcome = (typeof SPEC_OUTCOMES)[number];
 
@@ -33,20 +21,17 @@ export interface E2eSpecReportV1 {
   specs: Array<{ id: string; outcome: SpecOutcome }>;
 }
 
-// The verdict of a comparison.
 export const BASELINE_DISPOSITIONS = ['reproduced', 'fixable', 'inconclusive'] as const;
 export type E2eBaselineDisposition = (typeof BASELINE_DISPOSITIONS)[number];
 
-// One selected spec: its ID and how it ended on the job's worktree (always failed) and on the
-// target (not run: the target run gave no valid outcome for it).
+// Every selected spec failed on the job worktree.
 export interface SpecPair {
   id: string;
+  // 'not run' means the comparison could use no outcome for this spec.
   target: SpecOutcome | 'not run';
 }
 
-// A comparison: the verdict, the target commit, when the target run started and ended (absent when
-// it never ran), why (a sentence of the factory's own words) and the selected specs in the order of
-// the job's report.
+// Pairs follow the job report order. Times may be absent when the target command did not run.
 export interface E2eBaselineComparison {
   disposition: E2eBaselineDisposition;
   target_commit: string;
@@ -56,22 +41,16 @@ export interface E2eBaselineComparison {
   pairs: SpecPair[];
 }
 
-// Bytes as UTF-8 text, or undefined when they are not valid UTF-8.
 function utf8(bytes: Buffer): string | undefined {
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch { // the decoder's only failure: bytes that are not UTF-8
+  } catch { // Non-UTF-8 bytes have no text value.
     return undefined;
   }
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// A spec report as read (collectArtifacts' specReport): the report, or why it is not one (a sentence
-// for the comparison's reason). Absent, unreadable, a link, a file of more than one link, too
-// large, not UTF-8 or not JSON, another schema version, an empty or over-long specs list, a row
-// without a nonempty string id of at most MAX_SPEC_ID_CHARS characters or without a known outcome,
-// and an id given twice are each refused.
 export function parseSpecReport(read: SpecReportRead | undefined): { report: E2eSpecReportV1 } | { invalid: string } {
   if (read === undefined || 'absent' in read) {
     return { invalid: 'the run left no spec report' };
@@ -89,7 +68,7 @@ export function parseSpecReport(read: SpecReportRead | undefined): { report: E2e
   let value: unknown;
   try {
     value = JSON.parse(text);
-  } catch { // the parser's only failure: text that is not JSON
+  } catch { // Invalid JSON cannot support a comparison.
     return { invalid: 'the spec report is not JSON' };
   }
   if (!isObject(value) || value.schema_version !== 1) {
@@ -122,8 +101,6 @@ export function parseSpecReport(read: SpecReportRead | undefined): { report: E2e
   return { report: { schema_version: 1, specs: rows } };
 }
 
-// The specs the job's failed run failed, by its report: every row of outcome failed, in order; why
-// there are none to compare otherwise (an invalid report, or one that names no failed spec).
 export function primaryFailures(read: SpecReportRead | undefined): { failed: string[] } | { invalid: string } {
   const parsed = parseSpecReport(read);
   if ('invalid' in parsed) {
@@ -133,18 +110,10 @@ export function primaryFailures(read: SpecReportRead | undefined): { failed: str
   return failed.length === 0 ? { invalid: "the job's run failed but its spec report lists no failed spec" } : { failed };
 }
 
-// Whether the command's ending (its forwarder's record on fd 3) agrees with the sandbox's exit
-// status: an exit by that status itself, a signal by 128 plus its number.
 const endingAgrees = (ending: TargetEnding, status: number): boolean => (ending.kind === 'exit' ? ending.code === status : 128 + osConstants.signals[ending.signal] === status);
 
-// The comparison of the job's failed specs (failed, in order) with the target run: its record, its
-// report and how its command ended (ending: the forwarder's record, absent when its fd 3 gave none
-// that is valid). Inconclusive when the run did not end normally (a timeout, a run that could not
-// happen, no exit code, then an ending that is absent or disagrees with the exit status, or a signal
-// that killed the command), its report is invalid, names another set of specs than those selected or
-// disagrees with the exit code (0 exactly when every spec passed), or a spec was missing or skipped;
-// otherwise reproduced when every spec failed again, else fixable. An exit of 143 by the command's
-// own exit is an exit like any other.
+// A reproduced or fixable verdict requires proof of a normal exit and a complete spec report.
+// Exit 143 can also mean SIGTERM, so check the forwarder's ending against the sandbox status.
 export function compareTarget(failed: readonly string[], record: E2eRecord, read: SpecReportRead | undefined, target: string, ending?: TargetEnding): E2eBaselineComparison {
   const times = { started_at: record.started_at, ended_at: record.ended_at };
   const notRun = (reason: string): E2eBaselineComparison => ({ disposition: 'inconclusive', target_commit: target, ...times, reason, pairs: failed.map((id) => ({ id, target: 'not run' })) });
@@ -192,15 +161,10 @@ export function compareTarget(failed: readonly string[], record: E2eRecord, read
   return compared('fixable', `${passed} of the ${pairs.length} failed specs passed at the target`);
 }
 
-// A comparison that never reached the target run's report: inconclusive with its reason, each
-// selected spec not run (none when the job's report gave none).
 export function inconclusive(target: string, reason: string, failed: readonly string[] = []): E2eBaselineComparison {
   return { disposition: 'inconclusive', target_commit: target, reason, pairs: failed.map((id) => ({ id, target: 'not run' })) };
 }
 
-// The Fix section of a compared failure (titled E2E): the command and how it ended, then the specs
-// that failed on the worktree and passed at the target (labels: as the verified comparison names
-// them), without the output's tail: the specs that failed at the target too are not the change's.
 export function e2eBaselineFixContent(record: E2eRecord, target: string, labels: readonly string[]): string {
   const listed = labels.join('\n');
   const marks = fence(listed);
@@ -213,18 +177,14 @@ export function e2eBaselineFixContent(record: E2eRecord, target: string, labels:
   ].join('\n');
 }
 
-// The start of a spec line of the comparison's text: the job's outcome, then the target's.
 const PAIR_PREFIX = '- failed, then ';
 const HEADER = 'E2E comparison with the frozen delivery target';
 
-// A label as one line: every control character a space.
 // eslint-disable-next-line no-control-regex
 const oneLine = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ');
 
-// The comparison as its evidence file holds it: the target commit, the times known, the verdict and
-// its reason, then one line per selected spec, its two outcomes first and its label last. Each label
-// and the reason cleaned as a log is (cleanOutput), on one line, and redacted (freeText); a label the
-// redactor would withhold, or every label without a redactor, is "spec <N>" (its 1-based place).
+// readComparison depends on this text format. Labels that cannot be shown use their 1-based
+// position so they can be referenced without exposing their text.
 export function comparisonText(comparison: E2eBaselineComparison, redactor: Pick<Redactor, 'freeText' | 'withholds'> | undefined): string {
   const label = (id: string, index: number): string => {
     const clean = oneLine(cleanOutput(id));
@@ -245,9 +205,7 @@ export function comparisonText(comparison: E2eBaselineComparison, redactor: Pick
   ].join('\n');
 }
 
-// What a comparison's evidence file says, read back from its text (comparisonText's form): the
-// target commit, the verdict and the labels of the specs that passed at the target, in order;
-// undefined when the text is not of that form.
+// The Fix uses passing labels from saved evidence so withheld labels stay numbered.
 export function readComparison(text: string): { target_commit: string; disposition: E2eBaselineDisposition; passing: string[] } | undefined {
   const lines = text.split('\n');
   if (lines[0] !== HEADER) {

@@ -1,41 +1,29 @@
-// The managed preview's relay (src/managed-preview.ts): the factory's listener on
-// 127.0.0.1:<port>, reserved before the sandbox starts, and its streams to the bridge inside the
-// sandbox (src/preview-bridge.ts) over the bridge's stdin and stdout.
-//
-// A request is relayed only when it has exactly one Host header, 127.0.0.1:<port>, and an
-// origin-form target (a path starting with /); CONNECT and upgrades are refused. Hop-by-hop headers
-// (Connection, the headers it names, Keep-Alive, Proxy-*, TE, Trailer, Transfer-Encoding, Upgrade)
-// go both ways, and so do the request's Cookie and Authorization and the answer's Set-Cookie and
-// Clear-Site-Data: the preview never sees or sets the browser's credentials for 127.0.0.1.
-//
-// The streams: BridgeMux numbers each, frames its bytes and passes the bridge's frames back; a
-// stream whose unread data passes MAX_BUFFERED_BYTES is cancelled, and output the pipe cannot take
-// waits for its drain. Closing the relay ends its listener, every connection and every stream.
+// Reserve a loopback port before the sandbox starts and relay HTTP through the bridge.
+// The sole Host must be 127.0.0.1:<port>. Targets start with /. Refuse CONNECT and upgrades.
+// Strip hop-by-hop headers and those named by Connection. Keep the browser's Cookie and
+// Authorization out of preview requests, and Set-Cookie and Clear-Site-Data out of replies.
+// This prevents credential leaks and browser state changes through those headers.
 import { createServer, type IncomingMessage, request, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { Duplex, type Readable, type Writable } from 'node:stream';
 import { dataFrames, encodeFrame, type Frame, FrameDecoder, MAX_BUFFERED_BYTES, MAX_STREAMS } from './preview-bridge.js';
 
-// The headers that never cross the relay, besides those Connection names.
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 const REQUEST_DROPPED = new Set(['cookie', 'authorization']);
 const RESPONSE_DROPPED = new Set(['set-cookie', 'clear-site-data']);
-// How long one readiness probe may take.
 const PROBE_TIMEOUT_MS = 2000;
 
-// The streams over one bridge's pipes: input carries frames to the bridge, output its frames back.
 export class BridgeMux {
   readonly #input: Writable;
   readonly #output: Readable;
   readonly #streams = new Map<number, Duplex>();
-  // The streams whose reader is behind: the bridge's output stays paused until each of them read or ended.
+  // A slow reader pauses the shared bridge output until every blocked stream reads or closes.
   readonly #behind = new Set<Duplex>();
   readonly #decoder = new FrameDecoder();
   #next = 1;
   #closed = false;
   #ended!: () => void;
-  // Settles once the mux closed: closed by the relay, or the bridge's pipes ended, failed or sent a
-  // malformed frame (the bridge is gone, and no request reaches the preview again).
+  // Pipe failures and malformed frames close the mux and end all requests.
   readonly closed = new Promise<void>((resolve) => {
     this.#ended = resolve;
   });
@@ -47,7 +35,7 @@ export class BridgeMux {
       let frames: Frame[];
       try {
         frames = this.#decoder.push(chunk);
-      } catch { // a malformed frame from the sandbox: every stream ends
+      } catch { // A malformed frame closes every stream.
         this.close();
         return;
       }
@@ -62,7 +50,6 @@ export class BridgeMux {
     return this.#streams.size;
   }
 
-  // A new stream to the preview's port; undefined when the relay is closed or MAX_STREAMS are open.
   open(): Duplex | undefined {
     if (this.#closed || this.#streams.size >= MAX_STREAMS) {
       return undefined;
@@ -92,7 +79,7 @@ export class BridgeMux {
         callback(error);
       },
     });
-    // A cancel from the bridge: destroyed without answering it.
+    // A bridge cancel tells the relay to drop the stream without replying.
     stream.once('bridge-cancel', () => {
       cancelled = true;
       stream.destroy(new Error('The preview closed the connection.'));
@@ -102,7 +89,6 @@ export class BridgeMux {
     return stream;
   }
 
-  // Every stream destroyed; no stream opens after.
   close(): void {
     this.#closed = true;
     this.#ended();
@@ -128,7 +114,6 @@ export class BridgeMux {
     }
   }
 
-  // A stream's reader caught up (it read, or the stream ended): the output goes on once none is behind.
   #caughtUp(stream: Duplex): void {
     if (this.#behind.delete(stream) && this.#behind.size === 0 && !this.#closed) {
       this.#output.resume();
@@ -157,8 +142,6 @@ export class BridgeMux {
   }
 }
 
-// The headers of one side as [name, value] pairs from raw headers, without the hop-by-hop ones,
-// those Connection names and the dropped ones.
 function relayedHeaders(raw: readonly string[], dropped: ReadonlySet<string>): Array<[string, string]> {
   const named = new Set<string>();
   for (let index = 0; index < raw.length; index += 2) {
@@ -176,8 +159,6 @@ function relayedHeaders(raw: readonly string[], dropped: ReadonlySet<string>): A
   return kept;
 }
 
-// Why a request is refused, or undefined to relay it: exactly one Host of 127.0.0.1:<port>, an
-// origin-form target, no CONNECT and no upgrade.
 export function refusal(req: Pick<IncomingMessage, 'method' | 'url' | 'rawHeaders'>, port: number): string | undefined {
   const raw = req.rawHeaders;
   const hosts: string[] = [];
@@ -205,15 +186,13 @@ export function refusal(req: Pick<IncomingMessage, 'method' | 'url' | 'rawHeader
   return undefined;
 }
 
-// A running relay: its listener on the reserved port and its streams.
 export interface PreviewRelay {
   readonly port: number;
-  // The bridge's pipes once the sandbox runs; requests before it answer 503.
+  // Attach after startup. Requests before attachment get 503.
   attach(mux: BridgeMux): void;
   close(): Promise<void>;
 }
 
-// Answers a refusal without a body worth keeping.
 function refuse(res: ServerResponse, status: number, text: string): void {
   if (!res.headersSent) {
     res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
@@ -221,7 +200,7 @@ function refuse(res: ServerResponse, status: number, text: string): void {
   res.end(`${text}\n`);
 }
 
-// The relay's listener on 127.0.0.1:port; rejects with the listen error (EADDRINUSE when the port is busy).
+// A busy port rejects with EADDRINUSE.
 export async function reserveRelay(port: number): Promise<PreviewRelay> {
   let mux: BridgeMux | undefined;
   const sockets = new Set<Socket>();
@@ -236,10 +215,10 @@ export async function reserveRelay(port: number): Promise<PreviewRelay> {
       refuse(res, 503, 'The preview is not available.');
       return;
     }
-    // The request below hears of a stream's end through its own listener; a cancel after it never throws.
+    // Keep an error listener for a bridge cancel that arrives after the request finishes.
     stream.on('error', () => undefined);
     const headers = relayedHeaders(req.rawHeaders, REQUEST_DROPPED);
-    // No agent: createConnection gives the request its stream, and the request closes it after the answer.
+    // Use one bridge stream per request and bypass the HTTP agent.
     const upstream = request({ method: req.method, path: req.url, headers: headers.flat(), setHost: false, createConnection: () => stream as unknown as Socket });
     upstream.on('response', (answer) => {
       res.writeHead(answer.statusCode ?? 502, relayedHeaders(answer.rawHeaders, RESPONSE_DROPPED).flat());
@@ -288,11 +267,8 @@ export async function reserveRelay(port: number): Promise<PreviewRelay> {
   };
 }
 
-// One readiness probe through the relay: GET path with the preview's Host; ready on a direct 2xx
-// answer (a redirect is not followed and stays pending), pending on anything else. The status
-// decides as soon as the answer's head arrives: its body is never read, the connection is dropped
-// (a streaming answer that never ends is ready too). timeoutMs bounds the whole probe, head
-// included, however the preview trickles its bytes. The path goes out as requestTarget(path).
+// Read only the response headers so a streaming body cannot delay readiness.
+// Require a direct 2xx. The deadline covers the whole probe, including slow headers.
 export function probe(port: number, path: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<'ready' | 'pending'> {
   const target = requestTarget(path);
   return new Promise((resolve) => {
@@ -312,10 +288,7 @@ export function probe(port: number, path: string, timeoutMs = PROBE_TIMEOUT_MS):
   });
 }
 
-// A readiness path (the workflow schema's: one leading slash, no whitespace, control, backslash,
-// query or fragment) as an HTTP request target: every character outside printable ASCII goes as
-// its UTF-8 bytes, percent-encoded, so /健康 asks for /%E5%81%A5%E5%BA%B7 and /é for /%C3%A9.
-// Printable ASCII, a % escape the path already holds included, goes as it is.
+// Encode non-ASCII path text as UTF-8 percent escapes. Preserve existing escapes.
 export function requestTarget(path: string): string {
   return path.replace(/[^\x21-\x7e]+/gu, (run) => [...Buffer.from(run, 'utf8')].map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`).join(''));
 }

@@ -55,6 +55,7 @@ const dgNextDigest = (slot: Date, weekdays: boolean): DgWords => [
 ];
 
 const DG_STATE_WORDS: Readonly<Partial<Record<JobState, DgWords>>> = {
+  running_step: ['Running a workflow step', 'Изпълнява стъпка от процеса'],
   awaiting_review: ['In review', 'В преглед'],
   preparing_mr: ['Writing the MR text', 'Пише текста на MR'],
   needs_human: ['Waits for you', 'Чака теб'],

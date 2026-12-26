@@ -32,6 +32,7 @@ const STATE_HEAD: Readonly<Record<JobState, string>> = {
 function roundLine(job: JobRow): string {
   const change = [...(shownDetail()?.history ?? [])].reverse().find((entry) => 'to' in entry && entry.to === job.state);
   const since = clock(change?.ts ?? job.updated_at);
+  if (outsideRounds(job)) return since === '' ? '' : `Since ${since}`;
   return `Round ${shownIteration(job)}${since === '' ? '' : `, since ${since}`}`;
 }
 
@@ -63,7 +64,7 @@ function renderHead(): void {
     tab.setAttribute('aria-selected', String(ui.screen === screen));
     tab.append(el('span', 'kbd', key));
     if (screen === 'mr') {
-      tab.setAttribute('title', mrAvailable() ? 'The merge request text' : 'No merge request yet: the text is written at Clean');
+      tab.setAttribute('title', mrAvailable() ? 'The merge request text' : job.state === 'completed' ? 'This workflow made no merge request' : 'No merge request yet: the text is written at Clean');
     }
     switcher.append(tab);
   }
@@ -88,7 +89,8 @@ function renderHead(): void {
   const end = running ? Date.now() : Date.parse(job.updated_at);
   t2.append(el('span', '', `${dur(end - Date.parse(job.created_at))} since the start`), wsChip(job.workspace));
   t2.append(...dependencyLines(keyOf(job), dependencyGraph(), 'span').lines);
-  keepFocus(byId('jhead'), () => byId('jhead').replaceChildren(crumbs, t1, tools, t2, progressStrip(job, shownDetail()), switcher));
+  const strip = outsideRounds(job) ? [] : [progressStrip(job, shownDetail())];
+  keepFocus(byId('jhead'), () => byId('jhead').replaceChildren(crumbs, t1, tools, t2, ...strip, switcher));
 }
 
 const mrAvailable = (): boolean => shownDetail()?.mr === true;
@@ -125,7 +127,7 @@ function availability(action: string, job: JobRow | null): string {
   if (job === null) return 'the job is loading.';
   if (action === 'review-mr') return mrAvailable() ? '' : 'no MR text yet: written at Clean.';
   if (state.pending.has(pendingId(action, keyOf(job)))) {
-    return PENDING_REASONS[action] ?? 'its request is out; waiting for its outcome.';
+    return pendingReason(action, job.early_step === true);
   }
   const unresolved = state.unresolved.get(keyOf(job));
   // Let Abort through the unknown-outcome hold so the user can stop known MR preparation.
@@ -191,7 +193,7 @@ function setOutcome(key: string, outcome: Outcome | null): void {
 const actionResult = (result: unknown): ActionResult => (result !== null && typeof result === 'object' ? (result as ActionResult) : {});
 
 // A successful HTTP response can report a failed job action.
-function describeOutcome(action: string, result: unknown): Outcome {
+function describeOutcome(action: string, result: unknown, earlyStep: boolean): Outcome {
   const data = actionResult(result);
   const detail = data.error ? `${data.error.code}: ${data.error.message}` : '';
   if (action === 'archive') {
@@ -249,7 +251,7 @@ function describeOutcome(action: string, result: unknown): Outcome {
     return { level: 'ok', text: `Dismissed ${counted(data.dismissed, 'comment')} of the last review.` };
   }
   if (action === 'retry') {
-    return { level: 'ok', text: `MR preparation runs again (state ${data.state}).` };
+    return { level: 'ok', text: earlyStep ? 'The workflow step runs again.' : `MR preparation runs again (state ${data.state}).` };
   }
   if (action === 'accept') {
     return { level: 'ok', text: `Accepted over the gate: the factory prepares the MR of iteration ${data.iteration} (state ${data.state}).` };
@@ -266,11 +268,15 @@ function describeOutcome(action: string, result: unknown): Outcome {
       : { level: 'ok', text: `Settled ${data.id}: ${status} (state ${data.state}).` };
   }
   if (action === 'pause') {
+    if (data.state === 'paused' && data.step === 'workflow_step') {
+      return { level: 'ok', text: `Paused during the workflow step: nothing of the job runs; the worktree and the branch ${data.branch} stay. Resume goes on from there.` };
+    }
     return data.state === 'paused'
       ? { level: 'ok', text: `Paused${data.step ? ` during the ${data.step}` : ''}: nothing of the job runs; the worktree, the branch ${data.branch} and the session stay.` }
       : { level: 'warn', text: `Not paused: the step had ended as the job stopped; the job is ${data.state}.` };
   }
   if (action === 'resume') {
+    if (data.step === 'workflow_step' || data.state === 'running_step') return { level: 'ok', text: 'Resumed the workflow step.' };
     // Paused MR preparation returns no step name. A usage-limit park returns the interrupted step.
     // Both replay with the saved Task copy and report any edits without applying them.
     // Recovery can stop the job again before the reply.
@@ -391,13 +397,14 @@ function ticketDialog(): HTMLDialogElement {
 }
 
 // Return false on cancellation or when a ticket dialog is already open.
-function askTicket(action: string, ticket: string): Promise<boolean> {
+function askTicket(action: string, ticket: string, earlyStep: boolean): Promise<boolean> {
   if (state.ticketAsk !== null) {
     return Promise.resolve(false);
   }
   const dialog = ticketDialog();
   byId('remote-confirm-title').textContent = `Type ${ticket} to continue`;
-  byId('remote-confirm-text').textContent = `${ACTION_LABELS[action]} from another device: ${REMOTE_CONFIRM_TEXT[action]}`;
+  const what = action === 'retry' && earlyStep ? 'it runs the workflow step again.' : REMOTE_CONFIRM_TEXT[action];
+  byId('remote-confirm-text').textContent = `${ACTION_LABELS[action]} from another device: ${what}`;
   const input = byIdAs('remote-confirm-input', 'input');
   input.value = '';
   const ok = byIdAs('remote-confirm-ok', 'button');
@@ -451,9 +458,10 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   if (state.pending.has(id)) {
     return;
   }
+  const earlyStep = jobByKey(key)?.early_step === true;
   if (state.remote && (await confirmActions(key)).includes(action)) {
     const ticket = key.slice(key.indexOf('/') + 1);
-    if (state.pending.has(id) || !(await askTicket(action, ticket)) || state.pending.has(id)) {
+    if (state.pending.has(id) || !(await askTicket(action, ticket, earlyStep)) || state.pending.has(id)) {
       return;
     }
     body = { ...body, confirm: ticket };
@@ -462,7 +470,7 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   if (!state.unresolved.has(key)) {
     clearDoubt(key);
   }
-  const waiting: Outcome = { level: 'pending', text: PENDING_TEXT[action] ?? '' };
+  const waiting: Outcome = { level: 'pending', text: pendingText(action, earlyStep) };
   setOutcome(key, waiting);
   renderComposer();
   refreshStop();
@@ -474,7 +482,7 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   const runAt = jobByKey(key)?.created_at ?? '';
   try {
     const result = await post(`api/jobs/${jobPath(key)}/${action}`, body);
-    outcome = describeOutcome(action, result);
+    outcome = describeOutcome(action, result, earlyStep);
     if (action === 'mr-status') {
       noteMrRead(key, runAt, actionResult(result));
     }
@@ -642,9 +650,9 @@ function openConfirm(action: string): void {
     approve: job.state === 'handed_over'
       ? `Pushes branch ${pushed} to origin from your checkout: the factory's commit when you did not commit on the branch, else your commits on the job's base. Your uncommitted changes stay in your checkout and are not pushed.`
       : `Pushes branch ${pushed} to origin: the one commit the factory prepared at Clean, rebased onto ${onto}. Nothing is committed or rebased now; a tip edited by hand is refused unless pushed as it is.`,
-    abort: `Ends the job on branch ${job.branch}: the Implementer session stops and queued messages are dropped. The branch and its worktree stay as they are.`,
-    archive: `Archives the job: its worktree is removed and ${job.ticket} leaves the board. The branch ${job.branch} and its commits stay.`,
-    restart: `Starts ${job.ticket} again from its current Task file, as a new job on a fresh worktree and branch from ${job.base}. Thrown away: the Implementer session${job.state === 'paused' || job.state === 'needs_human' ? ' and its queued messages' : ''}, the worktree${typeof job.worktree === 'string' ? ` ${job.worktree}` : ''} with its uncommitted changes (unless kept below) and the branch ${job.branch}, deleted only when it has no commit beyond the base and was never pushed: otherwise nothing is touched and the restart is refused. The job's history is archived as sf reset does.`,
+    abort: `Ends the job on branch ${job.branch}: ${job.early_step === true ? 'its workflow step stops' : 'the Implementer session stops and queued messages are dropped'}. The branch and its worktree stay as they are.`,
+    archive: job.state === 'completed' ? 'Archives the job\'s record. Any remaining worktree and branch stay in place.' : `Archives the job: its worktree is removed and ${job.ticket} leaves the board. The branch ${job.branch} and its commits stay.`,
+    restart: `Starts ${job.ticket} again from its current Task file, as a new job on a fresh worktree and branch from ${job.base}. Thrown away: ${job.early_step === true ? '' : `the Implementer session${job.state === 'paused' || job.state === 'needs_human' ? ' and its queued messages' : ''}, `}the worktree${typeof job.worktree === 'string' ? ` ${job.worktree}` : ''} with its uncommitted changes (unless kept below) and the branch ${job.branch}, deleted only when it has no commit beyond the base and was never pushed: otherwise nothing is touched and the restart is refused. The job's history is archived as sf reset does.`,
     accept: job.stop_code === 'e2e_failed' || job.stop_code === 'e2e_unavailable'
       ? `Accepts iteration ${job.iteration} without passing e2e specs; the job records it, and so does the merge request's text where it lists the checks.`
       : job.stop_group === 'tests'

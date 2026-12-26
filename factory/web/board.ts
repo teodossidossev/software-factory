@@ -11,7 +11,7 @@ const isQueued = (row: TicketRow): row is QueuedRow => Number.isInteger(row.queu
 
 const RESTARTABLE: readonly JobState[] = ['failed', 'aborted'];
 // A job waiting for a usage limit holds its slot.
-const RUNNING: readonly JobState[] = ['starting', 'working', 'awaiting_review', 'preparing_mr', 'waiting_limit'];
+const RUNNING: readonly JobState[] = ['starting', 'working', 'running_step', 'awaiting_review', 'preparing_mr', 'waiting_limit'];
 const REFRESH_MS = 15000;
 const IDLE_REFRESH_MS = 60000;
 const TOAST_MS = 6000;
@@ -35,6 +35,8 @@ function shownIteration(job: JobRow): number {
   return Math.max(1, underWay ? job.iteration + 1 : job.iteration);
 }
 
+const pausedWords = (job: JobRow): string => `Paused by you during ${job.early_step === true ? 'a workflow step' : `iteration ${shownIteration(job)}`}`;
+
 function reviewSentence(it: number, { review, gate }: ReviewersNow): string {
   if (review === null || gate === null || (!review && !gate)) {
     return `Awaiting review of iteration ${it}`;
@@ -50,30 +52,36 @@ function sentence(job: JobRow, reviewers?: ReviewersNow): string {
       return 'The worktree is being created and the Implementer starts';
     case 'working':
       return `The Implementer is working on iteration ${it}`;
+    case 'running_step':
+      return 'Running a workflow step';
     case 'paused':
-      return `Paused by you during iteration ${it}`;
+      return pausedWords(job);
     case 'waiting_limit': {
+      const early = job.early_step === true;
+      const place = early ? 'workflow step' : `iteration ${it}`;
       if (job.limit?.kind === 'login') {
-        return job.limit.reset_seen === true ? `The Claude login retry is due (iteration ${it})` : `Waiting for the Claude login to renew (retry at ${limitClock(job) ?? 'its time'}, iteration ${it})`;
+        return job.limit.reset_seen === true ? `The Claude login retry is due (${place})` : `Waiting for the Claude login to renew (retry at ${limitClock(job) ?? 'its time'}, ${place})`;
       }
       const who = LIMIT_PROVIDERS[job.limit?.provider ?? ''] ?? 'The';
       if (job.limit?.reset_seen === true) {
-        return `The ${who} usage limit reset during iteration ${it}; the job waits for you`;
+        return `The ${who} usage limit reset during ${early ? 'a ' : ''}${place}; the job waits for you`;
       }
-      return `Waiting for limits: the ${who} usage limit resets at ${limitClock(job) ?? 'its reset'} (iteration ${it})`;
+      return `Waiting for limits: the ${who} usage limit resets at ${limitClock(job) ?? 'its reset'} (${place})`;
     }
     case 'awaiting_review':
       return reviewSentence(it, reviewers ?? { review: claudeOn(job), gate: true });
     case 'preparing_mr':
       return typeof job.preparation_label === 'string' && job.preparation_label !== '' ? job.preparation_label : 'Writing the MR text';
     case 'needs_human':
-      return stopEntry(job.stop_code, job.error?.message).sentence(job).replace(/\.$/, '');
+      return jobStop(job).sentence(job).replace(/\.$/, '');
     case 'ready_for_human_review':
       return 'Reviews are clean and the MR text is written. Push when you are happy';
     case 'handed_over':
       return checkoutLine(job);
     case 'pushed':
       return `Pushed at ${clock(job.updated_at)}`;
+    case 'completed':
+      return 'Workflow completed';
     case 'aborted':
       return 'Aborted by you. The branch stays';
     default:
@@ -90,6 +98,9 @@ function nowLine(job: JobRow): { who: string; what: string } {
   }
   if (job.state === 'preparing_mr') {
     return { who: 'MR writer', what: 'writing the MR text' };
+  }
+  if (job.state === 'running_step') {
+    return { who: 'Factory', what: 'running a workflow step' };
   }
   return { who: 'Implementer', what: 'starting' };
 }
@@ -312,7 +323,7 @@ function lastJobState(row: TicketRow): JobState | null {
 
 function isPlanned(row: TicketRow): boolean {
   const last = lastJobState(row);
-  return last === null || RESTARTABLE.includes(last);
+  return last === null || last === 'completed' || RESTARTABLE.includes(last);
 }
 
 const landingOf = (job: JobRow): string | null => (typeof job.landing === 'string' && job.landing !== '' ? job.landing : null);
@@ -341,13 +352,14 @@ interface Placed {
   paused: JobRow[];
   you: Array<JobRow | TicketRow>;
   stopped: JobRow[];
+  completed: JobRow[];
   pushed: JobRow[];
 }
 
-// Hide failed or aborted jobs queued again. Put plans waiting for answers in Needs you even if
-// queued. For other plans, an existing job takes precedence over a draft or unqueued plan.
+// Hide failed, aborted or completed jobs queued again. Put plans waiting for answers in Needs you
+// even if queued. For other plans, an existing job takes precedence over a draft or unqueued plan.
 function placeAll(): Placed {
-  const placed: Placed = { next: [], blocked: [], unqueued: [], drafts: [], working: [], paused: [], you: [], stopped: [], pushed: [] };
+  const placed: Placed = { next: [], blocked: [], unqueued: [], drafts: [], working: [], paused: [], you: [], stopped: [], completed: [], pushed: [] };
   const queuedKeys = new Set<string>();
   const planned = (state.tickets ?? []).filter(isPlanned);
   for (const row of planned) {
@@ -366,6 +378,10 @@ function placeAll(): Placed {
     } else if (RESTARTABLE.includes(job.state)) {
       if (!queuedKeys.has(keyOf(job))) {
         placed.stopped.push(job);
+      }
+    } else if (job.state === 'completed') {
+      if (!queuedKeys.has(keyOf(job))) {
+        placed.completed.push(job);
       }
     } else if (job.state === 'pushed' && !isMerged(job)) {
       placed.pushed.push(job);
@@ -860,6 +876,9 @@ function renderBoard(): void {
   }
   if (placed.stopped.length > 0) {
     you.push(groupOf('you', 'stopped', 'Stopped, waiting for restart or archive', placed.stopped.map(needsCard), true));
+  }
+  if (placed.completed.length > 0) {
+    you.push(groupOf('you', 'completed', 'Completed, waiting for archive', placed.completed.map(needsCard), true));
   }
   if (placed.pushed.length > 0) {
     you.push(groupOf('you', 'pushed', 'Pushed, waiting for merge', placed.pushed.map(needsCard), true));

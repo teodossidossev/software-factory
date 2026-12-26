@@ -360,6 +360,15 @@ test('digest client: Working now on the app\'s card (state words and when), the 
   assert.equal(sourceFold(many.page).querySelector('summary')!.textContent, 'Съставен от 2 комита и 0 изпълнения · Made from 2 commits and 0 jobs');
 });
 
+test('digest client: a job at a running workflow step says so in both languages', async () => {
+  const running = record({ in_progress: [job('SHOP-10', 'running_step', '2026-11-08T10:00:00.000Z')] });
+  const { page } = await openDigest(running, { store: storage(new Map([['sf-digest-lang', 'en']])) });
+  const words = (): string => part(page, 'shop', 'working').querySelector('.dg-state')!.textContent;
+  assert.equal(words(), 'Running a workflow step');
+  await choose(page, 'local');
+  assert.equal(words(), 'Изпълнява стъпка от процеса');
+});
+
 test('digest client: Merged by colleagues: per followed repository with others\' landings, its name and headline, the newest three, then a closed "<N> more"; none without one', async () => {
   const { page } = await openDigest(record());
   const merged = digest(page).querySelector('.dg-colleagues')!;

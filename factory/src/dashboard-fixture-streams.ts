@@ -5,6 +5,21 @@ export const DAY = '2026-12-10';
 export const at = (time: string, day = DAY): string => `${day}T${time}:00.000Z`;
 export const GATE_ROUNDS_MESSAGE = "The gate's fix rounds without progress since its first fix reached 5, the limit of SF_GATE_MAX_ROUNDS (5); the fix was not applied. Open blocker or major findings: 2 (1 raised by the last review, 0 of them reopened; 1 carried from earlier rounds).";
 
+// A job of a workspace's own steps. The first is between its steps, the second has ended.
+export const RUNNING_STEP_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  { k: '1', ts: at('10:58'), it: 0, who: 'claude', t: 'own_step', step: 'read_feedback', summary: 'Most readers liked the short greeting. Three asked for their name in it.', comments: 1, to_fix: 0, error: null, findings: [
+    { severity: 'advice', path: 'docs/feedback.md', line: 12, text: '[question] Does this reader mean the start page?', source: 'read_feedback' },
+  ] },
+  { k: '2', ts: at('11:00'), it: 0, who: 'factory', t: 'note', text: 'Grouping the feedback by theme.' },
+];
+export const COMPLETED_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  { k: '1', ts: at('10:48'), it: 0, who: 'claude', t: 'own_step', step: 'read_greetings', summary: 'The three greetings are a formal one, a casual one and one with the reader’s name.', comments: 0, to_fix: 0, error: null, findings: [] },
+  { k: '2', ts: at('10:59'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 0, to_fix: 0, error: null, findings: [] },
+  { k: '3', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'completed', code: null, msg: null },
+];
+
 export const STREAM: StreamEntry[] = [
   { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-1.', first: 'Implement SF-1.', task_changed: false },
   { k: '1', ts: at('09:20'), it: 0, who: 'implementer', t: 'text', text: 'Fixture stream message: the greeting now names the whole world.' },

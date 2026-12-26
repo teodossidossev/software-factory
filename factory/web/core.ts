@@ -8,7 +8,7 @@ const READ_TIMEOUT_MS = 10000;
 type LoadKind = 'jobs' | 'workspaces' | 'tickets';
 const LOADING_TEXT = 'Loading…';
 const LOAD_FAILED_TEXT = 'Could not load the factory’s data. Trying again…';
-const TERMINAL_STATES: readonly JobState[] = ['pushed', 'aborted', 'failed'];
+const TERMINAL_STATES: readonly JobState[] = ['pushed', 'completed', 'aborted', 'failed'];
 const ON_LIMIT_RULES: readonly OnLimitRule[] = ['resume-then-queue', 'resume-only', 'wait'];
 // A server action without an entry yields undefined.
 const ACTION_LABELS: Readonly<Record<string, string>> = {
@@ -62,6 +62,10 @@ const PENDING_TEXT: Readonly<Record<string, string>> = {
   'merged-archive': 'Marking it merged and archiving…',
   'screenshots-confirm': 'Confirming the screenshots…',
 };
+// Retry at a workflow step before the first change runs that step, not the MR preparation.
+const pendingReason = (action: string, earlyStep: boolean): string => (action === 'retry' && earlyStep ? 'the workflow step is being started again.'
+  : PENDING_REASONS[action] ?? 'its request is out; waiting for its outcome.');
+const pendingText = (action: string, earlyStep: boolean): string => (action === 'retry' && earlyStep ? 'Starting the workflow step again…' : PENDING_TEXT[action] ?? '');
 const ARM_MS = 4000;
 const ARMED_TITLES: Readonly<Record<string, string>> = {
   'merged-archive': 'Marks the job merged and archives it: the worktree is removed and the Task file archived; no branch is checked or deleted. Click twice.',

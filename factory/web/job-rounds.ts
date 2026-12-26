@@ -8,8 +8,9 @@ const SHOW_EVERYTHING_KEY = 'sf-stream-show-everything';
 let everything: boolean | null = null;
 const everythingShown = (): boolean => (everything ??= store.get(SHOW_EVERYTHING_KEY) === 'on');
 
-// The display number `n` is null for MR preparation. `it` selects the published iteration's
-// Report and is null until a changes entry records the publication.
+// The display number `n` is null for MR preparation and 0 for the workflow steps before the first
+// change. `it` selects the published iteration's Report and is null until a changes entry records
+// the publication.
 interface Round {
   id: string;
   n: number | null;
@@ -61,6 +62,10 @@ function groupRounds(list: readonly ShownEntry[]): Round[] {
       published = true;
       current.it ??= entry.it;
     }
+  }
+  // Entries from before the first round join it, unless workflow steps ran there.
+  if (prefix.some((entry) => entry.t === 'state' && entry.to === 'running_step')) {
+    return [{ id: 'steps', n: 0, it: null, entries: prefix }, ...rounds];
   }
   if (prefix.length > 0) {
     const first = rounds[0] ?? open(1);
@@ -202,7 +207,7 @@ function readBody(entry: ShownEntry): Array<Node | string> | 'same' | null {
     case 'text':
       return entry.who === 'implementer' || entry.who === 'mr' ? 'same' : null;
     case 'state':
-      return entry.to === 'needs_human' || (typeof entry.text === 'string' && entry.text !== '') ? 'same'
+      return ['needs_human', 'running_step', 'completed'].includes(entry.to) || (typeof entry.text === 'string' && entry.text !== '') ? 'same'
         : entry.from === 'needs_human' ? [el('b', '', `After the stop: ${STATE_TEXT(entry)}`)] : null;
     case 'verdict':
       return [readVerdict(entry)];
@@ -262,7 +267,7 @@ function roundEntries(round: Round, everything: boolean): HTMLElement[] {
     if (body === null) {
       continue;
     }
-    const { node, label } = entryHtml(entry, prev);
+    const { node, label } = entryHtml(entry, prev, round.n === 0);
     prev = label;
     if (body !== 'same') {
       node.querySelector('.body')?.replaceChildren(...body);
@@ -285,7 +290,7 @@ function roundNode(round: Round, current: boolean, everything: boolean): HTMLEle
   head.setAttribute('aria-expanded', String(open));
   const summary = el('span', 'rsum', roundSummary(round));
   summary.setAttribute('title', summary.textContent ?? '');
-  head.append(el('b', 'rname', round.n === null ? 'MR preparation' : `Round ${round.n}`), summary, el('span', 'rchips'), el('span', 'rtime', roundTime(round, current)));
+  head.append(el('b', 'rname', round.n === null ? 'MR preparation' : round.n === 0 ? 'Workflow steps' : `Round ${round.n}`), summary, el('span', 'rchips'), el('span', 'rtime', roundTime(round, current)));
   head.querySelector('.rchips')?.append(...roundChips(round, current));
   item.append(head);
   if (open) {
@@ -298,10 +303,12 @@ function roundNode(round: Round, current: boolean, everything: boolean): HTMLEle
 
 function roundsBar(rounds: readonly Round[]): HTMLElement[] {
   const all = shownEntries();
-  const numbered = rounds.filter((round) => round.n !== null).length;
+  const numbered = rounds.filter((round) => round.n !== null && round.n > 0).length;
+  const stepsAlone = rounds.length === 1 && rounds[0]?.n === 0;
   const stops = all.filter((entry) => entry.t === 'state' && entry.to === 'needs_human').length;
   const messages = all.filter((entry) => entry.t === 'user').length;
-  const counts = el('span', 'rcount', `${counted(numbered, 'round')}${state.streamEnd ? '' : ' loaded'} · ${counted(stops, 'stop')} · ${counted(messages, 'message')} to the job`);
+  // Workflow steps alone have no rounds and take no messages, so only their stops count.
+  const counts = el('span', 'rcount', stepsAlone ? counted(stops, 'stop') : `${counted(numbered, 'round')}${state.streamEnd ? '' : ' loaded'} · ${counted(stops, 'stop')} · ${counted(messages, 'message')} to the job`);
   const allOpen = rounds.length > 0 && rounds.every((round, index) => roundOpen(round, index === rounds.length - 1));
   const openAll = button('linkish', allOpen ? 'Close all rounds' : 'Open all rounds', { rounds: allOpen ? 'close' : 'open' });
   openAll.disabled = rounds.length === 0;

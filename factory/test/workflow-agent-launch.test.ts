@@ -274,16 +274,21 @@ test('the login hold publishes its native stop at once, with no decision request
 
 test('the dashboard\'s words: the login hold\'s reason, button and instruction are the factory\'s; a workflow sandbox refusal has its own words for the native stop and the request, the classic copy stays', async () => {
   const source = await readFile(new URL('../../web/stop-words.ts', import.meta.url), 'utf8');
-  const entry = /^ {2}workflow_auth_refresh_required: \{\n {4}reason: '([^']+)', button: \(\) => '([^']+)',\n {4}sentence: \(\) => '([^']+)',$/m.exec(source);
+  // Each word stands beside the one for a step before the first change; the factory's is the other one.
+  const entry = /^ {2}workflow_auth_refresh_required: \{\n {4}reason: '([^']+)', button: \(job: JobRow\) => \(job\.early_step === true \? '[^']+' : '([^']+)'\),\n {4}sentence: \(job: JobRow\) => \(job\.early_step === true \? '[^']+' : '([^']+)'\),$/m.exec(source);
   assert.ok(entry !== null, 'web/stop-words.ts has the login hold\'s words');
   assert.deepEqual(entry.slice(1), [AUTH_REFRESH_REASON, AUTH_REFRESH_BUTTON, AUTH_REFRESH_INSTRUCTION]);
   assert.match(source, new RegExp(`^const WORKFLOW_SANDBOX_STOP = '${WORKFLOW_SANDBOX_STOP}';$`, 'm'));
   assert.match(source, /The Implementer's sandbox could not start\$\{said\(job\)\}\. Fix it on this machine, then tell it to go on\./);
   assert.match(source, /function stopEntry\(code: unknown, message\?: unknown\): StopWords/);
+  // The pages read a job's own stop through jobStop, which gives the message to stopEntry.
+  assert.match(source, /^const jobStop = \(job: JobRow\): StopWords => .* : stopEntry\(job\.stop_code, job\.error\?\.message\)\);$/m);
   for (const file of ['board.ts', 'board-cards.ts']) {
-    assert.match(await readFile(new URL(`../../web/${file}`, import.meta.url), 'utf8'), /stopEntry\(job\.stop_code, job\.error\?\.message\)/, file);
+    const page = await readFile(new URL(`../../web/${file}`, import.meta.url), 'utf8');
+    assert.match(page, /\bjobStop\(job\)/, file);
+    assert.doesNotMatch(page, /\bstopEntry\(/, file);
   }
-  assert.match(await readFile(new URL('../../web/job-screens.ts', import.meta.url), 'utf8'), /stopEntry\(entry\.stop_code, entry\.msg\) : stopEntry\(job\.stop_code, job\.error\?\.message\)/);
+  assert.match(await readFile(new URL('../../web/job-screens.ts', import.meta.url), 'utf8'), /stopEntry\(entry\.stop_code, entry\.msg\) : jobStop\(job\)/);
   assert.equal(workflowSandboxStop({ code: 'sandbox_unavailable', message: `${WORKFLOW_SANDBOX_STOP}: bubblewrap (bwrap) is not installed.` }), true);
   assert.equal(workflowSandboxStop({ code: 'sandbox_unavailable', message: 'bwrap is required to run the Implementer and was not found.' }), false);
 });

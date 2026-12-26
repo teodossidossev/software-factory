@@ -143,8 +143,8 @@ const STOPS = {
     sentence: (job: JobRow) => `The Implementer's sandbox could not start${said(job)}. Fix it on this machine, then tell it to go on.`,
   },
   workflow_auth_refresh_required: {
-    reason: 'Agent sign-in required', button: () => 'Tell it to go on',
-    sentence: () => 'Sign in to the agent on this machine, then tell it to go on.',
+    reason: 'Agent sign-in required', button: (job: JobRow) => (job.early_step === true ? 'Retry' : 'Tell it to go on'),
+    sentence: (job: JobRow) => (job.early_step === true ? 'Sign in to the agent on this machine, then retry the step.' : 'Sign in to the agent on this machine, then tell it to go on.'),
   },
   // Match the labels and message in src/execution/workflow-skill-launch.ts.
   skill_unavailable: {
@@ -249,9 +249,9 @@ const isStopCode = (code: unknown): code is keyof typeof STOPS => typeof code ==
 const WORKFLOW_SANDBOX_STOP = 'The workflow agent sandbox could not start';
 const WORKFLOW_SANDBOX: Readonly<Record<'native' | 'request', StopWords>> = {
   native: {
-    reason: 'Workflow agent sandbox could not start', button: () => 'Tell it to go on',
+    reason: 'Workflow agent sandbox could not start', button: (job: JobRow) => (job.early_step === true ? 'Retry' : 'Tell it to go on'),
     // The server supplies safe reason text with no paths or diagnostics.
-    sentence: (job: JobRow) => `${firstLine(job.error?.message).replace(/\.$/, '')}. Fix it on this machine, then tell it to go on.`,
+    sentence: (job: JobRow) => `${firstLine(job.error?.message).replace(/\.$/, '')}. Fix it on this machine, then ${job.early_step === true ? 'retry the step' : 'tell it to go on'}.`,
   },
   request: {
     reason: 'Workflow agent sandbox could not start', button: () => 'Decide in the CLI',
@@ -282,3 +282,13 @@ function stopEntry(code: unknown, message?: unknown): StopWords {
   }
   return isStopCode(code) ? STOPS[code] : STOPS.other;
 }
+
+// Before the first published change there is no Implementer to tell what to do.
+const EARLY_STOP: StopWords = {
+  reason: 'Workflow stopped', button: () => 'Open the job',
+  sentence: (job: JobRow) => `The workflow stopped${said(job)}. Restart it from the beginning, or abort.`,
+};
+const restartOnly = (job: JobRow): boolean => job.state === 'needs_human' && job.early_step === true && listedActions(job).some((shown) => shown.action === 'restart');
+// The words of the stop a job stands at. The server's actions tell where an early stop leads on only
+// by Restart, so the sentence that asks for it stands only where that button does.
+const jobStop = (job: JobRow): StopWords => (restartOnly(job) ? EARLY_STOP : stopEntry(job.stop_code, job.error?.message));

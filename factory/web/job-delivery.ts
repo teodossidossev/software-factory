@@ -51,8 +51,12 @@ function showMr(): void {
   void loadMr(key);
 }
 
-function noMrYet(): HTMLElement {
+function noMr(job: JobRow): HTMLElement {
   const box = el('div', 'dempty mr-none');
+  if (job.state === 'completed') {
+    box.append(el('b', '', 'No merge request'), el('p', '', 'This workflow ended without one. Its results are in the Stream.'));
+    return box;
+  }
   box.append(el('b', '', 'No merge request yet'), el('p', '', 'The factory writes the merge request text at Clean, once the reviews are clean or you accept the iteration. It shows here then.'));
   return box;
 }
@@ -67,7 +71,7 @@ function renderMr(): void {
   if (!mrAvailable()) {
     node.dataset.key = key;
     node.dataset.mode = '';
-    node.replaceChildren(noMrYet());
+    node.replaceChildren(noMr(detail.job));
     placeConfirm();
     return;
   }

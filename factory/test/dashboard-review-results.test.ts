@@ -364,6 +364,15 @@ test('a workspace\'s own steps (SF-528): a group per step before the Claude revi
   assert.equal(page.$('review-results-title').textContent, 'Review results (5 attempts)');
 });
 
+test('a workflow step\'s result from before the first change says so in the place of its iteration, and its comment\'s path opens nothing; the same step\'s result after a change keeps both', async () => {
+  const own = (attempt: string, iteration: number) => ({ ...result('skill', attempt, iteration, 'pass', [finding('advice', 'src/a.ts', 3, '[question] Why?', 'read')], { role: 'advisory' }), step_id: 'read' });
+  const page = await openJob(detail([own('20261211T101600000Z-00000021', 0), own('20261211T101700000Z-00000022', 1)]));
+  const attempts = page.$('review-results-body').querySelectorAll('[data-attempt]');
+  assert.deepEqual(attempts.map((attempt) => [attempt.querySelector('.fid')!.textContent, attempt.querySelector('.path')?.textContent, attempt.querySelector('.pathlink')?.textContent]), [
+    ['before the first change', 'src/a.ts:3', undefined], ['iteration 1', undefined, 'src/a.ts'],
+  ]);
+});
+
 test('a last-review finding at "./src/b.ts" is shown as stored, and its link opens Changes at "src/b.ts" and its line', async () => {
   const page = await openJob(detail([result('last_review', '20261211T103000000Z-00000005', 2, 'pass', [finding('advice', './src/b.ts', 7, '[change] Rename.', 'last_review')], { role: 'advisory' })]));
   const link = section(page).querySelector('.pathlink')!;

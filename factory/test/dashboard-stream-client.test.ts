@@ -316,6 +316,71 @@ test('stream client: a Fix opens the next round once the round is published, whi
   assert.equal(byClass(entryOf(page, 'n'), 'body')[0]!.textContent, 'The Implementer is asked to resolve the merge conflict conflict n');
 });
 
+test('stream client: the entries from before the first Implementer prompt are the group Workflow steps when a workflow step ran there: its line, its results and its interruption in the short view, its session behind Show everything, all by Workflow step; it is no round, and the rounds after it begin at 1', async () => {
+  const early = { iteration: 0, early_step: true };
+  const step = (k: string, minute: number, from: string, to: string, extra: Record<string, unknown> = {}): Entry => ({ k, ts: at(minute), it: 0, who: 'factory', t: 'state', from, to, code: null, msg: null, ...extra });
+  const started = step('a', 1, 'starting', 'running_step');
+  // The server gives the entries of a step's session iteration 1.
+  const said: Entry = { k: 'b', ts: at(2), it: 1, who: 'claude', t: 'text', text: 'Reading the file.' };
+  const read: Entry = { k: 'c', ts: at(3), it: 0, who: 'claude', t: 'own_step', step: 'read', summary: 'One question.', comments: 1, to_fix: 0, error: null, findings: [{ severity: 'advice', path: 'src/a.ts', line: 3, text: '[question] Why?', source: 'read' }] };
+  const cut: Entry = { k: 'd', ts: at(4), it: 0, who: 'factory', t: 'note', text: 'Workflow step interrupted. It runs again on Resume.' };
+  const bodyOf = (page: Page, k: string): string => byClass(entryOf(page, k), 'body')[0]!.textContent;
+  const whoOf = (page: Page, k: string): string => (entryOf(page, k).children[1] as FakeElement).textContent;
+  const count = (page: Page): string => page.$('rounds-bar').querySelector('.rcount')!.textContent;
+  const row = job('running_step', early);
+
+  // From its first moment the group has the line of the entry.
+  const fresh = await withEntries(row, detail(row), [started]);
+  assert.deepEqual([rounds(fresh).length, keysIn(fresh, 'Workflow steps'), bodyOf(fresh, 'a'), count(fresh)], [1, ['a'], 'Running a workflow stepstarting → running_step', '0 stops']);
+  assert.deepEqual([headOf(fresh, 'Workflow steps').querySelector('.rchips')!.textContent, headOf(fresh, 'Workflow steps').querySelector('.rtime')!.textContent], ['working', 'since 12:01']);
+  assert.equal(fresh.$('rounds-bar').querySelector('[data-rounds]')!.textContent, 'Close all rounds');
+
+  // The short view: the result by its step and the interruption. Show everything adds what the session said.
+  const page = await withEntries(row, detail(row), [started, said, read, cut]);
+  const result = (): void => {
+    const block = byClass(entryOf(page, 'c'), 'block')[0]!;
+    assert.deepEqual([whoOf(page, 'c'), entryOf(page, 'c').classList.contains('who-claude'), block.children[0]!.textContent], ['Workflow step', true, 'Read · before the first change 1 comment']);
+    assert.deepEqual([byClass(block, 'path')[0]!.textContent, block.querySelectorAll('.pathlink').length], ['src/a.ts:3', 0]);
+    assert.deepEqual([whoOf(page, 'd'), bodyOf(page, 'd')], ['Factory', 'Workflow step interrupted. It runs again on Resume.']);
+  };
+  assert.deepEqual(keysIn(page, 'Workflow steps'), ['a', 'c', 'd']);
+  result();
+  showEverything(page);
+  assert.deepEqual(keysIn(page, 'Workflow steps'), ['a', 'b', 'c', 'd']);
+  result();
+  assert.deepEqual([whoOf(page, 'b'), bodyOf(page, 'b')], ['Workflow step', 'Reading the file.']);
+
+  // The end of the workflow is a line of the short view.
+  const completed = job('completed', { iteration: 0 });
+  const over = await withEntries(completed, detail(completed), [started, said, read, step('e', 5, 'running_step', 'completed')]);
+  assert.deepEqual([keysIn(over, 'Workflow steps'), bodyOf(over, 'e'), count(over)], [['a', 'c', 'e'], 'Workflow completedrunning_step → completed', '0 stops']);
+
+  // A stop that only a restart leads on from: its head has the reason of the board's card.
+  const error = { code: 'workflow_edge_cap', message: 'Workflow edge repeat reached limit 1.' };
+  const stop = step('s', 6, 'running_step', 'needs_human', { code: error.code, msg: error.message, stop_code: 'other', stop_kind: 'error' });
+  const held = job('needs_human', { ...early, error });
+  const stoppedPage = await withEntries(held, detail(held), [started, read, stop]);
+  assert.equal(byClass(stoppedPage.$('stopblock'), 'bh')[0]!.textContent, 'StoppedWorkflow stoppedworkflow_edge_cap');
+  assert.match(stoppedPage.$('stopblock').textContent, /The workflow stopped: Workflow edge repeat reached limit 1\. Restart it from the beginning, or abort\./);
+  assert.equal(count(stoppedPage), '1 stop');
+
+  // Rounds after the group: they begin at 1, and the line above counts the group's stop with theirs.
+  const reset = step('r', 5, 'waiting_limit', 'running_step', { text: 'Resumed after the usage limit reset' });
+  const later: Entry = { k: 'p', ts: at(7), it: 1, who: 'factory', t: 'prompt', kind: 'implement', text: 'Go.', first: 'Go.', task_changed: false };
+  const review: Entry = { k: 'v', ts: at(8), it: 1, who: 'claude', t: 'text', text: 'Reading the change.' };
+  const working = job('working', { iteration: 0 });
+  const both = await withEntries(working, detail(working), [started, said, read, reset, stop, later, review]);
+  assert.deepEqual([rounds(both).map((round) => round.querySelector('.rname')!.textContent), count(both)], [['Workflow steps', 'Round 1'], '1 round · 1 stop · 0 messages to the job']);
+  headOf(both, 'Workflow steps').click();
+  assert.deepEqual([keysIn(both, 'Workflow steps'), keysIn(both, 'Round 1')], [['a', 'c', 'r', 's'], ['p']]);
+  // The server's own sentence comes before the page's; a stop that the job has left keeps the stop table's reason.
+  assert.match(bodyOf(both, 'r'), /^Resumed after the usage limit reset/);
+  assert.equal(byClass(entryOf(both, 's'), 'bh')[0]!.textContent, 'StoppedStoppedworkflow_edge_cap');
+  // The group tells who speaks, not the iteration of the entry.
+  showEverything(both);
+  assert.deepEqual(['b', 'c', 'v'].map((k) => whoOf(both, k)), ['Workflow step', 'Workflow step', 'Claude review']);
+});
+
 test('stream client (SF-528): a workspace\'s own step is a block in the round it read, in the short view of an earlier round too: the step in words, its counts, its summary and each comment as Review results draws a finding; a failure is one line', async () => {
   const prompt = (k: string, minute: number, extra: Record<string, unknown>): Entry => ({ k, ts: at(minute), it: 1, who: 'factory', t: 'prompt', text: k, first: k, task_changed: false, ...extra } as Entry);
   const own = (k: string, minute: number, extra: Record<string, unknown>): Entry => ({ k, ts: at(minute), it: 1, who: 'claude', t: 'own_step', step: 'human_review', summary: '', comments: 0, to_fix: 0, error: null, findings: [], ...extra } as Entry);
@@ -333,6 +398,7 @@ test('stream client (SF-528): a workspace\'s own step is a block in the round it
   assert.deepEqual([keysIn(page, 'Round 1'), keysIn(page, 'Round 2')], [['a', 'b', 'd', 'e', 'f', 'g', 'h', 'i'], ['c']]);
   const check = (): void => {
     const block = byClass(entryOf(page, 'd'), 'block')[0]!;
+    assert.equal(entryOf(page, 'd').children[1]!.textContent, 'Claude review');
     assert.deepEqual([block.children[0]!.textContent, byClass(block, 'light')[0]!.className, byClass(block, 'summary')[0]!.textContent], ['Human review · iteration 1 3 comments, 2 go to a fix', 'muted light', 'Two things.']);
     assert.deepEqual(block.querySelectorAll('li.finding').map((item) => [item.querySelector('.sev')!.textContent, item.querySelector('.pathlink')?.dataset.cfile ?? null, item.querySelector('.pathlink')?.dataset.cline ?? null, item.querySelector('.problem')!.textContent]), [
       ['major', 'src/a.ts', '3', '[change] Say why.'], ['major', null, null, '[change] Shorter.'], ['advice', 'README.md', '1', '[question] Why here?'],

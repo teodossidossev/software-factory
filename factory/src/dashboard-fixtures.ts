@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { at, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
+import { at, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, RUNNING_STEP_STREAM, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS } from './rules.js';
@@ -27,6 +27,9 @@ export type PageReadiness = Readiness | readonly Readiness[];
 const J = `#${WS}/SF-1`;
 const S5 = `#${WS}/SF-5`;
 const S6 = `#${WS}/SF-6`;
+const RUNNING_STEP_PAGE = `#${WS}/SF-17`;
+const COMPLETED_PAGE = `#${WS}/SF-18`;
+const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE, `${COMPLETED_PAGE}/changes`, `${COMPLETED_PAGE}/mr`];
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
 const L = `#${FACTORY_WORKSPACE}/SF-6`;
@@ -35,7 +38,8 @@ const ARCHIVED_PAGE = `#archive/${FACTORY_WORKSPACE}/SF-6/${encodeURIComponent('
 const BASE = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 // Capture uses this order, independent of the order of changed files.
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
-  ['#board', { selector: `#cols .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
+  // One selector asks for the running step's card too, because any one check of a list is enough.
+  ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"]) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
   ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
@@ -65,6 +69,10 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
+  [RUNNING_STEP_PAGE, { selector: '#stream:has([data-own-step="read_feedback"]) li.e', text: 'Grouping the feedback by theme.' }],
+  [COMPLETED_PAGE, { selector: '#stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed' }],
+  [`${COMPLETED_PAGE}/changes`, { selector: '#scrChanges .dempty', text: 'There are no published changes. Workflow step results appear in the Stream.' }],
+  [`${COMPLETED_PAGE}/mr`, { selector: '#scrMr .mr-none', text: 'This workflow ended without one. Its results are in the Stream.' }],
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
   [ARCHIVED_PAGE, { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' }],
   [`#${WS}/SF-11/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],
@@ -89,9 +97,9 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings', '#settings/skills'], 'skills.ts': ['#settings/skills'],
   'worklog.ts': ['#worklog', '#settings', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
-  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES],
-  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
+  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
+  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
+  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
 
@@ -164,6 +172,16 @@ const HOOK_HOLD = jobRow('SF-16', 'Check the greeting', 'needs_human', {
   review: null, error: { code: 'hook_failed', message: 'A workflow hook failed.' }, stop_code: 'hook_failed', stop_kind: 'error',
   actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { restart: '', abort: '' },
 });
+const RUNNING_STEP = jobRow('SF-17', 'Collect what the readers said about the greeting', 'running_step', {
+  iteration: 0, files: 0, review: null, early_step: true, worktree: '/fixture/SF-17',
+  actions: [{ action: 'pause', label: 'Pause', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  availability: { pause: '', abort: '', say: 'the workflow step is running.', goon: 'the workflow step is running.' },
+});
+const COMPLETED = jobRow('SF-18', 'Compare three ways to greet', 'completed', {
+  iteration: 0, files: 0, review: null, worktree: '/fixture/SF-18',
+  completion_note: 'The worktree /fixture/SF-18 and the branch SF-18-fixture stay: the worktree has local files or changes.',
+  actions: [{ action: 'archive', label: 'Archive', primary: false, danger: false }], availability: { archive: '' },
+});
 // The remote preview omits the local port and URL.
 const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
 const PREVIEW_CASES: ReadonlyArray<{ ticket: string; title: string; preview: NonNullable<JobDetail['preview']> }> = [
@@ -185,7 +203,7 @@ const JOBS: JobRow[] = [
   READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Factory', what: 'running the tests' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, LANDING, ...PREVIEW_JOBS,
+  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, LANDING, ...PREVIEW_JOBS,
 ];
 const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD].map((row) => [row.ticket, [
   { k: '0', ts: at('10:40'), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: row.error!.code, msg: row.error!.message, stop_code: row.stop_code!, stop_kind: row.stop_kind! },
@@ -394,6 +412,7 @@ const LANDING_MR_VIEW: MrView = {
 };
 
 const CHANGES_INDEX: ChangesIndex = { base: { ref: 'main', commit: BASE }, iterations: [{ n: 1, base_commit: BASE }] };
+const EMPTY_CHANGES: ChangesIndex = { base: { ref: 'main', commit: null }, iterations: [] };
 const CHANGES_LIST: ChangesList = { files: [{ path: 'src/greeting.ts', status: 'modified', additions: 1, deletions: 1, binary: false, unavailable: false }], more: false };
 const FILE_BEFORE: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' };
 const FILE_AFTER: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello, whole world";\n' };
@@ -644,11 +663,12 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       return undefined;
     }
     const ready = row.ticket === READY.ticket;
-    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : row === E2E_RUNNING ? E2E_STREAM : HELD_STREAMS[row.ticket] ?? [];
+    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : row === E2E_RUNNING ? E2E_STREAM
+      : row === RUNNING_STEP ? RUNNING_STEP_STREAM : row === COMPLETED ? COMPLETED_STREAM : HELD_STREAMS[row.ticket] ?? [];
     switch (job[3]) {
       case undefined: return detail(row);
       case 'stream': return { entries: query.get('from') === '0' ? stream : [], next: stream.length, end: true } satisfies StreamPage;
-      case 'changes': return query.has('from') ? (ready ? CHANGES_LIST : { files: [], more: false }) : CHANGES_INDEX;
+      case 'changes': return query.has('from') ? (ready ? CHANGES_LIST : { files: [], more: false }) : row.iteration === 0 ? EMPTY_CHANGES : CHANGES_INDEX;
       case 'file': return query.get('at') === 'base' ? FILE_BEFORE : FILE_AFTER;
       default: return ready ? MR_VIEW : row === LANDING ? LANDING_MR_VIEW : previewedJob(row) ? { ...MR_VIEW, branch: row.branch, branch_editable: false, editable: false, readonly_reason: 'The branch is in your checkout.' } : undefined;
     }

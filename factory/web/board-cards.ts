@@ -10,6 +10,8 @@ function stepOf(job: JobRow): string {
       return 'Starting';
     case 'working':
       return 'Implementing';
+    case 'running_step':
+      return 'Running a workflow step';
     case 'awaiting_review':
       return 'Reviewing';
     case 'preparing_mr':
@@ -80,7 +82,7 @@ function workingCard(job: JobRow): HTMLLIElement {
   } else if (job.state === 'waiting_limit') {
     item.append(el('div', 'meta parked', limitWords(job)));
   } else if (job.state === 'paused') {
-    item.append(el('div', 'meta', `Paused by you during iteration ${shownIteration(job)}`));
+    item.append(el('div', 'meta', pausedWords(job)));
     if (job.task_changed === true) {
       item.append(el('div', 'meta note', 'Task file changed since the job started'));
     }
@@ -143,15 +145,20 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
     const say = job.state === 'aborted' ? 'Aborted by you. The branch stays.' : `Failed${typeof job.error?.message === 'string' ? `: ${job.error.message}` : '.'}`;
     return { say, sayClass: 'err', action: button('btn small', 'Restart or archive', { open: key, focus: 'composer' }) };
   }
+  if (job.state === 'completed') {
+    return { say: 'Workflow completed.', sayClass: '', action: button('btn small', 'Open the results', { open: key }) };
+  }
   if (job.state === 'pushed') {
     return { say: 'Pushed and waiting for merge', sayClass: '', action: discussAction(job) };
   }
-  const stop = stopEntry(job.stop_code, job.error?.message);
+  const stop = jobStop(job);
   if (job.stop_code === 'mr_push_failed' || job.stop_code === 'mr_push_protected') {
     return { say: stop.reason, sayClass: 'err', action: button('btn primary small', 'View merge request', { open: key, screen: 'mr' }) };
   }
   if (job.stop_kind === 'error') {
-    return { say: stop.reason, sayClass: 'err', action: button('btn primary small', 'Restart or archive', { open: key, focus: 'composer' }) };
+    // A stop before the first change cannot be archived, and only the job's page has all its choices.
+    const label = job.early_step === true ? 'Open the job' : 'Restart or archive';
+    return { say: stop.reason, sayClass: 'err', action: button('btn primary small', label, { open: key, focus: 'composer' }) };
   }
   const say = job.stop_code === 'implementer_question' ? 'The Implementer waits for your answer.' : stop.reason;
   const focus = (stopCount(job) ?? 0) > 0 ? 'stop' : 'composer';
@@ -204,6 +211,10 @@ function needsCard(job: JobRow): HTMLLIElement {
     const pending = job.pending_review_comments ?? 0;
     if (pending > 0) {
       item.append(el('div', 'meta note', `${counted(pending, 'review comment')} not sent`));
+    }
+  } else if (job.state === 'completed') {
+    if (typeof job.completion_note === 'string' && job.completion_note !== '') {
+      item.append(el('div', 'meta note', job.completion_note));
     }
   } else {
     item.append(...noticesOf(job));

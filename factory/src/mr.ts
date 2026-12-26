@@ -101,23 +101,27 @@ export async function resolveTarget(cwd: string, base: string): Promise<{ ref: s
   return { ref: ref.replace(/^refs\/(heads|remotes)\//, ''), commit: resolved.text };
 }
 
+// The worktree's Git directory; throws when Git does not name it.
 async function gitDir(cwd: string): Promise<string> {
-  return resolve(cwd, (await gitText(cwd, ['rev-parse', '--git-dir'])).text);
+  return resolve(cwd, (await factoryGitOk(cwd, ['rev-parse', '--git-dir'])).trim());
 }
 
-async function exists(path: string): Promise<boolean> {
-  return lstat(path).then(() => true, () => false);
+// Whether anything (a symbolic link too) is at path: only a path confirmed missing is not there, and any
+// other failure throws.
+export async function isThere(path: string): Promise<boolean> {
+  return lstat(path).then(() => true, (error: NodeJS.ErrnoException) => (error.code === 'ENOENT' || error.code === 'ENOTDIR' ? false : Promise.reject(error)));
 }
 
-// True while a rebase is in progress in the worktree.
+// True while a rebase is in progress in the worktree. Throws when that cannot be told: a caller that took
+// it for "none" would publish, commit or switch over an open rebase.
 export async function rebaseInProgress(cwd: string): Promise<boolean> {
   const dir = await gitDir(cwd);
-  return (await exists(join(dir, 'rebase-merge'))) || (await exists(join(dir, 'rebase-apply')));
+  return (await isThere(join(dir, 'rebase-merge'))) || (await isThere(join(dir, 'rebase-apply')));
 }
 
-// True while a rebase is in progress or Git holds the index lock.
+// True while a rebase is in progress or Git holds the index lock. Throws as rebaseInProgress does.
 export async function gitBusy(cwd: string): Promise<boolean> {
-  return (await rebaseInProgress(cwd)) || (await exists(join(await gitDir(cwd), 'index.lock')));
+  return (await rebaseInProgress(cwd)) || (await isThere(join(await gitDir(cwd), 'index.lock')));
 }
 
 // Problems of the MR text, or undefined when it is valid; product: the workspace is a product

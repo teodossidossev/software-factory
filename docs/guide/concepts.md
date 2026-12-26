@@ -104,7 +104,7 @@ stateDiagram-v2
     starting --> failed: launch, recover
     starting --> aborted: abort
 
-    working --> awaiting_review: publish, mr_turn_end
+    working --> awaiting_review: publish
     working --> needs_human: publish, mr_turn_end, recover, repair_handover
     working --> paused: pause
     working --> waiting_limit: park
@@ -138,7 +138,7 @@ stateDiagram-v2
 
     preparing_mr --> working: tests
     preparing_mr --> awaiting_review: mr_turn_end
-    preparing_mr --> needs_human: mr_turn_end, tests, ready, move, pause, recover, repair_handover
+    preparing_mr --> needs_human: mr_turn_end, tests, ready, pause, recover, repair_handover
     preparing_mr --> paused: pause
     preparing_mr --> ready_for_human_review: ready, repair_handover
     preparing_mr --> handed_over: ready
@@ -170,7 +170,7 @@ stateDiagram-v2
 `repair_handover` is the repair of a hand-over that was cut off (by a crash or a restart of
 `sf serve`); `recover` is what `sf serve` does at its start with a job whose runner is gone. You
 never trigger either directly. `move` is the factory moving a part onto its base once the ticket it
-builds on is merged; it stops the part in `needs_human` if the move fails.
+builds on is merged: MR preparation runs again and stops as it always does.
 
 `failed`, `aborted` and `pushed` are terminal: a new job of the ticket may start after them. The
 **running** states, which count against the queue's limit, are `starting`, `working`,

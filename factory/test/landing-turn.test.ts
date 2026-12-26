@@ -823,7 +823,7 @@ test('an origin that cannot be reached is logged, and the run ends on the target
   await assertOn(w, target);
 });
 
-test('a run outside the rule neither waits nor reads the target again: without auto_land, test_merged or the lane, with an e2e command, on another ticket\'s change, a recovered landing, without a commit_tree, held on the worktree, a Move\'s', { skip: LANE_SKIP }, async () => {
+test('a run outside the rule neither waits nor reads the target again: without auto_land, test_merged or the lane, with an e2e command, on another ticket\'s change, a recovered landing, without a commit_tree, held on the worktree', { skip: LANE_SKIP }, async () => {
   const commit = 'a'.repeat(40);
   const recovery: Job['landing_recovery'] = { landing_id: 'b'.repeat(64), pushed_sha: commit, base_sha: commit, fix_parent_sha: null, mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1' } };
   const cases: Array<[string, { registry?: Partial<Workspace>; job?: Partial<Job>; tree?: false; lane?: false; context?: Partial<TestsContext> }]> = [
@@ -835,7 +835,6 @@ test('a run outside the rule neither waits nor reads the target again: without a
     ['recovery', { job: { landing_recovery: recovery } }],
     ['no-tree', { tree: false }],
     ['on-worktree', { context: { onWorktree: true } }],
-    ['classic', { context: { classic: true } }],
   ];
   for (const [name, each] of cases) {
     const w = await world(`outside-${name}`, each.registry);

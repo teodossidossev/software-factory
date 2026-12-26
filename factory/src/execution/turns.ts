@@ -17,7 +17,6 @@ import { iterationTime } from '../iteration-time.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobState, now, type PauseStep } from '../jobs.js';
 import { answerFix, escalationMessage, headings, type LedgerEntry, roundProgress, userFixItems } from '../ledger.js';
-import { rebaseInProgress } from '../mr.js';
 import { buildPatch, changedFilesSection, fileChanges, iterationDelta, notificationLine, type Patch, treeChanges } from '../patch.js';
 import { factoryPrompt, iterationCost, roundUsd } from '../prompts.js';
 import { DENIED_TOOLS, type Marks, marksOf } from '../rules.js';
@@ -46,7 +45,7 @@ import { appendKeyedFix } from './continuation-effects.js';
 import { goOnChoice, journaledChoice, journaledLaunch, journaledLedger, journaledReset, launchKey, planLaunch } from './continuation-journal.js';
 import { recordBatchSettles } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
-import { holdOf, publishHold } from './agent-holds.js';
+import { publishHold } from './agent-holds.js';
 import { CONFLICT_TITLE, markersLeft, mergedBaseline, moveOnto } from './onto-target.js';
 import { unsentFix } from './own-step.js';
 import { settledBeforeStop } from './workflow-budget.js';
@@ -83,7 +82,7 @@ export interface TurnsHandover {
   worktreePath(workspace: string, ticket: string): string;
 }
 
-export interface TurnsMr { conflictIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void>; mrIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void>;
+export interface TurnsMr { stopForOpenRebase(job: Job, live: Live, note?: DecisionNote): Promise<boolean>; mrIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void>;
   retryMrInRunner?(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> }
 
 export interface TurnsReviews {
@@ -173,26 +172,38 @@ export class TurnsPart {
         return;
       }
       const job = await this.#recordSessionCost(read, outcome);
-      // Before the Patch and before the MR commit, whatever the outcome of the turn.
-      await this.#peers.control.clean(job, job.iteration + 1, live.cwd);
       // The turn's sandbox has ended, before the hand-over at the end of MR preparation.
       await this.#sessions.afterSession(job, job.iteration + 1);
+      // Before the Patch, before the MR commit and before a person goes on with an open rebase, whatever the outcome of the turn.
+      await this.#peers.control.clean(job, job.iteration + 1, live.cwd);
+      // The last turn's record, for the decision rows below; none when it could not be recorded.
+      const result = outcome.settled?.ref?.path;
+      const note: DecisionNote | undefined = result === undefined ? undefined : { results: [result] };
+      // An open rebase comes before the turn's outcome, a hold and a usage limit included: the job stops and it stays.
+      try {
+        if (await this.#peers.mr.stopForOpenRebase(job, live, note)) {
+          return;
+        }
+      } catch (error) {
+        // Whether a rebase is open is not known, so nothing is published; in MR preparation mrIdle looks again, and stops with the reason when it is not known then either.
+        console.error(error);
+        if (job.state === 'working') {
+          await this.#publishFailed(job, note);
+          return;
+        }
+      }
       if (job.state === 'preparing_mr') {
         // MR preparation waits here, before its commit, while the iteration's last review runs (one
         // its preparation did not start starts here): its end goes on with this turn's outcome.
-        if (await this.#peers.reviews.holdsMr(job, (held) => this.#peers.mr.mrIdle(held, live, outcome), outcome.ok && !job.mr_conflict_turn && !(await rebaseInProgress(live.cwd)))) {
+        if (await this.#peers.reviews.holdsMr(job, (held) => this.#peers.mr.mrIdle(held, live, outcome), outcome.ok && !job.mr_conflict_turn)) {
           return;
         }
         await this.#peers.mr.mrIdle(job, live, outcome);
         return;
       }
-      // The last turn's record, for the decision rows below; none when it could not be recorded.
-      const result = outcome.settled?.ref?.path;
-      const note: DecisionNote | undefined = result === undefined ? undefined : { results: [result] };
-      // A guarded launch's hold, before any parking (agent-holds.ts): a rebase left in progress ends as its conflict turn.
-      const rebasing = holdOf(outcome) !== undefined && job.target_commit !== null && (await rebaseInProgress(live.cwd));
-      if (rebasing || (await publishHold(this.#holdPorts(), job, outcome, { action: 'publish', note }))) {
-        return rebasing ? this.#peers.mr.conflictIdle(job, live, outcome) : undefined;
+      // A guarded launch's hold, before any parking (agent-holds.ts).
+      if (await publishHold(this.#holdPorts(), job, outcome, { action: 'publish', note })) {
+        return;
       }
       // A turn that hit the plan's usage limit parks the job; its turn runs again on Resume. The
       // settlement's limit (its time and reset, as the record holds them), else read here.
@@ -222,11 +233,6 @@ export class TurnsPart {
       if (await this.#peers.control.recovery.idleIfMergeConflict(job, live, outcome)) {
         return;
       }
-      // A rebase of MR preparation left in progress (a stop, then a message) ends as a conflict turn.
-      if (job.target_commit !== null && (await rebaseInProgress(live.cwd))) {
-        await this.#peers.mr.conflictIdle(job, live, outcome);
-        return;
-      }
       if (!outcome.ok) {
         // A workflow run's finished sessions settled first (their warning published); past the cap its budget stop is the stop.
         if (await settledBeforeStop(this.#holdPorts(), job)) {
@@ -250,7 +256,7 @@ export class TurnsPart {
           await this.#store.transition(job, 'needs_human', 'publish', { code: 'mr_conflict', message: message.slice(0, 1000) }, undefined, note);
           return;
         }
-        // Already rebased onto the target: measured against it, and back to review (as conflictIdle).
+        // Rebased by hand onto the target, and finished: measured against it, and back to review.
         const onTarget = job.target_commit !== null && job.target_commit !== job.base_commit && (await isAncestor(live.cwd, job.target_commit, 'HEAD'));
         const rebased = onTarget ? { ...job, base_commit: job.target_commit, mr_conflict_turn: false } : job;
         // After a rebase made outside the job: the newer merge-base with the target on origin (src/review-base.ts).

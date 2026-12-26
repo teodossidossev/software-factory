@@ -13,8 +13,8 @@
 // that very commit (ownCommits), and must leave that tree at HEAD, so a rebase that brings in the
 // target's changes holds, its commit left there as the factory's own (provedCommit); its OID is then kept beside the commit
 // result it is bound to (bindCommit). A hand-over, a push and the end of MR preparation deliver only
-// that commit (checkDelivered, checkBranchCommit); a new message (changedMr) and a move onto the
-// base (provedMove) take the proof along only to the commit they make of it. A commit the factory
+// that commit (checkDelivered, checkBranchCommit), and a part moves onto its base only from it; a new
+// message (changedMr) takes the proof along only to the commit it makes of it. A commit the factory
 // left on the branch undelivered is known as its own (branch_tip), so a Restart goes on from the hold
 // and still refuses the user's. A run pinned to classic is held to the same proof. A job without a
 // principle to judge is asked for nothing and gains no field. Data that cannot be read is no proof,
@@ -26,7 +26,7 @@ import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
 import type { Job, JobStore } from '../jobs.js';
-import { gitFailure, type OwnCommits, type OwnRebase, type Prepared } from '../mr.js';
+import { gitFailure, type OwnCommits, type Prepared } from '../mr.js';
 import { liveOwner, tryLock } from '../pid-lock.js';
 import { canonicalResultPath, readBoundResult } from '../review-result-store.js';
 import type { DeliveryResult, ReviewResult } from '../review-results.js';
@@ -40,7 +40,7 @@ import { reviewedPrinciples } from '../workflow-principles.js';
 import { canonical, readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { atHeldStep, heldError, workflowSandboxStop } from './agent-holds.js';
-import { branchTip, type DeliveryAttempt, leftAtHead, oidOf, onOwnBranch, ownCommits, ownStart, recordedCommits, strayed, untouched, withMade } from './delivery-effects.js';
+import { branchTip, type DeliveryAttempt, leftAtHead, oidOf, ownCommits, ownStart, recordedCommits, strayed, untouched, withMade } from './delivery-effects.js';
 import { type RunningReview, VISUAL_RUNNER } from './shared.js';
 import { publishBudgetWarning, stepUsage } from './workflow-budget.js';
 import type { ClassicPair } from './workflow-dispatch.js';
@@ -491,16 +491,6 @@ async function keepBranchTip(jobs: JobStore, job: Job, cwd: string, made: readon
   }
 }
 
-// The continue of a rebase conflict's resolution (go, undefined: it went through), the commit it made
-// kept as the factory's: the new iteration's review may hold it. Only under the Git lock, in the runner.
-export async function ownContinue<T>(jobs: JobStore, job: Job, cwd: string, go: () => Promise<T | undefined>): Promise<T | undefined> {
-  const { done: failure, made } = await withMade(jobs.dir(job.workspace, job.ticket), go);
-  if (failure === undefined && job.mr_conflict_turn) {
-    await keepBranchTip(jobs, job, cwd, made);
-  }
-  return failure;
-}
-
 // The job as a Restart's branch check counts its commits: at the proof's hold a branch whose tip is
 // exactly the factory's own commit, as the run's checkpoint knows it (the one bound to the proof, or
 // the last one left undelivered), has none of the user's beyond it, so the check counts from there.
@@ -597,45 +587,8 @@ export async function checkBranchCommit(jobs: JobStore, job: Job, checkout: stri
   return tip;
 }
 
-// The move of the job's prepared commit onto its base (move, a rebase given the branch it may move and
-// the --exec that records its commit, ownCommits; target: that base) under its proof: only the proved
-// commit at the tip of the job's branch, with the worktree on it, is moved, and the proof follows only
-// the exact commit this rebase made of it, while it has the same tree. A move that changed the tree, or
-// whose new commit could not be bound, is the move's failure with the hold's pair, its commit kept as the
-// factory's (keepBranchTip). Only under the Git lock, in the runner; a run that needs no proof just moves.
-type Moved = Exclude<Prepared, { kind: 'unreviewed' }>;
-export async function provedMove(jobs: JobStore, job: Job, cwd: string, target: string, move: (own?: OwnRebase) => Promise<Moved>): Promise<Moved> {
-  const proof = await currentProof(jobs, job);
-  if (proof.kind === 'none') {
-    return move();
-  }
-  const failed = ({ code, message }: FactoryError): Moved => ({ kind: 'failed', failure: { code, message } });
-  const from = await branchTip(cwd, job);
-  const refusal = await deliveryRefusal(jobs, job, from ?? 'missing', cwd);
-  if (refusal !== undefined || from === undefined || !(await onOwnBranch(cwd, job)) || (await oidOf(cwd, 'HEAD^{commit}')) !== from) {
-    return failed(refusal ?? held(`The worktree is not on the commit made from the tree the design review of iteration ${job.iteration} passed.`));
-  }
-  const jobDir = jobs.dir(job.workspace, job.ticket);
-  const { done: moved, made } = await withMade(jobDir, () => move(ownCommits(jobDir, cwd, job.branch, from).rebase()));
-  if (moved.kind !== 'ready') {
-    return moved.kind === 'failed' && (await strayed(cwd, job, [from])) ? failed(changedBranch(job)) : moved;
-  }
-  const to = await leftAtHead(cwd, job, made, target);
-  if (to === undefined) {
-    return failed(changedBranch(job));
-  }
-  await rebindCommit(jobs, job, from, to, cwd).catch((error: unknown) => console.error(error));
-  const unproved = await deliveryRefusal(jobs, { ...job, prepared_commit: to }, to, cwd);
-  if (unproved === undefined) {
-    return moved;
-  }
-  await keepBranchTip(jobs, job, cwd, [to]);
-  const same = proof.kind === 'proved' && (await oidOf(cwd, `${to}^{tree}`)) === proof.tree;
-  return failed(same ? unproved : held(`The move onto the base changed the tree the design review of iteration ${job.iteration} passed.`));
-}
-
-// The proved commit replaced by one of the same tree (a rewritten message, a move that changed no
-// file), made by the caller under the Git lock it still holds: the binding follows it from the old
+// The proved commit replaced by one of the same tree (a rewritten MR text, changedMr), made by the
+// caller under the Git lock it still holds: the binding follows it from the old
 // OID, or this fails with nothing bound anew (the hold's error for a proof that is not usable now, a
 // commit that was not the bound one or a new one of another tree). Nothing for a run that needs no proof.
 export async function rebindCommit(jobs: JobStore, job: Job, from: string, oid: string, cwd: string): Promise<void> {

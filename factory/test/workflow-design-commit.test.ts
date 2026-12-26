@@ -8,14 +8,12 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { ownCommits } from '../src/execution/delivery-effects.js';
-import { provedMove } from '../src/execution/workflow-design-proof.js';
 import type { Job } from '../src/jobs.js';
-import { commitAndRebase, continueRebase, rebaseOnto } from '../src/mr.js';
+import { commitAndRebase, rebaseOnto } from '../src/mr.js';
 import { loadRegistry, saveRegistry } from '../src/registry.js';
 import { fakeBwrapBin, git, runCli, serve, stop, temp } from './support/harness.js';
 import { act } from './support/dashboard-client.js';
 import { mrText, mrTurn } from './support/handoff.js';
-import { asRunner } from './support/triage-world.js';
 import { AGAIN, assertHeld, checkpointIn, type Claim, claim, exists, landBase, PASSED, preload, proofs, restartsOver, sayMerged, treeWith, until, upstream } from './support/design-proof.js';
 
 describe('the delivery\'s design proof: commits made or amended by hand, and cuts around them', { concurrency: 4 }, () => {
@@ -668,44 +666,6 @@ test('a rebase that drops the change, already on the target beside others, leave
   }
 });
 
-test('a move binds only the exact commit its rebase made: one amended by hand before the rebase is not moved, one amended after it, or before the rebase recorded it, is not bound, and one put on the branch during the rebase stays there', async () => {
-  const at = await claim('proof-race-move', 'P-38', [PASSED], { part: true });
-  try {
-    const ready = await at.settled();
-    const worktree = ready.worktree!;
-    const target = git(worktree, 'commit-tree', `${ready.base_commit}^{tree}`, '-p', git(worktree, 'rev-parse', 'main').trim(), '-m', 'landed').trim();
-    const byHand = (): void => void git(worktree, 'commit', '-q', '--amend', '--no-edit', '--author=By Hand <hand@example.invalid>');
-    for (const when of ['before', 'during', 'under', 'after'] as const) {
-      let left = '';
-      const moved = await asRunner(at.dir, () => provedMove(at.jobs, ready, worktree, target, async (own) => {
-        if (when === 'before') {
-          byHand();
-          left = git(worktree, 'rev-parse', 'HEAD').trim();
-        }
-        // During: between the pick and the recording of its commit. Under: a commit put on the branch then, which the rebase has the worktree off; it fails and is aborted.
-        const hand = { during: 'git commit -q --amend --no-edit --author="By Hand <hand@example.invalid>"', under: PICKED_ADVANCES.replaceAll('$GIT', 'git') }[when as string];
-        const done = await rebaseOnto(worktree, target, ready.base_commit!, hand === undefined ? own : { ...own!, exec: (to) => `${hand}; ${own!.exec(to)}` });
-        assert.equal(done.kind, ['before', 'under'].includes(when) ? 'failed' : 'ready', when);
-        if (when !== 'before') {
-          if (when === 'after') byHand();
-          left = git(worktree, 'rev-parse', 'HEAD').trim();
-        }
-        return done;
-      }));
-      assert.ok(moved.kind === 'failed' && moved.failure.code === 'design_proof_required', JSON.stringify(moved));
-      assert.match(moved.failure.message, /does not hold the commit the factory made of iteration 1/);
-      const checkpoint = await checkpointIn(at.dir);
-      assert.deepEqual([git(worktree, 'rev-parse', 'HEAD').trim(), git(worktree, 'symbolic-ref', 'HEAD').trim(), git(worktree, 'status', '--porcelain'), checkpoint.delivered_commit?.oid, checkpoint.branch_tip], [left, `refs/heads/${ready.branch}`, '', ready.prepared_commit, undefined], when);
-      assert.equal((await readFile(join(at.dir, 'own-commits'), 'utf8')).includes(left), false, when);
-      git(worktree, 'reset', '-q', '--hard', ready.prepared_commit!);
-    }
-    const moved = await asRunner(at.dir, () => provedMove(at.jobs, ready, worktree, target, (own) => rebaseOnto(worktree, target, ready.base_commit!, own)));
-    assert.deepEqual([moved, (await checkpointIn(at.dir)).delivered_commit?.oid, git(worktree, 'rev-parse', 'HEAD^').trim()], [{ kind: 'ready' }, git(worktree, 'rev-parse', 'HEAD').trim(), target]);
-  } finally {
-    await stop(at.served);
-  }
-});
-
 test('a commit recorded before the branch moves onto it is what git commit makes: the index\'s tree, the identity, the message, and the signature commit.gpgSign asks for; one that cannot be recorded is not made', async () => {
   const root = await realpath(await mkdtemp(join(temp, 'own-\'quoted\'-')));
   const repo = join(root, 'repo');
@@ -747,22 +707,6 @@ test('a commit recorded before the branch moves onto it is what git commit makes
     assert.deepEqual([done.kind, done.kind === 'failed' && done.failure.code, refs()], ['failed', 'mr_commit_failed', before], branch);
     const moved = await rebaseOnto(repo, target, base, own.rebase());
     assert.deepEqual([moved.kind, moved.kind === 'failed' && moved.failure.code, refs()], ['failed', 'mr_rebase_failed', before], branch);
-  }
-  // A conflict's resolution: the commit the continue makes is recorded, one committed by hand before it is not.
-  const clash = git(repo, 'commit-tree', await treeWith(repo, base, 'a.txt', 'theirs\n'), '-p', base, '-m', 'clash').trim();
-  git(repo, 'checkout', '-q', '-f', 'main');
-  for (const byHand of [true, false]) {
-    git(repo, 'reset', '-q', '--hard', head);
-    const stopped = await rebaseOnto(repo, clash, target, ownCommits(root, repo, 'main', head).rebase());
-    assert.deepEqual(stopped, { kind: 'conflict', files: ['a.txt'] });
-    await writeFile(join(repo, 'a.txt'), 'both\n');
-    if (byHand) {
-      git(repo, 'add', 'a.txt');
-      git(repo, 'commit', '-q', '-m', 'by hand');
-    }
-    assert.equal(await continueRebase(repo, { files: ['a.txt'], targetCommit: clash, save: async () => assert.fail('not saved') }), undefined);
-    const tip = git(repo, 'rev-parse', 'main').trim();
-    assert.deepEqual([git(repo, 'rev-parse', 'main^').trim(), git(repo, 'show', 'main:a.txt'), (await readFile(join(root, 'own-commits'), 'utf8')).trim().split('\n').includes(tip)], [clash, 'both\n', !byHand]);
   }
 });
 

@@ -1,12 +1,12 @@
-// MR preparation and the push: Clean (markClean, the commit and rebase, the conflict turn and the
-// MR text turn), the Retry of a transient failure, approve (the push) and the merge request on the Git
+// MR preparation and the push: Clean (markClean, the MR text turn, the commit and rebase, the Fix of
+// its conflict), the Retry of a transient failure, approve (the push) and the merge request on the Git
 // host. The Merge request screen is MrScreen (src/execution/mr-screen.ts), its test and e2e steps are
 // TestStep (src/execution/test-step.ts) and E2eStep (src/execution/e2e-step.ts).
-import type { FileHandle } from 'node:fs/promises';
 import { VisualStep, type VisualStepOptions } from './workflow-visual.js';
-import { checkBranchCommit, checkDelivered, DESIGN_PROOF_REQUIRED, DesignReviewStep, ownContinue, provedMove, refuseDesignHold, resumeHeldReview, reviewedTreeOf } from './workflow-design-proof.js';
+import { checkBranchCommit, checkDelivered, DESIGN_PROOF_REQUIRED, DesignReviewStep, refuseDesignHold, resumeHeldReview, reviewedTreeOf } from './workflow-design-proof.js';
 import type { GateAnswer } from './workflow-dispatch-steps.js';
 import { MOVE_STATES, notMerged, notMoved, sitsOnPart } from '../builds-on.js';
+import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { runGit } from '../git.js';
@@ -14,11 +14,9 @@ import type { GuardTerm } from '../guard.js';
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
 import { type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
-import { abortRebase, continueRebase, MAX_UNREVIEWED_PATHS, mergeRequestLink, mrMessage, originUrl, pushBranch, rebaseOnto, rebaseInProgress, resolveTarget, unmergedPaths, unreviewedAgainMessage, unreviewedNote } from '../mr.js';
+import { isThere, MAX_UNREVIEWED_PATHS, mergeRequestLink, mrMessage, originUrl, pushBranch, rebaseInProgress, resolveTarget, unreviewedAgainMessage, unreviewedNote } from '../mr.js';
 import { type MergeCheckObservation, MergeChecks } from '../merge-check.js';
 import { buildPatch, notificationLine } from '../patch.js';
-import { conflictPrompt } from '../prompts.js';
-import { DENIED_TOOLS } from '../rules.js';
 import type { Workspace } from '../registry.js';
 import { ticketMerged } from '../setup.js';
 import { endSession, type IdleOutcome } from '../session.js';
@@ -42,7 +40,7 @@ import { E2eStep } from './e2e-step.js';
 import { DashboardScreenshotsStep } from './dashboard-screenshots-step.js';
 import { capturedSince, DASHBOARD_SCREENSHOTS_MISSING, missingMessage, screenshotsReady } from '../dashboard-screenshots.js';
 import { continueCommandChecks, FLOOR_UNMET, interruptedChecks, preparationStale, staleCheck } from './workflow-command-adapters.js';
-import { checkSavedCommit, commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, type PushDelivery, pushOutcome, type PushRequest, recordedContinue, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
+import { checkSavedCommit, commitEffect, type DeliveryAttempt, openAttempt, type PushApproval, type PushDelivery, pushOutcome, type PushRequest, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
 import { checkLandingFence, landingStore, scrubText } from './auto-land.js';
 import { landsRecovered, recoversOnWorkflow, takeUpLanding } from './workflow-landing-recovery.js';
 import { checkLandingHead, checkRecoveryPush, recoveryRequest } from './auto-land-hooks.js';
@@ -56,7 +54,7 @@ import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { checkpointStore, pinGuardFix } from './workflow-dispatch-recovery.js';
-import { jobEngine, refuseOldRun, runEngine } from './workflow-dispatch.js';
+import { jobEngine, refuseOldRun } from './workflow-dispatch.js';
 import { moveGoesOn } from './workflow-command.js';
 import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
 import { settledBeforeStop } from './workflow-budget.js';
@@ -126,26 +124,45 @@ export class MrPart {
     this.#screen = new MrScreen(store, locks, settings, { settled: (workspace, ticket) => this.settled(workspace, ticket), commitToSend: (job, checkout, request) => this.#commitToSend(job, checkout, request), mergeRequestHost: (workspace) => this.mergeRequestHost(workspace) });
   }
 
+  // The stop of a turn that ended over an open rebase, the Implementer's or a person's, whatever the turn's outcome was:
+  // nothing is published, and the rebase, the index and the files stay as they are for the person to finish or abort it.
+  // An MR text turn's send settles first, as a human stop; past the workflow's cap its budget stop is the stop. note: the
+  // turn's record, for the decision row. Whether the job stopped; throws when it cannot be told whether a rebase is
+  // open (a worktree confirmed missing has none). Only under the operation lock.
+  async stopForOpenRebase(job: Job, live: Live, note?: DecisionNote): Promise<boolean> {
+    const open = await this.#locks.gitLocked(job.workspace, async () => (await isThere(live.cwd)) && (await rebaseInProgress(live.cwd)));
+    if (!open) return false;
+    if (job.state === 'preparing_mr') await this.#mrText.settle(job, HUMAN_STOP);
+    if (await settledBeforeStop(this.#workflowPorts(), job)) return true;
+    const error = { code: 'mr_conflict', message: `A rebase is in progress in the worktree of ${job.workspace}/${job.ticket}. It was left as it is. Finish or abort it there, then tell the Implementer to go on.` };
+    if (job.state === 'preparing_mr') {
+      // from: preparing_mr
+      await this.#store.transition(job, 'needs_human', 'mr_turn_end', error, undefined, note);
+    } else {
+      // from: working (#idle: only the two states)
+      await this.#store.transition(job, 'needs_human', 'publish', error, undefined, note);
+    }
+    return true;
+  }
+
   // The end of a turn of MR preparation (mark_clean). After the MR text turn: validate the text,
   // then the factory commits and rebases in the worktree. A rebase that stops on conflicts is a Fix
-  // on the target for a run on the workflow engine (#conflictFix); for any other it stays in
-  // progress for one conflict turn, whose end comes back here (conflictIdle). Ready: record
+  // on the target, or a stop (#conflictFix). Ready: record
   // the branch tip, remove the worktree and hand the job to the user. A worktree that no longer
   // matches the reviewed iteration's commit_tree is not committed and goes back to review, or,
   // the second time in a row, stops the job for the user. visual: the paired screenshots' gate let the job go on (VisualStep): the draft validated again, then its commit.
   async mrIdle(job: Job, live: Live, outcome: IdleOutcome, visual?: GateAnswer): Promise<void> {
     const cwd = live.cwd;
-    // The job as last written: with mr_conflict_turn once the conflict turn is under way; used: the session's workspace with what the checks below read from the registry now, for a stop's decision row.
-    let current = job, used: Workspace = { ...live.workspace };
+    // The session's workspace with what the checks below read from the registry now, for a stop's decision row.
+    const used: Workspace = { ...live.workspace };
     const needsHuman = async (code: string, message: string): Promise<Job> => {
       // from: preparing_mr (#idle calls mrIdle only then)
-      return this.#store.transition(current, 'needs_human', 'mr_turn_end', { code, message }, undefined, { workspace: used });
+      return this.#store.transition(job, 'needs_human', 'mr_turn_end', { code, message }, undefined, { workspace: used });
     };
     try {
-      if (await rebaseInProgress(cwd)) {
-        await this.conflictIdle(job, live, outcome);
-        return;
-      }
+      // Again after #idle's own look: the last review, the screenshots or the Design review may have run in between.
+      const result = outcome.settled?.ref?.path;
+      if (await this.stopForOpenRebase(job, live, result === undefined ? undefined : { results: [result] })) return;
       // Each stop before the draft's validation settles its send first. A guarded launch's hold settles as a human stop (no failure counted) with its own pair; a stale one publishes nothing.
       // A usage limit parks a run on the workflow engine first (mr-limit.ts).
       if (await this.#limit.writerIdle(job, live, outcome)) return;
@@ -168,7 +185,7 @@ export class MrPart {
         await needsHuman(DASHBOARD_SCREENSHOTS_MISSING, missingMessage(job.iteration, 'no complete, readable set of them is published.'));
         return;
       }
-      // No commit without a successful last review where the job has one (lastReviewSkills: its recorded list, else the key as #ready reads the workspace), but after a move's conflict turn.
+      // No commit without a successful last review where the job has one (lastReviewSkills: its recorded list, else the key as #ready reads the workspace).
       used.lastReviewSkill = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill;
       const follows = await lastReviewSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(job.workspace, job.ticket), used.lastReviewSkill);
       const unreviewed = await lastReviewStop(this.#store.jobs, job, follows, this.#settings.engine);
@@ -225,8 +242,8 @@ export class MrPart {
         return;
       }
       const prepared = guarded.kind === 'done' ? (guarded.value as Awaited<ReturnType<typeof commitEffect>>) : await commit(job, cwd, commitInput, gated?.attempt);
-      // A workflow run's conflict is a Fix on the target (#conflictFix), whose entry ends Commit's attempt; any other commit that did not succeed ends its step here, and its classic outcome below stands.
-      if (prepared.kind === 'conflict' && (await this.#settings.steps?.takesGuardFix?.(job)) === true) {
+      // A conflict is a Fix on the target or a stop (#conflictFix), either of which ends Commit's attempt; any other commit that did not succeed ends its step here, and its classic outcome below stands.
+      if (prepared.kind === 'conflict') {
         await this.#conflictFix(job, live, used);
         return;
       }
@@ -248,16 +265,6 @@ export class MrPart {
         await this.#store.jobs.writeMrText(job.workspace, job.ticket, factoryText);
         await this.#store.jobs.removeMrFactoryText(job.workspace, job.ticket);
       }
-      if (prepared.kind === 'conflict') {
-        // The classic conflict turn: the job stays preparing_mr while the Implementer resolves the conflicts.
-        const targetRef = live.mr?.targetRef ?? job.base;
-        live.mr = { targetRef, conflicts: prepared.files };
-        // From here a stop may leave a resolution no reviewer saw: no Retry.
-        current = { ...job, mr_conflict_turn: true };
-        await this.#store.jobs.write(current);
-        live.session.send(conflictPrompt({ ticket: job.ticket, targetRef, targetCommit, files: prepared.files }), DENIED_TOOLS);
-        return;
-      }
       await this.#ready(job, live.cwd, live.workspace, mrText.text);
     } catch (error) {
       console.error(error);
@@ -267,10 +274,11 @@ export class MrPart {
     }
   }
 
-  // A conflict that Commit's rebase stopped on, on a run of the workflow engine: the rebase aborted, the reviewed change back on
+  // A conflict that Commit's rebase stopped on: the rebase aborted, the reviewed change back on
   // its base (backToBase), the merge as Git writes it (conflictAt), then the Fix `Conflict`, as the tests step sends it: its
   // entry ends Commit's attempt, its turn starts on the target. Where the worktree may not go there (whyItStays) the job stops
-  // with the reason. Each step takes the Git lock by itself. It never throws: an error stops the job, whose Retry commits again
+  // with the reason. Each step takes the Git lock by itself. It never throws: an error (recovery data that is not valid, or a
+  // workflow without a Fix step, among them) stops the job, whose Retry commits again
   // or goes on with the saved Fix; written on the job as saved then (fix may have saved a new base), and only while that still
   // prepares its MR. used: mrIdle's, the stop's decision row.
   async #conflictFix(job: Job, live: Live, used: Workspace): Promise<void> {
@@ -311,44 +319,9 @@ export class MrPart {
     return this.#mrText.cancel(workspaceName, ticket);
   }
 
-  // The end of the conflict turn: a failed turn, a file still holding a conflict marker or a failing continue aborts the rebase (mr_conflict); a failing continue
-  // first saves the resolved worktree as conflict-resolution.diff of the last published iteration. After a continue the change is no longer the reviewed one: it
-  // goes back to review against the target, same worktree (the continue recorded: recordedContinue). Also the end of a working turn (from #idle) after a stop left the rebase in progress.
-  async conflictIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void> {
-    const cwd = live.cwd;
-    const files = live.mr?.conflicts ?? (await unmergedPaths(cwd));
-    const targetRef = live.mr?.targetRef ?? job.base;
-    const targetCommit = job.target_commit!;
-    live.mr = { targetRef };
-    if (!outcome.ok) {
-      await this.#locks.gitLocked(job.workspace, () => abortRebase(cwd));
-      const message = `The rebase had conflicts in ${files.join(', ')}; the conflict turn failed (${outcome.code}: ${outcome.message}). The rebase was aborted.`;
-      // A guarded launch's hold keeps its own pair once the rebase is aborted, its changes gone, so its Go on or Retry prepares the MR (rebase and conflict turn) again (agent-holds.ts); a stale one publishes nothing.
-      const held = outcome.hold === undefined ? { code: 'mr_conflict', message: message.slice(0, 1000) } : await heldError({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, outcome.hold);
-      // from: preparing_mr (mrIdle, from #idle), working (#idle)
-      await (held === undefined ? undefined : this.#store.transition(outcome.hold === undefined ? job : { ...job, mr_conflict_turn: false }, 'needs_human', 'mr_turn_end', held));
-      return;
-    }
-    // A continue that fails keeps the resolution next to the iteration being rebased.
-    const save = (write: (handle: FileHandle) => Promise<void>): Promise<string> => this.#store.jobs.writeConflictResolution(job.workspace, job.ticket, job.iteration, write);
-    const failure = await recordedContinue(this.#store.jobs, job, files, await this.#locks.gitLocked(job.workspace, () => ownContinue(this.#store.jobs, job, cwd, () => continueRebase(cwd, { files, targetCommit, save }))));
-    if (failure !== undefined) {
-      // from: preparing_mr (mrIdle, from #idle), working (#idle)
-      await this.#store.transition(job, 'needs_human', 'mr_turn_end', failure);
-      return;
-    }
-    // The resolution goes back to review with this transition: the conflict turn's window ends,
-    // so a later stop of MR preparation after a clean verdict on it may be retried.
-    const rebased: Job = { ...job, base_commit: targetCommit, target_commit: targetCommit, mr_conflict_turn: false };
-    const note = `## MR preparation\n\nThe rebase onto ${targetRef} (${targetCommit}) had conflicts in ${files.join(', ')}, resolved by the Implementer. The Patch is now against the target.`;
-    const { job: published, changes } = await this.#peers.turns.publish(rebased, live, outcome, await buildPatch(cwd, targetCommit), [note]);
-    // from: preparing_mr (mrIdle, from #idle), working (#idle)
-    await this.#peers.reviews.startReview(await this.#store.transition(published, 'awaiting_review', 'mr_turn_end', undefined, [notificationLine(changes)]));
-  }
-
   // MR preparation committed nothing: the worktree no longer matches the reviewed iteration. The
-  // worktree as it is goes back to review as the next iteration, against the same base, as after
-  // a conflict turn; base_commit, target_commit and mr_attempts stay. When the reviewed iteration
+  // worktree as it is goes back to review as the next iteration, against the same base;
+  // base_commit, target_commit and mr_attempts stay. When the reviewed iteration
   // was itself published here, the job stops for the user instead (unreviewed_change), with no
   // event and no new iteration (repeated, as commitEffect read the iteration's Report).
   async #unreviewed(job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, paths: string[] | null, repeated: boolean): Promise<void> {
@@ -374,8 +347,8 @@ export class MrPart {
 
   // MR preparation's own failure stop (mr_failed) of an unreviewed change once it is published, never made on the job from
   // before: its iteration stays, and with it a quick fix's judgement (quick-fix-step.ts). From the job as job.json holds
-  // it, or as published when its state change was not written; one stopped or moved on since keeps its state. No Retry, as
-  // after a conflict turn (mr_conflict_turn): no reviewer saw the change, so Go on has it reviewed.
+  // it, or as published when its state change was not written; one stopped or moved on since keeps its state. No Retry
+  // (mr_conflict_turn, its veto): no reviewer saw the change, so Go on has it reviewed.
   async #reviewNotReached(published: Job, error: Error): Promise<void> {
     const read = await this.#store.jobs.read(published.workspace, published.ticket);
     if (read?.created_at !== published.created_at || (read.state !== 'preparing_mr' && read.state !== 'awaiting_review')) return;
@@ -433,7 +406,7 @@ export class MrPart {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'retry' }) as Promise<{ state: JobState; iteration: number; branch: string }>;
   }
 
-  // sf retry needs needs_human with one of MR_RETRY_CODES (or a guarded launch's hold, or the workflow's quality floor, whose Retry its route checks: WorkflowRecovery.command), the worktree, no prepared commit and no conflict turn since MR preparation began. No turn ran since: any turn leaves needs_human.
+  // sf retry needs needs_human with one of MR_RETRY_CODES (or a guarded launch's hold, or the workflow's quality floor, whose Retry its route checks: WorkflowRecovery.command), the worktree, no prepared commit and no iteration published that no reviewer saw (mr_conflict_turn). No turn ran since: any turn leaves needs_human.
   checkRetryMr(job: Job): void {
     if (job.handover !== undefined && job.handover.step !== null) {
       throw cutOffError(job, job.handover.step);
@@ -519,96 +492,34 @@ export class MrPart {
     }
   }
 
-  // The move in the runner, once the ticket the part builds on is merged. The checks, the fetch and, for a part in
-  // ready_for_human_review, the branch in the user's checkout come first and change nothing. On the workflow engine it is a
-  // continuation (workflow-command.ts's movePart), whose decision back to Clean is applied by the first change, the job without
-  // its prepared commit; then MR preparation runs again on origin/<base> (prepareMr's move). While the job names that commit,
-  // its branch is held to the design proof, on the attempts' records once the decision dropped the results
-  // (moveGoesOn). On the classic engine the one prepared
-  // commit is replayed onto origin/<base> (`git rebase -q --onto <target> <base commit>`), without a new MR
-  // text turn and without a new review: a part in handed_over is
-  // taken back from the checkout as Take it back does (HandoverPart.takenBack), only while the
-  // checkout is as the factory left it. Then the job is preparing_mr (move) without its prepared
-  // commit; a clean rebase runs the workspace's test command on the moved worktree (the test step),
-  // then #ready gives the part back; a conflict takes the conflict turn (its resolution goes back to
-  // review through mrIdle and conflictIdle); any failure stops the job (needs_human, move).
+  // The move in the runner, once the ticket the part builds on is merged. The checks, the fetch and the branch in the
+  // user's checkout come first and change nothing. It is a continuation (workflow-command.ts's movePart, which takes a part in
+  // ready_for_human_review only), whose decision back to Clean is applied by the first change, the job without its prepared
+  // commit; then MR preparation runs again on origin/<base> (prepareMr's move), on the part's frozen workflow, and stops as it
+  // always does. While the job names that commit, its branch is held to the design proof, on the attempts' records once the
+  // decision dropped the results (moveGoesOn).
   moveInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
-      let job = await this.#store.job(workspaceName, ticket);
+      const job = await this.#store.job(workspaceName, ticket);
       this.checkMove(job);
       const workspace = await this.#settings.resolve(workspaceName);
       const buildsOn = job.builds_on!;
       if (!(await ticketMerged(this.#store.jobs, { workspace: workspaceName, ticket: buildsOn }, workspace.workCheckout))) throw notMerged(job.ticket, buildsOn);
-      // stored: the job before the take back; the checkout holds a handed-over part's branch until then.
-      const stored = job;
-      const handedOver = stored.state === 'handed_over';
-      const onWorkflow = runEngine(this.#settings.engine ?? jobEngine, stored) === 'workflow';
-      const goesOn = onWorkflow && (await moveGoesOn(this.#workflowPorts(), stored));
-      if (!handedOver && (stored.worktree === null || !(await exists(stored.worktree)))) {
+      const goesOn = await moveGoesOn(this.#workflowPorts(), job);
+      const { worktree } = job;
+      if (worktree === null || !(await exists(worktree))) {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf reset the ticket and start again.`);
       }
-      const target = await this.#locks.gitLocked(workspaceName, async () => {
-        if (!handedOver) {
-          // No move while the user's checkout holds the branch.
-          await checkBranchFree(workspace.workCheckout, stored.worktree!, stored.branch, ticket);
-        }
-        if (!onWorkflow || stored.prepared_commit !== null) await checkBranchCommit(this.#store.jobs, stored, workspace.workCheckout, goesOn); // nor of a branch edited since its design proof
-        return resolveTarget(workspace.workCheckout, targetBranch(stored));
+      await this.#locks.gitLocked(workspaceName, async () => {
+        // No move while the user's checkout holds the branch.
+        await checkBranchFree(workspace.workCheckout, worktree, job.branch, ticket);
+        if (job.prepared_commit !== null) await checkBranchCommit(this.#store.jobs, job, workspace.workCheckout, goesOn); // nor of a branch edited since its design proof
+        await resolveTarget(workspace.workCheckout, targetBranch(job)); // nor onto a target that cannot be fetched; Clean resolves its own
       });
-      if (onWorkflow) {
-        const moving = { ...stored, prepared_commit: null };
-        await (stored.prepared_commit === null ? undefined : this.#store.jobs.write(moving)); // the first change: the decision applied, Clean's attempt begun, before Clean compares its position
-        return this.prepareMr(moving, [], { move: true });
-      }
-      job = handedOver ? await this.#peers.handover.takenBack(job, workspace, 'The move onto the base') : job;
-      const cwd = job.worktree!;
-      // from: ready_for_human_review, handed_over (checkMove)
-      let current = await this.#store.transition({ ...job, prepared_commit: null, target_commit: target.commit, builds_on_commit: null, mr_conflict_turn: false }, 'preparing_mr', 'move');
-      try {
-        const moved = await this.#locks.gitLocked(workspaceName, () => provedMove(this.#store.jobs, job, cwd, target.commit, (own) => rebaseOnto(cwd, target.commit, job.base_commit!, own))); // the proof follows only this rebase of the proved commit
-        if (moved.kind === 'failed') {
-          // from: preparing_mr (the move)
-          current = await this.#store.transition(current, 'needs_human', 'move', moved.failure);
-        } else if (moved.kind === 'conflict') {
-          // From here a stop may leave a resolution no reviewer saw: no Retry.
-          current = { ...current, mr_conflict_turn: true };
-          await this.#store.jobs.write(current);
-          const session = this.#peers.turns.session(current, workspace);
-          this.#sessions.live.get(`${workspaceName}/${ticket}`)!.mr = { targetRef: target.ref, conflicts: moved.files };
-          session.send(conflictPrompt({ ticket, targetRef: target.ref, targetCommit: target.commit, files: moved.files }), DENIED_TOOLS);
-        } else {
-          current = await this.#moved(current, workspace, cwd);
-        }
-      } catch (error) {
-        let failure: { code: string; message: string };
-        if (error instanceof FactoryError) {
-          failure = { code: error.code, message: error.message };
-        } else {
-          console.error(error);
-          failure = { code: 'mr_failed', message: `Moving ${ticket} onto ${job.base} failed inside the factory: ${(error as Error).message}`.slice(0, 1000) };
-        }
-        const latest = await this.#store.jobs.read(workspaceName, ticket);
-        if (latest === undefined || latest.state !== 'preparing_mr' || latest.created_at !== job.created_at) throw error;
-        // No conflict turn ran (sending it is the last step): a rebase left in progress is aborted,
-        // so the branch holds the part's commit as it was, and Retry runs MR preparation again.
-        await this.#locks.gitLocked(workspaceName, () => abortRebase(cwd)).catch((abortError: unknown) => console.error(abortError));
-        // from: preparing_mr (the move)
-        current = await this.#store.transition({ ...latest, mr_conflict_turn: false }, 'needs_human', 'move', failure);
-      }
-      return { state: current.state, iteration: current.iteration, branch: current.branch };
+      const moving = { ...job, prepared_commit: null };
+      await (job.prepared_commit === null ? undefined : this.#store.jobs.write(moving)); // the first change: the decision applied, Clean's attempt begun, before Clean compares its position
+      return this.prepareMr(moving, [], { move: true });
     });
-  }
-
-  // The move's end after its clean rebase (moveInRunner): base_commit is the target; a staged Fix, else the
-  // test step on the moved worktree, then the ready step with the MR text the prepared commit carries (as the job store keeps it). The job then.
-  async #moved(job: Job, workspace: Workspace, cwd: string): Promise<Job> {
-    const current = { ...job, base_commit: job.target_commit };
-    await this.#store.jobs.write(current);
-    const mrText = (await this.#store.jobs.readMrText(job.workspace, job.ticket)) ?? '';
-    if (await this.#stagedChecksFix(current)) return this.#store.job(job.workspace, job.ticket);
-    if (workspace.testCommand === undefined) return this.#ready(current, cwd, workspace, mrText).then(() => this.#store.job(job.workspace, job.ticket));
-    this.#tests.start(current, workspace, workspace.testCommand, { attempts: current.mr_attempts, passed: (next, at) => this.#ready(next, cwd, at, mrText), classic: true });
-    return current;
   }
 
   // The work of mark_clean, also run for a clean verdict of the review. Only under the lock. With beforeGuard (an Accept over a

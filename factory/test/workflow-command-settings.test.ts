@@ -398,7 +398,7 @@ interface Launch {
   settings?: Record<string, string>;
   // Its run_on in the frozen snapshot, whatever the file's check says of it.
   runOn?: string | undefined;
-  classic?: 'claim' | 'move';
+  classic?: 'claim';
   pinned?: 'job and checkpoint' | 'checkpoint alone';
   // The snapshot's bytes replaced before the launch.
   snapshot?: string;
@@ -507,7 +507,7 @@ async function launch(given: Launch): Promise<Launched> {
     } as unknown as TestStepPorts;
     console.error = (...args: unknown[]): void => void logged.push(args.map(String).join(' '));
     // The caller's copy of the job knows of no pin.
-    const context = { attempts: 1, passed: () => assert.fail('the command hangs'), ...(given.classic === 'move' ? { classic: true } : {}) };
+    const context = { attempts: 1, passed: () => assert.fail('the command hangs') };
     if (kind === 'tests') {
       new TestStep(ports).start(job, workspace, command, context);
     } else {
@@ -544,10 +544,10 @@ test('the launch takes the settings of the step the guard selected, the second o
   assert.deepEqual([off.lane, off.registryReads], [false, 0]);
 });
 
-test('a classic claim, a Move\'s classic test and a run pinned to classic, in the job or in its checkpoint alone, keep the existing settings, silently', LANE, async () => {
+test('a classic claim and a run pinned to classic, in the job or in its checkpoint alone, keep the existing settings, silently', LANE, async () => {
   const literals = { own: LONG, lane: false, settings: { lane: 'on', merged: 'true' } };
   for (const kind of ['tests', 'e2e'] as const) {
-    for (const each of [{ classic: 'claim' }, ...(kind === 'tests' ? [{ classic: 'move' } as const] : []), { pinned: 'job and checkpoint' }, { pinned: 'checkpoint alone' }] as const) {
+    for (const each of [{ classic: 'claim' }, { pinned: 'job and checkpoint' }, { pinned: 'checkpoint alone' }] as const) {
       const ran = await stopsShort(`${kind} ${JSON.stringify(each)}`, { kind, setting: SHORT, ...literals, ...(kind === 'tests' ? { runOn: 'github' } : {}), ...each });
       assert.deepEqual([ran.lane, ran.registryReads, ran.skipped], [false, kind === 'tests' ? 1 : 0, []], JSON.stringify(each));
     }

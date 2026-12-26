@@ -8,6 +8,7 @@ import { type Job, JobStore } from '../../src/jobs.js';
 import { saveRegistry } from '../../src/registry.js';
 import { lockPath } from '../../src/runner.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
+import { rowWritten } from './decision-rows.js';
 import { eventsOf, exists, mrText, until } from './gate.js';
 import { call, codexScript, type Env, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, type Served, stop, waitFor } from './harness.js';
 
@@ -145,4 +146,7 @@ export async function assertAskedOnce(w: World, count = 1, prompts = 1): Promise
 }
 
 // The job's logs, its checkpoint and its queue, byte for byte.
-export const logsOf = async (w: World): Promise<string[]> => [...await Promise.all(['events.jsonl', 'decisions.jsonl', CHECKPOINT_FILE].map((name) => readFile(join(w.dir, name), 'utf8'))), ...await readdir(join(w.dir, 'queue'))];
+export async function logsOf(w: World): Promise<string[]> {
+  await rowWritten(w.dir);
+  return [...await Promise.all(['events.jsonl', 'decisions.jsonl', CHECKPOINT_FILE].map((name) => readFile(join(w.dir, name), 'utf8'))), ...await readdir(join(w.dir, 'queue'))];
+}

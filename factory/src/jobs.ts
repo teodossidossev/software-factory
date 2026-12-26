@@ -326,12 +326,12 @@ const jobSchema = z.strictObject({
   // A workflow job's run left the workflow for the classic engine, for good: the checkpoint's superseded, mirrored (a quick
   // fix, a move, the classic recovery of an interrupted delivery step, an undeclared command's classic handler).
   workflow_superseded: z.enum(['quick_fix', 'move', 'delivery', 'command']).optional(),
-  // The engine the job was claimed on at Start or Restart (src/workspace-engine.ts's withClaimEngine), frozen for the run; absent: classic.
+  // New claims record the workflow engine for the run. jobEngine reads the recorded engine, and an absent one means classic.
   engine: z.enum(['classic', 'workflow']).optional(),
   // A workflow claim of an approved Task (src/execution/start.ts): the approved text's sha256 and the repository-relative files its ## Files section creates or modifies (taskWriteFiles),
   // frozen for the run (retry and recovery reuse it, Restart recomputes it). Absent: no write grant (classic, unapproved, older).
   workflow_write_grant: z.strictObject({ task_sha256: z.string().regex(/^[0-9a-f]{64}$/), paths: z.array(z.string().min(1).refine((path) => !path.startsWith('/') && !path.split('/').some((part) => part === '' || part === '.' || part === '..'), 'a repository-relative path')) }).optional(),
-  // A workflow canary's claim (sf start --workflow-canary): the workspace's classic engine revision it was claimed at.
+  // The revision of the workspace's engine choice at which an older canary was claimed.
   canary_revision: z.number().int().min(0).optional(),
   // The ID of the last workflow decision this job's state change published, written in that change; a decision is published once.
   workflow_decision: z.string().min(1).optional(),

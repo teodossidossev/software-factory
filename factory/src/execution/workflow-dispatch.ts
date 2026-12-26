@@ -87,9 +87,7 @@ export function noRoute(job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: 
 
 export type EngineSelector = (job: Job) => Engine;
 
-// Production's selector: the engine frozen in the job's claim (job.engine, written at Start or
-// Restart by src/workspace-engine.ts's withClaimEngine); a job claimed before the switch, without
-// it, is classic.
+// The production selector reads the engine frozen in the job record. An absent engine means classic.
 export const jobEngine: EngineSelector = (job) => job.engine ?? 'classic';
 
 // The engine of the job's run: classic once pinned (workflow_superseded), else the selector's.

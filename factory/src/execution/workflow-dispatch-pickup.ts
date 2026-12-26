@@ -274,16 +274,22 @@ export function resumeGuardFix(ports: WorkflowPorts, scope: { workspace: string;
 // Whether the job stands at a stop of MR preparation that a repeat may cure and whose Retry neither a
 // command edge nor another route takes: a code of MR_RETRY_CODES (no guarded stop and no agent's hold is
 // among them), but not a check that could not run (its command edge: e2e_unavailable, and
-// tests_unavailable unless the workspace had no test command, where no run exists: NO_TEST_COMMAND).
+// tests_unavailable unless the workspace had no test command, where no run exists: isNoTestCommand).
 export function atPreparationStop(job: Job): boolean {
   const code = job.state === 'needs_human' ? job.error?.code : undefined;
-  return code !== undefined && MR_RETRY_CODES.includes(code) && code !== 'e2e_unavailable' && (code !== 'tests_unavailable' || job.error!.message === NO_TEST_COMMAND);
+  return code !== undefined && MR_RETRY_CODES.includes(code) && code !== 'e2e_unavailable' && (code !== 'tests_unavailable' || isNoTestCommand(job.error!.message));
 }
 
 // The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
 // is unavailable, never met). Its message tells it from a run that could not happen, whatever a Retry
 // cut before its state change has written since: the job keeps the stop until then.
-export const NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
+const NO_TEST_COMMAND_FIRST_SENTENCE = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine.';
+export const NO_TEST_COMMAND = `${NO_TEST_COMMAND_FIRST_SENTENCE} Add a test_command to the workspace and run sf retry.`;
+
+// Whether a stop's message is that one, by its first sentence: a job record may hold other advice after it.
+export function isNoTestCommand(message: string): boolean {
+  return message.startsWith(NO_TEST_COMMAND_FIRST_SENTENCE);
+}
 
 // That stop as a recovery publishes it, whose runner ended between the gate's settlement of the tests and the stop's
 // publication: the decision's source is a join whose tests child ended at needs_human with no result bound,

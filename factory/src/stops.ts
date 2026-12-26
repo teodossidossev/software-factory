@@ -277,8 +277,8 @@ export function landingFence(landing: JobFacts['landing']): string {
 }
 
 // The rows of a check that could not run: on the workflow engine an Accept counts only over a proved
-// failure, so these rows offer no Accept there (sf accept refuses it with invalid_state); Retry,
-// Send, Abort, a quick fix (which pins the run to classic) or the workspace's rollback remain.
+// failure, so these rows offer no Accept there (sf accept refuses it with invalid_state).
+// Retry, Send, Abort or a quick fix remain.
 export const UNAVAILABLE_CHECKS: readonly StopCode[] = ['tests_unavailable', 'e2e_unavailable'];
 
 // A row's actions as the job's engine offers them: without Accept on a workflow job's unavailable check.

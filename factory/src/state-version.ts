@@ -62,10 +62,9 @@ export const MIGRATIONS: readonly Migration[] = [
   // the hand-over and the character the factory set), which an older factory's strict schema
   // refuses. A record without it set no comment character, so nothing is rewritten.
   { from: 11, run: async () => undefined },
-  // 12 → 13: job.json may hold engine and canary_revision (the claim's engine, a workflow canary's
-  // classic revision), which an older factory's strict schema refuses. A job without engine was
-  // claimed on the classic engine and one without canary_revision is no canary, so nothing is
-  // rewritten.
+  // 12 → 13: Version 13 allows engine and canary_revision in job.json, which older schemas refuse. A
+  // record without engine reads as classic, one without canary_revision was never a canary. No record
+  // is rewritten.
   { from: 12, run: async () => undefined },
   // 13 → 14: job.json may hold limit.kind (login: a park on an expired Claude login) and
   // login_retries (the times of those parks), which an older factory's strict schema refuses. A

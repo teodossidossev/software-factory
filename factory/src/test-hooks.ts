@@ -1,8 +1,7 @@
 // The test hooks: the settings only the factory's own tests set, read here and nowhere
-// else, once per process. Every hook is off unless SF_TEST_HOOKS=on; production code takes them
-// from the TestHooks object it is given, by default the process's own (testHooks) where it reads a
-// workspace's engine (src/workspace-engine.ts). SF_TEST_TIMEOUT_MS, SF_TEST_CONCURRENCY and SF_TEST_NICE
-// are real settings, not hooks (src/config.ts, src/run-tests.ts).
+// else, once per process. Every hook is off unless SF_TEST_HOOKS=on. SF_TEST_TIMEOUT_MS,
+// SF_TEST_CONCURRENCY and SF_TEST_NICE are real settings, not hooks (src/config.ts, src/run-tests.ts).
+// Production code uses the supplied TestHooks object or the process's own hooks from testHooks.
 export interface TestHooks {
   // The socket's test-only commands (check, fix, clean; src/commands.ts testOnly) answer.
   readonly socketCommands: boolean;
@@ -16,24 +15,15 @@ export interface TestHooks {
   // scans instead of the real one, so that the machine's other processes cannot keep a test's
   // lock; sf run inherits it with the environment. undefined: the real /proc.
   readonly procDir: string | undefined;
-  // SF_TEST_ENGINE=workflow: every job runs on the workflow engine (ExecutionOptions.engine), in sf
-  // serve and in each sf run it starts, which inherits it with the environment; undefined: the
-  // factory's own selector (classic).
+  // SF_TEST_ENGINE=workflow supplies ExecutionOptions.engine to sf serve, to each sf run it starts
+  // and to the Execution of sf check-task. An unset hook leaves the choice to jobEngine, which reads
+  // the job's recorded engine.
   readonly engine: 'workflow' | undefined;
-  // SF_TEST_DEFAULT_ENGINE=workflow: a workspace without an engine file is on the workflow engine
-  // (src/workspace-engine.ts readEngineSettings), in every sf process that inherits it with the
-  // environment; undefined: such a workspace is classic. An engine file decides either way.
-  readonly defaultEngine: 'workflow' | undefined;
   // SF_TEST_JUDGEMENT_WAIT (a file) with SF_TEST_JUDGEMENT_REPLY (Codex's JSON reply): each paired screenshots' judgement
   // session waits until that file exists, then answers the reply (src/execution/screenshot-judgement.ts heldJudgement), in
   // every sf run, which inherits them with the environment; undefined: the configured Codex's session.
   readonly judgement: { wait: string; reply: string } | undefined;
 }
-
-// The hooks whose values are ordinary words of the factory's texts: the redaction keeps them
-// (src/redact.ts). Redacted, the word workflow would go from every recorded stop, and the factory
-// would not know its own stop again.
-export const PUBLIC_HOOK_NAMES: readonly string[] = ['SF_TEST_DEFAULT_ENGINE'];
 
 const wholeNumber = (raw: string | undefined): number | undefined => (raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : undefined);
 
@@ -49,7 +39,6 @@ export function readTestHooks(env: NodeJS.ProcessEnv): TestHooks {
     markerPollMs: on ? wholeNumber(env.SF_TEST_MARKER_POLL_MS) : undefined,
     procDir: on && procDir !== undefined && procDir !== '' ? procDir : undefined,
     engine: on && env.SF_TEST_ENGINE === 'workflow' ? 'workflow' : undefined,
-    defaultEngine: on && env.SF_TEST_DEFAULT_ENGINE === 'workflow' ? 'workflow' : undefined,
     judgement: on && wait !== undefined && wait !== '' ? { wait, reply: env.SF_TEST_JUDGEMENT_REPLY ?? '{}' } : undefined,
   });
 }

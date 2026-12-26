@@ -368,7 +368,7 @@ function edArrive(pending = false): void {
   yamlSettled();
   fmDraw();
   if (opened !== null) {
-    wfStepButton(opened)?.scrollIntoView({ block: 'nearest' });
+    wfReveal(opened);
   }
   fmReturn();
 }

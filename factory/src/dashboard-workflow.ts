@@ -20,7 +20,9 @@
 // so what workspaces.json decides goes as null, each workspace's own. The template's planning goes
 // as the template has it (an overlay cannot set it): each stage's settings by name with the
 // repository code that reads them and what it records with the code that writes it, for the
-// stage's detail, and a loop's cap with the workspace's value of it, never another setting's value.
+// stage's detail, and a loop's cap with the workspace's value of it, never another setting's value. So do
+// the stages after the job, with the workspace's messages after the merge: of a message's address goes the
+// name of its line in the environment file, and beside the selection whether an address is there now.
 //
 // The flow goes out flat: every node in depth-first child order (the flow's own group first), each
 // with its parent's ID, and a condition as words, so the page's types (web/types.d.ts) stay
@@ -30,9 +32,10 @@ import { stringify } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting } from './config.js';
 import { choicesOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
 import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
-import { planningOf } from './dashboard-workflow-planning.js';
+import { landingOf, planningOf } from './dashboard-workflow-planning.js';
 import { jobReviewsOf, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
 import { definition, stepLines } from './dashboard-workflow-yaml.js';
+import { messageAddress } from './landing-message-parts.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { shownChatGptList, type SkillList } from './planning-skills.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
@@ -151,7 +154,8 @@ export type WorkflowViewTransition = {
 // workspaces.json (the workspace's registry entry; with null, each workspace's own), or null when not known.
 export type WorkflowViewSetting = { name: string; value: string | number | boolean | null; source: 'environment' | 'default' | 'workspaces.json' | null };
 
-// A planning stage as the Planning band shows it (the template's planning, src/workflow-schema.ts):
+// A stage as the page's rail shows it (of the template's planning or landing, src/workflow-schema.ts; one
+// after the job has null or nothing in what only the planning has):
 // its executors' kinds and handlers, user (one of them is human: the user's own stage), the stage
 // it runs within (null for a top-level one), and its loop with the cap's setting resolved for the
 // workspace (rounds: the workspace's value, null when the workspace does not set it, kept when the
@@ -207,6 +211,11 @@ export type WorkflowViewRevisionPolicy = {
 // workflow's order, one that is off too, each with task_check as its parent (planningWithSteps); absent
 // without one.
 export type WorkflowViewPlanning = { note: string; stages: WorkflowViewPlanningStage[]; steps?: WorkflowViewStep[] };
+
+// The part after the job: the template's stages, each as one of the planning, and the workspace's messages
+// after the merge in the file's order. to: the name of the line in the environment file that has the
+// address; sample: the text as it goes out for a Task made up; added_in: the settings file that adds it.
+export type WorkflowViewLanding = { note: string; stages: WorkflowViewPlanningStage[]; messages: Array<{ id: string; to: string; text: string; sample: string; added_in: WorkflowViewFile }> };
 
 // One value of the plan check's policy as it holds for the workspace, and where it comes from:
 // overlay (the workspace's overlay states it), shared (the shared settings file does), setting
@@ -270,8 +279,9 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 
 // overlay and shared: whether the workspace's own file and the shared settings file take part;
 // nodes: the flow, flat (above); lines: each step's one-based first and last line in yaml;
-// planning: the template's stages before the job, null when it describes none; settings: each
-// setting the planning, the actions, the caps and the steps' launches name that the allowlist resolves,
+// planning: the template's stages before the job, null when it describes none; landing: those after it with
+// the workspace's messages, absent when it describes none; settings: each
+// setting the planning, the stages after the job, the actions, the caps and the steps' launches name that the allowlist resolves,
 // once, in the order of their first reference; limits: what the files say; job_limits: what the next
 // job gets, with who set each (src/dashboard-workflow-limits.ts); job_reviews: the same for who
 // reviews that job and how closely (src/dashboard-workflow-reviews.ts); choices: the values a person can choose, by their places in the
@@ -281,7 +291,7 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 export type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
-    planning: WorkflowViewPlanning | null;
+    planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits; job_limits: WorkflowViewJobLimits;
     job_reviews: WorkflowViewJobReviews; settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
@@ -293,9 +303,10 @@ export type WorkflowViewSelection =
 // workspaces: the registered ones. can_edit_overlay: the editor's routes (src/dashboard-workflow-editor.ts) answer on this listener.
 // codex_defaults: what Codex's config.toml gives, each value with its profile (null: the top level,
 // or no value); src/dashboard-reads.ts adds it to a valid selection. form: what the page's controls
-// offer, with a valid selection only.
+// offer, with a valid selection only. addresses: whether the environment file has an https address under
+// each name that a message of the selection gives in to, never the address; absent without a message.
 export type WorkflowViewPayload = {
-  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean; form?: WorkflowViewForm;
+  workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean; form?: WorkflowViewForm; addresses?: Record<string, boolean>;
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 };
 
@@ -555,18 +566,21 @@ const CONFIG_VALUES: Readonly<Record<SourcedSetting, ((config: WorkflowViewConfi
 };
 
 // A registry-backed setting, by its key in the workspace's entry: the entry's value (workspaces.json)
-// or the default; a path only as set or not set. plan_revision's are not known without the policy
+// or the default; a path and a command only as set or not set (presence). plan_revision's are not known without the policy
 // (the revision is off in the workspace); handoff without its own falls back to SF_HANDOFF.
 const own = <T extends string | number | boolean>(value: T | undefined, fallback: SettingValue): Resolved => (value === undefined ? { value: fallback, source: 'default' } : { value, source: 'workspaces.json' });
+const presence = (value: string | undefined): Resolved => (value === undefined ? { value: 'not set', source: 'default' } : { value: 'set', source: 'workspaces.json' });
 const REGISTRY_VALUES: Readonly<Record<string, (entry: WorkspaceEntry, config: WorkflowViewConfig) => Resolved>> = {
   'plan_revision.rounds': (entry) => (entry.plan_revision === undefined ? { value: null, source: null } : { value: entry.plan_revision.rounds, source: 'workspaces.json' }),
   'plan_revision.force_majors': (entry) => (entry.plan_revision === undefined ? { value: null, source: null } : own(entry.plan_revision.force_majors, false)),
   auto_queue: (entry) => own(entry.auto_queue, false),
+  auto_land: (entry) => own(entry.auto_land, false),
+  test_command: (entry) => presence(entry.test_command),
   auto_planner: (entry) => own(entry.auto_planner, false),
   issue_import: (entry) => (entry.issue_import === undefined ? { value: 'off', source: 'default' } : { value: entry.issue_import.on ? 'on' : 'off', source: 'workspaces.json' }),
   test_merged: (entry) => own(entry.test_merged, false),
   e2e_ports: (entry) => (entry.e2e_ports === undefined ? { value: null, source: 'default' } : { value: entry.e2e_ports.join(', '), source: 'workspaces.json' }),
-  last_review_skill: (entry) => (entry.last_review_skill === undefined ? { value: 'not set', source: 'default' } : { value: 'set', source: 'workspaces.json' }),
+  last_review_skill: (entry) => presence(entry.last_review_skill),
   handoff: (entry, config) => (entry.handoff === undefined ? { value: config.handoff, source: config.sources?.SF_HANDOFF ?? null } : { value: entry.handoff, source: 'workspaces.json' }),
 };
 
@@ -581,12 +595,12 @@ function settingOf(name: string, entry: WorkspaceEntry | undefined, config: Work
   return !Object.hasOwn(REGISTRY_VALUES, name) ? undefined : { name, ...(entry === undefined ? { value: null, source: 'workspaces.json' } : REGISTRY_VALUES[name]!(entry, config)) };
 }
 
-// The settings the planning's stages, the actions' bindings and the caps reference, then those the
-// steps' launches take (launch_settings), each once, in the order of their first reference; only
+// The settings the planning's stages, the stages after the job, the actions' bindings and the caps
+// reference, then those the steps' launches take (launch_settings), each once, in the order of their first reference; only
 // those settingOf resolves.
 function settingsOf(workflow: Template, nodes: readonly WorkflowViewNode[], entry: WorkspaceEntry | undefined, config: WorkflowViewConfig): WorkflowViewSetting[] {
   const names = [
-    ...(workflow.planning?.stages ?? []).flatMap((stage) => (stage.settings ?? []).map((setting) => setting.name)),
+    ...[...workflow.planning?.stages ?? [], ...workflow.landing?.stages ?? []].flatMap((stage) => (stage.settings ?? []).map((setting) => setting.name)),
     ...Object.values(workflow.bindings.actions ?? {}).flatMap((action) => Object.values(action.settings ?? {})),
     ...(workflow.transitions ?? []).flatMap((edge) => (edge.cap !== undefined && edge.cap !== null && typeof edge.cap !== 'number' ? [edge.cap.setting] : [])),
     ...nodes.flatMap((node) => (node.type === 'step' && node.launch_settings !== null ? [node.launch_settings.model, node.launch_settings.effort] : [])).filter((name) => name !== null),
@@ -633,7 +647,7 @@ const changedIn = (workspace: string): { changed: WorkflowViewFile; below: reado
 // copied by the allowlist above, each step's origin and template condition from the template layer
 // (loaded.layers()), with the template's planning, its caps resolved from the workspace's registry
 // entry and the plan check's policy with the values it inherits from sf serve's Config
-// (workflowCheckSettings), the settings referenced with their values and sources (settingsOf), the
+// (workflowCheckSettings), the part after the job (landingOf), the settings referenced with their values and sources (settingsOf), the
 // limits and the reviews the next job gets (jobLimitsOf, jobReviewsOf) and each transition's cap resolved by the first. A value a settings
 // file set names that file (settingsFileOf). choices (choicesOf) come from the
 // layer under the file the page changes (changedIn), by the same functions; without layers there
@@ -668,9 +682,10 @@ export function projectWorkflowView(
     { ...values, workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: settingsFileOf(loaded, under.setIn) }), workflow: under.workflow },
     (path) => projected.fileOf(path) === changed, (name) => settingOf(name, entry, config), config,
   );
+  const landing = landingOf(workflow.landing, entry, projected.fileOf);
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined,
-    ...values, transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config), settings: settingsOf(drawn, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
+    ...values, ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config), settings: settingsOf(drawn, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }
 
@@ -690,6 +705,13 @@ export async function selection(workspace: string, configRoot: string, entry: Wo
   return projectWorkflowView(workspace, loaded, entry, config, entry && await shownChatGptList(configRoot));
 }
 
+// Whether the environment file has an address now under each name that the selection's messages give, as
+// the sender looks for it (messageAddress); nothing without a message.
+async function addressesOf(view: WorkflowViewSelection): Promise<Pick<WorkflowViewPayload, 'addresses'>> {
+  const names = [...new Set((view.state === 'ok' ? view.landing?.messages ?? [] : []).map(({ to }) => to))];
+  return names.length === 0 ? {} : { addresses: Object.fromEntries(await Promise.all(names.map(async (name) => [name, await messageAddress(name) !== undefined] as const))) };
+}
+
 // The workspace the page shows when none is named: this one when it is registered, else the first.
 export const PREFERRED_WORKSPACE = 'software-factory';
 
@@ -700,7 +722,7 @@ export const PREFERRED_WORKSPACE = 'software-factory';
 // failure is loadRegistry's FactoryError. canEdit: the payload's can_edit_overlay, true only where
 // the editor's routes answer (the editor configured), whatever the selection. config: sf
 // serve's, for the settings' values and sources; without it, loadConfig() of the environment.
-// With a valid selection also the form's part (formOf).
+// With a valid selection also the form's part (formOf), and with a message in it addresses (addressesOf).
 export async function readWorkflowView(workspace?: string, configRoot: string = configDir(), canEdit = false, config?: WorkflowViewConfig): Promise<WorkflowViewPayload | undefined> {
   const all = workspace === SHARED_FILE;
   if (workspace !== undefined && !all && !WORKSPACE_NAME_PATTERN.test(workspace)) {
@@ -717,5 +739,5 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
   }
   const settings = config ?? loadConfig();
   const view = await selection(chosen, configRoot, all ? undefined : registry.workspaces[chosen]!, settings);
-  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...(view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, settings) } : {}) };
+  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...(view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, settings) } : {}), ...await addressesOf(view) };
 }

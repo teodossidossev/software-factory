@@ -3,18 +3,21 @@
 // policy, the plan revision's, the plan approval's mode and the plan source, each value with where it
 // comes from, and each agent's skills (stageSkillsOf); and the values the settings files declare, as the page's YAML shows them. A value a
 // settings file states names that file: the shared settings file (shared) when LoadedWorkflow.setIn
-// says it set the stage's field, else the workspace's own (overlay).
+// says it set the stage's field, else the workspace's own (overlay). Also the part after the job, whose
+// stages are described as the planning's are (landingOf).
 import {
-  modelOrNull, plainOrNull, type WorkflowCheckSettings, type WorkflowViewCheckPolicy, type WorkflowViewFile, type WorkflowViewPlanning, type WorkflowViewPlanningStage, type WorkflowViewPolicyValue,
-  type WorkflowViewRevisionPolicy,
+  modelOrNull, plainOrNull, type WorkflowCheckSettings, type WorkflowViewCheckPolicy, type WorkflowViewFile, type WorkflowViewLanding, type WorkflowViewPlanning, type WorkflowViewPlanningStage,
+  type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy,
 } from './dashboard-workflow.js';
+import { finishedText } from './landing-message-parts.js';
 import { sourcedRevisionPolicy } from './plan-revision-settings.js';
 import type { SkillList } from './planning-skills.js';
 import type { WorkspaceEntry } from './registry.js';
+import type { EffectiveWorkflow } from './workflow.js';
 import type { Path } from './workflow-graph.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch,
-  PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, type Planning, REQUEST_POLICY_FIELDS, REQUEST_STAGE, TASK_CHECK_POLICY_FIELDS, TASK_CHECK_STAGE,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, MERGE_STAGE, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch,
+  PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, type Planning, type PlanningStage, REQUEST_POLICY_FIELDS, REQUEST_STAGE, TASK_CHECK_POLICY_FIELDS, TASK_CHECK_STAGE,
 } from './workflow-schema.js';
 
 type Definition = Record<string, unknown>;
@@ -150,7 +153,21 @@ function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry |
   };
 }
 
-// The template's planning copied field by field, each loop's cap resolved for the workspace:
+// A stage of the template, before the job or after it, copied field by field. own: what only a stage of
+// the planning has, null or empty without it.
+type OwnFields = Pick<WorkflowViewPlanningStage, 'loop' | 'policy' | 'overlay_paths' | 'revision_policy' | 'approval_mode' | 'planning_source' | 'skills'>;
+const stageOf = (
+  stage: PlanningStage, own: OwnFields = { loop: null, policy: null, overlay_paths: [], revision_policy: null, approval_mode: null, planning_source: null, skills: [] },
+): WorkflowViewPlanningStage => ({
+  id: stage.id, label: stage.label, executors: stage.executors.map(({ kind, handler }) => ({ kind, handler })),
+  user: stage.executors.some((executor) => executor.kind === 'human'), within: stage.within ?? null, optional: stage.optional ?? false,
+  when: stage.when, does: stage.does, facts: (stage.facts ?? []).map(({ label, value }) => ({ label, value })),
+  settings: (stage.settings ?? []).map(({ name, readers }) => ({ name, readers: [...readers] })),
+  records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
+  ...own,
+});
+
+// The template's planning copied field by field (stageOf), each loop's cap resolved for the workspace:
 // plan_revision.rounds is the only cap known, the plan revision's rounds (a settings file's, else the
 // registry entry's), kept when the revision is off, its loop enabled as the revision is; any other
 // cap, or no value, gives null and a loop that is off. The task_check stage carries the plan check's
@@ -183,12 +200,7 @@ export function planningOf(
   };
   return {
     note: planning.note,
-    stages: planning.stages.map((stage, index) => ({
-      id: stage.id, label: stage.label, executors: stage.executors.map(({ kind, handler }) => ({ kind, handler })),
-      user: stage.executors.some((executor) => executor.kind === 'human'), within: stage.within ?? null, optional: stage.optional ?? false,
-      when: stage.when, does: stage.does, facts: (stage.facts ?? []).map(({ label, value }) => ({ label, value })),
-      settings: (stage.settings ?? []).map(({ name, readers }) => ({ name, readers: [...readers] })),
-      records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
+    stages: planning.stages.map((stage, index) => stageOf(stage, {
       loop: stage.loop === undefined ? null : loopOf(stage.loop),
       policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings, statedAt(index), budget) : null,
       overlay_paths: Object.hasOwn(OVERLAY_PATHS, stage.id) ? [...OVERLAY_PATHS[stage.id]!] : [],
@@ -196,6 +208,29 @@ export function planningOf(
       approval_mode: stage.id === APPROVAL_STAGE ? choice(index, 'mode', DEFAULT_APPROVAL_MODE) : null,
       planning_source: stage.id === REQUEST_STAGE ? choice(index, 'planning_source', DEFAULT_PLANNING_SOURCE) : null,
       skills: stageSkillsOf(stage, entry === undefined ? null : chatGpt, (...field) => fileOf(['planning', 'stages', index, ...field])),
+    })),
+  };
+}
+
+// The values of a message's words in its sample.
+const SAMPLE = { ticket: 'APP-12', title: 'Greet the whole world', link: 'https://git.example/app/12' };
+
+// The part after the job: the template's stages, described only, and the messages of the workspace's own
+// file in its order, each with its text and a sample of it as the sender fills it (finishedText). to is
+// the name of the address's line in the environment file; what that line says is not read here. The
+// factory itself is an actor of the merge only where the workspace's entry has it merge (auto_land), and
+// without an entry (the shared settings file alone). undefined for a template without this part.
+export function landingOf(landing: EffectiveWorkflow['landing'], entry: WorkspaceEntry | undefined, fileOf: (path: Path) => WorkflowViewFile | null): WorkflowViewLanding | undefined {
+  if (landing === undefined) {
+    return undefined;
+  }
+  const merges = entry === undefined || entry.auto_land === true;
+  return {
+    note: landing.note,
+    stages: landing.stages.map((stage) => stageOf(merges || stage.id !== MERGE_STAGE ? stage : { ...stage, executors: stage.executors.filter(({ kind }) => kind !== 'builtin') })),
+    // The loader has checked that to and text are texts (messageProblems).
+    messages: (landing.steps ?? []).map(({ id, to, text }, index) => ({
+      id, to: to as string, text: text as string, sample: finishedText(text as string, SAMPLE), added_in: fileOf(['landing', 'steps', index]) ?? 'overlay',
     })),
   };
 }

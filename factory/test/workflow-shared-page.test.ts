@@ -11,7 +11,8 @@
 // would break a workspace, what each workspace has of its own in workspaces.json, and its words beside a
 // workspace's. Then the text of the YAML view: the panel of the cursor's line, an
 // error, Save during a check, "Undo all" and when the file is read. Last, a step of the user's own: added
-// by "Add a step", set, saved, removed and brought back, in a workspace and for all of them. The page is the fake one of test/support/fake-dom.ts, its reads and posts
+// by "Add a step", set, saved, removed and brought back, in a workspace and for all of them; and the part
+// after the job with a workspace's messages, over an environment file of the test's own. The page is the fake one of test/support/fake-dom.ts, its reads and posts
 // answered by a real dashboard over a settings folder of the test's own; one test opens that dashboard
 // in the host's Chrome and measures the pair with a long name.
 import assert from 'node:assert/strict';
@@ -28,7 +29,8 @@ import { workflowView } from '../src/dashboard-fixture-workflow.js';
 import { chromePath } from '../src/dashboard-screenshots.js';
 import { projectWorkflowView, type WorkflowViewSelection, type WorkflowViewStep } from '../src/dashboard-workflow.js';
 import { JobStore } from '../src/jobs.js';
-import { saveRegistry } from '../src/registry.js';
+import { finishedText } from '../src/landing-messages.js';
+import { loadRegistry, saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { workflowPlaces } from '../src/workflow-edit.js';
 import { act, fakeActions, fetchRaw } from './support/dashboard-client.js';
@@ -3879,7 +3881,7 @@ test('the words of All workspaces beside a workspace\'s own: the lede, the rows,
       text: [SHARED, 'These values hold for every workspace that does not set its own. Everything else comes from what this file extends.', asText, `Unsaved changes in ${SHARED}`], waits, failed,
     });
     assert.deepEqual(await words('app'), {
-      steps: 'From your request to a merge in app. You act at the request, the grilling and the plan approval; after Start only when the factory asks.', names: ['Automatic checks in this workspace', 'Who checks', 'Revision in this workspace', 'Rounds'], controls: [2, 2],
+      steps: 'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.', names: ['Automatic checks in this workspace', 'Who checks', 'Revision in this workspace', 'Rounds'], controls: [2, 2],
       simplify: 'off · set for this workspace', rule: 'What the workspace overlay may change', may: `A workspace overlay ${may}`, without: without('app'), tags: ['off in this workspace'], checks: true,
       yaml: yaml('with the workspace overlay'), others: ['Hand-over in this workspace', 'The workspace\'s end-to-end ports'],
       line: 'Claude review, Effort: high · the factory\'s own, as this workspace\'s file says → low · set for this workspace', rail: 'Effort low only here, not saved',
@@ -5673,6 +5675,159 @@ test('the steps that read the plan: a name that is not shown is known as the pla
     assert.equal(await ownText(site), text);
     const after = (await readOk(site)).choices!['steps.plan_security.model']!;
     assert.deepEqual([after.own, after.mark, after.below_mark], [false, check.mark, check.mark]);
+  });
+});
+
+// ---------- After the job ----------
+
+const message = (id: string, to: string, text: string): string => `  - after: merge\n    step:\n      id: ${id}\n      executor: builtin\n      action: message\n      to: ${to}\n      text: "${text}"\n`;
+const TELL_BOSS = message('tell_boss', 'SF_BOSS_SECRET', '{ticket} is merged.');
+const TELL_TEAM = message('tell_team', 'SF_TEAM_SECRET', '<{link}|{ticket}> is merged: {title}');
+const TELLS = `${HEAD}insert_after:\n${TELL_BOSS}${TELL_TEAM}`;
+const afterJob = (page: Page): Array<[string, string | undefined]> => root(page).querySelectorAll('.wp-band').at(-1)!.querySelectorAll('li.wp-stage').map((row) => [row.dataset.wfrow!, row.querySelector('.wp-offtag')?.textContent]);
+const factoryMerges = (selection: Ok): boolean => selection.landing!.stages.find(({ id }) => id === 'merge')!.executors.some(({ kind }) => kind === 'builtin');
+
+test('after the job: the stages and the workspace\'s messages in the answer, with who merges, whether a check command is set and whether auth.env has an https address under each name now; the address itself stands in no answer and on no page', async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), 'sf-shared-page-env-'));
+  const saved = process.env.SF_ENV_FILE;
+  t.after(async () => {
+    if (saved === undefined) {
+      delete process.env.SF_ENV_FILE;
+    } else {
+      process.env.SF_ENV_FILE = saved;
+    }
+    await rm(folder, { recursive: true, force: true });
+  });
+  process.env.SF_ENV_FILE = join(folder, 'auth.env');
+  const environment = (...lines: string[]): Promise<void> => writeFile(join(folder, 'auth.env'), lines.map((line) => `${line}\n`).join(''));
+  const team = 'SF_TEAM_SECRET=https://hooks.sentinel-host.example/services/T0SENTINEL/part-of-it';
+  const whole = async ({ dashboard }: Site, workspace = 'app') => {
+    const { body } = await fetchRaw(new URL(`api/workflows?workspace=${workspace}`, dashboard.url));
+    return { body, payload: JSON.parse(body) };
+  };
+
+  await withSite(async (site) => {
+    await site.put(undefined, TELLS);
+    await environment(team, 'SF_BOSS_SECRET=http://boss.sentinel-host.example/T0SENTINEL', 'SF_OTHER_SECRET=https://sentinel-host.example/other');
+    const { body, payload } = await whole(site);
+    const landing = payload.selection.landing as NonNullable<Ok['landing']>;
+    assert.deepEqual([landing.note, landing.stages.map(({ id }) => id)], ['after the job, the change waits for its merge', ['merge_check', 'merge', 'archive']]);
+    const values = { ticket: 'APP-12', title: 'Greet the whole world', link: 'https://git.example/app/12' };
+    assert.deepEqual(landing.messages, [['tell_boss', 'SF_BOSS_SECRET', '{ticket} is merged.'], ['tell_team', 'SF_TEAM_SECRET', '<{link}|{ticket}> is merged: {title}']].map(([id, to, text]) => ({ id, to, text, sample: finishedText(text!, values), added_in: 'overlay' })));
+    assert.equal(landing.messages[1]!.sample, '<https://git.example/app/12|APP-12> is merged: Greet the whole world');
+    // Only the names of the messages, not another one of the file's.
+    assert.deepEqual(payload.addresses, { SF_BOSS_SECRET: false, SF_TEAM_SECRET: true });
+    // Who merges and the command are the workspace's: the user alone, and set.
+    assert.equal(factoryMerges(payload.selection), false);
+    const setting = (name: string) => payload.selection.settings.find((row: { name: string }) => row.name === name);
+    assert.deepEqual(['auto_land', 'test_command'].map(setting), [{ name: 'auto_land', value: false, source: 'default' }, { name: 'test_command', value: 'set', source: 'workspaces.json' }]);
+
+    const form = await openForm(site, '#workflow/tell_boss');
+    const { page } = form;
+    assert.deepEqual(afterJob(page), [['merge_check', undefined], ['merge', undefined], ['tell_boss', 'no address'], ['tell_team', undefined], ['archive', undefined]]);
+    assert.ok(panel(page).includes('auth.env has no https address under SF_BOSS_SECRET.'), panel(page));
+    select(page, 'tell_team');
+    assert.ok(panel(page).includes('a line of auth.envThe address is set.'), panel(page));
+    const pages = [root(page).textContent];
+
+    // A message that is not saved: its row and its details, and not a word on its address.
+    await openYaml(form);
+    const draft = `${TELLS}${message('tell_ops', 'SF_OTHER_SECRET', 'Merged: {title}')}`;
+    await writeChecked(form, draft);
+    cursorTo(page, draft.split('\n').findIndex((line) => line.includes('SF_OTHER_SECRET')) + 1);
+    const details = 'the address in SF_OTHER_SECRET, a line of auth.envA message that does not get through';
+    assert.deepEqual([heading(page), panel(page).includes(details)], ['Tell ops', true], panel(page));
+    named(page, 'steps')!.click();
+    await form.settle();
+    assert.deepEqual(afterJob(page).slice(2, 5), [['tell_boss', 'no address'], ['tell_team', undefined], ['tell_ops', undefined]]);
+    select(page, 'tell_ops');
+    assert.deepEqual([heading(page), panel(page).includes(details), panel(page).includes('Merged: Greet the whole world')], ['Tell ops', true, true]);
+    pages.push(root(page).textContent);
+
+    // The check of a text and the file's read share the projection.
+    const answers = [body, (await fetchRaw(new URL(OVERLAY_API, site.dashboard.url))).body, (await post(site, `${OVERLAY_API}/validate`, { content: draft })).text];
+    for (const text of [...answers, ...pages]) {
+      assert.doesNotMatch(text, /sentinel|part-of-it|hooks\.|npm run secret-check/i);
+    }
+
+    // Read anew each time: the line gone, a file that is not there, and the same name twice.
+    await environment(team);
+    assert.deepEqual((await whole(site)).payload.addresses, { SF_BOSS_SECRET: false, SF_TEAM_SECRET: true });
+    await rm(join(folder, 'auth.env'));
+    assert.deepEqual((await whole(site)).payload.addresses, { SF_BOSS_SECRET: false, SF_TEAM_SECRET: false });
+    await environment(team);
+    await site.put(undefined, `${HEAD}insert_after:\n${TELL_TEAM}${message('tell_all', 'SF_TEAM_SECRET', 'Merged.')}`);
+    assert.deepEqual((await whole(site)).payload.addresses, { SF_TEAM_SECRET: true });
+
+    // Without a message, for all workspaces and for a file that is not valid there is no such field.
+    const without = async (workspace: string): Promise<unknown[]> => {
+      const { payload: { addresses, selection } } = await whole(site, workspace);
+      return [addresses, selection.state, selection.landing?.messages];
+    };
+    assert.deepEqual(await without('_shared'), [undefined, 'ok', []]);
+    await site.put(undefined, `${TELLS}nope: 1\n`);
+    assert.deepEqual(await without('app'), [undefined, 'invalid', undefined]);
+    await site.put(undefined, HEAD);
+    assert.deepEqual(await without('app'), [undefined, 'ok', []]);
+    // For all workspaces the factory may merge, and what it goes by is each one's own.
+    const all = (await whole(site, '_shared')).payload.selection as Ok;
+    assert.deepEqual([factoryMerges(all), all.settings.find(({ name }) => name === 'auto_land')], [true, { name: 'auto_land', value: null, source: 'workspaces.json' }]);
+  }, { entry: { test_command: 'npm run secret-check' } });
+
+  // The one workspace that may have the factory merge (src/registry.ts), with that on and off.
+  await withSite(async (site) => {
+    const config = join(site.path('app'), '..', '..');
+    for (const on of [true, false]) {
+      const registry = await loadRegistry(config);
+      await saveRegistry({ workspaces: { ...registry.workspaces, 'software-factory': { ...registry.workspaces['software-factory']!, auto_land: on } } }, config);
+      const { selection } = (await whole(site, 'software-factory')).payload as { selection: Ok };
+      assert.deepEqual([factoryMerges(selection), ...['auto_land', 'test_command'].map((name) => selection.settings.find((row) => row.name === name)!.value)], [on, on, 'not set']);
+      const page = await shownPage(site, '#workflow/software-factory:after_job:merge');
+      const row = root(page).querySelectorAll('li.wp-stage').find((node) => node.dataset.wfrow === 'merge')!;
+      assert.deepEqual([heading(page), row.querySelectorAll('.wp-tag').map((tag) => tag.textContent), row.querySelector('.wp-dot')!.className], ['Merge', on ? ['You', 'Factory'] : ['You'], 'wp-dot wp-ring wp-a-you']);
+      assert.deepEqual(details(page, 'after_job:merge'), { 'The factory merges by itself': `${on ? 'yes' : 'no'} (auto_land, workspaces.json)` });
+    }
+  }, { others: ['software-factory'] });
+});
+
+test('in a real browser: the address of a message brings its whole row into view at the capture\'s size, with the heading of the part after the job and the other message above it, in light and in dark', { skip: chromeSkip, timeout: 120_000 }, async (t) => {
+  // An environment file of its own, with the address of one message and without the other's.
+  const folder = await mkdtemp(join(tmpdir(), 'sf-shared-page-env-'));
+  const saved = process.env.SF_ENV_FILE;
+  t.after(async () => {
+    if (saved === undefined) {
+      delete process.env.SF_ENV_FILE;
+    } else {
+      process.env.SF_ENV_FILE = saved;
+    }
+    await rm(folder, { recursive: true, force: true });
+  });
+  process.env.SF_ENV_FILE = join(folder, 'auth.env');
+  await writeFile(join(folder, 'auth.env'), 'SF_TEAM_SECRET=https://hooks.example/team\n');
+
+  await withSite(async (site) => {
+    await site.put(undefined, TELLS);
+    const browser = await openChrome();
+    try {
+      for (const colorScheme of ['light', 'dark'] as const) {
+        const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, colorScheme });
+        await page.goto(new URL('#workflow/tell_team', site.dashboard.url).href);
+        await page.locator('#workflow .wf-inspector .wl-text').first().waitFor();
+        const seen = await page.locator('#workflow .form2').evaluate((form) => {
+          const box = form.getBoundingClientRect();
+          const band = form.querySelector('.wp-band[aria-label="After the job"]')!;
+          // A pixel's part may stand over the edge.
+          return [band.firstElementChild!, ...['tell_boss', 'tell_team'].map((id) => band.querySelector(`[data-wfrow="${id}"]`)!)].map((node) => {
+            const { top, bottom } = node.getBoundingClientRect();
+            return top >= box.top - 1 && bottom <= Math.min(box.bottom, innerHeight) + 1;
+          });
+        });
+        assert.deepEqual(seen, [true, true, true], colorScheme);
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
   });
 });
 

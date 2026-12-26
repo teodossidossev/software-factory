@@ -230,8 +230,8 @@ async function wsChange(used: string, ask: (text: string) => ({ content: string 
   return typeof answer === 'string' ? answer : { before, after: answer.content, again: fmApply(workspace, { draft, fresh, back: false, answer }) };
 }
 
-// The skill chosen: a step with its name as ID, numbered on where the workflow has that one, right after
-// the step whose place it is. Then the step is open, with the focus on what becomes of what it finds; but
+// The skill chosen: a step with its name as ID, right after the step whose place it is. Where a step, a
+// message or a stage after the job has that ID, it gets a number. Then the step is open, with the focus on what becomes of what it finds; but
 // where the person went on to something else meanwhile, that stays.
 async function wsAdd(skill: string): Promise<void> {
   const { place } = ws;
@@ -239,7 +239,7 @@ async function wsAdd(skill: string): Promise<void> {
   if (place === null || shown === null) {
     return;
   }
-  const taken = new Set([...shown.nodes, ...wpSteps(shown)].map((node) => node.id));
+  const taken = new Set([...[...shown.nodes, ...wpSteps(shown)].map((node) => node.id), ...wlIds(shown)]);
   let id = skill;
   for (let number = 2; taken.has(id); number += 1) {
     id = `${skill}-${number}`;

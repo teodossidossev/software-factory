@@ -357,16 +357,16 @@ test('workflow client (SF-435): the dashboard screenshots\' browser shows only w
 test('workflow client (SF-416): the classic workflow on one rail: the title, the lede and the tools; the planning, the Start rule and the job in order, groups flattened or as cards with their join, the classic names, actors, dots and settings lines', async () => {
   const page = await openWorkflow(await classic());
   const head = root(page).querySelector('.jhead')!;
-  assert.equal(head.querySelector('.t2')!.textContent, 'From your request to a merge in app. You act at the request, the grilling and the plan approval; after Start only when the factory asks.');
+  assert.equal(head.querySelector('.t2')!.textContent, 'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.');
   assert.deepEqual(head.querySelectorAll('.tools button, .tools select').map((node) => node.dataset.wf), ['workspace', 'steps', 'yaml']);
   // The two views, one of them pressed.
   const view = head.querySelector('.tools .seg2')!;
   assert.deepEqual([view.getAttribute('role'), view.getAttribute('aria-label')], ['group', 'View']);
   assert.deepEqual(view.querySelectorAll('button').map((node) => [node.textContent, node.getAttribute('aria-pressed')]), [['Steps', 'true'], ['YAML', 'false']]);
-  // The rail: Planning, the Start rule, the job.
+  // The rail: Planning, the Start rule, the job, the line Done, what comes after it.
   const rail = root(page).querySelector('.wp-railcard')!;
-  assert.deepEqual((rail.children as FakeElement[]).map((node) => `${node.className}:${node.getAttribute('aria-label')}`), ['wp-band:Planning', 'wp-gate:Start: the queue starts the job in its own worktree', 'wp-band:The job']);
-  assert.equal(rail.querySelector('.wp-pill')!.textContent, 'Start');
+  assert.deepEqual((rail.children as FakeElement[]).map((node) => `${node.className}:${node.getAttribute('aria-label')}`), ['wp-band:Planning', 'wp-gate:Start: the queue starts the job in its own worktree', 'wp-band:The job', 'wp-gate:Done: the job is over; the change is with you', 'wp-band:After the job']);
+  assert.deepEqual(rail.querySelectorAll('.wp-pill').map((pill) => pill.textContent), ['Start', 'Done']);
   assert.deepEqual(rowsOf(page, 'Planning').map((row) => row.dataset.wfrow), ['request', 'planner_session', 'task_check', 'plan_revision', 'approval', 'queue']);
   // Sub-steps indented; Story points folded into the plan check's details.
   assert.deepEqual(rowOf(page, 'planner_session').querySelectorAll('.wp-sub').map((node) => node.dataset.wfrow), ['grill', 'prototype', 'write_task']);
@@ -454,7 +454,7 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   // "Who does what" and "Where you act".
   assert.deepEqual(root(page).querySelectorAll('.wf-who .wp-chip').map((chip) => chip.textContent), ['You', 'ChatGPT', 'Claude', 'Implementer', 'Codex', 'Factory']);
   assert.equal(inspector(page).getAttribute('aria-label'), 'Where you act');
-  assert.deepEqual(inspector(page).querySelectorAll('.wf-act').map((link) => link.textContent), ['Request', 'Planner session', 'Approve the plan', 'Review stop']);
+  assert.deepEqual(inspector(page).querySelectorAll('.wf-act').map((link) => link.textContent), ['Request', 'Planner session', 'Approve the plan', 'Review stop', 'Merge']);
 });
 
 test('workflow client: the factory\'s own page, and it alone, has the capture of its dashboard between the checks and the merge request text: the name, when it runs, the Factory\'s tag, no model; the triage\'s return passes it', async () => {
@@ -3407,4 +3407,168 @@ test('workflow step: a skill whose name a step that reads the plan has as its ID
   overlayReads(page).at(-1)!.respond(200, fileOf(STARTER, selection));
   await page.flush();
   assert.deepEqual(JSON.parse(checksOf(page).at(-1)!.body!).add, { after: 'implement', id: 'look-2', skill: 'look' });
+});
+
+// ---------- After the job ----------
+
+const sends = (id: string, to: string, text: string): string[] => ['  - after: merge', `    step: {id: ${id}, executor: builtin, action: message, to: ${to}, text: "${text}"}`];
+const MESSAGES = ['insert_after:', ...sends('tell_boss', 'SF_BOSS_SECRET', '{ticket} is merged.'), ...sends('tell_team', 'SF_TEAM_SECRET', '{ticket} is merged: {title}\\n{link}')];
+const ADDRESSES = { SF_TEAM_SECRET: true, SF_BOSS_SECRET: false };
+const AT_MERGE = 'Sends this text after every merge in app, however the factory learns of it: its own merge, the Merge button, or a merge at your Git host.';
+const TRIED = 'A message that does not get through is tried again after 5 minutes and once more 15 minutes later. Then you are told. The merge stays as it is.';
+const NO_BOSS = 'auth.env has no https address under SF_BOSS_SECRET. Until it has one, nothing is sent: add the line.';
+const TEMPLATES = 'Nothing: what comes after the job is the template\'s.';
+// The details' text in order, a part's under its heading.
+const saysAll = (page: Page): Array<string | string[]> => (inspector(page).children as FakeElement[]).slice(1).map((node) => (node.className === 'wf-part' ? node.children.map((child) => child.textContent) : node.textContent));
+
+test('workflow after the job: the line Done and the stages with the messages between Merge and Archive, drawn as the planning is; a message without an address looks as a step that is off; the actors, the links and the line under the title count them, and without this part all is as it was', async () => {
+  const selection = await withFile(MESSAGES);
+  const page = await openSteps(selection, { addresses: ADDRESSES });
+  const band = root(page).querySelectorAll('.wp-band').at(-1)!;
+  assert.deepEqual([band.getAttribute('aria-label'), band.querySelector('.wp-note')!.textContent], ['After the job', 'after the job, the change waits for its merge']);
+  const rowText = (row: FakeElement): unknown[] => [
+    row.dataset.wfrow, row.querySelector('.wp-name')!.textContent, row.querySelector('.wp-dot')!.className, row.querySelectorAll('.wp-tag').map((tag) => tag.textContent),
+    row.querySelector('.wp-when')!.textContent, row.querySelector('.wp-does')!.textContent, pairs(row), row.querySelector('.wp-offtag')?.textContent, row.classList.contains('wp-off'),
+  ];
+  const [check, merge, archive] = selection.landing!.stages;
+  assert.deepEqual(rowsOf(page, 'After the job').map(rowText), [
+    ['merge_check', 'Merge check', 'wp-dot wp-optional wp-a-factory', ['Factory'], check!.when, check!.does, [], undefined, false],
+    // The workspace leaves the merge to the user: the factory is no actor of it. When it is made says no setting's name.
+    ['merge', 'Merge', 'wp-dot wp-ring wp-a-you', ['You'], 'by you, with the Merge button or at your Git host; by the factory itself where the workspace lets it', merge!.does, [], undefined, false],
+    ['tell_boss', 'Tell boss', 'wp-dot wp-fill wp-a-factory', ['Factory'], 'right after the merge', 'Sends a message to the configured address.', ['Text|{ticket} is merged.'], 'no address', true],
+    ['tell_team', 'Tell team', 'wp-dot wp-fill wp-a-factory', ['Factory'], 'right after the merge', 'Sends a message to the configured address.', ['Text|{ticket} is merged: {title}\n{link}'], undefined, false],
+    ['archive', 'Archive', 'wp-dot wp-fill wp-a-factory', ['Factory'], archive!.when, archive!.does, [], undefined, false],
+  ]);
+  assert.deepEqual(railKeys(page).slice(-5), ['after_job:merge_check', 'after_job:merge', 'tell_boss', 'tell_team', 'after_job:archive']);
+  // No control, and no name of an address or of a setting, on the rail; none in "Where you act" either.
+  const settings = selection.landing!.stages.flatMap((stage) => stage.settings.map(({ name }) => name));
+  assert.ok(settings.includes('auto_land') && settings.includes('test_command'));
+  assert.deepEqual([band.querySelectorAll('.wp-value, .ws-add'), /SF_/.test(shownText(band))], [[], false]);
+  assert.deepEqual(settings.filter((name) => `${shownText(band)} ${shownText(inspector(page))}`.includes(name)), []);
+  // The chip You keeps Merge and dims the others.
+  root(page).querySelectorAll('.wf-who .wp-chip').find((chip) => chip.textContent === 'You')!.click();
+  assert.deepEqual(rowsOf(page, 'After the job').filter((row) => !row.classList.contains('wp-dim')).map((row) => row.dataset.wfrow), ['merge']);
+  const acts = (of: Page): string[] => inspector(of).querySelectorAll('.wf-act').map((link) => link.textContent);
+  assert.equal(acts(page).at(-1), 'Merge');
+  inspector(page).querySelectorAll('.wf-act').at(-1)!.click();
+  assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'after_job:merge')], ['Merge', true]);
+
+  // An answer that has a name's address nowhere, as an older server's, says nothing of one.
+  const silent = await openSteps(selection);
+  assert.deepEqual(root(silent).querySelectorAll('.wp-band').at(-1)!.querySelectorAll('.wp-offtag'), []);
+
+  const { landing: _landing, ...bare } = selection;
+  const without = await openSteps(bare);
+  assert.deepEqual((root(without).querySelector('.wp-railcard')!.children as FakeElement[]).map((node) => node.getAttribute('aria-label')), ['Planning', 'Start: the queue starts the job in its own worktree', 'The job']);
+  assert.deepEqual(acts(without), acts(await openSteps(selection)).slice(0, -1));
+  assert.deepEqual([page, without].map(lede), [
+    'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.',
+    'From your request to a merge in app. You act at the request, the grilling and the plan approval; after Start only when the factory asks.',
+  ]);
+  // The rows before are the same with this part and without it.
+  for (const name of ['Planning', 'The job']) {
+    assert.deepEqual(rowsOf(await openSteps(selection), name).map((row) => row.textContent), rowsOf(without, name).map((row) => row.textContent), name);
+  }
+});
+
+test('workflow after the job: #workflow/after_job:<id> opens a stage alone, in a workspace and in the shared settings; its details have what a planning stage\'s have, with what the files may change after the job', async () => {
+  const selection = await withFile(MESSAGES);
+  for (const hash of ['#workflow/after_job:merge', '#workflow/app:after_job:merge']) {
+    const page = await openSteps(selection, { addresses: ADDRESSES }, hash);
+    assert.deepEqual([detailsTitle(page), saysAll(page)], ['Merge', [
+      `You ${selection.landing!.stages[1]!.does}`, `Runs ${selection.landing!.stages[1]!.when}.`, ['Settings', 'The factory merges by itselfno (auto_land, default)'],
+      ['What the workspace overlay may change', 'A message after it, in the workspace\'s own file.'], 'Template step',
+    ]], hash);
+    control(page, 'close')!.click();
+    assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'after_job:merge')], ['Where you act', true], hash);
+  }
+  const page = await openSteps(selection);
+  const mayChange = (key: string): string => {
+    stepButton(page, key).click();
+    return partOf(page, 'What the workspace overlay may change')!.children[1]!.textContent;
+  };
+  assert.deepEqual(['after_job:merge_check', 'after_job:archive', 'plan:queue'].map(mayChange), [TEMPLATES, TEMPLATES, 'Nothing: the planning is the template\'s.']);
+  stepButton(page, 'after_job:merge_check').click();
+  assert.equal(settingRows(page)['Check command'], 'not set (test_command, default)');
+  // The shared file holds no message.
+  const all = await openSteps({ ...await withFile(), workspace: '_shared' }, { workspaces: ['app'] }, '#workflow/_shared:after_job:merge');
+  assert.deepEqual([detailsTitle(all), partOf(all, 'What the shared settings may change')!.children[1]!.textContent], ['Merge', TEMPLATES]);
+  // A stage that the template lacks selects nothing.
+  assert.equal(detailsTitle(await openSteps(selection, {}, '#workflow/after_job:nope')), 'Where you act');
+});
+
+test('workflow after the job: an address of this part brings the whole row into view, one of the planning or of the job the name alone', async () => {
+  const selection = await withFile(MESSAGES);
+  const scrolled = async (key: string): Promise<number[]> => {
+    const page = await openSteps(selection, { addresses: ADDRESSES }, `#workflow/${key}`);
+    const name = stepButton(page, key);
+    return [name.scrolledIntoView, name.closest('[data-wfrow]')!.scrolledIntoView];
+  };
+  for (const key of ['tell_team', 'after_job:merge']) {
+    assert.deepEqual(await scrolled(key), [0, 1], key);
+  }
+  for (const key of ['plan:task_check', 'implement']) {
+    assert.deepEqual(await scrolled(key), [1, 0], key);
+  }
+});
+
+test('workflow details: a plan revision that also reads settings of the stages after the job shows them; only the two that its policy\'s rows say are left out', async () => {
+  const selection = await withFile(MESSAGES);
+  const added = selection.landing!.stages.flatMap((stage) => stage.settings.filter(({ name }) => name === 'auto_land' || name === 'test_command'));
+  const stages = selection.planning!.stages.map((stage) => (stage.id === 'plan_revision' ? { ...stage, settings: [...stage.settings, ...added] } : stage));
+  const rowsWith = async (planning: unknown): Promise<Record<string, string>> => settingRows(await openSteps({ ...selection, planning }, {}, '#workflow/plan:plan_revision'));
+  const before = await rowsWith(selection.planning);
+  assert.ok('Rounds' in before && !('Majors alone start the job at the cap' in before));
+  assert.deepEqual(await rowsWith({ ...selection.planning!, stages }), { ...before, 'Check command': 'not set (test_command, default)', 'The factory merges by itself': 'no (auto_land, default)' });
+});
+
+test('workflow after the job: a message\'s details: what it sends with a sample, where to and whether that address is there, what happens when it fails and the file that adds it; the same beside the YAML at any of its lines; Close leads the focus back to its name', async () => {
+  const selection = await withFile(MESSAGES);
+  const TEXTS = { tell_boss: ['{ticket} is merged.', 'APP-12 is merged.'], tell_team: ['{ticket} is merged: {title}\n{link}', 'APP-12 is merged: Greet the whole world\nhttps://git.example/app/12'] } as const;
+  const said = (id: keyof typeof TEXTS, to: string, ...address: string[]): unknown[] => [
+    `Factory ${AT_MERGE}`, ['Text', TEXTS[id][0], 'It knows {ticket}, {title} and {link}.', 'Like this:', TEXTS[id][1]],
+    ['Sent to', `the address in ${to}, a line of auth.env`, ...address], TRIED, 'Added in workflows/app.yaml',
+  ];
+  const page = await openSteps(selection, { addresses: ADDRESSES }, '#workflow/tell_team');
+  assert.deepEqual([detailsTitle(page), saysAll(page)], ['Tell team', said('tell_team', 'SF_TEAM_SECRET', 'The address is set.')]);
+  stepButton(page, 'tell_boss').click();
+  assert.deepEqual([detailsTitle(page), saysAll(page)], ['Tell boss', said('tell_boss', 'SF_BOSS_SECRET', NO_BOSS)]);
+  // Its ID with Show step IDs alone, and no control.
+  assert.deepEqual(inspector(page).querySelectorAll('button').map((node) => node.textContent), ['Close']);
+  const ids = control(page, 'ids')!;
+  ids.checked = true;
+  ids.dispatch('change');
+  assert.equal(inspector(page).children.at(-1)!.textContent, 'Step ID tell_boss');
+  control(page, 'close')!.focus();
+  control(page, 'close')!.click();
+  assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'tell_boss')], ['Where you act', true]);
+  // A name that the answer does not have: not a word of the address.
+  assert.deepEqual(saysAll(await openSteps(selection, { addresses: { SF_BOSS_SECRET: false } }, '#workflow/tell_team')), said('tell_team', 'SF_TEAM_SECRET'));
+
+  const text = `${STARTER}${MESSAGES.join('\n')}\n`;
+  const beside = await openText(text, selection);
+  const cursorAt = (line: number): void => {
+    const at = text.split('\n').slice(0, line).join('\n').length + 1;
+    source(beside).setSelectionRange(at, at);
+    source(beside).dispatch('click');
+  };
+  for (const [line, name] of [[3, 'Tell boss'], [4, 'Tell boss'], [5, 'Tell team'], [6, 'Tell team']] as const) {
+    cursorAt(line);
+    assert.equal(detailsTitle(beside), name, `line ${line + 1}`);
+  }
+  assert.deepEqual(saysAll(beside).slice(-5), said('tell_team', 'SF_TEAM_SECRET'));
+});
+
+test('workflow after the job: a step of the user\'s own gets no ID that a message or a stage after the job has', async () => {
+  const messages = await withFile(['insert_after:', ...sends('look', 'SF_TEAM_SECRET', 'Merged.')]);
+  const plain = await withFile();
+  const stages = { ...plain, landing: { ...plain.landing!, stages: plain.landing!.stages.map((stage) => (stage.id === 'archive' ? { ...stage, id: 'look' } : stage)) } };
+  for (const selection of [messages, stages]) {
+    const page = await openSteps(selection);
+    await openNew(page);
+    await press(page, 'step:skill:look');
+    overlayReads(page).at(-1)!.respond(200, fileOf(STARTER, selection));
+    await page.flush();
+    assert.deepEqual(JSON.parse(checksOf(page).at(-1)!.body!).add, { after: 'implement', id: 'look-2', skill: 'look' });
+  }
 });

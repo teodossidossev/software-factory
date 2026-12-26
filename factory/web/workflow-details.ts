@@ -5,7 +5,8 @@
 // current values and sources, the steps that read a plan beside its check ("Also reads this plan") and
 // at such a step its cost, a planning stage's routes in words or a job step's "By itself", "When it
 // stops for you" and "Your answers" (workflow-stops.js), what the workspace overlay may change on it,
-// whether it is the template's or which file adds it, and its ID only with Show step IDs. Every string of
+// whether it is the template's or which file adds it, and its ID only with Show step IDs. A message after
+// the merge has details of its own (workflow-landing.js). Every string of
 // the answer is set as text. A classic script, loaded in order with defer, sharing the page's globals
 // with the others. This file has no import or export on purpose: the compiler keeps it a script, so its
 // top-level names stay the page's globals.
@@ -60,11 +61,17 @@ function wfList(rows: ReadonlyArray<[string, string]>, className = 'wf-dl'): HTM
   return list;
 }
 
-// The details' heading: the name of the step or the stage.
+// The details' heading: the name of the step, the stage or the message.
 function wfHead(found: WfFound): HTMLElement {
   const head = el('div', 'wf-ihead');
-  head.append(el('h3', '', found.kind === 'stage' ? found.stage.label : wpStepWords(found.step).name));
+  head.append(el('h3', '', found.kind === 'stage' ? found.stage.label : found.kind === 'message' ? wpHuman(found.message.id) : wpStepWords(found.step).name));
   return head;
+}
+
+function wfStepId(step: string): HTMLElement {
+  const id = el('p', 'wf-stepid muted fs12', 'Step ID ');
+  id.append(el('code', '', step));
+  return id;
 }
 
 // Links to steps, each with when it runs; open: what a click on one does.
@@ -102,7 +109,11 @@ function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElem
 // settings, what a step that reads the plan costs or the plan check's links to those steps
 // (wfAlsoReads), a planning stage's routes or a job step's routes and stops (wfStepStops), what the
 // overlay may change, its origin, with Show step IDs its ID, and an added step's way out (wsRemoval).
+// A message's are wlDetails.
 function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
+  if (found.kind === 'message') {
+    return wlDetails(shown, found.message);
+  }
   const stage = found.kind === 'stage' ? found.stage : null;
   const step = found.kind === 'step' ? found.step : null;
   const groups = found.kind === 'step' ? found.groups : [];
@@ -129,8 +140,10 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   if (plans) {
     parts.push(wfPart('Cost', el('p', 'fs13', 'One more Claude session at every check of a plan. What it took stands on the ticket\'s page.')));
   }
-  parts.push(...(stage === null ? [] : wfAlsoReads(shown, stage)));
-  const routes = step === null ? wfStageRoutes(shown, stage!) : [];
+  // The planning's routes and readers go by a stage's ID, which one after the job may have too.
+  const landing = stage !== null && wlIsStage(shown, stage);
+  parts.push(...(stage === null || landing ? [] : wfAlsoReads(shown, stage)));
+  const routes = stage === null || landing ? [] : wfStageRoutes(shown, stage);
   if (routes.length > 0) {
     parts.push(wfPart('Routes', wfLines('wf-routes', routes)));
   }
@@ -138,7 +151,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     parts.push(...wfStepStops(shown, step, groups));
   }
   const paths = step === null ? stage!.overlay_paths : step.overlay_paths;
-  const overlay = paths.length === 0 ? [el('p', 'muted fs12', 'Nothing: the planning is the template\'s.')] : [el('p', 'fs12', `${wpAll() ? 'The shared settings' : 'A workspace overlay'} may change "a step's fields, an optional step on or off, a step added after a named one."`), (() => {
+  const overlay = paths.length === 0 ? [el('p', 'muted fs12', landing ? wlMayChange(stage) : 'Nothing: the planning is the template\'s.')] : [el('p', 'fs12', `${wpAll() ? 'The shared settings' : 'A workspace overlay'} may change "a step's fields, an optional step on or off, a step added after a named one."`), (() => {
     const list = el('ul', 'wf-paths');
     list.append(...paths.map((path) => {
       const item = el('li');
@@ -155,9 +168,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   const file = step === null ? null : wpAddedIn(shown, step);
   parts.push(el('p', 'wf-origin', file !== null ? `Added in ${file}` : step?.origin === 'inserted' ? 'Inserted step' : 'Template step'));
   if (wp.ids) {
-    const id = el('p', 'wf-stepid muted fs12', 'Step ID ');
-    id.append(el('code', '', step === null ? stage!.id : step.id));
-    parts.push(id);
+    parts.push(wfStepId(step === null ? stage!.id : step.id));
   }
   return step === null ? parts : [...parts, ...wsRemoval(shown, step)];
 }
@@ -177,6 +188,11 @@ function wfWhereYouAct(shown: WfShown): HTMLElement[] {
       if (actor?.token === 'you') {
         links.push({ key, name, when });
       }
+    }
+  }
+  for (const { key, name, when, actors } of wlRows(shown)) {
+    if (key !== null && actors.some((actor) => actor.token === 'you')) {
+      links.push({ key, name, when });
     }
   }
   const lede = el('p', 'fs13', links.length === 0 ? 'Everything runs by itself. Select a step to see what drives it.' : 'Everything else runs by itself. Select a step to see what drives it.');

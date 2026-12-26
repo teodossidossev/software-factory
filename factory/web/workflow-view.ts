@@ -2,8 +2,8 @@
 // src/dashboard.ts), built from web/workflow-view.ts into dist/web/: the Workflow page (#workflow),
 // beside Goals. "How a ticket reaches main": a registered workspace's effective workflow (its
 // template with the shared settings and the workspace's overlay, api/workflows) on one rail from the
-// request to the hand-over, drawn by workflow-planning.js: the planning, the Start rule and the job; or,
-// as the first entry of the workspaces' list, what all of them share (WP_ALL: the template with the
+// request to the archive, drawn by workflow-planning.js: the planning, the Start rule, the job and what
+// comes after it (workflow-landing.js); or, as the first entry of the workspaces' list, what all of them share (WP_ALL: the template with the
 // shared settings alone, whose file then takes the overlay's place below). Above it "Who does what",
 // whose chips highlight an actor's rows, and Show step IDs; at the top right the
 // workspace and the page's two views, Steps and YAML, which has the file as text in the place of the
@@ -38,9 +38,11 @@ const WF_WORKSPACE_KEY = 'sf-workflow-workspace';
 // by name; null: the server's default; undefined until read from the store), the one an address named,
 // shown in its place until another is chosen or the page is opened again (null: none), the workspace
 // shown last while all are (null: none yet), the registered workspaces as last read, the selection read (null while a read runs), a read's error, the read
-// under way, the step selected (its key: a step's ID, "plan:<id>" for a planning stage),
+// under way, the step selected (its key: a step's or a message's ID, "plan:<id>" for a planning stage,
+// "after_job:<id>" for a stage after the job),
 // whether its details are open, the view, Codex's own model and effort of the last answer
-// (nulls without them), what its form offers (null without one), and the step whose
+// (nulls without them), what its form offers (null without one), whether each name that a message of its
+// selection gives has an address (none without a message), and the step whose
 // details are to open (its key: an address's, or the open one when the page is read with an unsaved
 // draft) until the projection that decides came (wfArrive), whether a Save of another entry changed a
 // file that the one shown goes by since its read began (due: to be read again; reading: that is under
@@ -62,13 +64,14 @@ const wf: {
   canEdit: boolean;
   codex: WpCodexDefaults;
   form: NonNullable<WorkflowViewPayload['form']> | null;
+  addresses: NonNullable<WorkflowViewPayload['addresses']>;
   wanted: string | null;
   stale: 'due' | 'reading' | null;
   follow: number;
   off: WfFocus | null;
 } = {
   workspace: null, chosen: undefined, visiting: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, view: 'steps', canEdit: false, codex: WP_NO_CODEX,
-  form: null, wanted: null, stale: null, follow: 0, off: null,
+  form: null, addresses: {}, wanted: null, stale: null, follow: 0, off: null,
 };
 
 type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
@@ -112,9 +115,10 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
   byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
 }
 
-// #workflow/<step>, a step's ID (ID_PATTERN in src/workflow-schema.ts) or plan:<id>: the page
-// with that step's details; #workflow/<workspace>:<step> (a name of the registry, but plan, which is
-// the planning's word there) with them in that workspace's workflow, #workflow/_shared:<step> in what all
+// #workflow/<step>, a step's or a message's ID (ID_PATTERN in src/workflow-schema.ts), plan:<id> or
+// after_job:<id>: the page with that step's details; #workflow/<workspace>:<step> (a name of the registry,
+// but plan, which is the planning's word there; after_job is no name, for its underscore) with them in
+// that workspace's workflow, #workflow/_shared:<step> in what all
 // workspaces share, and #workflow/_shared with nothing selected there. The history entry takes the page's
 // other address (workflowQuery). Whether the hash is such an address.
 function routeWorkflowStep(hash: string): boolean {
@@ -122,7 +126,7 @@ function routeWorkflowStep(hash: string): boolean {
     openWorkflow(null, WP_ALL, 'steps', true);
     return true;
   }
-  const found = /^workflow\/(?:(_shared|(?!plan:)[a-z0-9][a-z0-9-]*):)?((?:plan:)?[a-z][a-z0-9_-]*)$/.exec(hash);
+  const found = /^workflow\/(?:(_shared|(?!plan:)[a-z0-9][a-z0-9-]*):)?((?:plan:|after_job:)?[a-z][a-z0-9_-]*)$/.exec(hash);
   if (found === null) {
     return false;
   }
@@ -169,6 +173,7 @@ function wfTake(data: WorkflowViewPayload, drafts: ReadonlySet<EdDraft>): void {
   wf.canEdit = data.can_edit_overlay;
   wf.codex = data.codex_defaults ?? WP_NO_CODEX;
   wf.form = data.form ?? null;
+  wf.addresses = data.addresses ?? {};
   wf.workspace = data.selection?.workspace ?? null;
   if (!wpAll()) {
     wf.before = wf.workspace;
@@ -252,7 +257,7 @@ async function loadWorkflowView(quiet = false): Promise<void> {
     renderWorkflow();
   }
   if (wanted !== null) {
-    wfStepButton(wanted)?.scrollIntoView({ block: 'nearest' });
+    wfReveal(wanted);
   }
   if (next === 'read') {
     void edLoad(quiet && edDraft() !== undefined);
@@ -293,11 +298,16 @@ function wfShown(): WfShown | null {
   return draft?.check?.valid === true ? draft.check.projection : (edOpen() ? draft?.seen : null) ?? (wf.selection.state === 'ok' ? wf.selection : null);
 }
 
-// What a key selects: a planning stage, or by its ID alone a job step with the groups around it
-// (outermost first) or a step that reads the plan, which stands in none.
-type WfFound = { kind: 'stage'; stage: WorkflowViewPlanningStage } | { kind: 'step'; step: WorkflowViewStep; groups: WorkflowViewGroup[] };
+// What a key selects: a stage, of the planning or after the job, or by its ID alone a job step with the
+// groups around it (outermost first), a step that reads the plan, which stands in none, or a message.
+type WfFound = { kind: 'stage'; stage: WorkflowViewPlanningStage } | { kind: 'step'; step: WorkflowViewStep; groups: WorkflowViewGroup[] }
+  | { kind: 'message'; message: WlMessage };
 
 function wfFind(shown: WfShown, key: string): WfFound | undefined {
+  const landing = wlFind(shown, key);
+  if (landing !== undefined) {
+    return landing;
+  }
   if (key.startsWith('plan:')) {
     const stage = shown.planning?.stages.find((item) => `plan:${item.id}` === key && !WP_FOLDED.has(item.id));
     return stage === undefined ? undefined : { kind: 'stage', stage };
@@ -345,6 +355,15 @@ function selectWorkflowStep(key: string, focus = false): void {
 
 const wfStepButton = (key: string): HTMLElement | undefined =>
   [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wfstep]')].find((node) => node.dataset.wfstep === key);
+
+// A step that was wanted (wf.wanted) and is open scrolled into view: its name, but after the job, at the
+// rail's end, its whole row, whose text would else stay below the edge.
+function wfReveal(key: string): void {
+  const shown = wfShown();
+  const name = wfStepButton(key);
+  const node = shown !== null && wlFind(shown, key) !== undefined ? name?.closest<HTMLElement>('[data-wfrow]') : name;
+  node?.scrollIntoView({ block: 'nearest' });
+}
 
 function workflowInspectorShown(): boolean {
   return ui.screen === 'workflow' && wf.view === 'steps' && ((wf.inspector && wf.step !== null) || ws.place !== null) && wfShown() !== null;
@@ -504,7 +523,7 @@ function wfRetryCard(...lines: HTMLElement[]): HTMLElement {
 }
 
 // A valid workflow's panes: "Who does what", then the rail (the Planning band and the Start rule
-// when there is planning, the job) beside the sticky panel.
+// when there is planning, the job, the part after it when there is one) beside the sticky panel.
 function wfPanes(shown: WfShown): HTMLElement[] {
   const main = el('div', 'wf-main');
   const rail = wpRail(shown, (key, at) => (at === undefined ? selectWorkflowStep(key) : fmGo(key, at)));
@@ -547,7 +566,8 @@ function wfLede(): string {
     return 'The shared settings: these values hold for every workspace that does not set its own.';
   }
   const where = wf.workspace === null ? '' : ` in ${wf.workspace}`;
-  return `From your request to a merge${where}. You act at the request, the grilling and the plan approval; after Start only when the factory asks.`;
+  return `From your request to a merge${where}. You act at the request, the grilling${wfShown()?.landing === undefined
+    ? ' and the plan approval; after Start only when the factory asks.' : ', the plan approval and the merge; else only when the factory asks.'}`;
 }
 
 // The control of the page that has the focus, by what names it: data-wf, a step's name or a link of

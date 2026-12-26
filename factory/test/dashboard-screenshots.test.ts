@@ -83,7 +83,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflow-step.ts', ['#workflow']],
     // The rows of the form's values and their controls: the pages of one step, of the plan check and of
     // that step's values for all workspaces; the rows alone also of the Codex gate, whose lists have no control.
-    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check']], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
+    // The part after the job, and a message's details, which the details' own script opens too.
+    ['workflow-landing.ts', ['#workflow', '#workflow/tell_team']],
+    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team']], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
@@ -1117,9 +1119,16 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual(workflow.selection.planning!.steps?.map(({ id, parent, added_in: file, enabled, optional, skills }) => [id, parent, file, enabled, optional, skills]), [['plan_security', 'task_check', 'overlay', true, true, ['security-audit']]]);
   assert.deepEqual([all, second].map(({ selection }) => selection?.state === 'ok' && selection.planning!.steps), [undefined, undefined]);
   assert.deepEqual(['#workflow', '#workflow/plan:task_check'].map((page) => /\[data-wf(?:step|act)="plan_security"\]/.exec((PAGES.get(page) as { selector: string }).selector)?.[0]), ['[data-wfstep="plan_security"]', '[data-wfact="plan_security"]']);
+  // Its two messages after the merge, one without an address and one with it; neither the shared file nor
+  // the second workspace has one, so their answers say nothing of an address. The page of a message waits
+  // for the rows of both.
+  assert.deepEqual(workflow.selection.landing!.messages.map(({ id, to, text }) => [id, to, text]), [['tell_boss', 'SF_BOSS_SECRET', '{ticket} is merged.'], ['tell_team', 'SF_TEAM_SECRET', '{ticket} is merged: {title} {link}']]);
+  assert.deepEqual([workflow.addresses, all.addresses, second.addresses], [{ SF_TEAM_SECRET: true, SF_BOSS_SECRET: false }, undefined, undefined]);
+  assert.deepEqual([all.selection, second.selection].map(({ landing }) => landing!.messages), [[], []]);
+  assert.deepEqual((PAGES.get('#workflow/tell_team') as { selector: string }).selector.match(/data-wfrow="\w+"/g), ['data-wfrow="tell_boss"', 'data-wfrow="tell_team"']);
   // The page of one step comes right after the whole page, then the plan check's, that step's for all
-  // workspaces, the Codex gate's, and the file.
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 6), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=yaml']);
+  // workspaces, the Codex gate's, a message's, and the file.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 7), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow/tell_team', '#workflow?view=yaml']);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });

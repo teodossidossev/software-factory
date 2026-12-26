@@ -16,23 +16,26 @@
 // and its line, or when the receiver took it and did not answer in time. After the third failure the user is
 // told once.
 import { constants } from 'node:fs';
-import { open, readdir } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { writeFileAtomic } from './atomic.js';
-import { envFilePath, loadConfig, parseEnvFile } from './config.js';
+import { loadConfig } from './config.js';
 import { FactoryError } from './errors.js';
 import { scrubText } from './execution/auto-land.js';
 import { verifyClaimHooks } from './execution/workflow-hooks.js';
 import type { Job, JobStore } from './jobs.js';
+import { type Address, finishedText, messageAddress, readAddress, regularFile } from './landing-message-parts.js';
 import { type Landing, readLandings } from './landings.js';
 import { type Notification, type NotifyConfig, type NotifyModeOf, type sendNotification, withNotifyMode } from './notify.js';
 import { configDir, loadRegistry, type Workspace, type WorkspaceEntry } from './registry.js';
 import { skillMembers } from './skills.js';
 import { parseFrontMatter } from './task-file.js';
 import { type EffectiveWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { ADDRESS_NAME, MESSAGE_WORD } from './workflow-places.js';
+import { ADDRESS_NAME } from './workflow-places.js';
 import { validateWorkflowLayers, workflowSnapshotBytes } from './workflow-snapshot.js';
+
+export { finishedText, messageAddress };
 
 export const MESSAGES_FILE = 'landing-messages.json';
 const MINUTE_MS = 60_000;
@@ -72,38 +75,6 @@ const inBrackets = (error: unknown): string => {
   return typeof code === 'string' && /^\w+$/.test(code) ? ` (${code})` : '';
 };
 
-// The text of a regular file, opened without waiting for a writer; undefined for anything that is no
-// regular file. Throws what the opening or the reading throws.
-async function regularFile(path: string, flags = 0): Promise<string | undefined> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | flags);
-  try {
-    return (await file.stat()).isFile() ? await file.readFile('utf8') : undefined;
-  } finally {
-    await file.close();
-  }
-}
-
-// An address with its value in the environment file as it is written there, which URL normalizes.
-interface Address { url: URL; written: string }
-
-async function readAddress(name: string): Promise<Address | undefined> {
-  try {
-    const path = envFilePath();
-    const text = path === undefined ? undefined : await regularFile(path);
-    const written = text === undefined ? undefined : parseEnvFile(text)[name];
-    const url = written === undefined ? null : URL.parse(written);
-    return url?.protocol === 'https:' ? { url, written: written! } : undefined;
-  } catch { // no file, one that cannot be read or one with a malformed line: there is no address
-    return undefined;
-  }
-}
-
-// The https address under a name in the environment file (envFilePath), read each time, so a new line
-// counts at once; a variable that only the environment has does not count. undefined for a file that is
-// missing, turned off, unreadable or holds a line that is no KEY=VALUE, and for a value that is no https
-// address.
-export const messageAddress = async (name: string): Promise<URL | undefined> => (await readAddress(name))?.url;
-
 type WorkspaceMessage = Pick<Message, 'step' | 'to' | 'text'>;
 
 // A loaded workflow's messages in the file's order: the loader has checked that to and text are texts
@@ -139,13 +110,6 @@ async function checkedMessages(name: string): Promise<WorkspaceMessage[]> {
     throw error instanceof FactoryError && error.code === 'invalid_content' ? new WorkflowError([last.cite(['bindings', 'hooks'], error.message)]) : error;
   });
   return messagesOf(loaded.workflow);
-}
-
-// The text with each {word} replaced by its value, the three characters that Slack reads as a link or a
-// call escaped in the values alone, and without the spaces at its end.
-export function finishedText(text: string, values: Readonly<Record<string, string>>): string {
-  const escaped = (value: string): string => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-  return text.replace(MESSAGE_WORD, (_word, name: string) => escaped(values[name] ?? '')).trimEnd();
 }
 
 // A JSON file of a job folder: undefined without one, 'broken' for a symbolic link, for anything else that

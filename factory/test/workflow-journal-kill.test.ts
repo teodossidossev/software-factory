@@ -1,5 +1,5 @@
 // Journaled workflow continuations whose real runner is SIGKILLed right after one of their writes
-// (test/support/fault.ts's kill mode), beside the Skip's and the Say's in workflow-cutover.test.ts: a
+// (test/support/fault.ts's kill mode), beside the Skip's and the Say's in workflow-claim.test.ts: a
 // failed check's Accept (its waiver, tests and e2e, its edge's decision, attempt and join), a gate
 // Accept, a Retry, a Simplify (its Fix's files, section and fix_added, on a Task with duplicate Fix
 // headings too) and a Say cut between its prompt and its response. sf serve's restart completes each
@@ -20,7 +20,7 @@ wholeFlow();
 
 // Each write of the waiver's journal (its record, the accepted record, its mark), the publication's
 // state change recorded after the preparation gate applied its decision (the sidecar and the
-// finalization are the Skip's in workflow-cutover.test.ts), and the stock edge's checkpoint writes at
+// finalization are the Skip's in workflow-claim.test.ts), and the stock edge's checkpoint writes at
 // the handler's first change: its decision applied, the destination's attempt and, mr_prep being a
 // parallel group, its join begun. Then a transition cut twice: right after its job_write record, and
 // its replay cut again right after the state event's record or right after job.json.

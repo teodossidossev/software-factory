@@ -393,7 +393,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         // sf start: the Execution refuses a skeleton (task_draft), a live job and every other
         // reason a job cannot start; the new job and the shorter ticket list reach every page.
         const run = (): Promise<unknown> => recordActed(jobs, { workspace, ticket, command: 'start', by: 'user' }, () => actions.start(workspace, ticket));
-        // On the workspace's engine (no canary from the dashboard); the engine's refusals by ENGINE_STATUS.
+        // Start answers registry_invalid and workflow_routing_variant by ENGINE_STATUS.
         return { ...setupBody('ticket-start'), call: (data) => (BODIES['ticket-start'].schema.safeParse(data).success ? run : undefined), refreshJobs: true, statuses: ENGINE_STATUS };
       }
       if (target.action === 'plan-approve') {

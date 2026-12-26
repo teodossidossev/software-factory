@@ -24,7 +24,7 @@ import { FactoryError } from './errors.js';
 import type { Execution } from './execution.js';
 import { GO_ON_MESSAGE } from './execution/agent-holds.js';
 import { LOGIN_EXHAUSTED_MESSAGE } from './execution/implementer-adapter.js';
-import { NO_TEST_COMMAND } from './execution/workflow-dispatch-pickup.js';
+import { isNoTestCommand } from './execution/workflow-dispatch-pickup.js';
 import { frozenRun } from './execution/workflow-step-model.js';
 import { type EventRecord, tailLines } from './job-events.js';
 import type { Job, JobStore } from './jobs.js';
@@ -72,7 +72,7 @@ export function retryCommand(job: Pick<Job, 'state' | 'error'>, now: Date): Retr
     return undefined;
   }
   const { code, message } = job.error;
-  if (usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || message === NO_TEST_COMMAND) {
+  if (usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || isNoTestCommand(message)) {
     return undefined;
   }
   return code === 'workflow_floor_unmet' && !message.includes('sf retry') ? undefined : RETRIED_STOPS[code];

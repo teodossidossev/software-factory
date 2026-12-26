@@ -423,7 +423,7 @@ test('settledLimit and turnKind: a working job\'s failure with a usage limit, pa
   assert.equal(await turnKind({ ...job, mr_conflict_turn: true } as Job, cwd), 'rebase');
 });
 
-test('settledLimit in MR preparation: a classic job\'s MR text or conflict turn and a workflow claim\'s MR text turn (a canary\'s too) take the usage limit, parsed or by the fallback; a workflow claim\'s conflict turn, a superseded claim, another kind or code, and an expired login do not', () => {
+test('settledLimit in MR preparation honors usage limits for MR text and classic conflict turns', () => {
   const at = '2026-12-12T10:00:00.000Z';
   const classic = { workspace: 'software-factory', state: 'preparing_mr', target_commit: 'a'.repeat(40), mr_conflict_turn: false } as unknown as Job;
   const failed = (message: string, code = 'turn_failed', extra: { diagnostics?: string[]; status?: number } = {}): FinishedTurn => finished({ kind: 'failed', code, message, ...extra });
@@ -438,7 +438,7 @@ test('settledLimit in MR preparation: a classic job\'s MR text or conflict turn 
   assert.equal(settledLimit(failed("You've hit your limit"), classic, at, 'implementation'), undefined);
   assert.equal(settledLimit(failed("You've hit your limit", 'mr_failed'), classic, at, 'mr_text'), undefined);
   assert.equal(settledLimit(failed('plain failure'), classic, at, 'mr_text'), undefined);
-  // A workflow claim, a canary too, takes it for its MR text turn and never for a conflict turn.
+  // A workflow claim takes the limit for its MR text turn, including a record with canary_revision.
   for (const workflow of [{ engine: 'workflow' }, { engine: 'workflow', canary_revision: 0 }]) {
     const job = { ...classic, ...workflow } as Job;
     assert.deepEqual(settledLimit(failed("You've hit your limit · try again in 2 hours"), job, at, 'mr_text'), parsed, JSON.stringify(workflow));

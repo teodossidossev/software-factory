@@ -13,7 +13,7 @@ import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { GO_ON_MESSAGE } from '../src/execution/agent-holds.js';
 import { LOGIN_EXHAUSTED_MESSAGE } from '../src/execution/implementer-adapter.js';
-import { NO_TEST_COMMAND } from '../src/execution/workflow-dispatch-pickup.js';
+import { atPreparationStop, NO_TEST_COMMAND } from '../src/execution/workflow-dispatch-pickup.js';
 import { GoalsRecords } from '../src/goals-records.js';
 import type { EventRecord } from '../src/job-events.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
@@ -35,6 +35,8 @@ const START = Date.parse('2026-12-23T14:00:00.000Z');
 const at = (minute: number): string => new Date(START + minute * 60_000).toISOString();
 const FLOOR_RETRY = 'The tests did not run on the reviewed change. Run the checks again with sf retry, or abort the job.';
 const FLOOR_TELL = 'The tests did not run on the reviewed change. Tell the Implementer what to do, or abort the job.';
+// The stop of a workspace without a test command as job records with the longer wording hold it.
+const OLD_NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
 
@@ -164,10 +166,24 @@ test('retryCommand: every code and alias of STOPS, and workflow_floor_unmet: the
     assert.equal(commandOf(code, "You've hit your session limit · resets 11:30pm (Europe/Sofia)"), undefined, code);
     assert.equal(commandOf(code, LOGIN_EXHAUSTED_MESSAGE), undefined, code);
   }
-  // A workspace without a test command: only a setting helps.
-  assert.deepEqual([commandOf('tests_unavailable', NO_TEST_COMMAND), commandOf('tests_unavailable', 'bwrap is not installed.')], [undefined, 'retry']);
   // Only a job at its stop.
   assert.deepEqual([retryCommand({ state: 'working', error: { code: 'session_failed', message: 'x' } }, new Date(START)), retryCommand({ state: 'needs_human' }, new Date(START))], [undefined, undefined]);
+});
+
+test('the stop of a workspace without a test command, in either wording: atPreparationStop takes its Retry and retryCommand gives none; any other tests_unavailable the other way round', () => {
+  const routesOf = (message: string, state: JobState = 'needs_human', code = 'tests_unavailable'): unknown[] => {
+    const job = { state, error: { code, message } } as Job;
+    return [atPreparationStop(job), retryCommand(job, new Date(START))];
+  };
+  assert.notEqual(NO_TEST_COMMAND, OLD_NO_TEST_COMMAND);
+  for (const message of [NO_TEST_COMMAND, OLD_NO_TEST_COMMAND]) {
+    assert.deepEqual(routesOf(message), [true, undefined], message);
+    // The message alone is no such stop: another state or code keeps its own answer.
+    assert.deepEqual([routesOf(message, 'working'), routesOf(message, 'needs_human', 'e2e_unavailable')[0]], [[false, undefined], false], message);
+  }
+  for (const message of ['bwrap is not installed.', 'The workspace has no test command.', `The run failed: ${NO_TEST_COMMAND}`]) {
+    assert.deepEqual(routesOf(message), [false, 'retry'], message);
+  }
 });
 
 test('the wrapper plans the attempt five minutes after the stop and holds the notification back; a second call, in this process or another, adds no row; every other stop and state is sent as given', async () => {
@@ -193,11 +209,13 @@ test('the wrapper plans the attempt five minutes after the stop and holds the no
 });
 
 test('a workspace without a test command: no row, no attempt, and the notification at once; any other tests_unavailable keeps its attempt', async () => {
-  const w = await world(1, 'preparing_mr');
-  await w.stops(1, 'tests_unavailable', NO_TEST_COMMAND, ['kept']);
-  assert.deepEqual([await w.rows(), w.sent], [[], [{ code: 'tests_unavailable', from: 'preparing_mr', lines: ['kept'] }]]);
-  await w.looks(30);
-  assert.deepEqual([w.commands, await w.rows(), w.sent.length], [[], [], 1]);
+  for (const message of [NO_TEST_COMMAND, OLD_NO_TEST_COMMAND]) {
+    const w = await world(1, 'preparing_mr');
+    await w.stops(1, 'tests_unavailable', message, ['kept']);
+    assert.deepEqual([await w.rows(), w.sent], [[], [{ code: 'tests_unavailable', from: 'preparing_mr', lines: ['kept'] }]], message);
+    await w.looks(30);
+    assert.deepEqual([w.commands, await w.rows(), w.sent.length], [[], [], 1], message);
+  }
   const other = await world(1, 'preparing_mr');
   await other.stops(1, 'tests_unavailable', 'the command was not found (exit 127).');
   assert.deepEqual([(await other.rows()).map((row) => [row.command, row.outcome]), other.sent], [[['retry', 'planned']], []]);

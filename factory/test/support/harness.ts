@@ -6,16 +6,14 @@
 // MCP client and the job steps through the socket of sf serve: start as sf start sends it, and with
 // SF_TEST_HOOKS=on check and a reviewer's verdict without a review session (fix, clean). Importing it registers the before/after hooks
 // that create and remove the temp dir, and stop every sf process the tests started
-// (test/support/children.ts, SF-114). The jobs of a test file start on the workflow engine in a
-// workspace without an engine file, in this process and in every sf process of processEnv, except in
-// the files of test/support/classic-files.ts; a file whose jobs go the whole way calls wholeFlow().
+// (test/support/children.ts, SF-114). A file whose jobs go the whole way calls wholeFlow().
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve as resolvePath } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -31,39 +29,8 @@ import { jobSkills } from '../../src/skills.js';
 import { RULES_SENTENCE, rulesBlock } from '../../src/rules-docs.js';
 import { CheckStore, taskSha256 } from '../../src/task-check.js';
 import { writeTask } from '../../src/task-file.js';
-import { testHooks } from '../../src/test-hooks.js';
 import { START_SCRIPT } from '../../src/test-sandbox-args.js';
 import { checkChildren, isServe, killGroup, REFUSAL_MS, removeOnExit, stopChild, trackChild } from './children.js';
-import { classicFiles } from './classic-files.js';
-
-// The name of the top-level test file a process runs (its process.argv[1], relative or absolute):
-// <name> of dist/test/<name>.test.js; undefined for any other program, a browser suite and a helper
-// of test/support/ among them.
-export function testFileName(entry: string | undefined): string | undefined {
-  return entry === undefined ? undefined : /\/dist\/test\/([^/]+)\.test\.js$/.exec(resolvePath(entry))?.[1];
-}
-
-// Whether this test file's jobs start on the workflow engine in a workspace without an engine file.
-const fileName = testFileName(process.argv[1]);
-const workflowByDefault = fileName !== undefined && !classicFiles.includes(fileName);
-// The test hook of that default for sf processes (src/test-hooks.ts defaultEngine).
-const DEFAULT_ENGINE = { SF_TEST_HOOKS: 'on', SF_TEST_DEFAULT_ENGINE: 'workflow' };
-
-// This process's own hooks: testHooks() keeps what it reads on its first call, so the variables are set
-// for that call alone; then the default is unset and SF_TEST_HOOKS as it was, so a process the test
-// starts with this environment does not inherit the default.
-delete process.env.SF_TEST_DEFAULT_ENGINE;
-if (workflowByDefault) {
-  const own = process.env.SF_TEST_HOOKS;
-  Object.assign(process.env, DEFAULT_ENGINE);
-  testHooks();
-  delete process.env.SF_TEST_DEFAULT_ENGINE;
-  if (own === undefined) {
-    delete process.env.SF_TEST_HOOKS;
-  } else {
-    process.env.SF_TEST_HOOKS = own;
-  }
-}
 
 export const CLI = fileURLToPath(new URL('../../src/cli.js', import.meta.url));
 export const FAKE = fileURLToPath(new URL('./fake-claude.js', import.meta.url));
@@ -132,10 +99,9 @@ let whole = false;
 
 // Called once at the top of a test file whose jobs go the whole way on the workflow engine, which
 // stops a job at its tests when the workspace has no test_command and takes a reviewer's verdict only
-// from a review. In such a file newRepo registers a test command that passes, the Claude review is on
-// (a job on the classic engine that gets its verdict from call() sets SF_REVIEW=off), the fake
-// Claude's code review waits for its verdict while the test wrote no reviewScript, and call() gives it with
-// mark_clean and request_fix.
+// from a review. In such a file newRepo registers a test command that passes, the Claude review is on,
+// the fake Claude's code review waits for its verdict while the test wrote no reviewScript, and call()
+// gives it with mark_clean and request_fix.
 export function wholeFlow(): void {
   whole = true;
 }
@@ -199,7 +165,6 @@ export function processEnv(env: Env): NodeJS.ProcessEnv {
     SF_TEST_LANE: 'off',
     // The job steps of call() and refused() through the socket.
     SF_TEST_HOOKS: 'on',
-    ...(workflowByDefault ? DEFAULT_ENGINE : {}),
     // The config lock check scans this fake /proc, not the machine's (SF-105).
     ...(env.proc !== undefined ? { SF_TEST_PROC_DIR: env.proc } : {}),
     // Temporary directories (the Task check's worktree, SF-054, under its parent sf-task-checks-<uid>,

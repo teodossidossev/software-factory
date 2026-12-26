@@ -1,7 +1,4 @@
-// What the harness (test/support/harness.ts) does for the test files whose jobs go the whole way: the
-// name of the test file a process runs, the environment of its sf processes and of one the test starts
-// itself, and the words a log keeps under it; the verdict call() gives through the fake Claude's
-// waiting code review (wholeFlow), in real runs of sf serve; and newRepo's test command.
+// Tests of the harness helpers for workflow reviews and workspace test commands.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -10,12 +7,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
-import { Redactor } from '../src/redact.js';
 import { resolveWorkspace } from '../src/registry.js';
-import { classicFiles } from './support/classic-files.js';
 import { alive, exists, gateEnv, mrText, taskFile, until } from './support/gate.js';
 import {
-  call, CLI, codexScript, type Env, FAKE, newEnv, newRepo, processEnv, putTask, refused, reviewLog, reviewScript, runCli, script, type Served, serve, stop, temp, testFileName, waitFor, wholeFlow,
+  call, CLI, codexScript, type Env, FAKE, newEnv, newRepo, processEnv, putTask, refused, reviewLog, reviewScript, runCli, script, type Served, serve, stop, temp, waitFor, wholeFlow,
 } from './support/harness.js';
 
 wholeFlow();
@@ -75,32 +70,6 @@ function frozenUntil(what: string, condition: () => boolean): void {
 
 // The tokens of the reviews that are written down as waiting.
 const tokensNow = (env: Env): string[] => readdirSync(waitsDir(env)).filter((file) => file.endsWith('.json')).map((file) => file.slice(0, -'.json'.length));
-
-test('the name of the test file a process runs', () => {
-  assert.equal(testFileName('dist/test/queue.test.js'), 'queue');
-  assert.equal(testFileName('/work/factory/dist/test/workflow-start.test.js'), 'workflow-start');
-  for (const entry of ['dist/test/browser/board.test.js', '/work/factory/dist/test/browser/board.test.js', 'dist/test/support/harness.js', '/work/factory/dist/test/support/leaky-serve.js', 'dist/src/cli.js', undefined]) {
-    assert.equal(testFileName(entry), undefined, entry);
-  }
-  assert.equal(testFileName(process.argv[1]), 'engine-default');
-  assert.ok(!classicFiles.includes('engine-default'));
-});
-
-test('a process that the test starts with its own environment has neither variable; an sf process of the harness has both, and what the test sets wins', async () => {
-  const names = ['SF_TEST_HOOKS', 'SF_TEST_DEFAULT_ENGINE'];
-  const printed = execFileSync(process.execPath, ['-p', `JSON.stringify(${JSON.stringify(names)}.filter((name) => name in process.env))`], { env: { ...process.env }, encoding: 'utf8' });
-  assert.deepEqual(JSON.parse(printed), []);
-  const env = await newEnv('both-variables');
-  assert.deepEqual(names.map((name) => processEnv(env)[name]), ['on', 'workflow']);
-  assert.equal(processEnv({ ...env, extra: { SF_TEST_DEFAULT_ENGINE: 'classic' } }).SF_TEST_DEFAULT_ENGINE, 'classic');
-});
-
-test('the default leaves the word workflow in the texts an sf process keeps, while another setting\'s value is still redacted', async () => {
-  const env = processEnv(await newEnv('kept-words'));
-  const redactor = new Redactor({ cwd: '/work/app', env: { ...env, OTHER_SETTING: 'value-of-another' } });
-  assert.equal(redactor.freeText('The workflow agent sandbox could not start: value-of-another.'), 'The workflow agent sandbox could not start: [redacted].');
-  assert.equal(redactor.text('the workflow\'s limit'), 'the workflow\'s limit');
-});
 
 test('request_fix and mark_clean each go through a round of the workflow engine, up to a job that is ready', TIMEOUT, async () => {
   const { env, repo } = await world('two-verdicts', [change('world'), change('reader', { 'package.json': '{}\n' }), PREPARED]);

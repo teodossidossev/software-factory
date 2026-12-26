@@ -87,15 +87,15 @@ export function approvePlan(workspace: Workspace, ticket: string, history: Ticke
 // The refusal of a new claim without the approval its workspace requires.
 export const PLAN_APPROVAL_REQUIRED = 'plan_approval_required';
 
-// The approval a new claim needs (Start, Restart, the queue's start, a canary), on both engines: the
-// workspace's effective approval mode, read from its workflow without the Task's overrides (a
-// workflow the loader refuses is invalid_content with its diagnostic). Advisory needs nothing. Required
-// needs a recorded approval in the ticket's History of the exact Task text: content when given (the
-// text the claim read), else the saved Task file (readTask, with its refusals). Without one, or with an
-// older revision approved, plan_approval_required naming the command that approves this revision; a
-// History that cannot be read is plan_approval_required too, saying so. Returns the mode. reads: a
-// queue view's shared reads (src/queue-reads.ts), for the row a view shows only: the workspace's mode
-// and the saved Task text are read once per look; a start, a force and the scheduler give none.
+// checkPlanApproval reads the approval mode of the workspace's effective workflow, without the Task's
+// overrides, for Start, Restart and the queue. An absent mode means advisory. A WorkflowError of the
+// loader becomes invalid_content with its diagnostic. Required needs a recorded approval in the
+// ticket's History of the exact Task text: content when given (the text the claim read), else the saved
+// Task file (readTask, with its refusals). Without one, or with an older revision approved,
+// plan_approval_required naming the command that approves this revision; a History that cannot be read
+// is plan_approval_required too, saying so. Returns the mode. reads: a queue view's shared reads
+// (src/queue-reads.ts), for the row a view shows only: the workspace's mode and the saved Task text are
+// read once per look; a start, a force and the scheduler give none.
 export async function checkPlanApproval(workspace: Workspace, ticket: string, configRoot: string, history: Pick<TicketHistory, 'approvedAt'>, content?: string, reads?: LookReads): Promise<ApprovalMode> {
   const mode = await shared(reads, `approval-mode:${workspace.name}`, async () => approvalMode((await loadWorkflow(workspace.name, configRoot).catch((error: unknown) => {
     throw error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error;

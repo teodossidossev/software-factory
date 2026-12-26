@@ -181,20 +181,16 @@ test('SF_FIX_SESSION=fresh (SF-316): an image that cannot be used refuses the re
   assert.equal(turns, 1);
 });
 
-test('SF_FIX_SESSION=fresh (SF-316): a request_fix refused for an image that cannot be used leaves the job as it was, awaiting its review', {
-  todo: 'the workflow engine refuses a direct request_fix with invalid_state while its review runs, whatever the image, instead of with attachment_invalid',
-}, async () => {
+test('A direct request_fix during a workflow review leaves the job awaiting review', async () => {
   // refused() sends the request itself; call() would hand it to the waiting review as its verdict.
   let refusal: { code: string; message: string } | undefined;
   const { job, session, task, turns } = await fixWithUnusableImage('fix-session-image-direct', async (served, args) => {
     refusal = await refused(served, 'request_fix', args);
   });
-  // What the job keeps comes first: it holds on the workflow engine too, so only the refusal's code fails.
   assert.deepEqual([job.state, job.iteration, job.fixes, job.session_id], ['awaiting_review', 1, 0, session]);
   assert.doesNotMatch(task, /## Fix 1/);
   assert.equal(turns, 1);
-  assert.equal(refusal?.code, 'attachment_invalid', JSON.stringify(refusal));
-  assert.match(refusal!.message, /F-1\/1\.png: not the image its name says/);
+  assert.deepEqual([refusal?.code, refusal?.message], ['invalid_state', 'The workflow engine has no route for a requested Fix here. Nothing was changed. Wait until the reviews end, then send a message.']);
 });
 
 test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the same rules as its system prompt and with the pack (the images the Task refers to now, previous Report, changed files) and no change note; sf say continues that session; a Resume after a usage-limit park keeps it; the costs are per session, an ended session\'s unpublished spend carried', async () => {

@@ -1283,10 +1283,9 @@ pre.raw.doc .heading { font-weight: 700; }
   .cw-table:not(.cw-blocks) thead { display: table-header-group; }
   .cw-table:not(.cw-blocks) tbody { display: table-row-group; }
   .cw-table:not(.cw-blocks) tr { display: table-row; }
-  .cw-table:not(.cw-blocks) :is(th, td) { display: table-cell; padding: 4px 8px; vertical-align: top; }
-  /* The words without a button stand on the first line of the buttons beside them. */
-  .cw-table:not(.cw-blocks) tbody th { padding-top: 6px; }
-  .cw-table:not(.cw-blocks) .cw-lacks { display: block; padding-top: 2px; }
+  /* The words without a button stand level with the middle of the buttons beside them. */
+  .cw-table:not(.cw-blocks) :is(th, td) { display: table-cell; padding: 4px 8px; vertical-align: middle; }
+  .cw-table:not(.cw-blocks) .cw-lacks { display: block; }
   /* At the very top of what scrolls, over its padding. */
   .cw-table:not(.cw-blocks) thead th { position: sticky; top: -16px; z-index: 1; width: auto; height: auto; overflow: visible; clip-path: none; white-space: normal; padding-block: 8px; background: var(--panel); border-bottom: 1px solid var(--border-strong); border-radius: var(--radius) var(--radius) 0 0; }
   .cw-table:not(.cw-blocks) .cw-step th { padding-top: 10px; }

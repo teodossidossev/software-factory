@@ -26,6 +26,8 @@
 //
 // The address names the entry shown and the view, #workflow?ws=<workspace>&view=yaml (workflowQuery in
 // workflow-yaml.js), and each choice of either is a history entry, but for a cell's; an address is not remembered as a choice.
+// With &step=<id> it opens that step in that view, and names it until another entry or view is chosen;
+// "Added in" of the details links so to the step's lines (wfFileOrigin in workflow-details.js).
 // #workflow/<step> (routing.js) opens the page with that step's details, #workflow/<workspace>:<step>
 // in that workspace's workflow and #workflow/_shared[:<step>] on the shared settings; each then takes
 // the other form. Every string
@@ -38,7 +40,8 @@ const WF_WORKSPACE_KEY = 'sf-workflow-workspace';
 
 // The page's state: the workspace shown (null until an answer names one), the one chosen (asked for
 // by name; null: the server's default; undefined until read from the store), the one an address named,
-// shown in its place until another is chosen or the page is opened again (null: none), the workspace
+// shown in its place until another is chosen or the page is opened again (null: none), the step that the
+// page's address names, whichever is selected (linked; null: none), the workspace
 // shown last while all are (null: none yet), the registered workspaces as last read, the selection read (null while a read runs), a read's error, the read
 // under way, the step selected (its key: a step's or a message's ID, "plan:<id>" for a planning stage,
 // "after_job:<id>" for a stage after the job),
@@ -54,6 +57,7 @@ const wf: {
   workspace: string | null;
   chosen: string | null | undefined;
   visiting: string | null;
+  linked: string | null;
   before: string | null;
   workspaces: string[];
   selection: WorkflowViewSelection | null;
@@ -72,7 +76,7 @@ const wf: {
   follow: number;
   off: WfFocus | null;
 } = {
-  workspace: null, chosen: undefined, visiting: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, view: 'steps', canEdit: false, codex: WP_NO_CODEX,
+  workspace: null, chosen: undefined, visiting: null, linked: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, view: 'steps', canEdit: false, codex: WP_NO_CODEX,
   form: null, addresses: {}, wanted: null, stale: null, follow: 0, off: null,
 };
 
@@ -82,9 +86,10 @@ type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
 const wfAsked = (): string | null => wf.visiting ?? wf.chosen ?? null;
 
 // The page opened, with a step of an address (its key) that step's details once it is read; visiting
-// and view: the entry and the view an address names, whose history entry this is then (address). Where
-// the entry shown changes, nothing of the one before stays.
-function openWorkflow(step: string | null = null, visiting: string | null = null, view: typeof wf.view = 'steps', address = false): void {
+// and view: the entry and the view an address names, whose history entry this is then (address);
+// linked: the step that this entry's address goes on naming. Where the entry shown changes, nothing of
+// the one before stays.
+function openWorkflow(step: string | null = null, visiting: string | null = null, view: typeof wf.view = 'steps', address = false, linked: string | null = null): void {
   if (ui.job !== null) {
     leaveJob();
   }
@@ -103,6 +108,7 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
   wf.chosen ??= store.get(WF_WORKSPACE_KEY);
   const before = wfAsked();
   wf.visiting = visiting;
+  wf.linked = linked;
   wf.view = view;
   cwOpening();
   setHash(address);
@@ -143,6 +149,7 @@ function wfChoose(workspace: string, step: string | null = null): void {
   wfLeaveEntry();
   wf.chosen = workspace;
   wf.visiting = null;
+  wf.linked = null;
   store.set(WF_WORKSPACE_KEY, workspace);
   setHash();
   wfTurn(workspace, step);
@@ -294,8 +301,8 @@ async function loadWorkflowView(quiet = false): Promise<void> {
     }
     wfTake(data, drafts);
     next = edShow(wf.workspace);
-    // The step that is open waits for the text's check, too.
-    const checking = next === 'check' || (next === 'read' && edDraft() === undefined);
+    // The step that is open waits for the text's check, too; a text that stays while its file is read has one already.
+    const checking = next === 'check' || (next === 'read' && (!quiet || edDraft() === undefined));
     if (checking && wf.inspector) {
       wf.wanted ??= wf.step;
     }
@@ -316,6 +323,7 @@ async function loadWorkflowView(quiet = false): Promise<void> {
         wf.chosen = null;
       } else {
         wf.wanted = null;
+        wf.linked = null;
       }
       wf.visiting = null;
       wf.workspace = null;
@@ -356,7 +364,7 @@ async function loadWorkflowView(quiet = false): Promise<void> {
 }
 
 // The step that is wanted selected with its details open, or nothing selected where the workflow
-// drawn lacks it. pending: a draft's check is still to say which steps there are, so the step stays
+// drawn lacks it. pending: the check of a draft, or of the file read anew, is still to say which steps there are, so the step stays
 // wanted, until the person chooses another one or closes the details. The step when it was not open
 // before, else null.
 function wfArrive(pending = false): string | null {
@@ -443,12 +451,16 @@ const wfStepButton = (key: string): HTMLElement | undefined =>
   [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wfstep]')].find((node) => node.dataset.wfstep === key);
 
 // A step that was wanted (wf.wanted) and is open scrolled into view: its name, but after the job, at the
-// rail's end, its whole row, whose text would else stay below the edge.
+// rail's end, its whole row, whose text would else stay below the edge. Where the workflow in force is the
+// page's text (yamlReadOnly) its marked lines, the first one last, so that it shows also where not all fit.
 function wfReveal(key: string): void {
   const shown = wfShown();
   const name = wfStepButton(key);
   const node = shown !== null && wlFind(shown, key) !== undefined ? name?.closest<HTMLElement>('[data-wfrow]') : name;
-  node?.scrollIntoView({ block: 'nearest' });
+  const lines = edOpen() ? [] : [...byId('workflow').querySelectorAll<HTMLElement>('.wf-yaml li.hl')];
+  for (const item of [node, lines.at(-1), lines[0]]) {
+    item?.scrollIntoView({ block: 'nearest' });
+  }
 }
 
 function workflowInspectorShown(): boolean {

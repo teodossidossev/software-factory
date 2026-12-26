@@ -5,8 +5,8 @@
 // current values and sources, the steps that read a plan beside its check ("Also reads this plan") and
 // at such a step its cost, a planning stage's routes in words or a job step's "By itself", "When it
 // stops for you" and "Your answers" (workflow-stops.js), what the workspace overlay may change on it,
-// whether it is the template's or which file adds it, and its ID only with Show step IDs. A message after
-// the merge has details of its own (workflow-landing.js). Every string of
+// whether it is the template's or which file adds it, with a link to its lines there (wfFileOrigin), and
+// its ID only with Show step IDs. A message after the merge has details of its own (workflow-landing.js). Every string of
 // the answer is set as text. A classic script, loaded in order with defer, sharing the page's globals
 // with the others. This file has no import or export on purpose: the compiler keeps it a script, so its
 // top-level names stay the page's globals.
@@ -76,6 +76,29 @@ function wfStepId(step: string): HTMLElement {
   const id = el('p', 'wf-stepid muted fs12', 'Step ID ');
   id.append(el('code', '', step));
   return id;
+}
+
+// The file that adds a step or a message, for whoever can edit as a link to its lines there. The browser
+// follows the link; before that a plain click gives the history entry that is left the address of these
+// details in Steps, so that Back opens them. A click with a key held, as for a new tab, leaves it as it is.
+function wfFileOrigin(shown: WfShown, id: string, file: 'shared' | 'overlay'): HTMLElement {
+  const entry = file === 'shared' ? WP_ALL : shown.workspace;
+  const name = ED_TARGET.file(entry);
+  if (!wf.canEdit) {
+    return el('p', 'wf-origin', `Added in ${name}`);
+  }
+  const address = (params: Record<string, string>): string => `#workflow?${new URLSearchParams(params).toString()}`;
+  const link = el('a', '', name);
+  link.href = address({ ws: entry, view: 'yaml', step: id });
+  link.dataset.wf = 'added-in';
+  link.addEventListener('click', (event) => {
+    if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && wf.workspace !== null) {
+      history.replaceState(history.state, '', address({ ws: wf.workspace, step: id }));
+    }
+  });
+  const origin = el('p', 'wf-origin', 'Added in ');
+  origin.append(link);
+  return origin;
 }
 
 // Links to steps, each with when it runs; open: what a click on one does.
@@ -173,8 +196,8 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     return list;
   })()];
   parts.push(wfPart(`What the ${wpAll() ? 'shared settings' : 'workspace overlay'} may change`, ...overlay));
-  const file = step === null ? null : wpAddedIn(shown, step);
-  parts.push(el('p', 'wf-origin', file !== null ? `Added in ${file}` : step?.origin === 'inserted' ? 'Inserted step' : 'Template step'));
+  parts.push(step?.origin !== 'inserted' ? el('p', 'wf-origin', 'Template step')
+    : step.added_in == null ? el('p', 'wf-origin', 'Inserted step') : wfFileOrigin(shown, step.id, step.added_in));
   if (wp.ids) {
     parts.push(wfStepId(step === null ? stage!.id : step.id));
   }

@@ -82,7 +82,7 @@ function wlDetails(shown: WfShown, { id, to, text, sample, added_in: file }: WlM
     wfPart('Sent to', el('p', '', `the address in ${to}, a line of auth.env`), ...(address === undefined ? []
       : [address ? el('p', 'muted fs12', 'The address is set.') : el('p', 'err-text fs12', `auth.env has no https address under ${to}. Until it has one, nothing is sent: add the line.`)])),
     el('p', '', 'A message that does not get through is tried again after 5 minutes and once more 15 minutes later. Then you are told. The merge stays as it is.'),
-    el('p', 'wf-origin', `Added in ${ED_TARGET.file(file === 'shared' ? WP_ALL : shown.workspace)}`),
+    wfFileOrigin(shown, id, file),
   ];
   return wp.ids ? [...parts, wfStepId(id)] : parts;
 }

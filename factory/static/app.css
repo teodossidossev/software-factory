@@ -1098,6 +1098,7 @@ pre.raw.doc .heading { font-weight: 700; }
 .wf-ihead { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .wf-part h4 { margin: 14px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .wf-when, .wf-origin { color: var(--muted); }
+.wf-origin a { color: var(--accent); }
 /* A message's text (workflow-landing.js), its lines as the file has them. */
 .wl-text { white-space: pre-wrap; padding: 6px 10px; border-left: 3px solid var(--border-strong); background: var(--panel-2); }
 .wf-acts, .wf-routes, .wf-paths { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }

@@ -17,9 +17,9 @@
 // A Retry's checks before MR preparation (retryReady: the worktree on disk, then retryAccepted: the
 // clean verdict it needs and the paths it accepts), shared by the Retry and its admission.
 import { buildsOnPoint, buildsOnTarget, notReadyAtPreparation } from '../builds-on.js';
-import { envFilePath } from '../config.js';
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
+import { envFilePaths } from '../env-file.js';
 import { FactoryError } from '../errors.js';
 import { appliedFixHeadings } from '../fix-history.js';
 import {
@@ -127,12 +127,12 @@ export async function mrTarget(jobs: JobStorePort['jobs'], job: Job, checkout: s
 // the workspace is guarded as the registry holds it now (when it cannot be read, as in hand), and that guarded.
 export async function guardTermsOf(settings: Pick<SettingsPort, 'config' | 'resolve'>, workspace: Workspace): Promise<{ terms: GuardTerm[]; guarded: boolean }> {
   const guarded = (await settings.resolve(workspace.name).catch(() => workspace)).guard === true;
-  return { terms: (await checkTerms({ workspace, guarded, configDir: configDir(), stateDir: settings.config.stateDir, envFile: envFilePath() })).terms, guarded };
+  return { terms: (await checkTerms({ workspace, guarded, configDir: configDir(), stateDir: settings.config.stateDir, envFiles: envFilePaths() })).terms, guarded };
 }
 
 // The terms of the push check: the workspace as approve resolved it, just before.
 export async function pushTerms(settings: Pick<SettingsPort, 'config'>, workspace: Workspace): Promise<GuardTerm[]> {
-  return (await checkTerms({ workspace, guarded: workspace.guard === true, configDir: configDir(), stateDir: settings.config.stateDir, envFile: envFilePath() })).terms;
+  return (await checkTerms({ workspace, guarded: workspace.guard === true, configDir: configDir(), stateDir: settings.config.stateDir, envFiles: envFilePaths() })).terms;
 }
 
 // The guard's check before a push or a merge request the factory makes: with commit, the commits the

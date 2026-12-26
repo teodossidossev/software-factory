@@ -1161,6 +1161,15 @@ test('sf guard: unpushed commits, --branch, --mr, --worktree, --history and a ra
   await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN ${leaked}\n`);
   const badEnv = await guard('app');
   assert.deepEqual([badEnv.code, badEnv.stdout, badEnv.stderr], [1, '', 'sf: auth.env could not be read for the secret check.\n']);
+  // The file that failed is named, whichever of them it is; one that says where the files are, in the words
+  // that say what to do.
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN ${leaked}\n`);
+  const badSecrets = await guard('app');
+  assert.deepEqual([badSecrets.code, badSecrets.stdout, badSecrets.stderr], [1, '', 'sf: secrets.env could not be read for the secret check.\n']);
+  await writeFile(join(env.config, 'secrets.env'), `HOME=/${leaked}\n`);
+  const moved = await guard('app');
+  assert.deepEqual([moved.code, moved.stdout, moved.stderr], [1, '', 'sf: secrets.env: HOME says where the settings files are. Set it in the environment, not in a file.\n']);
+  await rm(join(env.config, 'secrets.env'));
   await rm(join(env.config, 'auth.env'));
 
   const unknown = await guard('nope');

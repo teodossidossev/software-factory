@@ -46,8 +46,9 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic, writeFileAtomicWith } from './atomic.js';
 import { checkName, UsageError } from './commands.js';
-import { envFilePath, planningDir, plannerTrustSetting, stateDir } from './config.js';
+import { planningDir, plannerTrustSetting, stateDir } from './config.js';
 import { CLONE_TIMEOUT_MS, FETCH_TIMEOUT_MS, GIT_TIMEOUT_MS, originUrl, reason } from './digest.js';
+import { envFilePaths, settingsFolderFiles } from './env-file.js';
 import { FactoryError } from './errors.js';
 import { withoutHostTokens } from './forge.js';
 import { type GitResult, runGit } from './git.js';
@@ -118,8 +119,9 @@ export interface PlannerSettings {
   enableArtifact: false;
 }
 
-// The settings of a planning copy for the environment env (SF_ENV_FILE and SF_CONFIG_DIR through
-// envFilePath, HOME, CLAUDE_CONFIG_DIR, TUNNEL_CLIENT_PROFILE_DIR, XDG_CONFIG_HOME) and the
+// The settings of a planning copy for the environment env (SF_CONFIG_DIR through settingsFolderFiles, whose
+// three files are denied always, present or not, and SF_ENV_FILE through envFilePaths, its file denied
+// besides them; HOME, CLAUDE_CONFIG_DIR, TUNNEL_CLIENT_PROFILE_DIR, XDG_CONFIG_HOME) and the
 // factory's state directory stateDir (the token rules and denyRead follow this argument), the
 // copy's spellings copy (its path and its real path, each once) and the real path prototypes of
 // its workspace's prototypes folder, the one place Write and Edit reach.
@@ -133,12 +135,11 @@ export interface PlannerSettings {
 // secret files are denied to every tool. Artifacts are off, and denied.
 export function plannerSettings(env: NodeJS.ProcessEnv, stateDir: string, copy: readonly string[], prototypes: string): PlannerSettings {
   const home = env.HOME || homedir();
-  const envFile = envFilePath(env);
   const configDir = claudeConfigDir(env, home);
   // Each secret path, true for a folder, in the order of the rules.
   const files = (paths: string[]): Array<[string, boolean]> => paths.map((path) => [path, false]);
   const secrets: Array<[string, boolean]> = [
-    ...files(envFile === undefined ? [] : [envFile]),
+    ...files([...settingsFolderFiles(env), ...envFilePaths(env)]),
     ...files([join(stateDir, MCP_TOKEN_FILE), join(stateDir, DASHBOARD_TOKEN_FILE)]),
     ...files(claudeUserSettings(env, home)),
     [join(configDir, '.credentials.json'), false],

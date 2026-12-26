@@ -1,4 +1,4 @@
-// The paths a session the factory starts may not reach: the factory's config and env file, its
+// The paths a session the factory starts may not reach: the factory's config and env files, its
 // state directory and worktree root whole (every other job's worktree with them, one made later
 // too; a folder that holds the session's own worktree is denied for reading only, and the own
 // worktree read and written back), the other workspaces' checkouts, the tunnel client's profile, the
@@ -25,7 +25,8 @@ import { chmod, lstat, mkdir, readdir, readFile, readlink, realpath, stat } from
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { envFilePath, sandboxAllowRead } from './config.js';
+import { sandboxAllowRead } from './config.js';
+import { envFilePaths } from './env-file.js';
 import { FactoryError } from './errors.js';
 import { gitToplevel, runGit } from './git.js';
 import { type ClaudeTmp, claudeTmpOf, socketLocations, TMP_REFUSAL } from './host-tmp.js';
@@ -79,7 +80,7 @@ export interface DenialScope {
   worktreeRoot: string;
   // The factory's config directory, which holds the registry (default: configDir(env)).
   configDir?: string | undefined;
-  // The factory's environment: the config directory, the env file, the tunnel client's profile, HOME.
+  // The factory's environment: the config directory, the env files, the tunnel client's profile, HOME.
   env?: NodeJS.ProcessEnv;
   // The running factory's module directory (default: this module's).
   moduleDir?: string;
@@ -232,19 +233,14 @@ export async function installDir(moduleDir: string): Promise<string | undefined>
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 
-// The paths denied for reading and writing, for writing only, for reading only (the .env files), the
-// folders that hold the own worktree (holding: for reading only, no tool rule), and the Claude
-// configuration, as given (not yet checked for existence).
+// The paths denied for reading and writing (the factory's env files too), for writing only, for reading
+// only (the .env files), the folders that hold the own worktree (holding: for reading only, no tool
+// rule), and the Claude configuration, as given (not yet checked for existence).
 async function candidates(scope: DenialScope): Promise<{ readWrite: string[]; writeOnly: string[]; readOnly: string[]; holding: string[]; settings: string[] }> {
   const env = scope.env ?? process.env;
   const home = env.HOME || homedir();
   const config = scope.configDir ?? configDir(env);
-  const readWrite: string[] = [config];
-  const envFile = envFilePath(env);
-  if (envFile !== undefined) {
-    readWrite.push(envFile);
-  }
-  readWrite.push(join(home, '.config', 'software-factory'));
+  const readWrite: string[] = [config, ...envFilePaths(env), join(home, '.config', 'software-factory')];
   // The state directory and the worktree root, whole (wholeFolders): a worktree or a state file made
   // or replaced after these denials were built is hidden too. One that holds the own worktree is
   // denied for reading only (holding); the own worktree is read back (the carve-back, pathDenials).

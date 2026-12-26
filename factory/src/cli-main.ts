@@ -12,7 +12,7 @@
 // service, src/service.ts) and `sf update` (the install updated, drained first, src/update.ts) and
 // `sf guard` (the guard, src/guard.ts: run here, no sf serve needed; `sf guard install-hook` writes the pre-push hook)
 // and `sf planner setup` (a workspace's planning copy for Claude Code, src/planning-copy.ts: no sf serve needed)
-// and `sf workflow validate` (a workspace's effective workflow, src/workflow-cli.ts: after the environment file is read).
+// and `sf workflow validate` (a workspace's effective workflow, src/workflow-cli.ts: after the settings files are read).
 // The help is src/cli-usage.ts's.
 // Exit codes: 0 ok, 1 error, 2 usage.
 import { basename, dirname, resolve } from 'node:path';
@@ -22,13 +22,14 @@ import { parseArgs } from 'node:util';
 import { open, readFile, realpath } from 'node:fs/promises';
 import { addAttachment, checkSize, removeAttachment } from './attachments.js';
 import { openInBrowser } from './browser.js';
-import { type Config, DEFAULT_TEST_TIMEOUT_MS, envFilePath, gateConfig, gateLevelSetting, handoffSetting, healthSetting, keepAwakeSetting, loadConfig, loadEnvFile, planningDir, rulesMaxBytes, serviceMemoryMax, stateDir, tunnelSetting } from './config.js';
+import { type Config, DEFAULT_TEST_TIMEOUT_MS, gateConfig, gateLevelSetting, handoffSetting, healthSetting, keepAwakeSetting, loadConfig, planningDir, rulesMaxBytes, serviceMemoryMax, stateDir, tunnelSetting } from './config.js';
 import { DigestStore, Digests } from './digest-run.js';
 import { serveTimers } from './serve-timers.js';
 import {
   checkDashboardPorts, DEFAULT_DASHBOARD_PORT, DEFAULT_DASHBOARD_REMOTE_PORT, dashboardRemoteLogins, dashboardRemoteOrigins, dashboardUrl, readToken, remoteDashboardUrls, removeToken,
   type RunningDashboard, startDashboard,
 } from './dashboard.js';
+import { EnvFileError, envFilePaths, loadEnvFile } from './env-file.js';
 import { FactoryError } from './errors.js';
 import { currentExplanation, Explainer, explanationLines } from './explain.js';
 import { issueImporter } from './planning-source.js';
@@ -112,7 +113,7 @@ import {
 
 const dashboardOn = (): boolean => process.env.SF_DASHBOARD !== 'off';
 
-// options.tunnel: sf up --no-tunnel's off, over SF_TUNNEL; fromEnvFile: the settings that auth.env gave (sf serve).
+// options.tunnel: sf up --no-tunnel's off, over SF_TUNNEL; fromEnvFile: the settings that the settings files gave (sf serve).
 async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] } = {}): Promise<{ dashboard: URL | undefined }> {
   const port = parsePort('SF_PORT', DEFAULT_PORT);
   const dashboardPort = parsePort('SF_DASHBOARD_PORT', DEFAULT_DASHBOARD_PORT);
@@ -375,7 +376,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   void runQueue.schedule();
   void revisions.wake();
   // A pass of the landing now, after the recovery, on every ready or pushed state change and every PASS_EVERY_MS; a look of the update after the timer's.
-  // The updater reads the memory limit of auth.env anew: a value corrected there holds without a restart of sf serve.
+  // The updater reads the memory limit of the settings files anew: a value corrected there holds without a restart of sf serve.
   const updaterEnv = shellEnv((options.fromEnvFile ?? []).filter((name) => name === 'SF_SERVICE_MEMORY_MAX'));
   landing = startAutoLand(execution, { stateDir: config.stateDir, queueStore, runQueue, setup, checks, revisions, digests, worklog: timers.worklog, packageRoot: PACKAGE_ROOT, updaterEnv, cli: fileURLToPath(new URL('./cli.js', import.meta.url)) });
   timers.start();
@@ -847,8 +848,10 @@ async function info(args: string[]): Promise<void> {
   };
   row('version', `${SERVER_NAME} ${await packageVersion()}`);
   row('config', configDir());
-  const envFile = envFilePath();
-  row('env file', envFile === undefined ? 'off (SF_ENV_FILE is empty)' : `${envFile} (${existsSync(envFile) ? 'read' : 'absent'})`);
+  const envFiles = envFilePaths().map((path) => `${path} (${existsSync(path) ? 'read' : 'absent'})`);
+  for (const shown of envFiles.length > 0 ? envFiles : ['off (SF_ENV_FILE is empty)']) {
+    row('env file', shown);
+  }
   row('state', state);
   const port = await mcpPort().catch((error: unknown) => {
     if (error instanceof FactoryError && error.code === 'mcp_port_unknown') {
@@ -1393,7 +1396,7 @@ async function guard(args: string[]): Promise<void> {
   if (!guarded) {
     console.error(`sf guard: workspace "${name}" is not guarded ("guard": true in workspaces.json); only secrets are checked.`);
   }
-  const { terms, warnings } = await checkTerms({ workspace, guarded, configDir: configDir(), stateDir: stateDir(), envFile: envFilePath() });
+  const { terms, warnings } = await checkTerms({ workspace, guarded, configDir: configDir(), stateDir: stateDir(), envFiles: envFilePaths() });
   for (const warning of warnings) {
     console.error(`sf guard: warning: ${warning}`);
   }
@@ -1466,7 +1469,7 @@ async function servePid(): Promise<number | undefined> {
 // What runs inside the answering sf serve (sf service install refuses a restart while anything does).
 const serveBusy = async (): Promise<string[]> => serveBusyLines(await request(socketName(COMMANDS.serveBusy), []));
 
-// The environment of the shell that ran sf, without what auth.env added, for sf service.
+// The environment of the shell that ran sf, without what the settings files added, for sf service.
 function shellEnv(fromEnvFile: readonly string[]): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(process.env).filter(([name]) => !fromEnvFile.includes(name)));
 }
@@ -1477,7 +1480,7 @@ async function service(args: string[], fromEnvFile: readonly string[]): Promise<
   if (args.length !== 1 || (command !== 'install' && command !== 'uninstall' && command !== 'status')) {
     throw new UsageError('service needs install, uninstall or status.');
   }
-  // SF_SERVICE_MEMORY_MAX for install's memory drop-in, from the shell or else auth.env (loadEnvFile
+  // SF_SERVICE_MEMORY_MAX for install's memory drop-in, from the shell or else the settings files (loadEnvFile
   // sets only what the shell did not); an invalid value refuses before anything is written.
   const memoryMax = command === 'install' ? serviceMemoryMax(process.env) : undefined;
   await serviceCommand(command, { env: shellEnv(fromEnvFile), fromEnvFile, serveAnswers, servePid, serveBusy, memoryMax });
@@ -1487,33 +1490,38 @@ async function service(args: string[], fromEnvFile: readonly string[]): Promise<
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 // sf update (src/update-command.ts): the install is the Git top level of this package's root. It loads
-// the environment file itself, as sf update --auto tells the user of one that cannot be read.
+// the settings files itself, as sf update --auto tells the user of one that cannot be read.
 async function update(args: string[]): Promise<void> {
   await updateCommand(args, { loadEnv: () => shellEnv(loadEnvFile()), serveAnswers, servePid, packageRoot: PACKAGE_ROOT });
 }
 
-// The environment file as every command reads it, for sf guard: a file that cannot be read
-// or parsed is the guard's fail-closed guard_failed, naming the file only (parseEnvFile's message
-// gives the line's number, not the file).
+// A failure of loadEnvFile in a caller's own words, which name the file only; a file that says where
+// the settings files are keeps its own message, as it says what to do.
+function envFailure(error: unknown, words: (file: string) => Error): unknown {
+  return error instanceof EnvFileError && error.location === undefined ? words(error.file) : error;
+}
+
+// The settings files as every command reads them, for sf guard: one that cannot be read or parsed is
+// the guard's fail-closed guard_failed.
 function guardEnvFile(): string[] {
   try {
     return loadEnvFile();
-  } catch { // unreadable or malformed: guard_failed naming the file, which parseEnvFile's message does not
-    throw new FactoryError('guard_failed', `${basename(envFilePath() ?? 'auth.env')} could not be read for the secret check.`);
+  } catch (error) {
+    throw envFailure(error, (file) => new FactoryError('guard_failed', `${file} could not be read for the secret check.`));
   }
 }
 
 async function main(argv: string[]): Promise<void> {
   applyNetDefaults(); // before any connection: a longer connect attempt (src/net-defaults.ts)
   const [command, ...rest] = argv;
-  // The planning copy's hooks never fail the planner's session: an environment file that cannot be
-  // read or parsed is one stderr line (naming the file only) and exit 0.
+  // The planning copy's hooks never fail the planner's session: a settings file that loadEnvFile
+  // refuses is one stderr line (envFailure's) and exit 0.
   if (command === 'planner' && isPlannerHook(rest)) {
     await plannerHookCommand(rest, () => {
       try {
         loadEnvFile();
-      } catch { // unreadable or malformed: named by the file, which parseEnvFile's message does not name
-        throw new Error(`${basename(envFilePath() ?? 'auth.env')} could not be read.`);
+      } catch (error) {
+        throw envFailure(error, (file) => new Error(`${file} could not be read.`));
       }
       return { env: process.env, configDir: configDir() };
     });
@@ -1531,8 +1539,8 @@ async function main(argv: string[]): Promise<void> {
     await update(rest);
     return;
   }
-  // SF_* settings from the environment file (auth.env), for every command below alike; sf guard's own
-  // failure never quotes the file's line.
+  // SF_* settings from the settings files, for every command below alike; sf guard words their failure
+  // itself (guardEnvFile).
   const fromEnvFile = command === 'guard' ? guardEnvFile() : loadEnvFile();
   if (command === 'service') {
     await service(rest, fromEnvFile);

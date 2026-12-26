@@ -1225,7 +1225,27 @@ test('the CLI: sf update --auto that fails before the update begins holds the ru
     assert.equal((await store.read()).hold_reason, `auto_land: the update failed: ${words}`);
     assert.deepEqual(received.slice(1).map(({ body }) => body), [`${words}${second}`]);
     assert.doesNotMatch(broken.stdout, /a-secret-value/);
+
+    // The file that failed is named, whichever of them it is; one that cannot be read and one that says
+    // where the files are keep the words of loadEnvFile.
+    const machine = join(env.config, 'machine.env');
+    const told = async (words: string): Promise<void> => {
+      const before = received.length;
+      const failed = await runSf(fixture.cli, sfEnv, ['update', '--auto']);
+      assert.deepEqual([failed.code, failed.stderr], [1, `sf: ${words}\n`]);
+      assert.deepEqual(received.slice(before).map(({ body }) => body), [`${words}${second}`]);
+      assert.doesNotMatch(failed.stdout, /a-secret-value/);
+    };
+    await writeFile(machine, 'SF_NTFY_TOKEN a-secret-value\n');
+    await told('invalid_env_file: machine.env has a line that is not KEY=VALUE; correct it.');
+    await writeFile(machine, 'SF_CONFIG_DIR=/a-secret-value\n');
+    await told('machine.env: SF_CONFIG_DIR says where the settings files are. Set it in the environment, not in a file.');
+    await rm(machine);
+    await mkdir(machine);
+    await told('machine.env could not be read.');
+    await rm(machine, { recursive: true });
     await rm(join(env.config, 'auth.env'));
+    received.splice(2);
 
     // A Git that does not start is told as that, not as an install in no clone; the hold in force stays.
     assert.equal((await runSf(fixture.cli, { ...sfEnv, PATH: env.config }, ['update', '--auto'])).code, 1);

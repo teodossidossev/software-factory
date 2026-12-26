@@ -1,14 +1,14 @@
 // Execution configuration, read once when `sf serve` starts.
 import type { SandboxSettings } from '@anthropic-ai/claude-agent-sdk';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { FactoryError } from './errors.js';
 import { type ForgeSettings, forgeSettings } from './forge.js';
 import type { Job } from './jobs.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
-import { configDir, HANDOFF_OFF_CODE, type HandoffMode } from './registry.js';
+import { HANDOFF_OFF_CODE, type HandoffMode } from './registry.js';
 import { DEFAULT_RULES_MAX_BYTES } from './rules-docs.js';
 import { snapshotSkillFile } from './skills.js';
 import type { TaskFixSession, TaskReview } from './task-file.js';
@@ -148,7 +148,7 @@ export interface Config {
   queueMinDiskGb?: number;
   // Where each setting of SOURCED_SETTINGS comes from, by its environment name (the Workflow page's
   // settings, src/dashboard-workflow.ts): environment when the environment loadConfig read (the
-  // environment file's values merged in by loadEnvFile included) sets it to a nonempty value, default
+  // settings files' values merged in by loadEnvFile included) sets it to a nonempty value, default
   // when it is missing or empty. loadConfig always sets it; a Config made by hand may leave it out
   // (each source then not known).
   sources?: Readonly<Partial<Record<SourcedSetting, 'environment' | 'default'>>>;
@@ -301,61 +301,6 @@ export function gateLevelSetting(env: NodeJS.ProcessEnv = process.env): Config['
     throw new FactoryError('invalid_config', `SF_GATE_LEVEL must be auto or full, got "${mode}".`);
   }
   return mode;
-}
-
-// The environment file every sf command reads before anything else: SF_ENV_FILE, or
-// <config dir>/auth.env (its historical name; it holds any SF_* setting). KEY=VALUE lines, "#" comments, an
-// optional "export " prefix, single or double quotes around the value. A variable already set
-// in the environment wins. Returns the names it set; a missing file sets nothing. Any other line is
-// refused by its number, never by what it holds: it may be a secret pasted without its name.
-export function parseEnvFile(text: string): Record<string, string> {
-  const values: Record<string, string> = {};
-  for (const [index, raw] of text.split('\n').entries()) {
-    const line = raw.trim();
-    if (line === '' || line.startsWith('#')) {
-      continue;
-    }
-    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (match === null) {
-      throw new FactoryError('invalid_env_file', `Not a KEY=VALUE line: line ${index + 1}.`);
-    }
-    let value = match[2]!.trim();
-    if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
-      value = value.slice(1, -1);
-    }
-    values[match[1]!] = value;
-  }
-  return values;
-}
-
-export function envFilePath(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  if (env.SF_ENV_FILE !== undefined) {
-    return env.SF_ENV_FILE === '' ? undefined : env.SF_ENV_FILE;
-  }
-  return join(configDir(env), 'auth.env');
-}
-
-export function loadEnvFile(env: NodeJS.ProcessEnv = process.env, path = envFilePath(env)): string[] {
-  if (path === undefined) {
-    return [];
-  }
-  let text: string;
-  try {
-    text = readFileSync(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return [];
-    }
-    throw error;
-  }
-  const set: string[] = [];
-  for (const [name, value] of Object.entries(parseEnvFile(text))) {
-    if (env[name] === undefined) {
-      env[name] = value;
-      set.push(name);
-    }
-  }
-  return set;
 }
 
 function positiveInteger(env: NodeJS.ProcessEnv, name: string, fallback: number, max = 100000): number {

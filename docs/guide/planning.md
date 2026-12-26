@@ -499,7 +499,9 @@ insert_after:
       text: "{ticket} is merged: {title} {link}"
 ```
 
-The address stands only in `auth.env`, under the name that `to` gives:
+The address stands only in an environment file of the factory, best in `secrets.env`, and never in the
+workflow file, under the name that `to` gives. The first of `secrets.env`, `machine.env` and `auth.env`
+that has the name counts. When `SF_ENV_FILE` names a file, only that one does.
 
 ```sh
 SF_TEAM_SECRET=https://…

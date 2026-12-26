@@ -1,5 +1,5 @@
 // The guard: one scan with two term sources keeps text out of what the factory publishes.
-// The secret terms (the values of the environment file's secret keys, the factory's token files and
+// The secret terms (the values of the environment files' secret keys, the factory's token files and
 // a few generic key patterns) apply to every workspace; the name terms (the names, Git hosts, ticket
 // key prefixes and email domains of the user's other workspaces, built from the registry and the job
 // store at every check, plus the private list guard-terms.txt in the config directory) only to a
@@ -12,8 +12,8 @@
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { parseEnvFile } from './config.js';
 import { TOKEN_FILE } from './dashboard.js';
+import { parseEnvFile } from './env-file.js';
 import { FactoryError } from './errors.js';
 import { type GitResult, runGit } from './git.js';
 import { JobStore } from './jobs.js';
@@ -35,7 +35,7 @@ export const PUBLIC_EMAIL_DOMAINS: readonly string[] = [
   'me.com', 'proton.me', 'protonmail.com', 'gmx.de', 'gmx.net', 'web.de', 'users.noreply.github.com',
 ];
 
-// The environment file's keys whose values are secrets (SF_NTFY_URL too: its topic is one).
+// The environment files' keys whose values are secrets (SF_NTFY_URL too: its topic is one).
 export const SECRET_ENV_KEY = /(?:TOKEN|SECRET|PASSWORD|API_KEY)$/;
 const SECRET_URL_KEY = 'SF_NTFY_URL';
 const MIN_SECRET_CHARS = 12;
@@ -364,23 +364,25 @@ function isSecretValue(value: string): boolean {
   return value.length >= MIN_SECRET_CHARS && !NOT_SECRET.some((pattern) => pattern.test(value));
 }
 
-// The secret terms of every workspace: the values of the environment file's
-// secret keys and of the token files, as literal substrings, and the generic key patterns.
-export async function secretTerms(input: { stateDir: string; envFile: string | undefined }): Promise<GuardTerm[]> {
+// The secret terms of every workspace: the values of the secret keys of every environment file, a value
+// that an earlier file covers too, and of the token files, as literal substrings, and the generic key
+// patterns.
+export async function secretTerms(input: { stateDir: string; envFiles: readonly string[] }): Promise<GuardTerm[]> {
   const values: string[] = [];
-  if (input.envFile !== undefined) {
-    const text = await readIfPresent(input.envFile);
-    if (text !== undefined) {
-      let parsed: Record<string, string>;
-      try {
-        parsed = parseEnvFile(text);
-      } catch { // malformed: guard_failed naming the file, which parseEnvFile's message does not
-        throw new FactoryError('guard_failed', `${basename(input.envFile)} could not be read for the secret check.`);
-      }
-      for (const [key, value] of Object.entries(parsed)) {
-        if (SECRET_ENV_KEY.test(key) || key === SECRET_URL_KEY) {
-          values.push(value);
-        }
+  for (const path of input.envFiles) {
+    const text = await readIfPresent(path);
+    if (text === undefined) {
+      continue;
+    }
+    let parsed: Record<string, string>;
+    try {
+      parsed = parseEnvFile(text);
+    } catch { // malformed: guard_failed naming the file, which parseEnvFile's message does not
+      throw new FactoryError('guard_failed', `${basename(path)} could not be read for the secret check.`);
+    }
+    for (const [key, value] of Object.entries(parsed)) {
+      if (SECRET_ENV_KEY.test(key) || key === SECRET_URL_KEY) {
+        values.push(value);
       }
     }
   }
@@ -396,8 +398,8 @@ export async function secretTerms(input: { stateDir: string; envFile: string | u
 }
 
 // The terms of one check: the secrets always, the name terms of a guarded workspace.
-export async function checkTerms(input: { workspace: Workspace; guarded: boolean; configDir: string; stateDir: string; envFile: string | undefined }): Promise<{ terms: GuardTerm[]; warnings: string[] }> {
-  const secrets = await secretTerms({ stateDir: input.stateDir, envFile: input.envFile });
+export async function checkTerms(input: { workspace: Workspace; guarded: boolean; configDir: string; stateDir: string; envFiles: readonly string[] }): Promise<{ terms: GuardTerm[]; warnings: string[] }> {
+  const secrets = await secretTerms({ stateDir: input.stateDir, envFiles: input.envFiles });
   if (!input.guarded) {
     return { terms: secrets, warnings: [] };
   }

@@ -19,7 +19,8 @@ export interface BudgetRecordScan {
 }
 
 // A null workspace scans all workspaces. Current nonterminal jobs count toward the scan cap
-// even though their records are skipped.
+// even though their records are skipped. A completed workflow delivered nothing to calibrate by, so
+// it is left out before the cap and takes no other run's place.
 export async function scanBudgetRecords(jobs: Pick<JobStore, 'listAll'>, records: GoalsRecords, workspace: string | null, maxJobs: number): Promise<BudgetRecordScan> {
   const notes: BudgetScanNotes = { truncated: 0, unreadable: 0, events_skipped: 0 };
   const dirs = await jobs.listAll();
@@ -31,7 +32,7 @@ export async function scanBudgetRecords(jobs: Pick<JobStore, 'listAll'>, records
     }
     if (dir.job === undefined) {
       notes.unreadable += 1;
-    } else {
+    } else if (dir.job.state !== 'completed') {
       readable.push(dir as ReadableDir);
     }
   }

@@ -1,7 +1,7 @@
 // Stores one JSON result per attempt as <stem>.result-<attempt>.json.
 // Publish by linking the complete file into place. A crash can leave the temporary link behind.
 import { randomUUID } from 'node:crypto';
-import { link, lstat, open, readdir, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { iterationPath } from './decision-records.js';
 import { readOwnEvidence, readOwnFile, readResultBytes } from './decision-settings.js';
@@ -138,6 +138,39 @@ export async function recordPublishedResult(jobs: JobStore, job: Job, step: Revi
   return id === undefined || path === undefined ? undefined : { id, path };
 }
 
+// Before the first change nothing has made the iteration's folder. Make a missing one only below
+// folders of the factory's own, so a link cannot send the result elsewhere.
+async function makeIterationDir(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, iteration: number): Promise<string> {
+  const jobDir = jobs.dir(job.workspace, job.ticket);
+  const dir = jobs.iterationDir(job.workspace, job.ticket, iteration);
+  for (const parent of [jobs.root, dirname(jobDir), jobDir]) {
+    await ownDirectory(parent);
+  }
+  for (const each of [dirname(dir), dir]) {
+    await mkdir(each, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') {
+        throw error;
+      }
+    });
+    await ownDirectory(each);
+  }
+  return dir;
+}
+
+// Publish a skill session's result under the ID chosen before its launch. A file that already has
+// that ID stays, and the session has no result. Returns undefined on failure. The logger must not throw.
+export async function recordLaunchedResult(jobs: JobStore, job: Job, iteration: number, session: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
+  try {
+    const dir = await makeIterationDir(jobs, job, iteration);
+    const redactor = new Redactor({ cwd: job.worktree ?? '', secrets: await factoryTokens({ stateDir: dirname(jobs.root) }) });
+    await writeResultAt(join(dir, 'skill.json'), make(redactor, session));
+    return { id: session, path: canonicalResultPath('skill', iteration, session)! };
+  } catch { // redaction or publication failed, so log a gap
+    log(resultGapLine(job, 'skill'));
+    return undefined;
+  }
+}
+
 // Reject symbolic links from the job directory through the iteration directory.
 export async function ownIterationDir(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, iteration: number): Promise<string> {
   const dir = jobs.iterationDir(job.workspace, job.ticket, iteration);
@@ -248,7 +281,8 @@ function stemOf(stem: string, place: number | null | 'job', last: number): { ste
     return n === undefined || !Number.isSafeInteger(n) || n > last ? undefined : { step: JOB_STEMS[match![1]!]!, iteration: n };
   }
   const step = place === null ? (CHECK_STEM.test(stem) ? 'task_check' : undefined) : ITERATION_STEMS[stem];
-  return step === undefined ? undefined : { step, iteration: place };
+  // Only a skill step reads the tree before the first change.
+  return step === undefined || (place === 0 && step !== 'skill') ? undefined : { step, iteration: place };
 }
 
 export interface StemmedResult {
@@ -306,9 +340,10 @@ async function readStemmed(dir: string, place: number | null | 'job', last: numb
 }
 
 // Includes checks of every version of the ticket's Task file, sorted with job attempts by start.
+// Iteration zero holds the skill results from before the first change.
 export async function jobReviewResults(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>): Promise<ReviewResult[]> {
   const results: ReviewResult[] = [];
-  for (let number = 1; number <= job.iteration; number += 1) {
+  for (let number = 0; number <= job.iteration; number += 1) {
     results.push(...(await readResults(jobs.iterationDir(job.workspace, job.ticket, number), number, job.iteration)));
   }
   results.push(...(await readResults(jobs.dir(job.workspace, job.ticket), 'job', job.iteration)));

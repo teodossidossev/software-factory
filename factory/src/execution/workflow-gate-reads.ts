@@ -6,6 +6,7 @@ import { readResultBytes } from '../decision-settings.js';
 import { claudeReviews, type Job } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import { canonicalResultPath, readBoundResult } from '../review-result-store.js';
+import type { OwnResultDetails, ReviewResult } from '../review-results.js';
 import { lastReviewSkills } from '../skills.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { AttemptRecord, BoundResultRef, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -46,7 +47,7 @@ export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOut
 // False means the expected result could not be verified and routing must stop.
 export async function bindStep(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string): Promise<boolean> {
   const workflow = (await store.snapshot())!.payload.workflow;
-  const found = stepHandler(workflow, stepId) === OWN_STEP_HANDLER ? await sessionResult(job, store.jobDir, checkpoint.attempts[attempt], stepId, published)
+  const found = stepHandler(workflow, stepId) === OWN_STEP_HANDLER ? await sessionResult(job, store.jobDir, checkpoint.attempts[attempt], attempt, stepId, published)
     : await discoverResult(ports.store.jobs, job, store.jobDir, workflow, checkpoint, attempt, stepId, published);
   if (found === null) return true;
   if (found === undefined) {
@@ -57,18 +58,56 @@ export async function bindStep(ports: WorkflowPorts, job: Job, store: WorkflowCh
   return true;
 }
 
-// An own step can have several sessions. Bind the exact publication being routed.
-// Null means that result is bound already. Undefined means the binding cannot be verified.
-async function sessionResult(job: Job, jobDir: string, record: AttemptRecord | undefined, stepId: string, published: string | undefined): Promise<{ adapterAttempt: string; resultRef: BoundResultRef } | null | undefined> {
-  if (published === undefined || record === undefined) return undefined;
-  if (record.adapterAttempt !== undefined) return record.adapterAttempt === published ? null : undefined;
-  const { iteration } = job;
-  const path = canonicalResultPath('skill', iteration, published)!;
+export interface MarkedAnswer { resultRef: BoundResultRef; result: ReviewResult; own: OwnResultDetails }
+
+async function skillResultAt(jobDir: string, iteration: number, session: string, stepId: string): Promise<{ resultRef: BoundResultRef; result: ReviewResult } | undefined> {
+  const path = canonicalResultPath('skill', iteration, session)!;
   const sha256 = (await readResultBytes(join(jobDir, path), false).catch(() => undefined))?.sha256;
   if (sha256 === undefined) return undefined;
-  const resultRef: BoundResultRef = { attempt: published, path, step: 'skill', iteration, sha256 };
+  const resultRef: BoundResultRef = { attempt: session, path, step: 'skill', iteration, sha256 };
   const result = await readBoundResult(jobDir, resultRef);
-  return result?.step === 'skill' && result.step_id === stepId ? { adapterAttempt: published, resultRef } : undefined;
+  return result?.step === 'skill' && result.step_id === stepId ? { resultRef, result } : undefined;
+}
+
+// A result agrees with itself when its status fits its error and findings. A reason of its own is
+// that of a session that was cut, which has no answer.
+function followable({ status, reason, findings }: ReviewResult, { error, routable }: OwnResultDetails): boolean {
+  if (!routable || reason !== null) {
+    return false;
+  }
+  if (status === 'fail') {
+    return error !== null && findings.length === 0;
+  }
+  return error === null && status === (findings.some(({ severity }) => severity === 'major') ? 'findings' : 'pass');
+}
+
+// Whether a step's result may answer for the visit, bound to it or not. A marked visit takes only its
+// marked session's own answer. A result with details of its own belongs to a marked launch, so a
+// visit without a mark takes only one without them.
+export function answersVisit(result: ReviewResult, { own_launch: launch }: Pick<AttemptRecord, 'own_launch'>, visit: string): boolean {
+  const { own } = result;
+  if (launch === undefined || own === undefined) {
+    return launch === undefined && own === undefined;
+  }
+  return result.attempt === launch.session && result.iteration === launch.iteration && own.workflow_attempt === visit && followable(result, own);
+}
+
+// The saved answer of a visit: the result of the session its mark names. Undefined means the visit
+// has no answer to follow, whatever other results stand beside it.
+export async function markedAnswer(jobDir: string, record: Pick<AttemptRecord, 'stepId' | 'own_launch'>, visit: string): Promise<MarkedAnswer | undefined> {
+  const { own_launch: launch, stepId } = record;
+  const found = launch === undefined ? undefined : await skillResultAt(jobDir, launch.iteration, launch.session, stepId);
+  const own = found?.result.own;
+  return own !== undefined && answersVisit(found!.result, record, visit) ? { ...found!, own } : undefined;
+}
+
+// An own step can have several sessions. Bind the exact publication being routed.
+// Null means that result is bound already. Undefined means the binding cannot be verified.
+async function sessionResult(job: Job, jobDir: string, record: AttemptRecord | undefined, visit: string, stepId: string, published: string | undefined): Promise<{ adapterAttempt: string; resultRef: BoundResultRef } | null | undefined> {
+  if (published === undefined || record === undefined) return undefined;
+  if (record.adapterAttempt !== undefined) return record.adapterAttempt === published ? null : undefined;
+  const found = await skillResultAt(jobDir, record.own_launch?.iteration ?? job.iteration, published, stepId);
+  return found !== undefined && answersVisit(found.result, record, visit) ? { adapterAttempt: published, resultRef: found.resultRef } : undefined;
 }
 
 // Undefined leaves the step for ordinary dispatch. A wait outcome lets the boundary launch it.

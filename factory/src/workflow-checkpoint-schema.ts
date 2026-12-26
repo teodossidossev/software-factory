@@ -48,6 +48,13 @@ export interface AcceptRecord {
   targetAttempt: string;
 }
 
+// The last session launched for a visit of a workspace's own step. Its ID is chosen before the
+// launch, and its result stands in the folder of the iteration it read (zero before the first change).
+export interface OwnLaunch {
+  session: string;
+  iteration: number;
+}
+
 export interface AttemptRecord {
   stepId: string;
   startedAt: string;
@@ -65,6 +72,8 @@ export interface AttemptRecord {
   admitted_at?: string;
   // The Implementer turn ID stamped at dequeue.
   admitted_turn?: string;
+  // Written with the admission of an own step's session. Only that session can answer for this visit.
+  own_launch?: OwnLaunch;
   // IDs of sessions already charged to usage.
   settled_sessions?: string[];
   // Compared against the frozen delivery target.
@@ -280,7 +289,9 @@ const totals = z.strictObject({ total: z.number().min(0), complete: z.boolean() 
 const iteration = z.int().min(1);
 const sha256 = z.string().regex(SHA256);
 const commandSource = z.strictObject({ iteration, attempt: attemptId });
-const resultRefSchema = z.strictObject({ attempt: attemptId, path: z.string().min(1), step: z.enum([...RESULT_STEPS, ...DELIVERY_STEPS]), iteration, sha256 });
+// Only a skill step can have read the tree before the first change.
+const resultRefSchema = z.strictObject({ attempt: attemptId, path: z.string().min(1), step: z.enum([...RESULT_STEPS, ...DELIVERY_STEPS]), iteration: count, sha256 })
+  .refine((ref) => ref.iteration > 0 || ref.step === 'skill');
 const designProofSchema = z.strictObject({
   version: z.literal(1), workspace: id, ticket: id, created_at: time, snapshot_digest: sha256, iteration, step: id, attempt: attemptId, tree: z.string().regex(COMMIT).nullable(),
   result: resultRefSchema.nullable(), outcome: z.enum(['pass', 'findings', 'unavailable']),
@@ -289,7 +300,7 @@ const attemptRecord = z.strictObject({
   stepId: id, startedAt: time, usageKeys: z.array(provider), disposition: z.enum(['active', 'interrupted', 'completed']), artifacts: z.array(z.string()),
   adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), sourceRef: commandSource.optional(),
   accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
-  admitted_at: time.optional(), admitted_turn: attemptId.optional(), settled_sessions: z.array(attemptId).optional(),
+  admitted_at: time.optional(), admitted_turn: attemptId.optional(), own_launch: z.strictObject({ session: attemptId, iteration: count }).optional(), settled_sessions: z.array(attemptId).optional(),
   e2eBaseline: z.strictObject({ disposition: z.enum(BASELINE_DISPOSITIONS), target_commit: z.string().regex(COMMIT), path: z.string().min(1).nullable(), sha256: sha256.nullable() }).optional(),
   conflict_record: z.strictObject({ sha256 }).optional(),
   turn_stamp: z.strictObject({ role: z.literal('rebase'), turn: attemptId, at: time, iteration, iterations: count }).optional(),
@@ -479,8 +490,12 @@ export function acceptTargets(checkpoint: Pick<WorkflowCheckpointV1, 'attempts' 
 }
 
 function boundCoherently(record: AttemptRecord): boolean {
-  const { adapterAttempt, resultRef } = record;
-  return resultRef === undefined || (adapterAttempt !== undefined && resultRef.attempt === adapterAttempt && resultRef.path.length > 0);
+  const { adapterAttempt, resultRef, own_launch: launch } = record;
+  if (resultRef === undefined) {
+    return true;
+  }
+  const marked = launch === undefined || (resultRef.step === 'skill' && resultRef.attempt === launch.session && resultRef.iteration === launch.iteration);
+  return adapterAttempt !== undefined && resultRef.attempt === adapterAttempt && resultRef.path.length > 0 && marked;
 }
 
 // The store checks descendant results against the child's subtree in the frozen snapshot.

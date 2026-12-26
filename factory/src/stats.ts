@@ -252,6 +252,8 @@ const noOutcomes = (): Outcomes => ({ fixed: 0, contested: 0, accepted: 0, nit: 
 const noGateTokens = (): GateTokens => ({ input: 0, cached_input: 0, output: 0 });
 const noClaudeTokens = (): ClaudeTokens => ({ input: 0, output: 0 });
 const isTerminal = (state: JobState): boolean => TERMINAL_STATES.includes(state);
+// A completed workflow delivered no change, so it is not counted or compared with finished jobs.
+const isFinished = (state: JobState): boolean => isTerminal(state) && state !== 'completed';
 const sumCosts = (cost: Record<string, number>): number => Object.values(cost).reduce((total, value) => total + value, 0);
 
 export const money = (value: number): string => `$${value.toFixed(2)}`;
@@ -562,6 +564,7 @@ export class Stats {
       signature, title: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null, unreadable: 0,
     };
     const ledger = await attempt(() => jobs.readLedger(workspace, name));
+    // Review rounds start at the first published change. Own steps from before it are no round.
     for (let number = 1; number <= job.iteration; number += 1) {
       const meta = await attempt(() => jobs.readMeta(workspace, name, number));
       const ended = isObject(meta) && typeof meta.ended_at === 'string';
@@ -931,7 +934,7 @@ export class Stats {
       // Use the first push when available so recovery cannot move the reported finish.
       const firstPush = events?.pushed ?? null;
       const finishedState = firstPush !== null ? 'pushed' : job.state;
-      const finishedRow = firstPush !== null || isTerminal(job.state) ? rows.get(dayOf(firstPush ?? job.updated_at) ?? '') : undefined;
+      const finishedRow = firstPush !== null || isFinished(job.state) ? rows.get(dayOf(firstPush ?? job.updated_at) ?? '') : undefined;
       if (finishedRow !== undefined) {
         finishedRow.finished += 1;
         totals.jobs_finished.total += 1;
@@ -1171,7 +1174,7 @@ const jobTarget = (data: JobData): WarningTarget => ({ kind: 'job', workspace: d
 // A churn stop must also fall in the recent window.
 function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { data: JobData }>, recent: (ts: unknown) => boolean): StatsWarning[] {
   const warnings: StatsWarning[] = [];
-  const finished = read.filter((data) => isTerminal(data.job.state)).sort((a, b) => b.job.updated_at.localeCompare(a.job.updated_at));
+  const finished = read.filter((data) => isFinished(data.job.state)).sort((a, b) => b.job.updated_at.localeCompare(a.job.updated_at));
   const costs = new Map(rows.map((row) => [row.data, row.cost_usd]));
   const costOfJob = (data: JobData): number => costs.get(data) ?? costSum(data.costs).usd ?? 0;
   for (const row of rows) {
@@ -1182,7 +1185,7 @@ function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { da
       continue;
     }
     const reference = finished.filter((other) => other !== data && other.dir.workspace === data.dir.workspace).slice(0, REFERENCE_JOBS);
-    if (reference.length >= MIN_REFERENCE_JOBS) {
+    if (data.job.state !== 'completed' && reference.length >= MIN_REFERENCE_JOBS) {
       const measures: string[] = [];
       const usualCost = median(reference.map(costOfJob))!;
       if (row.cost_usd > JOB_FACTOR * usualCost && row.cost_usd >= JOB_MIN_COST_USD) {

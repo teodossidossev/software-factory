@@ -7,7 +7,7 @@ export type LeadPart = 'working' | 'waiting_for_user' | 'in_user_hands' | 'parke
 
 // Handed-over time belongs to the user's checkout, even though the job awaits the user.
 export const LEAD_PARTS: Readonly<Record<LeadPart, readonly JobState[]>> = Object.freeze({
-  working: ['starting', 'working', 'awaiting_review', 'preparing_mr'],
+  working: ['starting', 'working', 'running_step', 'awaiting_review', 'preparing_mr'],
   waiting_for_user: ['needs_human', 'ready_for_human_review'],
   in_user_hands: ['handed_over'],
   parked: ['paused', 'waiting_limit'],

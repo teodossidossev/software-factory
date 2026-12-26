@@ -49,10 +49,14 @@ export function costSum(entries: readonly CostEntry[]): JobCost {
   return { usd: known.length === 0 ? null : known.reduce((total, usd) => total + usd, 0), complete: known.length === entries.length };
 }
 
-// Skip attempts with zero elapsed time and no recorded cost.
-function attemptEntry(role: JobCostRole, { attempt, metrics }: Pick<ReviewResult, 'attempt' | 'metrics'>): CostEntry[] {
+// Skip attempts with zero elapsed time and no recorded cost. An own step's ID is chosen before its
+// launch, so its end cannot be worked out from the ID and the duration.
+function attemptEntry(role: JobCostRole, { attempt, metrics, own }: Pick<ReviewResult, 'attempt' | 'metrics' | 'own'>): CostEntry[] {
   if (metrics.cost_usd === null && metrics.seconds === 0) {
     return [];
+  }
+  if (own !== undefined) {
+    return [{ role, at: timeOf(own.ended_at), usd: costOf(metrics.cost_usd) }];
   }
   const start = Date.parse(attempt.replace(ATTEMPT_START, '$1-$2-$3T$4:$5:$6.$7Z').slice(0, 24));
   return [{ role, at: metrics.seconds === null ? null : isoOf(start + metrics.seconds * 1000), usd: costOf(metrics.cost_usd) }];
@@ -74,6 +78,10 @@ async function reviewCosts(jobs: JobStore, workspace: string, name: string, numb
     ...failed.filter(({ stem }) => stem !== 'gate').map(({ stem }) => unknownCost(roleOfStem(stem))),
     ...(unlisted ? [unknownCost('last_review')] : []),
   ];
+  // Before the first change only own steps run, and they leave no per-step file.
+  if (number === 0) {
+    return entries;
+  }
   const recorded = new Set([...results, ...failed].map(({ stem }) => stem));
   // The field distinguishes a completed record from an error-only record.
   const classics: Array<[string, string, () => Promise<unknown>]> = [
@@ -166,7 +174,7 @@ async function arbiterCosts(jobs: JobStore, workspace: string, name: string): Pr
 // Use the job directory name from JobStore.listAll, including for archives.
 // File read and parse failures do not reject this call.
 export async function jobCosts(jobs: JobStore, workspace: string, name: string, job: CostJob): Promise<readonly CostEntry[]> {
-  const entries: CostEntry[] = [];
+  const entries: CostEntry[] = await reviewCosts(jobs, workspace, name, 0);
   let published: string | null = null;
   for (let number = 1; number <= job.iteration; number += 1) {
     const meta: unknown = await jobs.readMeta(workspace, name, number).catch(() => undefined);
@@ -223,7 +231,7 @@ async function keptLists(dir: string): Promise<Map<string, Kept>> {
 export async function keptJobCosts(jobs: JobStore, workspace: string, name: string, job: CostJob): Promise<readonly CostEntry[]> {
   const lists = await keptLists(join(jobs.root, workspace));
   const asked = Date.now();
-  const iterations = Array.from({ length: job.iteration }, (_, index) => jobs.iterationDir(workspace, name, index + 1));
+  const iterations = Array.from({ length: job.iteration + 1 }, (_, number) => jobs.iterationDir(workspace, name, number));
   const times = await Promise.all([jobs.dir(workspace, name), ...iterations].map(changedAt));
   const signature = [job.iteration, job.mr_attempts, ...times].join('|');
   const kept = lists.get(name);

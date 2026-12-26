@@ -19,8 +19,8 @@ import { cleanSchema, type IterationDelta } from './review-delta.js';
 import type { Suggestion } from './simplify.js';
 import type { TestsRecord } from './test-command.js';
 
-export const JOB_STATES = ['starting', 'working', 'awaiting_review', 'needs_human', 'paused', 'waiting_limit', 'ready_for_human_review',
-  'handed_over', 'preparing_mr', 'pushed', 'aborted', 'failed'] as const;
+export const JOB_STATES = ['starting', 'working', 'running_step', 'awaiting_review', 'needs_human', 'paused', 'waiting_limit', 'ready_for_human_review',
+  'handed_over', 'preparing_mr', 'pushed', 'completed', 'aborted', 'failed'] as const;
 export type JobState = (typeof JOB_STATES)[number];
 // The update drain waits for idle jobs and checks for busy jobs before pulling.
 // A terminal job frees the ticket for a new run.
@@ -29,6 +29,8 @@ type Trait = 'active' | 'running' | 'terminal' | 'pausable' | 'restartable' | 'r
 export const STATE_TRAITS: Readonly<Record<JobState, readonly Trait[]>> = {
   starting: ['active', 'running', 'busy'],
   working: ['active', 'running', 'pausable', 'sayable', 'sandboxed', 'busy'],
+  // A workspace's own step before the first change. No Implementer is there to read a message.
+  running_step: ['active', 'running', 'pausable', 'sandboxed', 'busy'],
   awaiting_review: ['active', 'running', 'pausable', 'sayable', 'sandboxed', 'busy'],
   needs_human: ['active', 'restartable', 'sayable', 'notified', 'waiting', 'idle', 'stopped'],
   paused: ['restartable', 'resumable', 'notified', 'idle'],
@@ -38,6 +40,8 @@ export const STATE_TRAITS: Readonly<Record<JobState, readonly Trait[]>> = {
   handed_over: ['sayable', 'notified', 'waiting', 'ready', 'delivered', 'idle'],
   preparing_mr: ['active', 'running', 'sandboxed', 'busy', 'past_reviews'],
   pushed: ['terminal', 'notified', 'delivered', 'idle', 'past_reviews'],
+  // The workflow ended without a delivery.
+  completed: ['terminal', 'notified', 'idle'],
   aborted: ['terminal', 'restartable', 'idle', 'stopped'],
   failed: ['terminal', 'restartable', 'notified', 'idle', 'stopped'],
 };
@@ -47,9 +51,9 @@ export const RUNNING_STATES = statesWith('running');
 export const runningJobs = (jobs: Job[]): Job[] => jobs.filter((job) => RUNNING_STATES.includes(job.state));
 export const TERMINAL_STATES = statesWith('terminal');
 // Pause also accepts MR preparation if the next runner can replay it.
-export const PAUSABLE_STATES = ['working', 'awaiting_review'] as const;
+export const PAUSABLE_STATES = ['working', 'running_step', 'awaiting_review'] as const;
 // Keep mr_rebase and move_rebase to read old runs.
-export const PAUSE_STEPS = ['turn', 'review', 'gate', 'simplify', 'mr_text', 'mr_rebase', 'move_rebase'] as const;
+export const PAUSE_STEPS = ['turn', 'review', 'gate', 'simplify', 'mr_text', 'mr_rebase', 'move_rebase', 'workflow_step'] as const;
 export type PauseStep = (typeof PAUSE_STEPS)[number];
 export const RESTARTABLE_STATES = statesWith('restartable');
 export const RESUMABLE_STATES = statesWith('resumable');
@@ -85,7 +89,7 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   // Keep an interrupted hand-over step through later transitions until repaired. Repair undoes
   // handing_over when the checkout is safe to restore. It finishes an interrupted Ask for changes
   // from its snapshot and stops for the user.
-  ...rows('repair_handover', JOB_STATES.filter((state) => !['starting', 'failed', 'pushed'].includes(state)), ['needs_human']),
+  ...rows('repair_handover', JOB_STATES.filter((state) => !['starting', 'failed', 'pushed', 'completed'].includes(state)), ['needs_human']),
   ...rows('repair_handover', ['needs_human', 'ready_for_human_review', 'preparing_mr', 'aborted'], ['ready_for_human_review']),
   ...rows('publish', ['working'], ['awaiting_review', 'needs_human']),
   ...rows('mr_turn_end', ['preparing_mr'], ['awaiting_review', 'needs_human']),
@@ -262,6 +266,8 @@ export const jobSchema = z.strictObject({
   handoff_skipped: z.strictObject({ code: z.string(), message: z.string() }).optional(),
   // An old run's saved pin in job.json.
   workflow_superseded: z.enum(['quick_fix', 'move', 'delivery', 'command']).optional(),
+  // What a workflow that ended without a delivery says about its end.
+  completion_note: z.string().optional(),
   // An absent engine marks an old run.
   engine: z.enum(['classic', 'workflow']).optional(),
   // The approved Task hash and paths from its Files section are frozen for the run.

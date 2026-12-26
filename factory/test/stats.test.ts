@@ -11,6 +11,7 @@ import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, truncate,
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { DigestStore } from '../src/digest-run.js';
+import { recordOwnStep } from '../src/execution/review-result-hooks.js';
 import { type EventRecord, type GateRecord, type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import type { ReviewItem } from '../src/review.js';
@@ -294,6 +295,28 @@ test('warnings: a job far above the usual cost, iterations and gate tokens with 
   const ref = await stats(env.state, jobs).compute({ days: 7, workspace: 'ref' });
   assert.deepEqual(ref.warnings.map((warning) => warning.kind), ['job_unusual']);
   assert.equal(ref.notes.digest_excluded, true);
+});
+
+test('a completed workflow is no finished job, no reference for an unusual one and never unusual itself, and its cost counts; a result of iteration zero is in no review stage', async () => {
+  const env = await newEnv('stats-completed');
+  const jobs = new JobStore(env.state);
+  // X-1 has its five references. Y-1 has four: with C-2 among them it would be unusual.
+  for (const [workspace, count, ticket] of [['app', 5, 'X-1'], ['few', 4, 'Y-1']] as const) {
+    await references(jobs, workspace, count, 2, 1, 0);
+    await makeJob(jobs, workspace, ticket, Array.from({ length: 7 }, () => ({ ended: on('2026-11-06'), cost: 1 })), { updated_at: on('2026-11-06', '15:00') });
+  }
+  const before = await stats(env.state, jobs).compute({ days: 7, workspace: null });
+  await makeJob(jobs, 'app', 'C-1', [{ ended: on('2026-11-06'), cost: 48 }], { state: 'completed', updated_at: on('2026-11-06') });
+  await makeJob(jobs, 'few', 'C-2', [], { state: 'completed', updated_at: on('2026-11-05') });
+  const early = await recordOwnStep(jobs, (await jobs.read('app', 'C-1'))!, 0, 'read', {
+    ok: true, output: { summary: 'S.', comments: [] }, costUsd: 2, usage: { costUsd: 2, tokens: null }, model: null, startedAt: on('2026-11-06', '11:00'), endedAt: on('2026-11-06'),
+  }, false, { reviewModel: 'm', reviewEffort: 'high' }, false, { visit: '20261106T090000000Z-11111111', session: '20261106T090000001Z-22222222', routable: true });
+  assert.equal(early?.path, 'iterations/000/skill.result-20261106T090000001Z-22222222.json');
+  const after = await stats(env.state, jobs).compute({ days: 7, workspace: null });
+  assert.deepEqual([after.totals.jobs_finished, after.warnings, after.stages], [before.totals.jobs_finished, before.warnings, before.stages]);
+  assert.deepEqual(after.warnings.map((warning) => [warning.kind, warning.text.slice(0, 4)]), [['job_unusual', 'X-1:']]);
+  assert.equal(after.totals.cost_usd - before.totals.cost_usd, 50);
+  assert.deepEqual(after.jobs.filter((row) => row.ticket.startsWith('C-')).map((row) => row.state), ['completed', 'completed']);
 });
 
 // A job still working, iterations of cost each, last updated at updated.

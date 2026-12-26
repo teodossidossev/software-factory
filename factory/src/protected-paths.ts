@@ -7,7 +7,7 @@
 // (<config dir>/workflows/<workspace>.yaml), the job's workflow.snapshot.json (read back verified
 // through readWorkflowSnapshot: a job without one does not dispatch), the selected skills (the
 // Implementer's, the job's roles', the reviewers', SF_REVIEW_SKILL and the last review's copy,
-// JobStore.lastReviewSkillDir). Hidden: the settings folder (auth.env with it), the state folder, the
+// JobStore.lastReviewSkillDir). Hidden: the settings folder, the state folder, the
 // provider homes (~/.claude, ~/.codex, CLAUDE_CONFIG_DIR, CODEX_HOME) and the real paths their links
 // lead to (their aliases). The inputs a step needs from a hidden folder (its skills) are restored
 // read-only after the hiding, each pinned by the real path it had when the policy was built. A

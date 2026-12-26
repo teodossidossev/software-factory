@@ -1061,7 +1061,7 @@ test('the delivery floor refuses an arbiter\'s Accept on the path the factory ru
   const errors: unknown[] = [];
   const logged = console.error;
   const env = { config: process.env.SF_CONFIG_DIR, envFile: process.env.SF_ENV_FILE };
-  // The guard's terms read from the test's own config folder, no auth.env.
+  // The guard's terms read from the test's own config folder, without settings files.
   Object.assign(process.env, { SF_CONFIG_DIR: join(root, 'config'), SF_ENV_FILE: '' });
   console.error = (...args: unknown[]) => void errors.push(args);
   try {

@@ -24,7 +24,7 @@ test('sf mr list and sf mr comments print the host\'s merge requests and threads
   const fake = await startFakeForge('gitlab', 'group/app');
   const env = await newEnv('mr-reads');
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), `SF_GITLAB_TOKEN=${GL_TOKEN}\nSF_GITLAB_URL=${fake.url}/api/v4\n`);
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITLAB_TOKEN=${GL_TOKEN}\nSF_GITLAB_URL=${fake.url}/api/v4\n`);
   const repo = await newRepo(env, 'mr-reads-repo', false);
   git(repo, 'remote', 'add', 'origin', `${fake.url}/group/app.git`);
   fake.lists['/api/v4/projects/group%2Fapp/merge_requests'] = [

@@ -581,7 +581,7 @@ test('a continues job is pushed only while a merge request from <continues> into
   const fake = await startFakeForge('github', 'acme/app');
   const env = await newEnv('continues-open');
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=github_pat_TEST\nSF_GITHUB_API=${fake.url}\n`);
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=github_pat_TEST\nSF_GITHUB_API=${fake.url}\n`);
   const repo = await newRepo(env, 'continues-open-repo', true);
   const origin = join(temp, 'continues-open-repo-origin.git');
   git(repo, 'checkout', '-q', '-b', 'release');

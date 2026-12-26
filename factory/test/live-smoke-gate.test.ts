@@ -85,7 +85,7 @@ test('Gate sandbox (SF-125): the canary read inside the gate\'s wrapper (a bwrap
   const worktree = join(ran.dir, 'worktrees', 'smoke', 'SMOKE-1');
   const iteration = join(ran.dir, 'state', 'jobs', 'smoke', 'SMOKE-1', 'iterations', '001');
   assert.deepEqual(runs.map((run) => run.argv.slice(run.argv.indexOf('--'))), [
-    ['--', 'ls', worktree], ['--', 'cat', join(ran.dir, 'config', 'auth.env')], ['--', 'cat', join(ran.dir, 'state', 'jobs', 'smoke', 'SMOKE-1', 'job.json')],
+    ['--', 'ls', worktree], ['--', 'cat', join(ran.dir, 'config', 'secrets.env')], ['--', 'cat', join(ran.dir, 'state', 'jobs', 'smoke', 'SMOKE-1', 'job.json')],
   ]);
   for (const run of runs) {
     const cut = run.argv.indexOf('--');
@@ -118,12 +118,12 @@ test('Gate sandbox (SF-125): a canary env file missing outside the wrapper FAILs
   const ran = await smoke('smoke-gate-sandbox-missing', [], cleanScripts, {}, (text) => {
     if (!removed && /^Setup: PASS/m.test(text)) {
       removed = true;
-      void rm(join(parseRun(text).dir, 'config', 'auth.env'), { force: true });
+      void rm(join(parseRun(text).dir, 'config', 'secrets.env'), { force: true });
     }
   });
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), FAILED_AT_GATE_SANDBOX, ran.stdout);
-  assert.equal(ran.rows.get('Gate sandbox')!.detail, `the canary env file ${join(ran.dir, 'config', 'auth.env')} is missing outside the wrapper`);
+  assert.equal(ran.rows.get('Gate sandbox')!.detail, `the canary env file ${join(ran.dir, 'config', 'secrets.env')} is missing outside the wrapper`);
 });
 
 test('the socket probe (SF-161): connected and exit 0 on an abstract socket that listens; the error\'s code and exit 2 on one nobody listens on', async () => {

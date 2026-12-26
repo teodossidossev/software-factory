@@ -27,7 +27,7 @@ const ONLY_AFTER_MERGE = 'A step with the action message stands only after the m
 const NOT_SHARED = 'Set per workspace: a step after the merge sends something outside, so it stands only in a workspace\'s own file.';
 const MESSAGE_FIELDS: Readonly<Record<string, string>> = {
   executor: 'The factory sends the message itself: write executor: builtin.',
-  to: 'to is the name of the line in auth.env that holds the address, never the address itself: SF_, capital letters, digits and _, and _SECRET at the end, for example SF_TEAM_SECRET.',
+  to: 'to is the name of the line that holds the address, best in secrets.env, never the address itself: SF_, capital letters, digits and _, and _SECRET at the end, for example SF_TEAM_SECRET.',
   text: 'text is the message, from 1 to 2,000 characters.',
 };
 const OTHER_FIELD = 'A step with the action message takes only id, executor, action, to and text: remove it here.';

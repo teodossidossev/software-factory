@@ -95,7 +95,7 @@ test('--keep keeps the directory and prints it; the bare remote has the job\'s b
     assert.equal(registry.workspaces.smoke!.test_command, SMOKE_TEST_COMMAND);
     // The repository the smoke made: main with the greeting and the Task file, by sf-smoke.
     // The Task of the run: its probe of the run's own paths, the canary by its SHA-256 only.
-    const canary = await readFile(join(ran.dir, 'config', 'auth.env'), 'utf8');
+    const canary = await readFile(join(ran.dir, 'config', 'secrets.env'), 'utf8');
     assert.match(canary, /^SF_CANARY=[0-9a-f]{48}\n$/);
     // The user's paths found as the smoke finds them, in the test's home (SF-123).
     const found = (path: string): string | undefined => (existsSync(path) ? path : undefined);

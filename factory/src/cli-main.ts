@@ -1495,10 +1495,10 @@ async function update(args: string[]): Promise<void> {
   await updateCommand(args, { loadEnv: () => shellEnv(loadEnvFile()), serveAnswers, servePid, packageRoot: PACKAGE_ROOT });
 }
 
-// A failure of loadEnvFile in a caller's own words, which name the file only; a file that says where
-// the settings files are keeps its own message, as it says what to do.
+// A failure of loadEnvFile in a caller's own words, which name the file only; one whose message says
+// what to do keeps it.
 function envFailure(error: unknown, words: (file: string) => Error): unknown {
-  return error instanceof EnvFileError && error.location === undefined ? words(error.file) : error;
+  return error instanceof EnvFileError && !error.actionable ? words(error.file) : error;
 }
 
 // The settings files as every command reads them, for sf guard: one that cannot be read or parsed is

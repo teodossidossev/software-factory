@@ -4179,7 +4179,7 @@ test('dashboard: GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> answers
     const kept = join(jobs.dir('app', name), 'landing-messages.json');
     const messages = [
       { step: 'tell_team', to: 'SF_TEAM_SECRET', text: 'T-7 is merged', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', status: 'sent', reason: null },
-      { step: 'tell_boss', to: 'SF_BOSS_SECRET', text: 'Merged', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', status: 'pending', reason: 'SF_BOSS_SECRET has no https address in auth.env.' },
+      { step: 'tell_boss', to: 'SF_BOSS_SECRET', text: 'Merged', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', status: 'pending', reason: 'SF_BOSS_SECRET has no https address in secrets.env or machine.env.' },
     ];
     await writeFile(kept, JSON.stringify({ version: 1, created_at: '2026-11-01T10:00:00.000Z', messages }));
     assert.deepEqual([await read(ask), 'messages' in (plain.body as ArchivedMrView)], [plain, false]);
@@ -4191,7 +4191,7 @@ test('dashboard: GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> answers
     const told = await read(ask);
     assert.deepEqual(told, { status: 200, body: { ...(plain.body as ArchivedMrView), messages: [
       { step: 'tell_team', status: 'sent', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', next_at: null, reason: null, text: 'T-7 is merged' },
-      { step: 'tell_boss', status: 'pending', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', next_at: '2026-11-02T12:25:00.000Z', reason: 'No https address is set in auth.env.', text: 'Merged' },
+      { step: 'tell_boss', status: 'pending', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', next_at: '2026-11-02T12:25:00.000Z', reason: 'No https address is set in secrets.env or machine.env.', text: 'Merged' },
     ] } });
     assert.doesNotMatch(JSON.stringify(told), /SF_\w+_SECRET/);
 

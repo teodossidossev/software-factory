@@ -70,12 +70,12 @@ npm start
 
 Then:
 
-- **Add a new key** to `workspaces.json` (or a new setting to `auth.env`) only when no job that
-  started before the update is still running: an older runner reads `workspaces.json`,
+- **Add a new key** to `workspaces.json` (or a new setting to `secrets.env` or `machine.env`) only when
+  no job that started before the update is still running: an older runner reads `workspaces.json`,
   `job.json` and `queue.json` with its own strict schema, and a key it does not know stops it.
   After `sf update` no older runner is left.
-- A changed setting in `auth.env` applies to `sf serve` once it restarts, and to each runner that
-  starts after that; a runner already running keeps its settings.
+- A changed setting in either settings file applies to `sf serve` once it restarts, and to each runner
+  that starts after that; a runner already running keeps its settings.
 - Building into a clone by hand while a job's next runner starts can load a mix of old and new
   files; `sf update` drains first for that reason.
 
@@ -361,7 +361,7 @@ something logs `sandbox reaper: ended …`, and a failure logs `sandbox reaper: 
 
 | What | Why |
 | --- | --- |
-| `~/.config/software-factory/` | `workspaces.json`, `norms.json`, `auth.env` (holds your tokens: keep the backup private), `rules/`, `tunnel-runtime.key` |
+| `~/.config/software-factory/` | `workspaces.json`, `norms.json`, `secrets.env` (holds your tokens: keep the backup private), `machine.env`, `rules/`, `tunnel-runtime.key` |
 | `.software-factory/` in each workspace's checkout | the Task files, their images, the archived tickets: they are **not in Git** |
 | `~/.local/state/software-factory/` | the jobs' history, `queue.json`, the Task checks, the tickets' history, the morning digests, the workspaces' visions (`vision/`), the dashboard token; worth keeping, not needed to start again (leave out `worktrees/`, `digest/mirrors/` and `sf.sock`) |
 
@@ -383,7 +383,7 @@ only the Tailscale logins you list, and asks again before a push or a merge.
    `https://<machine>.<tailnet>.ts.net/` to `http://127.0.0.1:8789` and keeps doing so across
    reboots. `tailscale serve status` shows the address; `tailscale serve reset` removes it. If
    you pointed it at 8788 before, run `tailscale serve reset` first.
-4. Add to `auth.env`, then restart `sf serve` (`systemctl --user restart software-factory` for the
+4. Add to `machine.env`, then restart `sf serve` (`systemctl --user restart software-factory` for the
    service):
    ```
    SF_DASHBOARD_REMOTE_ORIGINS=https://<machine>.<tailnet>.ts.net
@@ -419,7 +419,7 @@ Use `tailscale serve`, never `tailscale funnel`: Funnel puts the address on the 
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `sf: Port 8787 on 127.0.0.1 is already in use. Set SF_PORT to a free port.` | another `sf serve` (from another clone or terminal), or another program, has the port | stop the other `sf serve` (`ss -ltnp \| grep 8787`); or set `SF_PORT` (in `auth.env`, so the ChatGPT tunnel's script, which asks `sf mcp-url --port`, uses the same port) |
+| `sf: Port 8787 on 127.0.0.1 is already in use. Set SF_PORT to a free port.` | another `sf serve` (from another clone or terminal), or another program, has the port | stop the other `sf serve` (`ss -ltnp \| grep 8787`); or set `SF_PORT` (in `machine.env`, so the ChatGPT tunnel's script, which asks `sf mcp-url --port`, uses the same port) |
 | `401` from the MCP endpoint, or `sf-tunnel: FAIL: the factory refused the token` | the client has no token, an old one (after `sf mcp-url --rotate`) or one of another state directory | take the URL from `sf mcp-url`; restart the tunnel (`npm run tunnel` again) so its `run` writes the current token into the profile |
 | `warning: mcp-token in the state directory had mode 644; it is 600 now.` at `sf serve`'s start | the token file was readable by others | `sf mcp-url --rotate`, then restart the tunnel and update other MCP clients |
 | `unsafe_mcp_token` at `sf serve`'s start | `mcp-token` is a link, a directory or another user's file | remove it and start `sf serve` again (a new token), then restart the tunnel |
@@ -437,7 +437,7 @@ Use `tailscale serve`, never `tailscale funnel`: Funnel puts the address on the 
 | `systemd_unavailable` | no systemd user services on this machine | run `sf serve` (`npm run serve`) as before |
 | `socket_path_too_long` | `SF_STATE_DIR` is too deep for a Unix socket (107 bytes) | use a shorter state directory |
 | `sf serve` refuses to start with `registry_invalid` or `queue_invalid` | `workspaces.json` or `queue.json` has a key or value the strict parser does not accept | fix the file by the message (see [Configuration](configuration.md#the-workspace-registry-workspacesjson)) |
-| every `sf` command says `invalid_env_file` | a line in `auth.env` is not `KEY=VALUE` | fix that line |
+| `sf` commands stop with `invalid_env_file` | a line in `secrets.env` or `machine.env` is not `KEY=VALUE`, or an old `auth.env` is still in the settings folder | fix that line; or move the lines of `auth.env` to the two files, then delete it ([Configuration](configuration.md#the-settings-files-secretsenv-machineenv)) |
 | the dashboard says 404 / the bookmark stopped working | wrong or rotated token, or another port; a bookmark of `/` after `sf dashboard --rotate` (the cookie belongs to the old token) or after the browser dropped the cookie | `sf dashboard` prints the current URL: open it once, and `/` works again; `sf dashboard --rotate` makes a new token at the next `sf serve` start |
 | a 403 on the phone, and `dashboard: refused a request on the remote port from login none` in `sf serve`'s log | the request came without a Tailscale login: from a tagged device, through Funnel, or not through `tailscale serve` | open it from a device logged in as you, through `tailscale serve` (not Funnel) |
 | a 403 on the phone, the log naming your login | the login is not in `SF_DASHBOARD_REMOTE_LOGINS` | add it as the log shows it, restart `sf serve` |
@@ -451,11 +451,11 @@ Use `tailscale serve`, never `tailscale funnel`: Funnel puts the address on the 
 | `gate_failed` with a login message, or `gate: off` in `sf info` | Codex not found or not logged in | `codex login`; set `SF_CODEX` to its absolute path when it is not on the `PATH` of `sf serve` |
 | `mr_push_failed` "Permission denied" or "rejected" | your Git credentials cannot push to `origin`, or the host refused the push | fix your SSH key or credential helper (`git push --dry-run` in the checkout), then Push again |
 | notifications (`notify_failed`, `ntfy: failed (fetch failed (ETIMEDOUT))`) or Git host calls fail with `ETIMEDOUT` on a slow network | Node gave each connect attempt only 250 ms before the next address, and a name with an unrouted IPv6 address lost its IPv4 attempt too; since SF-231 each attempt gets 2.5 s and ntfy retries once | if it still happens, the network drops IPv4 connections too: check `curl -4 https://ntfy.sh/v1/health` and the network itself |
-| `mr_auth_failed`, `mr_token_missing` | the GitHub or GitLab token is missing, expired or lacks a permission | set or renew `SF_GITHUB_TOKEN` / `SF_GITLAB_TOKEN` in `auth.env`, restart `sf serve` |
+| `mr_auth_failed`, `mr_token_missing` | the GitHub or GitLab token is missing, expired or lacks a permission | set or renew `SF_GITHUB_TOKEN` / `SF_GITLAB_TOKEN` in `secrets.env`, restart `sf serve` |
 | a job sits in `working` with no new Stream entries, or `runner_failed` / `runner_timeout` | its runner died (killed, out of memory) | look at `runner.log`; restart `sf serve` (a job found `working` without a runner becomes `needs_human`, `serve_restarted`), then *Tell it to go on* |
 | `sandbox_unavailable` | bubblewrap or socat missing, or user namespaces disabled | install them; see Claude Code's sandbox documentation |
 | a merge check or a job's tests fail with files that "exceeded" their limit (`run-tests: <file> exceeded 300000 ms and was killed`) while other runs of the suite go on (other jobs' tests, an Implementer's `npm test`) | load: several full runs at once on one machine slow every file down; each run gives way above `SF_TEST_BUSY_LOAD` (0.75 times the machine's cores) and retries a file killed under that load, but each run still keeps at least one file running | land jobs one at a time (merge checks on a quiet machine), or lower the limit (`SF_TEST_BUSY_LOAD`, in the environment the tests run in) so the runs give way sooner |
-| `max_turns` on big tickets | `SF_MAX_TURNS` (150) too low | `SF_MAX_TURNS=300` in `auth.env`, restart `sf serve`, *Tell it to go on* |
+| `max_turns` on big tickets | `SF_MAX_TURNS` (150) too low | `SF_MAX_TURNS=300` in `machine.env`, restart `sf serve`, *Tell it to go on* |
 | the tunnel says `not started` or `exited` | profile or key missing, or the factory not answering | `scripts/sf-tunnel.sh check`; the [connection runbook](../runbooks/chatgpt-connection.md#diagnostics) |
 | ChatGPT shows old tools | the connector caches its tool list | *Refresh* the plugin in ChatGPT and open a new chat |
 | `branch_exists` at Start | a branch of an earlier attempt | delete it (`git branch -D APP-12-…`) or Restart the old job |

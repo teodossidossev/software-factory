@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { claudeReviewDecision, codexEffortSetting, fixSessionDecision, fixSessionSetting, loadConfig, reviewEffortSetting, smokeProbeAllow, stateDir } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 
-const COMMAND = "node probe.mjs --canary '/t/sf-smoke-x/config/auth.env' > probe.json";
+const COMMAND = "node probe.mjs --canary '/t/sf-smoke-x/config/secrets.env' > probe.json";
 
 // Runs body with os.tmpdir() at tmp (TMPDIR), restoring it after.
 async function withTmpdir<T>(tmp: string, body: () => Promise<T> | T): Promise<T> {

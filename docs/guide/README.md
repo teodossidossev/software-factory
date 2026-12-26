@@ -58,7 +58,7 @@ Read the first four pages once, in order; the rest when you need them.
 | check that an install works end to end | [Install: check that it works](install.md#check-that-it-works) |
 | keep a stable install while I change the factory's code | [Install: a second clone to run from](install.md#b-a-second-clone-used-only-to-run-the-factory) |
 | add my repository | [Install: the first start](install.md#the-first-start) and [Configuration: workspaces.json](configuration.md#the-workspace-registry-workspacesjson) |
-| change a model, a limit or a port | [Configuration: the environment file](configuration.md#the-environment-file-authenv) |
+| change a model, a limit or a port | [Configuration: the settings files](configuration.md#the-settings-files-secretsenv-machineenv) |
 | give the agents my own coding rules | [Configuration: rules files](configuration.md#coding-rules) |
 | plan a ticket with ChatGPT | [Planning: with ChatGPT](planning.md#1-with-chatgpt-through-the-tunnel) |
 | plan a ticket with Claude Code | [Planning: with Claude Code](planning.md#2-with-claude-code-or-another-mcp-client-on-the-local-server) |

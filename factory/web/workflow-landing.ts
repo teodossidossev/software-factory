@@ -3,7 +3,7 @@
 // rail after the job, where the projection has one (landing): the line "Done", then "After the job" with
 // the template's stages, drawn as the planning's are, and the workspace's messages after the merge, each a
 // row of its own right after Merge in the order of the file. A message says where it goes by the name of
-// a line in auth.env; whether an address stands there comes with the page's read (wf.addresses), and of a
+// a line of the settings files; whether an address stands there comes with the page's read (wf.addresses), and of a
 // name that read did not have, as in a text that is not saved, the page says nothing. Nor does it of the last
 // results (wf.lastMessages) of a message that the read did not have. Also the details of a
 // message, and the words of a stage's that differ from the planning's. The rows have no controls: a message
@@ -25,7 +25,7 @@ const wlIsStage = (shown: WfShown, stage: WorkflowViewPlanningStage): boolean =>
 // The IDs that the part after the job takes.
 const wlIds = (shown: WfShown): string[] => [...shown.landing?.stages ?? [], ...wlMessages(shown)].map(({ id }) => id);
 
-// Whether auth.env has an address under a name; undefined where the page's read did not look for it.
+// Whether the settings files have an address under a name; undefined where the page's read did not look for it.
 const wlAddress = (name: string): boolean | undefined => (Object.hasOwn(wf.addresses, name) ? wf.addresses[name] : undefined);
 
 // What a key selects of this part: a stage by "after_job:<id>" or a message by its ID.
@@ -101,8 +101,8 @@ function wlDetails(shown: WfShown, { id, to, text, sample, added_in: file }: WlM
   const parts = [
     purpose,
     wfPart('Text', wlText(text), el('p', 'muted fs12', 'It knows {ticket}, {title} and {link}.'), el('p', 'muted fs12', 'Like this:'), wlText(sample)),
-    wfPart('Sent to', el('p', '', `the address in ${to}, a line of auth.env`), ...(address === undefined ? []
-      : [address ? el('p', 'muted fs12', 'The address is set.') : el('p', 'err-text fs12', `auth.env has no https address under ${to}. Until it has one, nothing is sent: add the line.`)])),
+    wfPart('Sent to', el('p', '', `the address in ${to}, a line of secrets.env or machine.env`), ...(address === undefined ? []
+      : [address ? el('p', 'muted fs12', 'The address is set.') : el('p', 'err-text fs12', `There is no https address under ${to}. Until there is one, nothing is sent: add the line to secrets.env.`)])),
     ...wlLast(shown.workspace, id),
     el('p', '', 'A message that does not get through is tried again after 5 minutes and once more 15 minutes later. Then you are told. The merge stays as it is.'),
     wfFileOrigin(shown, id, file),

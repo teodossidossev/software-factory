@@ -12,7 +12,7 @@ import { WorkflowError } from './workflow.js';
 export const NO_TEST_COMMAND_WARNING = 'The workspace has no test_command in workspaces.json, the command that checks a change. A job writes its change and has it reviewed, then stops before the commit. Add the command, or take the change from the job\'s worktree yourself.';
 
 // A message after the merge whose name has no address: step, the message's, and to, the name.
-export const noAddressWarning = (step: string, to: string): string => `The step ${step} sends its message to the address in ${to}, but auth.env has no https address under that name. Add the line to auth.env.`;
+export const noAddressWarning = (step: string, to: string): string => `The step ${step} sends its message to the address in ${to}, but there is no https address under that name in secrets.env or machine.env. Add the line to secrets.env.`;
 
 // The warnings of a workspace for a job: the check command's, then one for each message after the merge
 // without an address, in the file's order. configRoot: the settings' folder.

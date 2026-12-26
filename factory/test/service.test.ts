@@ -92,8 +92,8 @@ test('sf service install writes the unit with KillMode=process, the PATH and the
   // Nothing secret, nothing else.
   assert.doesNotMatch(unit, /secret|SF_GATE|OTHER/);
   assert.deepEqual(fake.calls, ['systemctl --user show-environment', 'loginctl show-user u --property=Linger', 'systemctl --user daemon-reload', 'systemctl --user enable --now software-factory.service software-factory-watchdog.timer']);
-  // SF_GATE is the shell's own, not auth.env's: named; SF_GITHUB_TOKEN came from auth.env: not.
-  assert.ok(opts.lines.some((line) => line.includes('Not copied into the unit: SF_GATE.') && line.includes('auth.env')), opts.lines.join('\n'));
+  // SF_GATE is the shell's own: named; SF_GITHUB_TOKEN came from a settings file: not.
+  assert.ok(opts.lines.includes('Not copied into the unit: SF_GATE. Put them in secrets.env or machine.env (sf info shows where they are), which the service reads.'), opts.lines.join('\n'));
   assert.ok(!opts.lines.some((line) => line.includes('SF_GITHUB_TOKEN')));
   assert.ok(opts.lines.some((line) => line.includes('journalctl --user -u software-factory')));
   assert.ok(opts.lines.some((line) => line.startsWith(`Wrote ${path} `) && line.includes('CPUQuota=800%, Nice=10')), opts.lines.join('\n'));
@@ -530,7 +530,7 @@ test('the CLI: sf service install writes the unit under the user config, refuses
   assert.match(missing.stderr, /systemd_unavailable/);
 });
 
-test("the CLI: SF_SERVICE_MEMORY_MAX of the shell wins over auth.env's, auth.env's over the default; it reaches memory.conf only, never the unit or the notices", async () => {
+test("the CLI: SF_SERVICE_MEMORY_MAX of the shell wins over machine.env's, machine.env's over the default; it reaches memory.conf only, never the unit or the notices", async () => {
   const bin = await fakeBin(join(temp, 'service-cli-memory-bin'));
   const env = await newEnv('service-cli-memory');
   const config = join(env.home, '.config');
@@ -540,7 +540,7 @@ test("the CLI: SF_SERVICE_MEMORY_MAX of the shell wins over auth.env's, auth.env
   assert.equal(installed.code, 0, installed.stderr);
   assert.equal(await readFile(dropin, 'utf8'), dropinText('75%'));
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), 'SF_SERVICE_MEMORY_MAX=40G\n');
+  await writeFile(join(env.config, 'machine.env'), 'SF_SERVICE_MEMORY_MAX=40G\n');
   const fromFile = await runCli(env, ['service', 'install']);
   assert.equal(fromFile.code, 0, fromFile.stderr);
   assert.equal(await readFile(dropin, 'utf8'), dropinText('40G'));

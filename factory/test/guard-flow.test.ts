@@ -836,7 +836,7 @@ test('a workspace without guard: the same change goes to ready with no Guard fix
 test('the push: a term in the branch name refuses sf approve (--as-is too) and sf mr create before anything is pushed; then the merge request of the pushed job', async () => {
   const fake = await startFakeForge('github', 'owner/app');
   const { env, repo, origin } = await guardEnv('guard-push', true);
-  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=tok${'e'.repeat(20)}\nSF_GITHUB_API=${fake.url}\n`);
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=tok${'e'.repeat(20)}\nSF_GITHUB_API=${fake.url}\n`);
   await putTask(env, repo, 'T-1', 'Change zebra docs');
   await script(env, [
     { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' },
@@ -966,7 +966,7 @@ test('the push sends the commit the guard checked: a commit added to the branch 
 test('an invalid MR text never carries a secret into its refusal, also one past the 100 characters it quotes: a saved text at the push, the Implementer\'s at MR preparation (Fix 3, Fix 4)', async () => {
   const { env, repo, origin } = await guardEnv('guard-mrtext', false);
   const secret = `tok${'V'.repeat(20)}`;
-  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=${secret}\n`);
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=${secret}\n`);
   const masked = '*'.repeat(secret.length);
   // A title whose secret starts at character 98: the problem quotes its first 100 characters.
   const long = (ticket: string): string => `feat(${ticket}): ${'w'.repeat(86)} ${secret}.`;
@@ -1020,7 +1020,7 @@ test('an invalid MR text never carries a secret into its refusal, also one past 
 test('the Merge request screen never shows a secret: a Save refused for a title whose secret runs past the quoted 100 characters, the listed problems of a saved text', async () => {
   const { env, repo } = await guardEnv('guard-screen', false);
   const secret = `tok${'S'.repeat(20)}`;
-  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=${secret}\n`);
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=${secret}\n`);
   await putTask(env, repo, 'T-1', 'Change README');
   await script(env, [
     { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' },
@@ -1076,7 +1076,7 @@ test('secrets in a workspace without guard: the value of SF_GITHUB_TOKEN in a co
     git(worktree, 'commit', '-q', '-m', 'cred');
     const tip = git(worktree, 'rev-parse', 'HEAD').trim();
     const sha = tip.slice(0, 12);
-    await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=${secret}\n`);
+    await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=${secret}\n`);
 
     const refused = await runCli(env, ['approve', 'app', 'T-1', '--as-is', '--commit', tip]);
     assert.equal(refused.code, 1);
@@ -1093,7 +1093,7 @@ test('secrets in a workspace without guard: the value of SF_GITHUB_TOKEN in a co
     const short = `tok${'Z'.repeat(8)}`;
     await writeFile(join(worktree, 'cred.txt'), `key=${short}\n`);
     git(worktree, 'commit', '-q', '--amend', '-a', '-m', 'cred');
-    await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=${short}\n`);
+    await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=${short}\n`);
     const clean = await runCli(env, ['guard', 'app', branch]);
     assert.equal(clean.code, 0, clean.stdout + clean.stderr);
     assert.match(clean.stdout, /^No hits in 2 commits\.$/m);
@@ -1158,9 +1158,9 @@ test('sf guard: unpushed commits, --branch, --mr, --worktree, --history and a ra
 
   // A malformed environment file: the guard's fail-closed message, never its line (Fix 1).
   const leaked = `tok${'L'.repeat(20)}`;
-  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN ${leaked}\n`);
+  await writeFile(join(env.config, 'machine.env'), `SF_GITHUB_TOKEN ${leaked}\n`);
   const badEnv = await guard('app');
-  assert.deepEqual([badEnv.code, badEnv.stdout, badEnv.stderr], [1, '', 'sf: auth.env could not be read for the secret check.\n']);
+  assert.deepEqual([badEnv.code, badEnv.stdout, badEnv.stderr], [1, '', 'sf: machine.env could not be read for the secret check.\n']);
   // The file that failed is named, whichever of them it is; one that says where the files are, in the words
   // that say what to do.
   await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN ${leaked}\n`);
@@ -1170,7 +1170,7 @@ test('sf guard: unpushed commits, --branch, --mr, --worktree, --history and a ra
   const moved = await guard('app');
   assert.deepEqual([moved.code, moved.stdout, moved.stderr], [1, '', 'sf: secrets.env: HOME says where the settings files are. Set it in the environment, not in a file.\n']);
   await rm(join(env.config, 'secrets.env'));
-  await rm(join(env.config, 'auth.env'));
+  await rm(join(env.config, 'machine.env'));
 
   const unknown = await guard('nope');
   assert.deepEqual([unknown.code, unknown.stderr], [1, 'sf: Workspace "nope" is not registered.\n']);

@@ -1,6 +1,6 @@
 # Configuration
 
-This page lists every setting you can change: the environment file, the workspace registry, the
+This page lists every setting you can change: the settings files, the workspace registry, the
 norms, the rules files, the queue and the Task file's front matter, each with its meaning, default, allowed
 values and an example, as the code of this version reads them.
 
@@ -8,7 +8,7 @@ values and an example, as the code of this version reads them.
 
 | What | Where | Read |
 | --- | --- | --- |
-| Environment settings (`SF_*`, tokens) | the environment, or `secrets.env`, `machine.env` and `auth.env` in `~/.config/software-factory` ([The settings files](#the-settings-files-secretsenv-machineenv)) | by every `sf` command at its start |
+| Environment settings (`SF_*`, tokens) | the environment, or `secrets.env` and `machine.env` in `~/.config/software-factory` ([The settings files](#the-settings-files-secretsenv-machineenv)) | at the start of commands that load settings |
 | The MCP token | `~/.local/state/software-factory/mcp-token` | by `sf serve` on every MCP request; printed with `sf mcp-url` |
 | Workspaces | `~/.config/software-factory/workspaces.json` | at every use (an edit applies at once) |
 | The norms (slice size, lead-time targets, decision documents) | `~/.config/software-factory/norms.json` | at every use; shown with `sf norms` ([Norms](#norms-normsjson)) |
@@ -32,20 +32,28 @@ than your own private one, may write without the sticky bit (`chmod go-w` or `ch
 
 ## The settings files (secrets.env, machine.env)
 
-Every `sf` command first reads its settings from three files in the config directory, each of which may
-be missing. The factory writes none of them.
+An `sf` command that needs settings first reads them from two files in the config directory, each of
+which may be missing. The factory writes neither of them.
 
 | File | What goes there |
 | --- | --- |
 | `secrets.env` | Tokens, passwords and keys, `SF_NTFY_URL`, and the addresses of [messages after a merge](planning.md#a-message-after-the-merge) (`SF_…_SECRET`). |
 | `machine.env` | The other settings of the factory on this machine. It holds no secret, so you can show or copy it. |
-| `auth.env` | Either, read last ([The environment file](#the-environment-file-authenv)). |
 
-- **Order**: a name is looked for in the environment, then in `secrets.env`, `machine.env` and
-  `auth.env`. The first place that has it counts, even when its value there is empty.
+- **Order**: a name is looked for in the environment, then in `secrets.env` and in `machine.env`. The
+  first place that has it counts, even when its value there is empty.
   The address of a message after a merge counts from the files alone, not from the environment.
+- **Syntax**: one `KEY=VALUE` per line; blank lines and lines starting with `#` are skipped; an
+  optional `export ` in front; spaces around `=` are allowed; one pair of matching `"…"` or `'…'`
+  quotes around the value is removed. There are no escapes and no comments after a value
+  (`A=b # c` is the value `b # c`). Within one file the last line of a name counts.
 - **Another file**: when `SF_ENV_FILE` is set, only the file it names is read; when it is empty, none is.
   `sf info` shows the files and whether each is there.
+- **An old `auth.env`** is no longer read. While it is in the settings folder and `SF_ENV_FILE` is not set,
+  every command that reads the settings stops and says so. Close the open sessions of your planning copies
+  first: a copy made before the two files has no rules for them yet. Move the secrets, `SF_NTFY_URL` and
+  the addresses of messages to `secrets.env` and the other settings to `machine.env`, delete the old file,
+  run `sf planner setup <workspace>` for each copy, and open its sessions again.
 - **What stands in no file**: `SF_ENV_FILE`, `SF_CONFIG_DIR`, `XDG_CONFIG_HOME` and `HOME` say where the
   files are. Set them in the environment. A line with one of them, in any of the files, stops the command
   with `<file>: <NAME> says where the settings files are. Set it in the environment, not in a file.`
@@ -55,25 +63,9 @@ be missing. The factory writes none of them.
 - **A file that fails**: one that cannot be read, or has a line that is not `KEY=VALUE`, stops the
   command. The message names the file, never the text of the line. The hooks of a planning copy print it
   and let the session go on.
-- **An address that does not count**: a warning that asks for an address in `auth.env` can mean that an
-  earlier file has the name with a value that cannot be used (empty, or no `https` address). Correct it
-  in that file.
-
-Keep the secrets private: `chmod 600 ~/.config/software-factory/secrets.env`. The agents can read none of
-the three files. A planning copy gets the rules for this when it is set up, so before you write the two
-new files, run `sf planner setup <workspace>` once more for every planning copy, then end its open
-sessions and open them again.
-
-## The environment file (auth.env)
-
-`auth.env` holds settings and secrets together (its name is historical) and is read last: a name in
-`secrets.env` or `machine.env` hides the same name here, even with an empty value. What follows holds for
-every settings file.
-
-- **Syntax**: one `KEY=VALUE` per line; blank lines and lines starting with `#` are skipped; an
-  optional `export ` in front; spaces around `=` are allowed; one pair of matching `"…"` or `'…'`
-  quotes around the value is removed. There are no escapes and no comments after a value
-  (`A=b # c` is the value `b # c`). Within one file the last line of a name counts.
+- **An address that does not count**: a warning that there is no `https` address under a name can mean that
+  the first file with the name has a value that cannot be used (empty, or no `https` address). Correct it
+  there.
 - **When it applies**: `sf serve` reads its settings once at start, and each job's runner keeps the
   settings it started with. Change a value, then restart `sf serve` (see
   [Operations: updating](operations.md#updating-the-factory)). `sf check-task`, `sf rules`,
@@ -89,19 +81,25 @@ every settings file.
 - **Numbers**: a "positive integer" is digits only (`5`, not `+5` or `5.0`), at least 1 and at most
   100000 unless the row says otherwise.
 
-An example file:
+Keep the secrets private: `chmod 600 ~/.config/software-factory/secrets.env`. The agents can read neither
+file. A planning copy gets the rules for this from `sf planner setup <workspace>`.
+
+An example of each file:
 
 ```sh
-# ~/.config/software-factory/auth.env
+# ~/.config/software-factory/machine.env
 SF_MAX_TURNS=300
 SF_REVIEW_MODEL=sonnet
 SF_GATE_MAX_ROUNDS=3
+```
+
+```sh
+# ~/.config/software-factory/secrets.env
 SF_NTFY_URL=https://ntfy.sh/my-long-unguessable-topic
 SF_GITHUB_TOKEN=<your fine-grained token>
 ```
 
-Keep it private: `chmod 600 ~/.config/software-factory/auth.env`. `sf info` prints the settings in
-effect and says only whether each token is set.
+`sf info` prints the settings in effect and says only whether each token is set.
 
 ### Limits
 
@@ -116,8 +114,8 @@ effect and says only whether each token is set.
 | `SF_QUICK_FIX_MAX_FILES` | `2` | positive integer | The files a quick fix may change since the hand-over and still skip the review round; over it, the full loop. On the workflow engine `limits.quick_fix_max_files` (`1` to `100000`) in a settings file comes before this variable; a job keeps the number it started with. |
 | `SF_TEST_TIMEOUT_MS` | `1800000` (30 min) | 1 to 14400000 (4 h) | How long one run of a workspace's `test_command` may take, counted from the moment the run gets the test lane (the wait for it does not count); then it is killed, and the run counts as a failure (a Tests Fix that says it timed out). A run [on GitHub's machines](tests-on-github.md) counts from the moment it appears there, its wait for a machine included; past the limit it counts as no result, and the tests run on this machine. |
 | `SF_TEST_LANE` | `on` | `on` or `off` | `on`: one test suite at a time on this machine, and one at a time [on GitHub's machines](tests-on-github.md), each in a lane of its own. MR preparation's runs of `test_command` and the merge checks before `sf mr merge` take turns on this machine, and a waiting merge check goes first. The runs that go to GitHub take turns there, those of all workspaces together. In a workspace with `auto_land` and `test_merged`, a job also waits for another job that is about to land: at most ten minutes after that job passed its tests while its landing has not begun, and at most an hour after that job became ready while its automatic landing is under way. The waiting job then tests on the new target branch. A job that waits says so in its Stream (`tests: waits for the test lane, held by <holder>`, or `tests: waits for <holder>, which tests on GitHub first`). Your own scripts join the lane of this machine with `flock ~/.local/state/software-factory/test-lane.lock <command>`. `off`: every run starts at once, here and on GitHub. Without a usable `flock` (util-linux 2.38 or later) the runs go on without a lane and say so in the Stream. The e2e command keeps its own lock. |
-| `SF_TEST_HEAP_MB` | `4096` | 1 to 100000 (MB), `off`, empty | The old-space heap of Node in each run of a workspace's `test_command` and `e2e_command`: the factory appends `--max-old-space-size=<MB>` to the run's `NODE_OPTIONS`, after any options the factory itself gives the run, so this cap wins. `off` adds nothing. Neither this setting nor the `NODE_OPTIONS` of your shell or `auth.env` reaches the run. A failed run whose output, stdout or stderr, has a line that begins `FATAL ERROR:` and names `JavaScript heap out of memory` says `Node heap limit reached` in its Tests or E2E Fix and on the job's page. An invalid value makes each run unavailable with its message. Read at each run from the environment of the process that runs it: restart `sf serve` after a change; a running job keeps the value its runner started with. |
-| `SF_SERVICE_MEMORY_MAX` | `75%` | `off`; a whole percentage from `1%` to `100%`; or a positive number of bytes with an optional uppercase suffix `K`, `M`, `G` or `T` (powers of 1024), at most 9007199254740991 bytes; empty | `MemoryMax=` of the systemd service's control group (`sf serve`, the job runners and everything they run), written as given into the service's `memory.conf` drop-in next to `OOMPolicy=continue`, so systemd does not stop the whole service when the kernel kills one of its processes for memory; it sets no swap limit, and the kernel may still pick `sf serve` itself ([Operations](operations.md#the-memory-drop-in)). `off` writes no `MemoryMax=` line. Read by `sf service install` and by a normal `sf update`, not by `sf serve`; a value in your shell wins over `auth.env`. An invalid value (`0%`, `101%`, `48g`, `8192T`) stops `sf service install` before it writes anything, and `sf update` before it looks at the install, pauses a job or writes its marker; `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it. A change takes effect at the next `sf service install`, or at the next `sf update` that restarts or starts the service. |
+| `SF_TEST_HEAP_MB` | `4096` | 1 to 100000 (MB), `off`, empty | The old-space heap of Node in each run of a workspace's `test_command` and `e2e_command`: the factory appends `--max-old-space-size=<MB>` to the run's `NODE_OPTIONS`, after any options the factory itself gives the run, so this cap wins. `off` adds nothing. Neither this setting nor the `NODE_OPTIONS` of your shell or the settings files reaches the run. A failed run whose output, stdout or stderr, has a line that begins `FATAL ERROR:` and names `JavaScript heap out of memory` says `Node heap limit reached` in its Tests or E2E Fix and on the job's page. An invalid value makes each run unavailable with its message. Read at each run from the environment of the process that runs it: restart `sf serve` after a change; a running job keeps the value its runner started with. |
+| `SF_SERVICE_MEMORY_MAX` | `75%` | `off`; a whole percentage from `1%` to `100%`; or a positive number of bytes with an optional uppercase suffix `K`, `M`, `G` or `T` (powers of 1024), at most 9007199254740991 bytes; empty | `MemoryMax=` of the systemd service's control group (`sf serve`, the job runners and everything they run), written as given into the service's `memory.conf` drop-in next to `OOMPolicy=continue`, so systemd does not stop the whole service when the kernel kills one of its processes for memory; it sets no swap limit, and the kernel may still pick `sf serve` itself ([Operations](operations.md#the-memory-drop-in)). `off` writes no `MemoryMax=` line. Read by `sf service install` and by a normal `sf update`, not by `sf serve`; a value in your shell wins over the settings files. An invalid value (`0%`, `101%`, `48g`, `8192T`) stops `sf service install` before it writes anything, and `sf update` before it looks at the install, pauses a job or writes its marker; `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it. A change takes effect at the next `sf service install`, or at the next `sf update` that restarts or starts the service. |
 | `SF_PROCESS_MEMORY_MAX` | `15G` | `off`; or a number of bytes from `1G` up, with an optional uppercase suffix `K`, `M`, `G` or `T` (powers of 1024), at most 9007199254740991 bytes; empty | The memory that `sf serve`, and each process started under it (runners, agents, their commands, tests), may ask for. The limit is for each single process, not for a job: several processes of one job may each ask for that much. It counts the private memory a process asks for, not what it uses, so leave room: a Claude Code process alone asks for 5 to 6.5 GB. Below `15G`, Node takes the limit for the memory of the machine, and a Node program started without `--max-old-space-size` gets a heap of about 2.2 instead of 4.3 GB. A process that reaches the limit fails alone, and no crash dump is left. A Node process usually ends with exit 134 and `FATAL ERROR: ... JavaScript heap out of memory`: a test or e2e run then says `Node heap limit reached` in its Fix and on the job's page, and the job goes on with its next iteration; an agent sees its own command fail with that text. Node sometimes ends with other words, and other programs have their own: then it is an ordinary failed run, whose Fix shows its exit code and its last lines. `off` sets no limit and leaves crash dumps as they are. An invalid value (`15`, `50%`, `15GB`) stops the start of `sf serve` and `sf up`. Without `prlimit` (util-linux), `sf serve` prints one warning and goes on without the limit. Read by `sf serve` at its start: a change holds from the next start, for the runners started after it. |
 | `SF_E2E_TIMEOUT_MS` | `1800000` (30 min) | 1 to 14400000 (4 h) | How long one run of a workspace's `e2e_command` may take, counted from the moment it gets the e2e lock (the wait for another run does not count); then it is killed, and the run counts as a failure (an E2E Fix that says it timed out). For example `SF_E2E_TIMEOUT_MS=3600000` for a suite that needs an hour. |
 | `SF_CHECK_AFTER_START_MIN` | `15` | positive integer | `check_after_minutes` the job status reports during the first iteration (a hint for a polling client; the dashboard does not need it). |
@@ -203,10 +201,10 @@ runs; `npm test` of the factory's own package still caps its test files at 4096 
 | `SF_WORKTREE_ROOT` | `<state dir>/worktrees` | absolute path | Where each job's worktree is created: `<root>/<workspace>/<ticket>`. |
 | `SF_PLANNING_DIR` | `~/planning` | absolute path | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; a workspace named `prototypes` gets no planning copy. Under your home directory the factory's job sandboxes cannot read it. `sf serve` reads it too, for the prototypes it serves: set it in `machine.env`, since the service copies none from your shell. |
 | `SF_PLANNER_TRUST` | `ask` | `ask`, `auto`, empty | Who accepts Claude Code's trust dialog for a planning copy. `ask`: you do, once per copy, with `sf planner trust <workspace>`; `sf planner start` refuses a copy Claude Code does not trust yet. `auto` is your consent, given once: `sf planner setup`, and `sf planner start` for a copy not trusted yet, open Claude Code in the factory's own planning copy in a terminal of their own and accept the dialog as you would, so Claude Code saves the answer itself; only for the folder `sf planner setup` made, and only while it holds none of the repository's Claude Code configuration. Read by those two commands; anything else stops them (`invalid_config`). |
-| `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | path | The folder of `workspaces.json`, `secrets.env`, `machine.env`, `auth.env` and `rules/`. Set it in the environment only: a line in a settings file is refused. |
+| `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | path | The folder of `workspaces.json`, `secrets.env`, `machine.env` and `rules/`. Set it in the environment only: a line in a settings file is refused. |
 | `SF_COORDINATOR_WORKSPACE` | `software-factory` | a workspace name | The workspace whose checkout holds your coordinating Claude Code session: the Coordinator column of Settings' Skills section and of `sf skills` shows its skills from `<checkout>/.claude/settings.local.json` ([The Skills section](#the-skills-section)). Not registered: no column (`no_coordinator_workspace`). |
-| `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | `chat`, `user`, empty | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job leaves the command and this sender in the job's log, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `auth.env`, which every `sf` command reads. |
-| `SF_ENV_FILE` | unset: `secrets.env`, `machine.env` and `auth.env` in `<config dir>` | path, or empty for none | The one file to read in the place of [the three](#the-settings-files-secretsenv-machineenv). Set it in the environment only: a line in a settings file is refused. |
+| `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | `chat`, `user`, empty | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job leaves the command and this sender in the job's log, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `secrets.env` or `machine.env`, which every `sf` command reads. |
+| `SF_ENV_FILE` | unset: `secrets.env` and `machine.env` in `<config dir>` | path, or empty for none | The one file to read in the place of [the two settings files](#the-settings-files-secretsenv-machineenv). Set it in the environment only: a line in a settings file is refused. |
 | `SF_HANDBOOK` | `factory/HANDBOOK.md` | path | The Handbook served to the Context owner. |
 | `SF_TUNNEL_SCRIPT` | `scripts/sf-tunnel.sh` of the clone | path | The tunnel script `sf up` starts. |
 | `SF_TUNNEL_HEALTH` | `127.0.0.1:8790` | `host:port` | Where `sf info` asks the tunnel client whether it is ready (`/readyz`). |
@@ -216,7 +214,7 @@ runs; `npm test` of the factory's own package still caps its test files at 4096 
 The tunnel wrapper `scripts/sf-tunnel.sh` reads three settings of its own (and `XDG_CONFIG_HOME`
 for their defaults). It is a shell script, not an `sf` command: it reads them from its environment
 only. The steps that need the MCP token it leaves to the `sf` CLI (`sf mcp-url`), which reads
-`secrets.env`, `machine.env` and `auth.env` itself, so `SF_PORT` and `SF_STATE_DIR` set only there
+`secrets.env` and `machine.env` itself, so `SF_PORT` and `SF_STATE_DIR` set only there
 count. Started by `npm start` (`sf up`) it inherits the environment of `sf`, which includes the values
 from these files; started by `npm run tunnel` or by hand it reads none of them, so export its own
 settings in that shell. Give `init`, `set-key`, `check` and `run` the same values: `check` (and
@@ -324,7 +322,7 @@ at fake hosts or open test-only paths. The test suites set them themselves.
 ### For running the tests
 
 Read by `factory/scripts/run-tests.mjs` (`npm test`, `npm run test:browser`), not by the factory. Set
-them in the shell that runs the tests, not in `auth.env`. `npm test` runs it with
+them in the shell that runs the tests, not in the settings files. `npm test` runs it with
 `NODE_OPTIONS="--max-old-space-size=4096 $NODE_OPTIONS"`, and each test file's process inherits that,
 so the unit tests' Node heap is capped at 4096 MB; a `--max-old-space-size` in your own
 `NODE_OPTIONS` comes later and wins (`NODE_OPTIONS=--max-old-space-size=8192 npm test`).
@@ -600,8 +598,8 @@ The reference: [Rule checks](../../factory/README.md#rule-checks).
 The guard keeps the names of your other workspaces, your employer, your colleagues and your
 secrets out of what the factory publishes. It has two parts:
 
-- **Secrets, in every workspace.** The values of the secret settings of `secrets.env`, `machine.env`
-  and `auth.env`, also of one that an earlier file hides (every key ending
+- **Secrets, in every workspace.** The values of the secret settings of `secrets.env` and
+  `machine.env`, also of one that an earlier file hides (every key ending
   in `TOKEN`, `SECRET`, `PASSWORD` or `API_KEY`, and `SF_NTFY_URL`), the dashboard and MCP tokens,
   and well-known key formats (private key blocks, GitHub, GitLab, OpenAI, Slack and AWS keys). You
   set nothing for this.

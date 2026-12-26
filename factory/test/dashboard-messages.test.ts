@@ -54,7 +54,7 @@ test('a run\'s message at each of the sender\'s own tries: when the next one is 
   const { env, jobs, put } = await store('views-tries');
   process.env.SF_CONFIG_DIR = env.config;
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), 'SF_TEAM_SECRET=https://chat.invalid/services/T0/B0\n', { mode: 0o600 });
+  await writeFile(join(env.config, 'secrets.env'), 'SF_TEAM_SECRET=https://chat.invalid/services/T0/B0\n', { mode: 0o600 });
   const dirs = [await put(`T-1.${stamp(1)}`, jobOf('T-1', RUN), recordOf(RUN, entry())), await put(`T-2.${stamp(1)}`, jobOf('T-2', RUN), recordOf(RUN, entry({ text: 'T-2 is merged' })))];
   for (const dir of dirs) {
     await writeFile(join(dir, 'events.jsonl'), `${JSON.stringify({ ts: RUN, iteration: 1, type: 'merge_request', action: 'merged', host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', mr_state: 'merged' })}\n`);
@@ -104,10 +104,10 @@ test('a run\'s messages: each status after one and after three tries, in the rec
     sent({ step: 'a', text: 'Done <b>\nnow' }), tried(3, { step: 'b', status: 'sent' }),
     tried(1, { step: 'c', reason: 'No answer within ten seconds.' }), tried(3, { step: 'd', reason: null }),
     tried(1, { step: 'e', status: 'failed', reason: 'The address answered 404.' }), tried(3, { step: 'f', status: 'failed', reason: 'It may have been sent.' }),
-    tried(3, { step: 'g', to: 'SF_OTHER_SECRET', status: 'failed', reason: 'SF_OTHER_SECRET has no https address in auth.env.' }),
+    tried(3, { step: 'g', to: 'SF_OTHER_SECRET', status: 'failed', reason: 'SF_OTHER_SECRET has no https address in secrets.env or machine.env.' }),
     // An answer that repeats the names, its own twice and another message's; one of the names is a part of the other.
     tried(3, { step: 'h', to: 'SF_OTHER_SECRET_SECRET', status: 'failed', reason: 'The address answered 400: SF_OTHER_SECRET_SECRET, not "SF_OTHER_SECRET_SECRET" or SF_TEAM_SECRET' }),
-    tried(3, { step: 'i', status: 'failed', reason: 'The address answered 400: SF_TEAM_SECRET has no https address in auth.env.' }),
+    tried(3, { step: 'i', status: 'failed', reason: 'The address answered 400: SF_TEAM_SECRET has no https address in secrets.env or machine.env.' }),
   ));
   const views = await readMessageViews(dir, RUN);
   const at = { attempted_at: TRIED };
@@ -117,9 +117,9 @@ test('a run\'s messages: each status after one and after three tries, in the rec
     // The third try was cut off: none comes after it.
     view({ step: 'd', attempts: 3, ...at }),
     view({ step: 'e', status: 'failed', attempts: 1, ...at, reason: 'The address answered 404.' }), view({ step: 'f', status: 'failed', attempts: 3, ...at, reason: 'It may have been sent.' }),
-    view({ step: 'g', status: 'failed', attempts: 3, ...at, reason: 'No https address is set in auth.env.' }),
+    view({ step: 'g', status: 'failed', attempts: 3, ...at, reason: 'No https address is set in secrets.env or machine.env.' }),
     view({ step: 'h', status: 'failed', attempts: 3, ...at, reason: 'The address answered 400: [redacted], not "[redacted]" or [redacted]' }),
-    view({ step: 'i', status: 'failed', attempts: 3, ...at, reason: 'The address answered 400: [redacted] has no https address in auth.env.' }),
+    view({ step: 'i', status: 'failed', attempts: 3, ...at, reason: 'The address answered 400: [redacted] has no https address in secrets.env or machine.env.' }),
   ]);
   assert.doesNotMatch(JSON.stringify(views), /SF_\w+_SECRET|"to"/);
 });
@@ -188,14 +188,14 @@ test('the last results: three of five for each message, the run created last fir
   const { jobs, put } = await store('history-order');
   // Archived in another order than they were created.
   for (const [ticket, created, hour] of [['T-3', 3, 1], ['T-1', 1, 2], ['T-5', 5, 3], ['T-2', 2, 4], ['T-4', 4, 5]] as const) {
-    await put(`${ticket}.${stamp(hour)}`, jobOf(ticket, day(created)), recordOf(day(created), sent(), sent({ step: 'tell_ops', status: created > 3 ? 'sent' : 'failed', reason: created > 3 ? null : 'SF_TEAM_SECRET has no https address in auth.env.' })));
+    await put(`${ticket}.${stamp(hour)}`, jobOf(ticket, day(created)), recordOf(day(created), sent(), sent({ step: 'tell_ops', status: created > 3 ? 'sent' : 'failed', reason: created > 3 ? null : 'SF_TEAM_SECRET has no https address in secrets.env or machine.env.' })));
   }
   // Newer, but not tried yet, not asked for, live, or of another workspace.
   await put(`T-6.${stamp(6)}`, jobOf('T-6', day(6)), recordOf(day(6), entry(), sent({ step: 'tell_all' })));
   await put('T-7', jobOf('T-7', day(7)), recordOf(day(7), sent()));
   await put(`T-8.${stamp(8)}`, jobOf('T-8', day(8), { workspace: 'web' }), recordOf(day(8), tried(2, { reason: 'No answer within ten seconds.' })), 'web');
   assert.deepEqual(await lastMessagesOf(jobs, 'app', ['tell_ops', 'tell_team', 'tell_boss']), {
-    tell_ops: [item('T-5', day(5), { step: 'tell_ops' }), item('T-4', day(4), { step: 'tell_ops' }), item('T-3', day(3), { step: 'tell_ops', status: 'failed', reason: 'No https address is set in auth.env.' })],
+    tell_ops: [item('T-5', day(5), { step: 'tell_ops' }), item('T-4', day(4), { step: 'tell_ops' }), item('T-3', day(3), { step: 'tell_ops', status: 'failed', reason: 'No https address is set in secrets.env or machine.env.' })],
     tell_team: [item('T-5', day(5)), item('T-4', day(4)), item('T-3', day(3))], tell_boss: [],
   });
   assert.deepEqual(await lastMessagesOf(jobs, 'web', ['tell_team']), { tell_team: [item('T-8', day(8), { status: 'pending', attempts: 2, next_at: '2026-11-04T12:15:00.000Z', reason: 'No answer within ten seconds.' })] });

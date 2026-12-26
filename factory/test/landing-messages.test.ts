@@ -48,7 +48,7 @@ async function settings(config: string, workflow?: string, env?: string): Promis
   process.env.SF_CONFIG_DIR = config;
   delete process.env.SF_ENV_FILE;
   await mkdir(join(config, 'workflows'), { recursive: true });
-  for (const [path, text] of [['workflows/app.yaml', workflow], ['auth.env', env]] as const) {
+  for (const [path, text] of [['workflows/app.yaml', workflow], ['secrets.env', env]] as const) {
     await rm(join(config, path), { force: true });
     if (text !== undefined) {
       await writeFile(join(config, path), text, { mode: 0o600 });
@@ -406,15 +406,15 @@ test('the address: read from the environment file each time, https alone; a miss
       await settings(env.config, undefined, text);
       assert.equal(await address(), expected, text);
     }
-    // The first of the three files that has the name counts, whatever its value; one before it that is
-    // broken gives none, one after it is not read.
+    // The first of the two files that has the name counts, whatever its value; a broken one before it
+    // gives none, and one after it is not read. An auth.env in the folder is never asked.
     const [secrets, machine] = [join(env.config, 'secrets.env'), join(env.config, 'machine.env')];
     const line = (place: string): string => `SF_TEAM_SECRET=https://chat.invalid/${place}\n`;
-    await settings(env.config, undefined, line('auth'));
+    await writeFile(join(env.config, 'auth.env'), line('auth'));
     for (const [secretsText, machineText, expected] of [
-      [line('secrets'), undefined, 'https://chat.invalid/secrets'], [undefined, line('machine'), 'https://chat.invalid/machine'], ['SF_OTHER_SECRET=x\n', 'SF_MODEL=m\n', 'https://chat.invalid/auth'],
-      [line('secrets'), 'not a line\n', 'https://chat.invalid/secrets'], [undefined, 'not a line\n', undefined],
-      ['SF_TEAM_SECRET=\n', undefined, undefined], ['SF_TEAM_SECRET=http://chat.invalid/secrets\n', line('machine'), undefined],
+      [line('secrets'), line('machine'), 'https://chat.invalid/secrets'], [undefined, line('machine'), 'https://chat.invalid/machine'], ['SF_OTHER_SECRET=x\n', 'SF_MODEL=m\n', undefined],
+      [line('secrets'), 'not a line\n', 'https://chat.invalid/secrets'], ['not a line\n', line('machine'), undefined], [undefined, 'not a line\n', undefined],
+      ['SF_TEAM_SECRET=\n', line('machine'), undefined], ['SF_TEAM_SECRET=http://chat.invalid/secrets\n', line('machine'), undefined],
     ] as const) {
       for (const [path, text] of [[secrets, secretsText], [machine, machineText]] as const) {
         await rm(path, { force: true });
@@ -426,11 +426,10 @@ test('the address: read from the environment file each time, https alone; a miss
     }
     // Something there that is no regular file is no missing one.
     await rm(secrets);
-    await rm(machine);
-    await mkdir(machine);
+    await mkdir(secrets);
     assert.equal(await address(), undefined);
-    await rm(machine, { recursive: true });
-    assert.equal(await address(), 'https://chat.invalid/auth');
+    await rm(secrets, { recursive: true });
+    assert.equal(await address(), 'https://chat.invalid/machine');
     process.env.SF_ENV_FILE = join(env.config, 'auth.env');
     await writeFile(process.env.SF_ENV_FILE, 'SF_TEAM_SECRET=https://chat.invalid/c\n');
     assert.equal(await address(), 'https://chat.invalid/c');
@@ -578,7 +577,7 @@ test('sent: a record that names a step twice is broken: it stays as it is, and n
   assert.deepEqual(await Promise.all(files.map((path) => readFile(path, 'utf8'))), Object.values(records).slice(0, 2).map((record) => JSON.stringify(record)));
 });
 
-test('sent: the messages of a run one after another in the file\'s order, a failed one not holding the next, each with its own tries; a new line in auth.env counts at the next try', async () => {
+test('sent: the messages of a run one after another in the file\'s order, a failed one not holding the next, each with its own tries; a new line in secrets.env counts at the next try', async () => {
   const w = await archive('messages-order', { [NAME]: recordOf(entry({ step: 'one', text: '1' }), entry({ step: 'two', to: 'SF_BOSS_SECRET', text: '2' }), entry({ step: 'three', text: '3' })) });
   let open = 0;
   const r = rig(w.root, async (_index, text) => {
@@ -591,8 +590,8 @@ test('sent: the messages of a run one after another in the file\'s order, a fail
   const lines = await output(async () => {
     await r.sender.look();
     assert.deepEqual(r.texts(), ['1', '3']);
-    assert.deepEqual((await w.read()).messages.map(({ status, reason }) => [status, reason]), [['pending', 'The address answered 500.'], ['pending', 'SF_BOSS_SECRET has no https address in auth.env.'], ['sent', null]]);
-    await writeFile(join(w.config, 'auth.env'), 'SF_TEAM_SECRET=https://chat.invalid/team\nSF_BOSS_SECRET=https://chat.invalid/boss\n');
+    assert.deepEqual((await w.read()).messages.map(({ status, reason }) => [status, reason]), [['pending', 'The address answered 500.'], ['pending', 'SF_BOSS_SECRET has no https address in secrets.env or machine.env.'], ['sent', null]]);
+    await writeFile(join(w.config, 'secrets.env'), 'SF_TEAM_SECRET=https://chat.invalid/team\nSF_BOSS_SECRET=https://chat.invalid/boss\n');
     r.clock.now += 5 * MINUTE;
     await r.sender.look();
   });
@@ -773,7 +772,7 @@ const body = (text: string, end: 'close' | 'error' | 'never' = 'close'): Readabl
 });
 
 // Addresses with a secret in the path, in the query, in the user and the password, and a value that is no
-// address: [name, value in auth.env, the parts of eight or more characters as they stand and decoded].
+// address: [name, value in secrets.env, the parts of eight or more characters as they stand and decoded].
 const ADDRESSES: Array<[string, string, string[]]> = [
   ['path', 'https://chat.invalid/services/T0/B%2B00SECRET1/xoxb%20PathSecret2', ['services', 'B%2B00SECRET1', 'B+00SECRET1', 'xoxb%20PathSecret2', 'xoxb PathSecret2']],
   ['query', 'https://chat.invalid/hook?tokenname=Query%2FSecret3&k=v&Name%2BSecret4=1&w=My+secret+6', ['My+secret+6', 'My secret 6', 'tokenname', 'Query%2FSecret3', 'Query/Secret3', 'Name%2BSecret4', 'Name+Secret4']],
@@ -814,7 +813,7 @@ test('told: for an address with a secret in every part and for every kind of fai
       const w = await archive(`messages-told-${name}-${index}`, { [NAME]: recordOf(entry({ attempts: 2, attempted_at: '2026-11-04T11:00:00.000Z' })) }, `SF_TEAM_SECRET=${address}\n`);
       const r = rig(w.root, answer);
       const lines = await output(() => r.sender.look());
-      const expected = name === 'none' ? 'SF_TEAM_SECRET has no https address in auth.env.' : reason;
+      const expected = name === 'none' ? 'SF_TEAM_SECRET has no https address in secrets.env or machine.env.' : reason;
       const where = `${name} ${reason}`;
       assert.equal((await w.read()).messages[0]!.reason, expected, where);
       assert.deepEqual([lines, r.notes.map(({ body: text }) => text)], [[`app/${NAME}: the message tell_team was not sent, try 3 of 3: ${expected}`], [`tell_team: ${expected}\napp`]], where);

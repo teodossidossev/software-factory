@@ -91,7 +91,7 @@ reviewing, each with a fresh context.
    running jobs.
 2. Register the workspace with hand-over off, so your checkout is not switched to every job's
    branch: `sf workspace add my-app --read ~/work/my-app --handoff off`, and set
-   `SF_GITHUB_TOKEN` (or `SF_GITLAB_TOKEN`) in `auth.env` so the factory can open and merge merge
+   `SF_GITHUB_TOKEN` (or `SF_GITLAB_TOKEN`) in `secrets.env` so the factory can open and merge merge
    requests.
 3. Discuss the plan with the coordinator. It writes each ticket's Task file directly into
    `~/work/my-app/.software-factory/` with the whole design: goal, decisions, behaviour, out of
@@ -112,7 +112,7 @@ reviewing, each with a fresh context.
    the second clone updated and `sf serve` restarted, then `sf smoke`.
 
 Give a coordinator only what it needs: it may run `sf` commands and read the job states, but your
-tokens and `auth.env` values are never printed, and the dashboard URL is shown as `/d/<token>/`.
+tokens and settings file values are never printed, and the dashboard URL is shown as `/d/<token>/`.
 
 ### Zen: what landed today
 
@@ -171,7 +171,7 @@ factory (`npm run setup`), and, if they plan with ChatGPT, their own tunnel and 
 | Per person | Where |
 | --- | --- |
 | the install and its version | their clone(s) |
-| settings, tokens, models, limits | their `~/.config/software-factory/auth.env` |
+| settings, tokens, models, limits | `secrets.env` and `machine.env` in their `~/.config/software-factory/` |
 | workspaces (paths of their checkouts) | their `workspaces.json` |
 | personal coding rules | their `rules/<workspace>.md`, `rules/global.md` |
 | jobs, queue, Task checks, history, dashboard token | their `~/.local/state/software-factory/` |

@@ -5690,7 +5690,7 @@ const TELLS = `${HEAD}insert_after:\n${TELL_BOSS}${TELL_TEAM}`;
 const afterJob = (page: Page): Array<[string, string | undefined]> => root(page).querySelectorAll('.wp-band').at(-1)!.querySelectorAll('li.wp-stage').map((row) => [row.dataset.wfrow!, row.querySelector('.wp-offtag')?.textContent]);
 const factoryMerges = (selection: Ok): boolean => selection.landing!.stages.find(({ id }) => id === 'merge')!.executors.some(({ kind }) => kind === 'builtin');
 
-test('after the job: the stages and the workspace\'s messages in the answer, with who merges, whether a check command is set and whether auth.env has an https address under each name now; the address itself stands in no answer and on no page', async (t) => {
+test('after the job: the stages and the workspace\'s messages in the answer, with who merges, whether a check command is set and whether the settings files have an https address under each name now; the address itself stands in no answer and on no page', async (t) => {
   const folder = await mkdtemp(join(tmpdir(), 'sf-shared-page-env-'));
   const saved = process.env.SF_ENV_FILE;
   t.after(async () => {
@@ -5701,8 +5701,8 @@ test('after the job: the stages and the workspace\'s messages in the answer, wit
     }
     await rm(folder, { recursive: true, force: true });
   });
-  process.env.SF_ENV_FILE = join(folder, 'auth.env');
-  const environment = (...lines: string[]): Promise<void> => writeFile(join(folder, 'auth.env'), lines.map((line) => `${line}\n`).join(''));
+  process.env.SF_ENV_FILE = join(folder, 'secrets.env');
+  const environment = (...lines: string[]): Promise<void> => writeFile(join(folder, 'secrets.env'), lines.map((line) => `${line}\n`).join(''));
   const team = 'SF_TEAM_SECRET=https://hooks.sentinel-host.example/services/T0SENTINEL/part-of-it';
   const whole = async ({ dashboard }: Site, workspace = 'app') => {
     const { body } = await fetchRaw(new URL(`api/workflows?workspace=${workspace}`, dashboard.url));
@@ -5736,9 +5736,9 @@ test('after the job: the stages and the workspace\'s messages in the answer, wit
     const form = await openForm(site, '#workflow/tell_boss');
     const { page } = form;
     assert.deepEqual(afterJob(page), [['merge_check', undefined], ['merge', undefined], ['tell_boss', 'no address'], ['tell_team', undefined], ['archive', undefined]]);
-    assert.ok(panel(page).includes('auth.env has no https address under SF_BOSS_SECRET.'), panel(page));
+    assert.ok(panel(page).includes('There is no https address under SF_BOSS_SECRET.'), panel(page));
     select(page, 'tell_team');
-    assert.ok(panel(page).includes('a line of auth.envThe address is set.Last messagesAPP-12 · sent '), panel(page));
+    assert.ok(panel(page).includes('a line of secrets.env or machine.envThe address is set.Last messagesAPP-12 · sent '), panel(page));
     // Its link leads to the run that the archived run's own read opens.
     const [link] = root(page).querySelectorAll('.wf-inspector a').filter((node) => node.textContent === 'APP-12');
     assert.equal(link!.href, `#archive/app/APP-12/${encodeURIComponent(run.created_at)}/mr`);
@@ -5751,7 +5751,7 @@ test('after the job: the stages and the workspace\'s messages in the answer, wit
     const draft = `${TELLS}${message('tell_ops', 'SF_OTHER_SECRET', 'Merged: {title}')}`;
     await writeChecked(form, draft);
     cursorTo(page, draft.split('\n').findIndex((line) => line.includes('SF_OTHER_SECRET')) + 1);
-    const details = 'the address in SF_OTHER_SECRET, a line of auth.envA message that does not get through';
+    const details = 'the address in SF_OTHER_SECRET, a line of secrets.env or machine.envA message that does not get through';
     assert.deepEqual([heading(page), panel(page).includes(details)], ['Tell ops', true], panel(page));
     named(page, 'steps')!.click();
     await form.settle();
@@ -5769,7 +5769,7 @@ test('after the job: the stages and the workspace\'s messages in the answer, wit
     // Read anew each time: the line gone, a file that is not there, and the same name twice.
     await environment(team);
     assert.deepEqual((await whole(site)).payload.addresses, { SF_BOSS_SECRET: false, SF_TEAM_SECRET: true });
-    await rm(join(folder, 'auth.env'));
+    await rm(join(folder, 'secrets.env'));
     assert.deepEqual((await whole(site)).payload.addresses, { SF_BOSS_SECRET: false, SF_TEAM_SECRET: false });
     await environment(team);
     await site.put(undefined, `${HEAD}insert_after:\n${TELL_TEAM}${message('tell_all', 'SF_TEAM_SECRET', 'Merged.')}`);
@@ -5818,8 +5818,8 @@ test('in a real browser: the address of a message brings its whole row into view
     }
     await rm(folder, { recursive: true, force: true });
   });
-  process.env.SF_ENV_FILE = join(folder, 'auth.env');
-  await writeFile(join(folder, 'auth.env'), 'SF_TEAM_SECRET=https://hooks.example/team\n');
+  process.env.SF_ENV_FILE = join(folder, 'secrets.env');
+  await writeFile(join(folder, 'secrets.env'), 'SF_TEAM_SECRET=https://hooks.example/team\n');
 
   await withSite(async (site) => {
     await site.put(undefined, TELLS);

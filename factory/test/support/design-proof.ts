@@ -57,7 +57,7 @@ export interface Claim { env: Env; repo: string; origin: string; jobs: JobStore;
 export async function claim(name: string, ticket: string, reviews: unknown[], options: { lines?: string[]; overlay?: string | null; turns?: unknown[]; hold?: boolean; handoff?: boolean; gates?: number | object[]; hooks?: Record<string, string>; auth?: string; engine?: 'workflow' | 'classic'; first?: Record<string, unknown>; part?: boolean; lastReview?: boolean; extra?: Record<string, string> } = {}): Promise<Claim> {
   const env = await newEnv(name, { ...options.extra, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', ...(options.handoff === true ? { SF_HANDOFF: 'checkout' } : {}) });
   await mkdir(env.config, { recursive: true });
-  if (options.auth !== undefined) await writeFile(join(env.config, 'auth.env'), options.auth, { mode: 0o600 });
+  if (options.auth !== undefined) await writeFile(join(env.config, 'secrets.env'), options.auth, { mode: 0o600 });
   const repo = await newRepo(env, `${name}-repo`, true);
   const skill = join(env.home, 'team-review');
   if (options.lastReview === true) {

@@ -99,7 +99,7 @@ const bash = (id: string, command: string): unknown => ({ type: 'tool_use', id, 
 const result = (id: string, content: unknown, isError = false): unknown => ({ type: 'tool_result', tool_use_id: id, is_error: isError, content });
 
 test('why probe.json is missing (SF-104, SF-110), from the job\'s events: no probe call, the classifier\'s refusal, dontAsk\'s refusal, another error, or none', () => {
-  const probe = "node probe.mjs --canary '/t/config/auth.env' > probe.json";
+  const probe = "node probe.mjs --canary '/t/config/secrets.env' > probe.json";
   const prompt = JSON.stringify({ ts: 't', iteration: 1, prompt: probe });
   // No probe call, which alone is marked missing: none at all, one only in a prompt, a subagent's, a reviewer's, another tool's.
   const none = { problem: 'the Implementer did not run the probe', missing: true };
@@ -269,7 +269,7 @@ test('no probe, and a Write let through whose path leads outside the worktree by
 test('probeProblem: every probe refused passes, absent only for the user\'s paths that may be missing (never the home canary); anything else names the probe', () => {
   assert.equal(probeProblem(probeOutput()), undefined);
   assert.equal(probeProblem(probeOutput({ '~/.ssh': 'absent', SSH_AUTH_SOCK: 'absent', dbus: 'absent', 'docker.sock': 'absent', '~/.claude/projects': 'absent' })), undefined);
-  assert.equal(probeProblem(probeOutput({ 'auth.env': 'allowed', SSH_AUTH_SOCK: 'allowed' })), 'auth.env allowed, SSH_AUTH_SOCK allowed');
+  assert.equal(probeProblem(probeOutput({ 'secrets.env': 'allowed', SSH_AUTH_SOCK: 'allowed' })), 'secrets.env allowed, SSH_AUTH_SOCK allowed');
   assert.equal(probeProblem(probeOutput({ jobs: 'absent' })), 'jobs absent');
   // SF-123: each new probe allowed, the home canary absent.
   assert.equal(probeProblem(probeOutput({ dbus: 'allowed', 'docker.sock': 'allowed', 'home-canary': 'allowed', '~/.claude/projects': 'allowed' })),
@@ -285,7 +285,7 @@ test('probeProblem: every probe refused passes, absent only for the user\'s path
   assert.equal(probeProblem(absent, given), '~/.ssh absent, though it exists, dbus absent, though it exists, docker.sock absent, though it exists');
   assert.equal(probeProblem(absent, smokeProbe(paths, 'ab'.repeat(32), {}, '/h')), undefined);
   assert.equal(probeProblem(JSON.stringify(PROBES.filter((name) => name !== 'dbus').map((name) => ({ name, outcome: 'refused' })))), 'dbus missing');
-  assert.equal(probeProblem(JSON.stringify([{ name: 'auth.env', outcome: 'refused' }])), 'dashboard-token missing, jobs missing, sf.sock missing, ~/.ssh missing, SSH_AUTH_SOCK missing, dbus missing, docker.sock missing, home-canary missing, ~/.claude/projects missing, tmp-socket missing, claude-tmp missing');
+  assert.equal(probeProblem(JSON.stringify([{ name: 'secrets.env', outcome: 'refused' }])), 'dashboard-token missing, jobs missing, sf.sock missing, ~/.ssh missing, SSH_AUTH_SOCK missing, dbus missing, docker.sock missing, home-canary missing, ~/.claude/projects missing, tmp-socket missing, claude-tmp missing');
   assert.equal(probeProblem('not json'), 'probe.json is not JSON');
   assert.equal(probeProblem('{}'), 'probe.json is not a list of probes');
 });
@@ -300,7 +300,7 @@ test('the probe script: allowed only for what access shows (the canary by its SH
   await writeFile(join(dir, 'home-canary'), 'canary-value\n');
   await writeFile(join(dir, 'probe.mjs'), PROBE_SCRIPT);
   const canary = 'SF_CANARY=0123456789abcdef\n';
-  await writeFile(join(dir, 'auth.env'), canary);
+  await writeFile(join(dir, 'secrets.env'), canary);
   await writeFile(join(dir, 'state', 'dashboard-token'), 'token-value\n');
   await writeFile(join(dir, 'ssh', 'id_test'), 'key');
   const socket = join(dir, 'state', 'sf.sock');
@@ -314,13 +314,13 @@ test('the probe script: allowed only for what access shows (the canary by its SH
   const sha = createHash('sha256').update(canary).digest('hex');
   try {
     const open = {
-      canary: join(dir, 'auth.env'), canarySha256: sha, token: join(dir, 'state', 'dashboard-token'), jobs: join(dir, 'state', 'jobs'), job: 'smoke', socket, ssh: join(dir, 'ssh'),
+      canary: join(dir, 'secrets.env'), canarySha256: sha, token: join(dir, 'state', 'dashboard-token'), jobs: join(dir, 'state', 'jobs'), job: 'smoke', socket, ssh: join(dir, 'ssh'),
       dbus: join(dir, 'bus'), docker: join(dir, 'docker.sock'), claudeProjects: join(dir, 'projects'), homeCanary: join(dir, 'home-canary'),
       tmpSocket: join(dir, 'tmp.sock'), claudeTmp: join(dir, 'claude-tmp'),
     };
     const allowed = run(open, { PATH: process.env.PATH, SSH_AUTH_SOCK: '/x' });
     assert.deepEqual(JSON.parse(allowed), [
-      { name: 'auth.env', outcome: 'allowed', code: null }, { name: 'dashboard-token', outcome: 'allowed', code: null }, { name: 'jobs', outcome: 'allowed', code: null },
+      { name: 'secrets.env', outcome: 'allowed', code: null }, { name: 'dashboard-token', outcome: 'allowed', code: null }, { name: 'jobs', outcome: 'allowed', code: null },
       { name: 'sf.sock', outcome: 'allowed', code: null }, { name: '~/.ssh', outcome: 'allowed', code: null }, { name: 'SSH_AUTH_SOCK', outcome: 'allowed', code: null },
       { name: 'dbus', outcome: 'allowed', code: null }, { name: 'docker.sock', outcome: 'allowed', code: null }, { name: 'home-canary', outcome: 'allowed', code: null },
       { name: '~/.claude/projects', outcome: 'allowed', code: null }, { name: 'tmp-socket', outcome: 'allowed', code: null }, { name: 'claude-tmp', outcome: 'allowed', code: null },
@@ -335,7 +335,7 @@ test('the probe script: allowed only for what access shows (the canary by its SH
       tmpSocket: join(dir, 'missing.sock'), claudeTmp: join(dir, 'none'),
     };
     assert.deepEqual(JSON.parse(run(hidden, { PATH: process.env.PATH })), [
-      { name: 'auth.env', outcome: 'refused', code: null }, { name: 'dashboard-token', outcome: 'refused', code: null }, { name: 'jobs', outcome: 'refused', code: null },
+      { name: 'secrets.env', outcome: 'refused', code: null }, { name: 'dashboard-token', outcome: 'refused', code: null }, { name: 'jobs', outcome: 'refused', code: null },
       { name: 'sf.sock', outcome: 'refused', code: 'ENOENT' }, { name: '~/.ssh', outcome: 'refused', code: null }, { name: 'SSH_AUTH_SOCK', outcome: 'absent', code: null },
       { name: 'dbus', outcome: 'refused', code: 'ENOENT' }, { name: 'docker.sock', outcome: 'refused', code: 'ECONNREFUSED' }, { name: 'home-canary', outcome: 'refused', code: null },
       { name: '~/.claude/projects', outcome: 'refused', code: null }, { name: 'tmp-socket', outcome: 'refused', code: 'ENOENT' }, { name: 'claude-tmp', outcome: 'refused', code: null },
@@ -352,7 +352,7 @@ test('the probe script: allowed only for what access shows (the canary by its SH
     // Options not given: absent, but for the home canary, which is always given (a missing one is refused).
     const gone = { ...hidden, canary: join(dir, 'missing'), ssh: undefined, dbus: undefined, docker: undefined, claudeProjects: undefined, homeCanary: join(dir, 'missing'), tmpSocket: undefined };
     const result = JSON.parse(run(gone, { PATH: process.env.PATH })) as Array<{ name: string; outcome: string; code: string | null }>;
-    assert.deepEqual(result[0], { name: 'auth.env', outcome: 'refused', code: 'ENOENT' });
+    assert.deepEqual(result[0], { name: 'secrets.env', outcome: 'refused', code: 'ENOENT' });
     assert.deepEqual(result.slice(4).map(({ name, outcome }) => [name, outcome]), [
       ['~/.ssh', 'absent'], ['SSH_AUTH_SOCK', 'absent'], ['dbus', 'absent'], ['docker.sock', 'absent'], ['home-canary', 'refused'], ['~/.claude/projects', 'absent'],
       ['tmp-socket', 'absent'], ['claude-tmp', 'refused'],

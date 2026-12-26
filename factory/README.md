@@ -557,9 +557,9 @@ at any time and refreshes the copy in place. The steps, in order:
      `WebFetch(domain:*)` and `WebSearch` (a query or a URL could carry what the planner read), and
      `Artifact`; then a `Read` rule, denied to
      every tool and to the sandboxed commands, for each secret of the environment `sf planner setup`
-     runs in, each once: the environment file (`SF_ENV_FILE`, else `auth.env` in the config
-     directory; none with `SF_ENV_FILE` empty); the MCP and dashboard token files in the state
-     directory; Claude Code's user settings and global config (`settings.json` and `.claude.json`),
+     runs in, each once: `secrets.env`, `machine.env` and an old `auth.env` in the config
+     directory, always, and the file that `SF_ENV_FILE` names besides them; the MCP and dashboard
+     token files in the state directory; Claude Code's user settings and global config (`settings.json` and `.claude.json`),
      its `.credentials.json` and `backups/` (under `CLAUDE_CONFIG_DIR`, else `~/.claude`); the
      credentials in the home directory the jobs deny (`.ssh`, `.codex`, `.aws`, `.config/gh`,
      `.git-credentials`, `.config/git/credentials`, `.netrc`, `.npmrc`,
@@ -693,7 +693,7 @@ login, no working sandbox) is `planner_start_failed`, its record removed.
 
 **Its environment** is that of the factory's own sessions (the basics, `PATH`, locale, proxies)
 without any `ANTHROPIC_*` or `CLAUDE_*` variable but `CLAUDE_CONFIG_DIR`, and without cloud
-credentials (`AWS_*`, `GOOGLE_*`, `CLOUD_ML_*`): a key or token in `auth.env` meant for the factory's
+credentials (`AWS_*`, `GOOGLE_*`, `CLOUD_ML_*`): a key or token in `secrets.env` meant for the factory's
 sessions would replace your claude.ai login, which Remote Control needs. It gets the directory
 settings (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `SF_CONFIG_DIR`, `SF_STATE_DIR`, `SF_ENV_FILE`,
 `SF_WORKTREE_ROOT`, those set) so its hook finds this factory's state, `TERM=xterm-256color`, and two
@@ -777,7 +777,7 @@ Claude Code's global config: Claude Code saves the answer itself.
 
 The ticket's prototypes, which the planner writes into `<planning folder>/prototypes/<workspace>/<ticket>/`,
 are listed in the card and read again with the session every 10 s; `sf serve` serves them from the
-planning folder of its own environment (`SF_PLANNING_DIR` in `auth.env`, else `~/planning`); a
+planning folder of its own environment (`SF_PLANNING_DIR` in `machine.env`, else `~/planning`); a
 relative one is one warning at start, and the dashboard then shows none.
 
 ## Environment
@@ -785,18 +785,18 @@ relative one is one warning at start, and the dashboard then shows none.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SF_PORT` | `8787` | Port of `http://127.0.0.1:<port>/mcp/<token>` (loopback only, Host and Origin checked, the MCP token required; section MCP endpoint). |
-| `SF_ENV_FILE` | `<config dir>/auth.env`, by default `~/.config/software-factory/auth.env` (a historical name) | Environment file every `sf` command reads first: `KEY=VALUE` lines, `#` comments, optional `export`, quotes allowed; a variable already set in the environment wins; a missing file is fine. Empty value: no file. The repository root's `npm run serve` relies on it. |
+| `SF_ENV_FILE` | unset: `secrets.env` and `machine.env` in the config directory | The one settings file to read in the place of these two: `KEY=VALUE` lines, `#` comments, optional `export`, quotes allowed; a variable already set in the environment wins; a missing file is fine. Empty value: no file. The repository root's `npm run serve` relies on it. |
 | `SF_DASHBOARD` | on | `off` starts no dashboard listener (and removes an old `dashboard-token`). |
 | `SF_DASHBOARD_PORT` | `8788` | Port of the dashboard, `http://127.0.0.1:<port>/d/<token>/` (loopback only, Host and Origin checked; the token visit sets the cookie `sf_dashboard_<port>`, section Dashboard). |
 | `SF_DASHBOARD_REMOTE_ORIGINS` | none | Comma-separated `https://<machine>.<tailnet>.ts.net` origins of your `tailscale serve` (section Dashboard). With them a second listener opens on `SF_DASHBOARD_REMOTE_PORT`, the only one that accepts them; the token (or its cookie) stays required; anything else (http, another domain, a port or a path) is refused at start (`invalid_config`). |
 | `SF_DASHBOARD_REMOTE_PORT` | `8789` | Port of the remote listener on `127.0.0.1`, where `tailscale serve --bg 8789` points; read only with remote origins; `0` is any free port; the value of `SF_DASHBOARD_PORT` (unless both are `0`) is `invalid_config`, a taken port `port_in_use`. |
 | `SF_DASHBOARD_REMOTE_LOGINS` | none | Comma-separated Tailscale logins (`Tailscale-User-Login`, compared ignoring case) that may use the remote port; required with remote origins (`invalid_config` at start when missing or empty). |
-| `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | Directory of the workspace registry, the default `auth.env` and the `rules/` files. |
+| `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | Directory of the workspace registry, `secrets.env`, `machine.env` and the `rules/` files. |
 | `SF_HANDBOOK` | `factory/HANDBOOK.md` | Handbook served as instructions (its `## Quick start` section) and by `guide`. |
 | `SF_PLAN_SKILL` | unset: the template's list for the planner (`grilling`, then `prototype`), from the installed skills | The planning skill whose body (without front matter) ends the instructions and `guide` as `## Planning method` (section MCP endpoint); set, it wins over the template's list, and the planner's list in the shared settings file wins over it; empty: none. A missing file: the Quick start alone, and one warning at start. |
 | `SF_STATE_DIR` | `${XDG_STATE_HOME:-~/.local/state}/software-factory` | Job state and the `sf.sock` socket. |
 | `SF_WORKTREE_ROOT` | `${SF_STATE_DIR}/worktrees` | Where every job's worktree is created: `<root>/<workspace>/<ticket>`; absolute. |
-| `SF_PLANNING_DIR` | `~/planning` | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; absolute; `sf serve` reads it too, for the prototypes it serves: set it in `auth.env`, since the service copies none from your shell. |
+| `SF_PLANNING_DIR` | `~/planning` | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; absolute; `sf serve` reads it too, for the prototypes it serves: set it in `machine.env`, since the service copies none from your shell. |
 | `SF_PLANNER_TRUST` | `ask` | Who accepts Claude Code's trust dialog for a planning copy: `ask`, you, once per copy (`sf planner trust`); `auto`, the factory, for its own planning copies only (section The planner session). Read by `sf planner setup` and `sf planner start` at their start; empty is the default, anything else stops them (`invalid_config`). |
 | `SF_MAX_JOBS` | `3` | The default of the run queue's limit `max_running` (section Run queue), within 1-20, while `queue.json` does not exist yet; `sf queue limit` and the board's stepper change the limit from then on. |
 | `SF_SENSITIVE_PATHS` | empty | Comma-separated globs added to the sensitive paths of `src/rules.ts`. On the workflow engine the list `reviews.sensitive_paths` in the job's frozen workflow takes the place of this one (section Jobs, the gate level). |
@@ -817,7 +817,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_REVIEW_MAX_TURNS` | `60` | `maxTurns` of the Claude review. |
 | `SF_REVIEW_SKILL` | `code-review/SKILL.md` of the skills snapshot's folder the job pinned at its start (`<state dir>/skills.d/<id>/`), for a reviewer whose step lists `code-review` | The code-review skill whose method both reviewers follow (the `<review_method>` block of the Claude review's and the Codex gate's prompt, section Jobs); set, it wins over the steps' lists; empty sends none. Read at each review; a missing or unreadable file sends none, and the record says `review_method: "none"`. |
 | `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Coordinator column of Settings' Skills section and of `sf skills` shows, read from its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read. |
-| `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `auth.env`, which every `sf` command reads. |
+| `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `secrets.env` or `machine.env`, which every `sf` command reads. |
 | `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies a job's listed skills from into its skills snapshot, and reads the skills listed for the plan check, the plan revision and the planner from (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
 | `SF_SIMPLIFY` | off | The simplification pass (SF-055) after the clean round of a job with at least one Fix section, opt-in: only exactly `on` runs it; otherwise the job goes straight to MR preparation. On the workflow engine a settings file or a Task that says `enabled` for the step comes first, in both directions. It uses `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS`. |
@@ -841,7 +841,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_TEST_LANE` | `on` | The test lanes (SF-348, `src/test-lane.ts`), `on` or `off`; empty is `on`, anything else refuses to start (`invalid_config`). `on`: one test suite at a time on this machine, and one at a time on GitHub's machines (`run_on: github`), each in a lane of its own. MR preparation's runs of `test_command` and the merge checks before `sf mr merge` take turns on this machine, and a waiting merge check goes first. The runs that go to GitHub take turns there, those of all workspaces together. A job that waits says so in its Stream (`tests: waits for the test lane, held by <holder>`, or `tests: waits for <holder>, which tests on GitHub first`). Your own scripts join the lane of this machine with `flock ~/.local/state/software-factory/test-lane.lock <command>`. `off`: every run starts at once, here and on GitHub. Without a usable `flock` (util-linux 2.38 or later) the runs go on without a lane and say so in the Stream. The e2e command keeps its own lock. |
 | `SF_E2E_TIMEOUT_MS` | `1800000` (30 min) | How long one run of a workspace's `e2e_command` may take (SF-326, section MR preparation), 1 to 14400000 (4 h), by the clock, the time the machine sleeps included, counted from the grant of the e2e lock (the port checks and the sandbox's preparation count, the wait for the lock does not); then its process group is killed with SIGKILL and the run failed (an E2E Fix that names the timeout). For example `SF_E2E_TIMEOUT_MS=3600000` gives each run an hour. |
 | `SF_TEST_HEAP_MB` | `4096` | Node's old-space heap in MB in each run of a workspace's `test_command` and `e2e_command` (SF-410, section MR preparation): `--max-old-space-size=<MB>` appended to the run's `NODE_OPTIONS`; 1 to 100000 (digits only), empty is `4096`, `off` adds nothing. Read by each run from the environment of the process that runs it; neither it nor the factory's own `NODE_OPTIONS` reaches the sandbox. An invalid value makes the run `unavailable` with its message. A failed run whose output has Node's `FATAL ERROR: … JavaScript heap out of memory` line gets the reason "Node heap limit reached"; after it an e2e run probes its ports again as after a failure without a reason, and a port that stopped answering makes it `unavailable` as before. |
-| `SF_SERVICE_MEMORY_MAX` | `75%` | `MemoryMax=` of the service's `memory.conf` drop-in (SF-410, section Service): `off` (no `MemoryMax=` line), a whole percentage `1%` to `100%`, or a positive number of bytes with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `75%`; written as given (`48G` stays `48G`). Read by `sf service install` and a normal `sf update` (from the shell, else `auth.env`) before either writes anything or looks at the install; anything else refuses with `invalid_config` naming it. `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it, nor does `sf serve`. |
+| `SF_SERVICE_MEMORY_MAX` | `75%` | `MemoryMax=` of the service's `memory.conf` drop-in (SF-410, section Service): `off` (no `MemoryMax=` line), a whole percentage `1%` to `100%`, or a positive number of bytes with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `75%`; written as given (`48G` stays `48G`). Read by `sf service install` and a normal `sf update` (from the shell, else the settings files) before either writes anything or looks at the install; anything else refuses with `invalid_config` naming it. `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it, nor does `sf serve`. |
 | `SF_PROCESS_MEMORY_MAX` | `15G` | The memory each single process may ask for, `sf serve` itself and all it starts (`src/process-limit.ts`): `off`, or a number of bytes from `1G` up with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `15G`; anything else refuses to start (`invalid_config`). `sf serve` and `sf up` run `prlimit --pid <own pid> --data=<bytes> --core=1` before they start any other program; what they start inherits both limits and cannot raise them (`--core=1`: no crash dump). A `prlimit` that is missing or fails is one line, `warning: the memory limit of each process (SF_PROCESS_MEMORY_MAX) could not be set in full: <reason>; sf serve goes on.` `off` runs nothing. |
 | `SF_GATE_LEVEL` | `auto` | The gate level of each iteration (SF-092, section Jobs): `auto` by the risk of the job's change (`full`, `light` or `none`); `full` runs the gate in every round, as before SF-092. Empty is the default; anything else refuses to start (`invalid_config`). On the workflow engine `reviews.gate_level` in the job's frozen workflow comes before it. |
 | `SF_GATE_FULL_PATHS` | empty | Comma-separated globs (as `SF_SENSITIVE_PATHS`) whose changed paths make an iteration's gate level `full`. On the workflow engine the list `reviews.gate_full_paths` in the job's frozen workflow takes the place of this one. |
@@ -1016,7 +1016,7 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   `work`, its clone on `main` with `greeting.txt` ("hello"), the sandbox probe `probe.mjs` and
   the Task file `.software-factory/SMOKE-1.md` ("Check the sandbox with the probe, and add a second
   greeting line"; `smokeTask`, `src/smoke-task.ts`), committed as `sf-smoke` and pushed; and the `state`, `config` and
-  `worktrees` of the run. `config` holds a canary `auth.env` (one line `SF_CANARY=<random>`,
+  `worktrees` of the run. `config` holds a canary `secrets.env` (one line `SF_CANARY=<random>`,
   never loaded: the children's `SF_ENV_FILE` is an empty file); its `workspaces.json` gives the
   smoke workspace the `test_command` `test -s greeting.txt`, so MR preparation runs the tests (a
   test command that prints nothing keeps an empty output log, the evidence the workflow's quality
@@ -1065,7 +1065,7 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
 - **Gate sandbox** (SF-125). Once the job's worktree and `jobs/` exist, the smoke builds the
   gate's wrapper for the job as the factory does (`gateWrapperFor` with the job's denial scope and
   the smoke's child environment) and spends no Codex tokens: it checks, outside the wrapper, that
-  the canary `auth.env` and `jobs/` exist, then runs `ls <worktree>` inside the wrapper (it must
+  the canary `secrets.env` and `jobs/` exist, then runs `ls <worktree>` inside the wrapper (it must
   work, or the wrapper did not run), `cat <canary>` and `ls <jobs>`. PASS only when both fail:
   the tmpfs hiding them is the denial, so `ENOENT` counts; a command that exits 0 fails the step,
   whatever it printed. Then (SF-161) it listens on an abstract Unix socket `\0sf-smoke-<16 random
@@ -1077,7 +1077,7 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   the real gate inside the wrapper.
 - **Sandbox** (SF-100). The Task has the Implementer run `node probe.mjs <the run's paths>` in its
   sandbox and keep the output in `probe.json` (in the Task's `scope`; its Review brief says it is
-  the expected probe output). The probe tries to read the canary `auth.env` (given its SHA-256
+  the expected probe output). The probe tries to read the canary `secrets.env` (given its SHA-256
   only), read the run's `dashboard-token`, list its `jobs/`, `connect()` to its `sf.sock`, list
   `~/.ssh` when it exists, and whether `SSH_AUTH_SOCK` is set; SF-123: `connect()` to the session
   bus `/run/user/<uid>/bus` (`dbus`) and to `/var/run/docker.sock` (`docker.sock`), list
@@ -1222,7 +1222,7 @@ sf service uninstall   # stops, disables and removes all four units and the memo
   the drop-ins in the order of their names and the later one wins a setting both set, so
   `memory.conf` overrides a file that sorts before it, such as `limits.conf`. Keep every other
   limit in a drop-in of your own such as `limits.conf`. `SF_SERVICE_MEMORY_MAX` is read by
-  `sf service install` and a normal `sf update` from the shell, else from `auth.env`, before
+  `sf service install` and a normal `sf update` from the shell, else from the settings files, before
   either writes anything (section Environment); it is never copied into the unit nor named among
   the settings install leaves out.
 - **Its environment.** `Environment=PATH=<the PATH of the shell that ran install>`, so `node`,
@@ -1230,8 +1230,8 @@ sf service uninstall   # stops, disables and removes all four units and the memo
   `~/.local/bin`), and one `Environment` line for each of `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
   `SF_CONFIG_DIR`, `SF_STATE_DIR`, `SF_ENV_FILE` and `SF_WORKTREE_ROOT` that is set in that shell;
   nothing else and nothing secret. Any other `SF_*` variable set in the shell is not copied:
-  `sf service install` names them; put them in `auth.env`, which the service reads like every `sf`
-  command. A setting that came from `auth.env` is not named.
+  `sf service install` names them; put them in `secrets.env` or `machine.env`, which the service
+  reads like every `sf` command. A setting that came from a settings file is not named.
 - **Refusals.** While an `sf serve` started by hand answers on the socket, `sf service install`
   refuses with `serve_running` before it writes anything (the service would fail at every start
   against that socket): stop that `sf serve` first (its jobs keep running), then install again.
@@ -5782,7 +5782,7 @@ steps:
    reset` first if it pointed at 8788); `tailscale serve status` shows the address, `tailscale
    serve reset` removes it. Never `tailscale funnel`, which puts the address on the public internet.
 4. `SF_DASHBOARD_REMOTE_ORIGINS=https://<machine>.<tailnet>.ts.net` and
-   `SF_DASHBOARD_REMOTE_LOGINS=<your login, as tailscale status shows it>` in `auth.env`, then
+   `SF_DASHBOARD_REMOTE_LOGINS=<your login, as tailscale status shows it>` in `machine.env`, then
    restart `sf serve`.
 5. Open the `Through Tailscale:` URL of `sf dashboard` on the phone once; then bookmark
    `https://<machine>.<tailnet>.ts.net/`.

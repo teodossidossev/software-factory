@@ -92,7 +92,7 @@ export const STOPS = {
   // (src/dashboard-screenshots.ts); its message says why, and Retry captures again.
   mr_failed: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_commit_failed', 'mr_rebase_failed', 'last_review_failed', 'dashboard_screenshots_missing'] }),
   // The guard's stops of MR preparation: sf retry runs new MR text turns, or the check
-  // again after a fix of guard-terms.txt or auth.env.
+  // again after a fix of guard-terms.txt or a settings file.
   guard_hit: row('error', [RETRY, SEND, ABORT], { aliases: ['guard_terms_invalid', 'guard_failed'] }),
   tests_unavailable: row('error', [RETRY, ACCEPT, SEND, ABORT], { group: 'tests' }),
   e2e_unavailable: row('error', [RETRY, ACCEPT, SEND, ABORT], { group: 'tests' }),

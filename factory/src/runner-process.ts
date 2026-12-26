@@ -12,7 +12,7 @@ export const sleep = (ms: number): Promise<void> => new Promise((resolve) => set
 // Ctrl+C nor the end of sf serve reaches it), its output appended to log.
 export type Launch = (workspace: string, ticket: string, log: string) => ChildProcess;
 
-// The runner gets env (sf serve's environment by default, with the settings of auth.env).
+// The runner gets env (sf serve's environment by default, with the settings files loaded).
 export function runnerLauncher(env: NodeJS.ProcessEnv = process.env): Launch {
   return (workspace, ticket, log) => launch(workspace, ticket, log, env);
 }

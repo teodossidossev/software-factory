@@ -70,7 +70,7 @@ function mrText(header: string): string {
 // The tokens go in the environment file, as the user keeps them.
 async function envFile(env: Env, lines: string[]): Promise<void> {
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), `${lines.join('\n')}\n`);
+  await writeFile(join(env.config, 'secrets.env'), `${lines.join('\n')}\n`);
 }
 
 // Every file under dir, as text.

@@ -174,7 +174,7 @@ rule changes, change it here, through a pull request like any other change.
   running jobs, pulls, builds, typechecks, restarts the service and runs `sf smoke` (it must say
   `smoke: PASS`); a failed build rolls back by itself and says `update_failed`. It throws away a
   whole test run that is under way, so start it between two runs, and not while a plan check runs.
-- Add a new key to `workspaces.json` or `auth.env` only when no job that started before the install
+- Add a new key to `workspaces.json` or a settings file only when no job that started before the install
   update is still running: a runner keeps the code it started with, and an unknown key stops it.
   Check it before the edit: every `cli.js run` process in `ps -eo pid,lstart,args` started after
   the update. `sf update` drains by pausing and resuming the jobs, those of the workflow engine in
@@ -263,7 +263,7 @@ the user asks; never discard their files.
 
 ## Safety
 
-- Never print or write secrets: the values in `~/.config/software-factory/auth.env`, tokens, keys.
+- Never print or write secrets: the values in `~/.config/software-factory/secrets.env`, tokens, keys.
   The dashboard URL holds a token: show it as `/d/<token>/`.
 - Subagents never touch `~/.local/state/software-factory`, `~/.local/lib/software-factory` or
   `~/.config/software-factory`. Only the coordinator updates the install and the settings.
@@ -275,7 +275,7 @@ the user asks; never discard their files.
 
 - Keep the coordinator's context lean: background watchers instead of polling, short summaries,
   few screenshots (prefer page text and JavaScript checks), short chat updates.
-- `SF_MAX_TURNS=300` is set in `auth.env` (2026-11-05): big tickets need more than 150 steps.
+- `SF_MAX_TURNS=300` is set in `machine.env` (2026-11-05): big tickets need more than 150 steps.
 
 ## The user's preferences for the dashboard
 

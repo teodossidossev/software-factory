@@ -1712,7 +1712,7 @@ interface WorkflowViewPlanning {
 }
 
 // The part after the job: src/dashboard-workflow.ts WorkflowViewLanding (messages: what the workspace
-// sends after the merge, in the file's order; to: the name of the line in auth.env that has the address,
+// sends after the merge, in the file's order; to: the name of the line that has the address,
 // never the address; sample: the text as it goes out for a Task made up).
 interface WorkflowViewLanding {
   note: string;
@@ -1772,7 +1772,7 @@ type WorkflowViewSelection =
 // which one can stand, in the flow's order (both absent from an older server), and with the shared settings alone (_shared) reach:
 // every registered workspace in the list's order, whether its own file lets the shared settings take
 // part (null: that file cannot be read or names nothing it extends), and the places of
-// choices that its own file states; addresses: whether auth.env has an https address now under each name
+// choices that its own file states; addresses: whether the settings files have an https address under each name
 // that a message of the selection gives, absent without a message and from an older server; last_messages:
 // the last results of each of these messages by its ID, absent as addresses and where the server could not
 // list the archived jobs).

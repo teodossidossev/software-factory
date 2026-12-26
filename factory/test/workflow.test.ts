@@ -854,7 +854,7 @@ async function validated(own: string | undefined, { engine = 'workflow', env, ex
     await writeFile(join(config, name), text);
   }
   if (env !== undefined) {
-    await writeFile(join(config, 'auth.env'), env);
+    await writeFile(join(config, 'machine.env'), env);
   }
   const state = join(config, 'state');
   await mkdir(join(state, 'workspace-engines'), { recursive: true, mode: 0o700 });
@@ -929,8 +929,8 @@ test('sf workflow validate reads the environment file first: its SF_REVIEW decid
   refusedWith(await validated(READING, { env: 'SF_REVIEW=off\n', extra: unsaid }), `workflows/demo.yaml:8:7: ${NO_READING}`);
 
   const broken = await validated(undefined, { env: 'not a SENTINEL line\n' });
-  refusedWith(broken, 'sf: auth.env: Not a KEY=VALUE line: line 1.');
-  refusedWith(sf(['workflow', 'validate', 'Bad_Name'], broken.config), 'sf: auth.env: Not a KEY=VALUE line: line 1.');
+  refusedWith(broken, 'sf: machine.env: Not a KEY=VALUE line: line 1.');
+  refusedWith(sf(['workflow', 'validate', 'Bad_Name'], broken.config), 'sf: machine.env: Not a KEY=VALUE line: line 1.');
   for (const args of [['workflow', 'validate'], ['workflow', 'validate', 'demo', 'extra'], ['workflow', 'check', 'demo']]) {
     const wrong = sf(args, broken.config);
     assert.deepEqual([wrong.status, wrong.stdout, wrong.stderr.split('\n')[0]], [2, '', 'sf: workflow needs validate <workspace>.'], args.join(' '));
@@ -2854,7 +2854,7 @@ test('a settings file\'s limits of the reviews: each alone and with the others, 
 const CLAIM: SnapshotClaim = { members: async () => new Set() };
 // The factory's Config with the limits a claim resolves as env sets them, the environment file's values merged in as sf serve does.
 async function limitConfig(env: Record<string, string>, file = ''): Promise<Config> {
-  const path = join(await settings(), 'auth.env');
+  const path = join(await settings(), 'machine.env');
   await writeFile(path, file);
   const merged: NodeJS.ProcessEnv = { ...env };
   loadEnvFile(merged, [path]);
@@ -3559,7 +3559,7 @@ test('a message after the merge: the example over the shared file loads into lan
 
 const AFTER_JOB = 'After the job only a message can stand, right after the merge: write after: merge and action: message.';
 const ONLY_AFTER_MERGE = 'A step with the action message stands only after the merge: add it with insert_after and after: merge.';
-const ADDRESS_LINE = 'to is the name of the line in auth.env that holds the address, never the address itself: SF_, capital letters, digits and _, and _SECRET at the end, for example SF_TEAM_SECRET.';
+const ADDRESS_LINE = 'to is the name of the line that holds the address, best in secrets.env, never the address itself: SF_, capital letters, digits and _, and _SECRET at the end, for example SF_TEAM_SECRET.';
 const TEXT_LENGTH = 'text is the message, from 1 to 2,000 characters.';
 const TEXT_WORDS = 'text knows {ticket}, {title} and {link} only.';
 const MESSAGE_TAKES = 'A step with the action message takes only id, executor, action, to and text: remove it here.';
@@ -3631,10 +3631,10 @@ test('landing is left out of the job snapshot: the same bytes with a message and
   assert.ok(!/merge_check|tell_team|SF_TEAM_SECRET/.test(messaging.bytes.toString('utf8')));
 });
 
-test('sf workflow validate warns of a message without an https address in auth.env, in the file\'s order and also where the state folder still says classic, and never shows the value; an address there is enough, a name that only the environment has is not', async () => {
+test('sf workflow validate warns of a message without an https address in secrets.env or machine.env, in the file\'s order and also where the state folder still says classic, and never shows the value; an address there is enough, a name that only the environment has is not', async () => {
   const own = messageStep({}, ['  - {after: merge, step: {id: tell_boss, executor: builtin, action: message, to: SF_BOSS_SECRET, text: x}}']).replace('shared', 'classic');
   const [team, boss] = [['tell_team', 'SF_TEAM_SECRET'], ['tell_boss', 'SF_BOSS_SECRET']].map(([step, to]) => `warning: ${noAddressWarning(step!, to!)}\n`);
-  assert.equal(noAddressWarning('tell_team', 'SF_TEAM_SECRET'), 'The step tell_team sends its message to the address in SF_TEAM_SECRET, but auth.env has no https address under that name. Add the line to auth.env.');
+  assert.equal(noAddressWarning('tell_team', 'SF_TEAM_SECRET'), 'The step tell_team sends its message to the address in SF_TEAM_SECRET, but there is no https address under that name in secrets.env or machine.env. Add the line to secrets.env.');
   const said = async (options: Parameters<typeof validated>[1]): Promise<string> => {
     const { status, stdout, stderr } = await validated(own, options);
     assert.equal(status, 0, stderr);
@@ -3644,10 +3644,10 @@ test('sf workflow validate warns of a message without an https address in auth.e
   const [good, plain, none] = ['https://chat.invalid/SENTINEL-1', 'http://chat.invalid/SENTINEL-2', 'SENTINEL-3'];
   assert.equal(await said({}), `${team}${boss}`);
   assert.equal(await said({ engine: 'classic' }), `${team}${boss}`);
-  assert.equal(await said({ env: `SF_TEAM_SECRET=${good}\n` }), boss);
-  assert.equal(await said({ env: `SF_BOSS_SECRET=${good}\nSF_TEAM_SECRET=${plain}\n` }), team);
-  assert.equal(await said({ env: `SF_BOSS_SECRET=${none}\nSF_TEAM_SECRET=\n` }), `${team}${boss}`);
-  assert.equal(await said({ env: `SF_BOSS_SECRET=${good}\nSF_TEAM_SECRET=${good}\n` }), '');
+  assert.equal(await said({ more: { 'secrets.env': `SF_TEAM_SECRET=${good}\n` } }), boss);
+  assert.equal(await said({ more: { 'secrets.env': `SF_BOSS_SECRET=${good}\nSF_TEAM_SECRET=${plain}\n` } }), team);
+  assert.equal(await said({ more: { 'secrets.env': `SF_BOSS_SECRET=${none}\nSF_TEAM_SECRET=\n` } }), `${team}${boss}`);
+  assert.equal(await said({ more: { 'secrets.env': `SF_BOSS_SECRET=${good}\nSF_TEAM_SECRET=${good}\n` } }), '');
   assert.equal(await said({ extra: { ...REVIEWERS, SF_TEAM_SECRET: good!, SF_BOSS_SECRET: good! } }), `${team}${boss}`);
   // After the warning of a missing test command.
   assert.equal(await said({ entry: { test_command: undefined } }), `warning: ${NO_TEST_COMMAND_WARNING}\n${team}${boss}`);

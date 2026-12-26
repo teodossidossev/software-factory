@@ -323,7 +323,7 @@ test('messages: hitPlace never carries the matched text; guardMessage lists 20 p
 
 test('a private regular expression that overlaps a secret never prints it: the secret part of its match is masked, in sf guard\'s report too (Fix 6)', async () => {
   const state = await dir('state');
-  const env = join(await dir('env'), 'auth.env');
+  const env = join(await dir('env'), 'secrets.env');
   const token = `tok${'R'.repeat(20)}`;
   await writeFile(env, `SF_GITHUB_TOKEN=${token}\n`);
   const secrets = await secretTerms({ stateDir: state, envFiles: [env] });
@@ -356,7 +356,7 @@ test('the sk- and xox patterns have a left boundary: a branch slug holding them 
 
 test('secretTerms: the secret keys of the environment file and the token files, never other settings, short values or flags; a secret hit is never printed', async () => {
   const state = await dir('state');
-  const env = join(await dir('env'), 'auth.env');
+  const env = join(await dir('env'), 'machine.env');
   const token = `tok${'x'.repeat(20)}`;
   const ntfy = `https://ntfy.example/topic-${'q'.repeat(8)}`;
   await writeFile(env, [
@@ -371,7 +371,7 @@ test('secretTerms: the secret keys of the environment file and the token files, 
   // missing file gives nothing, and each file is read again at the next check.
   const earlier = join(env, '..', 'secrets.env');
   const covering = `tok${'y'.repeat(20)}`;
-  const files = [earlier, join(env, '..', 'machine.env'), env];
+  const files = [earlier, join(env, '..', 'missing.env'), env];
   assert.deepEqual(exact(await secretTerms({ stateDir: state, envFiles: files })), [token, ntfy, dashboard]);
   await writeFile(earlier, `SF_GITHUB_TOKEN=${covering}\n`);
   assert.deepEqual(exact(await secretTerms({ stateDir: state, envFiles: files })), [covering, token, ntfy, dashboard]);
@@ -402,7 +402,7 @@ test('secretTerms: the secret keys of the environment file and the token files, 
   await assert.rejects(secretTerms({ stateDir: state, envFiles: files }), (error: unknown) => {
     assert.ok(error instanceof FactoryError);
     assert.equal(error.code, 'guard_failed');
-    assert.equal(error.message, 'auth.env could not be read for the secret check.');
+    assert.equal(error.message, 'machine.env could not be read for the secret check.');
     return true;
   });
 });

@@ -21,8 +21,6 @@ import { type DeliveryResultRef, recordDeliveryResult, resultGapLine } from '../
 import { attemptId, type DeliveryOutcome, deliveryResult, type DeliveryStep } from '../review-results.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { cleanRecorder } from './base-preparation.js';
-// The conflict turn's continue records through it too (MrPart.conflictIdle).
-export { recordedContinue } from './base-preparation.js';
 import type { MrContent, MrOutcome } from './dto.js';
 import type { HandoverPart } from './handover-steps.js';
 import type { MrPart } from './mr-steps.js';
@@ -324,8 +322,8 @@ async function rewrittenCommit(job: Job, message: MrContent): Promise<string> {
 export type CommitEffectResult = Exclude<Prepared, { kind: 'unreviewed' }> | (Extract<Prepared, { kind: 'unreviewed' }> & { repeated: boolean });
 
 // The commit attempt's outcome: ready passes; nothing to commit, a failed rebase, any other failure
-// and a first unreviewed change (back to review) fail; a repeated unreviewed change and a conflict
-// (the conflict turn) need the user.
+// and a first unreviewed change (back to review) fail; a repeated unreviewed change needs the user, and a
+// conflict is recorded so too, whether the Fix `Conflict` or a stop then follows (MrPart's #conflictFix).
 export function commitOutcome(result: CommitEffectResult): DeliveryOutcome {
   switch (result.kind) {
     case 'ready':
@@ -341,7 +339,7 @@ export function commitOutcome(result: CommitEffectResult): DeliveryOutcome {
 
 // The commit and rebase at Clean (mr.ts's commitAndRebase, as it is) under the workspace's Git
 // lock, as one commit attempt: attempt, or one opened at entry. Settled at once (a conflict at its
-// detection, before the conflict turn; an unreviewed change before its iteration is published); a
+// detection, before its Fix or its stop, neither of which settles it again; an unreviewed change before its iteration is published); a
 // failure inside is settled as commit failed and thrown as it was. How the change was brought onto
 // the target is recorded as the job's base_preparation event (base-preparation.ts: a rebase outside
 // a landing), unless input names its own onBase. Only under the operation lock.

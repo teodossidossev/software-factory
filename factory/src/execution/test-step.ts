@@ -61,8 +61,6 @@ export interface TestsContext {
   // quality floor's Retry: only a run on the iteration's commit_tree meets the floor). No merge is
   // built and no tests_merge event written.
   onWorktree?: true;
-  // The run stays in the classic sandbox on every engine (a Move's test after its rebase).
-  classic?: boolean;
 }
 
 // What TestStep uses: MrPart's ports, and the Tests Fix (TurnsPart's fix, reached late).
@@ -240,8 +238,8 @@ export class TestStep {
       return this.#tested(job, running, steps.id, value, context, shadow, lane, guard);
     })), { once: true });
     // A workflow claim's guarded launch (src/execution/workflow-command-launch.ts), selected by the
-    // frozen claim (a Move's test stays classic); its prelaunch refusal comes before any reuse, lane or spawn.
-    const guard = context.classic === true ? undefined : await commandGuardFor(this.#workflowPorts(), job, 'tests');
+    // frozen claim; its prelaunch refusal comes before any reuse, lane or spawn.
+    const guard = await commandGuardFor(this.#workflowPorts(), job, 'tests');
     const refused = guard !== undefined && launchRefusal(guard.launch) !== undefined;
     // The run's limit, lane and merged-tree choice, selected once for the guard's step (never throws).
     const launch = await testLaunchSettings(this.#workflowPorts(), job, guard);
@@ -252,7 +250,7 @@ export class TestStep {
     });
     const steps: Run = {
       job, workspace, command, id: started, github: launch.github, running, context, shadow, guard, refused, launch, lane, waited: new ToldWaits(),
-      lands: !refused && context.onWorktree !== true && context.classic !== true && (await landsNext(this.#ports, job, launch)),
+      lands: !refused && context.onWorktree !== true && (await landsNext(this.#ports, job, launch)),
     };
     try {
       result = await this.#steps(steps);
@@ -649,7 +647,7 @@ export class TestStep {
   // cancelled as the merge's Git calls are); on the job's worktree, the iteration's commit_tree, the
   // tree the factory's commit gets, while the job's base_commit is still the one it was built against
   // (the meta's base_commit): once the base moved (a part rebased onto a newer commit of the ticket it
-  // builds on, or by a classic run's move onto origin/<base>), the worktree is no longer that tree. Undefined, never thrown,
+  // builds on), the worktree is no longer that tree. Undefined, never thrown,
   // when it is not known: a base that moved, a meta without commit_tree or base_commit, a meta that
   // could not be read, or a Git call that failed (both logged).
   async #tree(job: Job, place: Extract<RunPlace, { kind: 'run' }>, signal: AbortSignal): Promise<string | undefined> {

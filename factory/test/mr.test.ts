@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmod, type FileHandle, mkdir, mkdtemp, open, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, type FileHandle, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -626,6 +626,32 @@ async function stoppedRebase(dir: string): Promise<{ repo: string; sh: (...args:
   assert.deepEqual(prepared, { kind: 'conflict', files: ['conflict.txt'] });
   return { repo, sh, target };
 }
+
+test('rebaseInProgress answers only what Git and the file system confirm: a Git that fails is no answer, never "no rebase"', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'sf-rebase-look-')));
+  const path = process.env.PATH;
+  try {
+    const { repo, sh } = await stoppedRebase(dir);
+    assert.equal(await rebaseInProgress(repo), true);
+    // A Git that says nothing, with an exit code or cut off by a signal.
+    const bin = join(dir, 'bin');
+    await mkdir(bin);
+    for (const [ends, why] of [['exit 1', /^git rev-parse failed: $/], ['kill -TERM $$', /^git rev-parse did not finish/]] as const) {
+      await writeFile(join(bin, 'git'), `#!/bin/sh\n${ends}\n`, { mode: 0o755 });
+      process.env.PATH = `${bin}${delimiter}${path}`;
+      await assert.rejects(rebaseInProgress(repo), ({ message }: Error) => why.test(message), ends);
+      process.env.PATH = path;
+    }
+    await rename(join(repo, '.git', 'HEAD'), join(dir, 'HEAD'));
+    await assert.rejects(rebaseInProgress(repo), /not a git repository/);
+    await rename(join(dir, 'HEAD'), join(repo, '.git', 'HEAD'));
+    sh('rebase', '--abort');
+    assert.equal(await rebaseInProgress(repo), false);
+  } finally {
+    process.env.PATH = path;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('continueRebase stages every change of the conflict turn, not only the conflicted files, and commits them all', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'sf-continue-')));

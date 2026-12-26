@@ -2066,7 +2066,7 @@ SF-065. The agents of a job see the images its Task file refers to without havin
   system prompt, section Coding rules), then per image a line
   `Image <ticket>/<name> ("<alt>"), referenced in the Task file:` and its image block (base64, its
   media type). The Task text is not inlined: the Implementer reads it through `/implement`.
-  Continuations after a turn limit, the MR text turn and the conflict turn are unchanged.
+  Continuations after a turn limit and the MR text turn are unchanged.
 - **The reviewers**: the Claude review and the simplification pass get the same image blocks after
   their prompt; the Codex gate gets `--image <path in the job's copy>` per image, before `--cd`.
 - **The Task check** gets them as blocks too, read by the factory from the checkout's folder (the
@@ -2771,7 +2771,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   (`afterClean`, the glossary's Clean) records the job's baseline in `job.json`, `clean: {iteration,
   at, gate_fixes}`, at once; a `clean` that already names the iteration (the job picked up again)
   stays as it is, an Accept over a stop sets none, and a reset starts a new job without it. Every
-  iteration published after it (a `sf say`, a Tests Fix, a Guard fix, Simplify, a conflict turn, a
+  iteration published after it (a `sf say`, a Tests Fix, a Guard fix, Simplify, a Conflict Fix, a
   later Fix round) is a delta round from it, until the next clean round moves it.
   - At publish, `meta.json` gets `delta`: `{from, from_tree, files}`, the change from the
     baseline's `commit_tree` to the new one (`git diff --no-renames`, limited to the paths of either
@@ -2954,8 +2954,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   pass, or its Skip, when the pass runs), so never on an iteration the pass may still change, and
   not on a Guard fix. One run per iteration: none while the iteration has a record of a last review
   run or a run of it is under way; the Retry of `last_review_failed` removes the failed record, so
-  its MR preparation runs it again; the move of a part runs none on the classic engine (its
-  iteration had its own) and a new one on the workflow engine, and a quick fix runs none; and a
+  its MR preparation runs it again; the move of a part runs a new one, and a quick fix runs none; and a
   run of an earlier iteration is cancelled when a newer iteration's run starts. A job keeps the list its claim recorded until a Restart; the workspace's entry, for the key,
   is read at each start.
   - The session: a fresh read-only Agent SDK `query()` in the job's worktree, as the Claude
@@ -3743,7 +3742,6 @@ any other is refused with `illegal_transition`.
 | `starting` | `failed` | `launch` |
 | `starting` | `failed` | `recover` |
 | `working` | `awaiting_review` | `publish` |
-| `working` | `awaiting_review` | `mr_turn_end` |
 | `working` | `needs_human` | `recover` |
 | `working` | `needs_human` | `repair_handover` |
 | `working` | `needs_human` | `publish` |
@@ -3818,7 +3816,6 @@ any other is refused with `illegal_transition`.
 | `preparing_mr` | `needs_human` | `mr_turn_end` |
 | `preparing_mr` | `needs_human` | `tests` |
 | `preparing_mr` | `needs_human` | `ready` |
-| `preparing_mr` | `needs_human` | `move` |
 | `preparing_mr` | `needs_human` | `pause` |
 | `preparing_mr` | `paused` | `pause` |
 | `preparing_mr` | `waiting_limit` | `park` |
@@ -4006,8 +4003,9 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   unknown one is `sf serve`'s; nothing parseable: the queue tries again 30 minutes after the park.
   In MR preparation (`preparing_mr`) the MR text turn (`mr_text`, the turn kind its dequeue recorded)
   of a run on the workflow engine parks too when it ends `session_failed` or `turn_failed` with a
-  Claude usage limit (`mrTurnParks`). An expired login there does not park, nor does a conflict turn,
-  nor any turn of a run on the classic engine or pinned to it: each takes its ordinary stop.
+  Claude usage limit (`mrTurnParks`). An expired login there does not park, nor does any turn of a run
+  on the classic engine or pinned to it: each takes its ordinary stop. A turn that ends over an open
+  rebase stops the job instead, whatever its outcome (section MR preparation, step 4).
   The Task checks stop in `needs_human` (their stored error names the limit). A round the job
   had moved on from is recorded as before, `ignored`. SF-407: an expired Claude login (`loginExpired(text, status?)`) parks an
   Implementer turn too, only for a working job of the factory's own workspace (`software-factory`,
@@ -4120,38 +4118,27 @@ Hand-over to your checkout), only while the checkout is as the factory left it; 
 (`takeback_changed`, `handover_refused`, `takeback_switch_failed`, `checkout_busy`,
 `config_locked`) leaves it in the checkout, logged once, and the next pass tries again; Ask for
 changes sends your edits to the job instead, and its next MR preparation targets the base. Its end
-hands it over again as the hand-over setting says. What follows depends on the job's engine. The
+hands it over again as the hand-over setting says. The
 move is not held by the run queue's `max_running`, and nothing of it is pushed.
 
-- On the workflow engine the job stays on its own frozen workflow: the move goes back to the step
-  that runs Clean, and MR preparation runs once more with `origin/<base>` as its target. It counts
-  as no iteration, no Fix and no review round, and it is refused with `invalid_state` when the
-  workflow has no step that runs Clean. A handed-over part is taken back before the move is asked
-  for, without a notification, so one whose move is then refused waits in its own worktree, in
-  `ready_for_human_review`, for the next pass. Once the checks have passed the job loses its
-  prepared commit, then goes to `preparing_mr` by `move`, with `builds_on_commit` `null`. What runs
-  again: the MR text turn (an MR text that you edited is kept), the last review where the workspace
-  has one, a design review where the workflow has one, and the test step, because its pass was
-  measured on the old base. With `test_merged` the tests run on the merge; a pass on exactly the
-  same files is taken over (step 2). The e2e step's pass and an accepted failure of the tests count
-  as before. The commit and its rebase are steps 3 and 4: a conflict there is the Fix `Conflict`, on
-  the target. When the part sat on a newer commit of the other ticket than the one its iteration
-  was reviewed on, the tests run on its worktree, and the change becomes the next iteration, with a
-  review of its own. A stop before `preparing_mr` (no test command any more) is `needs_human` by
-  `fix`. Such a stop after that change, found when an ended runner is picked up, removes the
-  iteration's pass of the tests while their check is still open, so that the Retry runs them. A
-  runner that ends on the way leaves the move open, and the pickup or the next pass goes on with it.
-- On the classic engine, and for a run pinned to it, there is no new MR text turn and no new
-  review: the reviewed commit is replayed as MR preparation's own clean rebase is. The job goes to
-  `preparing_mr` by `move`, without its prepared commit, with `target_commit` the commit of
-  `origin/<base>` and `builds_on_commit` `null`, and the factory runs `git rebase -q --onto
-  <origin/base> <base commit>` of the part's one commit, its message (the MR text) kept. A clean
-  rebase makes `origin/<base>` the job's `base_commit`, runs the test step (below) on the moved
-  worktree when the workspace has a test command (a failure is a Tests Fix, as in step 2), then
-  step 6's end: the hand-over as configured, else `ready_for_human_review`. A conflict is step 4's
-  conflict turn: its resolution is the next iteration against `origin/<base>` and goes back to
-  review. A failure is `needs_human` by `move` with its code (`mr_rebase_failed`, `mr_failed`, …),
-  and Retry runs MR preparation again.
+The job stays on its own frozen workflow: the move goes back to the step
+that runs Clean, and MR preparation runs once more with `origin/<base>` as its target. It counts
+as no iteration, no Fix and no review round, and it is refused with `invalid_state` when the
+workflow has no step that runs Clean. A handed-over part is taken back before the move is asked
+for, without a notification, so one whose move is then refused waits in its own worktree, in
+`ready_for_human_review`, for the next pass. Once the checks have passed the job loses its
+prepared commit, then goes to `preparing_mr` by `move`, with `builds_on_commit` `null`. What runs
+again: the MR text turn (an MR text that you edited is kept), the last review where the workspace
+has one, a design review where the workflow has one, and the test step, because its pass was
+measured on the old base. With `test_merged` the tests run on the merge; a pass on exactly the
+same files is taken over (step 2). The e2e step's pass and an accepted failure of the tests count
+as before. The commit and its rebase are steps 3 and 4: a conflict there is the Fix `Conflict`, on
+the target. When the part sat on a newer commit of the other ticket than the one its iteration
+was reviewed on, the tests run on its worktree, and the change becomes the next iteration, with a
+review of its own. A stop before `preparing_mr` (no test command any more) is `needs_human` by
+`fix`. Such a stop after that change, found when an ended runner is picked up, removes the
+iteration's pass of the tests while their check is still open, so that the Retry runs them. A
+runner that ends on the way leaves the move open, and the pickup or the next pass goes on with it.
 
 The Implementer only writes the MR text. The factory commits and rebases itself, outside the
 sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's placeholders.
@@ -4214,9 +4201,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      `commit_tree`. A part (a job with `builds_on`) runs there only on the workflow engine, and only
      once the ticket it builds on is merged and it targets its base branch (`builds_on_commit` null);
      otherwise it runs on its worktree. The run also stays on the worktree when the job's base moved
-     since its iteration (a part rebased onto a newer commit of the other ticket). After a move on the
-     classic engine the base is the target, so the run stays on the worktree; a move on the workflow
-     engine runs its tests before the rebase, on the merge. The merge comes before the path denials and the test lane,
+     since its iteration (a part rebased onto a newer commit of the other ticket). A move runs its
+     tests before the rebase, on the merge. The merge comes before the path denials and the test lane,
      built as the merge check builds its own (`src/merge-check.ts`, each Git call bounded by its
      Git bound and stopped by the run's cancellation): the leftovers of earlier runs on the merge
      removed; the change as a commit in the checkout, under the workspace's Git lock (`git -c
@@ -4299,7 +4285,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    - **On GitHub's machines (`run_on: github`)** (`src/execution/github-tests.ts`; for the user
      [tests-on-github.md](../docs/guide/tests-on-github.md)). `run_on: github` in the settings of the
      action with the handler `tests`, in the workspace's own workflow file, sends the run to GitHub: the
-     job's frozen workflow decides, and a run on the classic engine, a Move's test, the merge check and
+     job's frozen workflow decides, and a run on the classic engine, the merge check and
      the e2e command stay here. It comes after the look for an earlier pass and before the path denials
      and the test lane, which it does not take; the wait for a job about to land stays. One run takes all
      the machines GitHub gives an account at once, so the jobs of all workspaces take turns there. The run
@@ -4629,8 +4615,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    starts at 0 at each preparation (`sf retry` gives new turns).
    - `git reset -q --mixed <base_commit>`, always: `HEAD` and the index go back to the base and the
      files stay. A commit on top of `base_commit` (a fix after Clean, or a retry after a commit) is
-     undone, so the result is always one commit, and anything staged before (a deletion a conflict
-     turn staged on an earlier attempt) leaves the index, so `git add` below never meets a deleted
+     undone, so the result is always one commit, and anything staged before (a deletion,
+     for example) leaves the index, so `git add` below never meets a deleted
      path that is already staged, which it would refuse as a pathspec that matches nothing.
    - The paths: the Patch's paths against `base_commit` (tracked and untracked, without ignored,
      credential-like, `.software-factory/` paths and sandbox placeholders), minus submodules (a
@@ -4651,7 +4637,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      report plus `## MR preparation` ("Nothing was committed: the worktree no longer matches
      iteration 1, the iteration that was reviewed. Changed since then: src/extra.ts. This
      iteration is the worktree as it is now."). The job goes back to `awaiting_review` (action
-     `mr_turn_end`), as after a conflict turn: no stop, and the next Clean prepares again. When
+     `mr_turn_end`): no stop, and the next Clean prepares again. When
      the iteration so published, reviewed clean, again does not match at its own MR preparation,
      the job stops for you instead, with `unreviewed_change`: nothing is committed or published.
      `.software-factory/` (the MR text, the steps checklist) is in neither tree. An iteration
@@ -4670,11 +4656,9 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    - `git rebase -q <target commit>`, unless the target is already an ancestor of `HEAD`. For a
      job with `builds_on`, `git rebase -q --onto <target commit> <base commit>`: only the job's own
      commit is replayed, since the other ticket's new prepared commit does not contain its old one.
-4. A rebase that stops on conflicts (unmerged paths in `git diff --name-only --diff-filter=U`) goes
-   one of two ways.
-
-   **On the workflow engine** (a run not pinned to the classic one), with `test_merged` or without, the
-   conflict is a Fix on the target (`#conflictFix` in `src/execution/mr-steps.ts`):
+4. Commit sends the Fix Conflict or stops the job. This is for a rebase that stops on conflicts
+   (unmerged paths in `git diff --name-only --diff-filter=U`), with `test_merged` or without; the Fix
+   is on the target (`#conflictFix` in `src/execution/mr-steps.ts`):
    - the factory aborts the rebase and puts the reviewed change back on its base, uncommitted
      (`backToBase`): the branch must hold the factory's own commit (the iteration's `commit_tree` on
      `base_commit`; for a run that needs a design proof also its exact OID in the job's `own-commits`),
@@ -4700,45 +4684,15 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      off). The message leaves alone one that a person began or went on with, and leaves the branch at the
      commit it holds.
 
-   **On the classic engine**, and for a run pinned to it, the rebase
-   stays in progress, the job stays `preparing_mr`, and the factory sends one **conflict turn**
-   (`conflictPrompt`, the same deny list). It lists the files and asks the Implementer to resolve
-   them by editing: keep the reviewed behaviour and the target's changes, leave no conflict
-   markers, edit other files only as far as the merge needs them to build and pass, run the
-   checks of those files, run no Git command, and report
-   (`# Report: <ticket>, conflict resolution`, `## Done` per file, `## Checks`,
-   `## Open questions`). When that turn ends:
-   - a failed turn, or a listed file that still holds a line starting with `<<<<<<< `, `=======`
-     alone or `>>>>>>> `, is `git rebase --abort` and `needs_human` with `mr_conflict`, naming the
-     files;
-   - otherwise the factory stages every change of the turn, not only the conflicted files:
-     `git add --all` over the listed files plus the worktree's changes against the target, with
-     the exclusions of its commit (`.software-factory/`, ignored, credential-like and placeholder
-     paths, submodule pointers), then `git -c core.editor=true rebase --continue`. Nothing is
-     reset inside the rebase: a path in neither the index nor the working tree
-     (`git ls-files --cached --others`) is a deletion the turn already staged and is left out of
-     `git add`, which would refuse it;
-   - a continue that fails keeps the resolution: before the abort the factory saves the resolved
-     worktree as `iterations/NNN/conflict-resolution.diff` of the last published iteration
-     (`git diff --binary <target commit>` of the working tree plus the untracked files, the paths
-     of the Patch, uncut), then `git rebase --abort` and `needs_human` with `mr_conflict`, whose
-     message gives Git's reason (stderr, or stdout when stderr is empty) and the patch's path.
-     Nothing is retried; the user or the coordinator applies the patch on the target
-     (`git apply --index`) and finishes by hand;
-   - after a successful continue the change is no longer the reviewed one. `base_commit` and
-     `target_commit` become the target, and a new iteration is published: the conflict turn's
-     report plus `## MR preparation` (the rebase onto `<target ref>` (`<commit>`) had conflicts in
-     `<files>`, resolved by the Implementer), and the Patch against the target. The worktree stays
-     and the job goes back to `awaiting_review`. The next Clean commits again, and its rebase has
-     nothing to do;
-   - a stop that leaves the rebase in progress (`mr_failed` inside it), then the user's message
-     (*Tell it to go on*, `sf say`), on the classic engine or in a run pinned to it (on the workflow
-     engine the message aborts the rebase, above): the end of that working turn is the conflict turn's end above,
-     the rebase continued and the iteration published against the target (SF-199). When the turn
-     finished the rebase itself (the worktree's HEAD holds `target_commit`, which differs from
-     `base_commit`), the iteration's `base_commit`, Patch, changed paths and scope check are
-     against the target as well: main's own changes since the original base are never the job's
-     paths.
+   A rebase that the Implementer or a person left open when a turn ends, in `working` or
+   `preparing_mr`, stops the job with `mr_conflict`, whatever the turn's outcome was: an ordinary
+   end, a hold or a usage limit (`stopForOpenRebase`). The rebase, the index and the files stay as
+   they are; only the sandbox's placeholders are removed. No iteration is published. Finish or abort
+   the rebase in the worktree, then tell the Implementer to go on (`sf say`).
+
+   When a manual rebase is finished (the worktree's HEAD holds `target_commit`, which differs from
+   `base_commit`), the next iteration's `base_commit`, Patch, changed paths and scope check are
+   against the target: main's own changes since the original base are never the job's paths.
 5. Failures end in `needs_human` with the worktree kept for the retry. Nothing is committed when
    the MR text fails its check.
 
@@ -4751,7 +4705,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `unreviewed_change` | the worktree changed again after the review of an iteration that itself brought an unreviewed change back to review (nothing is committed or published) |
    | `mr_commit_failed` | `git commit` failed, for example without a Git identity (stderr in the message) |
    | `mr_rebase_failed` | `git rebase` failed without conflicts; it was aborted |
-   | `mr_conflict` | the conflict turn failed or left markers, or the rebase did not continue; it was aborted. When the continue failed, the resolution is kept in `iterations/NNN/conflict-resolution.diff` (named in the message). On the workflow engine: the change conflicts with its target and the worktree may not move onto it (the message names the files and the reason); nothing was committed and the worktree is on its base again. Also: the turn of a `## Fix N: Conflict` left conflict markers (the message names the files); nothing was published, the worktree stays as the turn left it, and `sf say` starts the next turn there |
+   | `mr_conflict` | the change conflicts with its target and the worktree may not move onto it (the message names the files and the reason); nothing was committed and the worktree is on its base again. Also: the turn of a `## Fix N: Conflict` left conflict markers (the message names the files); nothing was published, the worktree stays as the turn left it, and `sf say` starts the next turn there. Also: a rebase was left in progress in the worktree when a turn ended; nothing was published. Finish or abort an open rebase in the worktree, then tell the Implementer to go on. |
    | `mr_failed`, `mr_serve_restarted` | the factory failed, or `sf serve` restarted, during preparation |
    | `last_review_failed` | the iteration's last review failed, ran once more and failed again, or did not run; nothing is committed; Retry runs it again |
    | `guard_hit` | the guard found text that must not be published: in the change after two Guard fixes (step 0), or in the MR text after three MR text turns (step 3); the message names the places only (section Guard) |
@@ -4786,12 +4740,11 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    those of the last iteration's `review.json`, plus its `gate.json`'s when the gate's verdict is
    clean, or the review's alone after a gate override. The MR text turn names the previous error
    only when an MR text turn ran before (`mr_attempts > 0`) and the stop was not one of the test
-   step's. A conflict turn (the classic one: step 4's Fix on the workflow engine is none) makes a job not
-   retryable: its resolution is applied before the job goes back to review, so a stop in between
-   leaves code no reviewer saw. `job.json`'s `mr_conflict_turn` is set before the conflict prompt
-   and cleared when the resolved iteration goes back to `awaiting_review` (and when MR preparation
-   starts); while it is set Retry is refused ("tell the Implementer to go on"). So a stop after a
-   clean verdict on the resolved iteration is retryable again. A retry that fails again stops the job with the new code; nothing is retried by
+   step's. An iteration that MR preparation, or a quick fix's judgement, published and that no reviewer
+   has seen, because its review could not start, makes a job not retryable. `job.json`'s
+   `mr_conflict_turn` records this veto; while it is set Retry is refused ("tell the Implementer to go
+   on"), and the message (`sf say`) has the change reviewed. It is cleared when MR preparation starts
+   and when an iteration rebased by hand onto the target is published. A retry that fails again stops the job with the new code; nothing is retried by
    itself. The other codes (`mr_conflict`, `implementer_question`, `mr_text_missing`, `mr_text_invalid`, `mr_empty`, `unreviewed_change`,
    `mr_push_protected`, a failed MR text turn) need the Implementer: `sf say`. On `mr_push_failed`
    `sf retry` is `sf approve` (without `--as-is`, step 7): the push again.
@@ -5580,9 +5533,9 @@ State layout under `${SF_STATE_DIR}`:
 ```
 sf.sock                                  # 0600, while sf serve runs; one JSON request/response per connection
 dashboard-token                          # 0600, the dashboard token of the last sf serve start
-jobs/<workspace>/<ticket>/job.json       # workspace, ticket, branch, base, base_commit, target_commit, worktree, prepared_commit, mr_attempts, mr_conflict_turn (SF-087: the MR preparation in progress ran a conflict turn; no Retry then), state, iteration, fixes, gate_fixes, gate_tokens, stalled_fixes, least_open, gate_stalled and gate_budget_from (the limits' counts; absent means none), important (absent: not important), simplify_iteration (SF-055, absent until the simplification pass starts), quick_fix ({from, tree, accepted} while a quick fix runs, absent otherwise), session_id, created_at, updated_at, error, mr ({host, number, url, state, merge_commit?} or null)
+jobs/<workspace>/<ticket>/job.json       # workspace, ticket, branch, base, base_commit, target_commit, worktree, prepared_commit, mr_attempts, mr_conflict_turn (the Retry veto: a published iteration that no reviewer has seen), state, iteration, fixes, gate_fixes, gate_tokens, stalled_fixes, least_open, gate_stalled and gate_budget_from (the limits' counts; absent means none), important (absent: not important), simplify_iteration (SF-055, absent until the simplification pass starts), quick_fix ({from, tree, accepted} while a quick fix runs, absent otherwise), session_id, created_at, updated_at, error, mr ({host, number, url, state, merge_commit?} or null)
 jobs/<workspace>/<ticket>/events.jsonl   # {ts, iteration, message | prompt | state | type: "notify_failed" | "review" | "review_failed" | "review_message" | "gate_event" | "gate_overridden" | "gate_level" | "simplify" | "simplify_chosen" | "merge_request" | "mr_edited" | "quick_fix" | ...}; what sf watch reads
-jobs/<workspace>/<ticket>/iterations/NNN/{report.md,patch.diff,meta.json,review.json,gate.json,gate-level.json,gate-override.json,simplify.json,last-review.json,last-review-choices.json,gate-schema.json,gate-output.json,conflict-resolution.diff}
+jobs/<workspace>/<ticket>/iterations/NNN/{report.md,patch.diff,meta.json,review.json,gate.json,gate-level.json,gate-override.json,simplify.json,last-review.json,last-review-choices.json,gate-schema.json,gate-output.json}
 jobs/<workspace>/<ticket>/ledger.json    # the findings ledger (SF-052): one entry per review item of a Fix section, from the first one on
 jobs/<workspace>/<ticket>/last-review-skill/, last-review-skill.json   # the job's copy of the workspace's last_review_skill folder and what it is ({path, sha256, files}), from its first last review (SF-309); none for a job whose workflow gives the last review a list
 jobs/<workspace>/<ticket>/last-review-send.json   # {sha256, iteration} of the last review's comments a Send is sending, while its say runs (SF-309-3); the choices are iterations/NNN/last-review-choices.json

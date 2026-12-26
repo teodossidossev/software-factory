@@ -6,10 +6,10 @@
 // src/last-review.ts), and objects/. Strictly parsed;
 // every file but the event log is replaced atomically. Knows nothing about the Implementer session, nor about Git:
 // tree and objects/ are only named here, src/changes.ts writes them.
-import { appendFile, type FileHandle, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
-import { writeFileAtomic, writeFileAtomicWith } from './atomic.js';
+import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 import type { CodexRunSettings } from './gate.js';
 import { GATE_LEVELS } from './gate-level.js';
@@ -88,7 +88,7 @@ export { LIMIT_RETRY_MS } from './usage-limit.js';
 export const JOB_ACTIONS = [
   'create', 'launch', 'recover', 'repair_handover', 'publish', 'mr_turn_end', 'review_retry', 'go_on', 'verdict', 'prepare_mr',
   // tests: the end of the run of the workspace's test command or of the e2e step's run of its e2e command, a Tests or E2E Fix or a stop. mr_retry: the Retry's own stop when MR
-  // preparation fails again before it began (retryMr). move: the move of a part onto its base, and its stop.
+  // preparation fails again before it began (retryMr). move: the move of a part onto its base, back to MR preparation, whose own steps stop it.
   'tests', 'mr_retry', 'ready', 'move', 'hand_over', 'take_back', 'push', 'pushed_by_user', 'marked_done', 'abort', 'pause', 'resume', 'park',
   'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix', 'recover_landing', // recover_landing: the automatic landing's recovery (src/execution/auto-land-recovery.ts)
 ] as const;
@@ -124,7 +124,8 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('repair_handover', JOB_STATES.filter((state) => !['starting', 'failed', 'pushed'].includes(state)), ['needs_human']),
   ...rows('repair_handover', ['needs_human', 'ready_for_human_review', 'preparing_mr', 'aborted'], ['ready_for_human_review']),
   ...rows('publish', ['working'], ['awaiting_review', 'needs_human']),
-  ...rows('mr_turn_end', ['preparing_mr', 'working'], ['awaiting_review', 'needs_human']), // working: a turn ending MR preparation's rebase
+  ...rows('mr_turn_end', ['preparing_mr'], ['awaiting_review', 'needs_human']),
+  ...rows('mr_turn_end', ['working'], ['needs_human']), // the merge conflict turn of the automatic landing's recovery failed (mergeConflictIdle)
   ...rows('review_retry', ['needs_human'], ['awaiting_review']),
   ...rows('go_on', ['needs_human'], ['awaiting_review']),
   ...rows('verdict', ['awaiting_review'], ['needs_human']),
@@ -134,9 +135,8 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('tests', ['preparing_mr'], ['working', 'needs_human']),
   ...rows('mr_retry', ['needs_human'], ['needs_human']),
   ...rows('ready', ['preparing_mr'], ['needs_human', 'ready_for_human_review', 'handed_over']),
-  // The move of a part onto its base once the ticket it builds on is merged (src/builds-on.ts), and its stop.
+  // The move of a part onto its base once the ticket it builds on is merged (src/builds-on.ts).
   ...rows('move', ['ready_for_human_review', 'handed_over'], ['preparing_mr']),
-  ...rows('move', ['preparing_mr'], ['needs_human']),
   ...rows('hand_over', ['ready_for_human_review'], ['needs_human', 'handed_over']),
   ...rows('take_back', ['handed_over'], ['ready_for_human_review']),
   ...rows('push', ['needs_human', 'ready_for_human_review', 'handed_over'], ['pushed']),
@@ -240,8 +240,9 @@ export const jobSchema = z.strictObject({
   prepared_commit: commit.nullable().default(null),
   // Number of MR preparation turns started.
   mr_attempts: z.number().int().min(0).default(0),
-  // Whether the MR preparation in progress ran a conflict turn: set before the conflict prompt is sent, cleared when the resolved iteration
-  // goes back to review and when MR preparation starts. Its resolution is applied before the job goes back to review, so a stop in between leaves code no reviewer saw: no Retry then.
+  // The Retry veto: MR preparation published an iteration that no reviewer has seen (MrPart's #reviewNotReached, and the judged quick fix in
+  // quick-fix-step.ts), so its stop takes a message, which has it reviewed, and no Retry. Cleared when MR preparation starts, and when an
+  // iteration rebased by hand onto the target is published.
   mr_conflict_turn: z.boolean().default(false),
   state: z.enum(JOB_STATES),
   // Number of published iterations.
@@ -800,15 +801,6 @@ export class JobStore {
   // workspace's objects as alternates; nothing is written into the workspace's repository.
   objectsDir(workspace: string, ticket: string): string {
     return join(this.dir(workspace, ticket), 'objects');
-  }
-
-  // The resolution of a conflict turn whose rebase could not continue, kept with the
-  // iteration being rebased, its content written by write; returns the file's path.
-  async writeConflictResolution(workspace: string, ticket: string, number: number, write: (handle: FileHandle) => Promise<void>): Promise<string> {
-    await this.#changing(workspace, ticket);
-    const path = join(this.iterationDir(workspace, ticket, number), 'conflict-resolution.diff');
-    await writeFileAtomicWith(path, write);
-    return path;
   }
 
   async writeReview(workspace: string, ticket: string, number: number, review: ReviewRecord): Promise<void> {

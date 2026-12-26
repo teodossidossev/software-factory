@@ -30,7 +30,7 @@ import { HANDOVER_UNDONE } from '../review-results.js';
 
 // The states in which a job's sessions may run under Claude Code's sandbox, which binds the
 // workspace checkout's .git/config.lock into each sandboxed command: the Implementer's
-// turns (working, and the MR text and conflict turns of preparing_mr) and the reviewers' sessions.
+// turns (working, and the MR text turn of preparing_mr) and the reviewers' sessions.
 const SANDBOXED_STATES = statesWith('sandboxed');
 
 // The refusal of a hand-over or Take it back that met the sandbox's leftover config lock while
@@ -448,20 +448,20 @@ export class HandoverPart {
       if (still !== undefined && !still(job)) {
         throw new FactoryError('invalid_state', `The job for ${workspaceName}/${ticket} changed since it was chosen; nothing was taken back.`);
       }
-      const taken = await this.takenBack(job, await this.#settings.resolve(workspaceName), 'sf takeback');
+      const taken = await this.#takenBack(job, await this.#settings.resolve(workspaceName), 'sf takeback');
       // from: handed_over (checkHandedOverJob)
       const next = await this.#store.transition(taken, 'ready_for_human_review', 'take_back', undefined, silent ? SILENT_LINES : undefined);
       return { state: next.state, branch: next.branch, worktree: taken.worktree! };
     }));
   }
 
-  // The job taken back from the checkout, as Take it back does, only while the checkout is as the
+  // Take it back's work: the job taken back from the checkout, only while the checkout is as the
   // factory left it (takeBack's refusals: takeback_changed, handover_refused, takeback_switch_failed,
   // checkout_busy; config_locked first while another job's sandbox may hold the config lock): the
-  // job as the caller transitions it, without its hand-over record (ended in the event log), with its
+  // job as takeback transitions it, without its hand-over record (ended in the event log), with its
   // worktree on the branch and the saved commit as prepared_commit. A refusal changes nothing.
   // command names the caller in checkHandedOverJob's refusal. Only under the lock.
-  async takenBack(job: Job, workspace: Workspace, command: string): Promise<Job> {
+  async #takenBack(job: Job, workspace: Workspace, command: string): Promise<Job> {
     const handover = this.checkHandedOverJob(job, command);
     const worktree = job.worktree ?? this.worktreePath(job.workspace, job.ticket);
     await this.#locks.gitLocked(job.workspace, async () => {

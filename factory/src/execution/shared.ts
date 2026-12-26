@@ -116,9 +116,8 @@ export interface Live {
   session: ImplementerSession;
   // The session's cwd: the job's worktree.
   cwd: string;
-  // During MR preparation: the target's ref name, the files of a stopped rebase while the
-  // conflict turn runs, and the MR text turns the guard asked for (absent: 0).
-  mr?: { targetRef: string; conflicts?: string[]; guardTurns?: number };
+  // During MR preparation: the target's ref name and the MR text turns the guard asked for (absent: 0).
+  mr?: { targetRef: string; guardTurns?: number };
 }
 
 // The reviewer name of MR preparation's dashboard capture among the running reviews

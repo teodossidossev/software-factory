@@ -24,7 +24,6 @@ export interface MrHandover {
   handOver(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }>;
   handoverNote(job: Job, note: string): Promise<void>;
   leaveCheckout(job: Job, workspace: Workspace, pushed: boolean): Promise<Job>;
-  takenBack(job: Job, workspace: Workspace, command: string): Promise<Job>;
 }
 
 export interface MrReviews {

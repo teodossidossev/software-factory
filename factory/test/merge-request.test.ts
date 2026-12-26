@@ -6,15 +6,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Config } from '../src/config.js';
 import { postRoute } from '../src/dashboard-routes.js';
+import { DECISIONS_FILE, type DecisionRow } from '../src/decision-records.js';
 import { FactoryError } from '../src/errors.js';
 import { Execution, type MrInput } from '../src/execution.js';
 import { type Job, JobStore } from '../src/jobs.js';
-import { messageText, mrMessage } from '../src/mr.js';
+import { messageText, mrMessage, rebaseInProgress } from '../src/mr.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { commitMessagePath } from '../src/handoff.js';
 import { DEFAULT_MR_FORM, titleRule } from '../src/mr-form.js';
@@ -40,10 +41,12 @@ import { positionOf } from '../src/workflow-checkpoint.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { loadHandbook } from '../src/server.js';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describeEvent } from '../src/watch.js';
+import { jobActions, NO_FACTS } from '../src/stops.js';
 import { act, fakeActions, fetchRaw, openStream } from './support/dashboard-client.js';
 import { withDashboard } from './support/dashboard-state.js';
+import { exists, preload, until } from './support/design-proof.js';
 import { FAKE_MERGE_SHA, type FakeMr, startFakeForge } from './support/fake-forge.js';
 import { call, type Env, FAKE, fakeLog, git, newEnv, newRepo, processEnv, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
 import { approving, seconds, withPassedTests } from './support/handoff.js';
@@ -1583,6 +1586,291 @@ test('SF-378 MR preparation e2e: a conflict at the commit is one needs_human res
   } finally {
     await stop(served);
   }
+});
+
+// The fake Claude Code whose refused sign-in follows the assistant message Claude Code reports it with,
+// which the factory reads as a hold of the turn.
+async function signInClaude(name: string): Promise<string> {
+  const path = join(temp, `${name}-claude.mjs`);
+  await writeFile(path, `#!/usr/bin/env node
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => {
+  const line = String(chunk);
+  if (line.includes('"type":"result"') && line.includes('"api_error_status":401')) {
+    const { session_id } = JSON.parse(line);
+    write(JSON.stringify({ type: 'assistant', session_id, uuid: crypto.randomUUID(), parent_tool_use_id: null, error: 'authentication_failed', message: { role: 'assistant', content: [{ type: 'text', text: 'Please sign in.' }] } }) + '\\n');
+  }
+  return write(chunk, ...rest);
+};
+await import(${JSON.stringify(pathToFileURL(FAKE).href)});
+`, { mode: 0o755 });
+  return path;
+}
+
+// How the turn ends over the open rebase.
+const TURN_ENDS = {
+  ordinary: {},
+  hold: { loginExpired: {} },
+  limit: { subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 2 hours"] },
+} as const;
+
+// The look for a rebase asks Git for the worktree's Git directory: while the file at mark exists, this Git
+// ends that question with exit code 1 and no output, once or every time. Returns env's PATH with it first.
+async function gitWithoutDir(name: string, env: Env, mark: string, times: 'once' | 'always'): Promise<string> {
+  const bin = join(temp, `${name}-git`);
+  await mkdir(bin);
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  await writeFile(join(bin, 'git'), `#!/bin/sh
+case "$*" in *'rev-parse --git-dir')
+  if [ -e '${mark}' ]; then ${times === 'once' ? `rm '${mark}'; ` : ''}exit 1; fi;;
+esac
+exec '${real}' "$@"
+`, { mode: 0o755 });
+  return `${bin}${delimiter}${processEnv(env).PATH}`;
+}
+
+// The stop over an open rebase; when Git did not answer the look for it, in working and in both looks of
+// MR preparation, the stop of a failure inside the factory.
+const OPEN_REBASE = {
+  code: 'mr_conflict',
+  message: 'A rebase is in progress in the worktree of app/T-1. It was left as it is. Finish or abort it there, then tell the Implementer to go on.',
+};
+const NOT_PUBLISHED = { code: 'publish_failed', message: 'The Report and Patch could not be published.' };
+const NO_GIT_DIR = { code: 'mr_failed', message: 'MR preparation failed inside the factory: git rev-parse failed: ' };
+
+test('an open rebase stops an idle turn without publishing', { concurrency: 4 }, async (t) => {
+  // Then the person aborts the rebase, or finishes it, and says to go on. unanswered: how often Git does not
+  // answer the look for the rebase at the turn's end.
+  interface Case { state: 'preparing_mr' | 'working'; end: keyof typeof TURN_ENDS; then: 'aborted' | 'finished'; unanswered?: 'once' | 'always'; error?: { code: string; message: string } }
+  const cases: Case[] = [
+    ...(['preparing_mr', 'working'] as const).flatMap((state): Case[] => [
+      ...(['ordinary', 'hold', 'limit'] as const).map((end): Case => ({ state, end, then: 'aborted' })),
+      { state, end: 'ordinary', then: 'finished' },
+    ]),
+    { state: 'working', end: 'ordinary', then: 'aborted', unanswered: 'once', error: NOT_PUBLISHED },
+    { state: 'preparing_mr', end: 'ordinary', then: 'aborted', unanswered: 'once' },
+    { state: 'preparing_mr', end: 'ordinary', then: 'aborted', unanswered: 'always', error: NO_GIT_DIR },
+  ];
+  await Promise.all(cases.map(({ state, end, then, unanswered, error = OPEN_REBASE }, index) => t.test(`${state}, ${end}, then ${then}${unanswered === undefined ? '' : `, the look for the rebase unanswered ${unanswered}`}`, async () => {
+    const name = `rebase-${index}`; // short: the socket's path has a limit
+    const env = await newEnv(name, { SF_CLAUDE: await signInClaude(name) });
+    const noGitDir = join(env.home, 'no-git-dir');
+    if (unanswered !== undefined) env.extra = { ...env.extra, PATH: await gitWithoutDir(name, env, noGitDir, unanswered) };
+    const repo = await newRepo(env, `${name}-repo`, true);
+    await putTask(env, repo, 'T-1', 'Change README');
+    const base = git(repo, 'rev-parse', 'origin/main').trim();
+    const idle = { startFile: 'idle-started', waitFile: 'idle-go', ...TURN_ENDS[end] };
+    const next = { write: { 'extra.txt': 'after the rebase\n' }, text: 'after the rebase' };
+    // The hold's case ends its next turn, without a rebase, the same way: that stop shows that the end is a hold.
+    const turns = [idle, ...(end === 'hold' ? [TURN_ENDS.hold] : []), next];
+    await script(env, state === 'working' ? turns : [{ write: { 'README.md': 'the change\n' } }, ...turns]);
+    const served = await serve(env);
+    try {
+      const key = { workspace: 'app', ticket: 'T-1' };
+      const jobs = new JobStore(env.state);
+      const iteration = state === 'working' ? 0 : 1;
+      await call(served, 'start', key);
+      if (state === 'preparing_mr') {
+        await waitFor(served, 'T-1', 'awaiting_review', iteration);
+      } else {
+        await until('the turn to start', () => exists(join(env.home, idle.startFile)));
+      }
+      // The target moves, with a change of the same file.
+      const upstream = join(temp, `${name}-upstream`);
+      execFileSync('git', ['clone', '-q', join(temp, `${name}-repo-origin.git`), upstream]);
+      await writeFile(join(upstream, 'README.md'), 'upstream\n');
+      git(upstream, 'commit', '-q', '-am', 'upstream');
+      git(upstream, 'push', '-q', 'origin', 'main');
+      const target = git(upstream, 'rev-parse', 'HEAD').trim();
+      if (state === 'preparing_mr') {
+        await call(served, 'mark_clean', key);
+        await until('the MR text turn to start', () => exists(join(env.home, idle.startFile)));
+      }
+      const active = (await jobs.read('app', 'T-1'))!;
+      assert.equal(active.state, state);
+      const cwd = active.worktree!;
+      git(cwd, 'fetch', '-q', 'origin');
+      const gitPath = (file: string): string => git(cwd, 'rev-parse', '--path-format=absolute', '--git-path', file).trim();
+      await writeFile(join(cwd, 'README.md'), 'the change\n');
+      git(cwd, 'add', 'README.md');
+      git(cwd, 'commit', '-qm', 'the change');
+      assert.throws(() => git(cwd, 'rebase', '--merge', 'origin/main'), /could not apply/);
+      await writeFile(join(cwd, 'staged.txt'), 'staged\n');
+      git(cwd, 'add', 'staged.txt');
+      await writeFile(join(cwd, 'staged.txt'), 'unstaged too\n');
+      await writeFile(join(cwd, 'untracked.txt'), 'untracked\n');
+      // As the sandbox leaves one: it goes before the person works in the worktree, who could stage it.
+      await writeFile(join(cwd, '.placeholder'), '', { mode: 0o444 });
+      const snapshot = async () => ({
+        head: git(cwd, 'rev-parse', 'HEAD').trim(),
+        rebase: await allText(gitPath('rebase-merge')),
+        index: await readFile(gitPath('index')),
+        files: await Promise.all(['README.md', 'staged.txt', 'untracked.txt'].map((file) => readFile(join(cwd, file), 'utf8'))),
+      });
+      const before = await snapshot();
+      assert.equal(before.head, target);
+      if (unanswered !== undefined) await writeFile(noGitDir, '');
+      await writeFile(join(env.home, idle.waitFile), '');
+      const stopped = await waitFor(served, 'T-1', 'needs_human', iteration);
+      assert.deepEqual(stopped.error, error);
+      assert.equal(await exists(noGitDir), unanswered === 'always'); // once: the question that went unanswered was asked
+      await rm(noGitDir, { force: true });
+      assert.equal(await rebaseInProgress(cwd), true);
+      assert.deepEqual(await snapshot(), before);
+      assert.equal(await exists(join(cwd, '.placeholder')), false);
+      const job = (await jobs.read('app', 'T-1'))!;
+      assert.deepEqual([job.base_commit, job.target_commit], [base, state === 'working' ? null : target]);
+      assert.equal(await exists(jobs.iterationDir('app', 'T-1', iteration + 1)), false);
+      assert.deepEqual(await deliveryRows(jobs), state === 'working' ? [] : [['mr_text', 1, 'needs_human', 'human stop']]);
+      // The stop's decision row names the record of the turn that ended so.
+      let row: DecisionRow | undefined;
+      await until('the stop\'s decision row', async () => {
+        const last = JSON.parse((await readFile(join(jobs.dir('app', 'T-1'), DECISIONS_FILE), 'utf8')).trimEnd().split('\n').at(-1)!) as DecisionRow;
+        row = last.to === 'needs_human' ? last : undefined;
+        return row !== undefined;
+      });
+      assert.deepEqual([row!.from, row!.action], [state, state === 'working' ? 'publish' : 'mr_turn_end']);
+      if (error !== NO_GIT_DIR) { // MR preparation's own failure stop names no record
+        assert.equal(row!.results?.length, 1);
+        const record = JSON.parse(await readFile(join(jobs.dir('app', 'T-1'), row!.results![0]!.path), 'utf8')) as { implementer?: { outcome?: string } };
+        assert.equal(record.implementer?.outcome, { ordinary: 'done', hold: 'execution_error', limit: 'usage_limit' }[end]);
+      }
+
+      if (then === 'aborted') {
+        git(cwd, 'rebase', '--abort');
+      } else {
+        await writeFile(join(cwd, 'README.md'), 'upstream and the change\n');
+        git(cwd, 'add', '-A');
+        git(cwd, '-c', 'core.editor=true', 'rebase', '--continue');
+      }
+      const goOn = async (): Promise<void> => {
+        const said = await runCli(env, ['say', 'app', 'T-1', 'Go on.']);
+        assert.equal(said.code, 0, said.stdout + said.stderr);
+      };
+      await goOn();
+      if (end === 'hold') {
+        await until('the hold\'s own stop', async () => (await jobs.read('app', 'T-1'))?.error?.code === 'workflow_auth_refresh_required');
+        await goOn();
+      }
+      await waitFor(served, 'T-1', 'awaiting_review', iteration + 1);
+      const published = jobs.iterationDir('app', 'T-1', iteration + 1);
+      assert.match(await readFile(join(published, 'report.md'), 'utf8'), /after the rebase/);
+      if (then === 'finished') {
+        // Measured against the target: only the change, over what the target has.
+        assert.equal((await jobs.read('app', 'T-1'))!.base_commit, target);
+        const patch = await readFile(join(published, 'patch.diff'), 'utf8');
+        assert.match(patch, /^-upstream\n\+upstream and the change$/m);
+        assert.match(patch, /^\+after the rebase$/m);
+        assert.doesNotMatch(patch, /\.placeholder/);
+      }
+    } finally {
+      await stop(served);
+    }
+  })));
+});
+
+test('a conflict at the commit whose Fix cannot be entered stops with the reason, the rebase aborted first and the reviewed change back on its base', async () => {
+  const { env: extra } = await preload(`
+const { TurnsPart } = await import(${JSON.stringify(new URL('../src/execution/turns.js', import.meta.url).href)});
+TurnsPart.prototype.fix = async () => { throw new Error('The workflow has no Fix step.'); };
+`);
+  const env = await newEnv('mr-no-fix-step', extra);
+  const repo = await newRepo(env, 'mr-no-fix-step-repo', true);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ write: { 'README.md': 'the change\n' } }, { write: { '.software-factory/T-1.mr.md': mrText(TITLE) }, text: 'MR text' }]);
+  const served = await serve(env);
+  try {
+    const key = { workspace: 'app', ticket: 'T-1' };
+    await call(served, 'start', key);
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    const upstream = join(temp, 'mr-no-fix-step-upstream');
+    execFileSync('git', ['clone', '-q', join(temp, 'mr-no-fix-step-repo-origin.git'), upstream]);
+    await writeFile(join(upstream, 'README.md'), 'upstream\n');
+    git(upstream, 'commit', '-q', '-am', 'upstream');
+    git(upstream, 'push', '-q', 'origin', 'main');
+    await call(served, 'mark_clean', key);
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.deepEqual(stopped.error, { code: 'mr_failed', message: 'MR preparation failed inside the factory: The workflow has no Fix step.' });
+    const jobs = new JobStore(env.state);
+    const job = (await jobs.read('app', 'T-1'))!;
+    const cwd = job.worktree!;
+    assert.deepEqual(
+      [await rebaseInProgress(cwd), git(cwd, 'symbolic-ref', '--short', 'HEAD').trim(), git(cwd, 'rev-parse', 'HEAD').trim(), await readFile(join(cwd, 'README.md'), 'utf8')],
+      [false, BRANCH, job.base_commit, 'the change\n'],
+    );
+    assert.deepEqual(await deliveryRows(jobs), [['mr_text', 1, 'pass', null], ['commit', 1, 'needs_human', 'rebase conflict']]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a published iteration whose review cannot start refuses Retry',{ concurrency: 2 }, async (t) => {
+  // The end of MR preparation publishes an unreviewed change as iteration 2, then fails: at the change to
+  // awaiting_review, or once the job is there.
+  const faults = {
+    preparing_mr: `
+const transition = Core.prototype.transition;
+Core.prototype.transition = function (job, to, action, ...args) {
+  if (job.iteration === 2 && to === 'awaiting_review' && action === 'mr_turn_end') throw new Error('Review could not start.');
+  return transition.call(this, job, to, action, ...args);
+};
+`,
+    awaiting_review: `
+const { ReviewsPart } = await import(${JSON.stringify(new URL('../src/execution/reviews.js', import.meta.url).href)});
+const startReview = ReviewsPart.prototype.startReview;
+ReviewsPart.prototype.startReview = function (job) {
+  if (job.iteration === 2) throw new Error('Review could not start.');
+  return startReview.call(this, job);
+};
+`,
+  };
+  await Promise.all((['preparing_mr', 'awaiting_review'] as const).map((state) => t.test(state, async () => {
+    const { env: extra } = await preload(faults[state]);
+    const name = `mr-unseen-${state}`;
+    const env = await newEnv(name, extra);
+    const repo = await newRepo(env, `${name}-repo`, true);
+    await putTask(env, repo, 'T-1', 'Change README');
+    await script(env, [
+      { write: { 'README.md': 'the change\n' }, text: 'iteration 1' },
+      { write: { '.software-factory/T-1.mr.md': mrText(TITLE), 'extra.txt': 'extra\n' }, text: 'unreviewed change' },
+      { text: 'gone on' },
+    ]);
+    const served = await serve(env);
+    try {
+      const key = { workspace: 'app', ticket: 'T-1' };
+      await call(served, 'start', key);
+      await waitFor(served, 'T-1', 'awaiting_review', 1);
+      await call(served, 'mark_clean', key);
+      const stopped = await waitFor(served, 'T-1', 'needs_human', 2);
+      assert.deepEqual(stopped.error, { code: 'mr_failed', message: 'MR preparation failed inside the factory: Review could not start.' });
+      const jobs = new JobStore(env.state);
+      const job = (await jobs.read('app', 'T-1'))!;
+      assert.equal(job.mr_conflict_turn, true);
+      const published = jobs.iterationDir('app', 'T-1', 2);
+      const report = await readFile(join(published, 'report.md'), 'utf8');
+      const patch = await readFile(join(published, 'patch.diff'), 'utf8');
+      assert.match(report, /unreviewed change/);
+      assert.match(patch, /^\+extra$/m);
+      assert.equal((await reviewLog(env)).length, 1);
+
+      const retry = await runCli(env, ['retry', 'app', 'T-1']);
+      assert.notEqual(retry.code, 0);
+      assert.match(retry.stderr + retry.stdout, /tell the Implementer to go on/i);
+      assert.deepEqual(await jobs.read('app', 'T-1'), job);
+      const { actions } = jobActions(job, NO_FACTS, new Date());
+      assert.ok(actions.some(({ label }) => label === 'Tell it to go on'));
+      assert.ok(actions.every(({ action }) => action !== 'retry'));
+
+      // A message goes on: a new turn, whose iteration is reviewed; the kept one stays as it was.
+      const said = await runCli(env, ['say', 'app', 'T-1', 'Go on.']);
+      assert.equal(said.code, 0, said.stdout + said.stderr);
+      await waitFor(served, 'T-1', 'awaiting_review', 3);
+      await until('the review of iteration 3', async () => (await reviewLog(env)).length === 2);
+      assert.deepEqual([await readFile(join(published, 'report.md'), 'utf8'), await readFile(join(published, 'patch.diff'), 'utf8')], [report, patch]);
+    } finally {
+      await stop(served);
+    }
+  })));
 });
 
 test('SF-378 MR preparation e2e: a change with nothing to commit fails its commit (commit empty); an unreviewed change again after one that went back to review needs the user (unreviewed change)', async () => {

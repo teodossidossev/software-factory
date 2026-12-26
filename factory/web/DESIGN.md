@@ -32,6 +32,8 @@ change against them; a screen that breaks one is a finding.
 - Put loop labels and limits in words next to the step they belong to, never floating apart from
   it.
 - Show details in a side panel instead of adding columns.
+- "Compare workspaces" on the Workflow screen is a table with a column for each workspace, by the
+  owner's decision: the rules for the rail and against columns do not hold for it.
 - At 1280 px wide, the page has no horizontal overflow and no clipped graph.
 
 Label example:
@@ -68,6 +70,8 @@ For the Workflow screen:
   value and source.
 - One vertical rail; loop labels in words beside their step; nothing repeated below the graph.
 - Actor tags in the actor tokens; the user's steps marked.
+- "Compare workspaces": a table with a column for each workspace, without the rail and its actor tags;
+  nothing scrolls sideways, with any number of workspaces.
 
 For the Goals screen:
 

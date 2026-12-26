@@ -48,7 +48,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
 // shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's step that reads
 // a plan, Implement's effort and who checks a plan with the link to that step, each with its controls, that effort for all workspaces
-// with the ones it reaches, when the Codex gate runs in full, a message after the merge, the workspace's file with Implement beside it, both Goals weeks (on a
+// with the ones it reaches, when the Codex gate runs in full, a message after the merge, the workspace's file with Implement beside it, that effort in the columns of all three, both Goals weeks (on a
 // Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's Worklog row in Waits on you (the
 // worklog's list read after the digest), the Stats tiles,
@@ -81,6 +81,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow/tell_team', { selector: '#workflow:has([data-wfrow="tell_boss"]):has([data-wfrow="tell_team"]) .wf-inspector .wl-text', text: ' is merged: ', min: 2 }],
   // The file's text up to its last line, once the step at the cursor stands beside it: Implement, the first the file names.
   ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '50' }],
+  ['#workflow?view=compare', { selector: `.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:${WS}:"]) [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'max' }],
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
   // The Worklog's Approve in Waits on you; a page from before it, its Brief's first section.
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
@@ -135,8 +136,8 @@ export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#sta
 const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
-  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml'], 'workflow-step.ts': ['#workflow'],
-  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team'], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate'],
+  'workflow-view.ts': ['#workflow', '#workflow?view=compare'], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml'], 'workflow-step.ts': ['#workflow'],
+  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare'], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare'],
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings'],

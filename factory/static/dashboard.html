@@ -41,6 +41,7 @@
   <script src="workflow-form.js" defer></script>
   <script src="workflow-yaml.js" defer></script>
   <script src="workflow-step.js" defer></script>
+  <script src="workflow-compare.js" defer></script>
   <script src="worklog.js" defer></script>
   <script src="worklog-day.js" defer></script>
   <script src="digest-brief.js" defer></script>
@@ -242,11 +243,12 @@
   <!-- The Goals page: the delivered Tasks by week, per point, with the user's actions (goals.js). -->
   <section id="goals" hidden aria-label="Goals"></section>
 
-  <!-- The Workflow page (workflow-view.js) in two views: Steps, how a ticket reaches main, one rail
+  <!-- The Workflow page (workflow-view.js) in three views: Steps, how a ticket reaches main, one rail
        from the planning through the Start rule and the job (workflow-planning.js) to the part after
-       it, the merge and the workspace's messages (workflow-landing.js), and YAML, the workspace's file
-       as text (workflow-yaml.js). Beside either the selected step's details (workflow-settings.js)
-       with the controls that choose a value (workflow-form.js). Both change one draft of the file
+       it, the merge and the workspace's messages (workflow-landing.js); Compare workspaces, a table
+       with a column for each (workflow-compare.js); and YAML, the workspace's file as text
+       (workflow-yaml.js). Beside each the selected step's details (workflow-settings.js) with the
+       controls that choose a value (workflow-form.js). All change one draft of the file
        (workflow-editor.js), which one bar saves or undoes. -->
   <section id="workflow" hidden aria-label="How a ticket reaches main"></section>
 

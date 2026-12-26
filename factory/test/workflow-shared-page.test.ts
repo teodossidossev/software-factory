@@ -1,4 +1,4 @@
-// The settings all workspaces share (workflows/_shared.yaml) on the Workflow page, in both its views:
+// The settings all workspaces share (workflows/_shared.yaml) on the Workflow page, in its views:
 // each value names the file that set it, in the answer and in the page's words (the planning values,
 // a step's own model and effort, the limits of its session, who reviews and how closely); the line above the YAML names the files that take part; a fault in
 // the shared file is named with its line on the page, and before its message in Preview and Save,
@@ -10,9 +10,11 @@
 // while another entry is shown, the first shared file and the one that is mended, a value that
 // would break a workspace, what each workspace has of its own in workspaces.json, and its words beside a
 // workspace's. Then the text of the YAML view: the panel of the cursor's line, an
-// error, Save during a check, "Undo all" and when the file is read. Last, a step of the user's own: added
+// error, Save during a check, "Undo all" and when the file is read. Then a step of the user's own: added
 // by "Add a step", set, saved, removed and brought back, in a workspace and for all of them; and the part
-// after the job with a workspace's messages, over an environment file of the test's own. The page is the fake one of test/support/fake-dom.ts, its reads and posts
+// after the job with a workspace's messages, over an environment file of the test's own. Last, the
+// comparison of two workspaces over one shared file: the words of each one's rail, and a value chosen from
+// a cell down to the one file that it changes. The page is the fake one of test/support/fake-dom.ts, its reads and posts
 // answered by a real dashboard over a settings folder of the test's own; one test opens that dashboard
 // in the host's Chrome and measures the pair with a long name.
 import assert from 'node:assert/strict';
@@ -5865,4 +5867,107 @@ test('the steps that read the plan: "Remove this step" and its way back, in a wo
       }
     });
   }
+});
+
+// ---------- The comparison of the workspaces ----------
+
+const COMPARE = '#workflow?view=compare';
+const cell = (name: string, at: string): string => `cell:${name}:${at}`;
+// The comparison's columns by their heads, and what a row has in each: a value with the words after it, or
+// why there is none.
+const heads = (page: Page): string[] => root(page).querySelectorAll('.cw-table thead th').slice(1).map((node) => node.textContent);
+const across = (page: Page, at: string): string[] => root(page).querySelectorAll('.cw-table tbody tr').find((row) => row.dataset.at === at)!.querySelectorAll('td')
+  .map((node) => (node.querySelector('.cw-cell') ?? node.querySelector('.cw-lacks'))!.textContent);
+const TDD_EFFORT = 'steps.tdd.effort';
+
+test('the comparison over one shared file: each column has the words that the rail of its workspace has, and the steps stand in the rail\'s order; a step that one of them adds is in its column alone, with "What it finds"', async () => {
+  await withSite(async (site) => {
+    const shared = file('classic', { steps: { implement: { model: 'claude-opus-5-6[1m]', effort: 'high' }, simplify: { enabled: true } }, planning: { task_check: { executor: 'claude', claude: { effort: 'medium' } }, plan_revision: { enabled: true, rounds: 2 } } });
+    await site.put(shared, `${PLAN_OWN.replace('# the end\n', '')}${readsBy('tdd')}steps:\n  implement:\n    effort: max\n`);
+    await writeFile(site.path('beta'), file('shared', { steps: { simplify: { enabled: false }, claude_review: { model: 'a/b/c' } } }));
+    const form = await openForm(site, COMPARE);
+    const { page } = form;
+    assert.deepEqual(heads(page), ['All workspaces', 'app', 'beta']);
+    // What the table says of a value beside the rail's words: that it is the plan check's.
+    const table = Object.fromEntries(['_shared', 'app', 'beta'].map((name) => [name, new Map(root(page).querySelectorAll('.cw-cell').filter((node) => node.dataset.wf!.startsWith(`cell:${name}:`))
+      .map((node) => [node.dataset.wf!.slice(`cell:${name}:`.length), node.textContent.replace(' · as the plan check', '')]))]));
+    const order = root(page).querySelectorAll('.cw-step').map((node) => node.textContent);
+    assert.deepEqual(across(page, 'steps.implement.effort'), ['high', 'max only here', 'high']);
+    assert.deepEqual([across(page, FINDINGS), across(page, 'steps.plan_security.model')], [['no such step', 'goes to a fix', 'no such step'], ['no such step', 'Sonnet 5.5 · as the plan check', 'no such step']]);
+    await clickNamed(form, 'steps');
+    for (const name of ['_shared', 'app', 'beta']) {
+      enter(page, name);
+      await form.settle();
+      const onIt = root(page).all().filter((node) => node.dataset.wf?.startsWith('rail:') === true);
+      assert.ok(onIt.length > 12, name);
+      for (const node of onIt) {
+        const at = node.dataset.wf!.slice('rail:'.length);
+        // After the value's own name on the rail, "Model" or "Claude effort".
+        assert.ok(table[name]!.has(at) && node.textContent.endsWith(` ${table[name]!.get(at)}`), `${name}, ${at}: ${node.textContent}, ${table[name]!.get(at)}`);
+      }
+      const names = root(page).querySelectorAll('.wp-railcard [data-wfstep] .wp-name, .wp-railcard [data-wfstep] .wp-cardname, .wp-railcard .wp-name[data-wfstep], .wp-railcard .wp-cardname[data-wfstep]').map((node) => node.textContent);
+      assert.ok(names.length > 12, names.join(', '));
+      const here = order.filter((step) => names.includes(step));
+      assert.deepEqual(names.filter((step) => order.includes(step)), here, name);
+    }
+  }, { others: ['beta'] });
+});
+
+test('the comparison: a value chosen from a cell and saved changes one line of that workspace\'s file alone; the other\'s unsaved changes stay and are saved after it; a step removed in Steps leaves "no such step"', async () => {
+  await withSite(async (site) => {
+    const own = `# app's own\n${withTdd(EXTENDS_SHARED)}steps:\n  implement: # writes the code\n    effort: low # enough\n# the end\n`;
+    await site.put(HEAD, own);
+    await writeFile(site.path('beta'), over('medium'));
+    const form = await openForm(site, COMPARE);
+    const { page } = form;
+    // Another step's value in beta, unsaved; then app's.
+    await clickNamed(form, cell('beta', 'steps.fix.effort'));
+    await pick(form, 'steps.fix.effort', 'high');
+    await clickNamed(form, cell('app', IMPLEMENT_EFFORT));
+    assert.deepEqual([heading(page), focused(page), barShown(page), heads(page)], ['app: Implement', `fm:${IMPLEMENT_EFFORT}=low`, false, ['All workspaces', 'app', 'beta · not saved']]);
+    await pick(form, IMPLEMENT_EFFORT, 'max');
+    assert.deepEqual([barLines(page), across(page, IMPLEMENT_EFFORT)], [['Implement, Effort: low · set for this workspace → max · set for this workspace'], ['Claude Code default', 'max only here, not saved', 'medium only here']]);
+    assert.deepEqual([await ownText(site), await textIn(site, 'beta'), await textIn(site, '_shared')], [own, over('medium'), HEAD]);
+    await clickNamed(form, 'save');
+    assert.deepEqual([await ownText(site), await textIn(site, 'beta'), await textIn(site, '_shared')], [own.replace('effort: low', 'effort: max'), over('medium'), HEAD]);
+    assert.deepEqual([heads(page), across(page, 'steps.fix.effort')], [['All workspaces', 'app', 'beta · not saved'], ['Claude Code default', 'Claude Code default', 'high only here, not saved']]);
+    await clickNamed(form, cell('beta', 'steps.fix.effort'));
+    assert.deepEqual(barLines(page), ['Fix, Effort: Claude Code default → high · set for this workspace']);
+    await clickNamed(form, 'save');
+    assert.deepEqual([await textIn(site, 'beta'), await ownText(site), heads(page)], [`${over('medium')}  fix:\n    effort: high\n`, own.replace('effort: low', 'effort: max'), ['All workspaces', 'app', 'beta']]);
+
+    // A step has its way out in Steps, where the workspace of the cell shows.
+    await clickNamed(form, cell('app', TDD_EFFORT));
+    assert.deepEqual([heading(page), named(page, REMOVE)], ['app: Tdd', undefined]);
+    await clickNamed(form, 'steps');
+    assert.deepEqual([heading(page), pickers(page).value], ['Tdd', 'app']);
+    await clickNamed(form, REMOVE);
+    // Unsaved the column has the text's steps, and no other workspace has this one: its rows are gone.
+    await clickNamed(form, 'compare');
+    assert.deepEqual([heads(page), named(page, cell('app', TDD_EFFORT))], [['All workspaces', 'app · not saved', 'beta'], undefined]);
+    await clickNamed(form, 'save');
+    assert.equal((await ownText(site))!.includes('tdd'), false);
+    await writeFile(site.path('beta'), withTdd(EXTENDS_SHARED));
+    await clickNamed(form, 'steps');
+    await clickNamed(form, 'compare');
+    assert.deepEqual([heads(page), across(page, TDD_EFFORT)], [['All workspaces', 'app', 'beta'], ['no such step', 'no such step', 'high']]);
+  }, { others: ['beta'] });
+});
+
+test('the comparison: a value chosen under "All workspaces" and saved shows in the column of the workspace that takes it, not in that of one with its own', async () => {
+  await withSite(async (site) => {
+    await site.put(COMMON, over('low'));
+    await writeFile(site.path('beta'), EXTENDS_SHARED);
+    const form = await openForm(site, COMPARE);
+    const { page } = form;
+    assert.deepEqual(across(page, IMPLEMENT_EFFORT), ['high', 'low only here', 'high']);
+    await clickNamed(form, cell('_shared', IMPLEMENT_EFFORT));
+    assert.equal(heading(page), 'All workspaces: Implement');
+    await pick(form, IMPLEMENT_EFFORT, 'max');
+    // Before the Save the others have what their files give.
+    assert.deepEqual([heads(page), across(page, IMPLEMENT_EFFORT)], [['All workspaces · not saved', 'app', 'beta'], ['max not saved', 'low only here', 'high']]);
+    await clickNamed(form, 'save');
+    assert.deepEqual([await textIn(site, '_shared'), await ownText(site), await textIn(site, 'beta')], [COMMON.replace('effort: high', 'effort: max'), over('low'), EXTENDS_SHARED]);
+    assert.deepEqual([heads(page), across(page, IMPLEMENT_EFFORT), heading(page)], [['All workspaces', 'app', 'beta'], ['max', 'low only here', 'max'], 'All workspaces: Implement']);
+  }, { others: ['beta'] });
 });

@@ -336,6 +336,15 @@ the saved one, and on a Task without a saved Jira source. With unsaved edits on 
 keeps your text, shows the refreshed file in Preview and turns Save off: copy your edits, then
 Reload.
 
+The settings of the planning and of the job stand on the Workflow page, in three views. **Steps**
+shows how a ticket reaches main in one workspace: a click on a step or on a value opens a form that
+changes the model and the effort, whether an optional step, the plan check or the plan revision runs,
+who checks a plan, in how many rounds it is revised, and what becomes of what a step of your own
+finds. **Compare workspaces**, with two or more workspaces, has these values side by side; a click on
+one opens the same form for its workspace. **YAML** has the workspace's file as text, for everything
+else: the limits, the skills, who reviews. A change in any of the three goes into the file of the
+workspace that it is made for, and nothing is written before **Save**.
+
 ### Settings all workspaces share
 
 To set the plan check, the plan revision, the approval, the plan source, the budget of the rule files

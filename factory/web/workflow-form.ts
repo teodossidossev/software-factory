@@ -9,7 +9,8 @@
 // values, the effort levels or the model names in use as buttons, a field for another name, and the
 // button that gives the workspace's own value back; only where the page's answer says
 // can_edit_overlay and has form and choices. They are the same in
-// both views of the page: beside the steps, and beside the text for the step at its cursor. Where
+// every view of the page: beside the steps, beside the table of the comparison, and beside the text for
+// the step at its cursor. Where
 // wpMeaning has a sentence on a value, it stands under it, for whoever cannot edit too.
 //
 // A choice changes the workspace's draft, whose text the YAML view shows (workflow-editor.js), and
@@ -18,7 +19,7 @@
 // that is not taken leaves the draft as it was and says why beside its control. An answer that comes
 // after the page was left, another workspace was chosen or something was typed is dropped; one that does
 // not come within ED_WAIT_MS counts as not arrived. A draft whose text is the saved one again goes,
-// unless only Reload leads on from it (edLost), and the page is read again. While a draft has unsaved changes a bar under either view names each value
+// unless only Reload leads on from it (edLost), and the page is read again. While a draft has unsaved changes a bar under every view names each value
 // that differs from the saved file, or the error of the text with the way to its line, with Save and
 // "Undo all"; after that it has "Bring them back". Every string of the answers is set as text. A classic script, loaded in order with
 // defer, sharing the page's globals with the others. This file has no import or export on purpose:
@@ -58,9 +59,10 @@ function fmDrop(): void {
   fm.saved = null;
 }
 
-// The unsaved draft of the workspace shown.
+// The unsaved draft of the workspace shown, also while a column of the comparison is drawn as that one
+// (wpWithWorkspace) and the editor holds another.
 function fmDraft(): EdDraft | undefined {
-  const draft = ed.workspace === wf.workspace ? edDraft() : undefined;
+  const draft = wf.workspace === null ? undefined : ed.drafts.get(wf.workspace);
   return draft !== undefined && edDirty(draft) ? draft : undefined;
 }
 
@@ -119,9 +121,9 @@ function fmEditable(shown: WfShown): boolean {
 const fmChoosable = (shown: WfShown, at: string): boolean => fmEditable(shown) && Object.hasOwn(shown.choices!, at);
 // Whether a choice or the Save of the draft shown is under way, or what fmFirstShared says.
 const fmWaits = (): boolean => fm.busy !== null || (ed.workspace === wf.workspace && edDraft()?.saving === true) || fmFirstShared();
-// Whether the controls are off for now: that, or beside the text its check is under way or it takes no
-// edit (edTextHeld).
-const fmOff = (): boolean => fmWaits() || (edOpen() && (edDraft()?.check === null || edTextHeld(edDraft()) !== null));
+// Whether the controls are off for now: that, or the comparison stays as drawn while the page is read, or
+// beside the text its check is under way or it takes no edit (edTextHeld).
+const fmOff = (): boolean => fmWaits() || (cwShows() && wf.loading) || (edOpen() && (edDraft()?.check === null || edTextHeld(edDraft()) !== null));
 // Whether the first shared settings file is being saved while a workspace without a file and without
 // unsaved changes shows: that Save decides which text its first change begins from. After it a choice
 // reads that text by itself (fmChange).
@@ -361,10 +363,13 @@ type FmEdit = { change?: { at: string; value: WpItem['value'] }; add?: { after: 
 // One question to the check: the text it passes with, or why it is not taken.
 async function fmAsk(workspace: string, body: { content: string } & FmEdit): Promise<FmChecked | string> {
   let answer: WorkflowOverlayPreview;
+  let arrived = false;
   try {
-    answer = (await edAnswer(post(`${overlayPath(workspace)}/validate`, body))) as WorkflowOverlayPreview;
+    const found = await edAnswer(post(`${overlayPath(workspace)}/validate`, body));
+    arrived = true;
+    answer = wfCheck(found, workspace);
   } catch (error) {
-    return error instanceof ActionError ? error.message : `The answer did not arrive (${errorMessage(error)}). Choose again.`;
+    return error instanceof ActionError ? error.message : `${edNoAnswer(arrived, error)}. Choose again.`;
   }
   return answer.valid ? { content: answer.content ?? body.content, projection: answer.projection, places: answer.places } : answer.diagnostic.message;
 }
@@ -382,7 +387,7 @@ function fmPassed(): FmBase | undefined {
 async function fmBase(workspace: string, run: number): Promise<FmBase | string | undefined> {
   let found: WorkflowOverlaySource;
   try {
-    found = payload<WorkflowOverlaySource>(await edAnswer(getText(overlayPath(workspace))));
+    found = wfSource(await edAnswer(getText(overlayPath(workspace))), workspace);
   } catch (error) {
     return `The workflow file could not be read (${errorMessage(error)}).`;
   }
@@ -619,7 +624,7 @@ function fmWaitOnBack(): void {
 }
 
 // The focus that waits on Back goes to the name of the step selected, once the page is read and, where
-// only a draft has that step, checked (wf.wanted); in the YAML view to the text at its cursor, once the
+// only a draft has that step, checked (wf.wanted); in the comparison to the open cell; in the YAML view to the text at its cursor, once the
 // file is read and checked. Where the person moved it, it stays.
 function fmReturn(): void {
   const draft = edDraft();
@@ -630,6 +635,8 @@ function fmReturn(): void {
   if (fm.returning && active !== null && hasDataset(active) && active.dataset?.wf === 'back') {
     if (edOpen()) {
       yamlFocus();
+    } else if (cwShows()) {
+      cwFocus(cw.open);
     } else if (wf.step !== null) {
       wfStepButton(wf.step)?.focus({ preventScroll: true });
     }
@@ -660,7 +667,7 @@ function fmUndoButton(text: string, name: string, run: () => void): HTMLButtonEl
   return node;
 }
 
-// The bar under either view: while the draft has unsaved changes what they are or the error of the
+// The bar under every view: while the draft has unsaved changes what they are or the error of the
 // text, the state of its check or of Save, what runs with them, and the buttons; after "Undo all" the
 // way back, until the next change; after a Save that it is saved, until then too; in each of these but
 // "Undo all", and alone, that a step was removed, with the way back (wsGoneNodes); else none.
@@ -741,7 +748,7 @@ function fmSaved(workspace: string, projection: WfShown): void {
   fm.saved = workspace;
   ed.undone = null;
   if (again) {
-    void loadWorkflowView(edOpen());
+    void loadWorkflowView(edOpen() || cwShows());
   } else {
     // The check that a step was waiting for ends with the draft.
     wfArrive(ed.drafts.has(workspace));

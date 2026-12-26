@@ -6,8 +6,8 @@
 // text turn parks too: its step runs again on Resume and at the reset, on the same iteration and MR
 // attempt, a rewrite the guard asked for starting anew. It does not start while the worktree is on another
 // branch, in a rebase or with unmerged files, and an edit made meanwhile goes to review. It commits on the
-// target pinned before the park, and an Abort that comes before the park wins. The shared helpers are
-// test/support/pause.ts's.
+// target pinned before the park, and an Abort that comes before the park wins. A saved pause or park of a
+// run on the classic engine is refused. The shared helpers are test/support/pause.ts's.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -1097,6 +1097,69 @@ test('Usage limit in the MR text turn of a workflow job, its worktree on another
     assert.deepEqual([(await jobs.read('app', 'L-21'))!.mr_attempts, await count(env, 'fake-claude'), at()], [1, 2, before]);
     assert.deepEqual((await statesTo(env, 'L-21')).slice(-3), ['preparing_mr', 'waiting_limit', 'needs_human']);
     assert.deepEqual(await deliveries(env, 'L-21'), ['mr_text needs_human human stop']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('A saved pause or park of a classic run in MR preparation: Resume by hand is refused with invalid_state and the way back, before its worktree is looked at, and job.json stays byte for byte; the reset hands a parked one to you with the same code and message', async () => {
+  const env = await newEnv('limit-mr-classic');
+  const repo = await newRepo(env, 'limit-mr-classic-repo', false);
+  const tickets = ['L-22', 'L-23', 'L-24'];
+  for (const ticket of tickets) {
+    await putTask(env, repo, ticket, `Classic ${ticket}`);
+  }
+  await script(env, tickets.flatMap((ticket) => [{ write: { 'README.md': `hello ${ticket}\n` }, text: 'iteration 1' }, LIMIT_ERROR]));
+  const jobs = new JobStore(env.state);
+  const file = (ticket: string): string => join(jobDir(env, ticket), 'job.json');
+  const save = async (ticket: string, change: (job: Record<string, any>) => Record<string, any>): Promise<void> => {
+    await writeFile(file(ticket), `${JSON.stringify(change(JSON.parse(await readFile(file(ticket), 'utf8'))), null, 2)}\n`);
+  };
+  const message = (ticket: string): string => `This run was made on the classic engine, which is gone. Start again with the files: sf abort app ${ticket}, then sf restart app ${ticket} --keep-files.`;
+  let served = await serve(env);
+  try {
+    for (const ticket of tickets) {
+      await call(served, 'start', { workspace: 'app', ticket });
+      await waitFor(served, ticket, 'awaiting_review', 1);
+      await call(served, 'mark_clean', { workspace: 'app', ticket });
+      await waitParked(env, ticket);
+    }
+    await stop(served);
+    // The records as a classic run left them: a park at the MR text turn, one at the conflict turn, and a pause of a run pinned to classic.
+    await save('L-22', ({ engine: _engine, ...job }) => ({ ...job, paused: { ...job.paused, mr: { target_ref: 'main', guard_turns: 1, previous_error: 'The guard found text.' } } }));
+    await save('L-23', (job) => ({ ...job, engine: 'classic', paused: { ...job.paused, step: 'mr_rebase', mr: { target_ref: 'main', source_commit: job.base_commit } } }));
+    await save('L-24', ({ limit: _limit, ...job }) => ({ ...job, state: 'paused', workflow_superseded: 'move', paused: { ...job.paused, step: null } }));
+    // The Task text changes meanwhile, and one worktree is gone: a refused Resume reports neither.
+    await writeFile(join(repo, '.software-factory', 'L-22.md'), `${task('L-22', 'Classic L-22')}\nOne more line.\n`);
+    git(repo, 'worktree', 'remove', '--force', worktreeOf(env, 'L-23'));
+    const saved = async (ticket: string): Promise<unknown[]> => [await readFile(file(ticket), 'utf8'), await eventsOf(env, ticket), await deliveries(env, ticket), await count(env, 'fake-claude')];
+
+    served = await serve(env);
+    for (const ticket of tickets) {
+      const before = await saved(ticket);
+      const answer = await callSocket(env.state, { command: 'resume', args: ['app', ticket] });
+      assert.equal(answer.ok, false, JSON.stringify(answer));
+      const { error } = answer as { error: { code: string; message: string } };
+      assert.deepEqual([error.code, error.message], ['invalid_state', message(ticket)]);
+      const reply = await runCli(env, ['resume', 'app', ticket]);
+      assert.deepEqual([reply.code, reply.stderr.includes(message(ticket))], [1, true], reply.stderr);
+      assert.deepEqual(await saved(ticket), before);
+    }
+
+    // The reset under a rule that resumes: both parked ones are handed to the user, and no turn starts.
+    assert.equal((await runCli(env, ['queue', 'on-limit', 'resume-then-queue'])).code, 0);
+    await stop(served);
+    for (const ticket of ['L-22', 'L-23']) {
+      await save(ticket, (job) => ({ ...job, limit: { ...job.limit, resets_at: new Date(Date.now() - 1000).toISOString() } }));
+    }
+    served = await serve(env);
+    for (const ticket of ['L-22', 'L-23']) {
+      const stopped = await waitFor(served, ticket, 'needs_human', 1);
+      assert.deepEqual([stopped.error.code, stopped.error.message], ['invalid_state', message(ticket)]);
+      assert.deepEqual((await statesTo(env, ticket)).slice(-3), ['preparing_mr', 'waiting_limit', 'needs_human']);
+      assert.equal((await eventsOf(env, ticket)).some((event) => event.type === 'task_changed'), false);
+    }
+    assert.deepEqual([(await jobs.read('app', 'L-24'))!.state, await count(env, 'fake-claude')], ['paused', 6]);
   } finally {
     await stop(served);
   }

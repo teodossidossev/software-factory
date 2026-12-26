@@ -5,7 +5,7 @@
 // its step's attempt (stampImplementerTurn), then the receipt of the turn running
 // (implementer.active.json) with its iteration and kind; at its settlement, without the job's lock
 // (close() settles while abort holds it), its record, the usage limit or the expired Claude login a
-// working turn's failure reports, or the usage limit of a turn of MR preparation that parks on one
+// working turn's failure reports, or the usage limit of an MR text turn that parks on one
 // (mrTurnParks; its absolute reset, shared with the park), and the receipt removed (a fused run's stamped turn
 // whose record could not be written settled as unknown: settleUnrecordedTurn);
 // the SDK messages go to events.jsonl scrubbed of the login's secrets; the first one that answers a
@@ -197,16 +197,16 @@ export function loginRecovery(failure: Failure, job: Job | undefined, at: string
   return kept.length >= LOGIN_RETRY_BUDGET ? { kind: 'exhausted' } : { kind: 'park', limit, retries: [...kept, at] };
 }
 
-// Whether a usage limit that cuts a turn of kind in the job's MR preparation parks it, by the claim's
-// frozen engine (jobEngine): on the classic one the MR text turn and a conflict turn, on the workflow
-// one the MR text turn alone, and no turn of a superseded claim.
+// Whether a usage limit that cuts a turn of kind in the job's MR preparation parks it: the MR text turn of
+// a run on the workflow engine alone. No turn of a run on the classic engine or pinned to it (superseded)
+// parks, and no conflict turn.
 export function mrTurnParks(job: Job, kind: TurnKind | undefined): boolean {
-  return kind === 'mr_text' ? jobEngine(job) === 'classic' || job.workflow_superseded === undefined : kind === 'rebase' && jobEngine(job) === 'classic';
+  return kind === 'mr_text' && job.engine === 'workflow' && job.workflow_superseded === undefined;
 }
 
-// Whether a usage limit may park a failed turn of MR preparation: one of a kind that parks (mrTurnParks;
-// kind as the turn's dequeue recorded it) that failed with session_failed or turn_failed. An expired
-// login does not.
+// Whether a usage limit may park a failed turn of MR preparation: its MR text turn where that parks
+// (mrTurnParks; kind as the turn's dequeue recorded it), failed with session_failed or turn_failed. An
+// expired login does not.
 export function mrLimitParkable(failure: Failure, job: Job | undefined, kind: TurnKind | undefined): job is Job {
   return job?.state === 'preparing_mr' && mrTurnParks(job, kind) && (failure.code === 'session_failed' || failure.code === 'turn_failed');
 }

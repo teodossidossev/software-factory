@@ -361,6 +361,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **Jobs.** A job that runs on the classic engine finishes there. Once new jobs no longer start on it, a job that stopped there can be opened, aborted or started again, not continued. Its records stay readable.
 > - **No way back.** Right before new jobs stop starting on the classic engine, a Git tag and a copy of the state folder are made. They are the only way back: the old version cannot read a newer state.
 > - **No engine argument (2026-12-26, SF-615).** The checks of a claim take no engine any more. This removes `design_needs_workflow`, which this document names above, and the classic-only rule on `last_review:enabled`. The routing rule and the refusal of `last_review:skills` stay.
+> - **MR preparation (2026-12-26, SF-618).** The park and replay of a classic MR preparation are gone. A saved park stays readable; its run is refused at Resume and starts again with `sf abort`, then `sf restart --keep-files`.
 
 > Amendment 2026-12-23: One shared settings file for all workspaces.
 >

@@ -75,7 +75,8 @@ export function formatEvent(raw: string): string[] {
   return describeEvent(raw)?.lines ?? [];
 }
 
-// The interrupted line of each step of a classic MR preparation that a usage limit parks (src/execution/mr-limit.ts).
+// The interrupted line of each step of MR preparation that a usage limit cut. A usage limit parks the MR text turn
+// (src/execution/mr-limit.ts); the other two lines are for the saved records of a run on the classic engine.
 const MR_LIMIT_CUTS: Readonly<Record<string, string>> = {
   mr_text: 'The usage limit cut the MR text turn; it runs again on Resume.',
   mr_rebase: 'The usage limit cut the conflict turn of MR preparation; the rebase was undone and runs again on Resume.',
@@ -391,7 +392,7 @@ function recordLines(record: Record<string, unknown>): string[] {
   }
   // A step the user's Pause interrupted, and a Task file changed while paused.
   if (record.type === 'interrupted') {
-    // A classic MR preparation's turn the usage limit cut: in words, never its step ID.
+    // MR preparation's turn the usage limit cut, a saved record's conflict turn among them: in words, never its step ID.
     const cut = typeof record.step === 'string' ? MR_LIMIT_CUTS[record.step] : undefined;
     if (cut !== undefined) {
       return [`${prefix} ${cut}`];

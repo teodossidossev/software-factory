@@ -134,6 +134,8 @@ test('the prompt holds the instructions and the Task file, nothing else', () => 
   // A change without code has its check too, and the repository's texts count like its code.
   assert.ok(prompt.includes('the Task must have a test plan (for a change without code: how the result is checked) and acceptance criteria;'));
   assert.ok(prompt.includes('- Codebase: check every claim of the Task about the repository (files, functions, behaviour, settings, texts) against it. A claim the repository contradicts is a `contradiction`, always a blocker,'));
+  // The factory adds the size finding itself (src/slices.ts), from a norm that the checker does not see.
+  assert.ok(prompt.includes('make no finding about the size of the change.'));
   // The paraphrase is asked first.
   assert.ok(prompt.indexOf('write paraphrase') < prompt.indexOf('Readiness, the Zero-Decision Rule'));
   for (const absent of ['<report>', '<patch>', '<settled_findings>', 'ledger', 'conversation', 'ChatGPT', '<rules>']) {

@@ -630,7 +630,7 @@ test('a workflow job stopped after three MR texts with a guarded name: sf retry 
 });
 
 test('a workflow guard stop (an invalid guard list) is no pin: its code and message survive sf serve\'s pickup, and once the list is right sf retry and sf say each reach ready', async () => {
-  // sf say keeps its run on the workflow, whose tests check is required: the workspace has one that passes.
+  // The workspace supplies a passing command for the required tests check.
   const { env, repo } = await guardEnv('guard-wf-stop', true, {}, { test_command: 'true' });
   await putTask(env, repo, 'T-1', 'Change README');
   await putTask(env, repo, 'T-2', 'Change README again');

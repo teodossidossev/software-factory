@@ -1006,7 +1006,7 @@ test("EC-10 the texts: e2eFixContent with and without ports and failing tests, t
   assert.equal(E2E_RUNNER, 'e2e');
 });
 
-test('a guarded run whose preparation fails before its sandbox\'s handshake (its run directory not made, its limit used up before the start) ends as the guard\'s sanitized sandbox_unavailable refusal; a classic run keeps its record', async () => {
+test('Pre-handshake failures produce a sanitized sandbox_unavailable with a guard and retain their detailed outcomes without one', async () => {
   // A workflow claim's guard (src/execution/workflow-command-launch.ts) whose launch would be allowed.
   const guarded = (): GuardedCommand => new GuardedCommand({
     context: { workspace: 'app', ticket: 'T-1', created_at: '2026-12-15T09:00:00.000Z', snapshot_digest: 'd'.repeat(64), step_id: 'run_e2e', attempt: null, iterations: 0, executor: { kind: 'command', handler: 'e2e' } },

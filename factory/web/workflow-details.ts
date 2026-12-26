@@ -1,29 +1,15 @@
-// workflow-details.js, the dashboard's script right before workflow-view.js (DASHBOARD_SCRIPTS in
-// src/dashboard.ts), built from web/workflow-details.ts into dist/web/: what the panel beside the rail
-// of the Workflow page says. Until a step is selected "Where you act", links to the user's own steps;
-// then that step's details in order: what it does with its actor, when it runs, its settings with their
-// current values and sources, the steps that read a plan beside its check ("Also reads this plan") and
-// at such a step its cost, a planning stage's routes in words or a job step's "By itself", "When it
-// stops for you" and "Your answers" (workflow-stops.js), what the workspace overlay may change on it,
-// whether it is the template's or which file adds it, with a link to its lines there (wfFileOrigin), and
-// its ID only with Show step IDs. A message after the merge has details of its own (workflow-landing.js). Every string of
-// the answer is set as text. A classic script, loaded in order with defer, sharing the page's globals
-// with the others. This file has no import or export on purpose: the compiler keeps it a script, so its
-// top-level names stay the page's globals.
+// workflow-details.js, workflow details beside the rail. Render values from the server as text.
 'use strict';
 
 const wfLower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 
-// A list of lines, one item each.
 function wfLines(className: string, lines: readonly string[]): HTMLElement {
   const list = el('ul', className);
   list.append(...lines.map((line) => el('li', '', line)));
   return list;
 }
 
-// A job step's routes and stops (workflow-stops.js), each part only when it has something: what
-// happens by itself, when it stops for the user and the user's answers there, for the step and the
-// groups around it.
+// Include enclosing groups so readers see the group routes and stops that apply to this step.
 function wfStepStops(shown: WfShown, step: WorkflowViewStep, groups: readonly WorkflowViewGroup[]): HTMLElement[] {
   const nodes = new Set([step.id, ...groups.map((group) => group.id)]);
   const itself = wpByItself(shown, nodes);
@@ -36,7 +22,6 @@ function wfStepStops(shown: WfShown, step: WorkflowViewStep, groups: readonly Wo
   ];
 }
 
-// A planning stage's routes in words: its loop and the loops back to it.
 function wfStageRoutes(shown: WfShown, stage: WorkflowViewPlanningStage): string[] {
   const stages = shown.planning?.stages ?? [];
   const label = (id: string): string => stages.find((item) => item.id === id)?.label ?? wpHuman(id);
@@ -46,7 +31,6 @@ function wfStageRoutes(shown: WfShown, stage: WorkflowViewPlanningStage): string
   });
 }
 
-// A titled part of the details.
 function wfPart(title: string, ...content: HTMLElement[]): HTMLElement {
   const part = el('section', 'wf-part');
   part.append(el('h4', '', title), ...content);
@@ -61,10 +45,8 @@ function wfList(rows: ReadonlyArray<[string, string]>, className = 'wf-dl'): HTM
   return list;
 }
 
-// The name of the step, the stage or the message.
 const wfName = (found: WfFound): string => (found.kind === 'stage' ? found.stage.label : found.kind === 'message' ? wpHuman(found.message.id) : wpStepWords(found.step).name);
 
-// The details' heading: that name, in the comparison after its workspace's.
 function wfHead(found: WfFound): HTMLElement {
   const head = el('div', 'wf-ihead');
   const name = wfName(found);
@@ -78,9 +60,8 @@ function wfStepId(step: string): HTMLElement {
   return id;
 }
 
-// The file that adds a step or a message, for whoever can edit as a link to its lines there. The browser
-// follows the link; before that a plain click gives the history entry that is left the address of these
-// details in Steps, so that Back opens them. A click with a key held, as for a new tab, leaves it as it is.
+// A plain click records the Steps panel in history so Back reopens it after viewing YAML.
+// Modified clicks keep the current history entry.
 function wfFileOrigin(shown: WfShown, id: string, file: 'shared' | 'overlay'): HTMLElement {
   const entry = file === 'shared' ? WP_ALL : shown.workspace;
   const name = ED_TARGET.file(entry);
@@ -101,7 +82,6 @@ function wfFileOrigin(shown: WfShown, id: string, file: 'shared' | 'overlay'): H
   return origin;
 }
 
-// Links to steps, each with when it runs; open: what a click on one does.
 function wfLinks(links: ReadonlyArray<{ key: string; name: string; when: string }>, open: (key: string) => void): HTMLElement {
   const list = el('ul', 'wf-acts');
   for (const { key, name, when } of links) {
@@ -114,9 +94,7 @@ function wfLinks(links: ReadonlyArray<{ key: string; name: string; when: string 
   return list;
 }
 
-// The plan check's part with a link to each step that is on and reads the plan beside it; none without
-// one. A click opens the step: on the rail the focus goes to its name, beside the text to its lines, in
-// the comparison to its first value (cwStep), and where none of these is there to Back.
+// In Steps, focus Back if there is no button for the linked step.
 function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElement[] {
   const links = (shown.planning?.steps ?? []).filter((step) => step.parent === stage.id && step.enabled).map((step) => ({ key: step.id, name: wpStepWords(step).name, when: '' }));
   return links.length === 0 ? [] : [wfPart('Also reads this plan', wfLinks(links, (key) => {
@@ -136,11 +114,6 @@ function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElem
   }))];
 }
 
-// The details of what is selected, in order: what it does with its actor, when it runs, its
-// settings, what a step that reads the plan costs or the plan check's links to those steps
-// (wfAlsoReads), a planning stage's routes or a job step's routes and stops (wfStepStops), what the
-// overlay may change, its origin, with Show step IDs its ID, and, but in the comparison, an added step's
-// way out (wsRemoval). A message's are wlDetails.
 function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   if (found.kind === 'message') {
     return wlDetails(shown, found.message);
@@ -156,8 +129,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     purpose.append(el('span', `wp-tag wp-a-${actor.token}`, actor.name), document.createTextNode(' '));
   }
   purpose.append(document.createTextNode(words.does));
-  // Without a timing of its own, a step in a parallel group runs at once with its siblings, or, in a
-  // sequential branch of one, after the step before it in that branch.
+  // A sequential branch shares the group's parallel timing, while its steps run in order.
   const branch = inParallel && groups.at(-1)?.kind === 'sequential';
   const when = words.when !== '' ? words.when : branch ? 'in order within its branch, beside the group\'s other branches' : inParallel ? 'at once with the other steps of its group' : 'in sequence';
   const plans = step !== null && wpReadsPlan(step);
@@ -171,7 +143,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   if (plans) {
     parts.push(wfPart('Cost', el('p', 'fs13', 'One more Claude session at every check of a plan. What it took stands on the ticket\'s page.')));
   }
-  // The planning's routes and readers go by a stage's ID, which one after the job may have too.
+  // After-job stages can share IDs with planning stages. Skip planning routes and readers for them.
   const landing = stage !== null && wlIsStage(shown, stage);
   parts.push(...(stage === null || landing ? [] : wfAlsoReads(shown, stage)));
   const routes = stage === null || landing ? [] : wfStageRoutes(shown, stage);
@@ -188,7 +160,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
       const item = el('li');
       item.append(el('code', '', path));
       if (path === 'insert_after[].step' && step !== null) {
-        // The ID itself only behind Show step IDs.
+        // Respect Show step IDs in the overlay hint too.
         item.append(document.createTextNode(` (the entry whose step.id is ${wp.ids ? step.id : 'this step\'s ID'})`));
       }
       return item;
@@ -204,7 +176,6 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   return step === null || wf.view === 'compare' ? parts : [...parts, ...wsRemoval(shown, step)];
 }
 
-// "Where you act": a link to each of the user's own steps, with when it runs.
 function wfWhereYouAct(shown: WfShown): HTMLElement[] {
   const links: Array<{ key: string; name: string; when: string }> = [];
   for (const row of wpPlanningRows(shown)) {

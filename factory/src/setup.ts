@@ -1,9 +1,5 @@
-// The dashboard's start screen, server side: the workspaces of the registry (list, add, remove)
-// and the tickets of each workspace (list the Task files without a live job, write a ticket draft
-// from the User's request, read a Task file's text and title for the board). It uses the same
-// registry file, validation and Task file reader and writer as `sf workspace add` and
-// `write_task`, so the CLI and the page agree; a job is started through the Execution, never from
-// here.
+// Server-side workspace and ticket actions for the dashboard.
+// Use the Execution lock for changes that could race a job start.
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { addAttachment, type Attachment, canHaveAttachments, listAttachments, readAttachment, removeAttachment } from './attachments.js';
@@ -32,22 +28,15 @@ import type { PlanningSource } from './workflow-schema.js';
 
 export const MAX_TITLE_CHARS = 200;
 export const MAX_REQUEST_BYTES = 64 * 1024;
-// The line that marks a Task file written from the dashboard and not yet rewritten by the
-// Context owner.
 export { DRAFT_MARKER, DRAFT_NOTE, draftContent, isDraft } from './task-file.js';
 
-// A workspace's row of the Setup: src/setup-display.ts.
 export type { WorkspaceRow } from './setup-display.js';
 
-// The workspaces payload's settings: the hand-over default (SF_HANDOFF) and the morning
-// digest's times, weekdays only and language (its model only in workspaces.json).
 export interface WorkspaceSettings {
   handoff_default: HandoffMode;
   digest: Omit<DigestSettings, 'model'>;
 }
 
-// Add workspace's optional fields; absent: SF_HANDOFF applies, the colour
-// by the name, no description, the name as the app, both digest switches off.
 export interface AddWorkspaceOptions {
   handoff?: HandoffMode;
   color?: WorkspaceColor;
@@ -56,13 +45,6 @@ export interface AddWorkspaceOptions {
   digest?: { track: boolean; my_work: boolean };
 }
 
-// The state of a ticket another one lands after, one rule for the board and the job page:
-// merged: its last job (live or archived) is pushed and merged into its base (the merge request
-// state the factory recorded, else Git: the branch tip is an ancestor of origin/<base> in the
-// workspace's checkout, only when no merge request state is recorded); pushed: pushed, not merged
-// by that rule, its Task file active or gone; running: a live job in any other state; planned: a
-// Task file (active or archived) and no live job, its job not merged (an archived Task file with a
-// pushed job not merged too); missing: none of these.
 export const DEPENDENCY_STATES = ['merged', 'pushed', 'running', 'planned', 'missing'] as const;
 export type DependencyState = (typeof DEPENDENCY_STATES)[number];
 
@@ -72,12 +54,9 @@ export interface DependencyRow {
   state: DependencyState;
 }
 
-// The Git answer of whether a pushed job's branch is merged is kept this long per ticket, so the
-// payload, built on every state change and page connect, runs no Git command beyond it.
+// Cache the Git merge check so dashboard refreshes can reuse it.
 export const MERGE_CHECK_TTL_MS = 30_000;
 
-// A live job's Task file and the tickets it lands after: the job page's Waits for, and the
-// board's Needed by of the tickets it waits for.
 export interface JobDependencies {
   workspace: string;
   ticket: string;
@@ -89,24 +68,17 @@ export interface TicketRow {
   ticket: string;
   title: string;
   base: string;
-  // True while the file still carries the draft marker.
   draft: boolean;
-  // The User's words of New ticket, kept for the conversation (not in the Task file), or null;
-  // owner: who plans it, from its .owner file next to them (chatgpt without one).
+  // The original request, stored outside the checkout.
   request: string | null;
   owner: TicketOwner;
-  // The ticket's planning chat link, from its .chat file next to them (a https://chatgpt.com/ URL
-  // or a Claude planner session link https://claude.ai/code/<session>), or null.
   planning_chat: string | null;
-  // The state of the ticket's last job when it ended, or null without a job.
+  // The finished job's state, or null if no unarchived job record exists.
   job: JobState | null;
-  // The tickets it lands after, with their states, in the order of the Task file.
   lands_after: DependencyRow[];
-  // Its images: .software-factory/<ticket>/, as listAttachments sees them.
   attachments: Attachment[];
 }
 
-// An archived Task file: .software-factory/archive/<ticket>.md.
 export interface ArchivedRow {
   workspace: string;
   ticket: string;
@@ -121,46 +93,38 @@ export interface TicketInput {
   title: string;
   request: string;
   owner?: TicketOwner;
-  // The Jira estimate that Fill from the issue read for this ticket (a planner skeleton only).
+  // The Jira estimate from Fill from the issue, used only for the planner draft.
   jira_points?: { issue: string; raw: number };
-  // The source the form shows (src/planning-source.ts createSource); absent: the workspace's.
+  // Omit to use the workspace's planning source.
   planning_source?: PlanningSource;
 }
 
 export interface SetupOptions {
   configDir: string;
   jobs: JobStore;
-  // Runs work under the Execution's lock, so a registry or ticket change and a job start never
-  // interleave. Its scope retires a finished job of the ticket within the same lock acquisition
-  // when the Task file is archived or deleted: the job leaves the Jobs list (archived in the state
-  // directory) and its worktree, if one was kept, is removed. sf serve binds it to
-  // Execution.exclusive.
+  // Share the job start lock so a start cannot race a registry or ticket change.
+  // Retire finished jobs under the same lock as the ticket action.
   exclusive: <T>(work: (scope: ExclusiveScope) => Promise<T>) => Promise<T>;
-  // The clock of the merge check's cache (tests); Date.now by default.
   now?: () => number;
-  // The tickets' history: New ticket records "created", Save "edited"; without it
-  // nothing is recorded.
   history?: TicketHistory;
-  // SF_HANDOFF (the workspaces payload's handoff_default); checkout by default.
+  // The SF_HANDOFF setting.
   handoffDefault?: HandoffMode;
-  // The issue read of a Jira Create and Refresh (none: both refused), and the run queue's lock of a
-  // ticket Refresh commits under (none: no queue lock).
+  // Required for Jira Create and Refresh.
   importer?: IssueImporter;
+  // The optional queue lock wraps the Refresh write.
   withTicket?: <T>(workspace: string, ticket: string, work: () => Promise<T>) => Promise<T>;
 }
 
-// The dependency rule's reads of a ticket's last job: src/setup-dependencies.ts.
 export { branchMerged, type JobFacts, lastArchivedJob, recordedMerge, ticketMerged } from './setup-dependencies.js';
 
 async function isFile(path: string): Promise<boolean> {
   try {
     return (await lstat(path)).isFile();
-  } catch { // lstat fails: not a file
+  } catch { // lstat failed, so the file check fails.
     return false;
   }
 }
 
-// The names of an action: invalid_name, then (with a ticket) invalid_ticket.
 export function checkNames(name: string, ticket?: string): void {
   if (!WORKSPACE_NAME_PATTERN.test(name)) {
     throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
@@ -170,7 +134,7 @@ export function checkNames(name: string, ticket?: string): void {
   }
 }
 
-// A ticket's images for its row; none when they cannot be listed (the row still shows).
+// Keep the ticket visible if listing its attachments fails.
 async function attachmentsOf(workspace: Workspace, ticket: string): Promise<Attachment[]> {
   if (!canHaveAttachments(ticket)) {
     return [];
@@ -186,7 +150,7 @@ async function attachmentsOf(workspace: Workspace, ticket: string): Promise<Atta
 async function isDirectory(path: string): Promise<boolean> {
   try {
     return (await lstat(path)).isDirectory();
-  } catch { // lstat fails: not a directory
+  } catch { // lstat failed, so the directory check fails.
     return false;
   }
 }
@@ -195,12 +159,11 @@ async function exists(path: string): Promise<boolean> {
   try {
     await lstat(path);
     return true;
-  } catch { // lstat fails: nothing exists there
+  } catch { // lstat failed, so treat the path as absent.
     return false;
   }
 }
 
-// The checkout's default branch: the branch origin/HEAD points at, else "main".
 export async function defaultBranch(checkout: string): Promise<string> {
   const result = await runGit(checkout, ['symbolic-ref', '--short', '--quiet', 'refs/remotes/origin/HEAD']);
   const ref = result.stdout.toString('utf8').trim();
@@ -208,11 +171,9 @@ export async function defaultBranch(checkout: string): Promise<string> {
   return result.code === 0 && match !== null ? match[1]! : 'main';
 }
 
-// A row's plan source; another failure than the workflow's is logged and shown as planner with a problem.
 const rowSource = (name: string, configRoot: string): Promise<PlanningSourceState> => readPlanningSource(name, configRoot).catch((error: unknown) => (
   console.error(error), { planning_source: 'planner' as const, planning_problem: 'The workspace\'s workflow could not be read.' }));
 
-// The User's words of New ticket for a ticket: <state dir>/requests/<workspace>/<ticket>.<ext>.
 export function requestFile(stateDir: string, workspace: string, ticket: string, ext = 'md'): string {
   return join(stateDir, 'requests', workspace, `${ticket}.${ext}`);
 }
@@ -226,11 +187,7 @@ export class Setup {
   readonly #handoffDefault: HandoffMode;
   readonly #importer: IssueImporter | undefined;
   readonly #withTicket: SetupOptions['withTicket'];
-  // "<workspace>/<ticket>" -> the Git answer of branchMerged for the job's branch, and when.
   readonly #mergeChecks = new Map<string, { at: number; branch: string; merged: boolean }>();
-  // The lists' reads of Task files (tickets, jobDependencies, chains, archivedTickets, taskTitle),
-  // one entry per path, read again when the file changed (src/setup-display.ts); its reads count
-  // the content reads (tests).
   readonly display = new FileCache(taskDisplay);
 
   constructor(options: SetupOptions) {
@@ -244,14 +201,11 @@ export class Setup {
     this.#withTicket = options.withTicket;
   }
 
-  // The history record of a write by the User, or none without a history.
   #record(name: string, ticket: string, kind: 'created' | 'edited'): ((sha256: string) => Promise<void>) | undefined {
     const history = this.#history;
     return history === undefined ? undefined : (sha256) => history.append(name, ticket, { kind, by: 'you', sha256 });
   }
 
-  // The registry's workspaces, sorted, from one read of every job directory, by workspace: its live
-  // jobs (liveJobCount) and New ticket's fields.
   async workspaces(): Promise<WorkspaceRow[]> {
     const { workspaces } = await loadRegistry(this.#configDir);
     const dirs = await jobDirsByWorkspace(this.#jobs);
@@ -273,27 +227,19 @@ export class Setup {
     return rows;
   }
 
-  // The workspaces payload's settings.
   async workspaceSettings(): Promise<WorkspaceSettings> {
     const { model: _model, ...digest } = digestSettings(await loadRegistry(this.#configDir));
     return { handoff_default: this.#handoffDefault, digest };
   }
 
-  // The hand-over setting of the workspace: its own handoff in workspaces.json (an own property of
-  // a valid name, as resolveWorkspace reads it), else SF_HANDOFF (checkout when none was given),
-  // also for a name the registry does not hold. A registry that cannot be read throws as
-  // loadRegistry throws.
+  // Unregistered names also use the default handoff.
   async handoffOf(name: string): Promise<HandoffMode> {
     const { workspaces } = await loadRegistry(this.#configDir);
     const entry = WORKSPACE_NAME_PATTERN.test(name) && Object.hasOwn(workspaces, name) ? workspaces[name] : undefined;
     return entry?.handoff ?? this.#handoffDefault;
   }
 
-  // The same rules as `sf workspace add <name> --read <path> [--handoff ...] [--color ...]`: the name
-  // pattern, an absolute path that is the root of a non-bare Git work tree, a name not registered
-  // yet. handoff: the workspace's own hand-over setting; undefined: SF_HANDOFF applies. color: its
-  // colour on the board; undefined: the hash of its name. description, app and digest: the morning
-  // digest's.
+  // The path must be the root of a non-bare Git worktree.
   addWorkspace(name: string, path: string, options: AddWorkspaceOptions = {}): Promise<WorkspaceRow> {
     return this.#exclusive(async () => {
       checkNames(name);
@@ -316,13 +262,6 @@ export class Setup {
     });
   }
 
-  // Edit of an existing workspace: the fields given replace the entry's, the others stay as stored
-  // (src/registry.ts editedEntry); work_checkout, rules_skip, guard and test_command stay. A path
-  // left out keeps the stored checkout without checking it again; one given is validated as
-  // Add does; changing it is refused while the workspace has a live job (workspace_busy), the other
-  // fields change at any time. The name cannot change. auto_land true is refused (workspace_invalid,
-  // nothing saved) for a workspace that may not set it (autoLandEligible) and with another handoff
-  // than "off"; false removes it, absent keeps it.
   editWorkspace(name: string, edit: Omit<WorkspaceEdit, 'read_checkout'> & { path?: string }): Promise<WorkspaceRow> {
     return this.#exclusive(async () => {
       checkNames(name);
@@ -342,7 +281,6 @@ export class Setup {
         throw new FactoryError('workspace_invalid', 'Landing on its own needs "handoff": "off".');
       }
       const current = await realpath(entry.read_checkout).catch(() => entry.read_checkout);
-      // No path: the stored checkout stays, as it is (not verified again).
       const real = edit.path === undefined ? current : await verifyCheckout(edit.path, 'path');
       if (real !== current && real !== entry.read_checkout) {
         const live = (await this.#jobs.list()).filter((job) => job.workspace === name && !TERMINAL_STATES.includes(job.state));
@@ -359,9 +297,6 @@ export class Setup {
     });
   }
 
-  // The morning digest's settings of the Setup and the Digest page: the times (1 to 4 distinct
-  // HH:MM, written sorted, replacing a stored `at`), weekdays only and the language; only the keys
-  // given change, and the model stays as workspaces.json has it.
   saveDigestSettings(input: { times?: string[]; weekdays_only?: boolean; language?: string }): Promise<WorkspaceSettings['digest']> {
     return this.#exclusive(async () => {
       if (input.times !== undefined && !digestTimesSchema.safeParse(input.times).success) {
@@ -372,7 +307,6 @@ export class Setup {
         throw new FactoryError('invalid_digest_settings', `The language must be 1 to ${MAX_LANGUAGE_CHARS} characters.`);
       }
       const registry: Registry = await loadRegistry(this.#configDir);
-      // A save that writes times removes a stored at.
       const { at: _at, ...withoutAt } = registry.digest ?? {};
       registry.digest = {
         ...(input.times !== undefined ? { ...withoutAt, times: [...input.times].sort() } : registry.digest),
@@ -385,7 +319,7 @@ export class Setup {
     });
   }
 
-  // Refused while a job of the workspace is live: its session and branch belong to the checkout.
+  // A live job needs its workspace to keep its session and branch.
   removeWorkspace(name: string): Promise<{ removed: string }> {
     return this.#exclusive(async () => {
       checkNames(name);
@@ -403,19 +337,10 @@ export class Setup {
     });
   }
 
-  // The Task files of every usable workspace, sorted by workspace and ticket, each with its fields,
-  // its text and its job. A file that is not a Task file (no front matter, another ticket, no
-  // title) is skipped, as `start` would refuse it anyway. With withArchived, the archived ones too
-  // (.software-factory/archive/, archived: true), after the active ones of each workspace. A folder
-  // that is not plain (checkTaskFolders: a link out of the checkout) is skipped. The files are read
-  // through the display cache; reads: the build's shared reads (src/setup-reads.ts taskFiles).
   #taskFiles(withArchived = false, reads?: SetupReads): ReturnType<typeof taskFiles> {
     return taskFiles(this.#configDir, this.#jobs, this.display, withArchived, reads);
   }
 
-  // The Task files whose ticket has no live job, sorted by workspace and ticket, each with the
-  // tickets it lands after and their states. reads: the build's shared reads (src/setup-reads.ts),
-  // its workspaces, folders, job records and dependency states shared with the build's other lists.
   async tickets(reads?: SetupReads): Promise<TicketRow[]> {
     const states = this.#dependencyStates(false, reads);
     const rows: TicketRow[] = [];
@@ -432,8 +357,6 @@ export class Setup {
     return rows;
   }
 
-  // The Task files whose ticket has a live job and lands after another ticket, with the
-  // states of those tickets. reads: the build's shared reads, as for tickets.
   async jobDependencies(reads?: SetupReads): Promise<JobDependencies[]> {
     const states = this.#dependencyStates(false, reads);
     const rows: JobDependencies[] = [];
@@ -446,36 +369,25 @@ export class Setup {
     return rows;
   }
 
-  // The chains of parts of the Task files, active and archived (src/chains.ts), with the
-  // dependency rule's states. reads: the build's shared reads, as for tickets.
   async chains(reads?: SetupReads): Promise<ChainRow[]> {
     return chainRows(await this.#taskFiles(true, reads), this.#dependencyStates(false, reads));
   }
 
-  // The states of the tickets refs names (the run queue's merged check), in their order;
-  // fresh: the Git answer of whether a pushed job is merged is asked again, not taken from the
-  // MERGE_CHECK_TTL_MS cache (and the cache gets the new answer). reads: a build's shared reads
-  // (the queue view's), whose states are worked out once for the build; never with fresh.
+  // Fresh checks reread job and Task records and bypass the cached Git merge result.
+  // Save the new Git result for later dashboard refreshes.
   dependencyStates(refs: TicketRef[], { fresh }: { fresh: boolean }, reads?: SetupReads): Promise<DependencyRow[]> {
     return this.#dependencyStates(fresh, fresh ? undefined : reads)(refs);
   }
 
-  // The workspace as the automatic landing reads it (its autoLand, checkouts, test and e2e
-  // commands), from the registry as it is now, at each call.
   deliveryWorkspace(name: string): Promise<Workspace> {
     return resolveWorkspace(name, this.#configDir);
   }
 
-  // The base of the ticket's last job, live or archived (the branch it is merged into), or
-  // undefined without one: where the run queue fetches before it checks again whether the ticket is
-  // merged.
   async lastJobBase(ref: TicketRef): Promise<string | undefined> {
     const current = await this.#jobs.read(ref.workspace, ref.ticket).catch(() => undefined);
     return (current ?? (await this.#lastArchivedJob(ref)))?.base;
   }
 
-  // The states of tickets, each worked out once per call of the returned function's owner (one
-  // payload), or with reads once per build, the registry read once. fresh: see dependencyStates.
   #dependencyStates(fresh = false, reads?: SetupReads): (refs: TicketRef[]) => Promise<DependencyRow[]> {
     const known = new Map<string, Promise<DependencyState>>();
     let registry: Promise<Registry> | undefined;
@@ -494,8 +406,6 @@ export class Setup {
     };
   }
 
-  // The dependency rule (DependencyState) for one ticket; entry: its workspace's registration, if
-  // any. A job record that cannot be read counts as none. fresh: see dependencyStates.
   async #dependencyState(ref: TicketRef, entry: WorkspaceEntry | undefined, fresh: boolean, reads?: SetupReads): Promise<DependencyState> {
     const current = await jobOf(this.#jobs, ref.workspace, ref.ticket, reads).catch(() => undefined);
     if (current !== undefined && !TERMINAL_STATES.includes(current.state)) {
@@ -509,7 +419,7 @@ export class Setup {
       if (await this.#merged(ref, last, entry, fresh)) {
         return 'merged';
       }
-      // An archived Task file whose job was not merged counts as planned (the Task's rule).
+      // An archived Task without a merge counts as planned even with a pushed job.
       return archived ? 'planned' : 'pushed';
     }
     return active || archived ? 'planned' : 'missing';
@@ -519,8 +429,7 @@ export class Setup {
     return lastArchivedJob(this.#jobs, ref);
   }
 
-  // Merged by recordedMerge; only without a recorded answer does Git decide, its answer kept
-  // MERGE_CHECK_TTL_MS per ticket (fresh: asked again).
+  // The landing event and recorded MR state take precedence over local Git refs, in that order.
   async #merged(ref: TicketRef, job: JobFacts, entry: WorkspaceEntry | undefined, fresh: boolean): Promise<boolean> {
     const recorded = await recordedMerge(job);
     if (recorded !== undefined) {
@@ -540,32 +449,26 @@ export class Setup {
     return merged;
   }
 
-  // The workspace of an attachment action, with its name checked; the ticket's rules are
-  // the attachments module's.
   async #attachmentWorkspace(name: string): Promise<Workspace> {
     checkNames(name);
     return resolveWorkspace(name, this.#configDir);
   }
 
-  // Adds one image to the ticket under file, or the next number; under the Execution's
-  // lock, so a job cannot start between the guard and the write.
+  // Hold the lock so no job starts between the attachment check and write.
   addAttachment(name: string, ticket: string, data: Uint8Array, file?: string): Promise<Attachment> {
     return this.#exclusive(async () => addAttachment(await this.#attachmentWorkspace(name), ticket, data, this.#jobs, file));
   }
 
-  // Removes one image of the ticket, under the same lock and guard.
+  // Hold the lock across the attachment check and removal.
   removeAttachment(name: string, ticket: string, file: string): Promise<{ name: string }> {
     return this.#exclusive(async () => removeAttachment(await this.#attachmentWorkspace(name), ticket, file, this.#jobs));
   }
 
-  // One image of the ticket with its bytes.
   async readAttachment(name: string, ticket: string, file: string): Promise<Attachment & { data: Buffer }> {
     return readAttachment(await this.#attachmentWorkspace(name), ticket, file);
   }
 
-  // The User's words of New ticket live in the state directory, next to the jobs, never in the
-  // repository: <state dir>/requests/<workspace>/<ticket>.md; who plans the ticket next to them,
-  // in <ticket>.owner (ext "owner"), and its planning chat link in <ticket>.chat (ext "chat").
+  // The request and its .owner and .chat sidecars live in the state directory.
   #requestPath(name: string, ticket: string, ext = 'md'): string {
     return requestFile(dirname(this.#jobs.root), name, ticket, ext);
   }
@@ -573,13 +476,11 @@ export class Setup {
   async #readRequest(name: string, ticket: string, ext = 'md'): Promise<string | null> {
     try {
       return await readFile(this.#requestPath(name, ticket, ext), 'utf8');
-    } catch { // no request file: null
+    } catch { // A missing or unreadable request counts as absent.
       return null;
     }
   }
 
-  // The ticket page's switch of who plans the ticket: its .owner file, rewritten; the same name and
-  // live-job checks as the other ticket actions, and a Task file listed as a ticket. Its row.
   setTicketOwner(name: string, ticket: string, owner: TicketOwner): Promise<TicketRow> {
     return this.#exclusive(async () => {
       await this.#ticketTarget(name, ticket);
@@ -597,9 +498,7 @@ export class Setup {
     await writeFileAtomic(this.#requestPath(name, ticket, 'owner'), Buffer.from(ownerOf(owner), 'utf8'));
   }
 
-  // The ticket's planning chat link: its .chat file next to the request (ext "chat"), saved as
-  // planningChatUrl returns it, or removed with null. Unlike the owner's switch it is allowed while a
-  // job of the ticket is live (the job's card shows it); the ticket's active Task file must exist.
+  // A live job can receive a chat link while its active Task file exists. Null removes the link.
   async setPlanningChat(name: string, ticket: string, url: string | null): Promise<{ workspace: string; ticket: string; planning_chat: string | null }> {
     checkNames(name, ticket);
     const link = url === null ? null : planningChatUrl(url);
@@ -616,9 +515,7 @@ export class Setup {
     return { workspace: name, ticket, planning_chat: link };
   }
 
-  // Who plans the ticket and its planning chat link, for a job's planner block; names that are
-  // not a workspace's and a ticket's read as chatgpt without a link.
-  // reads: a build's shared reads, which list the workspace's request folder once: a file it does not list is read as none.
+  // Shared reads list the request folder once and treat unlisted files as absent.
   async planningOf(name: string, ticket: string, reads?: SetupReads): Promise<{ owner: TicketOwner; planning_chat: string | null }> {
     if (!WORKSPACE_NAME_PATTERN.test(name) || !TICKET_PATTERN.test(ticket)) {
       return { owner: 'chatgpt', planning_chat: null };
@@ -628,9 +525,8 @@ export class Setup {
     return { owner: ownerOf(await read('owner')), planning_chat: storedChatUrl(await read('chat')) };
   }
 
-  // The workspace of a ticket action, with both names checked; a live job refuses it, and so does
-  // a .software-factory or archive folder that is not plain (checkTaskFolders). jobEnded:
-  // the ticket has a finished job, read under the lock of the action that retires it.
+  // Call under the Execution lock to keep the job check valid through the ticket action.
+  // Check for linked Task folders before any file change.
   async #ticketTarget(name: string, ticket: string): Promise<{ workspace: Workspace; dir: string; jobEnded: boolean }> {
     checkNames(name, ticket);
     const workspace = await resolveWorkspace(name, this.#configDir);
@@ -642,23 +538,16 @@ export class Setup {
     return { workspace, dir: join(workspace.workCheckout, TASK_DIR), jobEnded: job !== undefined };
   }
 
-  // A finished job of the ticket leaves the Jobs list before its Task file goes, in the same lock
-  // acquisition as the check that found it: its Retired, undefined without one.
   async #retire(scope: ExclusiveScope, name: string, ticket: string, jobEnded: boolean, landingId?: string): Promise<Retired | undefined> {
     return jobEnded ? scope.retireFinished(name, ticket, landingId) : undefined;
   }
 
-  // Moves <ticket>.md (and <ticket>.mr.md) into .software-factory/archive/, replacing an older
-  // archived copy, then the ticket's images (the folder <ticket>/, replacing an older archive/<ticket>/);
-  // a finished job of the ticket is archived first (retired: its Retired). All under one lock
-  // acquisition: check, retire the job, then move the files. A failed retirement moves nothing; a
-  // file operation that fails after it leaves the job archived and the files as far as they got.
-  // landingId: the automatic landing's own archive (src/execution/auto-land.ts; without it an owned ticket is refused,
-  // landing_in_progress), which also finishes one cut off after the Task file moved (its MR text and images).
+  // Retire the job before moving files. A failed move can leave the job archived.
+  // Pass the owning landing's ID to retire its job or resume an interrupted archive.
   archiveTicket(name: string, ticket: string, landingId?: string): Promise<{ workspace: string; ticket: string; path: string; jobArchived: boolean; retired?: Retired }> {
     return this.#exclusive(async (scope) => {
       const target = await this.#ticketTarget(name, ticket);
-      // The landing's replay of an archive cut off after its Task file moved: the MR text and the images still active follow it.
+      // If the Task already moved, finish archiving the MR text and attachments.
       const replay = landingId !== undefined && !(await isFile(join(target.dir, `${ticket}.md`))) && (await isFile(join(target.dir, ARCHIVE_DIR, `${ticket}.md`)));
       if (!replay && !(await isFile(join(target.dir, `${ticket}.md`)))) {
         throw new FactoryError('task_not_found', `${TASK_DIR}/${ticket}.md does not exist in workspace "${name}".`);
@@ -674,7 +563,7 @@ export class Setup {
       for (const file of files) {
         await rename(join(target.dir, file), join(target.dir, ARCHIVE_DIR, file));
       }
-      // The older archived images go with the older archived Task file, images or not now; a replay only when it has images to move.
+      // A fresh archive clears old images. A replay preserves images it already moved.
       if (canHaveAttachments(ticket) && (!replay || (await isDirectory(join(target.dir, ticket))))) {
         await rm(join(target.dir, ARCHIVE_DIR, ticket), { recursive: true, force: true });
         if (await isDirectory(join(target.dir, ticket))) {
@@ -685,8 +574,6 @@ export class Setup {
     });
   }
 
-  // Moves an archived Task file (and its MR text) back, then its images; refused when the
-  // ticket has a Task file or an images folder.
   restoreTicket(name: string, ticket: string): Promise<{ workspace: string; ticket: string; path: string }> {
     return this.#exclusive(async () => {
       const { dir } = await this.#ticketTarget(name, ticket);
@@ -712,10 +599,7 @@ export class Setup {
     });
   }
 
-  // Deletes the Task file and the MR text of the ticket, active or archived, its images (<ticket>/
-  // and archive/<ticket>/) and the stored request; a finished job of the ticket is archived first
-  // (its history stays in the state directory, and so does the ticket's history file, on purpose).
-  // The same order and failure behaviour as archiveTicket.
+  // Use the same retirement order as archiveTicket. Keep the job and ticket histories.
   deleteTicket(name: string, ticket: string): Promise<{ workspace: string; ticket: string; deleted: string[]; jobArchived: boolean }> {
     return this.#exclusive(async (scope) => {
       const target = await this.#ticketTarget(name, ticket);
@@ -750,15 +634,11 @@ export class Setup {
     });
   }
 
-  // The text of a ticket's Task file (archived: its copy in the archive), through the Task file
-  // reader: both names checked, a regular file of valid Task content, else a refusal.
   async taskText(name: string, ticket: string, archived = false): Promise<string> {
     checkNames(name, ticket);
     return readTask(await resolveWorkspace(name, this.#configDir), ticket, archived);
   }
 
-  // The planned ticket page's Task file: its text through the Task file reader (as
-  // taskText), its sha256 (the version a Save starts from) and its modification time.
   async taskFile(name: string, ticket: string): Promise<{ text: string; sha256: string; mtime: string }> {
     const text = await this.taskText(name, ticket);
     const workspace = await resolveWorkspace(name, this.#configDir);
@@ -766,9 +646,7 @@ export class Setup {
     return { text, sha256: taskSha256(text), mtime: stats.mtime.toISOString() };
   }
 
-  // Save on the planned ticket page: the whole Task file through the Task file writer (its
-  // validation, its refusal while a job of the ticket runs), only over the version the page read
-  // (sha256; another one is task_changed), recorded as "edited" by you.
+  // Pass the SHA-256 of the version the edit started from to prevent overwrites.
   saveTask(name: string, ticket: string, content: string, sha256: string): Promise<WriteTaskResult> {
     return this.#exclusive(async () => {
       checkNames(name, ticket);
@@ -777,7 +655,6 @@ export class Setup {
     });
   }
 
-  // Approve plan (sf plan approve, the ticket page): refused as a ticket action (a live job too), then src/plan-approval.ts.
   approvePlan(name: string, ticket: string, expectedSha256?: string, proposalId?: string): Promise<PlanApproval> {
     return this.#exclusive(async () => {
       if (this.#history === undefined) throw new FactoryError('setup_unavailable', 'The ticket history is not available.');
@@ -785,12 +662,7 @@ export class Setup {
     });
   }
 
-  // The title of a ticket's Task file, read from the active file or, when it is not there, from
-  // its archived copy; null when there is none to read (a deleted Task file, an
-  // unregistered workspace, a folder that is not plain): the card falls back to the branch. Read for every job on
-  // every refresh, so only the registry and the file are read (no Git check of the checkout); the
-  // title is display text, never a decision. reads: a build's shared reads (the registry and each
-  // checkout's folder check once).
+  // Use only for display. Skip Git checkout verification on refresh and return null for no title.
   async taskTitle(name: string, ticket: string, reads?: SetupReads): Promise<string | null> {
     try {
       const { workspaces } = await (reads?.registry(this.#configDir) ?? loadRegistry(this.#configDir));
@@ -807,13 +679,11 @@ export class Setup {
         }
       }
       return null;
-    } catch { // none to read (an unregistered workspace, a deleted Task file): the card falls back to the branch
+    } catch { // A read or folder check failed, so the card falls back to the branch.
       return null;
     }
   }
 
-  // The archived Task files of every usable workspace, sorted by workspace and ticket, each titled
-  // by its front matter, else by its ticket. reads: the build's shared reads, as for tickets.
   async archivedTickets(reads?: SetupReads): Promise<ArchivedRow[]> {
     const rows: ArchivedRow[] = [];
     for (const { name, workspace } of await usableOf(this.#configDir, reads)) {
@@ -821,7 +691,7 @@ export class Setup {
       let names: string[];
       try {
         names = await taskFolderFiles(workspace, true, reads);
-      } catch { // no archive directory, or one that is not plain (a link out of the checkout): nothing archived in it
+      } catch { // Skip missing, unreadable or linked archive folders.
         continue;
       }
       for (const file of names) {
@@ -829,7 +699,7 @@ export class Setup {
         if (ticket === undefined) {
           continue;
         }
-        // An archived file over MAX_TASK_BYTES is not parsed by the cache: read whole (with reads, their shared read) for its title.
+        // Read oversized archived Tasks in full because the display cache skips parsing them.
         const shown = await displayOf(this.display, workspace, ticket, true, reads);
         const text = shown.bytes <= MAX_TASK_BYTES ? undefined : reads === undefined ? await readFile(join(dir, file), 'utf8') : (await reads.taskVersion(workspace, ticket, true)).bytes.toString('utf8');
         const fields = text === undefined ? shown.fields : parseFrontMatter(text);
@@ -839,18 +709,16 @@ export class Setup {
     return rows;
   }
 
-  // What New ticket and Refresh need of the Setup (src/setup-ticket.ts).
   #ticketDeps(): TicketDeps {
     return { configDir: this.#configDir, jobs: this.#jobs, exclusive: this.#exclusive, withTicket: this.#withTicket, importer: this.#importer, record: (name, ticket, kind) => this.#record(name, ticket, kind),
       writeOwner: (name, ticket, owner) => this.#writeOwner(name, ticket, owner), requestPath: (name, ticket) => this.#requestPath(name, ticket) };
   }
 
-  // New ticket: the planner skeleton or the Jira plan, by the workspace's plan source (src/setup-ticket.ts).
   createTicket(input: TicketInput): Promise<CreatedTicket> {
     return createTicket(this.#ticketDeps(), input);
   }
 
-  // Refresh of a Jira plan (sf plan refresh, the ticket page), over the version expectedSha256 when given.
+  // Pass the loaded Task's SHA-256 to reject a refresh from a stale page.
   refreshPlan(name: string, ticket: string, expectedSha256?: string): Promise<RefreshedPlan> {
     return refreshPlan(this.#ticketDeps(), name, ticket, expectedSha256);
   }

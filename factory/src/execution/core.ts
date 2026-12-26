@@ -1,9 +1,5 @@
-// The shared state and seams of the job lifecycle's parts: the job store, the config, the
-// live Implementer sessions and the running reviews of this process, the operation lock (locked),
-// the per-workspace Git lock (gitLocked), transition (every state change after the first, the seam
-// for notifications and for JOB_TRANSITIONS in src/jobs.ts), and the runner seams. No job
-// logic: the parts hold it. Core implements the narrow ports of ./ports.ts; each part takes
-// only the ports it uses, and src/execution.ts wires the parts to each other.
+// Shared state, locks and state transitions for the job lifecycle.
+// The operation lock is local to this process. Git locks span processes.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { withoutImageData } from '../attachments.js';
@@ -31,14 +27,11 @@ import { effectId } from '../workflow-continuation-journal.js';
 import { applyJobWrite, jobDiff, journaledEvent, type JobWriteInput, type JournalScope, journalOf, nextOrdinal, planEvent, recordEffect, savedEffect, withJournal } from './continuation-journal.js';
 import type { EventRecord } from '../job-events.js';
 
-// The state event of a journaled state change, from its saved write: its time, iteration, source,
-// destination and error.
 const stateEvent = (input: JobWriteInput): EventRecord => {
   const t = input.transition!;
   return { ts: t.updated_at, iteration: t.iteration, state: { from: t.from, to: t.to, ...(t.error !== null ? { error: t.error } : {}) } };
 };
 
-// The hand-over part's check of the sandbox's leftover config lock after a session (clearAfter).
 export type ClearAfter = (workspace: string, except: string | undefined, log: { job: Job; iteration: number }) => Promise<void>;
 
 export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, NoticePort, SettingsPort, StopPort {
@@ -49,36 +42,25 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   readonly #onStateChange: StateListener;
   readonly handbook: string;
   readonly live = new Map<string, Live>();
-  // The running review of each job, by "<workspace>/<ticket>".
   readonly reviews = new Map<string, RunningReview>();
-  // The operation lock: held or not, the turns waiting for it in order, and the holder's turn, which
-  // its async context carries (#holder) so unlocked can give the lock up for a while.
   #held = false;
   readonly #waiting: Array<() => void> = [];
   readonly #holder = new AsyncLocalStorage<object>();
   #turn: object | undefined;
-  // The operations under locked not settled yet.
   #pending = 0;
-  // One Git lock per workspace for the operations on the shared checkout; a lock file under the
-  // state directory serializes them with the other processes' (sf serve and the runners).
   readonly #gitLocks = new Map<string, Promise<unknown>>();
-  // Runner mode: the job; sf serve: the runners it talks to.
+  // Undefined in sf serve.
   readonly #runner: { workspace: string; ticket: string } | undefined;
   readonly runners: Runners | undefined;
-  // The /proc the sandbox's config lock check scans (ExecutionOptions.lockProc); undefined: the real one.
+  // Sandbox config lock checks scan the real /proc when this path is undefined.
   readonly lockProc: string | undefined;
-  // The run queue's limit max_running (ExecutionOptions.maxRunning); undefined: config.maxJobs.
+  // The run queue falls back to config.maxJobs when this getter is undefined.
   readonly maxRunning: (() => Promise<number>) | undefined;
-  // Setup's ticket archive (ExecutionOptions.archiveTicket), the automatic landing's id forwarded; undefined: none.
+  // Undefined when Setup is unavailable.
   readonly archiveTicket: ((workspace: string, ticket: string, landingId?: string) => Promise<Retired | undefined>) | undefined;
-  // The workflow's gates at the classic boundaries (execution/workflow-dispatch-steps.ts).
   readonly steps: WorkflowSteps;
-  // Runner mode: stop() was called; nothing new starts.
   #stopping = false;
-  // The stock continuations waiting for their classic handler's first change (continueOnFirstChange), by "<workspace>/<ticket>".
   readonly #pendingContinuations = new Map<string, { key: string; createdAt: string; applied: boolean }>();
-  // The hand-over part's clearAfter, set by src/execution.ts once it has built the part (the
-  // Core↔handover pair); afterSession throws before.
   #clearAfter: ClearAfter | undefined;
 
   constructor(config: Config, resolve: (name: string) => Promise<Workspace>, onStateChange: StateListener, handbook: string, options: ExecutionOptions) {
@@ -86,8 +68,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     this.jobs = new JobStore(config.stateDir);
     this.decisions = new DecisionRecorder({
       jobs: this.jobs, lockDir: join(config.stateDir, 'locks', 'decisions'),
-      // The workspace as the classic step used it: the one its site gives, else the live session's
-      // (frozen when it started) when the job has one, else the registry's entry now.
+      // Record the settings the operation used, including those frozen in a live session.
       observe: (job, ticket, used) => observeSettings(config, async () => used ?? this.live.get(`${job.workspace}/${job.ticket}`)?.workspace ?? resolve(job.workspace), this.jobs, job, ticket),
     });
     this.resolve = resolve;
@@ -102,23 +83,19 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     this.steps = new WorkflowSteps({ store: this, locks: this, settings: this });
   }
 
-  // Runs work (the classic handler of a stock command edge) as the staged continuation's adapter: its
-  // decision applied just before work's first change to the job's files (applyContinuation); once
-  // work ends, carried out when it was applied, dropped when work refused before any change
-  // (settleContinuation). The continuation's gate guards stay until then.
+  // Drop a continuation if its decision never applies. Otherwise keep its guards until settled.
+  // If work fails after applying it, keep it open so recovery can finish missing effects.
   async continueOnFirstChange<T>(job: Job, key: string, work: () => Promise<T>): Promise<T> {
     const id = `${job.workspace}/${job.ticket}`;
     const pending = { key, createdAt: job.created_at, applied: false };
     this.#pendingContinuations.set(id, pending);
     const ports = { store: this, locks: this, settings: this };
     try {
-      // The handler's effects are recorded against the continuation (continuationScope), in its journal
-      // when it has one (src/execution/continuation-journal.ts).
       const result = await continuationScope.run(key, () => withJournal(this.jobs, this.config.stateDir, job, key, work, () => this.applyInFlight(job)));
       await settleContinuation(ports, job, key, true);
       return result;
     } catch (error) {
-      // The handler's own failure is the reply; a settlement that fails too is logged beside it.
+      // Preserve the work's error even if settling the continuation fails too.
       await settleContinuation(ports, job, key, false).catch((failure: unknown) => console.error(failure));
       throw error;
     } finally {
@@ -136,17 +113,14 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     this.#stopping = true;
   }
 
-  // src/execution.ts, once the hand-over part is built.
   bindClearAfter(clearAfter: ClearAfter): void {
     this.#clearAfter = clearAfter;
   }
 
-  // The operations under locked not settled yet (Execution's idle).
   get pending(): number {
     return this.#pending;
   }
 
-  // One state-changing operation at a time.
   locked<T>(work: () => Promise<T>): Promise<T> {
     this.#pending += 1;
     const next = (async () => {
@@ -164,8 +138,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return next;
   }
 
-  // The lock given up while work runs (the operations waiting go first), then taken again at the end
-  // of the queue, by the holder's own turn; outside a turn that holds it, work simply runs.
+  // The holder gives up its turn and rejoins the back of the queue even if work throws.
   async unlocked<T>(work: () => Promise<T>): Promise<T> {
     const turn = this.#holder.getStore();
     if (turn === undefined || turn !== this.#turn) {
@@ -179,7 +152,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     }
   }
 
-  // The lock taken for a turn, in order.
   async #acquire(turn: object): Promise<object> {
     if (this.#held) {
       await new Promise<void>((resolve) => this.#waiting.push(resolve));
@@ -189,7 +161,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return turn;
   }
 
-  // The lock handed to the next turn waiting, or freed.
   #release(): void {
     this.#turn = undefined;
     const next = this.#waiting.shift();
@@ -200,23 +171,17 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     }
   }
 
-  // The job-scoped entry of the operation lock, for a mutation of that job (a command of the user,
-  // the dashboard's or MCP's, a queued request where sf serve queues it and where the runner applies
-  // it): in the same turn of the lock, before work's action checks, enqueue or effects, it is refused
-  // while a workflow decision of the job's current run is pending (#refusePending). The answer, Abort
-  // and Reset take locked instead. queued and work's reconciling: LockPort.lockedJob's.
+  // Refuse mutations with a pending decision while holding the same lock used for the mutation.
   lockedJob<T>(scope: JobScope, work: (reconciling: boolean) => Promise<T>, queued = false): Promise<T> {
     return this.locked(async () => work(await this.#refusePending(scope, queued)));
   }
 
-  // The stock continuation whose classic handler runs here for the job (continueOnFirstChange's).
   inFlight(scope: JobScope): string | undefined {
     return this.#pendingContinuations.get(`${scope.workspace}/${scope.ticket}`)?.key;
   }
 
-  // That continuation applied now, once, for the run it was staged for: before its handler's first
-  // change, to the job's files (JobStore's beforeChange) or the workflow's gate (a Retry's preparation
-  // reaches the gate before it writes any of the job's files).
+  // Apply the continuation before its first job file write or workflow gate, whichever comes first.
+  // Appending a log event alone skips JobStore's beforeChange hook.
   async applyInFlight(scope: JobScope): Promise<void> {
     const continuation = this.#pendingContinuations.get(`${scope.workspace}/${scope.ticket}`);
     if (continuation !== undefined && !continuation.applied) {
@@ -228,11 +193,8 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     }
   }
 
-  // A pending workflow decision refuses the job's mutation (workflow-decisions.ts's
-  // refusePendingDecision); a missing job is work's to refuse. A stock command's continuation not
-  // reconciled yet never blocks its own pickup: in sf serve the job's runner is started, which
-  // reconciles it first; a request queued for that runner goes (true: the runner checks it once it
-  // reconciled), any other mutation is refused meanwhile. Its own handler goes on past it.
+  // An open continuation blocks new mutations while the runner reconciles it.
+  // Its own handler can proceed. New requests may queue for the runner to check after recovery.
   async #refusePending(scope: JobScope, queued: boolean): Promise<boolean> {
     const job = await this.jobs.read(scope.workspace, scope.ticket);
     if (job === undefined) {
@@ -240,7 +202,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     }
     const ports = { store: this, locks: this, settings: this };
     const continuing = this.#pendingContinuations.get(`${scope.workspace}/${scope.ticket}`)?.createdAt === job.created_at;
-    // Recovery data that fails its checks proves no continuation: refusePendingDecision reports it.
+    // Start the runner only if the read proves an open continuation. The guard checks read errors.
     const open = !continuing && this.runners !== undefined && (await unreconciled(ports, job).catch(() => [] as string[])).length > 0;
     if (open) {
       await this.runners!.ensure(scope.workspace, scope.ticket);
@@ -249,8 +211,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return open && queued;
   }
 
-  // The checkout's Git operations of one workspace (fetch, worktree add and remove, branch
-  // delete, the commit and rebase at Clean, push) never interleave; the rest runs concurrently.
   gitLocked<T>(workspace: string, work: () => Promise<T>): Promise<T> {
     const previous = this.#gitLocks.get(workspace) ?? Promise.resolve();
     const path = join(this.config.stateDir, 'locks', `git-${workspace}.lock`);
@@ -259,11 +219,8 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return next;
   }
 
-  // Every state change after the first: refused (illegal_transition) before anything is written
-  // unless JOB_TRANSITIONS allows it. action: the step that changes the state, a literal
-  // at every call site. The state change's decision row (note: who decided, the result files) is
-  // recorded around its write; a refused change has none, and the record never changes its outcome.
-  // at: the change's time, when the site has recorded it already (ports.ts); else now.
+  // The decision record observes the transition and cannot decide its outcome.
+  // Pass `at` when the caller has already recorded the transition time.
   async transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[], note?: DecisionNote, at?: string): Promise<Job> {
     const journal = journalOf(job);
     if (journal !== undefined) {
@@ -284,10 +241,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     } catch (listenerError) {
       console.error(listenerError);
     }
-    // A finished workflow run (completed, aborted, failed) releases its agents' scratch for good
-    // (src/agent-scratch.ts); a release that fails is reported and leaves the folder in the job's.
-    // One pushed that may land by itself keeps it: the landing's recovery may resume its Implementer
-    // session (workflow-landing-recovery.ts keepsSession); its pin, Restart, Reset or archive releases it.
+    // Keep scratch for pushes where landing recovery may resume the Implementer session.
     if (TERMINAL_STATES.includes(to) && next.engine === 'workflow' && !(await keepsSession(this.resolve, next, from, action))) {
       await releaseAllAgentScratch(this.jobs.dir(next.workspace, next.ticket))
         .catch((scratchError: unknown) => console.error(`${next.workspace}/${next.ticket}: the agents' scratch could not be released: ${scratchError instanceof Error ? scratchError.message : String(scratchError)}`));
@@ -295,14 +249,11 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return next;
   }
 
-  // The job after a state change, refused (illegal_transition) unless JOB_TRANSITIONS allows it.
-  // What a pause interrupted is kept only while the job is paused or parked on a usage limit (with
-  // the limit); why the hand-over did not happen only while ready_for_human_review, and the
-  // hand-over only while handed_over, unless one of its steps was cut off (recover() repairs it).
+  // Keep the hand-over record if recovery needs to repair an interrupted step.
   #nextJob(job: Job, to: JobState, action: JobAction, error: { code: string; message: string } | undefined, at = now()): Job {
     checkTransition(job.state, to, action);
     const { error: _previous, paused, limit, handoff_skipped: skipped, handover, continuation_write: _write, ...rest } = job;
-    // The workflow decision this state change publishes (a gate's), written with it.
+    // Publish the gate's decision in the same write as the state it chose.
     const mark = this.steps.takeMark(job);
     return {
       ...rest, state: to, updated_at: at, ...(error !== undefined ? { error } : {}), ...(mark !== undefined ? { workflow_decision: mark } : {}),
@@ -313,11 +264,8 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     };
   }
 
-  // A state change of a journaled continuation's handler (src/execution/continuation-journal.ts):
-  // job_write transition/<to>/<n> and event state/<to>/<n>, n the change's ordinal to that state.
-  // Made once: a replay finds job.json written (its continuation_write) and appends only a missing
-  // state event, with its saved time, outside the decision record; a write recorded without its proof
-  // is made again from its saved fields.
+  // Tag job.json with continuation_write so replay can prove the saved write already happened.
+  // Replay can then append a missing state event without recording the decision again.
   async #journaledTransition(journal: JournalScope, job: Job, to: JobState, action: JobAction, error: { code: string; message: string } | undefined, lines: string[] | undefined, note: DecisionNote | undefined, at: string | undefined): Promise<Job> {
     const n = nextOrdinal(journal, to);
     const selector = `transition/${to}/${n}`;
@@ -330,14 +278,14 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     if (saved?.entry.done === true || (saved !== undefined && proved)) {
       next = current;
     } else {
+      // A saved write without proof must be applied from the journal's fields.
       if (input === undefined) {
         const built = this.#nextJob(job, to, action, error, at);
-        // The fields against job.json as it is (the handler's own changes to the job included).
-        // Saved redacted (a stop's message among them): the write applies the saved fields.
+        // Diff against the current job.json, including the handler's other writes.
+        // Apply the saved fields because the journal redacts them before it stores them.
         input = await recordEffect(journal, 'job_write', selector, { ...jobDiff(current, built), transition: { action, from: job.state, to, error: error ?? null, iteration: job.iteration, updated_at: built.updated_at } });
       }
-      // Its state event recorded (from the saved transition) before job.json moves, on a replay of a
-      // recorded write too (a cut may have come before its event): a cut after the write leaves it to append.
+      // Journal the event before writing job.json so recovery can append it after a crash.
       await planEvent(job, `state/${to}/${n}`, () => stateEvent(input!));
       next = applyJobWrite(current, input, tag);
       await this.decisions.record(next, input.transition!.from, input.transition!.iteration, action, note, () => this.jobs.write(next));
@@ -367,7 +315,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return job;
   }
 
-  // sf serve's runners; runner mode has none and never reaches the calls that need them.
   serveRunners(): Runners {
     if (this.runners === undefined) {
       throw new Error('Only sf serve starts and stops runners.');
@@ -375,7 +322,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return this.runners;
   }
 
-  // Runner mode's job; sf serve runs no turn and no review itself.
   runnerJob(): { workspace: string; ticket: string } {
     if (this.#runner === undefined) {
       throw new Error("Turns and reviews run in the job's runner, not in sf serve.");
@@ -383,9 +329,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return this.#runner;
   }
 
-  // Appends one message of a running review (review_message) or one Codex event of a running gate
-  // (gate_event), already redacted (src/redact.ts), to the job's events.jsonl, cut to its bound.
-  // reviewer: whose session a review_message is (the simplification pass's too).
+  // The caller must redact event text before passing it in for logging.
   appendLive(job: Job, type: 'review_message' | 'gate_event', raw: unknown, reviewer: string = REVIEWER): Promise<void> {
     const { value, truncated } = cutEvent(withoutImageData(raw));
     const cut = truncated ? { truncated: true as const } : {};
@@ -394,9 +338,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
       : { ts: now(), iteration: job.iteration, type, reviewer: GATE_REVIEWER, event: value, ...cut });
   }
 
-  // After a session of the job ended (an Implementer turn, the Claude review, the gate, the
-  // simplification pass; iteration: the one it worked on): the sandbox's leftover config lock goes,
-  // unless another job of the workspace runs. A failure is only logged; the job goes on.
+  // Bind the hand-over cleanup first. It logs failures and leaves locks other jobs may be using.
   afterSession(job: Job, iteration = job.iteration): Promise<void> {
     if (this.#clearAfter === undefined) {
       throw new Error('Core.afterSession before src/execution.ts bound the hand-over part.');
@@ -404,8 +346,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     return this.#clearAfter(job.workspace, job.ticket, { job, iteration });
   }
 
-  // A change of the job's merge request outside a state change: the listeners (the notification,
-  // the dashboard) hear of it as of a job that stays in its state.
+  // Report an MR change to listeners as a notification with the same source and destination state.
   announce(job: Job, lines: string[]): void {
     try {
       this.#onStateChange(job, job.state, lines);

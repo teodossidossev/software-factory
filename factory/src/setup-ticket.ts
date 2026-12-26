@@ -1,9 +1,6 @@
-// New ticket and Refresh of the start screen (src/setup.ts wires them): Create writes a planner
-// skeleton, or, in a workspace whose plan source is jira (src/planning-source.ts), the Jira plan of
-// the issue the ticket key names (src/jira-plan.ts); Refresh reads a Jira plan's issue again and
-// saves the changes. Both read Jira outside every lock; Create commits under the Execution's lock,
-// Refresh under the run queue's lock of the ticket, then the Execution's, then the Task write lock
-// (src/task-file.ts writeTaskWithText).
+// Create planner skeletons or Jira plans and refresh saved Jira plans.
+// Read Jira before locking. Refresh takes the queue's ticket lock, if available, so
+// the queue cannot start from a Task being replaced. Take the Execution and Task locks next.
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
@@ -21,10 +18,6 @@ import { refuseTakenKey } from './setup-ticket-keys.js';
 import { draftContent, jiraDraftRaw, readTask, type RecordWrite, TASK_DIR, taskSha256, writeTask, writeTaskWithText } from './task-file.js';
 import type { PlanningSource } from './workflow-schema.js';
 
-// What Create and Refresh need of the Setup: its settings folder, jobs and locks (exclusive, the
-// Execution's; withTicket, the run queue's lock of a ticket, none without the queue), the history
-// record of a write by the user, the ticket's .owner and request files in the state directory, and
-// the issue read (none: a Jira Create or Refresh is issue_import_unavailable).
 export interface TicketDeps {
   configDir: string;
   jobs: JobStore;
@@ -36,8 +29,7 @@ export interface TicketDeps {
   importer: IssueImporter | undefined;
 }
 
-// Create's answer: the ticket's place, its base and source; auto_planner (the workspace's, as this
-// create read it) for a planner ticket alone.
+// auto_planner is only returned for planner tickets.
 export interface CreatedTicket {
   workspace: string;
   ticket: string;
@@ -47,14 +39,12 @@ export interface CreatedTicket {
   auto_planner?: true;
 }
 
-// Refresh's answer: whether the Task changed, the sha256 of the Task as saved, and the estimate read.
 export interface RefreshedPlan {
   changed: boolean;
   sha256: string;
   jira_points: JiraPoints | null;
 }
 
-// The issue read of a Jira Create or Refresh; issue_import_unavailable without one.
 const importerOf = (deps: TicketDeps): IssueImporter => {
   if (deps.importer === undefined) {
     throw new FactoryError('issue_import_unavailable', 'The issue read is not available here.');
@@ -62,8 +52,7 @@ const importerOf = (deps: TicketDeps): IssueImporter => {
   return deps.importer;
 };
 
-// The workspace again under the lock, refused (workspace_invalid) when its checkout is no longer the
-// one the issue was read for.
+// Recheck under the lock so a Jira read cannot be applied to a different checkout.
 async function sameCheckout(deps: TicketDeps, name: string, ticket: string, before: Workspace): Promise<Workspace> {
   const now = await resolveWorkspace(name, deps.configDir);
   if (now.workCheckout !== before.workCheckout) {
@@ -72,22 +61,15 @@ async function sameCheckout(deps: TicketDeps, name: string, ticket: string, befo
   return now;
 }
 
-// New ticket: the workspace name, then the source (createSource, with the form's intent), then the
-// planner skeleton or the Jira plan.
 export async function createTicket(deps: TicketDeps, input: TicketInput): Promise<CreatedTicket> {
   checkNames(input.workspace);
   const source = await createSource(input.workspace, deps.configDir, input.planning_source);
   return source === 'jira' ? createJiraTicket(deps, input) : createPlannerTicket(deps, input);
 }
 
-// The Jira plan of New ticket: the key (ISSUE_KEY_PATTERN, issue_key_invalid), the ticket name, then
-// the issue read afresh outside the lock with the issue_import settings workspaces.json has (the
-// form's title, request and estimate are not used); the read refuses settings changed since.
-// Under the Execution's lock the source, the checkout and those issue_import settings (prefixes,
-// site, hook, points_field: issue_import_refused when any changed) are checked again, and the plan
-// is written only while no record holds the key (refuseTakenKey, under the Task write lock:
-// ticket_exists), recorded as created; the ticket's owner
-// is the form's (chatgpt by default), with no request file.
+// Read the issue with the workspace's import settings before locking. Recheck the
+// source, checkout and import settings before using that snapshot.
+// Jira supplies the title, request and estimate regardless of what the form submits.
 async function createJiraTicket(deps: TicketDeps, input: TicketInput): Promise<CreatedTicket> {
   const { workspace: name, ticket } = input;
   if (!ISSUE_KEY_PATTERN.test(ticket)) {
@@ -107,7 +89,7 @@ async function createJiraTicket(deps: TicketDeps, input: TicketInput): Promise<C
     await writeTask(workspace, ticket, renderJiraPlan(ticket, settings.site, base, issue), deps.jobs, {
       createOnly: true, refreshJira: true, refuseIf: () => refuseTakenKey(workspace, ticket, deps.jobs), record: deps.record(name, ticket, 'created'),
     });
-    // A new ticket starts without images: a folder left behind by a Task file removed by hand goes.
+    // After the Task write succeeds, remove any images left by a manually deleted Task.
     if (canHaveAttachments(ticket)) {
       await rm(join(workspace.workCheckout, TASK_DIR, ticket), { recursive: true, force: true });
     }
@@ -117,13 +99,7 @@ async function createJiraTicket(deps: TicketDeps, input: TicketInput): Promise<C
   });
 }
 
-// The planner skeleton of New ticket, under the Execution's lock: the names, the source checked again
-// for a planner Create (createSource: invalid_content when the workspace takes its plans from Jira
-// now, whatever the form's intent was), a one-line title, the request's bounds (it may be blank),
-// the Jira estimate as jiraDraftRaw allows it, then the skeleton through the Task file writer, only
-// while no record holds the key (refuseTakenKey, under the Task write lock: ticket_exists), the
-// user's words (an empty file for blank words) and the owner (chatgpt by default) in the state
-// directory, answered with the workspace's auto_planner.
+// Recheck the planning source under the lock in case it changed after Create began.
 async function createPlannerTicket(deps: TicketDeps, input: TicketInput): Promise<CreatedTicket> {
   return deps.exclusive(async () => {
     const { workspace: name, ticket } = input;
@@ -144,8 +120,7 @@ async function createPlannerTicket(deps: TicketDeps, input: TicketInput): Promis
     await writeTask(workspace, ticket, draftContent(ticket, title, base, jiraRaw), deps.jobs, {
       createOnly: true, refuseIf: () => refuseTakenKey(workspace, ticket, deps.jobs), record: deps.record(name, ticket, 'created'),
     });
-    // A new ticket starts without images: a folder left behind by a Task file removed by
-    // hand goes, once the skeleton is written (the writer's guard has passed).
+    // After the Task write succeeds, remove any images left by a manually deleted Task.
     if (canHaveAttachments(ticket)) {
       await rm(join(workspace.workCheckout, TASK_DIR, ticket), { recursive: true, force: true });
     }
@@ -155,15 +130,9 @@ async function createPlannerTicket(deps: TicketDeps, input: TicketInput): Promis
   });
 }
 
-// Refresh of a Jira plan (sf plan refresh, the ticket page): the names; the Task as saved now, its
-// sha256 the version refreshed (expectedSha256, the page's: task_changed when the file is another);
-// its saved source (jira_plan_missing without one, jira_plan_conflict when its managed data is not
-// intact), whatever the workspace's source is now, though its workflow must load; the issue read
-// again outside every lock, on the saved source's site, with the issue_import settings workspaces.json
-// has (planSettings). Under the run queue's lock of the ticket, the Execution's lock and the Task write
-// lock, the checkout, those settings (issue_import_refused when any changed), the file's sha256 and
-// its baseline are checked again and a live job (paused aside) refuses it, also when nothing changed;
-// a change is written with a new revision, every local byte and image kept, recorded as edited.
+// Use the saved Jira site even if the workspace's planning source changes.
+// The workflow must load. Recheck the checkout, Jira settings and Task version before writing.
+// The writer checks for a nonterminal, unpaused job even on a no-op.
 export async function refreshPlan(deps: TicketDeps, name: string, ticket: string, expectedSha256?: string): Promise<RefreshedPlan> {
   checkNames(name, ticket);
   const before = await resolveWorkspace(name, deps.configDir);
@@ -180,6 +149,7 @@ export async function refreshPlan(deps: TicketDeps, name: string, ticket: string
   const importer = importerOf(deps);
   const settings = await planSettings(name, deps.configDir, { site: plan.site });
   const issue = await importer.plan(name, ticket, { site: plan.site, settings });
+  // Refresh replaces the Jira-managed content and keeps local plan notes and attachments.
   const next = refreshedJiraPlan(text, ticket, issue);
   const changed = next !== text;
   const commit = (): Promise<{ result: { sha256: string } }> => deps.exclusive(async () => {

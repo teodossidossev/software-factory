@@ -1,84 +1,49 @@
-// planning-source.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after
-// planner.js, built from web/planning-source.ts into dist/web/: where a plan comes from. The New
-// ticket page (#new-ticket): the form on the left (Workspace, Key or Jira issue, Title, What you want,
-// Screenshots, Who plans it, the actions), What happens next on the right, drawn from the workspace's
-// workflow (GET api/workflows?workspace=<name>), Cancel at the top; leaving it with a draft asks
-// first (Discard this ticket?), from the top bar, the page select, Back and Forward alike. A
-// workspace whose plan source is a Jira issue (its row's planning_source) asks only for the issue
-// and creates and checks it (submitJiraPlan); a workspace whose workflow does not load says why and
-// plans with a planner session. The create of a planner ticket is setup.js submitTicket's. On the
-// planned ticket page, a Task with a saved Jira source shows its Jira source card with Refresh
-// instead of the Planning conversation (planner.js tkConversation). A classic script,
-// loaded in order with defer, sharing the page's globals with the others. This file has no import
-// or export on purpose: the compiler keeps it a script, so its top-level names stay the page's globals.
+// planning-source.js, handles the New ticket draft and plans sourced from Jira.
+// History can move while the draft is on screen awaiting a discard decision.
 'use strict';
 
-// ---------- New ticket ----------
-
-// The New ticket form's workspace row, or undefined while none is chosen.
 function ticketFormRow(): WorkspaceRow | undefined {
   const name = byIdAs('ticket-workspace', 'select').value;
   return (state.workspaces ?? []).find((row) => row.name === name);
 }
 
-// Whether the form's workspace takes its plans from a Jira issue: the issue is the plan, and the
-// form asks only for it (Create and check).
 const ntJiraPlan = (): boolean => ticketFormRow()?.planning_source === 'jira';
-// Whether the form offers a Jira issue for a planner's ticket: a planner workspace that reads its
-// issues (jira_available). A filled issue is the ticket's key; Fill from Jira reads it into the form.
 const ntJira = (): boolean => !ntJiraPlan() && ticketFormRow()?.jira_available === true;
-// A request of the form is out: a Fill, a create or its images.
 const ntBusy = (): boolean => ['ticket', 'ticket-images', 'ticket-fill'].some((what) => state.setupPending.has(what));
 const ntValue = (id: string): string => byIdAs(id, id === 'ticket-request' ? 'textarea' : 'input').value.trim();
 
-// The page's state, in page memory only: the route it was opened from (its hash; null when the page
-// was entered directly: Cancel goes to FIRST_VIEW), whether the user typed the key (an untouched key
-// follows the latest suggestion), the Jira issue as last typed (clearing it empties the key), the
-// workflow read for What happens next (its workspace, the selection, 'reading' or 'failed', and the
-// count of reads: an older answer is ignored), the open discard question and the page's history
-// mark (navMark: a later entry has a larger one).
 interface NtAsk {
   go: () => void;
   focus: Element | null;
-  // How Keep editing gets the page's history entry back after Back or Forward: 1 or -1 steps, 'push'
-  // (an entry without a mark: the page's hash is pushed again), 0 (no history move).
+  // Keep editing moves toward the form's history entry. Zero leaves it in place.
+  // 'push' adds a new form entry if either entry lacks a history mark.
   step: number | 'push';
 }
 const nt: { from: string | null; keyEdited: boolean; issue: string; flow: { workspace: string; data: WorkflowViewSelection | 'reading' | 'failed'; reads: number }; ask: NtAsk | null; mark: number | null } = {
   from: null, keyEdited: false, issue: '', flow: { workspace: '', data: 'reading', reads: 0 }, ask: null, mark: null,
 };
 
-// The hash of the view shown last (routing.js setHash records it; every view's opener calls it, the
-// Home's is #home), null until one shows: openNewTicket's route back when the page is reached by
-// its own hash; null there is a direct entry.
+// The last view's hash lets Cancel return there when the URL already says #new-ticket.
 let shownHash: string | null = null;
 
-// The history entries' marks, rising in the entries' order from the time the page loaded: each entry
-// setHash pushes carries the next one, and so does one the route goes on to without a mark (markEntry).
+// History marks let Keep editing tell Back from Forward.
 let navSeq = Date.now();
 const navMark = (): { sfNav: number } => ({ sfNav: (navSeq += 1) });
 const historyMark = (): number | null => {
   const mark = fieldOf(history.state, 'sfNav');
   return typeof mark === 'number' ? mark : null;
 };
-// The entry the page loaded at, or one a link or the address bar added (the newest entry, so the
-// next mark fits its place); its URL stays.
 function markEntry(): void {
   if (historyMark() === null && typeof history.state === 'object') {
     history.replaceState(navMark(), '');
   }
 }
 
-// New ticket from the top bar or #new-ticket: the page, under the top bar, remembering the route it
-// came from (with its Board filters; none on a direct entry); the workflow of its workspace read
-// afresh; the focus on Title (on the Jira issue where the issue is the plan).
 function openNewTicket(): void {
   if (ui.screen === 'new-ticket') {
     return;
   }
-  // Reached by its hash (a link, Back or Forward) the hash is already the page's: the board shown
-  // before gives its own, with its filter and search; any other view the hash it was shown with
-  // (shownHash, routing.js); none shown yet (the page loaded at #new-ticket), FIRST_VIEW.
+  // Use the visible board's filter and search when its URL has already changed to #new-ticket.
   const from = location.hash === '' ? null : location.hash !== '#new-ticket' ? location.hash : ui.screen === 'board' ? `#board${boardQuery()}` : shownHash;
   if (ui.job !== null) {
     leaveJob();
@@ -107,8 +72,6 @@ function openNewTicket(): void {
   (ntJiraPlan() ? byId('ticket-issue') : byId('ticket-title')).focus();
 }
 
-// The page hides (leavePages, when it was shown); a form left without a draft (nothing typed, no
-// image) starts over.
 function leaveNewTicket(): void {
   if (byId('new-ticket').hidden) {
     return;
@@ -120,8 +83,6 @@ function leaveNewTicket(): void {
   }
 }
 
-// Cancel, and Escape outside the fields: back to the route the page came from, or FIRST_VIEW when it
-// was entered directly; with a draft, after the discard question.
 function ntCancel(): void {
   ntGuard(ntReturn);
 }
@@ -136,18 +97,14 @@ function ntReturn(): void {
   route();
 }
 
-// Whether the form holds a draft: typed words, an issue, a key of the user's own (a suggested key
-// the user cleared included), images or images still being read.
+// Clearing a suggested key counts as editing the draft.
 function ntHasDraft(): boolean {
   return ['ticket-title', 'ticket-request', 'ticket-issue'].some((id) => ntValue(id) !== '')
     || (nt.keyEdited && ntValue('ticket-key') !== (ticketFormRow()?.suggested_key ?? ''))
     || state.newImages.length > 0 || newImagesReading > 0;
 }
-// A draft on the page shown: leaving it asks first, and so does a reload or a closed tab (onBeforeUnload).
 const ntDirty = (): boolean => ui.screen === 'new-ticket' && ntHasDraft();
 
-// An in-app navigation away from the page (the top bar, the page select, Cancel, the links of What
-// happens next): at once without a draft, else after the discard question.
 function ntGuard(go: () => void): void {
   if (!ntDirty()) {
     go();
@@ -156,9 +113,7 @@ function ntGuard(go: () => void): void {
   ntAsk(go, 0);
 }
 
-// A created ticket's page, opened by itself (main.js finishTicketForm, openAwaitedTicket): at once
-// without a new draft on the page; with one, the discard question asks first (Keep editing stays);
-// with a question already open, nothing opens: the toast has said it was created.
+// Keep the existing discard question if a create finishes while it is open.
 function ntOpenCreated(key: string): void {
   if (!ntDirty()) {
     openTicket(key);
@@ -167,10 +122,8 @@ function ntOpenCreated(key: string): void {
   }
 }
 
-// Back or Forward (route, at the start and on every hashchange): false lets the route go on, the
-// entry marked when it has no mark (markEntry); true holds it while the draft is on the page, the
-// discard question open (Discard routes the hash then shown; Keep editing steps back to the page's
-// entry: toward it by the marks, or pushes it again on an entry without one, an older page's).
+// Return true to keep the draft on screen while the user decides whether to discard it.
+// Further Back or Forward moves can change the direction Keep editing must go to reach the form.
 function ntRoute(raw: string): boolean {
   if (ui.screen === 'new-ticket' && raw === 'new-ticket' && nt.ask !== null) {
     nt.ask.step = 0;
@@ -200,8 +153,6 @@ function closeNtAsk(): void {
   byId('nt-discard').hidden = true;
 }
 
-// Keep editing: the draft stays, the focus goes back where it was, and the page's history entry is
-// the current one again.
 function ntKeep(): void {
   const ask = nt.ask;
   if (ask === null) {
@@ -218,8 +169,7 @@ function ntKeep(): void {
   }
 }
 
-// Discard: the draft goes (its previews released, a read or Fill still out adds nothing and holds up
-// nothing of the next draft, a create still out opens nothing), then the navigation asked for goes on.
+// Invalidate the discarded draft so pending requests cannot open its ticket or fill the next draft.
 function ntDiscard(): void {
   const ask = nt.ask;
   if (ask === null) {
@@ -235,9 +185,7 @@ function ntDiscard(): void {
   ask.go();
 }
 
-// A discarded draft's images (ticket-images.js): every preview released, the refusals dropped, and the
-// reads still under way detached: the next draft counts none of them and queues behind none, and a
-// Create waiting for them stops (newImagesDropped).
+// Detach image reads so the next draft can read files and a waiting Create can stop.
 function discardNewImages(): void {
   newImagesDraft += 1;
   newImagesReading = 0;
@@ -251,7 +199,6 @@ function discardNewImages(): void {
   renderNewImages();
 }
 
-// The form starts over: no words, no issue, the key the workspace suggests, no field error.
 function ntClear(): void {
   for (const id of NT_SENT_FIELDS) {
     ntField(id).value = '';
@@ -262,17 +209,12 @@ function ntClear(): void {
   renderNewTicket();
 }
 
-// The form's typed fields as a create sent them (ntSent, taken as the create starts): ntClearSent
-// tells them from edits made while it was out.
 type NtSent = Readonly<Record<'ticket-title' | 'ticket-request' | 'ticket-issue' | 'ticket-key', string>>;
 const NT_SENT_FIELDS = ['ticket-title', 'ticket-request', 'ticket-issue', 'ticket-key'] as const;
 const ntField = (id: string): HTMLInputElement | HTMLTextAreaElement => byIdAs(id, id === 'ticket-request' ? 'textarea' : 'input');
 const ntSent = (): NtSent => ({ 'ticket-title': ntField('ticket-title').value, 'ticket-request': ntField('ticket-request').value, 'ticket-issue': ntField('ticket-issue').value, 'ticket-key': ntField('ticket-key').value });
 
-// The form after its ticket was created: a field that still holds what was sent starts over (the
-// key: the workspace's suggestion again), one edited while the create was out keeps the edit. Kept
-// edits are a new draft (ntHasDraft): Create only stays on the page, and the ticket's page asks
-// before it opens (main.js finishTicketForm, ntOpenCreated).
+// Clear fields only if they match the values sent. Later edits belong to the next draft.
 function ntClearSent(sent: NtSent): void {
   for (const id of NT_SENT_FIELDS) {
     const field = ntField(id);
@@ -289,7 +231,6 @@ function ntClearSent(sent: NtSent): void {
   renderNewTicket();
 }
 
-// A field's error under it (null clears it), and the field marked invalid.
 function ntFieldError(id: string, text: string | null): void {
   const node = byId(`${id}-error`);
   node.textContent = text ?? '';
@@ -301,12 +242,11 @@ function ntFieldError(id: string, text: string | null): void {
   }
 }
 
-// The server's bounds (src/setup.ts): MAX_TITLE_CHARS on a title, counted as JavaScript string length
-// after trimming; MAX_REQUEST_BYTES on the request as typed, in UTF-8.
+// Match src/setup.ts. Title length uses trimmed UTF-16 code units. Request length uses UTF-8 bytes.
 const NT_MAX_TITLE = 200;
 const NT_MAX_REQUEST_BYTES = 64 * 1024;
 
-// A text's UTF-8 length; a text without unpaired surrogates (each code point is 1 to 4 bytes).
+// Validate for unpaired surrogates first so this count matches the server's UTF-8 count.
 function utf8Bytes(text: string): number {
   let bytes = 0;
   for (const char of text) {
@@ -316,8 +256,7 @@ function utf8Bytes(text: string): number {
   return bytes;
 }
 
-// What the server refuses in a request (src/setup-ticket.ts), or null: a NUL, an unpaired surrogate,
-// more than NT_MAX_REQUEST_BYTES UTF-8 bytes. A blank request is valid.
+// Match request validation in src/setup-ticket.ts. A blank request is valid.
 function ntRequestProblem(request: string): string | null {
   if (request.includes('\0')) {
     return 'The words may not contain a NUL character.';
@@ -329,11 +268,6 @@ function ntRequestProblem(request: string): string | null {
   return bytes > NT_MAX_REQUEST_BYTES ? `The words are at most ${NT_MAX_REQUEST_BYTES} UTF-8 bytes; these have ${bytes}.` : null;
 }
 
-// The planner create's fields, checked in the form's order; the first invalid field gets the focus
-// and says what it needs, and nothing is sent (null). The title and the request are checked against
-// the server's rules: a title is one line of 1 to NT_MAX_TITLE characters without NUL; the request
-// (ntRequestProblem) may be blank. The key is the Jira issue when one is typed
-// (a workspace that reads its issues), else the Key field's (source: the field the key came from).
 function ntInput(): { workspace: string; ticket: string; title: string; request: string; source: string } | null {
   const workspace = byIdAs('ticket-workspace', 'select').value;
   if (workspace === '') {
@@ -374,9 +308,6 @@ function ntInput(): { workspace: string; ticket: string; title: string; request:
   return { workspace, ticket, title, request, source };
 }
 
-// A create refused: a key that is taken or invalid says so under the field it came from, which
-// gets the focus; every other refusal, and an answer that never came, in the status line. The
-// draft stays as it is.
 function ntRefusal(error: unknown, source: string): void {
   if (error instanceof ActionError && ['ticket_exists', 'invalid_ticket', 'issue_key_invalid'].includes(error.code)) {
     ntFieldError(source, error.message);
@@ -389,10 +320,6 @@ function ntRefusal(error: unknown, source: string): void {
     : { level: 'error', text: `The request failed (${errorMessage(error)}); it may have taken effect. The board refreshes on the next change; reload the page to see the current state.` });
 }
 
-// The form as the latest workspaces payload and the form's own state want it: the workspaces (the
-// one chosen kept; else the last one a ticket was created in, in this browser; else the board's
-// filter; else the first), the key (an untouched one is the workspace's suggestion), the fields the
-// workspace's source shows, the actions and their words, and What happens next.
 function renderNewTicket(): void {
   const rows = state.workspaces ?? [];
   const select = byIdAs('ticket-workspace', 'select');
@@ -404,7 +331,7 @@ function renderNewTicket(): void {
   }));
   select.value = chosen;
   select.disabled = rows.length === 0;
-  // The final choice is the form's workspace now: a Fill's estimate for another pair no longer counts (main.js).
+  // Check the selected workspace and issue together so an old Jira estimate cannot carry over.
   noteTicketPair();
   const row = ticketFormRow();
   const plan = ntJiraPlan();
@@ -442,8 +369,6 @@ function renderNewTicket(): void {
   renderNtNext();
 }
 
-// The workspace's workflow for What happens next: one read per workspace chosen; an answer for
-// another workspace, or older than the latest read, is ignored.
 async function ntLoadFlow(name: string): Promise<void> {
   nt.flow = { workspace: name, data: 'reading', reads: nt.flow.reads + 1 };
   const read = nt.flow.reads;
@@ -453,7 +378,7 @@ async function ntLoadFlow(name: string): Promise<void> {
     if (isRecord(selection) && selection.workspace === name) {
       data = selection as WorkflowViewSelection;
     }
-  } catch { // not read: What happens next says where the details are
+  } catch { // A fetch or JSON error leaves the workflow unknown and the rail points to its details.
   }
   if (read === nt.flow.reads && nt.flow.workspace === name) {
     nt.flow.data = data;
@@ -461,10 +386,7 @@ async function ntLoadFlow(name: string): Promise<void> {
   }
 }
 
-// The plan check's policy in words, from the workflow's planning stages: who checks (the executor,
-// and for the default rule whether Codex joins when due), whether checks run by themselves (both
-// switches on) and the plan revision (on, with a cap, only with automatic checks); null when the
-// workflow did not say.
+// Show automatic revision only when automatic checks are also on.
 function ntPolicy(): { checker: string; tokens: WpToken[]; automatic: boolean; revision: string } | null {
   const stages = ntStages();
   const check = stages.find((stage) => stage.policy !== null)?.policy ?? null;
@@ -489,25 +411,17 @@ function ntPolicy(): { checker: string; tokens: WpToken[]; automatic: boolean; r
   };
 }
 
-// The approval in words, from the workflow's approval stage: required or advisory (optional); null
-// when the workflow was not read, is not valid, has no approval stage or names another mode.
 function ntApproval(): string | null {
   const mode = ntStages().find((stage) => stage.approval_mode !== null)?.approval_mode?.value;
   return mode === 'required' ? 'Approval required before Start or Force.'
     : mode === 'advisory' ? 'Approval is optional. The queue can start without it.' : null;
 }
 
-// The planning stages of the workspace's workflow; none until it is read and valid.
 function ntStages(): WorkflowViewPlanningStage[] {
   const flow = nt.flow.data;
   return typeof flow === 'object' && flow.state === 'ok' ? flow.planning?.stages ?? [] : [];
 }
 
-// What happens next, and the plan checker's line under Workspace: the planner (or the Jira issue),
-// the plan check with its revision, the queue with its approval, the build, and the landing (the
-// workspace's auto_land: it lands on main; else you review and push). Each step's dot in its actor's
-// colour, the user's own ringed. Without the workflow's check policy or approval mode, both say it
-// is not known and where to read it; the approval is said only as the workflow states it.
 function renderNtNext(): void {
   const row = ticketFormRow();
   const policy = ntPolicy();
@@ -543,12 +457,9 @@ function renderNtNext(): void {
   }));
 }
 
-// The actor tags' words (workflow-planning.js tokens).
 const WP_ACTOR_NAMES: Readonly<Record<WpToken, string>> = { you: 'You', chatgpt: 'ChatGPT', claude: 'Claude', codex: 'Codex', impl: 'Implementer', factory: 'Factory', other: 'Other' };
 
-// The keys of the page (routing.js onKey, before its own): Ctrl+Enter is the primary action,
-// anywhere on it; with the discard question open, Escape is Keep editing; else Escape outside the
-// fields (the toast closed) is Cancel. True when the key was the page's.
+// Return true to stop the dashboard's key handler from acting on the same keystroke.
 function ntKey(event: KeyboardEvent, target: HTMLElement | null): boolean {
   if (ui.screen !== 'new-ticket') {
     return false;
@@ -574,15 +485,10 @@ function ntKey(event: KeyboardEvent, target: HTMLElement | null): boolean {
   return false;
 }
 
-// The issue key a Jira plan accepts (src/issue-import.ts ISSUE_KEY_PATTERN, issue_key_invalid).
+// Match ISSUE_KEY_PATTERN in src/issue-import.ts.
 const NT_ISSUE_KEY = /^[A-Z][A-Z0-9_]{0,19}-[0-9]{1,10}$/;
 
-// Create and check of a workspace whose plans are Jira issues: the issue (required and an issue key
-// such as ABC-123: else its field says what it needs, has the focus and nothing is sent), posted as the ticket with planning_source jira and an empty title and
-// request (the server reads the issue afresh), the images up, then one check of the saved plan
-// (POST {} to its check route; check_running is a check under way already), and its page opens
-// without a planner. A submission under way, its images still being read included (ntBusy), makes
-// a further click or Ctrl+Enter send nothing.
+// Send empty title and request fields because the server reads the Jira issue afresh.
 async function submitJiraPlan(): Promise<void> {
   if (ntBusy()) {
     return;
@@ -613,19 +519,15 @@ async function submitJiraPlan(): Promise<void> {
   finishCreate(submission, done, `Saved ${fieldOf(done.result, 'path')} in ${fieldOf(done.result, 'workspace') ?? workspace} (base ${fieldOf(done.result, 'base')}) from the Jira issue.${check}`, '', true);
 }
 
-// The toast of a ticket created for a draft discarded meanwhile (setup.js createWithImages,
-// submitTicket): it exists, and nothing opens or starts. images: what went up before the discard
-// was seen, or null when none was sent.
+// Null means the discard was seen before image uploads started.
 function createdBeforeDiscard(result: unknown, workspace: string, images: { count: number; failed: string[] } | null): void {
   const failed = images?.failed ?? [];
   const sent = images === null || images.count === 0 ? 'No image was attached' : `${counted(images.count - failed.length, 'image')} attached${failed.length > 0 ? ` (not attached: ${failed.join('; ')})` : ''}`;
   toast({ level: failed.length > 0 ? 'error' : 'ok', text: `Ticket created before the discard: ${fieldOf(result, 'path')} in ${fieldOf(result, 'workspace') ?? workspace}. ${sent} and nothing was started: open it from the board.` });
 }
 
-// A created ticket's last words (setup.js submitTicket, submitJiraPlan): with an image that failed,
-// the form stays saying which and why (the toast when a newer submission has the form) and nothing
-// opens; else the toast says it was created (note: what the planning tab adds) and
-// finishTicketForm leaves the page (planned: the ticket's page opens).
+// An image upload failure keeps the form open so the user can see what failed.
+// Report it in a toast if a newer submission owns the form.
 function finishCreate(submission: number, done: CreatedDraft, created: string, note: string, planned: boolean): void {
   if (done.failed.length > 0) {
     setSetupStatus(submission === state.ticketSubmits ? 'ticket-status' : 'toast', { level: 'error', text: `${created} Not attached: ${done.failed.join('; ')}. Add ${done.failed.length === 1 ? 'it' : 'them'} on the ticket's page: paste or drop on its Screenshots card.${note}` });
@@ -636,8 +538,7 @@ function finishCreate(submission: number, done: CreatedDraft, created: string, n
   finishTicketForm(submission, planned ? done.key : null);
 }
 
-// Choose files: the files picked, as a paste of them (ticket-images.js addNewImages); the picker
-// empties, so the same file can be picked again.
+// Clear the picker so choosing the same file fires change again.
 function onChosenFiles(event: Event): void {
   const input = targetOf(event.target);
   const files = isTag(input, 'input') ? [...(input.files ?? [])] : [];
@@ -649,10 +550,7 @@ function onChosenFiles(event: Event): void {
   }
 }
 
-// The page's listeners: the fields (a typed key stays over later payloads; a cleared Jira issue
-// empties the key; the workspace or the issue changing drops an earlier Fill's estimate), the
-// planner choice, the actions, Fill from Jira, Cancel, the links of What happens next and the
-// discard question. Plain Enter in a field creates nothing: the form's submit is not an action.
+// Suppress native submission so plain Enter in a field cannot create a ticket.
 function initNewTicket(): void {
   byId('ticket-form').addEventListener('submit', (event) => event.preventDefault());
   byId('ticket-plan').addEventListener('click', () => void submitTicket(true));
@@ -692,15 +590,11 @@ function initNewTicket(): void {
   byId('nt-discard-ok').addEventListener('click', ntDiscard);
 }
 
-// ---------- The planned ticket page ----------
-
-// The Jira source card: the saved source, Refresh and what it does.
 function tkSourceCard(key: string, source: string, s: TicketEditor): HTMLElement {
   const refreshing = state.setupPending.has(`refresh:${key}`);
   const refresh = button('btn small', refreshing ? 'Refreshing…' : 'Refresh', { tk: 'refresh' });
   refresh.disabled = refreshing || s.conflict;
   refresh.setAttribute('title', 'Read the Jira issue again and save what changed');
-  // The link on a line of its own, wrapped anywhere (md), Refresh under it.
   const link = el('div', 'md');
   link.append(tabLink('fs13 mono', source, source));
   const row = el('div', 'row');
@@ -708,11 +602,8 @@ function tkSourceCard(key: string, source: string, s: TicketEditor): HTMLElement
   return tkCard('Jira source', 'The plan is a copy of this Jira issue. Refresh reads it again: a change is a new revision, so its check and approval start over. Your notes outside the copied part and the images stay.', link, row);
 }
 
-// Refresh: the issue read again over the version the editor started from. Unchanged says so; a
-// change reads the page again, and the editor's state when the refreshed file arrives decides
-// (loadTicket, by refreshSha, whichever read brings it): clean, the editor follows it; with unsaved
-// edits, also ones typed while it was read, they stay with the version they started from, Preview
-// shows the refreshed file and Save is off until Reload.
+// Send the editor's base SHA so the server can refuse to refresh over a newer file.
+// If edits are pending when the file arrives, Preview shows the refresh and Save waits for Reload.
 async function tkRefresh(key: string): Promise<void> {
   const s = tkState(key);
   const id = `refresh:${key}`;
@@ -745,7 +636,6 @@ async function tkRefresh(key: string): Promise<void> {
   renderTicket();
 }
 
-// The file card's line while a refreshed file waits behind unsaved edits.
 function tkRefreshedNotice(): HTMLElement {
   const line = el('div', 'notline bad');
   line.append(el('span', 'err-text fs13', 'The Jira issue was refreshed: Preview shows the refreshed Task file, and Save is off until you Reload. Copy your edits from Edit first: Reload replaces them. '),

@@ -1,5 +1,4 @@
-// What a job's state reads as: check (the Report, the review and
-// the gate of the last iteration, paged) and status.
+// Job status and the latest published check details.
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
 import { claudeReviews, type FileChange, type Job } from '../jobs.js';
@@ -43,7 +42,7 @@ export class StatusPart {
     }
     try {
       return (await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration)).files;
-    } catch { // the iteration's record cannot be read: no files to show
+    } catch { // Unreadable iteration metadata leaves no files to show.
       return undefined;
     }
   }
@@ -61,7 +60,6 @@ export class StatusPart {
       check_after_minutes: job.state === 'working' || job.state === 'preparing_mr' ? this.#checkAfter(job) : null,
       ...(job.error !== undefined ? { error: job.error } : {}),
     };
-    // The last published Report and Patch, in every state but the ones where an iteration runs.
     if (job.iteration > 0 && job.state !== 'working' && job.state !== 'starting') {
       const { report, patch } = await this.#store.jobs.readIteration(workspace, ticket, job.iteration);
       result.report = cutUtf8(report, MAX_REPORT_BYTES);
@@ -85,10 +83,8 @@ export class StatusPart {
     return result;
   }
 
-  // The review of the last published iteration: its record once it ended, running while it runs or
-  // is due, off with SF_REVIEW=off; undefined before the first iteration and when none will run.
-  // After a Claude verdict acted on as clean, gate is the gate's the same way; absent with the gate off.
-  // Without the Claude review: off, with the gate's status as gate.
+  // A pending review can show as running before launch. For jobs that use Claude, a saved verdict
+  // or failure takes priority over the current review setting.
   async #reviewStatus(job: Job): Promise<CheckResult['review']> {
     if (job.iteration === 0) {
       return undefined;
@@ -104,7 +100,7 @@ export class StatusPart {
         return { status: 'failed', summary: record.error };
       }
       const done: CheckResult['review'] = { status: 'done', verdict: record.verdict, summary: record.summary };
-      // Acted on as clean, the ledger's dropped items aside (as in resumable): the gate follows.
+      // Show the gate if the Claude review has no blocking findings after drops.
       const gate = actedVerdict(withoutDropped(record)) === 'clean' ? await this.#gateStatus(job, running) : undefined;
       return gate !== undefined ? { ...done, gate } : done;
     }
@@ -117,14 +113,11 @@ export class StatusPart {
     return job.state === 'awaiting_review' ? { status: 'running' } : undefined;
   }
 
-  // The gate's status for check, after a clean Claude verdict: like the review's, undefined with the
-  // gate off, skipped by the iteration's gate level, and when none will run.
   async #gateStatus(job: Job, running: RunningReview | undefined): Promise<ReviewStatus | undefined> {
     const record = await this.#store.jobs.readGate(job.workspace, job.ticket, job.iteration);
     if (record !== undefined) {
       return 'verdict' in record ? { status: 'done', verdict: record.verdict, summary: record.summary } : { status: 'failed', summary: record.error };
     }
-    // Off, or skipped by the iteration's gate level: no gate will run.
     if (!this.#settings.config.gate.on || (await gateSkipped(this.#store.jobs, job))) {
       return undefined;
     }

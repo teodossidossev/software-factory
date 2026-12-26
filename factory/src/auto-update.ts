@@ -1,12 +1,5 @@
-// The factory installs by itself what it has landed (auto_land_update in workspaces.json, read at each look). sf serve looks after the
-// passes of its automatic landing (AutoUpdate, made in src/auto-land-serve.ts): what landed and is not in the installed clone yet, whether
-// the moment is calm, then `sf update --auto` in a process of its own, which outlives the restart it makes. The updater's side is
-// runAutoUpdate: sf update as src/update.ts runs it with auto, and what a failure leaves: the held run queue and a notification.
-// What is due: the finished landings with an archive that are newer than the newest one whose commit the clone's HEAD contains. Each look
-// asks Git for it, and nothing writes it down; while an update runs, which moves HEAD and may move it back, the last answer stays.
-// The moment: nothing is in the way (#inTheWay) and no job is at work; or an hour after the oldest landing that is due, with no job in MR
-// preparation, or, right after a landing, with only jobs there whose whole test is still ahead (testAhead): they are paused and resumed.
-// The start runs under the operation lock, as a landing's claim does, which asks moving() there: a start and a claim never cross.
+// Install finished, archived landings when auto_land_update is on.
+// Use the operation lock shared with landing claims so claims and update starts cannot cross.
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { join } from 'node:path';
@@ -20,44 +13,39 @@ import { type ChannelResult, type Notification, notifyConfig, sendNotification }
 import { landingUpdates, type Registry } from './registry.js';
 import { markerHelp, runUpdate, testAhead, updateMarked, updateOwner, type UpdateOptions } from './update.js';
 
-export const UPDATE_AUTO_LOG_FILE = 'update-auto.log'; // the updaters' output, in the state folder
-// sf serve looks at most this often; a landing waits this long for an idle factory; how long after a landing jobs in MR preparation may be
-// paused; the wait after a try that installed nothing, and the tries in a row that are told; the quiet planner minutes.
+export const UPDATE_AUTO_LOG_FILE = 'update-auto.log';
 export const LOOK_EVERY_MS = 30_000, PAUSE_AFTER_MS = 60 * 60_000, AFTER_LANDING_MS = 5 * 60_000, RETRY_AFTER_MS = 30 * 60_000, TRIES_TOLD = 3, PLANNER_QUIET_MS = 10 * 60_000;
 const GIT_ANSWER_MS = 60_000, HOLD_ANSWER_MS = 60_000;
-// Git's environment for a look, beside git.ts's minimal one: a commit that a partial clone lacks is not fetched (a Git that does not know the
-// first name still may use no protocol), and its messages are not translated (installedClone reads one).
+// Disable lazy fetch and all protocols so even older Git keeps status checks offline.
+// Use English output because installedClone matches a Git error message.
 const OFFLINE: Record<string, string> = { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', LC_ALL: 'C' };
 const BUSY_STATES = statesWith('busy');
 
-// What is not installed yet, as sf queue list shows it: the tickets, the oldest landing first, that landing's time (ISO 8601), and what the
-// installation waits for (null: nothing, it starts at the next look).
+// Tickets are ordered oldest first. The since field is the oldest landing time in ISO 8601.
+// A null waits_for means an update can start on the next pass.
 export interface ToInstall { tickets: string[]; since: string; waits_for: string | null }
 
 export interface AutoUpdatePorts {
   stateDir: string;
-  // The clone of this package (installedClone; undefined: in none, so nothing is ever due), and the cli.js the updater runs with its environment.
+  // Return undefined from clone when there is no install checkout to inspect.
   clone(): Promise<string | undefined>; cli: string; env: NodeJS.ProcessEnv;
   registry(): Promise<Registry>;
-  // What must not be at work in sf serve: a plan check or a plan revision; a hand-over; a merge check; a digest, a worklog day or its writes to Jira.
   queueHeld(): Promise<boolean>; planning(): boolean; handingOver(): boolean; mergeChecking(): boolean; reporting(): boolean;
-  // The newest planner activity (ms), and the jobs of every workspace with their test records.
+  // Planner activity is a timestamp in milliseconds.
   plannerActivity(): Promise<number | undefined>; jobs: Pick<JobStore, 'list' | 'readTests'>;
-  exclusive<T>(work: () => Promise<T>): Promise<T>; // the operation lock (Execution.exclusive)
+  exclusive<T>(work: () => Promise<T>): Promise<T>;
   notify(notification: Notification): Promise<unknown>;
-  // The updater started, ended called once with its exit code (null: none); Git; the clock (ms); the log.
+  // The clock returns milliseconds.
   start?: typeof startUpdater; git?: typeof runGit; clock?: () => number; log?: (line: string) => void;
 }
 
-// A landing that is due: its record's id, its ticket and when it was archived (ms).
 interface Landing { id: string; ticket: string; at: number; commit: string }
-// One look: what is due, newest first; whether Git was asked for it now; what a person must do about the marker; what is in the way.
 interface Look { due: Landing[]; asked: boolean; help: string | undefined; waitsFor: string | null }
 
 const clockTime = (ms: number): string => hhmm(new Date(ms).toISOString());
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-// The finished landings with an archive, newest first by the time their archive's name ends with (else by when the revision was ready).
+// Use the archive timestamp in milliseconds, falling back to the time the revision was ready.
 function landings(records: Array<{ id: string; record: LandingRecord }>): Landing[] {
   return records.flatMap(({ id, record }): Landing[] => {
     if (record.status !== 'finished' || record.archive_dir === null) {
@@ -69,15 +57,15 @@ function landings(records: Array<{ id: string; record: LandingRecord }>): Landin
   }).sort((a, b) => b.at - a.at);
 }
 
-// The Git clone that holds this package (packageRoot); undefined only when Git says that it is in none. A Git that does not start, gives no
-// answer or fails otherwise rejects: whether anything is due is not known then.
+// Return undefined only when Git reports that the package is outside a repository.
+// A broken .git pointer fails the check because the installed revision is unknown.
 export async function installedClone(packageRoot: string): Promise<string | undefined> {
   const { code, stdout, stderr } = await runGit(packageRoot, ['rev-parse', '--show-toplevel'], undefined, GIT_ANSWER_MS, OFFLINE);
   const top = stdout.toString('utf8').trim();
   if (code === 0 && top !== '') {
     return top;
   }
-  if (code === 128 && /^fatal: not a git repository \(or any /mu.test(stderr)) { // without it: a .git that points nowhere
+  if (code === 128 && /^fatal: not a git repository \(or any /mu.test(stderr)) {
     return undefined;
   }
   throw new Error(`Git did not say which clone the factory runs from (exit ${code ?? 'none'}): ${stderr.trim().split('\n')[0]!}`);
@@ -90,11 +78,11 @@ export class AutoUpdate {
   #passing: Promise<void> | undefined;
   #lookedAt: number | undefined;
   #due: Landing[] = [];
-  readonly #installed = new Set<string>(); // the landings an updater found installed (it had nothing to pull)
-  #updating = false; // an updater that this sf serve started still lives
+  readonly #installed = new Set<string>();
+  #updating = false;
   #failures = 0;
   #retryAt: number | undefined;
-  #failed: string | undefined; // the last look's failure, logged once
+  #failed: string | undefined;
   #helpTold = false;
   #closed = false;
 
@@ -105,13 +93,13 @@ export class AutoUpdate {
   #now = (): number => (this.#ports.clock ?? Date.now)();
   #log = (line: string): void => (this.#ports.log ?? console.log)(line);
 
-  // Whether an updater that this sf serve started still lives.
   starting = (): boolean => this.#updating;
 
-  // No look after close; an updater under way goes on.
+  // Closing leaves an in-flight updater running.
   close = (): void => void (this.#closed = true);
 
-  // A look, then the start when it is time; at most one every LOOK_EVERY_MS, never two at once. Never rejects.
+  // Concurrent passes share one promise. A backward clock jump allows a fresh pass.
+  // Check failures are logged without rejecting the pass.
   pass(): Promise<void> {
     if (this.#passing !== undefined) {
       return this.#passing;
@@ -130,7 +118,8 @@ export class AutoUpdate {
     return this.#passing;
   }
 
-  // What is due and what it waits for, now; undefined: nothing is due, or the setting is not on. Starts and tells nothing; rejects when the look fails.
+  // Inspect without starting an update or sending a notification.
+  // Return undefined when updates are off or nothing is due. A failed check rejects.
   async waiting(): Promise<ToInstall | undefined> {
     if (!(await this.#on())) {
       return undefined;
@@ -156,7 +145,7 @@ export class AutoUpdate {
     if (look.due.length === 0 || look.waitsFor !== null) {
       return;
     }
-    // Everything once more under the operation lock, which may have been waited for: a landing claimed meanwhile, a marker, a hold.
+    // Recheck under the operation lock because a landing claim may have appeared while we waited.
     await this.#ports.exclusive(async () => {
       const again = (await this.#on()) ? await this.#look() : undefined;
       if (again !== undefined && again.due.length > 0 && again.waitsFor === null && !this.#closed) {
@@ -165,10 +154,10 @@ export class AutoUpdate {
     });
   }
 
-  // Whether an update may be moving HEAD or has not ended yet: a marker, a started updater, or a running sf update, which holds
-  // update.lock through its smoke test. The landing claims nothing while it is true.
+  // The update lock covers the smoke test, even after the marker is cleared.
   moving = async (): Promise<boolean> => updateMarked(this.#ports.stateDir) || this.#updating || (await updateOwner(this.#ports.stateDir)) !== undefined;
 
+  // Keep the last list of due landings while an updater may move HEAD or roll it back.
   async #look(): Promise<Look> {
     const { stateDir } = this.#ports;
     const { marker, help } = await markerHelp(stateDir);
@@ -177,7 +166,7 @@ export class AutoUpdate {
     let asked = false;
     if (!moving) {
       const due = await this.#notContained(landings(listed.records));
-      moving = await this.moving(); // an update that began meanwhile: Git may have answered of its HEAD
+      moving = await this.moving(); // Discard Git results if an update is active after the check.
       asked = !moving;
       this.#due = asked ? due : this.#due;
     }
@@ -186,8 +175,7 @@ export class AutoUpdate {
     return { due, asked, help, waitsFor: due.length === 0 ? null : await this.#inTheWay(due, { help, moving, open }) };
   }
 
-  // The landings up to the first one that the clone's HEAD contains. A commit the clone does not know (128) is not contained; any other
-  // answer than yes and no, or a Git that does not start, fails the look.
+  // Walk newest first until an installed landing. Treat exit 128 as a missing commit.
   async #notContained(found: Landing[]): Promise<Landing[]> {
     const clone = found.length === 0 ? undefined : await this.#ports.clone();
     if (clone === undefined) {
@@ -210,7 +198,6 @@ export class AutoUpdate {
     return due;
   }
 
-  // What the installation waits for, the first that holds; null: it is time.
   async #inTheWay(due: Landing[], { help, moving, open }: { help: string | undefined; moving: boolean; open: boolean }): Promise<string | null> {
     const ports = this.#ports;
     if (await ports.queueHeld()) return 'the run queue is held';
@@ -230,12 +217,13 @@ export class AutoUpdate {
     if (this.#now() < pausedFrom) return `jobs are at work; from ${clockTime(pausedFrom)} on they are paused for it`;
     const preparing = busy.filter((job) => job.state === 'preparing_mr');
     if (preparing.length === 0) return null;
-    // A landing makes the other runs stale: right after it a pause costs those with their whole test ahead the least.
+    // A recent landing makes MR preparation stale. Pause during preparation only if every such
+    // job has its whole test ahead, so a pause costs at most a test run.
     if (this.#now() - due[0]!.at <= AFTER_LANDING_MS && (await Promise.all(preparing.map((job) => testAhead(ports.jobs, job)))).every(Boolean)) return null;
     return `${preparing[0]!.workspace}/${preparing[0]!.ticket} prepares its merge request`;
   }
 
-  // Under the operation lock: the updater, which counts from here on (starting).
+  // Call under the operation lock.
   #start(due: Landing[]): void {
     this.#updating = true;
     this.#log(`The factory updates itself (sf update --auto, ${UPDATE_AUTO_LOG_FILE}): not installed yet: ${ticketsOf(due).join(', ')}.`);
@@ -255,8 +243,8 @@ export class AutoUpdate {
     }
   }
 
-  // An updater that ended while this sf serve still lives installed nothing: 0, the clone was up to date, so what was due counts as
-  // installed; anything else is a failed try, the third in a row told.
+  // Cache due landings on exit zero to avoid retrying them in this serve process.
+  // If this serve process sees exit zero, the updater found the clone up to date.
   #ended(code: number | null, due: Landing[]): void {
     if (code === 0) {
       due.forEach(({ id }) => this.#installed.add(id));
@@ -279,15 +267,14 @@ export class AutoUpdate {
 
 const warning = (title: string, body: string): Notification => ({ title, body, priority: 'high', tags: 'warning' });
 
-// The notification sent on its channels, each one that failed logged.
 export async function notifyUpdate(notification: Notification): Promise<ChannelResult[]> {
   const results = await sendNotification(notification, notifyConfig());
   results.filter(({ status }) => status === 'failed').forEach(({ channel, message }) => console.error(`${notification.title}: the notification via ${channel} failed: ${message}`));
   return results;
 }
 
-// update-auto.log in the state folder, open for appending, for the user alone also when it was there with wider rights. Never through a
-// symbolic or a hard link, and never a FIFO, which without O_NONBLOCK would hold sf serve in the open: each of them throws.
+// Use O_NONBLOCK so opening a FIFO cannot hang serve before fstat rejects it.
+// Reject hard links before changing permissions or writing to avoid altering another file.
 function openLog(stateDir: string): number {
   const out = openSync(join(stateDir, UPDATE_AUTO_LOG_FILE), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
@@ -303,8 +290,8 @@ function openLog(stateDir: string): number {
   }
 }
 
-// sf update --auto (cli: the sf entry point), detached in a process group of its own, its output appended to update-auto.log (openLog);
-// ended: its exit code, null when it did not start or a signal ended it.
+// Detach the updater so it can finish after restarting serve.
+// The callback receives null on spawn failure or signal exit.
 export function startUpdater(stateDir: string, cli: string, ended: (code: number | null) => void, env: NodeJS.ProcessEnv): void {
   const out = openLog(stateDir);
   try {
@@ -320,12 +307,9 @@ export function startUpdater(stateDir: string, cli: string, ended: (code: number
   }
 }
 
-// The ends that neither hold the run queue nor are told here: nothing was changed and a later try may go through, or the marker stays, which
-// sf serve tells (rollback_failed, update_interrupted).
+// Interrupted updates and failed rollbacks use the marker for user instructions.
 const QUIET_CODES: readonly string[] = ['drain_timeout', 'fetch_failed', 'update_in_progress', 'update_interrupted', 'rollback_failed', 'service_not_active'];
 
-// sf update --auto: the update with auto; a failure that is not one of QUIET_CODES holds the run queue, when it is free, and tells the user.
-// The failure is thrown on either way.
 export async function runAutoUpdate(options: UpdateOptions, seams: { run?: typeof runUpdate; notify?: (notification: Notification) => Promise<unknown> } = {}): Promise<number> {
   try {
     const code = await (seams.run ?? runUpdate)({ ...options, mode: 'update', auto: true });
@@ -338,7 +322,7 @@ export async function runAutoUpdate(options: UpdateOptions, seams: { run?: typeo
   }
 }
 
-// What a failed sf update --auto leaves, one that failed before runUpdate began too (src/update-command.ts), and the failure thrown on.
+// Use this for failures before runUpdate starts too.
 export async function failedAutoUpdate(
   error: unknown, options: Pick<UpdateOptions, 'stateDir' | 'server' | 'print'>, notify: (notification: Notification) => Promise<unknown> = notifyUpdate,
 ): Promise<never> {
@@ -351,8 +335,7 @@ export async function failedAutoUpdate(
   throw error;
 }
 
-// The run queue held with the reason, unless it is held already (that hold stays): whether it is held now. sf serve that does not answer,
-// refuses (the marker's gates) or takes too long: logged, false.
+// An existing hold keeps its reason. A failed or timed-out request returns false.
 async function holdQueue({ server, print }: Pick<UpdateOptions, 'server' | 'print'>, reason: string): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   try {

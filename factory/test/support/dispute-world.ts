@@ -45,16 +45,10 @@ export const DISPUTES = (mode: string): string => [
 ].join('');
 export const OVERLAY = (...lines: string[]): string => ['schema_version: 1', 'extends: classic', ...lines, ''].join('\n');
 export const BOUND = OVERLAY('bindings:', '  decisions:', DISPUTES('human'));
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
 export interface World { env: Env; repo: string; jobs: JobStore; served: Served; frozen: Buffer }
 export interface Options {
   extra?: Record<string, string>; overlay?: string; turns?: unknown[]; reviews?: unknown[]; codex?: unknown[];
-  classic?: boolean; e2e?: string; test?: string; code?: string; hook?: string;
+  e2e?: string; test?: string; code?: string; hook?: string;
   // A checkout with an origin, which an approved commit can be pushed to.
   origin?: boolean;
   // The Task file filled up to its size limit, so it shows no Fix.
@@ -70,10 +64,6 @@ export async function disputed(name: string, options: Options = {}): Promise<Wor
   const env = await newEnv(`dispute-${name}`, {
     SF_REVIEW: 'on', ...(options.codex === undefined ? {} : { SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex }), ...options.extra,
   });
-  if (options.classic !== true) {
-    await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-    await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
-  }
   const repo = await newRepo(env, `dispute-${name}-repo`, options.origin === true);
   await saveRegistry({ workspaces: { app: {
     read_checkout: repo, work_checkout: repo, test_command: options.test ?? 'echo all tests passed', ...(options.e2e === undefined ? {} : { e2e_command: options.e2e }),

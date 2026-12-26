@@ -1,20 +1,6 @@
-// The dashboard's change feed: one server-sent event stream per open page (openStream), which
-// gets the health checks, the jobs, the start screen's data and, for a page that follows a job,
-// its detail (again after each command step's end) and the lines of its Stream; and what the open
-// pages are told after a change (changed, jobChanged), merged within one tick. Its state lives in
-// changeFeed's closure, one per dashboard; the open streams are the context's.
-//
-// The jobs, workspaces and tickets payloads are each built once for every open stream (a build),
-// and each kind is delivered on its own as soon as its build ends: a slow tickets build never holds
-// the jobs back, nor the health checks, the coordinator's event or a followed job's detail. Per kind
-// at most one build runs; a change that arrives while it runs waits (pending), with no stream open
-// too, and starts one more build right after it while a stream is open, its ticket keys unioned. A
-// connect joins the build that runs, or starts one for itself; during a tickets refresh it gets the
-// last completed tickets at once meanwhile (without changed). Builds are numbered per kind and a
-// stream never gets an older one after a newer one. A build that fails is reported to the streams it
-// was for (dashboard-load-error, with the kind) and its kind is built again RETRY_MS later while any
-// stream is open. GET api/jobs (jobsNow) shares the jobs build that runs unless a change waits behind
-// it, and otherwise builds its own.
+// The dashboard's server-sent events. Jobs, workspaces and tickets build independently
+// so a slow payload cannot block the others. Each kind queues changes behind its current
+// build and numbers its payloads so a stream cannot receive an older one after a newer one.
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type Change, type ChangeFeed, type DashboardContext, jobKey, type Marked, mergeChange, type Stream, type TicketKey } from './dashboard-context.js';
@@ -23,47 +9,29 @@ import { FactoryError } from './errors.js';
 import { lineEntries, streamContext } from './job-stream.js';
 import { describeEvent, followLines } from './watch.js';
 
-// The open event streams at most; one more is answered 503. A comment every KEEP_ALIVE_MS keeps
-// each open.
 export const MAX_STREAMS = 8;
 const KEEP_ALIVE_MS = 15_000;
-// How long after a failed build its kind is built again, while a stream is open (the page's
-// reconnect delay, RECONNECT_MS of web/core.ts, alike).
 export const RETRY_MS = 3_000;
-// The event of a failed build: { kind }, the payload that could not be built.
 export const LOAD_ERROR_EVENT = 'dashboard-load-error';
-// The events of a followed job after which its page gets the job's detail again: the end of a
-// command step, whose result the detail shows (its sidecar is written before the event), the
-// dashboard's capture among them, and the paired screenshots' capture (published, or its evidence
-// not saved), their advisory verdicts and their confirmation (Paired screenshots and its Confirm screenshots); and what the
-// job page's progress strip and header read of the detail without a state change: the gate level, a
-// test or e2e run waiting or started, a Cypress spec of the e2e run (src/dashboard-preparation.ts),
-// a prompt (the MR text's), the automatic landing's actions.
+// Command steps write their records before emitting completion events so detail can read them.
 export const DETAIL_EVENTS: ReadonlySet<string> = new Set([
   'tests', 'tests_reused', 'e2e', 'merge_checked', 'dashboard_screenshots', 'visual_capture', 'visual_unsaved', 'visual_judgement', 'visual_confirmed', 'gate_level', 'tests_waiting', 'tests_started', 'e2e_waiting',
   'e2e_started', 'e2e_progress', 'prompt', 'auto_land',
 ]);
 
-// A change with one more kind than Change's: coordinator, the coordinator's state changed (an sf
-// coordinator write, or a request for a status that POST api/coordinator/request opened;
-// src/coordinator.ts); every page gets a coordinator event, on which its Home reads GET
-// api/coordinator again. The event carries no state of its own.
+// The coordinator event carries no state. It invalidates the Home page's coordinator view.
 export type FeedChange = Change & { coordinator?: true };
-// jobsNow: the jobs payload of the build that runs, else of a fresh one (GET api/jobs).
 export interface DashboardFeed extends ChangeFeed {
   changed(change: FeedChange): void;
   jobsNow(): Promise<JobsPayload>;
 }
 
 type JobsPayload = Awaited<ReturnType<typeof jobsPayload>>;
-// The payloads built for every stream.
 type PayloadKind = 'jobs' | 'workspaces' | 'tickets';
 const KINDS: readonly PayloadKind[] = ['jobs', 'workspaces', 'tickets'];
-// The tickets a tickets build names (changed), 'all' for none; undefined for the other kinds.
+// Tickets use 'all' for a full refresh. Other payload kinds use undefined.
 type Keys = 'all' | Map<string, TicketKey> | undefined;
 
-// One build of a kind: its number, the streams it is for ('all': every open stream; a connect's
-// build: the streams that joined it) and the ticket keys of the changes it answers.
 interface Build {
   seq: number;
   to: 'all' | Set<Stream>;
@@ -71,8 +39,6 @@ interface Build {
   data: Promise<unknown>;
 }
 
-// A kind's builds: the last number given, the last completed payload, the build that runs, the
-// changes that wait for it to end (their keys), and the retry timer after a failure.
 interface KindState {
   seq: number;
   latest: { seq: number; data: unknown } | undefined;
@@ -81,7 +47,6 @@ interface KindState {
   retry: NodeJS.Timeout | undefined;
 }
 
-// The keys of both: 'all' wins, else unioned.
 function unionKeys(a: Keys, b: Keys): Keys {
   if (a === 'all' || b === 'all') {
     return 'all';
@@ -95,7 +60,6 @@ function unionKeys(a: Keys, b: Keys): Keys {
 export function changeFeed(ctx: DashboardContext): DashboardFeed {
   const { jobs, actions, setup, checks, queue, health, gateOn, toolCalls, streams, send, empty, preview } = ctx;
   const states = Object.fromEntries(KINDS.map((kind) => [kind, { seq: 0, latest: undefined, building: undefined, pending: undefined, retry: undefined }])) as Record<PayloadKind, KindState>;
-  // The number of the last build of each kind each stream got.
   const seen = new WeakMap<Stream, Record<PayloadKind, number>>();
   const seenOf = (stream: Stream): Record<PayloadKind, number> => {
     let found = seen.get(stream);
@@ -117,9 +81,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
   }
 
-  // A kind's payload sent to a stream unless it got that build or a newer one: jobs with the stream's
-  // remote; tickets with changed (the build's keys) unless every ticket was marked or it is the
-  // stream's first tickets event.
+  // Omit changed on the first tickets event so the page can refresh any open ticket.
   function sendPayload(stream: Stream, kind: PayloadKind, seq: number, data: unknown, keys: Keys): void {
     const got = seenOf(stream);
     if (got[kind] >= seq) {
@@ -137,13 +99,10 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
   }
 
-  // The open streams a build is for.
   const targets = (build: Build): Stream[] => [...streams].filter((stream) => build.to === 'all' || build.to.has(stream));
 
-  // Starts a build of a kind for to, answering the changes of keys. Its end, in one synchronous step (no
-  // connect can join a build that has ended): the build stops running, it is delivered (or its failure
-  // reported and the retry armed), then the pending build, if any, starts; with no stream open by then
-  // none starts, and the build just ended is not kept as the last payload (a change came after it).
+  // Retire the build and handle the pending change in the same turn so a new stream
+  // cannot join an ended build. Drop a stale snapshot if there are no streams to refresh.
   function start(kind: PayloadKind, to: Build['to'], keys: Keys): Build {
     const state = states[kind];
     state.seq += 1;
@@ -190,7 +149,6 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     return build;
   }
 
-  // A change of a kind for every stream: a build now, or after the one that runs.
   function mark(kind: PayloadKind, keys: Keys): void {
     const state = states[kind];
     if (state.building !== undefined) {
@@ -200,8 +158,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
   }
 
-  // A new stream's kind: the build that runs, joined (during a tickets refresh, with the last completed
-  // tickets at once meanwhile), or a build of its own.
+  // Give a new stream the last tickets snapshot while it waits for an in-flight refresh.
   function want(stream: Stream, kind: PayloadKind): void {
     const state = states[kind];
     const building = state.building;
@@ -217,9 +174,8 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
   }
 
-  // GET api/jobs: the build that runs while no change of the jobs waits behind it (a page's startup
-  // read shares its stream's); with a change waiting, a build of its own beside it, so a read after a
-  // write never answers from before it; with none running, a fresh build (for no stream).
+  // Bypass an in-flight jobs build when a change is marked or pending so a read after
+  // a write can see the change.
   function jobsNow(): Promise<JobsPayload> {
     const building = states.jobs.building;
     if (building !== undefined && (states.jobs.pending !== undefined || marked?.jobs === true)) {
@@ -262,21 +218,18 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     res.once('close', end);
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', connection: 'keep-alive' });
     res.flushHeaders();
-    // The health checks first: the light is right from the connect on.
     if (health !== undefined) {
       send(stream, 'health', health.list());
     }
-    // The jobs, then the start screen's data, each as its build ends; later again after each change.
     want(stream, 'jobs');
-    // The Home reads the coordinator's state once on every connect (a reconnect's too), then after each change.
     send(stream, 'coordinator', {});
     want(stream, 'workspaces');
     want(stream, 'tickets');
     if (key === undefined) {
       return;
     }
-    // The complete lines of the log, counted before the detail is built: the detail shows them, so
-    // only a later line's event sends it again.
+    // Count complete log lines before reading detail so events written during that read
+    // can trigger another refresh.
     const known = await readFile(jobs.eventsPath(...key), 'utf8').then((text) => text.split('\n').length - 1, () => 0);
     const job = await jobs.read(...key);
     if (job !== undefined) {
@@ -284,10 +237,8 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
     const start = Number(from);
     const [workspaceName, ticketName] = key;
-    // The job's Stream: each line's entries, built asynchronously but sent strictly in
-    // line order on one promise chain; the job's files are read fresh for each line.
+    // Build entries on one promise chain to preserve log order.
     let entries: Promise<void> = Promise.resolve();
-    // Whether a fresh detail of the job is queued on that chain and not yet built.
     let detailQueued = false;
     try {
       await followLines(jobs.eventsPath(...key), true, (raw, line) => {
@@ -295,8 +246,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
         if (event !== undefined && event.lines.length > 0) {
           send(stream, 'event', { line, ts: event.ts, iteration: event.iteration, type: event.type, text: event.lines.join('\n') });
         }
-        // A line of DETAIL_EVENTS written after the connect (a command step's end: its result is written
-        // before its event): the job's detail again, once for the lines read together.
+        // Coalesce refreshes until the queued detail read starts.
         if (event !== undefined && line >= known && DETAIL_EVENTS.has(event.type) && !detailQueued) {
           detailQueued = true;
           entries = entries.then(async () => {
@@ -320,17 +270,14 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
         }
       }, stream.abort.signal);
     } catch (error) {
-      // A job without events.jsonl yet has nothing to follow; the stream stays open for state changes.
+      // A missing events.jsonl leaves the stream open for state changes.
       if (!(error instanceof FactoryError)) {
         throw error;
       }
     }
   }
 
-  // What the open pages are told after a change: the kinds marked by the calls of changed within
-  // one tick, merged (keys unioned, 'all' wins over keys), and handed on by one flush: each marked
-  // kind to its builds (mark), the coordinator's event to every page, and the changed jobs' details,
-  // built one flush after another, to the pages that follow them.
+  // Merge changes within one tick and serialize the detail reads across flushes.
   let marked: Marked | undefined;
   let coordinatorMarked = false;
   let flushQueued = false;
@@ -353,9 +300,8 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
       return;
     }
     if (streams.size === 0) {
-      // Nothing is built for no page: the last payloads of the kinds changed are outdated, and no new
-      // stream gets them meanwhile. A build that runs is outdated too: the change waits behind it
-      // (pending), so a stream that joins it gets a fresh build after it.
+      // Invalidate cached payloads even with no listeners. Queue a rebuild behind an in-flight
+      // build in case a stream joins before it finishes.
       for (const kind of KINDS.filter((each) => (each === 'tickets' ? change.tickets !== undefined : change[each]))) {
         states[kind].latest = undefined;
         if (states[kind].building !== undefined) {
@@ -384,8 +330,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
   }
 
-  // Each changed job's detail, built once, to the pages that follow it (one job event per job), its
-  // preview projected for each page's port without changing the shared detail.
+  // Keep preview URLs and ports off the remote streams without changing the shared detail.
   async function sendDetails(keys: TicketKey[]): Promise<void> {
     for (const [workspace, ticket] of keys) {
       const followers = [...streams].filter((stream) => stream.job?.[0] === workspace && stream.job[1] === ticket);
@@ -401,9 +346,6 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
   }
 
-  // A job's change: the jobs, the job, the setup data (a job that starts or ends changes the
-  // tickets and the live counts), its ticket; a job that is gone changes every ticket (a page
-  // following an archived job sees it gone from the list).
   async function jobChanged(key: TicketKey): Promise<void> {
     const job = await jobs.read(...key);
     changed(job !== undefined ? { jobs: true, job: key, workspaces: true, tickets: [key] } : { jobs: true, workspaces: true, tickets: 'all' });

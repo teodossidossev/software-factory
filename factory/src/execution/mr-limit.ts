@@ -1,10 +1,7 @@
-// The usage limit in MR preparation: a Claude subscription limit that cuts the MR text turn
-// parks the job in waiting_limit instead of stopping it. The park keeps
-// no input of the cut turn: its Resume (the user's, or the run queue's at the reset) leaves the job to the
-// workflow's recovery, which runs the step at the cursor again (docs/adr/0006-workflow-engine.md). Any
-// other turn of MR preparation takes its ordinary stop,
-// and a guarded launch's hold goes its own way. A Resume first checks the worktree (checkMrWorktree). Only
-// under the operation lock, in the runner.
+// A Claude usage limit can park the MR text step. Resume retries the step at the
+// workflow cursor. The park keeps no prompt from the interrupted turn.
+// See ADR 0006, Pause and Resume in MR preparation.
+// Handle the turn under the runner's operation lock.
 import { FactoryError } from '../errors.js';
 import { checkBranchFree } from '../handoff.js';
 import type { Job } from '../jobs.js';
@@ -20,15 +17,12 @@ export interface MrLimitPorts {
   readonly store: JobStorePort;
   readonly sessions: LivePort;
   readonly stop: StopPort;
-  // MR preparation's MR text step: the settlement of its open draft.
   readonly mrText: MrTextStep;
-  // The park itself (ControlPart.park), reached late.
   control(): MrControl;
 }
 
-// The usage limit a failed MR text turn reports, as the park takes it: the turn's
-// settlement's (its time and resolved reset, and its record), else the failure message's first-line
-// Claude match, resolved by the park now. Undefined for any other end.
+// Use the turn's settled limit when available so the park keeps its reset time.
+// Login failures and launch holds are handled outside this usage-limit path.
 function cutLimit(outcome: IdleOutcome): { limit: UsageLimit; at?: string; result?: string } | undefined {
   if (outcome.ok || outcome.hold !== undefined || (outcome.code !== 'session_failed' && outcome.code !== 'turn_failed')) {
     return undefined;
@@ -42,7 +36,6 @@ function cutLimit(outcome: IdleOutcome): { limit: UsageLimit; at?: string; resul
   return limit === undefined ? undefined : { limit, ...(settled !== undefined ? { at: settled.at } : {}), ...(result !== undefined ? { result } : {}) };
 }
 
-// The refusal of a Resume that found unmerged files the factory did not leave in the job's worktree: nothing launched or rebased.
 function unmergedStop(job: Pick<Job, 'workspace' | 'ticket'>, files: string[]): { code: string; message: string } {
   return {
     code: 'mr_conflict',
@@ -50,13 +43,9 @@ function unmergedStop(job: Pick<Job, 'workspace' | 'ticket'>, files: string[]): 
   };
 }
 
-// Whether MR preparation may go on in the job's worktree after a pause or a park; a refusal otherwise, with
-// nothing launched and what was found there left as it is. The job's branch must be in the worktree
-// (checkBranchFree, as before every Implementer turn: a detached worktree is switched back to it), neither
-// held by the user's checkout (checkout) nor left for another branch (branch_in_checkout); no rebase someone started meanwhile may be in progress there
-// (rebase_in_progress); and no unmerged files may be left there (a conflicted merge or stash apply;
-// mr_conflict): the writer's commit would reset them, a rebase would take them for its own conflicts. It
-// takes the workspace's Git lock itself.
+// Takes the Git lock. Refuse an open rebase or unmerged files before delivery
+// can overwrite them or treat them as its own conflicts.
+// The branch check can reattach a detached worktree before preparation resumes.
 export function checkMrWorktree(locks: Pick<LockPort, 'gitLocked'>, checkout: string, job: Job): Promise<void> {
   return locks.gitLocked(job.workspace, async () => {
     await checkBranchFree(checkout, job.worktree, job.branch, job.ticket);
@@ -78,9 +67,7 @@ export class MrLimit {
     this.#ports = ports;
   }
 
-  // The job as job.json holds it while the cut turn may still park it: the same job (created_at) in
-  // preparing_mr on the same iteration and MR attempt, its live session the one registered for it, and
-  // the runner not stopping (a stop wins: nothing parks). Undefined otherwise.
+  // A runner stop or a replaced job, attempt or session prevents this turn from parking.
   async #admitted(job: Job, live: Live): Promise<Job | undefined> {
     const { store, sessions, stop } = this.#ports;
     const read = await store.jobs.read(job.workspace, job.ticket);
@@ -92,10 +79,9 @@ export class MrLimit {
     return this.#ports.control().park(job, 'mr_text', cut.limit, { ...(cut.at !== undefined ? { at: cut.at } : {}), ...(cut.result !== undefined ? { result: cut.result } : {}) });
   }
 
-  // The end of an MR text turn (MrPart.mrIdle, before its failure is handled): a usage limit parks the
-  // job at mr_text, its open draft settled once as a human stop (no delivery failure charged). Whether
-  // the limit handled the end (a stop that won included); false: the ordinary way, a conflict turn among
-  // them (mr_conflict_turn) whose rebase is no longer in progress: it takes its ordinary stop.
+  // True tells the caller to skip failure handling even if a runner stop prevented the park.
+  // Conflict turns use their ordinary stop.
+  // Settle the draft as a human stop so parking does not count as a delivery failure.
   async writerIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<boolean> {
     const cut = cutLimit(outcome);
     if (cut === undefined || job.mr_conflict_turn) {

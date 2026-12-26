@@ -68,7 +68,7 @@ async function setWorkspace(w: Pick<World, 'env' | 'repo'>, options: Pick<Option
   } } }, w.env.config);
 }
 
-// The job T-1 on the workflow engine, started.
+// Job T-1 after Start.
 async function started(name: string, options: Options): Promise<World> {
   const env = await newEnv(name, { SF_REVIEW: 'on', ...options.extra });
   const repo = await newRepo(env, `${name}-repo`, true);
@@ -116,7 +116,7 @@ interface Saved { checkpoint: WorkflowCheckpointV1; snapshot: string }
 const saved = async (w: World): Promise<Saved> => ({ checkpoint: await checkpointOf(w), snapshot: await readFile(join(jobDir(w.env, T), SNAPSHOT_FILE), 'utf8') });
 const commands = ({ continuations, decisions }: WorkflowCheckpointV1): string[] => [...Object.keys(continuations ?? {}), ...decisions.applied].filter((id) => id.startsWith('command:'));
 
-// The run as it was at the stop but for the steps run since: never pinned, no counter charged, no command recorded.
+// Retry only reruns the affected steps. The counter and command log are unchanged.
 async function onWorkflow(w: World, before: Saved): Promise<void> {
   const { checkpoint, snapshot } = await saved(w);
   assert.deepEqual([(await jobOf(w)).workflow_superseded, checkpoint.superseded], [undefined, undefined]);
@@ -402,7 +402,7 @@ const CUTS = `
 const CUTTING = { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(CUTS).replaceAll('\'', '%27')}` };
 
 // sf retry with the runner killed right after each write in turn, every Retry on what the cut before it
-// left: the job stays at its stop each time, never pinned.
+// left: the job stays at its stop each time.
 async function cutRetries(w: World, writes: string[]): Promise<void> {
   const stopped = await jobOf(w);
   const cut = join(w.env.home, 'cut');

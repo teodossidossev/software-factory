@@ -1,16 +1,7 @@
-// The review round's inputs (src/round.ts's RoundInput) as the execution prepares them from the
-// iteration's records, and their capture: under the lock, from the same RoundInput the classic
-// roundOutcome reads, before the outcome is routed, the round's exact inputs are published as
-// iterations/NNN/review-round-<group_attempt>.json (ReviewRoundInputV1 of
-// src/workflow-review-input.ts), once, mode 0600, under an id minted for each try from the capture's
-// time. Each eligible reviewer's attempt is named by its unified result (result_attempt) and read
-// back before it is named. The capture holds the findings redacted as the results' are, and no
-// prompt, Patch, provider message, settlement note or session handle. It never throws and never
-// changes the classic outcome: a reviewer's attempt that is not named (missing_attempt) or cannot
-// be read back (unreadable_attempt), and a capture that cannot be written, are logged as the
-// decision records' result gap (gapLine), and the round goes on as it would.
-//
-// The round's limits and its gate budget are taken here too, once as it starts (roundBudget).
+// Prepare review inputs and capture the same inputs used to decide the round.
+// Read and validate reviewer results before citing them. Log evidence gaps so routing can proceed.
+// Each capture is a mode-0600 file in the iteration directory.
+// Save scrubbed findings. Omit prompts, patches, provider messages, notes and session handles.
 import type { Config } from '../config.js';
 import { type DecisionNote, gapLine, iterationPath } from '../decision-records.js';
 import { changedLines } from '../gate-level.js';
@@ -26,25 +17,17 @@ import { factoryTokens } from '../secrets.js';
 import type { ReviewRoundInputV1, RoundChildV1, RoundClassicV1, RoundDropped, RoundEligibility, RoundLedgerEntryV1, RoundPolicyV1 } from '../workflow-review-input.js';
 import { reviewLimits, type StepModelPorts } from './workflow-step-model.js';
 
-// A usage limit as a park resolved it (ControlPart.park): its reset parsed, or the fallback (LIMIT_RETRY_MS).
 export type ResolvedLimit = NonNullable<RoundPolicyV1['provider_limit']>;
 
-// What the round reads of the execution (execution/reviews.ts): the job store, the settings, a
-// verdict record without the items its delta round drops (withinDelta of src/review-delta.ts), the
-// delta round's reads, and the factory's own items for the marked paths a verdict does not accept
-// and the rule checks' findings (ReviewsPart.unaccepted).
 export interface RoundDeps {
   readonly jobs: JobStore;
   readonly config: Config;
   withinDelta<R extends ReviewRecord | GateRecord>(job: Job, record: R | undefined): Promise<[R | undefined, ReviewItem[]]>;
   deltaReads(job: Job): DeltaReads;
   unaccepted(job: Job, accepted: string[]): Promise<ReviewItem[]>;
-  // Where the gaps are logged; console.error when absent.
   log?: (line: string) => void;
 }
 
-// A round ready for roundOutcome: its input, the records as stored (before the delta round's
-// drops), the items the delta round dropped of each, and how each reviewer ended in this round.
 export interface PreparedRound {
   input: RoundInput;
   stored: ReviewRecord | undefined;
@@ -54,12 +37,8 @@ export interface PreparedRound {
   budget: GateBudget;
 }
 
-// The job's gate budget (gateBudget) with the round's limits (reviewLimits), taken once as the round
-// starts: the tokens of one block for every started block of changed lines of its change at the
-// reviewed iteration (its meta.json files), for every job, with the Claude review or without. The lines
-// are a lower bound when the Patch was truncated; a meta.json that cannot be read, or holds no file
-// list, leaves them unknown and the budget one block's. An important job's budget is Infinity (its
-// lines as for any job): the gate budget never stops it. It never throws.
+// Freeze the limits at round start. A truncated Patch can undercount changed lines.
+// An unreadable meta.json leaves the budget at one block unless the job is important.
 export async function roundBudget(ports: StepModelPorts, job: Job): Promise<GateBudget> {
   let lines: number | undefined;
   try {
@@ -74,10 +53,7 @@ export async function roundBudget(ports: StepModelPorts, job: Job): Promise<Gate
   return { budget: job.important === true ? Infinity : gateBudget(tokens, lines, block), lines, limits };
 }
 
-// The round's input from the reviewers' records of the iteration and how each ended in this round
-// (ends): the Claude review's but where the gate is the only reviewer, the gate's where it is the
-// only one or joint; each verdict without the items its delta round drops, with the factory's
-// items for it; the ledger, the rule checks and the job's gate counts. Only under the lock.
+// Call under the lock so the records stay current through the decision.
 export async function prepareRound(deps: RoundDeps, job: Job, place: GatePlace, ends: { claude?: SessionEnd; gate?: SessionEnd }, budget: GateBudget): Promise<PreparedRound> {
   const { workspace, ticket, iteration } = job;
   const stored = place !== 'only' ? await deps.jobs.readReview(workspace, ticket, iteration) : undefined;
@@ -93,9 +69,6 @@ export async function prepareRound(deps: RoundDeps, job: Job, place: GatePlace, 
   return { input, stored, storedGate, outside: { claude: outside, gate: gateOutside }, ends, budget };
 }
 
-// The part of a round's input the job alone gives: the ledger, the iteration and the gate's counts
-// and limits (the gate tokens since gate_budget_from; the round's limits, else the settings; no round
-// limit for an important job).
 async function jobInput(deps: RoundDeps, job: Job, place: GatePlace, budget: GateBudget): Promise<RoundInput> {
   return {
     place, ledger: await deps.jobs.readLedger(job.workspace, job.ticket), iteration: job.iteration,
@@ -104,9 +77,7 @@ async function jobInput(deps: RoundDeps, job: Job, place: GatePlace, budget: Gat
   };
 }
 
-// Marks in each stored verdict the items the round dropped: those outside its delta round's delta,
-// then those the outcome dropped (they reopened an accepted risk). The rewrite keeps the rest of the
-// record, its result_attempt too. Only under the lock.
+// Call under the lock. Keep the attempt reference when saving dropped items.
 export async function writeDropped(jobs: JobStore, job: Job, round: PreparedRound, outcome: RoundOutcome): Promise<void> {
   const { workspace, ticket, iteration } = job;
   const { stored, storedGate } = round;
@@ -124,9 +95,6 @@ const FACTORY_SOURCE = 'factory';
 
 const notEligible = (eligibility: RoundEligibility): RoundChildV1 => ({ eligibility, origin: null, result_attempt: null, status: null, gap: null, findings: [], dropped: [] });
 
-// What a reviewer brings to the capture: whether it took part, how it ended in this round (fresh)
-// or its record as stored, and its verdict as the round reads it (after the delta round's drops,
-// with the factory's items) with the items the delta round dropped.
 interface ChildSource {
   eligibility: RoundEligibility;
   end: SessionEnd | undefined;
@@ -135,9 +103,7 @@ interface ChildSource {
   outside: ReviewItem[];
 }
 
-// A child's findings, from its verdict before the two verdicts are merged: each of the reviewer's
-// items and the factory's (source factory) kept, unless the entry it reopens in the ledger as the
-// round found it (verdictTarget) is an accepted risk; and those dropped, the delta round's first.
+// Keep each reviewer's findings before merging the two verdicts.
 function project(step: ReviewerStep, source: ChildSource, ledger: readonly LedgerEntry[], scrub: Scrub): Pick<RoundChildV1, 'findings' | 'dropped'> {
   const findings: ResultFinding[] = [];
   const dropped: RoundDropped[] = source.outside.map((item) => ({ finding: itemFinding(item, SOURCES[step], scrub), reason: 'delta' }));
@@ -157,12 +123,12 @@ function project(step: ReviewerStep, source: ChildSource, ledger: readonly Ledge
   return { findings, dropped };
 }
 
-// A child of the capture, and the job-relative path of its attempt once read back and validated.
 async function captureChild(jobs: JobStore, job: Job, step: ReviewerStep, source: ChildSource, ledger: readonly LedgerEntry[], scrub: Scrub, log: (line: string) => void): Promise<{ child: RoundChildV1; path?: string }> {
   if (source.eligibility !== 'eligible') {
     return { child: notEligible(source.eligibility) };
   }
   const origin = source.end !== undefined ? 'fresh' : source.stored !== undefined ? 'stored' : null;
+  // A fresh run without a result is a gap. The saved verdict may name an older attempt.
   const ref = source.end !== undefined ? source.end.result_attempt : source.stored?.result_attempt;
   const read = ref === undefined || ref === null ? undefined : await readReviewerResult(jobs, job, step, job.iteration, ref);
   const projected = project(step, source, ledger, scrub);
@@ -174,14 +140,11 @@ async function captureChild(jobs: JobStore, job: Job, step: ReviewerStep, source
   return { child: { eligibility: 'eligible', origin, result_attempt: { id: read.attempt, path }, status: read.status, gap: null, ...projected }, path };
 }
 
-// A ledger entry as the capture keeps it (RoundLedgerEntryV1).
 const ledgerEntry = (entry: LedgerEntry, scrub: Scrub): RoundLedgerEntryV1 => ({
   id: entry.id, finding: itemFinding(entryItem(entry), isFactoryProblem(entry.problem) ? FACTORY_SOURCE : entry.reviewer, scrub), status: entry.status, reopened: entry.reopened, asked: entry.asked,
   caused_by: entry.caused_by, settlement: entry.settled === null ? null : { decision: entry.settled.decision, at: entry.settled.at }, fixed_by_clean: entry.fixed_by_clean ?? null,
 });
 
-// What a capture holds besides the reviewers: the gate's eligibility where the place alone does not
-// say it, what the classic routing decided, the ledger it would leave and a park's resolved limit.
 interface Capture {
   gateHeld: boolean;
   classic: RoundClassicV1;
@@ -189,8 +152,6 @@ interface Capture {
   providerLimit: ResolvedLimit | null;
 }
 
-// The gate's eligibility at its place: the only reviewer or joint, held by its budget, or with
-// place off disabled by the configuration (SF_GATE off) or else skipped by the gate level.
 function gateEligibility(place: GatePlace, config: Config, held: boolean): RoundEligibility {
   if (held || place === 'budget') {
     return 'budget_held';
@@ -198,8 +159,7 @@ function gateEligibility(place: GatePlace, config: Config, held: boolean): Round
   return place === 'only' || place === 'joint' ? 'eligible' : config.gate.on ? 'skipped' : 'disabled';
 }
 
-// Publishes the capture of a prepared round (the file's header). Returns the job-relative paths of
-// the capture and of the attempts read back, for the decision row of the change it leads to.
+// Return job-relative paths for the decision row, even if only reviewer attempts were saved.
 async function capture(deps: RoundDeps, job: Job, round: PreparedRound, what: Capture): Promise<string[]> {
   const log = deps.log ?? ((line: string): void => console.error(line));
   const { input } = round;
@@ -207,7 +167,7 @@ async function capture(deps: RoundDeps, job: Job, round: PreparedRound, what: Ca
   let scrub: Scrub;
   try {
     scrub = new Redactor({ cwd: job.worktree ?? '', secrets: await factoryTokens(deps.config) });
-  } catch { // no redaction, no capture: the gap is logged and the round goes on
+  } catch { // Redaction failed. Log the gap and skip capture.
     log(gapLine(job.workspace, job.ticket, 'result'));
     return [];
   }
@@ -219,7 +179,6 @@ async function capture(deps: RoundDeps, job: Job, round: PreparedRound, what: Ca
   const gate = await captureChild(deps.jobs, job, 'codex_gate', sources.codex_gate, input.ledger, scrub, log);
   const attempts = [claude.path, gate.path].filter((path): path is string => path !== undefined);
   const important = job.important === true;
-  // The numbers applied in the round.
   const { limits } = round.budget;
   const frozen = limits === undefined ? [] : (Object.keys(limits) as Array<keyof ReviewLimits>).filter((name) => limits[name].frozen);
   const payload = (id: string): ReviewRoundInputV1 => ({
@@ -239,37 +198,30 @@ async function capture(deps: RoundDeps, job: Job, round: PreparedRound, what: Ca
     const dir = await ownIterationDir(deps.jobs, job, input.iteration);
     const written = await publishFresh(dir, capturedAt, (id) => `review-round-${id}.json`, payload);
     return [iterationPath(input.iteration, `review-round-${written.id}.json`), ...attempts];
-  } catch { // the capture only: the gap is logged, the classic outcome is untouched
+  } catch { // Capture failed. Keep the verified attempt paths.
     log(gapLine(job.workspace, job.ticket, 'result'));
     return attempts;
   }
 }
 
-// The classic decision of an outcome, as the capture keeps it.
 const classicOf = (outcome: RoundOutcome): RoundClassicV1 => ({ kind: outcome.kind, code: outcome.kind === 'stop' ? outcome.code : null, step: outcome.kind === 'park' ? outcome.step : null });
 
-// Captures a round whose outcome roundOutcome gave from round.input (the file's header); limit: a
-// park's resolved usage limit. Returns the paths for the decision row. Only under the lock.
+// Call under the lock with the outcome of round.input and any resolved usage limit.
 export function recordReviewRound(deps: RoundDeps, job: Job, round: PreparedRound, outcome: RoundOutcome, limit: ResolvedLimit | null = null): Promise<string[]> {
   return capture(deps, job, round, { gateHeld: false, classic: classicOf(outcome), proposed: outcome.kind === 'park' ? undefined : outcome.ledger, providerLimit: limit });
 }
 
-// Captures a round one of whose reviewers the budget fuse refused before it launched
-// (src/execution/workflow-stock-launch.ts): the reviewer that ran captured from its end and its record,
-// the refused one without an end, the round's classic decision the budget stop (code), the ledger as
-// it is. Returns the paths for the decision row. Only under the lock.
+// Call under the lock after a reviewer hits the launch budget. Capture any reviewer that ran.
 export function recordRefusedRound(deps: RoundDeps, job: Job, round: PreparedRound, code: string): Promise<string[]> {
   return capture(deps, job, round, { gateHeld: false, classic: { kind: 'stop', code, step: null }, proposed: undefined, providerLimit: null });
 }
 
-// Captures the gate-only round the gate budget stops before its gate launches (gate_budget): the
-// gate budget_held with no attempt, the ledger as it is. Returns the stop's decision-row note: the
-// capture's path in its results (none when it could not be written).
+// Capture a gate budget stop before launch, when the gate has no attempt.
 export async function recordBudgetHold(deps: RoundDeps, job: Job, budget: GateBudget): Promise<DecisionNote> {
   let input: RoundInput;
   try {
     input = await jobInput(deps, job, 'only', budget);
-  } catch { // the ledger could not be read: no capture, the gap is logged and the stop goes on
+  } catch { // The ledger is unreadable. Skip capture and let the budget stop proceed.
     (deps.log ?? ((line: string): void => console.error(line)))(gapLine(job.workspace, job.ticket, 'result'));
     return {};
   }

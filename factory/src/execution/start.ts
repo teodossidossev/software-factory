@@ -1,6 +1,5 @@
-// The start of a job and its recovery: start (the record, the fetch, the worktree and the first
-// turn), the Task file's copy in the worktree and its images, restart and the rule for a restart of
-// sf serve (recover).
+// Claims and launches jobs, restarts them, and recovers interrupted work at serve startup.
+// Hold the operation lock through validation and claim. Create the worktree under the Git lock.
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -54,7 +53,7 @@ import { restartedFrom } from './workflow-design-proof.js';
 import { unreconciled } from './workflow-continuations.js';
 import type { BuildsOnStart, Plan } from './start-plan.js';
 
-// A job record claimed by start or restart, before its worktree exists.
+// The claim exists before its worktree does.
 interface Claimed {
   workspace: Workspace;
   ticket: string;
@@ -63,21 +62,18 @@ interface Claimed {
   buildsOn: BuildsOnStart;
   branch: string;
   worktree: string;
-  // The images the Task file refers to, read when the start was accepted.
+  // Resolved from the Task text at claim time.
   images: ResolvedImage[];
-  // Where the workspace requires plan approval, or for a design claim: the Task text the claim read, which the first turn's copies (the worktree's
-  // Task file, task.md, review-task.md) and job.task_sha256 use, whatever the checkout holds by then. Undefined otherwise in advisory mode: the checkout's file is copied.
+  // Required approval or a design claim pins the Task text for launch.
   approved?: string;
-  admitted?: string; // without approved: the text the claim read and admitted with no design claim, copied in place of a checkout revision that now makes one
+  admitted?: string; // Use this checked Task text if the checkout adds a design claim.
 }
 
-// The run queue's fetch of a base (fetchBase), as the fetch of a start.
 const FETCH_TIMEOUT_MS = 60_000;
 
-// What StartPart calls of the other parts, by just those methods.
 export interface StartControl {
   endSession(workspace: string, ticket: string): Promise<void>;
-  readonly recovery: Pick<LandingRecovery, 'orphaned'>; // the automatic landing's merge conflict turn whose runner ended
+  readonly recovery: Pick<LandingRecovery, 'orphaned'>;
 }
 
 export interface StartHandover {
@@ -106,9 +102,8 @@ export class StartPart {
   readonly #locks: LockPort;
   readonly #runner: RunnerPort;
   readonly #settings: SettingsPort;
-  // The parts it calls (src/execution.ts wires them).
   readonly #peers: StartPeers;
-  readonly #budgets: ClaimBudgets; // a claim's budget fuse, its own records kept across claims
+  readonly #budgets: ClaimBudgets;
 
   constructor(store: JobStorePort, locks: LockPort, runner: RunnerPort, settings: SettingsPort, peers: StartPeers) {
     this.#store = store;
@@ -119,27 +114,20 @@ export class StartPart {
     this.#budgets = new ClaimBudgets(store.jobs);
   }
 
-  // At serve start, jobs with a live runner, paused ones and ones parked on a usage limit are left alone. Without a runner, a workflow job is picked up first (workflow-dispatch-recovery.ts:
-  // invalid data stops it, a runner replays its interrupted step); a working job or MR preparation it cannot replay needs a person (the automatic landing's merge conflict turn: its merge aborted, mr_conflict),
-  // an interrupted start failed, and a job awaiting review with a step left (review, gate, simplification pass, Clean with the gate off) gets a runner. An old run (refuseOldRun) never gets one. With startRunners false (an updating marker stays) the states are repaired and ensureResumable starts runners later.
+  // With startRunners false, repair job state and defer runner startup to ensureResumable.
   recover({ startRunners = true }: { startRunners?: boolean } = {}): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
       for (const job of await this.#store.jobs.list()) {
-        // The decision records an ended process left pending, before the job's own recovery adds rows.
+        // Settle pending decision rows before recovery overwrites their evidence in job.json.
         await this.#store.decisions?.reconcile(job.workspace, job.ticket);
-        // One job's error is logged and the others are recovered all the same (an illegal
-        // state change of one job cannot stop sf serve's start).
         await this.#recoverJob(runners, job, startRunners).catch((error: unknown) => console.error(error));
       }
       await this.#peers.handover.cleanSavedRefs().catch((error: unknown) => console.error(error));
     });
   }
 
-  // The catch-up after an update: a runner for each job awaiting review that has something to resume and none running, as recover() starts them;
-  // and for each job, at any state, with a continuation its runner still reconciles (unreconciled's records: an aborted run's journaled one among them);
-  // and for each held job with arbitration or confirmation work left (arbitrationOutstanding: a freeze due, a confirmed Yes to carry out), as recover() starts them.
-  // An old run is passed over.
+  // Start runners deferred by an update. Even aborted jobs can owe journal work.
   ensureResumable(): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
@@ -156,7 +144,6 @@ export class StartPart {
         if (['awaiting_review', 'working', 'preparing_mr'].includes(job.state) && (job.handover === undefined || job.handover.step === null) && (await runners.owner(job.workspace, job.ticket)) === undefined) {
           await (async () => {
             const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
-            // The agents' scratch reconciled, then the pickup (invalid data stops the job), then what each state resumes.
             const picked = await pickUpAgentScratch(this.#store.jobs.dir(job.workspace, job.ticket), job).then(() => servePickup(ports, job, false));
             if (picked !== undefined && (job.state !== 'awaiting_review' ? await workflowReplay(ports, picked) : await this.resumable(picked))) {
               await runners.ensure(job.workspace, job.ticket);
@@ -167,26 +154,23 @@ export class StartPart {
     });
   }
 
-  // recover() for one job. Only under the lock.
+  // Hold the operation lock.
   async #recoverJob(runners: Runners, found: Job, startRunners: boolean): Promise<void> {
     const owned = (await runners.owner(found.workspace, found.ticket)) !== undefined;
     if (await this.#recoverOldRun(found, owned)) {
       return;
     }
-    // A stock command's continuation not reconciled yet: the job's runner reconciles it first (its
-    // pickup), before anything here judges the job. Recovery data that fails its checks proves none.
+    // Let the runner reconcile open continuations before generic recovery can replace their stop.
     if (!owned && (await unreconciled({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, true).catch(() => [] as string[])).length > 0) {
       await (startRunners ? runners.ensure(found.workspace, found.ticket) : undefined);
       return;
     }
-    // The agents' scratch of a job no runner holds reconciled for its run (agent-scratch.ts), then the pickup (workflow-dispatch-recovery.ts): stopped on invalid data.
     await (owned ? undefined : pickUpAgentScratch(this.#store.jobs.dir(found.workspace, found.ticket), found));
     const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);
     if (job === undefined) {
       return;
     }
-    // A step of the hand-over cut off, before the job's generic handling; left alone
-    // while its runner still runs it.
+    // Repair an interrupted handover before applying generic recovery to the job.
     if (job.handover !== undefined && job.handover.step !== null) {
       if (!owned) {
         await this.#peers.handover.repairHandover(job, job.handover).catch((error: unknown) => console.error(error));
@@ -196,11 +180,8 @@ export class StartPart {
     if (['working', 'preparing_mr', 'awaiting_review'].includes(job.state) && owned) {
       return;
     }
-    // A turn whose runner ended without settling it: recorded as interrupted (no runner owns the job).
     if ((await runners.owner(job.workspace, job.ticket)) === undefined) {
       await recoverInterrupted(this.#store.jobs.dir(job.workspace, job.ticket), job, job.created_at);
-      // The arbiter's notices a runner left after their continuation, finished; a decision the
-      // arbiter may still take (a saved candidate, an attempt cut off, room for one) gets a runner.
       const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
       await recoverArbitrationNotices(ports, job);
       if (startRunners && (await arbitrationOutstanding(ports, job))) {
@@ -212,23 +193,19 @@ export class StartPart {
         await runners.ensure(job.workspace, job.ticket);
       }
     } else if ((job.state === 'working' || job.state === 'preparing_mr') && (await workflowReplay({ store: this.#store, locks: this.#locks, settings: this.#settings }, job))) {
-      // A workflow job's interrupted step (a turn, a check, the MR text): its runner replays it (startRunners false: the catch-up).
       await (startRunners ? runners.ensure(job.workspace, job.ticket) : undefined);
     } else if (job.state === 'working' && job.landing_recovery !== undefined && job.landing_recovery.fix_parent_sha === null) {
-      await this.#peers.control.recovery.orphaned(job); // the landing's merge conflict turn: the merge aborted, mr_conflict
+      await this.#peers.control.recovery.orphaned(job);
     } else if (job.state === 'working') {
-      // from: working (the branch above)
       await this.#store.transition(job, 'needs_human', 'recover', { code: 'serve_restarted', message: 'sf serve restarted and the runner of the job had ended while the iteration ran; use sf say to continue.' });
     } else if (job.state === 'preparing_mr') {
-      // from: preparing_mr (the branch above)
       await this.#store.transition(job, 'needs_human', 'recover', cutPreparation(job, 'mr_serve_restarted'));
     } else if (job.state === 'starting') {
       await this.#cutStart(job);
     }
   }
 
-  // recover() for an old run, which gets no runner: one that a runner still owns is left alone, a cut-off step of its
-  // hand-over is repaired, one found at work stops, and any other keeps its record. Whether the job is one.
+  // True means this is an old run. It may need repair but gets no runner.
   async #recoverOldRun(job: Job, owned: boolean): Promise<boolean> {
     if (!oldRun(job)) {
       return false;
@@ -239,7 +216,6 @@ export class StartPart {
     if (job.handover !== undefined && job.handover.step !== null) {
       await this.#peers.handover.repairHandover(job, job.handover).catch((error: unknown) => console.error(error));
     } else if (job.state === 'working' || job.state === 'awaiting_review' || job.state === 'preparing_mr') {
-      // from: working, awaiting_review, preparing_mr (the branch above)
       await this.#store.transition(job, 'needs_human', 'recover', { code: 'serve_restarted', message: classicRunGone(job).message });
     } else if (job.state === 'starting') {
       await this.#cutStart(job);
@@ -247,14 +223,12 @@ export class StartPart {
     return true;
   }
 
-  // A start that a restart of sf serve cut off.
   async #cutStart(job: Job): Promise<void> {
-    // from: starting (the callers' branches)
     await this.#store.transition(job, 'failed', 'recover', { code: 'serve_restarted', message: 'sf serve restarted while the job was starting.' });
   }
 
-  // A job awaiting review that has something to resume, with the review on (a quick fix's, whatever SF_REVIEW says: its decision first): its round (src/round.ts) while a reviewer
-  // of it has no stored verdict, or with every verdict stored its outcome, which never applied (the Fix section, a stop, the pass, its record or MR preparation). Without the Claude review the gate is the round: no gate.json, or a verdict.
+  // Quick fixes can resume with reviews off. A gate-only round can resume if it has no gate
+  // record yet or if it needs to publish the outcome of an existing verdict.
   async resumable(job: Job): Promise<boolean> {
     if (job.state !== 'awaiting_review' || job.iteration === 0 || (!this.#settings.config.review && job.quick_fix === undefined)) {
       return false;
@@ -263,10 +237,8 @@ export class StartPart {
     return claudeReviews(job) || gate === undefined || 'verdict' in gate;
   }
 
-  // Creates the job record, on the workflow engine, and its worktree, then runs the first iteration. The validation and the record are under the lock, which keeps two claims
-  // apart, the fetch and the worktree under the workspace's Git lock only; a ticket the automatic landing owns is
-  // refused (job_exists), and so is a Task text without the approval its workspace requires (plan_approval_required, before the archive and the claim; Resume claims nothing and needs none).
-  // queued: the run queue's own start, refused with job_limit unless fewer than max_running jobs run.
+  // Serialize claims under the operation lock, then create the worktree under the Git lock.
+  // Check approval, the landing fence and any queue slot before archiving the previous run.
   async start(workspaceName: string, ticket: string, { queued = false }: { queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
     const claimed = await this.#locks.locked(async () => {
       if (!TICKET_PATTERN.test(ticket)) {
@@ -274,25 +246,22 @@ export class StartPart {
       }
       const workspace = await this.#settings.resolve(workspaceName);
       const plan = await this.#plan(workspace, ticket);
-      // Every image the Task file refers to must be usable: attachment_invalid otherwise.
       const images = await resolveTaskImages(workspace.workCheckout, ticket, plan.content);
       const existing = await this.#store.jobs.read(workspace.name, ticket);
       if (existing !== undefined && !TERMINAL_STATES.includes(existing.state)) {
         throw new FactoryError('job_exists', `The job for ${workspace.name}/${ticket} is ${existing.state}.`);
       }
-      await checkLandingFence(this.#settings.config.stateDir, workspace.name, ticket, undefined, 'job_exists'); // owned by the automatic landing: before the archive and the claim
-      // The workspace's approval of the text read (plan_approval_required), then a queued Start's slot, before the archive and the claim; a design claim's after its admission and the snapshot's checks (#snapshot: a waiver's own message first), as on Restart.
+      await checkLandingFence(this.#settings.config.stateDir, workspace.name, ticket, undefined, 'job_exists');
+      // Check design admission first so a malformed claim or unapproved waiver gets its own error.
       const checks = (): Promise<{ approved?: string; admitted?: string }> => this.#approval(workspace, ticket, plan).then(async (approved) => { await (queued ? this.#checkSlot(workspace.name, ticket) : undefined); return approved; });
       const early = touchesDesign(plan.content) ? undefined : await checks();
-      const created = now(); // the claim's created_at, before the archive: the record's and the budget calibration's
+      const created = now(); // Also the end of the calibration window.
       const designs = this.#designs(workspace.name, ticket);
       await checkRoutingNow(workspace.name, plan.content, configDir());
-      const snapshot = await this.#budgets.prepare(await this.#snapshot(workspace, plan, designs), workspace.name, plan.points, created); // before the archive and the claim
-      await verifyClaimHooks(snapshot); // the hooks, checked on the exact snapshot before anything is archived
+      const snapshot = await this.#budgets.prepare(await this.#snapshot(workspace, plan, designs), workspace.name, plan.points, created);
+      await verifyClaimHooks(snapshot);
       const approved = early ?? (await checks());
-      // The claim validated: a runner an ended run left (its screenshot judgement's advice still running after a push) is
-      // stopped right before its folder is archived and claimed again, so it never sees the new run's requests
-      // (src/runner-advisory.ts); a Start refused before this leaves it and its advice running.
+      // Stop the old runner after validation, before it can read the new run's requests.
       await this.#runner.runners?.stop(workspace.name, ticket);
       await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing));
       return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, snapshot, created, designs)), ...approved };
@@ -300,9 +269,6 @@ export class StartPart {
     return this.#launch(claimed, { queued });
   }
 
-  // The plan of a job from the Task file (readTask validates it, continues and builds_on too:
-  // invalid_content), which must not be a draft. A job that builds on a ticket not merged starts from
-  // its job's prepared commit; refused (builds_on_not_ready) when it has none to build on.
   async #plan(workspace: Workspace, ticket: string): Promise<Plan> {
     const content = await readTask(workspace, ticket);
     if (isDraft(content)) {
@@ -325,23 +291,18 @@ export class StartPart {
     };
   }
 
-  // The claim's workflow snapshot (src/workflow-snapshot.ts): the Task's design claim admitted first, its waivers' approval and prototype checked (src/workflow-principles.ts, designs holding the verified bytes), its policy frozen in and every delivery route of the result checked for its Design review;
-  // every layer's skills checked against the installed ones; invalid_content when either does not validate.
+  // ADR 0006, Principles and proof. Check the design policy against every delivery route.
   #snapshot = (workspace: Workspace, plan: Plan, designs: DesignFreeze): Promise<Buffer> => designs.prepare(plan.content).then((design) => prepareWorkflowSnapshot(workspace, this.#settings.config, plan.content, plan.review, configDir(), { members: () => skillMembers() })
     .then((bytes) => (design === undefined ? bytes : designs.routes(designSnapshotBytes(bytes, design.policy))), (error: unknown) => Promise.reject(error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error)));
-  // One Start's or Restart's design claim checks (#snapshot's designs), with the ticket's History and the configured planning folder.
   #designs = (workspace: string, ticket: string): DesignFreeze => new DesignFreeze({ workspace, ticket, history: new TicketHistory(this.#settings.config.stateDir), planningDir: () => planningDir() });
 
-  // The plan approval a new claim needs (src/plan-approval.ts checkPlanApproval) of the text the plan read: plan_approval_required without it where the workspace requires it. Only under the lock.
-  // In required mode, or for a design claim (the text #snapshot admitted, a waiver's approval of it included), that text, carried into the claim's first copies; else admitted.
+  // Hold the operation lock. Check the exact Task text the claim read.
   async #approval(workspace: Workspace, ticket: string, plan: Plan): Promise<{ approved?: string; admitted?: string }> {
     const mode = await checkPlanApproval(workspace, ticket, configDir(), new TicketHistory(this.#settings.config.stateDir), plan.content);
     return mode === 'required' || claimsDesign(plan.content) ? { approved: plan.content } : { admitted: plan.content };
   }
 
-  // The run queue's limit: the running jobs of every workspace (RUNNING_STATES), the ticket's own aside, are fewer than
-  // max_running (ExecutionOptions.maxRunning: sf serve reads queue.json; without it, config.maxJobs); job_limit
-  // otherwise. Only the queue's own start runs it, only under the lock.
+  // Hold the operation lock so queue claims cannot take the same slot.
   async #checkSlot(workspaceName: string, ticket: string): Promise<void> {
     const limit = this.#settings.maxRunning === undefined ? this.#settings.config.maxJobs : await this.#settings.maxRunning();
     const running = runningJobs(await this.#store.jobs.list()).filter((job) => !(job.workspace === workspaceName && job.ticket === ticket));
@@ -350,9 +311,7 @@ export class StartPart {
     }
   }
 
-  // git fetch of the base from origin in the workspace's checkout (the run queue, before it
-  // checks again whether a ticket it waits for is merged), under the workspace's Git lock; nothing
-  // without an origin. fetch_failed when Git fails.
+  // A checkout without origin needs no fetch.
   async fetchBase(workspaceName: string, base: string): Promise<void> {
     const workspace = await this.#settings.resolve(workspaceName);
     if (base.startsWith('-') || (await runGit(workspace.workCheckout, ['check-ref-format', '--branch', base])).code !== 0) {
@@ -369,16 +328,14 @@ export class StartPart {
     });
   }
 
-  // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important), its points (points, frozen), its engine (engine: always the workflow engine) and its write grant of the approved text (workflow_write_grant: taskWriteFiles; Restart claims again, so it recomputes); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
-  // by: who started it (the run queue, sf start, sf restart); snapshot: its bytes (#snapshot), whose pinned prototype designs publishes first. The claim records the lists of skills the snapshot gives its steps.
+  // Hold the operation lock with the ticket directory free of any previous job record.
   async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, snapshot: Buffer, created: string, designs: DesignFreeze): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
-    // The reviewers as the snapshot was settled: by what the workflow turns off, which a snapshot frozen with SF_REVIEW=off does not tell, and by the settings files' word, which that one holds too.
+    // With SF_REVIEW off, disabled steps cannot tell us which reviewers the workflow selected.
     const frozen = parseSnapshot(snapshot).payload.workflow;
     const setup = claudeReviewDecision(this.#settings.config, plan.review, this.#settings.config.review ? reviewsOff(frozen) : undefined, frozen.reviews?.claude_review);
     const fixSession = fixSessionDecision(this.#settings.config, plan.fixSession, workspace.name, ticket);
-    // A Restart's claim releases the earlier run's agent scratch for good (agent-scratch.ts). A claim of the approved text freezes its write grant (the approved ## Files); an unapproved claim has none.
     await releaseAllAgentScratch(this.#store.jobs.dir(workspace.name, ticket)).catch((error: unknown) => console.error(error));
     const history = new TicketHistory(this.#settings.config.stateDir);
     const grant = await claimWriteGrant(plan.content, (sha256) => history.approvedAt(workspace.name, ticket, sha256)).then((frozen) => (frozen === undefined ? {} : { workflow_write_grant: frozen }));
@@ -389,40 +346,30 @@ export class StartPart {
       ...(plan.important ? { important: true as const } : {}), ...(plan.points !== undefined ? { points: plan.points } : {}),
     };
     checkTransition(null, 'starting', 'create');
-    // The prototype, then the workflow snapshot, before the decision row and the first job.json, over any left by a claim
-    // that failed before its record; start_failed when either cannot be published.
+    // Publish the verified prototype before the snapshot that names it, and both before job.json.
     await designs.publish(this.#store.jobs.dir(workspace.name, ticket), snapshot);
     await writeWorkflowSnapshot(this.#store.jobs.dir(workspace.name, ticket), snapshot).catch((error: unknown) => {
       throw new FactoryError('start_failed', `The workflow snapshot could not be written (${(error as NodeJS.ErrnoException).code ?? String(error)}).`);
     });
-    // The approval snapshot of the exact Task text the plan read (src/ready-to-test.ts); never refuses the claim.
+    // A missing approval or failed acceptance snapshot write never refuses the claim.
     await freezeApprovedAcceptance(this.#store.jobs.dir(workspace.name, ticket), new TicketHistory(this.#settings.config.stateDir), job, plan.content);
     const write = async (): Promise<void> => {
       await this.#store.jobs.write(job);
       await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, state: { from: null, to: 'starting' } });
     };
-    // The decision row of the new record, with its first settings snapshot (the Task's overrides as read here).
     const overrides = { review: plan.review ?? null, fix_session: plan.fixSession ?? null, important: plan.important };
     await (this.#store.decisions === undefined ? write() : this.#store.decisions.record(job, null, 0, 'create', { by, ticket: overrides }, write));
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
-    await publishClaimNote(this.#store.jobs, job, snapshot); // a failed calibration's one Stream note (src/execution/workflow-budget.ts)
-    await publishStartWarnings(this.#store.jobs, job, workspace, configDir()); // what the workspace's settings make the job meet later
-    // The steps' lists are the snapshot's.
+    await publishClaimNote(this.#store.jobs, job, snapshot);
+    await publishStartWarnings(this.#store.jobs, job, workspace, configDir());
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
       job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(frozen),
     });
     return { workspace, ticket, base, continues, buildsOn, branch, worktree, images };
   }
 
-  // The claimed job's worktree, then its first turn. kept (sf restart --keep-files): the previous job's files, saved
-  // aside, carried into the worktree before the first turn from earlierBase, the previous job's base commit: copied, or
-  // merged when the base changed them since; the prompt names those written (kept in the result) and those the base had changed;
-  // the directory goes once they are carried over, and stays when the job could not start (named in the error) or a file was
-  // not carried over (named in the log, src/execution/kept-files.ts). queued (the run queue's own start): a fetch of
-  // the start branch that fails (fetch_failed, before any branch or worktree exists) removes the record claimed, so no
-  // job is left and the queue tries again (src/queue.ts).
-  // blocked: a failure that stops the launch before its Git lock (Restart's lock left held), handled as Git's.
+  // Keep the saved files if launch fails or a file cannot be carried over.
   async #launch(claimed: Claimed, { kept, earlierBase = null, queued = false, blocked }: { kept?: Kept; earlierBase?: string | null; queued?: boolean; blocked?: FactoryError } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
     const { workspace, ticket, base, continues, buildsOn, branch, worktree } = claimed;
     const keptNote = kept !== undefined && kept.paths.length > 0 ? ` The files kept from the previous job are in ${kept.dir}.` : '';
@@ -439,11 +386,10 @@ export class StartPart {
         const job = await this.#store.jobs.read(workspace.name, ticket);
         if (job !== undefined && job.state === 'starting') {
           if (queued && failure.code === 'fetch_failed') {
-            // Nothing exists yet but the record this start claimed: it goes, as if never made.
+            // The fetch failed before worktree creation. Remove the claim so the queue can retry.
             await rm(this.#store.jobs.dir(workspace.name, ticket), { recursive: true, force: true });
             return;
           }
-          // from: starting (the guard above)
           await this.#store.transition({ ...job, worktree: null }, 'failed', 'launch', { code: failure.code, message: `${failure.message}${keptNote}` });
         }
       });
@@ -452,8 +398,7 @@ export class StartPart {
     const result = await this.#locks.locked(async () => {
       let job = await this.#store.jobs.read(workspace.name, ticket);
       if (job === undefined || job.state !== 'starting') {
-        // Only the worktree this launch made goes, under the Git lock; other registrations are left alone (no prune).
-        // A Git lock not taken or not released is logged like a failed removal: job_ended and keptNote still reach the caller.
+        // Remove only this worktree registration. Even a Git lock error leaves job_ended intact.
         const failure = await this.#locks.gitLocked(workspace.name, () => removeOwnWorktree(workspace.workCheckout, worktree))
           .catch((error: unknown) => `the Git lock around removing the worktree failed: ${error instanceof Error ? error.message : String(error)}`);
         if (failure !== undefined) {
@@ -466,29 +411,25 @@ export class StartPart {
       try {
         await this.#storeJobRules(workspace, ticket, baseCommit);
       } catch (error) {
-        // No Implementer session without the rules: the job fails with its worktree, which
-        // sf restart removes once the cause is fixed.
+        // The Implementer must have the rules. Keep the worktree for restart.
         const failure = error instanceof FactoryError ? error : new FactoryError('rules_failed', 'The coding rules could not be collected or stored.');
         if (!(error instanceof FactoryError)) {
           console.error(error);
         }
         const message = `${failure.message} Fix it, then sf restart the ticket.${keptNote}`;
-        // from: starting (checked when the job was read above)
         await this.#store.transition(job, 'failed', 'launch', { code: failure.code, message });
         throw new FactoryError(failure.code, message);
       }
       const findings = await this.#storeFindings(workspace.name, ticket);
       job = { ...job, findings_checklist: findings === '' ? null : createHash('sha256').update(findings, 'utf8').digest('hex') };
-      // Files are kept only of a job with a base commit (restart-retirement.ts), so earlierBase is set beside kept.
+      // Retirement saves files only when it has a base commit, so kept implies earlierBase.
       carried = kept === undefined ? undefined : await carryKept(kept, worktree, { from: earlierBase!, to: baseCommit, tmpRoot: join(this.#settings.config.stateDir, 'tmp') }, `${workspace.name}/${ticket}`);
       job = await this.storeImages(job, claimed.images);
-      // from: starting (checked when the job was read above)
-      // After the kept files, the approved text where the workspace requires approval (a design claim's admitted text): an edit since the claim reaches no first copy. Otherwise the checkout's, read once, unless it now makes a design claim the claim never admitted (the snapshot has no policy for it): then the admitted text.
+      // In advisory mode, use the admitted text if a checkout edit adds a design claim
+      // that the frozen snapshot does not cover.
       const text = claimed.approved ?? (await readFile(join(workspace.workCheckout, TASK_DIR, `${ticket}.md`), 'utf8').then((now) => (touchesDesign(now) ? claimed.admitted : now)));
-      // The open notes of this text's check, for this prompt and the reviewers.
       const notes = text === undefined ? '' : await storeCheckNotes(this.#store.jobs, this.#settings.config.stateDir, workspace, job, text);
       job = await this.#store.transition(await this.syncTask(workspace, job, text), 'working', 'launch');
-      // The first turn runs in the job's runner, with the images' blocks.
       const prompt = factoryPrompt(firstPrompt(ticket, carried?.written ?? [], turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket)), 'implement'), findings, carried, notes), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
       await this.#runner.serveRunners().queue(workspace.name, ticket, { kind: 'turn', prompt, ...(images.length > 0 ? { images } : {}) });
@@ -500,9 +441,7 @@ export class StartPart {
     return carried === undefined ? result : { ...result, kept: carried.written };
   }
 
-  // The job's coding rules, collected once at its first base commit and stored in its directory
-  // (rules.md, rules.json): every Implementer session has them as its system prompt, the reviewers in their prompts.
-  // Throws when they cannot be collected or stored, or when a file does not fit the workspace's budget (rulesBudget) whole (rules_over_budget): the job does not start without them.
+  // Read repository rules at the pinned base commit. The rules budget must fit all selected files.
   async #storeJobRules(workspace: Workspace, ticket: string, baseCommit: string): Promise<void> {
     const collected = await collectStartRules(workspace.workCheckout, baseCommit, {
       workspace: workspace.name, skip: workspace.rulesSkip ?? [], configDir: configDir(), ...(await rulesBudget(workspace.name, configDir(), this.#settings.config.rulesMaxBytes)),
@@ -510,12 +449,7 @@ export class StartPart {
     await writeJobRules(this.#store.jobs.dir(workspace.name, ticket), collected);
   }
 
-  // The job's <recurring_findings> block, made once at Start from the workspace's findings checklist
-  // (src/findings-checklist.ts) and stored in its directory (findings.md) for every prompt that
-  // opens an Implementer session; '' with SF_FINDINGS_CHECKLIST off, without the file, or when it
-  // holds no check, and then nothing is stored. The checklist only helps, so it never stops a Start:
-  // a file that cannot be read, or a findings.md that cannot be written, gives '' and a
-  // findings_checklist_unavailable event with the error's message.
+  // The checklist is advisory. Record file failures in the Stream and return an empty block.
   async #storeFindings(workspace: string, ticket: string): Promise<string> {
     if (this.#settings.config.findingsChecklist === false) {
       return '';
@@ -539,10 +473,7 @@ export class StartPart {
     }
   }
 
-  // Checks the names, fetches the start branch (continues, else the base) when origin exists,
-  // creates the branch and its worktree from it and returns the base commit. With buildsOnCommit
-  // (the prepared commit of the ticket the job builds on) the branch is created at that commit of
-  // the checkout instead, and nothing is fetched.
+  // A prepared builds-on commit takes precedence over continues and base, with no fetch.
   async #createWorktree(checkout: string, base: string, continues: string | null, buildsOnCommit: string | null, branch: string, path: string): Promise<string> {
     const valid = async (name: string): Promise<boolean> => !name.startsWith('-') && (await runGit(checkout, ['check-ref-format', '--branch', name])).code === 0;
     if (!(await valid(base))) {
@@ -556,15 +487,12 @@ export class StartPart {
       throw new FactoryError('branch_exists', `The branch ${branch} already exists in the checkout.`);
     }
     await mkdir(join(path, '..'), { recursive: true, mode: 0o700 });
-    // From the commit, not its ref: a fetch outside the factory may move the ref in between.
+    // A fetch outside the factory can move the ref before worktree creation. Use the commit.
     await addWorktree(checkout, path, branch, { create: true, ref: commit });
     return commit;
   }
 
-  // The Task file of the checkout, copied into the worktree before every Implementer turn. The
-  // version copied is the one the Implementer was last given: kept as task.md in the job
-  // directory, and recorded as the job's version (recordTask). text: the Task text to copy instead of
-  // the checkout's file (the launch's approved text). Returns the job.
+  // Save the copy the Implementer receives as task.md for later prompt diffs.
   async syncTask(workspace: Workspace, job: Job, text?: string): Promise<Job> {
     const content = await this.copyTask(workspace, job, text);
     if (content === undefined) {
@@ -576,7 +504,6 @@ export class StartPart {
     return this.recordTask(job, content);
   }
 
-  // The Task file's version the job works from: its sha256 in job.json, written when it changed.
   async recordTask(job: Job, content: string): Promise<Job> {
     const sha256 = taskSha256(content);
     if (job.task_sha256 === sha256) {
@@ -587,11 +514,7 @@ export class StartPart {
     return next;
   }
 
-  // Copies the checkout's Task file into the worktree, where the Implementer reads it, and the same
-  // bytes into the job directory as the reviewers' copy (review-task.md). Called alone on Resume of
-  // a review round, it leaves task.md, what the Implementer was last given, as it is, so its next
-  // prompt carries the change. text: the Task text to copy instead of the checkout's file (syncTask's).
-  // Returns the text copied; undefined without a worktree.
+  // Keep the last Task given to the Implementer in task.md as the baseline for its next prompt.
   async copyTask(workspace: Workspace, job: Job, text?: string): Promise<string | undefined> {
     if (job.worktree === null) {
       return undefined;
@@ -601,7 +524,7 @@ export class StartPart {
     const info = await lstatOrMissing(path);
     if (info !== undefined && !info.isFile()) {
       console.error(`replaced ${path}: it was not a file`);
-      if (info.isDirectory()) { // the rename cannot replace a folder; a link it replaces
+      if (info.isDirectory()) { // Atomic rename replaces links but cannot replace directories.
         await rm(path, { recursive: true, force: true });
       }
     }
@@ -610,10 +533,7 @@ export class StartPart {
     return content.toString('utf8');
   }
 
-  // The job's images: copied into its directory (attachments/, the copy its agents are
-  // given) and into the worktree's .software-factory/<ticket>/ (kept out of Git as the Task file
-  // there), each replacing the copy before; recorded in job.json (absent with none) and logged with
-  // an attachments event. A job that had none and gets none is left as it is. Returns the job.
+  // Agents receive images from the job directory. The worktree copy stays out of Git.
   async storeImages(job: Job, images: ResolvedImage[]): Promise<Job> {
     const { workspace, ticket } = job;
     if (images.length === 0 && job.attachments === undefined) {
@@ -631,8 +551,7 @@ export class StartPart {
     return next;
   }
 
-  // Removes the sandbox's placeholder files from the worktree; a failure is logged and the steps
-  // that follow (Patch, MR commit) still skip them.
+  // Log removal errors and return []. Patch and MR commit skip any placeholders left behind.
   removePlaceholders(cwd: string): Promise<string[]> {
     return removeSandboxPlaceholders(cwd).catch((error: unknown) => {
       console.error(error);
@@ -640,14 +559,8 @@ export class StartPart {
     });
   }
 
-  // sf restart: the ticket starts again from its current Task file, as a new job on a fresh worktree and branch from
-  // the Task's base, for a job that is paused, parked on a usage limit, aborted, failed or needs the user, on the
-  // workflow engine whatever engine the old job ran on. The old job is retired (its runner stopped, its worktree and its branch set aside, its
-  // directory archived), its branch only when it has no commit beyond the job's base and was never pushed;
-  // otherwise nothing is touched (restart_refused), as with a Task text without the approval its workspace requires
-  // (plan_approval_required). A refusal of the last check of the routing puts the old worktree and branch back
-  // (restart-retirement.ts); once the new claim is recorded they are dropped. keepFiles: the old worktree's changed
-  // and new files go into the new worktree before the first turn, whose prompt says so.
+  // Recheck the branch under the Git lock after the runner stops and before retiring it.
+  // If the final routing check refuses, try to restore the worktree and branch before archiving.
   async restart(workspaceName: string, ticket: string, keepFiles = false): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; archived: string; branch_deleted: string | null; kept: string[] }> {
     const { claimed, kept, earlierBase, archived, retired } = await lockedJob(this.#locks, { workspace: workspaceName, ticket, intent: 'restart' }, async () => {
       const old = await this.#store.job(workspaceName, ticket);
@@ -658,43 +571,36 @@ export class StartPart {
       const workspace = await this.#settings.resolve(workspaceName);
       const checkout = workspace.workCheckout;
       const plan = await this.#plan(workspace, ticket);
-      // Every image the Task file refers to must be usable, and the claim valid, before anything changes.
       const images = await resolveTaskImages(checkout, ticket, plan.content);
       const checkRouting = (): Promise<void> => checkRoutingNow(workspaceName, plan.content, configDir());
-      const designs = this.#designs(workspaceName, ticket); // the design claim checked at the probe and again at the final claim's preparation
-      // The early probe: before the runner stops, the claim validated as it would be now, its hooks
-      // checked on its exact snapshot, before anything is retired (hooked: the snapshot they were checked on).
+      const designs = this.#designs(workspaceName, ticket);
+      // Verify the exact snapshot and hooks before stopping the runner or retiring its worktree.
       await checkRouting();
       const hooked = await this.#snapshot(workspace, plan, designs);
       await verifyClaimHooks(hooked);
-      // The approval the workspace requires, before the runner stops and the kept files, the branch or the worktree are touched.
       const approved = await this.#approval(workspace, ticket, plan);
-      // Checked before anything changes, and again in the Git lock that sets the branch aside (restart-retirement.ts),
-      // once the runner has stopped: nothing can add a commit between that check and the retirement.
       const branchCheck = async (): Promise<boolean> => {
-        const oldExists = await restartableBranch(checkout, await restartedFrom(this.#store.jobs, old, checkout)); // a held delivery's own commit is not the user's
+        // At a design hold, count from the tip only if the checkpoint proves the factory made it.
+        const oldExists = await restartableBranch(checkout, await restartedFrom(this.#store.jobs, old, checkout));
         if (plan.branch !== old.branch && (await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${plan.branch}`])).code === 0) {
           throw new FactoryError('branch_exists', `The branch ${plan.branch} of the current Task file already exists in the checkout.`);
         }
         return oldExists;
       };
       await this.#locks.gitLocked(workspaceName, branchCheck);
-      const created = now(); // the new run's created_at, before the runner stops: the record's and the budget calibration's
+      const created = now(); // Also the end of the calibration window.
       await this.#peers.control.endSession(workspaceName, ticket);
-      // The kept files staged, the job checked again, the claim prepared, the old worktree and branch set aside reversibly, then archived and claimed (restart-retirement.ts).
       const done = await retireAndClaim({
         ports: { store: this.#store, locks: this.#locks, settings: this.#settings }, old, checkout, worktree: old.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket), keepFiles, checkRouting, branchCheck,
-        // A fresh snapshot only shows that the claim is still valid: the claim's bytes are the early probe's, whose hooks were verified, with the budget fuse at this run's created_at.
+        // Recheck admission but claim the bytes whose hooks were verified, with the frozen budget.
         prepare: () => this.#snapshot(workspace, plan, designs).then(() => this.#budgets.prepare(hooked, workspaceName, plan.points, created)),
         claimWith: async (snapshot) => ({ ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, snapshot, created, designs)), ...approved }),
       });
       return { claimed: done.claim, kept: done.saved, earlierBase: old.base_commit, archived: done.archived, retired: done.retired };
     });
-    // The new claim recorded: the old worktree and branch held aside go (a failure is logged; the launch goes on,
-    // unless the Git lock was left held and could not be freed: the launch then fails as if Git had).
+    // Launch can proceed after cleanup fails unless the Git lock is left held and cannot be freed.
     const blocked = await discardRestartHold(this.#locks, workspaceName, ticket, retired, join(this.#settings.config.stateDir, 'locks', `git-${workspaceName}.lock`));
     const { kept: written = [], ...started } = await this.#launch(claimed, { kept, earlierBase, blocked });
     return { ...started, archived, branch_deleted: retired.branch, kept: written };
   }
-
 }

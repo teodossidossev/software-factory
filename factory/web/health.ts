@@ -1,23 +1,14 @@
-// health.js, the health checks of the top bar's health dot, built from web/health.ts into
-// dist/web/: grey with "Checking…" beside it until the first check has run; then green only when
-// every enabled check passes ("off", not configured, is not enabled), and red when one is down or
-// recovering, or when the stream stays lost for more than 30 s (sf serve does not answer). Its
-// title and accessible label say the same in words. A click opens the health details under it:
-// "Checking…" before the first check, then "N of M checks down · checked <age>", the failing checks
-// with their detail and since, then the passing ones one line each, read again from api/health.
-// Escape and a click outside close it (routing.js). The stream's health events (main.js) bring the checks. A classic script, loaded
-// before main.js, sharing the page's globals with the others: no import or export.
+// health.js, the header health indicator and its details. The stream can go down while checks are cached.
 'use strict';
 
-// How long the stream may be lost before the pill says sf serve does not answer.
 const HEALTH_LOST_MS = 30000;
 
 interface HealthPage {
-  // The checks of the last health event or read; null before the first.
+  // Null until the first event or read.
   checks: HealthCheck[] | null;
-  // When this page received them (Date.now()), for the popover's "checked <age>".
+  // Receipt time in epoch milliseconds.
   at: number | null;
-  // The stream is lost for more than HEALTH_LOST_MS.
+  // The stream loss timer expired.
   lost: boolean;
   lostTimer: ReturnType<typeof setTimeout> | null;
   open: boolean;
@@ -25,11 +16,9 @@ interface HealthPage {
 
 const health: HealthPage = { checks: null, at: null, lost: false, lostTimer: null, open: false };
 
-// Whether a check has run: the checks of an event or a read, at least one.
 const healthChecked = (): boolean => health.checks !== null && health.checks.length > 0;
 
-// The dot's colour, its words beside it ("Checking…" only) and its words in full (its title and
-// label). The lost stream counts once checks have arrived; before, the dot stays grey.
+// Keep the dot grey until checks arrive, even if the stream loss timer expires.
 function healthLight(): { colour: 'red' | 'green' | 'unknown'; short: string; words: string } {
   const checks = health.checks;
   if (checks === null || checks.length === 0) {
@@ -47,10 +36,9 @@ function healthLight(): { colour: 'red' | 'green' | 'unknown'; short: string; wo
   return { colour: 'green', short: '', words: 'Factory health: every check passes' };
 }
 
-// The checks shown with their detail and since.
 const FAILING: readonly HealthStatus[] = ['down', 'recovering'];
 
-// "since 10:43" today, "since 2026-11-08 10:43" before; the exact moment in its title.
+// Keep the original timestamp in the tooltip when shortening the visible time.
 function sinceEl(ts: unknown): HTMLElement {
   const node = timeEl(ts);
   const text = node.textContent ?? '';
@@ -58,7 +46,6 @@ function sinceEl(ts: unknown): HTMLElement {
   return node;
 }
 
-// The time since the checks came (core.js ago).
 const checkedAge = (): string => ago(health.at ?? Date.now());
 
 function renderHealthPanel(): void {
@@ -69,7 +56,7 @@ function renderHealthPanel(): void {
   if (health.lost && healthChecked()) {
     rows.push(el('li', 'hlost', 'sf serve does not answer: the checks below are the last ones it sent.'));
   }
-  // The failing checks first, each with its detail and since; then the others one line each.
+  // Recovering checks get detailed rows. Only down checks count in the heading.
   for (const check of checks.filter((row) => FAILING.includes(row.status))) {
     const row = el('li', `hrow ${check.status}`);
     const head = el('div', 'hhead');
@@ -88,7 +75,6 @@ function renderHealthPanel(): void {
   byId('health-list').replaceChildren(...rows);
 }
 
-// The dot: its colour, its words, its title and label.
 function renderPill(): void {
   const pill = byId('health-light');
   const { colour, short, words } = healthLight();
@@ -107,9 +93,7 @@ function renderHealth(): void {
   }
 }
 
-// The stream answers (it opened, or an event came): the pill shows the checks again.
 function healthStreamUp(): void {
-  // The stream's state on the pill (data-stream): live, or down while it reconnects.
   byId('health-light').dataset.stream = 'live';
   clearTimeout(health.lostTimer ?? undefined);
   health.lostTimer = null;
@@ -119,7 +103,7 @@ function healthStreamUp(): void {
   }
 }
 
-// The stream is lost (or the page's first read failed): red once it stays lost for HEALTH_LOST_MS.
+// Keep the first outage timer so repeated reconnect failures cannot postpone the warning.
 function healthStreamDown(): void {
   byId('health-light').dataset.stream = 'down';
   if (health.lostTimer !== null || health.lost) {
@@ -137,7 +121,6 @@ function setChecks(checks: HealthCheck[]): void {
   health.at = Date.now();
 }
 
-// The checks of a health event.
 function onHealthEvent(data: string): void {
   const checks = payload<HealthCheck[]>(data);
   setChecks(Array.isArray(checks) ? checks : []);
@@ -145,7 +128,7 @@ function onHealthEvent(data: string): void {
   renderHealth();
 }
 
-// The popover opens with the checks read again (their details move on between status changes).
+// Fetch details on open because they can change between health events.
 function toggleHealth(): void {
   health.open = !health.open;
   renderHealth();
@@ -160,8 +143,6 @@ function toggleHealth(): void {
   }
 }
 
-// The popover closes (Escape, a click outside it); focus: the pill takes the focus back. False
-// when it was not open.
 function closeHealth(focus: boolean): boolean {
   if (!health.open) {
     return false;

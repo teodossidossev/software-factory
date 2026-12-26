@@ -1,23 +1,17 @@
-// A workspace's plan source and the issue read bound for it. The source is the effective workflow's
-// planning.request.planning_source (src/workflow-schema.ts planningSource), loaded with the
-// registry's cap check; a workflow that does not load is planner, with its diagnostics as the
-// problem (they never quote a value). The issue read is one binding of
-// src/issue-import.ts importIssue for Fill (the New ticket form's preview, read-only) and for the
-// plan reads of Create and Refresh (src/setup-ticket.ts), which check the issue_import settings they
-// read before (planSettings) again before the session.
+// Resolve a workspace's plan source and bind its Jira issue reader.
 import { FactoryError } from './errors.js';
 import { type ImportedIssue, importIssue, type IssueImportOptions, sameIssueImport, SETTINGS_CHANGED, SITE_DIFFERS } from './issue-import.js';
 import { type IssueImportSettings, loadRegistry, WORKSPACE_NAME_PATTERN, workspaceIssueImport } from './registry.js';
 import { loadWorkflow, WorkflowError } from './workflow.js';
 import { type PlanningSource, planningSource } from './workflow-schema.js';
 
-// A workspace's plan source as its rows show it, and why its workflow does not load (null when it does).
 export interface PlanningSourceState {
   planning_source: PlanningSource;
   planning_problem: string | null;
 }
 
-// The workspace's plan source (see the header). A failure that is not the workflow's is thrown.
+// Use the registry's cap check. Only workflow diagnostics trigger the planner fallback.
+// Workflow diagnostics can be shown to the user because they omit settings values.
 export async function readPlanningSource(workspace: string, configRoot: string): Promise<PlanningSourceState> {
   try {
     const loaded = await loadWorkflow(workspace, configRoot, undefined, undefined, 'registry');
@@ -32,9 +26,7 @@ export async function readPlanningSource(workspace: string, configRoot: string):
 
 const SOURCE_WORDS: Readonly<Record<PlanningSource, string>> = { planner: 'a planner session', jira: 'a Jira issue' };
 
-// The source a Create acts on, for the form's intent (undefined: the workspace's): with a workflow
-// that does not load, planner, and an explicit jira intent is invalid_content with the diagnostics;
-// else the workspace's source, and another intent is invalid_content.
+// Reject a stale form's source. If the workflow fails to load, only planner creation can proceed.
 export async function createSource(workspace: string, configRoot: string, intent: PlanningSource | undefined): Promise<PlanningSource> {
   const state = await readPlanningSource(workspace, configRoot);
   if (state.planning_problem !== null) {
@@ -49,8 +41,7 @@ export async function createSource(workspace: string, configRoot: string, intent
   return state.planning_source;
 }
 
-// A Refresh needs a workflow that loads (whatever source it names: the Task's saved source decides):
-// invalid_content with the diagnostics otherwise.
+// Refresh checks that the workflow loads. The saved Task determines the source.
 export async function requireLoadingWorkflow(workspace: string, configRoot: string): Promise<void> {
   const state = await readPlanningSource(workspace, configRoot);
   if (state.planning_problem !== null) {
@@ -58,17 +49,13 @@ export async function requireLoadingWorkflow(workspace: string, configRoot: stri
   }
 }
 
-// What a plan read expects of the workspace's issue_import settings: site, a saved source's site;
-// settings, the whole settings as read before (planSettings). Each is unchecked when absent.
+// Use the saved Jira site and the settings seen before the read when available.
 export interface PlanExpectation {
   site?: string;
   settings?: IssueImportSettings;
 }
 
-// The workspace's issue_import settings as workspaces.json has them now: workspace_not_found for a
-// name it does not hold, issue_import_off without an issue_import that is on, and
-// issue_import_refused when the site is not the expected one (SITE_DIFFERS) or the settings are not
-// the expected ones (SETTINGS_CHANGED: they changed while the issue was read).
+// Refuse to save a plan if the Jira settings differ from those used to read the issue.
 export async function planSettings(workspace: string, configRoot: string, expected: PlanExpectation = {}): Promise<IssueImportSettings> {
   const { workspaces } = await loadRegistry(configRoot);
   const entry = WORKSPACE_NAME_PATTERN.test(workspace) && Object.hasOwn(workspaces, workspace) ? workspaces[workspace] : undefined;
@@ -88,14 +75,12 @@ export async function planSettings(workspace: string, configRoot: string, expect
   return settings;
 }
 
-// The issue read of a workspace, with its estimate: import is Fill's, plan the plan read's (refused
-// before any session when the workspace's settings are not the expected ones, as planSettings).
+// Only a plan read checks the expected site or settings before starting the issue session.
 export interface IssueImporter {
   import(workspace: string, ticket: string): Promise<ImportedIssue>;
   plan(workspace: string, ticket: string, expected?: PlanExpectation): Promise<ImportedIssue>;
 }
 
-// The one binding of the issue read for sf serve: its settings folder, Claude Code and model.
 export function issueImporter(options: Pick<IssueImportOptions, 'configDir' | 'claudePath' | 'model'>, read: typeof importIssue = importIssue): IssueImporter {
   const bound = { configDir: options.configDir, claudePath: options.claudePath, model: options.model };
   return {

@@ -1,10 +1,5 @@
-// The images of a ticket: .software-factory/<ticket>/<name> in the work checkout, next to
-// the Task file (kept out of Git with the folder). One set of rules for the dashboard, the CLI and
-// the MCP tools: the type from the magic bytes only (PNG, JPEG, WebP, GIF), at most
-// MAX_ATTACHMENT_BYTES each and MAX_ATTACHMENTS per ticket, names of ATTACHMENT_NAME_PATTERN with
-// the extension of the detected type, the active Task file required, and the guard of write_task
-// (no change while a job of the ticket runs, paused aside). Nothing here reads or writes outside
-// the ticket's folder.
+// Ticket images live at .software-factory/<ticket>/<name> in the work checkout.
+// Changes require an active Task file. A nonterminal job must be paused.
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -29,17 +24,13 @@ export interface Attachment {
   type: AttachmentType;
 }
 
-// The bytes a type is told by: 12 cover every signature.
+// Read enough bytes for the longest supported signature.
 const HEAD_BYTES = 12;
-// An automatic name: a number, the highest one in the folder + 1. Any number a valid name allows
-// (up to 64 digits) counts, read as a BigInt so none loses precision.
 const NUMBERED = /^(\d+)\.(png|jpg|webp|gif)$/;
 
 const startsWith = (data: Uint8Array, bytes: number[], at = 0): boolean => data.length >= at + bytes.length && bytes.every((byte, index) => data[at + index] === byte);
 const ascii = (text: string): number[] => [...text].map((char) => char.charCodeAt(0));
 
-// The type of an image from its first bytes, as the extension its name must have; undefined for
-// anything else.
 export function sniffExtension(data: Uint8Array): AttachmentExtension | undefined {
   if (startsWith(data, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
     return 'png';
@@ -56,8 +47,7 @@ export function sniffExtension(data: Uint8Array): AttachmentExtension | undefine
   return undefined;
 }
 
-// A ticket that can have attachments: a valid key, not the archive folder's name, not ending in
-// ".md" (its folder would look like a Task file).
+// A folder ending in .md would look like a Task file.
 export function canHaveAttachments(ticket: string): boolean {
   return TICKET_PATTERN.test(ticket) && ticket !== ARCHIVE_DIR && !ticket.endsWith('.md');
 }
@@ -68,7 +58,6 @@ function checkTicket(ticket: string): void {
   }
 }
 
-// A valid attachment name; with ext, its extension must be that type's.
 function checkName(name: string, ext?: AttachmentExtension): void {
   const match = ATTACHMENT_NAME_PATTERN.exec(name);
   if (match === null) {
@@ -79,7 +68,6 @@ function checkName(name: string, ext?: AttachmentExtension): void {
   }
 }
 
-// At most MAX_ATTACHMENT_BYTES; also for a file the CLI has not read yet.
 export function checkSize(bytes: number): void {
   if (bytes > MAX_ATTACHMENT_BYTES) {
     throw new FactoryError('attachment_too_large', `An image must be at most ${MAX_ATTACHMENT_BYTES} bytes (5 MB).`);
@@ -97,10 +85,8 @@ async function lstatOrMissing(path: string) {
   }
 }
 
-// The checkout-relative path of the ticket's folder, for messages.
 const folderPath = (ticket: string): string => `${TASK_DIR}/${ticket}`;
 
-// The active Task file must exist (and .software-factory be a plain directory).
 async function requireTask(workspace: Workspace, ticket: string): Promise<void> {
   const dir = await lstatOrMissing(join(workspace.workCheckout, TASK_DIR));
   const file = dir?.isDirectory() === true ? await lstatOrMissing(join(workspace.workCheckout, TASK_DIR, `${ticket}.md`)) : undefined;
@@ -109,8 +95,6 @@ async function requireTask(workspace: Workspace, ticket: string): Promise<void> 
   }
 }
 
-// The ticket's folder, or undefined when it does not exist; anything but a plain directory is
-// forbidden_path.
 async function folderOf(workspace: Workspace, ticket: string): Promise<string | undefined> {
   const dir = join(workspace.workCheckout, TASK_DIR, ticket);
   const stats = await lstatOrMissing(dir);
@@ -123,7 +107,6 @@ async function folderOf(workspace: Workspace, ticket: string): Promise<string | 
   return dir;
 }
 
-// The first bytes of a regular file, never through a symbolic link.
 async function headOf(path: string): Promise<Buffer> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -135,9 +118,7 @@ async function headOf(path: string): Promise<Buffer> {
   }
 }
 
-// The attachments in a folder: the regular files whose names match the pattern and whose type is
-// detected and matches the extension, in natural order (2.png before 10.png); anything else is
-// ignored. The names of every entry too, for the next number and a name taken.
+// Keep every directory entry name so an unusable image can still reserve its name and number.
 async function scan(dir: string | undefined): Promise<{ attachments: Attachment[]; names: string[] }> {
   if (dir === undefined) {
     return { attachments: [], names: [] };
@@ -156,14 +137,14 @@ async function scan(dir: string | undefined): Promise<{ attachments: Attachment[
       if (ext !== undefined && ext === match[1] && stats.isFile()) {
         attachments.push({ name: entry.name, bytes: stats.size, type: ATTACHMENT_TYPES[ext] });
       }
-    } catch { // gone or replaced meanwhile: not an attachment
+    } catch { // A file can vanish or become unreadable. Skip it.
     }
   }
   attachments.sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
   return { attachments, names: entries.map((entry) => entry.name) };
 }
 
-// The next automatic name: the highest number in the folder + 1 (a gap is not reused).
+// Use BigInt so numbering is exact even for a 64-digit name.
 function nextName(names: string[], ext: AttachmentExtension): string {
   let highest = 0n;
   for (const name of names) {
@@ -180,7 +161,7 @@ function nextName(names: string[], ext: AttachmentExtension): string {
   return next;
 }
 
-// One change at a time in this process, so two adds cannot both pass the count.
+// Serialize writes in this process so two adds cannot both pass the count limit.
 let queue: Promise<unknown> = Promise.resolve();
 
 function serialized<T>(work: () => Promise<T>): Promise<T> {
@@ -189,14 +170,12 @@ function serialized<T>(work: () => Promise<T>): Promise<T> {
   return next;
 }
 
-// The attachments of a ticket whose Task file exists.
 export async function listAttachments(workspace: Workspace, ticket: string): Promise<Attachment[]> {
   checkTicket(ticket);
   await requireTask(workspace, ticket);
   return (await scan(await folderOf(workspace, ticket))).attachments;
 }
 
-// Adds one image under name, or the next number when name is undefined.
 export function addAttachment(workspace: Workspace, ticket: string, data: Uint8Array, jobs: JobStore, name?: string): Promise<Attachment> {
   return serialized(async () => {
     checkTicket(ticket);
@@ -228,8 +207,7 @@ export function addAttachment(workspace: Workspace, ticket: string, data: Uint8A
   });
 }
 
-// Removes one file of the ticket's folder by its name (an attachment, or a file with an
-// attachment's name that is none).
+// A regular file with a valid attachment name can be removed even if its image is invalid.
 export function removeAttachment(workspace: Workspace, ticket: string, name: string, jobs: JobStore): Promise<{ name: string }> {
   return serialized(async () => {
     checkTicket(ticket);
@@ -249,7 +227,6 @@ export function removeAttachment(workspace: Workspace, ticket: string, name: str
   });
 }
 
-// Reads one attachment: its bytes and its type, the type told by its bytes and matching its name.
 export async function readAttachment(workspace: Workspace, ticket: string, name: string): Promise<Attachment & { data: Buffer }> {
   checkTicket(ticket);
   await requireTask(workspace, ticket);
@@ -290,16 +267,10 @@ export async function readAttachment(workspace: Workspace, ticket: string, name:
   }
 }
 
-// The targets of the Markdown images ![…](<target>) outside fenced code blocks: the text after
-// "(" up to the first space or ")", as written (no "./" normalisation).
 export function imageTargets(content: string): string[] {
   return imageReferences(content).map((reference) => reference.target);
 }
 
-// The attachment names a Task file of ticket refers to (attachmentReferences: valid <ticket>/<name>
-// targets outside fenced code, each once, in the order of the text) that the ticket's folder does
-// not have. Every other target ("./", a nested path, "..", another ticket's, a URL, an invalid
-// name) is no attachment and is not checked.
 export async function missingAttachments(workspace: Workspace, ticket: string, content: string): Promise<string[]> {
   const wanted = attachmentReferences(ticket, content).map((reference) => reference.name);
   if (wanted.length === 0) {
@@ -309,19 +280,12 @@ export async function missingAttachments(workspace: Workspace, ticket: string, c
   return wanted.filter((name) => !present.includes(name));
 }
 
-// ---------------------------------------------------------------------------------------------
-// The images a job gives its agents: the attachments the Task file refers to, resolved at
-// Start, Restart and every Resume, copied into the job directory (the job's own copy, which the
-// factory reads for the image blocks, the gate and the hashes) and into the worktree.
-
-// One image reference of a Task file: an attachment name and the alt text of its first reference.
 export interface AttachmentReference {
   name: string;
   alt: string;
 }
 
-// The Markdown images ![alt](<target>) outside fenced code blocks, as imageTargets reads them, with
-// their alt texts.
+// Read image targets outside fences up to whitespace or a closing parenthesis.
 function imageReferences(content: string): Array<{ alt: string; target: string }> {
   const references: Array<{ alt: string; target: string }> = [];
   let fence: { char: string; length: number } | undefined;
@@ -331,7 +295,7 @@ function imageReferences(content: string): Array<{ alt: string; target: string }
       const char = marker[1]![0]!;
       const length = marker[1]!.length;
       if (fence === undefined) {
-        // A backtick fence's info string has no backtick.
+        // A backtick in the info string invalidates a backtick fence opener.
         if (char === '~' || !line.slice(marker[0].length).includes('`')) {
           fence = { char, length };
         }
@@ -352,9 +316,7 @@ function imageReferences(content: string): Array<{ alt: string; target: string }
   return references;
 }
 
-// The attachments a Task file of ticket refers to: the targets "<ticket>/<name>" whose name matches
-// ATTACHMENT_NAME_PATTERN, each once, at its first reference, in the order of the text. Every other
-// target ("./", a nested path, another ticket's folder, "..", a URL) is no attachment and ignored.
+// References use the literal <ticket>/<name> path. Keep the first alt text for each file.
 export function attachmentReferences(ticket: string, content: string): AttachmentReference[] {
   const prefix = `${ticket}/`;
   const seen = new Map<string, AttachmentReference>();
@@ -367,20 +329,16 @@ export function attachmentReferences(ticket: string, content: string): Attachmen
   return [...seen.values()];
 }
 
-// The record of one image of a job (job.json's attachments, the attachments event): never its bytes.
 export interface JobAttachment extends Attachment {
   sha256: string;
 }
 
-// One image resolved from a folder: its record, the alt text of its first reference, and its bytes.
 export interface ResolvedImage extends JobAttachment {
   alt: string;
   data: Buffer;
 }
 
-// One image of a prompt (an Implementer turn, a review, the simplification pass, the Task check):
-// its name and alt text, its type, and the absolute path of the file the factory reads (the job's
-// copy, or the work checkout's folder for the Task check); ticket names it as <ticket>/<name>.
+// The path is absolute. The prompt names the image as <ticket>/<name>.
 export interface ImageRef {
   ticket: string;
   name: string;
@@ -389,9 +347,7 @@ export interface ImageRef {
   path: string;
 }
 
-// One image of a prompt that its caller has read and verified already (the dashboard's screenshots,
-// src/dashboard-screenshots.ts verifiedScreenshots): its name and alt text, its type and its bytes,
-// sent as they are; no file is read for it.
+// The caller must validate the image bytes and type before passing them in.
 export interface VerifiedImage {
   name: string;
   alt: string;
@@ -399,15 +355,10 @@ export interface VerifiedImage {
   data: Buffer;
 }
 
-// An image of a prompt: a file the factory reads when the message is sent, or verified bytes.
 export type PromptImage = ImageRef | VerifiedImage;
 
-// The sha256 of bytes, in hex.
 const sha256Of = (data: Uint8Array): string => createHash('sha256').update(data).digest('hex');
 
-// Why the file at path is no usable attachment of its name, or its bytes and type: a regular file
-// (never through a symbolic link) of at most MAX_ATTACHMENT_BYTES whose type, told by its bytes,
-// matches its name's extension.
 async function readImage(path: string, name: string): Promise<{ data: Buffer; type: AttachmentType } | { reason: string }> {
   let handle;
   try {
@@ -433,16 +384,14 @@ async function readImage(path: string, name: string): Promise<{ data: Buffer; ty
       return { reason: 'not the image its name says (PNG, JPEG, WebP or GIF, told by its bytes)' };
     }
     return { data, type: ATTACHMENT_TYPES[ext] };
-  } catch { // a read error: refused as not readable
+  } catch { // A stat or read error makes the image unusable.
     return { reason: 'not readable' };
   } finally {
     await handle.close();
   }
 }
 
-// The referenced images read from dir (the ticket's folder), in the order of the references.
-// attachment_invalid, naming every image that cannot be used and why: a missing file, a wrong type,
-// a file over MAX_ATTACHMENT_BYTES, or more than MAX_ATTACHMENTS images.
+// Pass validated names and a trusted directory. Invalid images are reported together.
 export async function resolveImages(dir: string, ticket: string, references: readonly AttachmentReference[]): Promise<ResolvedImage[]> {
   const images: ResolvedImage[] = [];
   const problems: string[] = [];
@@ -463,22 +412,17 @@ export async function resolveImages(dir: string, ticket: string, references: rea
   return images;
 }
 
-// The images a Task file of ticket in the work checkout refers to, read from its folder
-// (.software-factory/<ticket>/); [] without a reference. attachment_invalid as resolveImages.
 export function resolveTaskImages(workCheckout: string, ticket: string, content: string): Promise<ResolvedImage[]> {
   const references = attachmentReferences(ticket, content);
   return references.length === 0 ? Promise.resolve([]) : resolveImages(join(workCheckout, TASK_DIR, ticket), ticket, references);
 }
 
-// The record of a resolved image, without its alt text and bytes.
 export const jobAttachment = ({ name, type, bytes, sha256 }: JobAttachment): JobAttachment => ({ name, type, bytes, sha256 });
 
-// Whether two sets of images are the same: the same names, in the same order, with the same hashes.
 export function sameImages(a: readonly JobAttachment[], b: readonly JobAttachment[]): boolean {
   return a.length === b.length && a.every((image, index) => image.name === b[index]!.name && image.sha256 === b[index]!.sha256);
 }
 
-// The names of the images that changed from before to after: added, removed or with other bytes.
 export function changedImages(before: readonly JobAttachment[], after: readonly JobAttachment[]): string[] {
   const old = new Map(before.map((image) => [image.name, image.sha256]));
   const now = new Set(after.map((image) => image.name));
@@ -488,7 +432,7 @@ export function changedImages(before: readonly JobAttachment[], after: readonly 
   ];
 }
 
-// Writes the images into dir, which holds nothing else afterwards (the earlier copies go).
+// Use a dedicated directory. This removes its entire contents before writing.
 export async function writeImages(dir: string, images: readonly ResolvedImage[]): Promise<void> {
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -497,16 +441,12 @@ export async function writeImages(dir: string, images: readonly ResolvedImage[])
   }
 }
 
-// The images of a job as prompt images: its records, their files in dir (the job's copy), and the
-// alt texts of their first references in the Task text ('' for one it no longer names).
+// For job prompts, use the job's saved copies so checkout edits cannot change the image bytes.
 export function imageRefs(ticket: string, dir: string, attachments: readonly JobAttachment[], task: string): ImageRef[] {
   const alts = new Map(attachmentReferences(ticket, task).map((reference) => [reference.name, reference.alt]));
   return attachments.map(({ name, type }) => ({ ticket, name, alt: alts.get(name) ?? '', type, path: join(dir, name) }));
 }
 
-// The content of a user message with images: the prompt text, then per image a line naming it and
-// its image block (base64, its media type), in order. The files are read here, when the message is
-// sent; verified bytes go as they are.
 export async function imageContent(prompt: string, images: readonly PromptImage[]): Promise<Array<Record<string, unknown>>> {
   const content: Array<Record<string, unknown>> = [{ type: 'text', text: prompt }];
   for (const image of images) {
@@ -520,10 +460,8 @@ export async function imageContent(prompt: string, images: readonly PromptImage[
   return content;
 }
 
-// The prompt of a query(): the string itself without images; with images, one SDK user message
-// with imageContent (the files read now, so a missing one fails here, not inside the SDK), given as
-// a stream that stays open until done() (the turn's result, or its end), as the SDK keeps its input
-// open for a string prompt.
+// With images, the caller must call done at turn end to close the SDK input.
+// Read the files before dispatch so a missing file fails before the SDK starts.
 export async function promptInput(prompt: string, images: readonly PromptImage[] | undefined): Promise<{ prompt: string | AsyncIterable<SDKUserMessage>; done: () => void }> {
   if (images === undefined || images.length === 0) {
     return { prompt, done: () => {} };
@@ -540,8 +478,7 @@ export async function promptInput(prompt: string, images: readonly PromptImage[]
   return { prompt: messages(), done: () => done() };
 }
 
-// A value as the factory logs it: every base64 image block's data replaced by a note of its length,
-// so no image bytes reach events.jsonl (a Read of an image file returns one).
+// Keep raw image data out of events.jsonl, including image data returned by Read.
 export function withoutImageData(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(withoutImageData);
@@ -557,8 +494,8 @@ export function withoutImageData(value: unknown): unknown {
   return Object.fromEntries(Object.entries(record).map(([key, entry]) => [key, withoutImageData(entry)]));
 }
 
-// The hash input of an image for the Task check: name:sha256 of its bytes, or name:missing
-// when no regular file of that name can be read in dir.
+// Pass validated names and a trusted directory. Use "missing" in the Task check hash input
+// when there is no readable regular file for an image.
 export async function imageHashes(dir: string, references: readonly AttachmentReference[]): Promise<Array<{ name: string; sha256: string }>> {
   const hashes: Array<{ name: string; sha256: string }> = [];
   for (const { name } of references) {
@@ -572,7 +509,7 @@ export async function imageHashes(dir: string, references: readonly AttachmentRe
       } finally {
         await handle.close();
       }
-    } catch { // gone, a link or unreadable: missing
+    } catch { // A missing, linked or unreadable file keeps the missing sentinel.
     }
     hashes.push({ name, sha256 });
   }

@@ -2,9 +2,8 @@
 // fake Claude: the job stops at the iteration of the turn's own Report and Patch, with the spend and
 // the base that iteration published, and no review of it started; the settlement of the last finding
 // goes on from there, with a new Fix that carries the user's decisions (one fix is enough) or with the
-// review of the stopped Report (every finding accepted). The settled run stays on its frozen workflow,
-// never pinned to classic. A turn's stop at a route the classic continuation does not run is published
-// at the turn's iteration too.
+// review of the stopped Report (every finding accepted). An unsupported continuation also stops
+// at the turn's iteration.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -70,8 +69,8 @@ async function settle(env: Env, ...answer: string[]): Promise<void> {
   assert.equal(settled.code, 0, settled.stderr);
 }
 
-// The stop of an escalating Fix 1 turn, before any settlement: at iteration 2, where the turn's
-// Report and Patch are, the run not pinned and iteration 2 not reviewed.
+// The stop of an escalating Fix 1 turn, before settlement: iteration 2 has the Report and Patch
+// and has not been reviewed.
 async function escalatedStop({ env, jobs }: Flow, served: Served): Promise<Job> {
   await call(served, 'start', { workspace: 'app', ticket: TICKET });
   const checked = await waitFor(served, TICKET, 'needs_human');

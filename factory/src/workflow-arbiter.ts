@@ -1,35 +1,7 @@
-// The workflow arbiter's rules (ADR 0006, "Decision modes, batches and the arbiter", and the user's
-// standing delegation of 2026-12-13): who may resolve a decision request without the user, what the
-// arbiter may answer, the evidence it needs, what it is shown and what its reply must hold. Pure: the
-// runner's arbitration (src/execution/workflow-arbiter.ts) gathers the facts, launches the session
-// (src/execution/workflow-agent-launch.ts) and writes the records (src/workflow-decision-records.ts's
-// arbitrations and notices, kept in the checkpoint).
-//
-// Authority, from the frozen bindings.decisions: an unbound category is inactive (no request is
-// staged); human holds for the user; propose records the arbiter's answer as a proposal the user
-// confirms; arbiter resolves, in the software-factory workspace only (any other workspace gets a
-// proposal). An answer resolves its alias first (the local action to the handler the binding and
-// the offer both name), then needs rule version v1, the action among the arbitration's actions and
-// the arbiter's allowlist (ARBITER_HANDLERS: never Stop, which stays the user's), and the offer's
-// exact payload; anything else is refused (decision_authority_required at the caller).
-//
-// The delegated Accept (review_churn, iteration_limit, gate_rounds, gate_budget) and the Skip of the
-// simplification's suggestions: the latest Claude review clean or nit-only, no failed proof of the
-// job's tests or configured e2e (the latest record of each kind across iterations, by ended_at:
-// failed, or accepted_failing over a failed or unknown run, vetoes; none is no veto; the test command
-// covers the build and the typecheck), and one strict assessment per waived finding: each a review
-// finding (concern review) that is a nit or narrowing (a blocker or major edge case its caused_by,
-// malformed input, unusual timing or a rare state supports, the main path unaffected); a contested,
-// escalated or user_fix waiver is never the arbiter's. settle_findings is must_fix alone, over
-// verified blocker or major entries still unsettled; rerun_review answers a contest (review_disputed)
-// a fresh review can resolve; retry, a check that could not run (its classic route runs it again,
-// fresh). Doubt is a decline: the request holds for the user.
-//
-// The last review's triage (version 2 of these rules; a binding still names rule_version v1): the
-// arbiter may only select comments (select_comments; dismiss_comments stays the user's), from the
-// verified, redacted comments of the accepted review, its seat the opposite vendor of that review's
-// frozen executor (missing provenance holds), and only comments stored as [change] requests, whose
-// Fix fits a user's message; a review with none of them holds before any launch.
+// Arbiter policy (ADR 0006, "Decision modes, batches and the arbiter").
+// Only software-factory delegates resolution. Other workspaces can get proposals.
+// The offer, frozen binding and allowlist must agree before the arbiter can answer.
+// Doubt leaves the request with the user. The arbiter runs in an isolated session.
 import { z } from 'zod';
 import { acceptFindings } from './accepted-findings.js';
 import { FactoryError } from './errors.js';
@@ -51,21 +23,19 @@ import type { EffectiveWorkflow } from './workflow.js';
 import { canonicalSha256 } from './workflow-snapshot.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
-// The version of these rules a reply and its record are bound to.
+// Bindings use rule_version v1. Replies and records use the rules version below.
 export const ARBITER_RULES_VERSION = 2;
-// The caps the delegated Accept answers.
 export const ELIGIBLE_CAPS = ['review_churn', 'iteration_limit', 'gate_rounds', 'gate_budget'] as const;
-// The arbiter's input, serialized as UTF-8, at most; a larger one holds at no cost.
+// UTF-8 bytes. Oversize input is refused without launching the arbiter.
 export const MAX_ARBITER_INPUT_BYTES = 32 * 1024;
-// One deadline for the sandbox's acknowledgement and the validated reply.
+// Milliseconds shared by sandbox acknowledgement and reply validation.
 export const ARBITER_DEADLINE_MS = 120_000;
-// The probe of `codex exec --help` for the flags the isolated session needs.
+// Milliseconds for the isolated session's Codex flag probe.
 export const CODEX_PROBE_MS = 5_000;
-// The ledger statuses a waiver may not have.
 const NOT_WAIVABLE: readonly string[] = ['contested', 'escalated', 'user_fix'];
 const OPPOSITE_VENDOR: Readonly<Record<ArbiterVendor, ArbiterVendor>> = { claude: 'codex', codex: 'claude' };
 
-// The handlers the arbiter may answer, by category; stop is never among them.
+// Stop and dismissal of last-review comments are reserved for the user.
 export const ARBITER_HANDLERS: Readonly<Record<string, readonly string[]>> = {
   cap_reached: ['accept'],
   simplify_offered: ['skip'],
@@ -74,29 +44,25 @@ export const ARBITER_HANDLERS: Readonly<Record<string, readonly string[]>> = {
   last_review_comments: ['select_comments'],
 };
 
-// What the arbiter may do with a request: resolve it (the delegation), record a proposal the user
-// confirms, or hold for the user; inactive: no binding (no request staged at all).
+// Inactive means the category has no binding and stages no request.
 export type ArbiterAuthority = 'resolve' | 'propose' | 'hold' | 'inactive';
 
-// The authority over a request (the file's header), before any action is named.
 export function arbiterAuthority(workflow: EffectiveWorkflow, request: WorkflowDecisionRequestV1, workspace: string): ArbiterAuthority {
   const bound = decisionBinding(workflow, request.category);
   if (bound === undefined) {
     return 'inactive';
   }
   const { binding } = bound;
-  // A request staged in mode human (a corrected dispute's follow-up, whatever its category's binding) is the user's alone.
+  // A corrected dispute's follow-up can require the user even in an arbiter category.
   if (bound.name !== request.binding || binding.mode === 'human' || request.mode === 'human' || binding.rule_version !== 'v1' || binding.arbitration === undefined || request.workspace !== workspace) {
     return 'hold';
   }
   return binding.mode === 'arbiter' && workspace === FACTORY_WORKSPACE ? 'resolve' : 'propose';
 }
 
-// The reply as the provider's output is validated: the strict shape, a nonempty reason, and a
-// resolve that names its action (a decline names none).
 export const arbiterReplySchema = arbiterReplyShape.refine((reply) => reply.reason.trim() !== '' && (reply.decision === 'decline') === (reply.action === null), 'A resolve names its action, a decline none, and both give a reason.');
 
-// The reply's JSON Schema as both providers take it (strict: every property required, no others).
+// Both providers require every property in the reply schema.
 export const ARBITER_REPLY_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object', additionalProperties: false, required: ['decision', 'action', 'payload', 'reason', 'assessments'],
   properties: {
@@ -118,16 +84,10 @@ export const ARBITER_REPLY_JSON_SCHEMA: Record<string, unknown> = {
   },
 };
 
-// A gate item's stable ID among the waived findings: gate:<iteration>:<the first 16 hex of the
-// canonical SHA-256 of the item>.
 export const gateItemId = (iteration: number, item: unknown): string => `gate:${iteration}:${canonicalSha256(item).slice(0, 16)}`;
 
-// The findings the classic Accept of a review stop leaves unapplied (its gate override's unapplied
-// list, ReviewsPart.acceptGateInRunner), by the stop's code, each by its ledger ID or, for a gate
-// item, its gateItemId, in the override's order: at iteration_limit the open entries; at
-// review_churn what acceptFindings settles and adds (src/accepted-findings.ts: the open entries,
-// the disputed contests, the fixes the user decided and the gate's items the ledger did not drop);
-// at the gate's stops every item of the gate's verdict.
+// Use the findings Accept would leave unapplied. Keep their order so the request names
+// the same entries as the resulting override.
 export function acceptWaivedIds(ledger: readonly LedgerEntry[], code: string, gate: GateRecord | undefined, iteration: number): string[] {
   if (code === 'iteration_limit') {
     return ledger.filter((entry) => entry.status === 'open').map((entry) => entry.id);
@@ -140,9 +100,7 @@ export function acceptWaivedIds(ledger: readonly LedgerEntry[], code: string, ga
   return verdict === undefined ? [] : verdict.items.map((item) => gateItemId(iteration, item));
 }
 
-// A waived finding as the arbiter is shown it and its assessment is checked: its ID (a ledger ID, or
-// a gate item's gateItemId), severity, place, text, cause, ledger status (gate: an item no entry
-// holds; at review_churn one the classic Accept would add) and reviewer.
+// Status gate means the finding has no existing entry for Accept to settle.
 export interface WaivedFinding {
   id: string;
   severity: 'blocker' | 'major' | 'nit';
@@ -154,31 +112,25 @@ export interface WaivedFinding {
   reviewer: string;
 }
 
-// A record of a configured check as the veto reads it.
 export type ProofRecord = Pick<TestsRecord, 'ended_at' | 'outcome' | 'accepted_from'>;
 
-// The facts of the job the runner gathered for a request, each verified where it reads a record.
+// Use verified records to supply facts for arbitration.
 export interface ArbiterFacts {
-  // The request's entry as the checkpoint holds it now.
   entry: DecisionRequestEntry;
-  // Each waived ID's finding; undefined for one that could not be found (incomplete: hold).
+  // An unresolved waived ID holds the request.
   waived: Array<WaivedFinding | undefined>;
-  // The latest Claude review of the job: clean or nit-only (its result verified), else not.
+  // Clean includes a verified nit-only review.
   claude: 'clean' | 'findings' | 'unavailable';
-  // The job's tests records across iterations, and its e2e records when e2e is configured.
   tests: readonly ProofRecord[];
   e2e: readonly ProofRecord[] | undefined;
-  // The ledger as it is now.
   ledger: readonly LedgerEntry[];
-  // The offered classic-route handlers whose command the workflow routes by no edge it declares at
-  // this stop (an Accept, Skip or Retry the arbiter may not carry out without leaving the workflow).
+  // Without a declared workflow edge for these handlers, the answer is the user's.
   unrouted?: readonly string[];
-  // The last review's triage: the verified, redacted comments of the accepted review (C1 onward) and its iteration.
+  // Verified, redacted comments from the accepted last review.
   triage?: { iteration: number; comments: readonly TriageComment[] };
 }
 
-// Why the triage's request is not the arbiter's to answer before anything is launched, or undefined:
-// no verified comments, or none stored as a [change] request (only those it may select).
+// An unverified review or one without change requests holds before the arbiter launches.
 export function triageProblem(facts: ArbiterFacts): string | undefined {
   if (facts.triage === undefined) {
     return 'The last review\'s comments could not be verified.';
@@ -186,8 +138,6 @@ export function triageProblem(facts: ArbiterFacts): string | undefined {
   return facts.triage.comments.some((each) => commentKind(each.text) === 'change') ? undefined : 'No comment of the last review is a change request: the choice is the user\'s.';
 }
 
-// The waived findings of a request: each found in the ledger by its ID, or among the iteration's gate
-// items (and, at review_churn, the entries the classic Accept would add for them) by its gateItemId.
 export function findWaived(request: WorkflowDecisionRequestV1, ledger: readonly LedgerEntry[], gate: GateRecord | undefined, iteration: number): Array<WaivedFinding | undefined> {
   const items = gate !== undefined && 'verdict' in gate ? withoutDropped(gate).items : [];
   const added = request.cause.kind === 'cap' && request.cause.code === 'review_churn'
@@ -199,31 +149,28 @@ export function findWaived(request: WorkflowDecisionRequestV1, ledger: readonly 
       return { id, severity: entry.severity, path: entry.path, problem: entry.problem, expected: entry.expected, caused_by: entry.caused_by, status: ledger.includes(entry) ? entry.status : 'gate', reviewer: entry.reviewer };
     }
     const item = (gate !== undefined && 'verdict' in gate ? gate.items : []).find((each) => gateItemId(iteration, each) === id);
-    // A gate item takes the status of the entry its waiver would settle (affectedEntry): a contested,
-    // escalated or user_fix one stays the user's.
+    // Check the affected entry's status so a gate item cannot bypass a user-only waiver.
     const affected = item === undefined ? undefined : affectedEntry(item, ledger);
     return item === undefined ? undefined
       : { id, severity: item.severity, path: item.path, problem: item.problem, expected: item.expected ?? '', caused_by: item.caused_by ?? '', status: affected?.status ?? 'gate', reviewer: 'codex' };
   });
 }
 
-// The ledger entry a gate item's waiver settles: the one its reopens names, else an accepted risk
-// that says the same (sameText); undefined when none (the waiver adds an entry).
+// Undefined means the waiver would add a ledger entry.
 export function affectedEntry(item: ReviewItem, ledger: readonly LedgerEntry[]): LedgerEntry | undefined {
   const reopens = item.reopens?.trim() ?? '';
   return (reopens === '' ? undefined : ledger.find((each) => each.id === reopens)) ?? ledger.find((each) => each.status === 'accepted_risk' && sameText(each, item));
 }
 
-// Whether the latest record of a kind (across iterations, by ended_at) vetoes a delegated Accept or
-// Skip: failed, or accepted_failing over a failed or unknown run. None is no veto.
+// Only the latest dated record across iterations can veto Accept or Skip.
+// A waiver over a failed or unknown run vetoes. A waiver over an unavailable run is allowed.
 export function proofVeto(records: readonly ProofRecord[]): boolean {
   const latest = records.filter((record) => Number.isFinite(Date.parse(record.ended_at))).sort((a, b) => Date.parse(a.ended_at) - Date.parse(b.ended_at)).at(-1);
   return latest !== undefined && (latest.outcome === 'failed' || (latest.outcome === 'accepted_failing' && latest.accepted_from !== 'unavailable'));
 }
 
-// Why the waivers may not be the arbiter's, or undefined: every waived finding found, none
-// contested, escalated or user_fix, one assessment per waived ID exactly, each a review concern that
-// is a nit or narrowing.
+// A narrowing finding concerns an edge case and leaves the main path unaffected.
+// The assessment supplies that judgment. This check enforces the review concern and coverage.
 export function waiverProblem(waived: ReadonlyArray<WaivedFinding | undefined>, assessments: readonly WaiverAssessment[]): string | undefined {
   if (waived.some((finding) => finding === undefined)) {
     return 'A waived finding could not be found: the findings are incomplete.';
@@ -245,9 +192,7 @@ export function waiverProblem(waived: ReadonlyArray<WaivedFinding | undefined>, 
   return undefined;
 }
 
-// Why the facts bar a delegated Accept or Skip before anything is launched, or undefined: the
-// latest Claude review not clean or nit-only, a failed proof, a waived finding missing or never the
-// arbiter's (the assessments come later, with the reply).
+// Check the evidence before launch. The assessments are checked after the reply.
 export function delegationProblem(facts: ArbiterFacts): string | undefined {
   if (facts.claude !== 'clean') {
     return 'The latest Claude review is not clean or nit-only.';
@@ -264,8 +209,7 @@ export function delegationProblem(facts: ArbiterFacts): string | undefined {
 
 type Checked = { ok: true; handler: string; payload: DecisionPayload } | { ok: false; reason: string };
 
-// A reply checked against the request and the facts (the file's header): the handler and the
-// payload as kept, or why it is refused.
+// The caller must check arbiterAuthority separately.
 export function checkCandidate(workflow: EffectiveWorkflow, facts: ArbiterFacts, reply: ArbiterReply): Checked {
   const { request } = facts.entry;
   const no = (why: string): Checked => ({ ok: false, reason: why });
@@ -299,7 +243,7 @@ export function checkCandidate(workflow: EffectiveWorkflow, facts: ArbiterFacts,
     return no('Only an Accept or a Skip assesses waived findings.');
   }
   if (handler === 'select_comments') {
-    // Only verified comments stored as [change] requests, whose Fix fits a user's message (an oversized one is discarded: the request holds).
+    // Refuse the entire selection if its Fix exceeds the user message limit.
     const chosen = (facts.triage?.comments ?? []).filter((each) => (checked.payload as string[]).includes(each.id));
     const problem = triageProblem(facts) ?? (chosen.length !== (checked.payload as string[]).length || chosen.some((each) => commentKind(each.text) !== 'change') ? 'The arbiter selects only the review\'s change requests.' : undefined)
       ?? (triageFixText(facts.triage!.iteration, chosen).ok ? undefined : 'The chosen comments make a Fix over a message\'s limit.');
@@ -312,25 +256,20 @@ export function checkCandidate(workflow: EffectiveWorkflow, facts: ArbiterFacts,
     return cause.kind === 'dispute' && cause.code === 'review_disputed' ? ok : no('Only a contest a fresh review can resolve is reviewed again.');
   }
   if (handler === 'retry') {
-    // A workflow agent's sandbox refusal is the user's to retry, though its Retry runs the held step
-    // again on the workflow (WorkflowSide.heldStep): the arbiter answers none. A guarded command's or
-    // builtin's prelaunch refusal, proved (gatherFacts), is retried fresh by the guarded Retry.
+    // The user retries an agent's sandbox refusal. A guarded prelaunch refusal needs proof
+    // before the arbiter may retry it fresh.
     const guarded = cause.kind === 'infrastructure' && 'phase' in cause && cause.phase === 'prelaunch';
     return cause.kind === 'infrastructure' && (cause.code === 'tests_unavailable' || cause.code === 'e2e_unavailable' || guarded) ? ok : no('Only a check that could not run is retried.');
   }
   return ok;
 }
 
-// The arbiter's settlement rule (checkCandidate's, and the shown batch's stale check in
-// src/workflow-confirmation.ts): every item must_fix of a ledger entry that is a blocker or major
-// finding still open, contested or escalated.
+// Confirmation rechecks this rule so a batch cannot settle a finding that ceased to qualify.
 export const settlementVerified = (payload: unknown, ledger: readonly LedgerEntry[]): boolean => Array.isArray(payload)
   && (payload as SettleItem[]).every((item) => item.choice === 'must_fix' && ledger.some((entry) => entry.id === item.id && entry.severity !== 'nit' && ['open', 'contested', 'escalated'].includes(entry.status)));
 
-// The IDs a request's answer waives: a cap's or a simplification's waived_ids.
 export const waivedIdsOf = (request: WorkflowDecisionRequestV1): string[] => (request.cause.kind === 'cap' || request.cause.kind === 'simplify' ? [...request.cause.waived_ids] : []);
 
-// The vendor of an agent action of the workflow (its executor's handler), undefined for any other.
 function vendorOf(workflow: EffectiveWorkflow, name: string): string | undefined {
   const actions = workflow.bindings.actions ?? {};
   const executors = workflow.bindings.executors ?? {};
@@ -339,11 +278,8 @@ function vendorOf(workflow: EffectiveWorkflow, name: string): string | undefined
   return executor?.kind === 'agent' ? executor.handler : undefined;
 }
 
-// The arbiter's vendor and the action binding it runs as: the opposite of the Implementer's frozen
-// executor (implement and fix of one agent vendor, the one the Implementer's verified result was
-// bound to; ambiguous, mixed or unknown: none), through the arbitration's disputed_vendors; with that
-// action's settings (its model and effort, by setting name). reviewStep: the last review's triage,
-// whose disputed vendor is that step's frozen executor instead (the accepted review's provenance).
+// Use the other vendor from the frozen bindings only if verified provenance agrees.
+// For triage, pass the accepted review's step and vendor instead of the Implementer's.
 export function arbiterSeat(workflow: EffectiveWorkflow, category: WorkflowDecisionRequestV1['category'], implementerVendor: string | undefined, reviewStep?: string): { vendor: ArbiterVendor; action: string; settings: Readonly<Record<string, string>> } | undefined {
   const bound = decisionBinding(workflow, category);
   const actions = workflow.bindings.actions ?? {};
@@ -357,7 +293,6 @@ export function arbiterSeat(workflow: EffectiveWorkflow, category: WorkflowDecis
   return vendor === OPPOSITE_VENDOR[disputed as ArbiterVendor] ? { vendor: vendor as ArbiterVendor, action, settings: { ...(actions[action]!.settings ?? {}) } } : undefined;
 }
 
-// The rules the arbiter is given, in its prompt before the input.
 export const ARBITER_RULES = [
   'You are the workflow arbiter of a software factory: a fresh, independent reviewer from the other vendor.',
   'You decide one decision request by the written rules below, or decline. Never invent an action or a payload.',
@@ -371,8 +306,7 @@ export const ARBITER_RULES = [
   '- Each reason is plain text of at most 1,000 characters. Nothing you write runs as a command.',
 ].join('\n');
 
-// The input the arbiter is shown (the request, its offers, the waived and disputed findings and the
-// facts), as JSON, and its UTF-8 size, which decides whether it is launched (MAX_ARBITER_INPUT_BYTES).
+// The byte count includes UTF-8 encoding and governs admission.
 export function arbiterInput(facts: ArbiterFacts, ticket: string): { text: string; bytes: number } {
   const { request } = facts.entry;
   const disputed = request.cause.kind === 'dispute' ? request.cause.ledger_ids : [];
@@ -383,26 +317,19 @@ export function arbiterInput(facts: ArbiterFacts, ticket: string): { text: strin
     tests: proofVeto(facts.tests) ? 'failed' : 'not failed', e2e: facts.e2e === undefined ? 'not configured' : proofVeto(facts.e2e) ? 'failed' : 'not failed',
     disputed: facts.ledger.filter((entry) => disputed.includes(entry.id))
       .map((entry) => ({ id: entry.id, severity: entry.severity, path: entry.path, problem: entry.problem, response: entry.response, evidence: entry.evidence, status: entry.status, caused_by: entry.caused_by })),
-    // The last review's verified, redacted comments (a triage request's only).
     ...(facts.triage !== undefined ? { comments: facts.triage.comments.map(({ id, text, path, line }) => ({ id, text, path, line })) } : {}),
   };
   const text = JSON.stringify(input);
   return { text, bytes: Buffer.byteLength(text, 'utf8') };
 }
 
-// The prompt of one arbitration: the rules, then the input.
 export const arbiterPrompt = (inputText: string): string => `${ARBITER_RULES}\n\nThe decision request (JSON):\n${inputText}\n`;
 
-// One line of sf decision list for the arbiter's proposal of a request's current head.
 export const proposalLine = (requestIdValue: string, head: string | null, action: string, payload: DecisionPayload, why: string): string =>
   `proposal ${requestIdValue} ${head ?? 'none'} ${action} ${JSON.stringify(payload)} ${JSON.stringify(why)}`;
 
-// The requests the arbiter takes in turn: the run's pending urgent requests (URGENT_CATEGORIES), then
-// the others, each in request-ID order; one it may resolve only first in that order (nothing is carried
-// out past another unanswered request), one it may propose for anywhere (the siblings' proposals frozen
-// together: src/execution/workflow-confirmation.ts), each only while it has no answer (an answer held
-// for its siblings, src/execution/workflow-decision-continue.ts, is never superseded or arbitrated by
-// the arbiter); any other authority none.
+// Pick the first pending request before checking authority so resolution cannot overtake it.
+// Later requests can get proposals. Skip any request with an answer waiting on its siblings.
 export function arbitrationQueue(checkpoint: Pick<WorkflowCheckpointV1, 'decision_requests'>, workflow: EffectiveWorkflow, workspace: string): DecisionRequestEntry[] {
   const pending = pendingRequests(checkpoint.decision_requests).sort((a, b) => (a.request.id < b.request.id ? -1 : a.request.id > b.request.id ? 1 : 0));
   const urgent = (entry: DecisionRequestEntry): boolean => URGENT_CATEGORIES.includes(entry.request.category);
@@ -412,51 +339,40 @@ export function arbitrationQueue(checkpoint: Pick<WorkflowCheckpointV1, 'decisio
   });
 }
 
-// The pending requests (pendingRequests: held heads included, consumed requests and retired
-// follow-ups not) whose last attempt is running with no session of this process on it (inFlight:
-// the runner's requests in flight; none at sf serve's start): left by a runner that ended.
+// Ignore requests in flight so recovery only takes over running records left by another runner.
 export function abandonedAttempts(checkpoint: Pick<WorkflowCheckpointV1, 'decision_requests' | 'arbitrations'>, inFlight: ReadonlySet<string> = new Set()): string[] {
   return pendingRequests(checkpoint.decision_requests).map((entry) => entry.request.id)
     .filter((id) => checkpoint.arbitrations?.[id]?.attempts.at(-1)?.outcome === 'running' && !inFlight.has(id));
 }
 
-// The arbiter's current proposal of a request: the last attempt's, proposed for the request while it
-// has no answer (a held head is the user's: no proposal) and is not consumed; undefined otherwise.
+// A head waiting on siblings takes precedence over any proposal.
 export function currentProposal(entry: DecisionRequestEntry, record: ArbitrationRecordV1 | undefined): { action: string; payload: DecisionPayload; reason: string } | undefined {
   const last = record?.attempts.at(-1);
   const candidate = last?.outcome === 'proposed' && entry.head === null && last.receipt.head === entry.head && entry.consumed === null ? last.candidate : null;
   return candidate === null || candidate === undefined || candidate.action === null ? undefined : { action: candidate.action, payload: candidate.payload, reason: candidate.reason };
 }
 
-// Whether another attempt may be launched for a request: fewer than MAX_ARBITRATION_ATTEMPTS, every
-// earlier one an interruption whose usage is known (a null usage bars another even with the cost
-// caps off; any other outcome is final).
+// Unknown usage prevents a relaunch even with cost caps off.
 export function mayLaunch(record: ArbitrationRecordV1 | undefined): boolean {
   const attempts = record?.attempts ?? [];
   return attempts.length < MAX_ARBITRATION_ATTEMPTS && attempts.every((attempt) => attempt.outcome === 'interrupted' && attempt.usage !== null);
 }
 
-// The candidate an attempt saved and nobody published yet (recovered without a relaunch).
+// Recover a saved candidate without launching the arbiter again.
 export function savedCandidate(record: ArbitrationRecordV1 | undefined): ArbitrationAttemptV1 | undefined {
   const last = record?.attempts.at(-1);
   return last?.outcome === 'candidate' && last.candidate !== null ? last : undefined;
 }
 
-// The arbiter's own answer consumed and not carried out (a runner that ended before its continuation
-// finished), with the attempt that resolved it, if any: what a runner repeats.
+// Replay a consumed arbiter resolution if its continuation did not finish.
 export function arbiterReplay(checkpoint: Pick<WorkflowCheckpointV1, 'decision_requests' | 'arbitrations'>): { entry: DecisionRequestEntry; attempt: ArbitrationAttemptV1 | undefined } | undefined {
   const entry = Object.values(checkpoint.decision_requests ?? {}).find((each) => each.consumed !== null && !each.continued && each.resolutions.some((resolution) => resolution.id === each.consumed && resolution.actor === 'arbiter'));
   return entry === undefined ? undefined : { entry, attempt: checkpoint.arbitrations?.[entry.request.id]?.attempts.find((each) => each.resolution === entry.consumed && each.outcome === 'resolved') };
 }
 
-// The ledger with exactly the waived findings recorded as risks the arbiter accepted: each found by
-// its ledger ID, or for a gate item (its gateItemId) the entry its waiver settles (affectedEntry),
-// else a new accepted entry; settled by the arbiter with the note the classic Accept gives, the
-// assessment's reason and the resolution. A contested, escalated or user_fix entry stays as it is
-// (never the arbiter's to waive). written: only the risks the classic Accept has already written
-// (accepted_risk under that note) are attributed, and nothing is added: the Accept's continuation has
-// not finished yet. Run again with the same arguments, it changes nothing; ids maps each waived ID to
-// its entry.
+// Before Accept finishes, set written to attribute only saved risks with this Accept's note.
+// After it finishes, missing entries may be added. Replaying a resolution is idempotent.
+// ids maps waived IDs to ledger IDs.
 export function arbiterRisks(input: {
   ledger: readonly LedgerEntry[]; waivedIds: readonly string[]; gateItems: readonly ReviewItem[]; iteration: number; reasons: ReadonlyMap<string, string>; resolution: string; note: string; at: string;
   written?: boolean;
@@ -493,8 +409,7 @@ export function arbiterRisks(input: {
   return { ledger, ids };
 }
 
-// The notice of an arbiter's resolution as committed with it, made in the job's iteration: its event
-// and channels pending.
+// Save the notice with the resolution so recovery can finish publishing it after a crash.
 export function arbitrationNotice(request: WorkflowDecisionRequestV1, resolution: { id: string; action: string; at: string }, why: string, iteration: number): WorkflowArbitrationNoticeV1 {
   return {
     schema_version: 1, resolution_id: resolution.id, request_id: request.id, workspace: request.workspace, ticket: request.ticket, category: request.category, action: resolution.action,
@@ -502,9 +417,8 @@ export function arbitrationNotice(request: WorkflowDecisionRequestV1, resolution
   };
 }
 
-// Whether sf settle reopens a risk the arbiter accepted (the entry accepted_risk, settled by the
-// arbiter): taken at needs_human and at ready_for_human_review. Any other settlement needs
-// needs_human (invalid_state otherwise).
+// Callers allow reopening an arbiter risk in needs_human or ready_for_human_review.
+// Other settlements require needs_human.
 export function reopensArbiterRisk(ledger: readonly LedgerEntry[], id: string, state: string): boolean {
   const reopened = ledger.some((entry) => entry.id === id && entry.status === 'accepted_risk' && entry.settled?.by === 'arbiter');
   if (!reopened && state !== 'needs_human') {
@@ -513,13 +427,9 @@ export function reopensArbiterRisk(ledger: readonly LedgerEntry[], id: string, s
   return reopened;
 }
 
-// What the user's sf settle fix of a risk the arbiter accepted says: the summary of its Fix
-// (reopenedFix), and the message it is sent as on the workflow engine (ReviewsPart.settle).
 export const reopenedMessage = (id: string): string => `The user reopened ${id}, a risk the arbiter accepted, to fix.`;
 
-// The Fix of a risk the arbiter accepted, reopened by the user's sf settle fix (the ledger written
-// with it as user_fix): the other entries a Fix carries (userFixItems) and the reopened one always,
-// though a Fix of this iteration listed it already; the ledger with each of them asked now.
+// Include the reopened entry even if a Fix already asked for it in this iteration.
 export function reopenedFix(ledger: LedgerEntry[], iteration: number, id: string): { content: string; ledger: LedgerEntry[] } {
   const pending = userFixItems(ledger, iteration);
   const reopened = ledger.find((entry) => entry.id === id)!;
@@ -528,7 +438,6 @@ export function reopenedFix(ledger: LedgerEntry[], iteration: number, id: string
   return { content: fixContent(reopenedMessage(id), items, 'the user'), ledger: asked };
 }
 
-// The vendor of a step of the frozen workflow (its executor's handler when an agent's).
 export function stepVendor(workflow: EffectiveWorkflow, stepId: string): string | undefined {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
   const executors = workflow.bindings.executors ?? {};
@@ -536,12 +445,10 @@ export function stepVendor(workflow: EffectiveWorkflow, stepId: string): string 
   return executor?.kind === 'agent' ? executor.handler : undefined;
 }
 
-// A reply's reasons redacted and cut.
 export const redactedReply = (reply: ArbiterReply, scrub: (text: string) => string): ArbiterReply => ({
   ...reply, reason: scrub(reply.reason).slice(0, MAX_ARBITER_REASON), assessments: reply.assessments.map((each) => ({ ...each, reason: scrub(each.reason).slice(0, MAX_ARBITER_REASON) })),
 });
 
-// The usage of an attempt charged to the checkpoint's totals: added, or the total incomplete when unknown.
 export function charge(next: WorkflowCheckpointV1, vendor: ArbiterVendor, usage: ArbiterUsage): void {
   const total = next.usage[vendor === 'claude' ? 'claude_usd' : 'codex_tokens'];
   if (usage === null) {
@@ -551,20 +458,17 @@ export function charge(next: WorkflowCheckpointV1, vendor: ArbiterVendor, usage:
   }
 }
 
-// Whether a checkpoint's notices have work left: one outstanding whose resolution is consumed (its
-// Accept may have written risks), and for its event and channels its continuation carried out.
+// A consumed Accept can attribute written risks before its continuation finishes.
+// The event and notification channels wait for the continuation.
 export const noticeDue = (checkpoint: WorkflowCheckpointV1 | undefined): boolean => Object.values(checkpoint?.arbitration_notices ?? {}).some((notice) => {
   const entry = checkpoint?.decision_requests?.[notice.request_id];
   return noticeOutstanding(notice) && entry?.consumed === notice.resolution_id && (entry.continued || (notice.event === 'pending' && notice.waived_ids.length > 0));
 });
 
-// The items of an iteration's gate record (none without a verdict).
 export const gateItemsOf = (gate: GateRecord | undefined): ReviewItem[] => (gate !== undefined && 'verdict' in gate ? [...gate.items] : []);
 
-// Whether a notice still has something to do: its event, or a channel pending or failed.
 export const noticeOutstanding = (notice: WorkflowArbitrationNoticeV1): boolean => notice.event === 'pending' || NOTICE_CHANNELS.some((channel) => notice.channels[channel] === 'pending' || notice.channels[channel] === 'failed');
 
-// The reply as a strict object (z's parse), or why it is not one.
 export function parseReply(value: unknown): { ok: true; reply: ArbiterReply } | { ok: false; message: string } {
   const parsed = arbiterReplySchema.safeParse(value);
   return parsed.success ? { ok: true, reply: parsed.data as ArbiterReply } : { ok: false, message: `The arbiter returned an invalid reply: ${z.prettifyError(parsed.error).replace(/\s+/g, ' ').slice(0, 300)}` };

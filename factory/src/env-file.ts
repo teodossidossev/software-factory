@@ -1,23 +1,16 @@
-// The settings files every sf command reads before anything else: which they are (envFilePaths), one
-// file's lines (parseEnvFile) and their values set in the environment (loadEnvFile), with the error
-// that names the file that failed (EnvFileError). The factory writes none of them.
+// Read the factory's settings files without writing to them or including their contents in errors.
 import { lstatSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { FactoryError } from './errors.js';
 import { configDir } from './registry.js';
 
-// The settings files, in the order they are read: the secrets, then the machine's other settings.
 const SETTINGS_FILES = ['secrets.env', 'machine.env'];
-// The old name of a settings file, which may hold secrets. Only SF_ENV_FILE can have a file of this name
-// read.
 const OLD_FILE = 'auth.env';
-// The names that say where the settings files are: refused in a file, so that every later call of
-// envFilePaths in the process gives the list that was loaded.
+// Only the process environment can set these names, so loading a file cannot redirect later reads.
 const LOCATION_NAMES = new Set(['SF_ENV_FILE', 'SF_CONFIG_DIR', 'XDG_CONFIG_HOME', 'HOME']);
 
-// A settings file that loadEnvFile refuses: file is its base name; line the number of a line that is
-// not KEY=VALUE; actionable whether the message says what to do, so that a caller shows it as it is.
-// The message never has a line's text.
+// Env file errors name the basename and may give a line number. They never quote the line.
+// An actionable message gives instructions callers can show verbatim.
 export class EnvFileError extends FactoryError {
   readonly file: string;
   readonly line: number | undefined;
@@ -33,14 +26,11 @@ export class EnvFileError extends FactoryError {
 
 const inFolder = (env: NodeJS.ProcessEnv, names: readonly string[]): string[] => names.map((name) => resolve(join(configDir(env), name)));
 
-// Every file of the settings folder that may hold a secret, the old one too, absolute, whatever
-// SF_ENV_FILE says.
+// Include auth.env even with SF_ENV_FILE set so planners cannot read secrets from that file.
 export function settingsFolderFiles(env: NodeJS.ProcessEnv = process.env): string[] {
   return inFolder(env, [...SETTINGS_FILES, OLD_FILE]);
 }
 
-// The settings files of an environment, absolute, in the order they are read: the one SF_ENV_FILE
-// names, none when it is empty, else the two of the settings folder.
 export function envFilePaths(env: NodeJS.ProcessEnv = process.env): string[] {
   if (env.SF_ENV_FILE !== undefined) {
     return env.SF_ENV_FILE === '' ? [] : [resolve(env.SF_ENV_FILE)];
@@ -48,19 +38,17 @@ export function envFilePaths(env: NodeJS.ProcessEnv = process.env): string[] {
   return inFolder(env, SETTINGS_FILES);
 }
 
-// Whether the settings folder has an entry with the old name, whatever it is: a link that leads nowhere
-// counts too.
+// A dangling auth.env link counts as an entry.
 function hasOldFile(env: NodeJS.ProcessEnv): boolean {
   try {
     lstatSync(join(configDir(env), OLD_FILE));
     return true;
-  } catch { // no such entry, or a folder that cannot be looked into, which fails at its first file
+  } catch { // A missing entry is fine. If the directory cannot be searched, loading settings fails.
     return false;
   }
 }
 
-// The files to load by default. An old file in the settings folder stops the load, unopened: a setting
-// that stands only there and is quietly not read would show much later.
+// Refuse an unmigrated auth.env on default loads so settings are not silently lost.
 function pathsToLoad(env: NodeJS.ProcessEnv): string[] {
   if (env.SF_ENV_FILE === undefined && hasOldFile(env)) {
     throw new EnvFileError(OLD_FILE, `${OLD_FILE} is no longer read. Move its lines to secrets.env (tokens, passwords, keys, SF_NTFY_URL and the addresses of messages) and machine.env (every other setting) in the same folder, then delete it.`, { actionable: true });
@@ -70,7 +58,6 @@ function pathsToLoad(env: NodeJS.ProcessEnv): string[] {
 
 const badLine = (line: number): string => `Not a KEY=VALUE line: line ${line}.`;
 
-// The values of a file's text, or the number of its first line that is not KEY=VALUE.
 function readLines(text: string): Record<string, string> | number {
   const values: Record<string, string> = {};
   for (const [index, raw] of text.split('\n').entries()) {
@@ -91,9 +78,7 @@ function readLines(text: string): Record<string, string> | number {
   return values;
 }
 
-// KEY=VALUE lines, "#" comments, an optional "export " prefix, single or double quotes around the
-// value; the last line of a name counts. Any other line is refused by its number, never by what it
-// holds: it may be a secret pasted without its name.
+// The last value for a key wins. Report a malformed line by number because it may contain a secret.
 export function parseEnvFile(text: string): Record<string, string> {
   const parsed = readLines(text);
   if (typeof parsed === 'number') {
@@ -102,7 +87,6 @@ export function parseEnvFile(text: string): Record<string, string> {
   return parsed;
 }
 
-// One file's values, none when it is missing.
 function readSettings(path: string): Record<string, string> {
   const file = basename(path);
   let text: string;
@@ -118,7 +102,6 @@ function readSettings(path: string): Record<string, string> {
   if (typeof parsed === 'number') {
     throw new EnvFileError(file, `${file}: ${badLine(parsed)}`, { line: parsed });
   }
-  // The names stand in the order of their lines.
   const location = Object.keys(parsed).find((name) => LOCATION_NAMES.has(name));
   if (location !== undefined) {
     throw new EnvFileError(file, `${file}: ${location} says where the settings files are. Set it in the environment, not in a file.`, { actionable: true });
@@ -126,9 +109,8 @@ function readSettings(path: string): Record<string, string> {
   return parsed;
 }
 
-// Sets each name that the environment does not have (an empty value counts as had) from the first
-// file that has it, and returns the names it set. Every file is read before anything is set: the
-// first failure, in the files' order, sets nothing (EnvFileError).
+// Keep existing environment values, even empty ones. For unset keys, the first file wins.
+// Read every file before setting anything so a failed load leaves the environment unchanged.
 export function loadEnvFile(env: NodeJS.ProcessEnv = process.env, paths: readonly string[] = pathsToLoad(env)): string[] {
   const set: string[] = [];
   for (const values of paths.map(readSettings)) {

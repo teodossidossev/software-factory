@@ -1,7 +1,4 @@
-// The user's control of a job and the runner's requests: pause and Resume, the park on a usage
-// limit and its reset, abort, reset, Archive (retire), Merged — archive and the pass of merged jobs, exclusive (the start
-// screen's section under the lock), and the requests sf serve queues to a job's runner (request, apply, resume, stop),
-// among them the move of a part onto its base that the pass of merged jobs asks for.
+// Job controls shared by sf serve and its runners, which can publish state in separate processes.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { changedImages, type ImageRef, jobAttachment, type JobAttachment, type ResolvedImage, resolveTaskImages, sameImages } from '../attachments.js';
@@ -42,10 +39,8 @@ import { recordSay } from '../user-actions.js';
 import { checkLandingFence, type LandingRecovery, landingRecovery } from './auto-land-recovery.js';
 import { abortJob, type Aborted } from './abort-job.js';
 
-// What a park records beside its state change: given the resolved usage limit, the note of the park's decision row.
 export type ParkEvidence = (limit: ResolvedLimit) => Promise<DecisionNote | undefined>;
 
-// What ControlPart calls of the other parts, by just those methods.
 export interface ControlHandover {
   leaveCheckout(job: Job, workspace: Workspace, pushed: boolean): Promise<Job>;
   markHandedDone(workspaceName: string, ticket: string, silent?: boolean, still?: (job: Job) => boolean): Promise<{ state: JobState; branch: string }>;
@@ -65,7 +60,6 @@ export interface ControlMr {
   settled(workspaceName: string, ticket: string): Promise<void>;
 }
 
-// The reviewer of an interrupted step's event: a review round's; none for an Implementer turn.
 const REVIEWERS: Partial<Record<PauseStep, string>> = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER };
 
 export interface ControlReviews {
@@ -118,15 +112,12 @@ export class ControlPart {
   readonly #runner: RunnerPort;
   readonly #settings: SettingsPort;
   readonly #stop: StopPort;
-  // The parts it calls (src/execution.ts wires them).
   readonly #peers: ControlPeers;
-  // The pass of merged jobs (its logged failures, its run under way) and Merged — archive, with this part's ports.
   readonly #mergedPass = new MergedPass(() => ({ store: this.#store, locks: this.#locks, settings: this.#settings,
     archive: (w, t) => this.archiveFinished(w, t), markHandedDone: (w, t, silent, still) => this.#peers.handover.markHandedDone(w, t, silent, still),
     takeback: (w, t, silent, still) => this.#peers.handover.takeback(w, t, silent, still), move: (w, t) => this.request(w, t, { kind: 'move' }), drainFindings: () => void this.drainFindings() }));
-  // The drain of the MR findings records the pass starts (src/mr-findings.ts).
   readonly #findings = new MrFindings(() => ({ jobs: this.#store.jobs, resolve: this.#settings.resolve, forge: this.#settings.config.forge }));
-  readonly recovery: LandingRecovery; // the automatic landing's recovery (auto-land-recovery.ts): recover_landing, its merge conflict turn's end
+  readonly recovery: LandingRecovery;
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, settings: SettingsPort, stop: StopPort, peers: ControlPeers) {
     this.#store = store;
@@ -139,18 +130,13 @@ export class ControlPart {
     this.recovery = landingRecovery(store, locks, settings, () => this.#peers);
   }
 
-  // Runs work under the same lock as the job operations, for changes that must not interleave
-  // with a start (the workspace registry and the ticket actions of the dashboard's start screen).
-  // The scope lets the work retire a finished job inside the same lock acquisition. It closes
-  // when the work settles, so a later call cannot reach a job created after it, and the lock is
-  // held until every retirement started through it has settled, awaited by the work or not. A
-  // retirement that fails fails the section: with the work's own error when the work failed too,
-  // else with the retirement's (never a success the retirement did not have).
+  // Share the job lock with Start. Close the scope when work settles so it cannot retire a
+  // replacement job. Wait under the lock for every started retirement, even if unawaited.
+  // Report retirement failures unless the work itself failed.
   exclusive<T>(work: (scope: ExclusiveScope) => Promise<T>): Promise<T> {
     return this.#locks.locked(async () => {
       let open = true;
-      // Each started retirement as a promise that never rejects; the failures are kept here. The
-      // handler is attached at once, so an unawaited failure is never an unhandled rejection.
+      // Handle failures immediately so an unawaited retirement cannot cause an unhandled rejection.
       const started: Array<Promise<void>> = [];
       const failures: unknown[] = [];
       const scope: ExclusiveScope = {
@@ -185,7 +171,7 @@ export class ControlPart {
     }
   }
 
-  // Removes the placeholders and logs them under iteration (the turn's, as its messages are).
+  // Cleanup failures are only logged, so the job can proceed.
   async clean(job: Job, iteration: number, cwd: string): Promise<void> {
     try {
       await this.#logPlaceholders(job, iteration, await this.#peers.start.removePlaceholders(cwd));
@@ -194,15 +180,13 @@ export class ControlPart {
     }
   }
 
-  // Cancels the job's running review, gate, simplification pass or test run (its abort kills the sandbox's process group); its outcome is then never applied.
+  // Drop the review handle so a cancelled result cannot be applied.
   #cancelReview(key: string): void {
     this.#sessions.reviews.get(key)?.controller.abort();
     this.#sessions.reviews.delete(key);
   }
 
-  // Ends the job (abort-job.ts): the runner stops (and with it the session, the review, the gate and a
-  // run of the test command); the worktree stays unless discard, which removes it and the branch; a
-  // failed hook's pending request is answered with the user's Stop.
+  // Abort answers a failed hook's pending request with the user's Stop.
   abort(workspaceName: string, ticket: string, discard: boolean): Promise<Aborted> {
     return abortJob({
       locks: this.#locks, store: this.#store, settings: this.#settings, settled: (workspace, name) => this.#peers.mr.settled(workspace, name), leaveCheckout: (job, workspace) => this.#peers.handover.leaveCheckout(job, workspace, false),
@@ -210,15 +194,9 @@ export class ControlPart {
     }, workspaceName, ticket, discard);
   }
 
-  // sf pause: stops the job where it is, the way abort does (the runner stops, and with it
-  // the turn, the review, the gate or the simplification pass and their processes), and the job
-  // goes to paused with its worktree, branch, session, iterations, ledger and events. A review round
-  // that ran is thrown away, recorded as interrupted (never as a verdict), and runs again on Resume.
-  // A step that ended on its own as the runner stopped leaves the job as it left it. MR preparation is
-  // paused where the job's next runner would go on with it (workflowReplay: at any step but a delivery
-  // step, never an old run's); its cut step has no result and runs again on Resume. The runner is
-  // another process, so the job is judged again once it stopped: one left in an MR preparation no
-  // runner goes on with (a commit) goes to the user (mr_interrupted).
+  // Pause MR preparation only when its workflow can replay. If replay becomes unavailable
+  // as the runner stops, hand the job to the user with mr_interrupted.
+  // If the runner finishes the step during shutdown, honor the state it published.
   pause(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string; step: PauseStep | null }> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
@@ -231,11 +209,10 @@ export class ControlPart {
         throw new FactoryError('invalid_state', `sf pause needs working or awaiting_review; the job is ${found.state}.`);
       }
       await this.endSession(workspaceName, ticket);
-      // The job as its runner left it; a decision it staged after the check above holds it instead.
+      // Read again after the runner stops. A decision staged during shutdown wins over Pause.
       const job = await this.#store.job(workspaceName, ticket);
       await refuseStagedMeanwhile(ports, job);
       if (job.state === 'preparing_mr' && !(await workflowReplay(ports, job))) {
-        // from: preparing_mr (the guard above)
         const next = await this.#store.transition(job, 'needs_human', 'pause', cutPreparation(job, 'mr_interrupted'));
         return { state: next.state, branch: next.branch, step: null };
       }
@@ -250,58 +227,44 @@ export class ControlPart {
       const step = from === 'preparing_mr' ? null : await this.#interruptedStep(job);
       let paused: Job = { ...job, paused: { from, step, at: now() } };
       if (step === 'simplify') {
-        // The pass runs again on Resume: its one run per job was not used up.
+        // An interrupted pass does not use up the job's one simplification run.
         const { simplify_iteration: _started, ...rest } = paused;
         paused = rest;
       }
       if (step !== null) {
         await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration, type: 'interrupted', step, ...(REVIEWERS[step] !== undefined ? { reviewer: REVIEWERS[step] } : {}) });
       }
-      // from: working, awaiting_review, preparing_mr (the guard above)
       const next = await this.#store.transition(paused, 'paused', 'pause');
       return { state: next.state, branch: next.branch, step };
     });
   }
 
-  // A session of the job hit the plan's usage limit: the job parks in waiting_limit, as a
-  // pause would leave it (paused: from working for the turn, awaiting_review for a round, preparing_mr
-  // for MR preparation's cut MR text turn; the interrupted event on the turn's iteration, else the
-  // job's, so the step is due again on Resume; a simplification pass not used up), with the limit: its
-  // provider and when the run queue goes on (the parsed reset, else paused.at + 30 minutes). Nothing of the round is recorded as a verdict. Only under the lock, in the runner.
-  // options.at and options.result: the Implementer turn's settlement already resolved the limit
-  // (resolveParkLimit) at its time at, and recorded result (job-relative), named in the decision row.
-  // options.evidence: a review round's capture (execution/review-round.ts), given the resolved limit
-  // before the interrupted event; the note it returns goes on the park's decision row.
+  // Call under the runner lock. Use the turn result's time so the recorded reset times agree.
+  // Capture review evidence before logging the interruption. The park decision cites that
+  // evidence and any job-relative turn result. The interruption records no verdict.
   async park(job: Job, step: PauseStep, limit: UsageLimit, options: { at?: string; result?: string; evidence?: ParkEvidence } = {}): Promise<void> {
     const from = job.state === 'working' || job.state === 'preparing_mr' ? job.state : 'awaiting_review' as const;
     const iteration = from === 'working' ? job.iteration + 1 : job.iteration;
     const at = options.at ?? now();
     const resolved: ResolvedLimit = resolveParkLimit(limit, at);
-    // The pass runs again on Resume: its one run per job was not used up.
+    // An interrupted pass does not use up the job's one simplification run.
     const { simplify_iteration: _started, ...withoutPass } = job;
     const parked: Job = { ...(step === 'simplify' ? withoutPass : job), paused: { from, step, at }, limit: { ...resolved } };
     const evidence = await options.evidence?.({ ...resolved });
     const results = [...(options.result === undefined ? [] : [options.result]), ...(evidence?.results ?? [])];
     const note = evidence === undefined && results.length === 0 ? undefined : { ...evidence, ...(results.length > 0 ? { results } : {}) };
     await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: at, iteration, type: 'interrupted', step, ...(REVIEWERS[step] !== undefined ? { reviewer: REVIEWERS[step] } : {}) });
-    // from: working (#idle), awaiting_review (#reviewed, #gated, #simplifyEnded: current), preparing_mr (mr-limit.ts: the job admitted)
     await this.#store.transition(parked, 'waiting_limit', 'park', undefined, undefined, note);
   }
 
-  // The run queue's step for a parked job whose limit reset, in sf serve. The job is read
-  // again under the lock: one no longer parked since the queue saw it (parkedAt: its paused.at;
-  // aborted, reset, restarted, resumed by hand, parked again) or already handled is skipped. The reset is
-  // its runner's (limit_reset: with resume the job goes on, else it is only marked and the job waits for the
-  // user), whose reply, awaited outside the lock, is the outcome; one that fails hands the job to the user
-  // with that error (failed). An old run gets no runner: it goes to the user with refuseOldRun's words.
+  // Match paused.at so this reset cannot wake a job that hit another usage limit.
+  // Wait for the reply outside the lock. Send old runs to needs_human without a runner.
   async limitReset(workspaceName: string, ticket: string, parkedAt: string, resume: boolean): Promise<'resumed' | 'waiting' | 'failed' | 'skipped'> {
-    // A resume that fails, queued or in the runner: the job, still parked as the queue saw it, goes
-    // to the user with the error. Only under the lock.
+    // Under the lock, stop the job only if it is still in waiting_limit with the same paused.at.
     const fail = async (error: unknown): Promise<'failed'> => {
       const failure = error instanceof FactoryError ? { code: error.code, message: error.message } : { code: 'resume_failed', message: `The resume after the usage limit failed: ${(error as Error).message}`.slice(0, 1000) };
       const job = await this.#store.jobs.read(workspaceName, ticket);
       if (job?.state === 'waiting_limit' && job.paused?.at === parkedAt) {
-        // from: waiting_limit (the guard above)
         await this.#store.transition(job, 'needs_human', 'limit_reset', failure);
       }
       return 'failed';
@@ -322,11 +285,7 @@ export class ControlPart {
     }
   }
 
-  // What a job in working or awaiting_review was doing: the turn, or the review round that runs or
-  // is due on its last iteration (review while the Claude review has no stored verdict, else gate
-  // while the gate of a joint round has none, then the simplification pass once started); null
-  // when none was (awaiting review with the review off). Without the Claude review the gate is the
-  // review: due while its gate.json is missing.
+  // Null means no turn or review step is due to rerun.
   async #interruptedStep(job: Job): Promise<PauseStep | null> {
     const { workspace, ticket, iteration } = job;
     if (job.state === 'working') return 'turn';
@@ -338,11 +297,9 @@ export class ControlPart {
       }
     } else {
       const review = await this.#store.jobs.readReview(workspace, ticket, iteration);
-      // A stored failure counts as none: in a joint round the gate may still run.
       if (review === undefined || !('verdict' in review)) {
         return this.#settings.config.review ? 'review' : null;
       }
-      // A gate the iteration's gate level skipped counts as absent, as with the gate off.
       if (gate === undefined && this.#settings.config.gate.on && !(await gateSkipped(this.#store.jobs, job))) {
         return 'gate';
       }
@@ -356,13 +313,8 @@ export class ControlPart {
     return job.simplify_iteration === iteration && (await this.#store.jobs.readSimplify(workspace, ticket, iteration)) === undefined ? 'simplify' : null;
   }
 
-  // sf resume: the paused job goes on where it stopped. A turn: the same Implementer session
-  // goes on with the message, or "Continue where you stopped."; a review round: it runs again on the
-  // same iteration (no message: sf say sends one after). When the Task file changed since the
-  // Implementer was last given it, the new one is copied into the worktree (the reviewers read it
-  // there), its sha256 recorded, and the turn's message carries its diff. An MR preparation goes on at
-  // its cut step, without a message and with the Task file it had; it is refused, and nothing changes, while the
-  // worktree is not one it may go on in (checkMrWorktree). A start by hand: the run queue's limit does not apply.
+  // A manual Resume bypasses the run queue's limit.
+  // The queue already counts jobs in waiting_limit against the limit.
   async resumePaused(workspaceName: string, ticket: string, message = ''): Promise<Resumed> {
     const id = await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
@@ -373,9 +325,6 @@ export class ControlPart {
     return this.#runner.serveRunners().reply(workspaceName, ticket, id) as Promise<Resumed>;
   }
 
-  // sf resume needs a paused job, or one parked on a usage limit (resumed now, before the
-  // reset); a message only when a turn was paused, and then plain text (never for an MR
-  // preparation). From waiting_limit the job already holds its slot.
   #checkResume(job: Job, message: string): void {
     if (!RESUMABLE_STATES.includes(job.state)) {
       throw new FactoryError('invalid_state', `sf resume needs paused or waiting_limit; the job is ${job.state}.`);
@@ -387,7 +336,6 @@ export class ControlPart {
     }
   }
 
-  // The Resume in the runner.
   #resumePaused(workspaceName: string, ticket: string, message: string): Promise<Resumed> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
@@ -398,12 +346,9 @@ export class ControlPart {
       }
       const workspace = await this.#settings.resolve(workspaceName);
       const pause = job.paused ?? { from: 'working' as const, step: 'turn' as const };
-      // A paused or parked MR preparation goes on with its Task copies, recorded sha256 and images: a change is only reported (applied: false).
-      // Its worktree is checked before anything is written: a refusal is the reply, the job left paused or parked.
+      // MR preparation keeps its saved Task and images. Validate the worktree before any writes.
       await (preparing ? checkMrWorktree(this.#locks, workspace.workCheckout, job) : undefined);
-      // The images the Task file refers to now, from the folder: an image changed while
-      // paused is found even when the text did not change; one that cannot be used refuses the
-      // Resume before anything changes (the job stays paused).
+      // Check images even if the Task text is unchanged. An unusable image blocks Resume.
       const images = preparing ?[] : await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket));
       const before: JobAttachment[] = job.attachments ?? [];
       const records = images.map(jobAttachment);
@@ -418,29 +363,21 @@ export class ControlPart {
       }
       let next: Job;
       if (pause.from === 'working') {
-        // from: paused, waiting_limit (#checkResume)
         next = await this.#store.transition(await this.#peers.start.syncTask(workspace, current), 'working', 'resume');
         const first = await this.resumePrompt(next, message);
-        // Only the order changed: every image is named.
+        // Name every image if only their order changed.
         const names = imagesChanged === undefined ? [] : imagesChanged.length > 0 ? imagesChanged : records.map((image) => image.name);
         const text = names.length > 0 ? `${this.#peers.turns.withChange(first, ticket, change)}\n\n${imagesChangedNote(names)}` : this.#peers.turns.withChange(first, ticket, change);
-        // A new Implementer session has not seen the images: its first prompt carries their blocks.
         const blocks = next.session_id === null ? this.#peers.reviews.imageRefs(next, (await this.#store.jobs.readTaskCopy(workspaceName, ticket)) ?? '') : [];
-        // With the user's message it is theirs, recorded as said (a new session's blocks come before it); without one, the
-        // factory's "Continue where you stopped." (or first prompt).
         const by = message.trim() !== '' ? 'user' : 'factory';
         this.#peers.turns.session(next, workspace).send(factoryPrompt(text, ticket, next.iteration + 1, this.#peers.turns.imagesLine(next), next.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, by, by === 'user' ? message : undefined);
         if (by === 'user') await recordSay(this.#store.jobs, workspaceName, ticket, next.iteration);
       } else if (preparing) {
-        // from: paused, waiting_limit (#checkResume; a pause or a park of preparing_mr). The workflow's recovery replays it from
-        // its cursor once this lock is let go: by hand WorkflowDispatch's #replayPaused, at the reset WorkflowRecovery.limitReset.
+        // Replay starts from the workflow cursor after this lock is released.
         next = await this.#store.transition(job, 'preparing_mr', 'resume');
       } else {
-        // The reviewers read the new Task file (copyTask writes it into the worktree and as their copy,
-        // review-task.md) and its sha256 is recorded; task.md keeps what the Implementer was last given,
-        // so its next prompt (a Fix section, sf say) carries the diff. They get the job's images as they are now.
+        // Refresh review-task.md but keep task.md as the Implementer's baseline for its next diff.
         const content = await this.#peers.start.copyTask(workspace, current);
-        // from: paused, waiting_limit (#checkResume)
         next = await this.#store.transition(content === undefined ? current : await this.#peers.start.recordTask(current, content), 'awaiting_review', 'resume');
         await this.#pickUp(next);
       }
@@ -448,11 +385,7 @@ export class ControlPart {
     });
   }
 
-  // The first prompt of a Resume from working: the message, else "Continue where you stopped.", or the
-  // merge conflict turn's prompt whole while that turn is the one cut off (mergeConflictTurn). A
-  // Resume that opens a new Implementer session (no session_id yet) gives the job's
-  // <recurring_findings> block first, and at iteration 0 its <task_check_notes> block after it; at
-  // iteration 0 without a message, the job's first prompt (no kept files named). Also the workflow replay's turn sent again (execution.ts's resend). A new session working on a cut or omitted Fix gets its <fix_section> block next (pendingFixBlock).
+  // Give a fresh Implementer session the saved Fix when the Task cut it short or omitted it.
   async resumePrompt(job: Job, message: string): Promise<string> {
     const text = message.trim() !== '' ? message : (await mergeConflictTurn(job)) ?? 'Continue where you stopped.';
     if (job.session_id !== null) {
@@ -461,14 +394,16 @@ export class ControlPart {
     const dir = this.#store.jobs.dir(job.workspace, job.ticket);
     const [findings, notes] = await Promise.all([readJobFindings(dir), job.iteration === 0 ? readCheckNotes(dir) : '']);
     if (message.trim() === '' && job.iteration === 0) {
+      // Skip recorded turn skills and the /implement hint when the snapshot has skill pins.
       const skills = (await (await import('../workflow-skills.js')).pinBearing(dir)) ? [] : turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(job.workspace, job.ticket)), 'implement');
-      return firstPrompt(job.ticket, [], skills, findings, undefined, notes); // a pin-bearing job's: no recorded skill, no /implement
+      return firstPrompt(job.ticket, [], skills, findings, undefined, notes);
     }
     const block = job.state === 'working' ? await pendingFixBlock(this.#store.jobs, job) : undefined;
     return [...sessionBlocks(findings, notes), ...(block === undefined || block === text ? [] : [block]), text].join('\n\n');
   }
 
-  // Whether the ticket's Task file changed since the Implementer was last given it (the job's copy, else the worktree's), and its diff; undefined when it did not, or when nothing tells.
+  // Compare with the last Task given to the Implementer. A saved hash can prove a change
+  // even without text for a diff. An undefined return can also mean no baseline was available.
   async taskChange(workspace: Workspace, job: Job): Promise<{ diff: string | undefined; sha256: string } | undefined> {
     const current = await readTask(workspace, job.ticket);
     const sha256 = taskSha256(current);
@@ -480,32 +415,28 @@ export class ControlPart {
     return before === current ? undefined : { diff: await taskDiff(job.ticket, before, current), sha256 };
   }
 
-  // Stops the job's runner, which ends its session and cancels its review, whose outcome is then never applied.
-  // An MR text send not settled yet ends first, as a human stop. Only under the lock.
+  // Call under the lock. Record an unfinished MR text turn as stopped before closing its session.
   async endSession(workspace: string, ticket: string): Promise<void> {
     const key = `${workspace}/${ticket}`;
     await this.#peers.mr.cancelMrText(workspace, ticket).catch((error: unknown) => console.error(error));
     this.#cancelReview(key);
-    // The paired screenshots' advisory judgement records nothing after it (abort, Restart, reset).
+    // Cancel the screenshot judgement so it cannot publish an advisory verdict after shutdown.
     this.#peers.mr.judgements.cancelJudgement(workspace, ticket);
     const live = this.#sessions.live.get(key);
     this.#sessions.live.delete(key);
     await live?.session.close();
     await this.#runner.runners?.stop(workspace, ticket);
-    // The Bash sandboxes the session's Claude Code left (those under the worktree root or state directory; never throws), before the
-    // config lock check below, as one of them may still hold the lock open.
+    // Reap orphaned sandboxes before clearing the Git config lock, which they may hold open.
+    // Reaping logs failures and never throws.
     await reapOrphanedSandboxes(factoryRoots(this.#settings.config));
-    // The session stopped without an idle outcome (abort, pause, restart, reset): the sandbox's
-    // leftover config lock goes as after a turn's end, unless another job runs.
     const job = await this.#store.jobs.read(workspace, ticket).catch(() => undefined);
     if (job !== undefined) {
-      // A turn the ended runner never settled (killed): recorded as interrupted.
+      // Record interruption for an unsettled turn. A saved result wins.
       await recoverInterrupted(this.#store.jobs.dir(workspace, ticket), job, job.created_at);
       await this.#sessions.afterSession(job, job.state === 'working' || job.state === 'preparing_mr' ? job.iteration + 1 : job.iteration);
     }
   }
 
-  // The worktree and the branch go; the checkout is not touched.
   async #discard(checkout: string, job: Job, worktree: string | null): Promise<{ code: string; message: string } | undefined> {
     const removed = worktree === null ? undefined : await removeWorktree(checkout, worktree);
     if (removed !== undefined) {
@@ -518,9 +449,8 @@ export class ControlPart {
     return undefined;
   }
 
-  // The escape hatch: in any state, ends the session, removes the worktree and archives the job; the
-  // branch is not touched. A job whose workspace is no longer registered (or whose checkout is gone) is
-  // still archived: only the Git clean-up of the checkout is skipped, and the result says so.
+  // If the workspace or checkout is unavailable, archive the job without Git cleanup.
+  // Reset preserves the job's branch.
   reset(workspaceName: string, ticket: string): Promise<Retired> {
     return this.#locks.locked(async () => {
       const job = await this.#store.job(workspaceName, ticket);
@@ -529,28 +459,25 @@ export class ControlPart {
     });
   }
 
-  // The Archive of a Done card or job page, of Merged — archive and of the pass of merged jobs: reset, for a finished job
-  // only. With an active Task file, Setup's ticket archive checks it again and moves the file too in its
-  // own lock acquisition; else the state is checked and the job retired in one, so a newer job is refused. landingId: the landing's own (#retire).
+  // Setup checks again under its own lock before archiving the Task with the job.
+  // When archiving only the job, check and retire it under the same lock to refuse an active job.
   async archiveFinished(workspaceName: string, ticket: string, landingId?: string): Promise<Retired> {
     const job = await this.#locks.locked(() => this.#finishedJob(workspaceName, ticket, 'invalid_state'));
     return (await archiveWithTask(this.#settings, job, landingId)) ?? this.#locks.locked(async () => this.#retire(await this.#finishedJob(workspaceName, ticket, 'invalid_state'), landingId));
   }
 
-  // sf serve's pass of merged jobs and Merged — archive (MergedPass, archive.ts): the jobs found merged, or the user's, marked and archived.
   archiveMergedJobs(): Promise<Job[]> {
     return this.#mergedPass.run();
   }
   markMerged(workspaceName: string, ticket: string): Promise<Retired & { state: JobState }> {
     return this.#mergedPass.markMerged(workspaceName, ticket);
   }
-  // The drain of the MR findings records: the one under way, else a new one; never rejects.
+  // Reuse a drain in progress. Failures are logged and the promise resolves.
   drainFindings(): Promise<void> {
     return this.#findings.drain();
   }
 
-  // The ticket's current job, refused unless it is terminal, with the code (and the message) of
-  // the caller: invalid_state for the job card, job_active for a ticket action. Only under the lock.
+  // Read and check the job under the lock.
   async #finishedJob(workspaceName: string, ticket: string, code: 'invalid_state' | 'job_active'): Promise<Job> {
     const job = await this.#store.job(workspaceName, ticket);
     if (!TERMINAL_STATES.includes(job.state)) {
@@ -560,8 +487,9 @@ export class ControlPart {
     return job;
   }
 
-  // Ends the session, removes the worktree (best effort, logged) and archives the job directory; the branch is not touched. Only under
-  // the lock, with the job read under the same acquisition; refused while the automatic landing owns the ticket, but for its own (landingId).
+  // Read the job under the lock used to retire it. Pass the owning landing's ID to retire
+  // a ticket held by automatic landing.
+  // A worktree removal failure is logged and the job is archived anyway.
   async #retire(job: Job, landingId?: string): Promise<Retired> {
     await checkLandingFence(this.#settings.config.stateDir, job.workspace, job.ticket, landingId);
     const { workspace: workspaceName, ticket } = job;
@@ -586,20 +514,18 @@ export class ControlPart {
     return { archived: `jobs/${workspaceName}/${archived}`, branch: job.branch, ...(workspace === undefined ? { checkout: 'unavailable' as const } : {}) };
   }
 
-  // sf serve's side of a request (workflow-confirmation.ts's queueRequest); the runner checks again when it applies it.
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
     return queueRequest({ locks: this.#locks, store: this.#store, runner: this.#runner, check: (job) => this.#check(job, request) }, { workspace: workspaceName, ticket }, request);
   }
 
-  // The state checks of a request, for the workflow's owner before a declared command (its classic guards, the stop rows' preconditions among them).
   checkRequest(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
     this.#check(job, request);
   }
 
-  // The state checks of a request, the same in sf serve and in the runner.
+  // Check again in the runner because the job can change while the request waits.
   #check(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
     refuseOldRun(job);
-    refuseDesignHold(job); // the design proof's hold: only Restart and Abort, no runner requests, go on
+    refuseDesignHold(job);
     switch (request.kind) {
       case 'say':
         this.#peers.turns.checkSay(job, request.message);
@@ -644,7 +570,6 @@ export class ControlPart {
     }
   }
 
-  // Runner mode: applies one request of sf serve to the job.
   apply(request: RunnerRequest): Promise<unknown> {
     const { workspace, ticket } = this.#runner.runnerJob();
     switch (request.kind) {
@@ -689,9 +614,7 @@ export class ControlPart {
     }
   }
 
-  // Runner mode: what the job was doing when its last runner ended. A job awaiting review gets the
-  // reviewers of its round without a stored verdict (src/round.ts), or, with every verdict stored,
-  // the round's outcome: the next Fix section, a stop, or its simplification pass or MR preparation.
+  // Resume uses stored review verdicts and reruns only the reviewers whose verdicts are missing.
   resume(): Promise<void> {
     const { workspace, ticket } = this.#runner.runnerJob();
     return this.#locks.locked(async () => {
@@ -702,19 +625,15 @@ export class ControlPart {
     });
   }
 
-  // The review round a job awaiting review has to run or apply (startReview: only the reviewers
-  // without a stored verdict run), unless one runs already. Only under the lock.
+  // Call under the lock so the check and review start cannot interleave.
   async #pickUp(job: Job): Promise<void> {
     if (!this.#sessions.reviews.has(`${job.workspace}/${job.ticket}`) && (await this.#peers.start.resumable(job))) {
       await this.#peers.reviews.startReview(job);
     }
   }
 
-  // Runner mode, on SIGTERM (abort, reset): the turn, the review, the gate, a run of the test
-  // command and the last review end and their outcome is never applied; a screenshot judgement is
-  // cancelled. Resolves once the last reviews' sessions have written their results (before a reset
-  // archives the job's directory), the judgements have removed their copies and scratch, and the
-  // state change in progress, if any, is written.
+  // Wait for last reviews and custom workflow steps to save session results before archive.
+  // Wait for screenshot judgements to remove private copies and for pending state writes.
   async stop(): Promise<void> {
     this.#stop.setStopping();
     for (const key of [...this.#sessions.reviews.keys()]) {
@@ -722,10 +641,9 @@ export class ControlPart {
     }
     this.#peers.mr.judgements.cancelJudgements();
     const lastReviews = this.#peers.reviews.stopLastReviews();
-    // The MR text sends not settled yet end as human stops, under the lock, before their sessions
-    // retire (an idle already queued on the lock settles its own first; each settles once).
+    // Mark unfinished MR text turns as stopped before closing sessions. If a completion is
+    // already waiting for the lock, let it record the outcome first.
     await this.#locks.locked(async () => {
-      // Each live session's key is "<workspace>/<ticket>"; a workspace name has no "/".
       for (const key of [...this.#sessions.live.keys()]) {
         const slash = key.indexOf('/');
         await this.#peers.mr.cancelMrText(key.slice(0, slash), key.slice(slash + 1)).catch((error: unknown) => console.error(error));
@@ -734,8 +652,8 @@ export class ControlPart {
     const sessions = [...this.#sessions.live.values()].map((live) => live.session);
     this.#sessions.live.clear();
     await Promise.all(sessions.map((session) => session.close()));
-    await reapOrphanedSandboxes(factoryRoots(this.#settings.config)); // the orphaned Bash sandboxes of the factory's sessions; never throws
-    // Outside the lock: the results are written under it; the cancelled screenshot judgements' copies and scratch removed.
+    await reapOrphanedSandboxes(factoryRoots(this.#settings.config));
+    // Wait outside the lock because results are written under it.
     await lastReviews;
     await this.#peers.mr.judgements.drainJudgements();
     await this.#locks.locked(async () => undefined);

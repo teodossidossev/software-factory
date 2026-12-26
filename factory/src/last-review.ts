@@ -1,12 +1,6 @@
-// The last review: a fresh read-only Agent SDK query() (the review's tools, isolation and sandbox,
-// src/review.ts) that reads a change its reviewers found clean the way its skills say, with the Task
-// file, the user's messages to the job, the Patch and the worktree as its input, and answers with a summary and comments that only
-// advise. Its method is the text of the skills the workflow names at its step (skillsMethod, read from
-// the job's copies), else of the workspace's last_review_skill: that folder is copied (copySkill) and
-// hashed, so every run of a job can read one fixed copy, whose text the prompt takes (skillMethod).
-// A workspace's own step after Implement (src/execution/own-step.ts) runs the same session with a
-// prompt of its own (ownStepPrompt), the method of its skills (skillsMethod) and its own time limit.
-// Knows nothing about job states; the caller records and applies the outcome.
+// Build prompts and run read-only sessions for the last review and workspace review steps.
+// A saved copy of last_review_skill fixes the instructions across sessions of the same job.
+// These sessions report an outcome. The caller applies it to the job.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants, type Dirent } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -20,18 +14,14 @@ import type { ResultAttemptRef } from './review-result-store.js';
 import { MAX_SKILL_BLOCKS_BYTES, omittedLines } from './skills.js';
 import { TASK_DIR } from './task-file.js';
 
-// The reviewer name of the last review's records.
 export const LAST_REVIEWER = 'last_review';
 export const COMMENT_KINDS = ['change', 'question', 'follow_up'] as const;
 export type CommentKind = (typeof COMMENT_KINDS)[number];
-// The comments kept of one answer, and the length a comment's text and the summary are cut at.
 export const MAX_COMMENTS = 30;
 export const MAX_COMMENT_CHARS = 1000;
 export const MAX_SUMMARY_CHARS = 2000;
-// The most files and bytes a skill folder may hold to be copied.
 export const MAX_SKILL_FILES = 50;
 export const MAX_SKILL_BYTES = 512 * 1024;
-// The session is aborted past this time.
 export const LAST_REVIEW_TIMEOUT_MS = 10 * 60_000;
 
 const comment = z.strictObject({
@@ -45,7 +35,6 @@ export const lastReviewOutput = z.strictObject({
   comments: z.array(comment),
 });
 export type LastReviewOutput = z.output<typeof lastReviewOutput>;
-// The schema sent as outputFormat: draft-07 without $schema, as the review's.
 const { $schema: _draft, ...lastReviewSchema } = z.toJSONSchema(lastReviewOutput, { target: 'draft-7' });
 export const LAST_REVIEW_SCHEMA: Record<string, unknown> = lastReviewSchema;
 
@@ -57,25 +46,21 @@ export interface LastReviewComment {
   kind: CommentKind;
 }
 
-// A copy of the skill folder: path, the folder the setting named when it was copied; sha256, the
-// copy's hash (skillSha256); files, the count copied.
+// path names the source folder. sha256 identifies the saved copy.
 export interface SkillCopy {
   path: string;
   sha256: string;
   files: number;
 }
 
-// iterations/NNN/last-review.json: the comments kept (dropped: those past MAX_COMMENTS), or the
-// error (timed_out: the session reached LAST_REVIEW_TIMEOUT_MS; skill null when no copy was made).
+// Saved in iterations/NNN/last-review.json.
 export type LastReviewRecord =
-  // skill: null for a run by the skills of the step's list, which the job's skills event names, and
-  // for a pin-bearing job's, whose skills are its pinned ones: neither copies last_review_skill.
-  // result_attempt: the unified result this run's last session published (the publication that won
-  // its name, recordLastReview's), which the workflow binds for the triage; absent when none was.
+  // skill is null without a last_review_skill copy.
+  // result_attempt points to the exact published result used for triage, when available.
   | { reviewer: string; summary: string; comments: LastReviewComment[]; dropped: number; skill: SkillCopy | null; cost_usd: number | null; model: string | null; started_at: string; ended_at: string; result_attempt?: ResultAttemptRef }
   | { reviewer: string; error: string; timed_out: boolean; skill: SkillCopy | null; started_at: string; ended_at: string };
 
-// The text's first max characters, never splitting a surrogate pair; a cut text ends in "…".
+// The limit is in UTF-16 code units. Keep surrogate pairs intact.
 function cutText(text: string, max: number): string {
   if (text.length <= max) {
     return text;
@@ -88,8 +73,6 @@ function cutText(text: string, max: number): string {
   return `${text.slice(0, end)}…`;
 }
 
-// The answer as the factory keeps it: the first MAX_COMMENTS comments, with the ids C1, C2, … in
-// order and paths without a leading "./" or "/"; texts and the summary cut at their limits.
 export function lastReviewComments(output: LastReviewOutput): { summary: string; comments: LastReviewComment[]; dropped: number } {
   const kept = output.comments.slice(0, MAX_COMMENTS);
   return {
@@ -101,14 +84,11 @@ export function lastReviewComments(output: LastReviewOutput): { summary: string;
   };
 }
 
-// The relative paths ('/'-separated, sorted) of the folder's regular files, recursively; symbolic
-// links, other non-files and names starting with "." are skipped. A folder it would read that is a
-// symbolic link (dir itself, or one swapped for a link while it walks) is refused, before readdir
-// could follow it. Stops with over once there are more than limit.
+// Skip dot entries and symlinks. Check each directory before readdir in case it became a link.
 async function regularFiles(dir: string, limit = Number.POSITIVE_INFINITY): Promise<{ files: string[]; over: boolean }> {
   const files: string[] = [];
   const walk = async (relative: string): Promise<boolean> => {
-    // Without a trailing "/", with which lstat would follow a link.
+    // A trailing slash would make lstat follow a symlink.
     const folder = relative === '' ? dir.replace(/(?<=.)\/+$/u, '') : join(dir, relative);
     if ((await lstat(folder)).isSymbolicLink()) {
       throw new Error(`${folder} is a symbolic link`);
@@ -135,8 +115,6 @@ async function regularFiles(dir: string, limit = Number.POSITIVE_INFINITY): Prom
   return { files: files.sort(), over: !complete };
 }
 
-// A regular file's bytes, never through a symbolic link (O_NOFOLLOW); refused when the path is not
-// a regular file, and with a RangeError, before anything is read, when it has more than maxBytes.
 async function readRegular(path: string, maxBytes = Number.POSITIVE_INFINITY): Promise<Buffer> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -153,10 +131,9 @@ async function readRegular(path: string, maxBytes = Number.POSITIVE_INFINITY): P
   }
 }
 
-// Copies the folder's regular files (regularFiles) into dest, through a temporary folder next to it
-// renamed to dest once complete (a copy already at dest is moved aside first, then removed). Refused
-// with last_review_skill, nothing left at dest, when the folder has no regular SKILL.md at its top,
-// holds more than MAX_SKILL_FILES files or MAX_SKILL_BYTES bytes, or cannot be read.
+// Read and validate the source before moving any existing copy aside.
+// Stage the new copy next to dest so the final rename publishes a complete folder.
+// A failure before that rename can leave the old copy under its temporary name.
 export async function copySkill(source: string, dest: string): Promise<SkillCopy> {
   const refuse = (what: string): FactoryError => new FactoryError('last_review_skill', `The last review's skill folder ${source} ${what}.`);
   const tooLarge = `holds more than ${MAX_SKILL_FILES} files or ${MAX_SKILL_BYTES / 1024} KiB`;
@@ -170,7 +147,6 @@ export async function copySkill(source: string, dest: string): Promise<SkillCopy
   if (listed.over) {
     throw refuse(tooLarge);
   }
-  // regularFiles lists regular files only: a SKILL.md that is a link or a folder is not there.
   if (!listed.files.includes('SKILL.md')) {
     throw refuse('has no SKILL.md');
   }
@@ -209,8 +185,7 @@ export async function copySkill(source: string, dest: string): Promise<SkillCopy
   return { path: source, sha256: await skillSha256(dest), files: contents.length };
 }
 
-// The hex SHA-256 of the folder's regular files (regularFiles) in path order: each file's relative
-// path, a NUL, its size in decimal, a NUL and its bytes. Depends on names and bytes only.
+// Hash sorted relative paths and file bytes independently of timestamps and modes.
 export async function skillSha256(dir: string): Promise<string> {
   const hash = createHash('sha256');
   for (const path of (await regularFiles(dir)).files) {
@@ -222,22 +197,18 @@ export async function skillSha256(dir: string): Promise<string> {
 
 const UTF8 = new TextDecoder('utf-8', { fatal: true });
 
-// The file's text, or undefined when it holds a NUL byte or is not valid UTF-8.
 function textOf(content: Buffer): string | undefined {
   if (content.includes(0)) {
     return undefined;
   }
   try {
     return UTF8.decode(content);
-  } catch { // not valid UTF-8: the file is left out of the method and named
+  } catch { // Invalid UTF-8 is omitted from the method.
     return undefined;
   }
 }
 
-// The method the prompt takes from a skill folder (the job's copy): SKILL.md's body without its
-// front matter, then each other file in path order in a <skill_file> block. A file that is not
-// text, or that would bring the text past maxBytes, is left out and named in omitted; later files are
-// still tried.
+// Give SKILL.md first claim on the byte budget. An oversized file leaves room for later files.
 export async function skillMethod(dir: string, maxBytes = MAX_SKILL_BLOCKS_BYTES): Promise<{ text: string; omitted: string[] }> {
   const files = (await regularFiles(dir)).files;
   const ordered = [...files.filter((path) => path === 'SKILL.md'), ...files.filter((path) => path !== 'SKILL.md')];
@@ -263,9 +234,7 @@ export async function skillMethod(dir: string, maxBytes = MAX_SKILL_BLOCKS_BYTES
   return { text: parts.join('\n\n'), omitted };
 }
 
-// The method of several skills: each one's folder in folder (a job's copy) as skillMethod gives it, in
-// a <skill> block under its name, in order, together at most MAX_SKILL_BLOCKS_BYTES. omitted names a
-// file left out as <skill>/<path>. Refused when folder holds no copy of one of them.
+// Skill names prefix omitted paths so files in different skills can be distinguished.
 export async function skillsMethod(folder: string, names: readonly string[]): Promise<{ text: string; omitted: string[] }> {
   const blocks: string[] = [];
   const omitted: string[] = [];
@@ -290,31 +259,23 @@ export async function skillsMethod(folder: string, names: readonly string[]): Pr
 export interface LastReviewInput {
   ticket: string;
   iteration: number;
-  // The Task file (the factory's copy).
+  // Use the factory's copy of the Task.
   task: string;
-  // The job's whole change: the clean iteration's Patch, against the job's base.
+  // Use the patch against the job's base, which may have been truncated at publication.
   patch: Buffer;
-  // The published Patch was cut at its size limit.
   patchTruncated: boolean;
-  // The text of the step's skills (skillsMethod) or of last_review_skill (skillMethod); for a pin-bearing launch, the number of its step's pinned skills
-  // instead (their instructions come first in the prompt, workflow-skill-launch.ts's withSkills).
+  // A pinned launch prepends its skill instructions (withSkills).
   method: { text: string; omitted: string[] } | { pinned: number };
-  // The user's messages to the job up to and including the iteration read (messagesUpTo of
-  // src/execution/review-attempt-input.ts); without one the prompt says nothing of them.
+  // Include messages through the reviewed iteration.
   userMessages?: UserMessage[];
 }
 
-// How a pin-bearing last review reviews: by its pinned skills, or without any, as every review without a
-// skill (givenMethod), by the Task and the rules.
 export const PINNED_REVIEW_LINE = 'Review the change the way the skills listed above say. Your comments are advice for the user, who chooses which go to the change\'s author; none of them blocks the change.';
 export const NO_SKILL_REVIEW_LINE = 'Review the Patch and changed files against the Task and repository rules. Give concrete advice anchored to lines on the Patch\'s added side.';
 
-// The input's method; one that holds nothing (no skill of the step's list was installed: src/skills.ts's
-// jobSkills) is as a launch without any skill.
+// Fall back to the default review instructions only when no skill text or omissions are present.
 const givenMethod = ({ method }: LastReviewInput): LastReviewInput['method'] => ('text' in method && method.text === '' && method.omitted.length === 0 ? { pinned: 0 } : method);
 
-// The prompt of the last review: what it reads and answers, then the review method (none for a
-// pin-bearing launch and without a skill), the Task file, the user's messages when there are any and the Patch.
 export function lastReviewPrompt(input: LastReviewInput): string {
   const method = givenMethod(input);
   return readingPrompt(input, {
@@ -325,12 +286,8 @@ export function lastReviewPrompt(input: LastReviewInput): string {
   });
 }
 
-// The input of a workspace's own step (src/execution/own-step.ts): step, its ID; fix, whether its
-// comments of the kind change go to a Fix.
 export type OwnStepInput = LastReviewInput & { step: string; fix: boolean; method: { text: string; omitted: string[] } };
 
-// The prompt of a workspace's own step: the last review's, but for who read the change before and what
-// becomes of a comment of each kind.
 export function ownStepPrompt(input: OwnStepInput): string {
   return readingPrompt(input, {
     opening: `Step ${input.step} of ticket ${input.ticket}, iteration ${input.iteration}: the Implementer has just ended this version and no reviewer has read it yet. You read; you change nothing.`,
@@ -345,8 +302,6 @@ export function ownStepPrompt(input: OwnStepInput): string {
   });
 }
 
-// The body both prompts share. moving: how the sentence on the line numbers starts; advice: how to
-// review and what becomes of the comments, a line each.
 function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { opening: string; moving: string; advice: string[] }): string {
   const { ticket } = input;
   const cut = input.patch.length > MAX_REVIEW_PATCH_BYTES;
@@ -390,12 +345,11 @@ function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { op
   ].join('\n');
 }
 
-// The longest a timer can wait: Node ends one set for longer at once.
+// Cap the delay because Node timers can fire almost immediately on overflow.
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
-// Runs the last review, or a workspace's own step (noun: what its errors call it), aborted through its
-// signal by options.signal or at timeoutMs (timedOut: a failed outcome the time limit, not
-// options.signal, aborted). Never throws but its path denials' error (runStructuredSession).
+// Session failures return a failed outcome. Errors building path denials can propagate.
+// timedOut marks a failed session whose deadline expired without caller cancellation.
 export async function runLastReview(prompt: string, options: ReviewOptions, { timeoutMs = LAST_REVIEW_TIMEOUT_MS, noun = 'last review' }: { timeoutMs?: number; noun?: string } = {}): Promise<StructuredOutcome<LastReviewOutput> & { timedOut: boolean }> {
   const timeout = AbortSignal.timeout(Math.min(timeoutMs, MAX_TIMEOUT_MS));
   const outcome = await runStructuredSession(prompt, { ...options, signal: AbortSignal.any([options.signal, timeout]) }, {

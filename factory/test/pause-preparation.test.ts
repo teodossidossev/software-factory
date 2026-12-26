@@ -1,6 +1,5 @@
 // sf pause and sf resume of a job that prepares its merge request, end to end with the real sf serve,
-// CLI and runner, the fake Claude Code and Codex, and the harness's bubblewrap. On the workflow engine
-// (the workspace's settings file, as a recorded switch writes it) the job is paused while its test
+// CLI and runner, the fake Claude Code and Codex, and the harness's bubblewrap. The job is paused while its test
 // command runs on the merge, while it waits for the test lane, while the MR text turn runs, while the
 // last review runs and while the evidence check runs: nothing of it runs on, the cut step has no result,
 // and Resume goes on at that step, but is refused while the worktree is on another branch, holds a
@@ -60,10 +59,6 @@ async function preparing(name: string, options: { blocked?: boolean; lastReview?
     await writeFile(join(skill, 'SKILL.md'), '---\nname: last-review\ndescription: Reads a change.\n---\nRead every changed line.\n');
   }
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: command, test_merged: true, ...(options.lastReview === true ? { last_review_skill: skill } : {}) } } }, env.config);
-  const engines = join(env.state, 'workspace-engines');
-  await mkdir(engines, { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   await putTask(env, repo, T, 'Prepared');
   await script(env, [{ waitFile: 'moved', write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, ...(options.turns ?? [mrTurn(T)])]);
   await codexScript(env, [{ output: GATE_CLEAN }]);
@@ -149,7 +144,7 @@ async function resumes(w: World, taskChanged = false): Promise<void> {
   assert.match(resumed.stdout, new RegExp(`^state: preparing_mr\niteration: 1\nstep: null\ntask_changed: ${taskChanged}$`, 'm'));
 }
 
-// The preparation ends as an unpaused job's does: one attempt, no Fix, never pinned to the classic engine.
+// Preparation ends after one attempt without a Fix.
 async function ready(w: World, served = w.served): Promise<void> {
   await waitFor(served, T, 'ready_for_human_review', 1);
   const stored = await job(w);

@@ -1,26 +1,6 @@
-// The Guard Fix of a workflow run (the Fix of text that must not be published, which MR preparation's
-// worktree scan selects: MrPart.prepareMr) on the run's frozen workflow, and what a replay finds of an
-// interrupted turn in the log: a Fix that was never sent, or the session the turn ran in. The Fix of a
-// merge's conflict (test-step.ts, onto-target.ts) takes the same admission and the same entry, under the
-// same decision ID: an iteration has one saved Fix at most.
-//
-// The admission (takesGuardFix), before anything of the Fix is written: the run is not an old one
-// (oldRun), its recovery data is valid, and its frozen workflow has the
-// Implementer step a message at a stop would enter (entryStep), on the facts and results the entry
-// leaves (withFixDue).
-//
-// The entry (enterGuardFix), once the Fix is saved (TurnsPart.fix), from wherever the cursor stands: at
-// Clean after a clean round, in the MR preparation that the edge of an Accept or a Skip began, inside
-// that command's journal, or, for a conflict's Fix, at the checks of the MR preparation, whose tests step
-// found it. In order: what the cursor has running is closed (settleActive, then closeCursor: a group's
-// children before the group); the checkpoint gets fix_due and loses the delivery's current results (withFixDue); one
-// decision back to the step (rule entry, no counter, no edge) is staged and applied under
-// guard-fix:<iteration>; the step's attempt begins. The job's change to working publishes the decision
-// (WorkflowSteps.enterGuardFix marks it). Each part is inert once done, so the saved Fix that goes on
-// after a cut finishes the entry.
-//
-// And the other way out of the commit: a change that no reviewer saw, published there as the next
-// iteration, goes back to the review round (enterReview, through the job's WorkflowSteps: stepsOf).
+// Admits and enters a Guard Fix for text that must stay private or for a merge conflict.
+// Save the Fix before entering it. The decision ID is tied to the iteration so pickup can finish
+// the entry after a cut. The event log tells pickup whether the Fix reached a session.
 import { readFile } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobStore, now, oldRun } from '../jobs.js';
@@ -40,15 +20,13 @@ import { settleActive } from './workflow-sessions.js';
 
 type Entry = Recovery & { checkpoint: WorkflowCheckpointV1; to: string };
 
-// The step a Guard Fix of the job enters from where the checkpoint stands (the header's admission);
-// undefined when the frozen workflow has none.
+// Choose the Fix step with fix_due set and delivery results cleared, as they will be on entry.
 export function guardFixStep(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, job: Job): string | undefined {
   return entryStep(workflow, withFixDue(workflow, checkpoint), job.iteration >= 1);
 }
 
-// The run's recovery data and the step its Guard Fix enters (the header's admission); undefined for an old
-// run, and for another run of the ticket. Throws workflow_recovery_invalid for recovery data that
-// is not valid, or a frozen workflow without such a step.
+// Undefined means an old run or a different run of the ticket. Invalid recovery data or a
+// frozen workflow with no eligible entry step throws workflow_recovery_invalid.
 async function admitted(ports: WorkflowPorts, job: Job): Promise<Entry | undefined> {
   const current = (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
   if (current.created_at !== job.created_at || oldRun(current)) {
@@ -62,18 +40,15 @@ async function admitted(ports: WorkflowPorts, job: Job): Promise<Entry | undefin
   return { ...recovery, checkpoint, to };
 }
 
-// Whether the job's Guard Fix goes on its frozen workflow (the header's admission). Nothing is written.
-// Only in the runner. It only reads, so it may be asked without the operation lock too, as a look (the
-// tests step's, onto-target.ts's movesOnto); the answer the Fix is written on is asked under it.
+// This read-only check can run without the operation lock. Hold it when admitting a Fix to save.
 export async function takesGuardFix(ports: WorkflowPorts, job: Job): Promise<boolean> {
   return (await admitted(ports, job)) !== undefined;
 }
 
-// The entry of the saved Guard Fix of the job's iteration (the header), or what of it a cut left undone:
-// its decision's ID, for the change to working that publishes it; undefined, nothing of the entry done,
-// for a run that takesGuardFix leaves out. Only in the runner, under the operation lock.
+// Hold the operation lock. Return the decision ID for publication with the change to working.
+// Charge finished sessions before closing the cursor so their usage survives re-entry.
 export async function enterGuardFix(ports: WorkflowPorts, job: Job): Promise<string | undefined> {
-  // A command's decision not applied yet goes first: the cursor stands where it leads.
+  // Apply an in-flight command first so the Fix starts from its destination.
   await ports.locks.applyInFlight?.(job);
   const entry = await admitted(ports, job);
   if (entry === undefined) {
@@ -87,7 +62,7 @@ export async function enterGuardFix(ports: WorkflowPorts, job: Job): Promise<str
       await settleActive(ports.store.jobs, job, store, workflow);
       await closeCursor(store);
       const entering = await store.amend((next) => {
-        const due = withFixDue(workflow, next); // it only leaves results out: as many left, none was
+        const due = withFixDue(workflow, next); // Equal counts suffice because results only shrink.
         if (next.context.facts.fix_due === true && Object.keys(due.results).length === Object.keys(next.results).length) {
           return false;
         }
@@ -108,11 +83,8 @@ export async function enterGuardFix(ports: WorkflowPorts, job: Job): Promise<str
 
 const stepsOf = (ports: WorkflowPorts): WorkflowSteps => (ports.settings.steps instanceof WorkflowSteps ? ports.settings.steps : new WorkflowSteps(ports));
 
-// A change that no reviewer has seen, published at Commit as the next iteration (MrPart's unreviewed change; the job is
-// at awaiting_review already): the run goes from Commit's ended attempt back to the review round (no counter charged, no
-// continuation). True: the round may start, also where nothing is to be entered (a run that
-// left the delivery already). False: a stop was published. A cut between the job's change and this entry leaves it to
-// the runner's pickup (WorkflowRecovery.#replay). Only under the operation lock.
+// Hold the operation lock. The job publishes the unreviewed change before entering the round.
+// Pickup can finish the entry after a cut. False means a stop was published.
 export async function enterReview(ports: WorkflowPorts, job: Job): Promise<boolean> {
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
   const checkpoint = recovery?.checkpoint;
@@ -127,13 +99,9 @@ export async function enterReview(ports: WorkflowPorts, job: Job): Promise<boole
 }
 
 type LoggedEvent = { ts?: unknown; iteration?: unknown; type?: unknown; state?: unknown; prompt?: unknown; by?: unknown; said?: unknown; attempt?: unknown; message?: { type?: unknown; subtype?: unknown; session_id?: unknown } };
-// What an event of the log says of the turn: a prompt of the job's next iteration (tells: it tells the Fix
-// that opened it, tellsFix) and the provider's answer to one (each with its turn's attempt), the session a
-// turn of it started (its init), the base merged into the branch.
 type Logged = 'merged' | { prompt: unknown; tells: boolean } | { answered: unknown } | { session: unknown };
 
-// Whether a logged prompt tells Fix n: its first line is the Fix's command (implementCommand), or it has
-// the Fix's block (fixSectionBlock). A prompt of the user's own words alone tells none, whatever is in them.
+// Match the saved Fix command or block. A prompt containing only the user's message cannot count.
 function tellsFix({ prompt, by, said }: LoggedEvent, ticket: string, n: number): boolean {
   if (typeof prompt !== 'string' || (by === 'user' && said === undefined)) {
     return false;
@@ -143,10 +111,9 @@ function tellsFix({ prompt, by, said }: LoggedEvent, ticket: string, n: number):
   return lines[0] === command || lines[0] === implementCommand(ticket, ['implement'], n) || lines.some((line) => line.startsWith(`<fix_section n="${n}" chars="`));
 }
 
-// What the log says of the cursor's step since it began, in its order; undefined when that step has no
-// attempt. The step began with the first of the checkpoint's latest attempts that are all its own (a
-// replay begins another each time); what is before it is an earlier step's, as MR preparation's. A line
-// that does not parse proves nothing. Throws when the log cannot be read.
+// Start at the first attempt in the cursor step's latest uninterrupted sequence.
+// This keeps earlier steps' prompts out of replay. A log read error propagates.
+// Undefined means the cursor step has no attempt in that sequence.
 async function loggedInStep(jobs: Pick<JobStore, 'eventsPath'>, job: Job, checkpoint: WorkflowCheckpointV1): Promise<Logged[] | undefined> {
   const attempts = Object.entries(checkpoint.attempts).sort(([a], [b]) => (a < b ? -1 : 1)).map(([, record]) => record);
   const began = attempts[attempts.findLastIndex((record) => record.stepId !== checkpoint.position.stepId) + 1];
@@ -166,21 +133,16 @@ async function loggedInStep(jobs: Pick<JobStore, 'eventsPath'>, job: Job, checkp
       }
       const init = message?.type === 'system' && message.subtype === 'init';
       return iteration !== job.iteration + 1 ? [] : typeof prompt === 'string' ? [{ prompt: attempt, tells: tellsFix(event, job.ticket, job.iteration) }] : init ? [{ session: message.session_id }] : answered(message) ? [{ answered: attempt }] : [];
-    } catch { // a line cut off
+    } catch { // An invalid line proves nothing about the turn.
       return [];
     }
   });
 }
 
-// Whether the Fix the job last applied was never sent, the cursor at its step: no prompt of the iteration
-// it opened since that step began, so no provider knows the Fix. In a landing's recovery the merge conflict
-// turn comes first in the same step: the prompts before the merge it ended with are not the Fix's. That
-// merge's event may be missing (one that cannot be written is only logged), and a message may come after it
-// and before the Fix, so a prompt counts only when it tells the Fix itself (tellsFix). There a logged
-// prompt alone proves nothing: its line is written before its provider starts, and a runner that died
-// between the two leaves a session that knows the conflict and not the Fix. So it counts once the provider
-// answered it (answered, a message of the prompt's own attempt). A Fix told again is only told twice.
-// Throws when the log cannot be read.
+// Outside landing recovery, any prompt for the new iteration after the last logged merge counts.
+// In landing recovery, the conflict turn can leave prompts even if its merge event is missing.
+// Require a prompt carrying the Fix and a provider reply for that attempt. A cut can leave
+// a prompt in the log before the provider starts. A log read error propagates.
 export async function neverSent(jobs: Pick<JobStore, 'eventsPath'>, job: Job, checkpoint: WorkflowCheckpointV1): Promise<boolean> {
   const logged = job.last_applied_fix?.n === job.iteration ? await loggedInStep(jobs, job, checkpoint) : undefined;
   if (logged === undefined) {
@@ -193,16 +155,13 @@ export async function neverSent(jobs: Pick<JobStore, 'eventsPath'>, job: Job, ch
     : !since.some((entry) => 'answered' in entry && typeof entry.answered === 'string' && telling.includes(entry.answered));
 }
 
-// Whether the interrupted turn of the cursor's step ran in the job's session: the log has that session's
-// init since the step began. A turn that starts a new session saves it on job.json at its init, while the
-// checkpoint records it only once the turn ends. A log that cannot be read proves no session.
+// The session init can update job.json before the turn ends and the checkpoint records it.
+// Use the log to recognize that session. An unreadable log proves no session.
 export async function ranInSession(jobs: Pick<JobStore, 'eventsPath'>, job: Job, checkpoint: WorkflowCheckpointV1): Promise<boolean> {
   return job.session_id !== null
     && ((await loggedInStep(jobs, job, checkpoint).catch(() => undefined)) ?? []).some((logged) => typeof logged === 'object' && 'session' in logged && logged.session === job.session_id);
 }
 
-// The job as a new session that works on the Fix its iteration applied is told it (the replay's: a Fix
-// never sent, or one whose session cannot be resumed): no session to resume, and the Fix as left out of
-// the Task file, so the prompt carries its whole saved text (pendingFixBlock). job.json keeps how the
-// Task file really shows it.
+// Build the new session's prompt as if the Fix were omitted from the Task file so it gets the
+// full saved text. Keep the actual Task file visibility in job.json.
 export const toldWhole = (job: Job): Job => ({ ...job, session_id: null, last_applied_fix: { n: job.iteration, visibility: 'omitted' } });

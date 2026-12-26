@@ -1,4 +1,4 @@
-// A command of the user while the turn of their answer runs, on the workflow engine, with the real sf
+// A user command while the turn of their answer runs, with the real sf
 // serve, runner and CLI and the fake Claude: a message at a stop, a dispute settled with sf settle and
 // a decision answered with sf decision resolve. The continuation that sent the turn is closed at the
 // provider's first answer (src/execution/implementer-adapter.ts), so the job can be paused, and
@@ -44,12 +44,6 @@ const BOUND = [
   'schema_version: 1', 'extends: classic', 'bindings:', '  decisions:',
   '    disputes: { category_handler: reviewer_dispute, mode: human, rule_version: v1, actions: { settle_findings: settle_findings, rerun_review: rerun_review } }', '',
 ].join('\n');
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
 interface World { env: Env; jobs: JobStore; served: Served }
 
 const jobOf = async (w: World): Promise<Job> => (await w.jobs.read('app', T))!;
@@ -94,8 +88,6 @@ const KINDS = Object.keys(ANSWERS) as Array<keyof typeof ANSWERS>;
 // and sf serve stopped.
 async function answeredJob(name: string, answer: Answer, turns: unknown[], body: (w: World) => Promise<void>): Promise<void> {
   const env = await newEnv(`answer-${name}`, { SF_REVIEW: 'on' });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, `answer-${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   if (answer.overlay !== undefined) {

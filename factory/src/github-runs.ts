@@ -1,26 +1,17 @@
-// The questions of a test run on GitHub's machines (src/execution/github-tests.ts), answered with plain
-// values: a workflow's runs of a commit, a run's jobs with their steps, the end of a job's log, and the
-// branches of a prefix; and the deletion of such a branch. Requests go through the host's client of
-// src/forge.ts (its token only to its own host). A log is the one download from another host: its
-// address comes from GitHub's redirect, and it is fetched without the token, no further redirect followed.
-// Every failure rejects with a FactoryError without the token or a log's address. An answer of another
-// shape than expected is a failure too, never read as "none".
+// Reads GitHub Actions runs, jobs, logs and temporary branch refs.
+// Fetch signed log redirects without the API token or following a second redirect.
 import { FactoryError } from './errors.js';
 import { asRecord, type Forge, type ForgeChoice, forgeOfChoice, HostClient, isSecure } from './forge.js';
 import { KeptOutput } from './test-command.js';
 
-// How long the download of a log may take.
 const LOG_TIMEOUT_MS = 60_000;
-// The entries GitHub gives in one page; no question here reads a second one.
 export const PAGE_SIZE = 100;
-// What is kept of a log: its end.
 const LOG_BYTES = 64 * 1024;
 
 export interface WorkflowRun {
   id: number;
-  // GitHub's word: queued, waiting, in_progress, completed, ...
   status: string;
-  // How a completed run ended (success, failure, cancelled, ...); null before.
+  // Null until GitHub reports a conclusion.
   conclusion: string | null;
   url: string;
 }
@@ -28,18 +19,16 @@ export interface WorkflowRun {
 export interface RunJob {
   id: number;
   name: string;
-  // How the job ended; null while it has no end yet.
   conclusion: string | null;
-  // How long it ran; null while it has no end yet.
+  // Null when a completed duration is unavailable.
   ms: number | null;
-  // Its steps in order, each with how it ended (null: not yet).
   steps: Array<{ name: string; conclusion: string | null }>;
 }
 
 const isId = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 const isText = (value: unknown): value is string => typeof value === 'string' && value !== '';
 const isEnd = (value: unknown): value is string | null => value === null || isText(value);
-// A run's address as text and events may show it: a secure URL (isSecure) in visible ASCII characters.
+// Require visible ASCII in run URLs because they can appear in messages and event records.
 function isAddress(value: unknown): value is string {
   const url = isText(value) && /^[\x21-\x7e]+$/u.test(value) ? URL.parse(value) : null;
   return url !== null && isSecure(url);
@@ -57,9 +46,7 @@ export class GithubRuns {
     this.#forge = forgeOfChoice(choice);
   }
 
-  // The runs of the workflow file for the commit that a push started, the newest first. A list that is not
-  // all of them (GitHub names another number, or a run twice) is a failed question: a run that it leaves
-  // out before the push would look like a new one after it.
+  // Reject incomplete lists so a run missed before the push cannot look new after it.
   async runs(workflow: string, commit: string, signal: AbortSignal): Promise<WorkflowRun[]> {
     const what = 'list the runs of the commit';
     const query = new URLSearchParams({ head_sha: commit, event: 'push', per_page: String(PAGE_SIZE) });
@@ -76,8 +63,7 @@ export class GithubRuns {
     }).sort((a, b) => b.id - a.id);
   }
 
-  // The jobs of a run's latest attempt; total: how many it has, which may be more than the PAGE_SIZE given.
-  // A job named twice, or one that has an end but is not completed, is a failed question.
+  // GitHub defaults to the latest attempt. total can exceed the one page returned here.
   async jobs(run: number, signal: AbortSignal): Promise<{ total: number; jobs: RunJob[] }> {
     const what = 'list the jobs of the run';
     const data = asRecord(await this.#get(`/actions/runs/${run}/jobs?per_page=${PAGE_SIZE}`, what, signal));
@@ -92,7 +78,7 @@ export class GithubRuns {
       }
       return {
         id, name, conclusion: ms === null ? null : conclusion, ms,
-        // GitHub's own description lets a job come without steps: no step of it is known to have failed then.
+        // GitHub can omit steps. In that case no failed step can be identified.
         steps: (steps === undefined ? [] : this.#entries(steps, what)).map((step) => {
           if (!isText(step.name) || !isEnd(step.conclusion)) {
             throw this.#unknown(what);
@@ -107,7 +93,7 @@ export class GithubRuns {
     return { total, jobs };
   }
 
-  // The last LOG_BYTES of a job's log, in whole lines and without colours; cut: the log is longer.
+  // Keep the log tail. A truncated fragment can remain if no complete line fits.
   async log(job: number, signal: AbortSignal): Promise<{ text: string; cut: boolean }> {
     const address = await this.#client.redirect(`${this.#base}/actions/jobs/${job}/logs`, signal);
     const timeout = AbortSignal.timeout(LOG_TIMEOUT_MS);
@@ -125,16 +111,15 @@ export class GithubRuns {
       if (error instanceof FactoryError) {
         throw error;
       }
-      // Never the error's own words, which may name the address.
+      // Omit raw download errors because they can contain the signed URL.
       const code = (error as { cause?: { code?: unknown } }).cause?.code;
       throw new FactoryError('mr_host_unreachable', `the log could not be downloaded${timeout.aborted ? ` within ${LOG_TIMEOUT_MS / 1000} s` : typeof code === 'string' ? ` (${code})` : ''}`);
     }
     const text = kept.text();
-    // KeptOutput says on a line of its own, the first one here, what it left out.
+    // Strip KeptOutput's omission marker because cut carries that information.
     return { text: kept.truncated ? text.slice(text.indexOf('\n') + 1) : text, cut: kept.truncated };
   }
 
-  // The branches whose names begin with the prefix, each with the commit it is on; none is an empty list.
   async branches(prefix: string, signal: AbortSignal): Promise<Array<{ name: string; commit: string }>> {
     const what = 'list the branches of the ticket';
     const refs = await this.#get(`/git/matching-refs/heads/${prefix.split('/').map(encodeURIComponent).join('/')}`, what, signal);
@@ -147,7 +132,6 @@ export class GithubRuns {
     });
   }
 
-  // 'gone' when GitHub has no such branch.
   deleteBranch(branch: string, signal: AbortSignal): Promise<'deleted' | 'gone'> {
     return this.#forge.deleteBranch(branch, { signal });
   }
@@ -156,7 +140,6 @@ export class GithubRuns {
     return this.#client.expect(await this.#client.request('GET', `${this.#base}${path}`, undefined, signal), what, 200);
   }
 
-  // A list of objects, or a failed question.
   #entries(value: unknown, what: string): Array<Record<string, unknown>> {
     if (!Array.isArray(value) || value.some((entry) => entry === null || typeof entry !== 'object' || Array.isArray(entry))) {
       throw this.#unknown(what);

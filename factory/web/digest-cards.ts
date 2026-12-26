@@ -1,44 +1,26 @@
-// digest-cards.js, a dashboard script after digest-brief.js (DASHBOARD_SCRIPTS in src/dashboard.ts),
-// built from web/digest-cards.ts into dist/web/: the Digest page's Brief (Waits on you, a card per
-// daily with Copy for the stand-up, the cards of the apps with only jobs working, the folds, Merged
-// by colleagues), the Worklog row alone where the Brief is not shown, and the footer with the next
-// digest's time. Its words and lines come from digest-brief.js, the Worklog row from worklog.js;
-// reports.js draws the page. Every value goes in through textContent. A classic script, loaded in
-// order with defer, sharing the page's globals with the others: no import or export on purpose,
-// so its top-level names stay the page's globals.
+// digest-cards.js, the Digest's Brief panels, standalone Worklog row, and schedule footer.
+// Render digest text as text nodes so model output cannot become HTML.
 'use strict';
 
 const DG_DAY_MS = 86_400_000;
-// The jobs that wait on the user: in Waits on you; the others are Working now on their app's card.
 const DG_WAITING: readonly JobState[] = ['needs_human', 'ready_for_human_review', 'handed_over'];
-// An age from this many days on is bold amber.
 const DG_OLD_DAYS = 4;
-// A pause older than this many days at the digest's start is folded.
 const DG_PAUSE_FOLD_DAYS = 7;
-// Colleagues' landings shown per repository before "<N> more".
 const DG_LANDINGS_SHOWN = 3;
 
-// The schedule as the latest workspaces event of the stream gave it (main.js): the digest's settings
-// and the workspaces with their digest flags, kept together; null before the first event. A lost
-// stream keeps it.
+// Keep the settings and follow flags from the same stream event.
+// Null means no schedule has arrived. Reconnecting keeps the last snapshot.
 const dgSchedule: { value: { settings: unknown; workspaces: unknown } | null } = { value: null };
 function dgScheduleFrom(data: WorkspacesPayload): void {
   dgSchedule.value = { settings: data.digest, workspaces: data.workspaces };
 }
 
-// The themed items whose keys are shown (their "<N> tickets" opened), by record, app, part and index.
+// Keep opened ticket lists across redraws.
 const dgKeysOpen = new Set<string>();
-// The folds the user opened (dgFold), by record, fold and app or repository: every redraw of the
-// page (a ticket list opened, a workspaces event, a Worklog refresh, a tab or language switch)
-// opens them again.
+// Keep folds open across redraws for the same record and app or repository.
 const dgFoldsOpen = new Set<string>();
 
-// ---------- Waits on you ----------
-
-// The rows of Waits on you: the Worklog row, the jobs waiting on the user (needs_human, then
-// ready_for_human_review, then handed_over, each in the record's order; their age at the digest's
-// start), then the effects on my work and the tickets across the app that mean something for me,
-// as risks without an age.
+// Measure waiting age at the digest start so reopening a saved brief shows the same ages.
 function dgWaitRows(record: DigestRecord, lang: DgLang): HTMLElement[] {
   const rows: HTMLElement[] = [];
   const worklog = worklogDigestLine(record);
@@ -78,8 +60,6 @@ function dgWaitRows(record: DigestRecord, lang: DgLang): HTMLElement[] {
   return rows;
 }
 
-// The green panel at the top of the Brief: "Waits on you" with its count of rows, or "Nothing
-// waits on you".
 function dgWaitsPanel(record: DigestRecord, lang: DgLang): HTMLElement {
   const rows = dgWaitRows(record, lang);
   const panel = el('section', 'card2 dg-waits');
@@ -96,8 +76,6 @@ function dgWaitsPanel(record: DigestRecord, lang: DgLang): HTMLElement {
   return panel;
 }
 
-// The Worklog row alone, where the Brief's panel is not shown (no digest yet, while loading, a read
-// that failed, the Repositories tab); none when it has nothing to say.
 function dgWorklogBar(record: DigestRecord | null): HTMLElement[] {
   const row = worklogDigestLine(record);
   if (row === null) {
@@ -110,10 +88,6 @@ function dgWorklogBar(record: DigestRecord | null): HTMLElement[] {
   return [panel];
 }
 
-// ---------- The cards ----------
-
-// A themed item as the card shows it: "<topic>: <text>", "<key>, <topic>: <text>" with one key;
-// with more, "<N> tickets" opens the keys. In Both the English below. An older record's text as it is.
 function dgItemLine(record: DigestRecord, value: DigestItem | DigestText, lang: DgLang, id: string, done: boolean): HTMLElement {
   const item = el('li', done ? 'dg-item dg-done' : 'dg-item');
   if (!dgIsItem(value)) {
@@ -161,7 +135,6 @@ function dgPart(title: string, className = ''): HTMLElement {
   return part;
 }
 
-// A fold: its summary and what it holds; closed unless the user left it open (dgFoldsOpen, by id).
 function dgFold(id: string, summary: string, ...content: Node[]): HTMLElement {
   const fold = el('details', 'dg-fold');
   fold.open = dgFoldsOpen.has(id);
@@ -176,15 +149,10 @@ function dgFold(id: string, summary: string, ...content: Node[]): HTMLElement {
   return fold;
 }
 
-// A fold's id: the record, which fold, and the app or repository it is in.
 function dgFoldId(record: DigestRecord, fold: 'paused' | 'source' | 'more' | 'earlier', name: string): string {
   return JSON.stringify([record.id, fold, name]);
 }
 
-// A card of an app: with a daily, its name and Copy for the stand-up, Yesterday (or Since
-// <weekday>), Today (what is done under "Done by <made at>", then next and plan under "Next"; without
-// done items no subheadings) and Problems; then the app's jobs working now, the pauses of more than
-// a week folded; last the fold of what the daily was made from (its commits listed).
 function dgCard(record: DigestRecord, app: string, daily: DigestDaily | null, jobs: readonly DigestInProgress[], lang: DgLang): HTMLElement {
   const card = el('article', 'card2 dg-card');
   card.dataset.app = app;
@@ -260,8 +228,6 @@ function dgCard(record: DigestRecord, app: string, daily: DigestDaily | null, jo
   return card;
 }
 
-// The cards: one per daily in the record's order, then one per other app with jobs working now (in
-// the order of its first job), without Copy. null when there is none.
 function dgCards(record: DigestRecord, lang: DgLang): HTMLElement | null {
   const working = (record.in_progress ?? []).filter((row) => !DG_WAITING.includes(row.state));
   const dailies = record.output?.dailies ?? [];
@@ -281,8 +247,6 @@ function dgCards(record: DigestRecord, lang: DgLang): HTMLElement | null {
   return grid;
 }
 
-// Merged by colleagues: per followed repository with landings of others, its name and headline,
-// the newest three, the rest in a closed "<N> more". null when no repository has one.
 function dgColleagues(record: DigestRecord, lang: DgLang): HTMLElement | null {
   const groups = record.workspaces.filter((workspace) => workspace.track && workspace.git !== null && workspace.git !== undefined).map((workspace) => ({
     workspace, repo: record.output?.repos?.find((entry) => entry.name === workspace.name),
@@ -316,9 +280,6 @@ function dgColleagues(record: DigestRecord, lang: DgLang): HTMLElement | null {
   return card;
 }
 
-// The Brief tab below Waits on you (reports.js puts it first): the cards in two columns (from
-// 1000 px), Merged by colleagues; with neither a card nor a colleague's landing, what is missing and
-// where to turn it on.
 function dgBriefTab(record: DigestRecord): HTMLElement[] {
   const lang = dgLang(record);
   const brief = el('div', 'dg-brief');
@@ -342,11 +303,8 @@ function dgBriefTab(record: DigestRecord): HTMLElement[] {
   return [brief];
 }
 
-// ---------- The footer ----------
-
-// "Next digest: <date> at <time>", "(weekdays)" with Weekdays only: the earliest of the times
-// after now (local), on a weekday with Weekdays only; "No digest is scheduled" without a time or a
-// workspace that follows (track or my_work); null when the schedule is not known or not readable.
+// Null hides an unavailable or unreadable schedule. A readable schedule with no times
+// or followed workspaces is shown as unscheduled.
 function dgNextWords(now: Date): DgWords | null {
   const value = dgSchedule.value;
   const settings = value?.settings;
@@ -374,8 +332,6 @@ function dgNextWords(now: Date): DgWords | null {
   return null;
 }
 
-// The footer: when the next digest comes, and the link to its time in Settings; in the record's
-// language as the switch shows it, English without a record.
 function dgFooter(record: DigestRecord | null): HTMLElement {
   const foot = el('p', 'dg-foot muted fs13');
   const words = dgNextWords(new Date());

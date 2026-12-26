@@ -1,32 +1,24 @@
-// The redaction of the reviewers' live events: a Codex event of the gate or an SDK message
-// of the Claude review loses every environment value, every key and every content from outside the
-// worktree (~/.codex above all) before it goes to events.jsonl and the Event stream. One Redactor
-// per run: a Claude tool result is withheld by the tool use that asked for it.
-// A reviewer's output (the verdict, its items, the simplification pass's suggestions) is
-// redacted too, before anything stores or sends it (output).
+// Redact review events and saved output. Use one Redactor per run so it can match tool results
+// to requests and withhold later prose that may repeat what a tool read.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-// What a withheld command output or tool result becomes.
 export const WITHHELD = '[withheld: it may hold the environment or a file outside the worktree]';
-// What a line of a kept command log becomes when withholds() would withhold it (maskedLog).
 export const WITHHELD_LINE = '[line withheld: it names a file of the home]';
 const REDACTED = '[redacted]';
-// The environment variables whose values are not secret, named one by one: every other value is
-// redacted, whatever its length (a short one such as "1" or "on" then shows as [redacted:NAME]
-// wherever it stands alone, which is why the common ones are listed).
+// Allowlist names with public values. Otherwise common short values could mask ordinary prose.
 const PUBLIC_NAMES = new Set([
-  // The shell, the terminal and the session.
+  // Shell, terminal and session settings.
   'HOME', 'PATH', 'PWD', 'OLDPWD', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'LANGUAGE', 'TMPDIR', 'TMP', 'TEMP',
   'HOSTNAME', 'SHLVL', '_', 'EDITOR', 'VISUAL', 'PAGER', 'LESS', 'MAIL', 'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION',
   'DISPLAY', 'WAYLAND_DISPLAY', 'TZ', 'MANPATH', 'INFOPATH', 'COLUMNS', 'LINES', 'NO_COLOR', 'FORCE_COLOR', 'CI',
   'SSH_AUTH_SOCK', 'DESKTOP_SESSION', 'GDMSESSION', 'SESSION_MANAGER', 'DBUS_SESSION_BUS_ADDRESS', 'VTE_VERSION',
   'GNOME_SHELL_SESSION_MODE', 'GTK_MODULES', 'QT_IM_MODULE', 'GTK_IM_MODULE', 'XMODIFIERS', 'NO_AT_BRIDGE', 'SYSTEMD_EXEC_PID',
   'INVOCATION_ID', 'JOURNAL_STREAM', 'MANAGERPID', 'NODE_ENV',
-  // Claude Code's session markers that hold no secret (its tokens, socket and ANTHROPIC_* stay secret).
+  // Claude Code session markers.
   'CLAUDE_EFFORT', 'CLAUDE_PID', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED',
   'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_BRIDGE_SESSION_ID',
-  // The factory's own settings that hold no secret (SF_NTFY_TOKEN and SF_NTFY_URL stay secret).
+  // Factory settings. Notification credentials are excluded.
   'SF_ACTOR', 'SF_CHECK_AFTER_FIX_MIN', 'SF_CHECK_AFTER_START_MIN', 'SF_CLAUDE', 'SF_CLI', 'SF_CODEX', 'SF_CODEX_EFFORT', 'SF_CODEX_MODEL', 'SF_CONFIG_DIR',
   'SF_DASHBOARD', 'SF_DASHBOARD_PORT', 'SF_DESKTOP_NOTIFY', 'SF_ENV_FILE', 'SF_GATE', 'SF_GATE_FULL_PATHS', 'SF_GATE_LEVEL',
   'SF_GATE_MAX_ROUNDS', 'SF_GATE_MAX_TOKENS', 'SF_GATE_TIMEOUT_MS', 'SF_HANDBOOK', 'SF_MAX_ITERATIONS', 'SF_MAX_JOBS',
@@ -34,40 +26,30 @@ const PUBLIC_NAMES = new Set([
   'SF_RULES_MAX_BYTES', 'SF_SANDBOX', 'SF_SANDBOX_DOMAINS', 'SF_SENSITIVE_PATHS', 'SF_SMOKE_CODEX_MODEL', 'SF_SMOKE_MODEL', 'SF_STATE_DIR', 'SF_TASK_CHECK_AUTO', 'SF_TASK_CHECK_CODEX', 'SF_TASK_CHECK_PARALLEL',
   'SF_TUNNEL_HEALTH', 'SF_TUNNEL_SCRIPT',
   'SF_TURN_LIMIT_CONTINUES', 'SF_TOOL_STALL_MIN', 'SF_WORKTREE_ROOT',
-  // The test runner's settings on GitHub's machines (.github/workflows/whole-test.yml).
+  // GitHub test runner settings.
   'SF_TEST_PART', 'SF_TEST_CONCURRENCY', 'SF_TEST_BUSY_LOAD', 'SF_TEST_NICE', 'SF_TEST_FILE_TIMEOUT_MS',
 ]);
-// LC_*, XDG_* and npm's package and lifecycle metadata (npm_config_* may hold a registry token).
+// Most npm_config_* values are excluded because they can hold registry credentials.
 const PUBLIC_PREFIX = /^(?:LC_|XDG_|npm_package_|npm_lifecycle_)/;
 const PUBLIC_NPM = new Set(['npm_command', 'npm_execpath', 'npm_node_execpath', 'npm_config_user_agent']);
 
-// The words that end the name of a field or variable that holds a key.
 const KEY_WORDS = 'key|token|secret|password|passwd|credentials?';
-// A quoted value, escaped quotes included.
 const QUOTED = `"(?:[^"\\\\\\n]|\\\\.)*"|'(?:[^'\\\\\\n]|\\\\.)*'`;
 
-// An API key or OAuth token of the sk- form (sk-ant-oat… of Claude Code's login among them).
 const SK_KEY: [RegExp, string] = [/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED];
-// The characters that end a path in a text: whitespace, quotes, brackets and the shell's separators.
 const PATH_STOP = `\\s'"\`<>|;,()[\\]{}=`;
-// A complete path of a credentials file, ~/.claude/.credentials.json or wherever its config
-// directory was moved, as a whole up to /.credentials.json: an absolute, ~ or $VAR path from its
-// start, across spaces or tabs in its directory names (never across a newline or into a word that
-// starts another path), else the relative path the file's name ends. Each starts only where a path
-// can (after a separator), so a long line is scanned once, not from every character; each segment
-// after spaces or tabs holds at least one other character, so a run of them splits one way only.
+// Match spaces and tabs in credential paths that start with /, ~ or a variable.
+// Start at a path boundary and require text after each whitespace run to limit backtracking.
 const CREDENTIALS_PATH: [RegExp, string] = [
   new RegExp(`(?<![^${PATH_STOP}])(?:[/~$][^${PATH_STOP}]*(?:[ \\t]+(?![/~$])[^${PATH_STOP}]+)*?|[^${PATH_STOP}]*)\\/\\.credentials\\.json(?![\\w-]|\\.\\w)`, 'g'),
   REDACTED,
 ];
 
-// A failure text from Claude Code or the SDK without its login's secrets: every sk- key or token
-// and every complete path of a credentials file, each as [redacted].
+// Scrub recognizable sk- tokens and .credentials.json paths from login errors.
 export function scrubCredentials(text: string): string {
   return text.replace(SK_KEY[0], SK_KEY[1]).replace(CREDENTIALS_PATH[0], CREDENTIALS_PATH[1]);
 }
 
-// Keys by their form, each replaced as a whole (the replacement keeps what precedes the key).
 const KEY_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, REDACTED],
   SK_KEY,
@@ -77,64 +59,47 @@ const KEY_PATTERNS: Array<[RegExp, string]> = [
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, REDACTED],
   [/\bAIza[0-9A-Za-z_-]{30,}/g, REDACTED],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, REDACTED],
-  // An HTTP credential: the scheme word, then a token with a digit or a base64 sign (not prose).
+  // Require a digit or base64 punctuation to avoid matching prose after the HTTP scheme.
   [/\b(Bearer|Basic)\s+(?=[A-Za-z._~-]*[0-9+/=])[A-Za-z0-9._~+/=-]{8,}/g, `$1 ${REDACTED}`],
   [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^\s@/]+@/gi, `$1${REDACTED}@`],
-  // NAME=value and NAME: value in the environment's and dotenv's style: an upper-case name that
-  // ends with a key word (OPENAI_API_KEY, DB_PASSWORD; not MAX_TOKENS or KEY_NAME).
+  // Match uppercase environment assignments with names ending in a key word.
   [new RegExp(`(\\b[A-Z][A-Z0-9_]*(?:${KEY_WORDS.toUpperCase()})\\b\\s*[=:]\\s*)(?:${QUOTED}|[^\\s"']+)`, 'g'), `$1${REDACTED}`],
-  // "access_token": "value" (JSON) and access_token = "value" (TOML, INI): a name that is a key
-  // word or ends with one after _ - or . (api_key, client-secret; not monkey).
+  // In JSON, TOML and INI, match quoted values under names with a whole key word suffix.
   [new RegExp(`((?:"(?:[^"\\n]*[_.-])?(?:${KEY_WORDS})"|\\b(?:[\\w-]*[_.-])?(?:${KEY_WORDS}))\\s*[:=]\\s*)(?:${QUOTED})`, 'gi'), `$1"${REDACTED}"`],
-  // The same in camelCase: "apiKey": "value", clientSecret = 'value'.
+  // Also match quoted values under camelCase key names.
   [new RegExp(`((?:"[^"\\n]*[a-z0-9](?:Key|Token|Secret|Password|Credentials?)"|\\b[a-z][\\w]*[a-z0-9](?:Key|Token|Secret|Password|Credentials?))\\s*[:=]\\s*)(?:${QUOTED})`, 'g'), `$1"${REDACTED}"`],
 ];
 
-// A shell wrapper around Codex's command: bash -lc '…'.
 const SHELL_WRAPPER = /^\s*(?:\S*\/)?(?:ba|z|da|k)?sh\s+-l?c\s+/;
-// A command that prints the environment: env or printenv (also by a path), or export, declare,
-// typeset or set without an assignment.
 const COMMAND_START = `(?:^|[;&|(\`'"\\n]|\\$\\()\\s*(?:(?:sudo|command|exec|time|nohup|xargs)\\s+)*`;
 const ENV_DUMP = new RegExp([
   `${COMMAND_START}(?:\\S*\\/)?(?:env|printenv)(?=$|[\\s;&|)\`'"])`,
   `${COMMAND_START}(?:export|declare|typeset)(?=\\s*(?:$|[;&|)\`'"]|-[px]))`,
   `${COMMAND_START}set(?=\\s*(?:$|[;&|)\`'"]))`,
 ].join('|'));
-// Code that reads the environment: os.environ, process.env, getenv, %ENV, $ENV, ENV[…].
 const ENV_READ = /\bos\.environ\b|\bprocess\.env\b|\bgetenv\b|%ENV\b|\$ENV\b|\bENV\[|\/environ\b/;
-// A path that reaches outside the worktree: the home (~, $HOME), a parent (..), ~/.codex however
-// it is spelled. Absolute paths are checked against the worktree on their own.
+// Check absolute paths separately against the worktree.
 const OUTSIDE = /(?:^|[\s'"=:(<>])~|\$\{?(?:HOME|CODEX_HOME|USERPROFILE)\b|(?:^|[\s'"=/])\.\.(?:\/|$|[\s'"])|CODEX_HOME/;
-// A command that goes to the home: cd or pushd without a directory.
 const CD_HOME = /(?:^|[;&|(]\s*)(?:cd|pushd)\s*(?=$|[;&|)])/;
-// An interpreter that can print what ENV_READ names (rg "process.env" only searches for it).
+// Require an interpreter so searching for a reference like process.env does not count as a read.
 const INTERPRETER = /(?:^|[\s;&|(`'"/])(?:python[0-9.]*|node|deno|bun|ruby|perl|php|awk|gawk)(?=$|[\s;&|)`'"])/;
-// A file in a dot directory of the home, or in $CODEX_HOME, named the short way: ~/.codex/config.toml.
 const HOME_FILE_MENTION = /(?:~|\$\{?HOME\}?)\/\.[\w.-]+\/[\w.-]|\$\{?CODEX_HOME\}?\/[\w.-]/;
 const ABSOLUTE_PATH = /(?:^|[\s'"=:(<>|,[{])(\/[^\s'"`;&|)<>,\]}]*)/g;
-// A character that ends a path in an output: whitespace, a separator or a closing bracket.
 const PATH_END = /[\s:'"`,;)\]}>|]/;
 const DEVICES = new Set(['/dev/null', '/dev/stdin', '/dev/stdout', '/dev/stderr']);
-// A shell reference to a variable: $NAME or ${NAME.
 const VARIABLE = /\$\{?([A-Za-z_][A-Za-z0-9_]*)/g;
 const KEY_NAME = new RegExp(`(?:${KEY_WORDS})`, 'i');
-// Lines in the shape of an environment dump (NAME=value, export NAME=…, declare -x NAME=…); this
-// many of them withhold an output.
 const ENV_LINE = /^(?:(?:declare -x|export)\s+)?[A-Za-z_][A-Za-z0-9_]*=/gm;
 const ENV_LINES = 3;
-// The fields of a Codex event or an SDK message the protocol sets, never content: kept as they are.
+// Keep protocol fields so consumers can identify events and match tool results to requests.
 const STRUCTURAL_FIELDS = new Set(['type', 'subtype', 'role', 'id', 'tool_use_id', 'parent_tool_use_id', 'uuid', 'session_id', 'thread_id', 'status', 'stop_reason']);
-// The string fields kept once a run is marked: the protocol's, Codex's command lines and the
-// review's tool names. Every other string becomes WITHHELD; numbers (exit codes, tokens) stay.
 const CODEX_KEPT = new Set([...STRUCTURAL_FIELDS, 'command']);
 const REVIEW_KEPT = new Set([...STRUCTURAL_FIELDS, 'name']);
-// The fields of a review tool use that name a path (Grep's pattern is a regex, not a path).
+// Check path fields. Grep patterns are treated as text.
 const PATH_FIELDS = ['file_path', 'path', 'notebook_path'];
 
 const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// One known secret (e.g. the MCP token in the tunnel's lines) replaced by label wherever it
-// stands; an empty secret replaces nothing.
 export function replaceSecret(text: string, secret: string, label: string): string {
   return secret === '' ? text : text.replaceAll(secret, label);
 }
@@ -142,25 +107,16 @@ export function replaceSecret(text: string, secret: string, label: string): stri
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 export interface RedactorOptions {
-  // The job's worktree: what a reviewer may read.
   cwd: string;
-  // The environment whose values are secret; default the factory's (a superset of the reviewers').
   env?: NodeJS.ProcessEnv;
-  // The user's home; default os.homedir().
   home?: string;
-  // Literal secrets that are not in the environment (the dashboard and MCP tokens): output
-  // replaces them wherever they stand.
+  // Also scrub these literal secrets from saved output.
   secrets?: readonly string[];
 }
 
-// The shortest environment value output redacts: a reviewer quoting code that holds a
-// short value ("1", true, main) is quoting code, not a secret.
+// Short environment values often occur in quoted code.
 const OUTPUT_MIN_VALUE = 8;
-// The free-text fields of a reviewer's output: the verdict's summary, its items' problem
-// and expected (review.ts), the suggestions' what and why (simplify.ts), a Task check output's
-// paraphrase and its findings' where, problem and expected (task-check.ts), and the last review's
-// comments' text (last-review.ts). Every other field stays as it is: the ledger and the scope
-// checks compare them.
+// List the text fields to redact. Preserve fields used to match findings and check scope.
 const OUTPUT_LISTS: ReadonlyArray<[string, readonly string[]]> = [
   ['items', ['problem', 'expected']], ['suggestions', ['what', 'why']], ['findings', ['where', 'problem', 'expected']], ['comments', ['text']],
 ];
@@ -169,15 +125,12 @@ export class Redactor {
   readonly #cwd: string;
   readonly #home: string;
   readonly #codexHome: string;
-  // The secret environment values and their names; one pattern of them, longest first.
   readonly #values = new Map<string, string>();
   readonly #names: Set<string>;
   readonly #valuePattern: RegExp | undefined;
-  // The environment values of OUTPUT_MIN_VALUE characters or more and the given secrets, longest first.
   readonly #outputPattern: RegExp | undefined;
-  // The ids of the review's tool uses whose results are withheld.
   readonly #withheld = new Set<string>();
-  // Set once the run has read something withheld: its prose from then on is withheld too.
+  // Later prose may repeat a withheld tool result.
   #tainted = false;
 
   constructor(options: RedactorOptions) {
@@ -198,9 +151,8 @@ export class Redactor {
     this.#outputPattern = literal.length > 0 ? new RegExp(`(?<![A-Za-z0-9])(?:${literal.map(escape).join('|')})(?![A-Za-z0-9])`, 'g') : undefined;
   }
 
-  // A reviewer's output: a deep copy whose free-text fields (OUTPUT_LISTS and summary) lose
-  // every key text() knows, every environment value of OUTPUT_MIN_VALUE characters or more and
-  // every given secret, each as [redacted]. Never withheld whole; every other field stays as it is.
+  // Redact free-text fields in a copy. Keep the output structure for finding and scope matching.
+  // Saved output uses field redaction even after the run starts withholding live prose.
   output<T>(value: T): T {
     const copy: unknown = structuredClone(value);
     if (!isObject(copy)) {
@@ -228,22 +180,18 @@ export class Redactor {
     return copy as T;
   }
 
-  // One free text from outside the factory (an imported issue's), redacted as a reviewer's output's
-  // free text: every key text() knows, every environment value of OUTPUT_MIN_VALUE characters or
-  // more and every given secret, each as [redacted].
+  // Apply the same redaction as for saved review text.
   freeText(text: string): string {
     return this.#outputText(text);
   }
 
-  // Whether the text would be withheld as a reviewer's output is: it shows a file of ~/.codex or
-  // another dotfile of the home by its absolute path (the worktree's own paths aside), names one
-  // the short way (~/.codex/config.toml), or is an environment dump.
+  // Detect home file mentions and environment dumps in text that may be withheld.
   withholds(text: string): boolean {
     return this.#showsHomeFile(text) || this.#revealingOutput(text);
   }
 
-  // The lines of a text (their indexes in text.split('\n')) that withholds() withholds one by one;
-  // undefined for an environment dump, which is withheld whole.
+  // Return zero-based line indexes from text.split('\n').
+  // Undefined withholds an environment dump whole.
   withheldLines(text: string): Set<number> | undefined {
     if (this.#environmentDump(text)) {
       return undefined;
@@ -251,17 +199,9 @@ export class Redactor {
     return new Set(text.split('\n').flatMap((line, index) => (this.withholds(line) ? [index] : [])));
   }
 
-  // A command's output as a log keeps it (src/result-evidence.ts): redacted as freeText redacts it,
-  // with withheld, the number of its lines replaced. An output withholds() would withhold keeps its
-  // other lines, each line withholds() withholds (withheldLines) replaced by WITHHELD_LINE, unless
-  // it is an environment dump, withholds() still withholds it with those lines replaced, or a match of
-  // the redaction runs across a line break into or up to one of those lines (#followLines: a
-  // private key's block, a value on the next line, a secret with a line break in it), which the
-  // replaced line could cut short: then undefined, withheld whole. A match across line breaks that
-  // touches no replaced line (a whole private key below a line that names ~/.ssh) is redacted as freeText redacts it.
-  // at: where each replaced line starts in the redacted text (string indexes, in order), followed
-  // through the redaction of the text with them replaced as well; when a match there runs into or up
-  // to one, withheld whole too.
+  // Withhold the entire log if masking a line could break a redaction across lines,
+  // or if the masked log still triggers withholding. Return the replaced lines' starting offsets
+  // in the redacted string so a later byte cap can count them.
   maskedLog(text: string): { text: string; withheld: number; at: number[] } | undefined {
     if (!this.withholds(text)) {
       return { text: this.freeText(text), withheld: 0, at: [] };
@@ -278,23 +218,17 @@ export class Redactor {
     return at === undefined ? undefined : { text: this.freeText(masked), withheld: lines.size, at };
   }
 
-  // Whether the text has as many lines in the shape of an environment dump as withhold it.
   #environmentDump(text: string): boolean {
     return (text.match(ENV_LINE)?.length ?? 0) >= ENV_LINES;
   }
 
-  // freeText's redaction, in its order: the long environment values and the given secrets, then the keys.
   #outputSteps(): Array<readonly [RegExp, string]> {
     return [...(this.#outputPattern !== undefined ? [[this.#outputPattern, REDACTED] as const] : []), ...KEY_PATTERNS];
   }
 
-  // The given lines of a text (indexes of text.split('\n')) followed through freeText's redaction
-  // (#outputSteps, in its order, on the text as each step left it): where each starts in the
-  // redacted text. Undefined when a match holds a line break and overlaps or borders one of them
-  // (replacing that line could cut the match short). A replacement's only reference is $1. Fails
-  // closed: a chain whose result is not freeText's own is undefined too.
+  // Follow line offsets through each redaction. Withhold on a multiline match that touches a
+  // marked line or if this replay differs from freeText. Replacements can refer only to $1.
   #followLines(text: string, lines: ReadonlySet<number>): number[] | undefined {
-    // Each given line as [start, end) in the text as it stands.
     let ranges: Array<[number, number]> = [];
     let at = 0;
     for (const [index, line] of text.split('\n').entries()) {
@@ -305,11 +239,10 @@ export class Redactor {
     }
     let result = text;
     for (const [pattern, replacement] of this.#outputSteps()) {
-      // Each match in order: where it stood and how much its replacement changed the length.
       const edits: Array<{ end: number; delta: number }> = [];
       let touches = false;
       result = result.replace(pattern, (match: string, ...args: unknown[]) => {
-        // The arguments after the match: its groups (strings or undefined), then its offset (the only number).
+        // The offset is the only numeric argument.
         const start = args.find((arg): arg is number => typeof arg === 'number')!;
         const group = typeof args[0] === 'string' ? args[0] : '';
         const replaced = replacement.replace('$1', () => group);
@@ -320,8 +253,6 @@ export class Redactor {
       if (touches) {
         return undefined;
       }
-      // A line moves by the matches that end before it; one within it changes its end. A match
-      // across a line break never lies within one (it touched it, above).
       let shift = 0;
       let next = 0;
       ranges = ranges.map(([from, to]) => {
@@ -338,7 +269,6 @@ export class Redactor {
     return result === this.#outputText(text) ? ranges.map(([from]) => from) : undefined;
   }
 
-  // One free-text string of a reviewer's output, redacted (output).
   #outputText(text: string): string {
     let result = text;
     for (const [pattern, replacement] of this.#outputSteps()) {
@@ -347,7 +277,6 @@ export class Redactor {
     return result;
   }
 
-  // A string without environment values and keys.
   text(text: string): string {
     let result = this.#valuePattern !== undefined ? text.replace(this.#valuePattern, (value) => `[redacted:${this.#values.get(value)}]`) : text;
     for (const [pattern, replacement] of KEY_PATTERNS) {
@@ -356,11 +285,8 @@ export class Redactor {
     return result;
   }
 
-  // A failure message of the run (a failed review or gate: its record, its review_failed line and
-  // the job's error), withheld like reviewer prose: the factory's lead-in up to the first ": "
-  // stays, redacted; the detail after it (Codex's error or stderr, the review's errors) is withheld
-  // when it shows or names a home file or the run has read something withheld. A message without
-  // a lead-in is withheld whole when it shows or names a home file.
+  // Keep the factory's prefix through the first colon and space when withholding detail.
+  // Withhold the whole failure if that prefix itself triggers withholding.
   failure(message: string): string {
     const cut = message.indexOf(': ');
     const head = cut >= 0 ? message.slice(0, cut + 2) : message;
@@ -374,8 +300,6 @@ export class Redactor {
     return this.text(message);
   }
 
-  // A value with every string in it redacted; object keys stay, and so do the fields that
-  // structure an event or a message (its type, role and ids), which the protocol sets.
   #deep(value: unknown): unknown {
     if (typeof value === 'string') {
       return this.text(value);
@@ -389,8 +313,6 @@ export class Redactor {
     return value;
   }
 
-  // Text that names a path outside the worktree: the home, a parent, ~/.codex, /proc, or any
-  // absolute path that is not the worktree's or a standard device.
   #reachesOutside(text: string): boolean {
     if (OUTSIDE.test(text) || text.includes(this.#codexHome)) {
       return true;
@@ -401,9 +323,7 @@ export class Redactor {
     });
   }
 
-  // Whether the text at index starts with the worktree's path as a whole path: the worktree or a
-  // path under it that does not climb out with "..", not a sibling whose name only starts the same.
-  // Without a worktree, nothing is.
+  // Check the path boundary to exclude similarly named siblings and paths that climb out.
   #inWorktree(text: string, index: number): boolean {
     if (this.#cwd === '' || !text.startsWith(this.#cwd, index)) {
       return false;
@@ -419,7 +339,6 @@ export class Redactor {
     return !/\/\.\.(?:\/|$)/.test(path);
   }
 
-  // A command whose output may hold the environment or a file outside the worktree.
   #revealingCommand(command: string): boolean {
     const inner = command.replace(SHELL_WRAPPER, '');
     if (ENV_DUMP.test(inner) || (ENV_READ.test(inner) && INTERPRETER.test(inner)) || CD_HOME.test(inner) || this.#reachesOutside(inner)) {
@@ -428,19 +347,14 @@ export class Redactor {
     return [...inner.matchAll(VARIABLE)].some(([, name]) => this.#names.has(name!) || KEY_NAME.test(name!));
   }
 
-  // An output that shows a file of ~/.codex or another dotfile of the home by its absolute path (the
-  // worktree's own paths aside: by default it lives under ~/.local/state), or an environment dump:
-  // what a read outside the worktree prints. It withholds the output and marks the run.
   #showsHomeFile(text: string): boolean {
     return text.includes(this.#codexHome) || this.#showsHomeDotfile(text) || this.#environmentDump(text);
   }
 
-  // Text that shows such a file, or names one the short way (~/.codex/config.toml): withheld.
   #revealingOutput(text: string): boolean {
     return this.#showsHomeFile(text) || HOME_FILE_MENTION.test(text);
   }
 
-  // Whether the text names a path under a dot directory of the home that is not the worktree's.
   #showsHomeDotfile(text: string): boolean {
     const dotted = `${this.#home}/.`;
     for (let index = text.indexOf(dotted); index >= 0; index = text.indexOf(dotted, index + 1)) {
@@ -451,20 +365,14 @@ export class Redactor {
     return false;
   }
 
-  // Reviewer prose (a message, reasoning, thinking, a result): withheld when it shows a file of
-  // ~/.codex or another dotfile of the home, or once the run has read something withheld (prose
-  // may repeat it without naming it); else redacted.
   #prose(original: string, redacted: string): string {
     return this.#tainted || this.#revealingOutput(original) ? WITHHELD : redacted;
   }
 
-  // A value withheld when the run is marked or its JSON reveals a home file; else as redacted.
   #guarded(original: unknown, redacted: unknown): unknown {
     return this.#tainted || this.#revealingOutput(JSON.stringify(original) ?? '') ? WITHHELD : redacted;
   }
 
-  // A value with every string withheld but those under a kept field (of any depth); numbers,
-  // booleans and null stay. The content of a marked run.
   #scrub(value: unknown, kept: Set<string>, key = ''): unknown {
     if (typeof value === 'string') {
       return kept.has(key) ? value : WITHHELD;
@@ -478,17 +386,15 @@ export class Redactor {
     return value;
   }
 
-  // A Codex event of the gate, redacted (#codexEventOf); once the run is marked, every string of
-  // it but the kept fields (CODEX_KEPT) is withheld.
+  // Apply the string allowlist only if the run was marked before this event.
   codexEvent(event: unknown): unknown {
     const marked = this.#tainted;
     const redacted = this.#codexEventOf(event);
     return marked ? this.#scrub(redacted, CODEX_KEPT) : redacted;
   }
 
-  // A Codex event of the gate, redacted: the output of a revealing command (or one that reveals
-  // itself) is withheld and marks the run, and so is the result of an MCP tool call; prose as
-  // #prose says; an error message, MCP arguments and errors when they reveal a home file.
+  // A short home path in output can suppress that output without marking the run.
+  // A non-null MCP tool result marks the run.
   #codexEventOf(event: unknown): unknown {
     const redacted = this.#deep(event);
     if (!isObject(event) || !isObject(redacted)) {
@@ -538,17 +444,13 @@ export class Redactor {
     return redacted;
   }
 
-  // Whether a review tool use reaches outside the worktree: a path field (or Glob's pattern) that
-  // names one.
   #revealingToolUse(name: unknown, input: unknown): boolean {
     const fields = isObject(input) ? input : {};
     const paths = [...PATH_FIELDS, ...(name === 'Glob' ? ['pattern'] : [])].map((key) => fields[key]).filter((value) => typeof value === 'string');
     return paths.some((path) => this.#reachesOutside(path) || ENV_READ.test(path));
   }
 
-  // An SDK message of the Claude review, redacted (#reviewMessageOf); once the run is marked, every
-  // string but the kept fields (REVIEW_KEPT) is withheld: in each content block after the mark,
-  // and in the rest of the message when the mark came before its end.
+  // Scrub the outer message without hiding blocks that came before a sensitive tool use.
   reviewMessage(message: unknown): unknown {
     const redacted = this.#reviewMessageOf(message);
     if (!this.#tainted || !isObject(redacted)) {
@@ -562,8 +464,6 @@ export class Redactor {
     return scrubbed;
   }
 
-  // An SDK message of the Claude review, redacted: the result of a tool use that reaches outside
-  // the worktree, or that reveals itself, is withheld; each block after the run's mark scrubbed.
   #reviewMessageOf(message: unknown): unknown {
     const redacted = this.#deep(message);
     if (!isObject(message) || !isObject(redacted)) {
@@ -586,7 +486,7 @@ export class Redactor {
     }
     const copies = redacted.message.content as unknown[];
     let withheld = false;
-    // In order: a block's prose is judged after the blocks before it (text before a read stays).
+    // Check blocks in order so a later tool use cannot hide earlier prose.
     const blocks = message.message.content.map((block: unknown, index: number) => {
       const marked = this.#tainted;
       const done = this.#reviewBlock(block, copies[index], () => {
@@ -601,9 +501,6 @@ export class Redactor {
     };
   }
 
-  // One content block of a review message, redacted: a tool use that reaches outside marks the
-  // run, prose and other tool inputs as #prose and #guarded say, a revealing tool result withheld
-  // (onWithheld: so is the message's tool_use_result).
   #reviewBlock(block: unknown, copy: unknown, onWithheld: () => void): unknown {
     const original = isObject(block) ? block : {};
     if (!isObject(copy)) {
@@ -614,8 +511,7 @@ export class Redactor {
       this.#tainted = true;
       return copy;
     }
-    // Read's and Glob's inputs are paths, checked above; any other input (Grep's pattern, the
-    // structured verdict) may repeat what the run read.
+    // Other tool inputs may repeat what the run read.
     if (original.type === 'tool_use' && original.name !== 'Read' && original.name !== 'Glob' && 'input' in original) {
       return { ...copy, input: this.#guarded(original.input, copy.input) };
     }

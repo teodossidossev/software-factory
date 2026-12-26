@@ -49,12 +49,6 @@ const BOUND = [
   '    disputes: { category_handler: reviewer_dispute, mode: human, rule_version: v1, actions: { settle_findings: settle_findings, rerun_review: rerun_review } }', '',
 ].join('\n');
 
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
-
 interface World { env: Env; jobs: JobStore; served: Served; frozen: Buffer }
 interface Options { extra?: Record<string, string>; bound?: boolean; fix?: boolean; reviews?: Fields[] }
 
@@ -62,8 +56,6 @@ interface Options { extra?: Record<string, string>; bound?: boolean; fix?: boole
 // sf serve running. fix: the Implementer has a turn for the user's Fix. reviews: the reviews' answers.
 async function escalated(name: string, { extra, bound, fix, reviews = REVIEWS }: Options = {}): Promise<World> {
   const env = await newEnv(`escalation-${name}`, { SF_REVIEW: 'on', ...extra });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, `escalation-${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   if (bound === true) {

@@ -1,26 +1,8 @@
-// review-results.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after
-// last-review.js, built from web/review-results.ts into dist/web/: the job page's Review results
-// section on the Stream screen (#review-results), folded by default: the unified results of the
-// review steps' and the command steps' attempts (the detail's review_results,
-// src/review-results.ts), grouped by step in the pipeline's order, the Task check's as
-// ticket-level; each attempt with its iteration, its status, its findings by severity and its
-// measurements; a command step's with its duration, reason, omitted files and a link to each kept
-// file (output log; an e2e attempt's summary and failed-spec screenshots; the dashboard capture's
-// screenshots, under "Dashboard screenshots", each by its page and theme), and an e2e attempt's
-// excluded known failures; the paired screenshots under "Paired screenshots": each case's Base,
-// Change and Diff, the failed cases, and the current result's Confirm screenshots or when it was
-// confirmed. Hidden while the job has none; drawn again
-// only when what it shows changed. A workspace's own steps have a group each, before the Claude
-// review, and their block in the Stream (ownStepBlock). Also the Merge request screen's ready-to-test card, which
-// renderMrChecks puts first in its side panel (readyToTestCards). Also the words of who made a Task
-// check's primary check and what it spent, for the ticket page's Plan check card and the job's Task
-// toggle (checkPrimaryText, checkSpentText). A classic script, loaded in order with defer, sharing the page's
-// globals with the others. This file has no import or export on purpose: the compiler keeps it a
-// script, so its top-level names stay the page's globals.
+// review-results.js, render the Stream's review results and the Merge request screen's ready-to-test card.
+// Keep this a classic script so its top-level names are shared with the job page.
 'use strict';
 
-// Who made a check's primary check, in words: "checked by Claude" or "checked by Codex" (a record
-// without an executor is Claude's), with its model and effort (unknown on an older record).
+// A missing executor means Claude. A missing effort means unknown, while null means none was set.
 function checkPrimaryText(record: NonNullable<CheckView['check']>): string {
   const codex = record.executor === 'codex';
   const model = record.model ?? (codex ? 'Codex\'s configured model' : 'default model');
@@ -28,7 +10,6 @@ function checkPrimaryText(record: NonNullable<CheckView['check']>): string {
   return `checked by ${codex ? 'Codex' : 'Claude'} (${model}, ${effort})`;
 }
 
-// What a check spent: a Codex primary's tokens, else Claude's cost (money).
 function checkSpentText(record: NonNullable<CheckView['check']>): string {
   const tokens = record.codex_tokens;
   return record.executor === 'codex' ? (tokens === undefined ? 'tokens not known' : `${tokens.input + tokens.output} tokens`) : money(record.cost_usd);
@@ -38,34 +19,25 @@ type ReviewResultRow = NonNullable<JobDetail['review_results']>[number];
 type ReviewResultFindingRow = ReviewResultRow['findings'][number];
 type ReviewResultMetricsRow = NonNullable<ReviewResultRow['metrics']['codex']>;
 
-// The steps in the pipeline's order, with their headings (the paired screenshots right after the
-// last review, as the workflow runs them; the Design review, which judges the checked change, last).
+// Use a fixed display order across workflows.
 const RR_STEPS: ReadonlyArray<readonly [ReviewResultRow['step'], string]> = [
   ['task_check', 'Task check (ticket-level)'], ['claude_review', 'Claude review'], ['codex_gate', 'Codex gate'], ['simplify', 'Simplification pass'], ['last_review', 'Last review'],
   ['visual', 'Paired screenshots'], ['tests', 'Workspace tests'], ['e2e', 'E2E specs'], ['dashboard_screenshots', 'Dashboard screenshots'], ['merge_check', 'Merge check'],
   ['design_review', 'Design review'],
 ];
-// The steps that run a command: their attempts show a reason and their files, no findings (the
-// dashboard's capture: its screenshots; the paired screenshots: their cases, rrVisualFacts).
 const RR_COMMAND_STEPS: ReadonlySet<ReviewResultRow['step']> = new Set(['tests', 'e2e', 'dashboard_screenshots', 'merge_check', 'visual']);
-// The severities in their fixed order.
 const RR_SEVERITIES: ReadonlyArray<ReviewResultFindingRow['severity']> = ['blocker', 'major', 'nit', 'advice'];
-// Each status's words and its verdict chip's class.
 const RR_STATUS: Readonly<Record<ReviewResultRow['status'], readonly [string, string]>> = {
   pass: ['pass', 'clean'], findings: ['findings', 'fix'], needs_human: ['needs you', 'fix'], fail: ['failed', 'stop'],
 };
 
-// The signature of the section as drawn ('' while hidden).
 let rrDrawn = '';
 
-// The shown job's results, its ticket's Task checks aside (the progress strip's Plan step shows the
-// last one before the start); none while its detail has not arrived or has none.
 function reviewResultsShown(): ReviewResultRow[] {
   const results = shownDetail()?.review_results;
   return Array.isArray(results) ? results.filter((result) => result.step !== 'task_check') : [];
 }
 
-// A duration in seconds as "42 s", "3 min 5 s" or "1 h 2 min".
 function rrSeconds(seconds: number): string {
   const whole = Math.max(0, Math.round(seconds));
   if (whole < 60) {
@@ -75,8 +47,6 @@ function rrSeconds(seconds: number): string {
   return minutes < 60 ? `${minutes} min ${whole % 60} s` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
-// The measurements of an attempt on one line: time, cost, tokens, model (its reported version
-// after it), effort and role; what is unknown is left out.
 function rrMetricsLine(metrics: ReviewResultMetricsRow, lead = ''): string {
   const parts: string[] = [];
   if (metrics.seconds !== null) {
@@ -98,23 +68,21 @@ function rrMetricsLine(metrics: ReviewResultMetricsRow, lead = ''): string {
   return `${lead}${parts.join(' · ')}`;
 }
 
-// The counts of an attempt's findings by severity, in the fixed order: "1 blocker · 2 nit".
 function rrCounts(findings: readonly ReviewResultFindingRow[]): string {
   const parts = RR_SEVERITIES.map((severity) => [severity, findings.filter((finding) => finding.severity === severity).length] as const)
     .filter(([, n]) => n > 0).map(([severity, n]) => `${n} ${severity}`);
   return parts.length === 0 ? 'no findings' : parts.join(' · ');
 }
 
-// One finding: its severity, its location (a file of the job's change opens in Changes, shown as
-// stored but opened without a leading "./", as Changes lists it; a Task check's, of the
-// repository, is text only), its text and, with showSource, who gave it (not for a workspace's own
-// step: the heading above names it in words, and the finding's source is the step's id).
+// Display the recorded path. Strip leading ./ for the Changes lookup so it can find the file.
+// A workspace step's heading gives its name, so omit the step ID from its findings.
 function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, showSource = true): HTMLElement {
   const node = el('li', 'finding');
   node.append(el('span', `sev sev-${finding.severity === 'advice' ? 'note' : finding.severity}`, finding.severity));
   if (finding.path === null) {
     node.append(el('span', 'muted', '—'));
   } else if (iteration === null) {
+    // Task checks are ticket-level, so there is no iteration's Changes view to link to.
     node.append(el('span', 'path', finding.line === null ? finding.path : `${finding.path}:${finding.line}`));
   } else {
     const link = pathLink(finding.path, iteration, finding.line ?? undefined);
@@ -127,8 +95,6 @@ function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, sh
   return node;
 }
 
-// The link that opens an attempt's evidence file (GET api/jobs/<ws>/<ticket>/evidence) in a tab
-// of its own, with text as its words and the file's note as its title.
 function rrEvidenceLink(result: ReviewResultRow, file: ReviewResultRow['evidence'][number], text: string): HTMLElement {
   const link = el('a', 'mono', text);
   link.href = `api/jobs/${jobPath(ui.job ?? '')}/evidence?attempt=${encodeURIComponent(result.attempt)}&path=${encodeURIComponent(file.path)}`;
@@ -138,11 +104,7 @@ function rrEvidenceLink(result: ReviewResultRow, file: ReviewResultRow['evidence
   return link;
 }
 
-// One kept file of an attempt on a line of its own: an output log by its name with its note after
-// it, an e2e summary as "Summary", a dashboard screenshot by its page and theme (its note, as
-// "#board [light]"), a failed spec's screenshot by its spec's label (its note), or by its file's name
-// when the label is empty or blank, so every screenshot has a link to click; an e2e attempt's
-// comparison with the job's frozen delivery target as "Baseline comparison".
+// Fall back to the filename for a blank caption so the screenshot link has a visible label.
 function rrEvidenceLine(result: ReviewResultRow, file: ReviewResultRow['evidence'][number]): HTMLElement {
   const line = el('div', 'expected');
   const name = file.path.slice(file.path.lastIndexOf('/') + 1);
@@ -160,28 +122,21 @@ function rrEvidenceLine(result: ReviewResultRow, file: ReviewResultRow['evidence
   return line;
 }
 
-// ---------- Paired screenshots (the visual step) ----------
-
 type VisualCaseRow = NonNullable<VisualFactsRow['cases']>[number];
 type VisualRoleRow = keyof VisualCaseRow['files'];
 
-// A case's PNGs in the order they are shown, each with its words.
 const RR_VISUAL_ROLES: ReadonlyArray<readonly [VisualRoleRow, string]> = [['base', 'Base'], ['change', 'Change'], ['diff', 'Diff'], ['failure', 'Failure']];
-// Where a failed case failed, and why, in words.
 const RR_VISUAL_SIDES: Readonly<Record<NonNullable<VisualCaseRow['side']>, string>> = { base: 'on the target', change: 'on the change', both: 'on both sides' };
 const RR_VISUAL_FAILURES: Readonly<Record<NonNullable<VisualCaseRow['reason']>, string>> = {
   setup_failed: 'its setup failed', capture_failed: 'its capture failed', timeout: 'it timed out', artifact_invalid: 'a screenshot was not a valid PNG',
   dimension_mismatch: 'the screenshots are not the same size',
 };
-// What the job page says once a confirmation was answered (the action's own outcome text is the
-// generic one of job-page.js's describeOutcome).
 const RR_CONFIRMED_TEXT = 'Screenshots confirmed: automatic landing may merge this job once nothing else holds it.';
 
-// The paired screenshots still to confirm that the section was opened for, as "<job> <sha256>":
-// it opens once for each such result, then keeps the user's fold.
+// Open Review results once per job and capture digest when screenshots need confirmation.
+// After that, honor the user's choice to close it.
 const rrOpenedFor = new Set<string>();
 
-// How a case ended, in words: the same on both sides, different, or where and why it failed.
 function rrCaseWords(entry: VisualCaseRow): string {
   if (entry.status === 'equal') {
     return 'the same on both sides';
@@ -192,10 +147,7 @@ function rrCaseWords(entry: VisualCaseRow): string {
   return `failed ${entry.side === null ? '' : `${RR_VISUAL_SIDES[entry.side]} `}(${entry.reason === null ? 'no reason given' : RR_VISUAL_FAILURES[entry.reason]})`;
 }
 
-// One case on a line of its own: its label (its id on hover only), how it ended, then each of its
-// PNGs one click away (rrEvidenceLink, through the authenticated evidence GET), in the order Base,
-// Change, Diff, Failure; a file the result does not list is named as not listed, never linked; a
-// differing case of the current result with its advisory verdict under it (rrVerdict).
+// Only link files listed as evidence for this attempt. The evidence endpoint checks the same list.
 function rrVisualCase(result: ReviewResultRow, entry: VisualCaseRow): HTMLElement {
   const line = el('div', 'expected');
   line.dataset.case = String(entry.index);
@@ -217,10 +169,8 @@ function rrVisualCase(result: ReviewResultRow, entry: VisualCaseRow): HTMLElemen
   return line;
 }
 
-// Codex's advisory verdict under a differing case of the current paired screenshots (the detail's
-// visual_judgement of the same SHA-256 as visual_confirmation): Expected with the criterion it
-// fulfils, Unexpected with the reason, or No verdict while none is there (pending, failed or invalid);
-// it stays once the screenshots are Confirmed. Nothing on an equal or failed case or an older result.
+// Codex's verdict is advisory and survives confirmation.
+// Match the judgement digest to the confirmation digest so an old verdict cannot label a new diff.
 function rrVerdict(result: ReviewResultRow, entry: VisualCaseRow): HTMLElement | undefined {
   const confirmation = entry.status === 'different' ? rrConfirmationOf(result) : undefined;
   if (confirmation === undefined) {
@@ -240,9 +190,7 @@ function rrVerdict(result: ReviewResultRow, entry: VisualCaseRow): HTMLElement |
   return line;
 }
 
-// The shown job's current paired screenshots awaiting or holding a confirmation: the detail's
-// visual_confirmation, when result is the latest visual attempt of the job's iteration and has a case
-// whose sides differ; undefined otherwise (an older attempt, another iteration, no differences).
+// Results arrive in start order. Match confirmation to the latest visual attempt of this iteration.
 function rrConfirmationOf(result: ReviewResultRow): NonNullable<JobDetail['visual_confirmation']> | undefined {
   const detail = shownDetail();
   const confirmation = detail?.visual_confirmation;
@@ -253,9 +201,8 @@ function rrConfirmationOf(result: ReviewResultRow): NonNullable<JobDetail['visua
   return current?.attempt === result.attempt ? confirmation : undefined;
 }
 
-// The confirmation line of the current paired screenshots: "Confirmed" with its local time and who
-// confirmed; else why it is asked and Confirm screenshots, which posts the result's SHA-256
-// (job-page.js run: from another device it asks for the ticket first), its words while it is out.
+// Send the digest of the displayed result so the server can reject confirmation of a stale capture.
+// On another device, run asks for the ticket first.
 function rrConfirmation(confirmation: NonNullable<JobDetail['visual_confirmation']>): HTMLElement {
   const line = el('div', 'expected');
   line.dataset.confirmation = confirmation.confirmed === null ? 'open' : 'confirmed';
@@ -286,9 +233,6 @@ function rrConfirmation(confirmation: NonNullable<JobDetail['visual_confirmation
   return line;
 }
 
-// A visual attempt after its duration: its reason (a capture with no pair: the reason, or that none
-// was captured, and what to do), each omitted file with why, its cases with pairs in their order,
-// then its failed ones under Failed cases, and the confirmation of the current result's differences.
 function rrVisualFacts(node: HTMLElement, result: ReviewResultRow): void {
   const cases = result.visual?.cases ?? [];
   const paired = cases.filter((entry) => entry.status !== 'failed');
@@ -311,10 +255,7 @@ function rrVisualFacts(node: HTMLElement, result: ReviewResultRow): void {
   }
 }
 
-// A command step's attempt after its status and iteration: its duration and the run a reuse took
-// over, its reason and the classic one when it says more, each omitted file with why, each kept
-// file as a link that opens it in a tab of its own (rrEvidenceLine), and an e2e attempt's
-// exclusions as a list.
+// For E2E, omit the exclusions row if no list was recorded. An empty list reports no exclusions.
 function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
   const facts = [result.metrics.seconds === null ? 'duration unknown' : rrSeconds(result.metrics.seconds)];
   if (result.reused_from !== null) {
@@ -350,10 +291,6 @@ function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
   }
 }
 
-// One attempt: its status, its iteration (ticket-level for a Task check), the counts by severity
-// and the measurements (a Task check's led by its primary checker, Claude or Codex; the supplemental
-// Codex part's on a line of its own), then its findings by severity; a
-// command step's: its facts instead (rrCommandFacts).
 function rrAttempt(result: ReviewResultRow): HTMLElement {
   const node = el('li', 'finding');
   node.dataset.attempt = result.attempt;
@@ -364,8 +301,6 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
     return node;
   }
   node.append(el('span', 'muted', rrCounts(result.findings)));
-  // A Task check's primary line names its checker (metrics.executor; none: Claude), as the
-  // supplemental Codex line below names Codex.
   const facts = el('div', 'expected', rrMetricsLine(result.metrics, result.step === 'task_check' ? (result.metrics.executor === 'codex' ? 'Codex: ' : 'Claude: ') : ''));
   node.append(facts);
   if (result.metrics.codex !== undefined) {
@@ -382,7 +317,6 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
   return node;
 }
 
-// The block of one step's attempts, in the order they started; none without any.
 function rrStepBlock(step: ReviewResultRow['step'], label: string, attempts: readonly ReviewResultRow[]): HTMLElement[] {
   if (attempts.length === 0) {
     return [];
@@ -397,9 +331,6 @@ function rrStepBlock(step: ReviewResultRow['step'], label: string, attempts: rea
   return [block];
 }
 
-// The blocks of the steps that have attempts, in the pipeline's order: the workspace's own steps,
-// which run before the reviews, right before the Claude review, one block per step's id, by the id in
-// words (workflow-planning.js wpHuman).
 function reviewResultBlocks(results: readonly ReviewResultRow[]): HTMLElement[] {
   const own = results.filter((result) => result.step === 'skill');
   const ids = [...new Set(own.map((result) => result.step_id ?? ''))];
@@ -409,18 +340,12 @@ function reviewResultBlocks(results: readonly ReviewResultRow[]): HTMLElement[] 
   ]);
 }
 
-// ---------- A workspace's own step in the Stream ----------
-
-// What came of the step's comments, in the words of sf watch (src/watch.ts's ownStepCounts):
-// "3 comments, 2 go to a fix", "3 comments", "1 comment, it goes to a fix", "no comments".
+// Keep these words in sync with ownStepCounts in src/watch.ts.
 function ownStepCounts(comments: number, toFix: number): string {
   const lead = comments === 0 ? 'no comments' : counted(comments, 'comment');
   return toFix === 0 ? lead : `${lead}, ${comments === 1 ? 'it goes' : toFix === 1 ? '1 goes' : `${toFix} go`} to a fix`;
 }
 
-// The Stream's block of an own step's session (job-screens.js entryBody): the step in words, the
-// iteration it read and its counts, its summary, then its comments as Review results draws a finding;
-// a failed session's is one line with its error.
 function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElement {
   const name = wpHuman(entry.step);
   if (typeof entry.error === 'string') {
@@ -444,10 +369,7 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElemen
   return block;
 }
 
-// The section of the shown job's results: hidden without any; drawn again only when the job, its
-// results, the paired screenshots' verdicts or their confirmation (or its request being out) changed, so its fold
-// and its scroll stay on every detail event. Paired screenshots still to confirm name it in the
-// title and open the section once for that result.
+// Skip redraws when the Review results content is unchanged to preserve its open state and scroll.
 function renderReviewResults(): void {
   const panel = byId('review-results');
   const results = reviewResultsShown();
@@ -478,17 +400,13 @@ function renderReviewResults(): void {
   panel.hidden = false;
 }
 
-// ---------- The ready-to-test card of the Merge request screen ----------
-
 type ReadyToTestRow = NonNullable<JobDetail['ready_to_test']>;
 type ReadyGapRow = ReadyToTestRow['gaps'][number];
 type ReadyEvidenceRow = ReadyToTestRow['evidence'][number];
 
-// Each status's title.
 const RT_STATUS: Readonly<Record<ReadyToTestRow['status'], string>> = {
   ready: 'Ready to test', handed_over: 'Handed over', awaiting: 'Awaiting IDE hand-over', interrupted: 'Hand-over needs attention',
 };
-// Each gap's words.
 const RT_GAPS: Readonly<Record<ReadyGapRow['code'], string>> = {
   command_unavailable: 'Required command unavailable.',
   command_failed: 'Required command failed.',
@@ -503,18 +421,14 @@ const RT_GAPS: Readonly<Record<ReadyGapRow['code'], string>> = {
   checklist_unavailable: 'The saved checklist is unavailable.',
   package_unavailable: 'The saved delivery package is unavailable.',
 };
-// The command steps' names.
 const RT_STEPS: Readonly<Record<ReadyEvidenceRow['step'], string>> = { tests: 'Workspace tests', e2e: 'E2E specs' };
 
-// The criteria ticked on this page, per job and run ("<ws>/<ticket> <run>"): kept across redraws,
-// never sent or stored; a reload starts unticked.
+// Keep marks on this page per job and run across redraws. Reloading clears them.
 const rtMarks = new Map<string, Set<number>>();
 
-// Whether the card shows a delivered package: a finished hand-over with its package.
 const rtFinalized = (ready: ReadyToTestRow): boolean => (ready.status === 'ready' || ready.status === 'handed_over') && !ready.gaps.some((gap) => gap.code === 'package_unavailable');
 
-// One approved criterion: an unticked box (ticked only by the user, on this page) and the text as
-// approved, never read as Markdown.
+// Show the approved criterion verbatim without parsing it as Markdown.
 function rtCriterion(marks: Set<number>, text: string, index: number): HTMLElement {
   const item = el('li');
   const box = el('input');
@@ -535,9 +449,7 @@ function rtCriterion(marks: Set<number>, text: string, index: number): HTMLEleme
   return item;
 }
 
-// One evidence file: its step, then a link that opens it (only of a delivered package, and only
-// when it is readable now; run names the job it was drawn for), else its name as text; an Accept
-// over a proved failure marked.
+// Bind links to the delivered run so a restart cannot serve evidence from a replacement run.
 function rtEvidence(key: string, ready: ReadyToTestRow, ref: ReadyEvidenceRow): HTMLElement {
   const line = el('div', 'expected');
   line.dataset.evidence = ref.step;
@@ -557,9 +469,6 @@ function rtEvidence(key: string, ready: ReadyToTestRow, ref: ReadyEvidenceRow): 
   return line;
 }
 
-// The card of the job's hand-over (key: "<ws>/<ticket>"): its status, why it waits or needs
-// attention, "Snapshot delivered by the factory" with the tree for a delivered package, the
-// approved criteria as unticked boxes, each gap in words with its step, and the evidence files.
 function readyToTestCard(key: string, ready: ReadyToTestRow): HTMLElement {
   const card = el('div', 'card2');
   card.dataset.readyToTest = ready.status;
@@ -600,8 +509,6 @@ function readyToTestCard(key: string, ready: ReadyToTestRow): HTMLElement {
   return card;
 }
 
-// The Merge request screen's side panel starts with the job's ready-to-test card while its detail
-// has one (renderMrChecks); none otherwise.
 function readyToTestCards(job: { workspace: string; ticket: string }, ready: ReadyToTestRow | undefined): HTMLElement[] {
   return ready === undefined ? [] : [readyToTestCard(keyOf(job), ready)];
 }

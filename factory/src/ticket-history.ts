@@ -1,11 +1,5 @@
-// The history of a planned ticket: what the factory records of the Task file's writes,
-// <state>/tickets/<ws>/<ticket>/history.jsonl, append-only, one line {ts, kind, by, sha256} per
-// write (a Fix section adds its number) and per approval of the plan, and the timeline the planned ticket page shows: those
-// writes, the Task checks (<state>/checks/<ws>/<ticket>/*.json) and the jobs of the ticket
-// (<state>/jobs/<ws>/<ticket>/job.json and its archived <ticket>.<stamp>/job.json), read here
-// from the files the CheckStore and the JobStore write. Nothing else is shown: a write the factory
-// did not see is "Changed outside the factory", and a ticket older than the recording says so once.
-// deleteTicket keeps the history file on purpose, as the state directory keeps the jobs.
+// Ticket history is append-only JSONL at <state>/tickets/<ws>/<ticket>/history.jsonl.
+// The timeline also reads saved checks and jobs. Ticket deletion keeps the history.
 import { appendFile, mkdir, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from './errors.js';
@@ -13,46 +7,34 @@ import { TERMINAL_STATES, type JobState } from './jobs.js';
 import { WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 
-// created: New ticket on the dashboard (you); written: write_task of the Context owner;
-// edited: Save on the planned ticket page (you); fix_added: a "## Fix N" of the factory;
-// queued_by_itself: the run queue took the ticket after a ready check (auto_queue; the factory),
-// with the sha256 of the Task file's text, which it does not change; plan_approved: you approved
-// the plan, the saved Task file of that sha256 (sf plan approve, Approve plan on the page), which
-// it does not change either; revised: the factory revised the queued plan from its check's findings
-// (src/plan-revision.ts), with the sha256 of the text it saved. by file: a write the factory did not
-// make, seen by the watcher of the .software-factory folder (recordObserved): written while the
-// history has no written line, edited after it.
 export const RECORDED_KINDS = ['created', 'written', 'edited', 'fix_added', 'queued_by_itself', 'plan_approved', 'revised'] as const;
 export type RecordedKind = (typeof RECORDED_KINDS)[number];
 export const ACTORS = ['you', 'context_owner', 'factory', 'file'] as const;
 export type Actor = (typeof ACTORS)[number];
-// The kinds that record a write of the Task file: every kind but a queueing and an approval, which
-// leave the file as it is.
 const WRITE_KINDS: ReadonlySet<RecordedKind> = new Set<RecordedKind>(['created', 'written', 'edited', 'fix_added', 'revised']);
 
 export interface HistoryEvent {
   ts: string;
   kind: RecordedKind;
   by: Actor;
-  // The sha256 of the Task file's text the write left.
+  // Digest of the Task version this event refers to.
   sha256: string;
-  // fix_added: the N of "## Fix N".
+  // The N in "## Fix N".
   fix?: number;
-  // fix_added by a workflow continuation (src/execution/workflow-dispatch.ts's continuationScope): its key.
+  // The continuation key lets a replay find its Fix event.
   continuation?: string;
 }
 
 export type TimelineKind = RecordedKind | 'checked' | 'started' | 'changed_outside' | 'note';
 
-// One line of the page's History, newest first; ts null for the note on older tickets.
 export interface TimelineEntry {
+  // Null for the older-history note.
   ts: string | null;
   kind: TimelineKind;
   by: Actor | null;
   text: string;
 }
 
-// The current Task file, for "Changed outside the factory": its sha256 and its modification time.
 export interface CurrentTask {
   sha256: string;
   mtime: string;
@@ -60,23 +42,17 @@ export interface CurrentTask {
 
 export const HISTORY_FILE = 'history.jsonl';
 export const OLDER_NOTE = 'Older steps were not recorded; they are known only from checks and jobs.';
-// An archived job directory of the ticket: <ticket>.<YYYYMMDDTHHMMSSZ> (JobStore.archive).
+// JobStore.archive uses <ticket>.<YYYYMMDDTHHMMSSZ>.
 const ARCHIVED_JOB_STAMP = /^\d{8}T\d{6}Z$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 
-// "1 blocker", "2 blockers".
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
-// " · $0.48" of a cost, or nothing when it is not known.
 const money = (cost: unknown): string => (typeof cost === 'number' && Number.isFinite(cost) ? ` · $${cost.toFixed(2)}` : '');
 
-// A check output as a stored record holds it, unvalidated.
 interface RawFinding { severity?: unknown; kind?: unknown; where?: unknown; problem?: unknown }
 interface RawOutput { verdict?: unknown; findings?: Array<RawFinding | null> }
-// The findings of a raw output, none when it has no list.
 const findingsOf = (output: RawOutput | undefined): Array<RawFinding | null> => (Array.isArray(output?.findings) ? output.findings : []);
-// " · by Claude opus, effort high" of a raw record's primary check: codex for a record whose executor
-// is codex, else Claude (an older record has no executor); the model when it is a name; the effort,
-// "no effort set" when it is null, unknown when the record has none (an older record).
+// A missing executor means Claude. A null effort means unset, while missing means unknown.
 function primaryText(record: Record<string, unknown>): string {
   const name = record.executor === 'codex' ? 'Codex' : 'Claude';
   const model = typeof record.model === 'string' && record.model !== '' ? ` ${record.model}` : '';
@@ -84,17 +60,14 @@ function primaryText(record: Record<string, unknown>): string {
   return ` · by ${name}${model}, ${effort}`;
 }
 
-// " · 1100 tokens" of a raw record's Codex tokens (input and output), or nothing when they are not counts.
 function tokensText(tokens: unknown): string {
   const value = tokens as { input?: unknown; output?: unknown } | null | undefined;
   return typeof value?.input === 'number' && typeof value.output === 'number' ? ` · ${value.input + value.output} tokens` : '';
 }
 
-// The state the History names of a record's Codex part: failed when it did not check or holds no output.
 const codexState = (status: unknown, output: RawOutput | undefined): string =>
   (status !== 'checked' || output === undefined ? 'failed' : output.verdict === 'ready' ? 'ready' : 'not ready');
 
-// The History's label of a recorded write.
 function recordedText(event: HistoryEvent): string {
   switch (event.kind) {
     case 'created':
@@ -104,7 +77,7 @@ function recordedText(event: HistoryEvent): string {
     case 'edited':
       return event.by === 'file' ? 'Edited outside the factory' : 'Edited by you';
     case 'fix_added':
-      // by you: the Fix of your Must fix, which the factory wrote.
+      // 'you' records who requested Must fix. The factory writes the Fix in either case.
       return `${event.fix !== undefined ? `Fix ${event.fix}` : 'A Fix'} added by the factory${event.by === 'you' ? ' for your Must fix' : ''}`;
     case 'queued_by_itself':
       return 'Queued by itself after a ready check';
@@ -115,7 +88,6 @@ function recordedText(event: HistoryEvent): string {
   }
 }
 
-// Whether a parsed line is a recorded write: a known kind and actor, a time and a sha256.
 function isEvent(value: unknown): value is HistoryEvent {
   if (value === null || typeof value !== 'object') {
     return false;
@@ -126,21 +98,19 @@ function isEvent(value: unknown): value is HistoryEvent {
     && (event.fix === undefined || (Number.isInteger(event.fix) && (event.fix as number) > 0)) && (event.continuation === undefined || typeof event.continuation === 'string');
 }
 
-// A JSON object file (a check record, a job.json), or undefined when it is missing or not one.
 async function readJson(path: string): Promise<Record<string, unknown> | undefined> {
   try {
     const data: unknown = JSON.parse(await readFile(path, 'utf8'));
     return data !== null && typeof data === 'object' ? (data as Record<string, unknown>) : undefined;
-  } catch { // missing or not JSON: undefined
+  } catch { // Unreadable or invalid JSON is omitted from the timeline.
     return undefined;
   }
 }
 
-// The sorted entries of a directory; none when it is missing.
 async function sortedEntries(dir: string): Promise<string[]> {
   try {
     return (await readdir(dir)).sort();
-  } catch { // a missing directory: no entries
+  } catch { // An unreadable directory contributes no entries.
     return [];
   }
 }
@@ -154,7 +124,6 @@ export class TicketHistory {
     this.#now = now;
   }
 
-  // <state>/tickets/<ws>/<ticket>/history.jsonl, both names checked.
   path(workspace: string, ticket: string): string {
     if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
       throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
@@ -165,12 +134,12 @@ export class TicketHistory {
     return join(this.#stateDir, 'tickets', workspace, ticket, HISTORY_FILE);
   }
 
-  // One line, one appendFile call: lines of concurrent appends never interleave.
   async append(workspace: string, ticket: string, event: Omit<HistoryEvent, 'ts'>): Promise<void> {
     await this.appendLine(workspace, ticket, event);
   }
 
-  // append, answering the line written (its time: an approval's approved_at), dated at (now by default).
+  // Append one JSONL entry per call. The approval receipt uses the appended timestamp.
+  // Use one appendFile call per entry to avoid interleaving fragments from concurrent writers.
   async appendLine(workspace: string, ticket: string, event: Omit<HistoryEvent, 'ts'>, at: Date = this.#now()): Promise<HistoryEvent> {
     const path = this.path(workspace, ticket);
     const line: HistoryEvent = {
@@ -181,12 +150,8 @@ export class TicketHistory {
     return line;
   }
 
-  // A version of the Task file the watcher read (src/task-check-auto.ts), of this sha256, at its
-  // time (the mtime of the version read): appended with by file, dated at, unless a recorded write
-  // left that sha256 already (any write kind, the factory's own included); written while the history
-  // has no written line, edited after it. Answers the line appended, or undefined when there was
-  // one. The caller holds the ticket's Task write lock (withTaskWriteLock of src/task-file.ts), so no
-  // write of the factory comes between the read and the append.
+  // Pass the observed digest and mtime. Hold the Task write lock so a save and its history append
+  // cannot race this check. Return undefined if any recorded write already has that digest.
   async recordObserved(workspace: string, ticket: string, sha256: string, at: Date): Promise<HistoryEvent | undefined> {
     const events = await this.read(workspace, ticket);
     if (events.some((event) => WRITE_KINDS.has(event.kind) && event.sha256 === sha256)) {
@@ -196,13 +161,12 @@ export class TicketHistory {
     return this.appendLine(workspace, ticket, { kind, by: 'file', sha256 }, at);
   }
 
-  // The time of the first recorded approval of the plan of this sha256; undefined when there is none.
+  // Return the first receipt for this digest so repeat approvals keep their original time.
   async approvedAt(workspace: string, ticket: string, sha256: string): Promise<string | undefined> {
     return (await this.read(workspace, ticket)).find((event) => event.kind === 'plan_approved' && event.sha256 === sha256)?.ts;
   }
 
-  // The recorded events in the order they were written; a line that is not one is skipped, a
-  // missing file is none.
+  // A missing history file gives an empty list. Other file read errors propagate.
   async read(workspace: string, ticket: string): Promise<HistoryEvent[]> {
     let text: string;
     try {
@@ -220,19 +184,14 @@ export class TicketHistory {
         if (isEvent(value)) {
           events.push(value);
         }
-      } catch { // not a line of the history (a cut last line): skipped
+      } catch { // Skip invalid JSON, including a partial last line.
       }
     }
     return events;
   }
 
-  // Every stored Task check of the ticket (one per checked version), as "checked" entries: the
-  // combined verdict of the primary check and its Codex part (not ready when either is), the counts
-  // of both (a Codex finding with the kind, where and problem of a primary finding counted once, as
-  // recordCounts counts them), who made the primary check (primaryText), and, when the record has a
-  // supplemental Codex part, " · Codex <state>" (ready, not ready, or failed when it holds no output)
-  // before the money (a Claude primary's USD, a Codex primary's tokens). Read from the raw JSON, so any
-  // record shape reads: a record without an executor is Claude's, one without an effort of unknown effort.
+  // Read raw JSON for older records. Only a 'not_ready' Codex verdict overrides a primary pass.
+  // Deduplicate Codex findings against primary findings, as in recordCounts.
   async #checks(workspace: string, ticket: string): Promise<TimelineEntry[]> {
     const dir = join(this.#stateDir, 'checks', workspace, ticket);
     const entries: TimelineEntry[] = [];
@@ -262,8 +221,7 @@ export class TicketHistory {
     return entries;
   }
 
-  // Every job of the ticket, the current one and the archived ones, as "started" entries; a
-  // directory whose job.json names another ticket (ticket names may contain a dot) is not one.
+  // Check the ticket inside job.json because a ticket name can contain a dot.
   async #jobs(workspace: string, ticket: string): Promise<TimelineEntry[]> {
     const dir = join(this.#stateDir, 'jobs', workspace);
     const entries: TimelineEntry[] = [];
@@ -281,9 +239,7 @@ export class TicketHistory {
     return entries;
   }
 
-  // The page's History, newest first: the recorded writes and approvals, the checks and the jobs;
-  // "Changed outside the factory" when the current file is not the version the last recorded write
-  // left (an approval writes nothing, so it is never that write); the note on older tickets last, once.
+  // Use the last write or queue event to detect outside edits. An approval can mask them.
   async timeline(workspace: string, ticket: string, current?: CurrentTask): Promise<TimelineEntry[]> {
     const recorded = await this.read(workspace, ticket);
     const writes = recorded.filter((event) => event.kind !== 'plan_approved');
@@ -295,10 +251,7 @@ export class TicketHistory {
     }
     const time = (entry: TimelineEntry): number => Date.parse(entry.ts ?? '') || 0;
     entries.sort((a, b) => time(b) - time(a));
-    // Older than the recording, conservatively: nothing recorded, a first recorded write that is not
-    // the ticket's creation by New ticket (a write_task, a Save or a Fix of a Task file made before
-    // the recording; a ticket write_task creates afresh is marked too, as the line cannot tell
-    // them apart), or a check or job before the first recorded write; an approval is no write.
+    // A first event of kind 'written' can also mean the Task predates recording, so show the note.
     const first = writes[0];
     const older = first === undefined || first.kind !== 'created' || checksAndJobs.some((entry) => time(entry) < Date.parse(first.ts));
     if (older) {

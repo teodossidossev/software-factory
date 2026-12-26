@@ -1,27 +1,15 @@
-// job-rounds.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after
-// job-screens.js and before job-page.js, built from web/job-rounds.ts into dist/web/: the job page
-// round by round. The Stream groups the server's entries by the round of work they belong to, each
-// folded to one summary row and opened on a click (the current one open); the header's progress
-// strip shows the job's seven steps; beside its reviewers, the Merge request screen's words on which
-// reviews passed the change. A classic script, loaded in order with defer, sharing the page's globals
-// with the others. This file has no import or export on purpose: the compiler keeps it a script, so
-// its top-level names stay the page's globals.
+// job-rounds.js, stream rounds and the job's progress strip.
 'use strict';
 
-// ---------- The Stream as rounds ----------
+// Stream rounds
 
-// Show everything (off by default, kept in localStorage): every entry of the server, the tool calls
-// with their input and output, the turns' results, the raw prompts, the state changes, the
-// housekeeping notes (isHousekeeping) and the test and e2e runs' last lines. Off, a round shows what
-// the user reads. Read once, then kept in the page too, so the switch works where the browser refuses
-// the storage.
+// Cache the switch in memory so it works when localStorage is blocked.
 const SHOW_EVERYTHING_KEY = 'sf-stream-show-everything';
 let everything: boolean | null = null;
 const everythingShown = (): boolean => (everything ??= store.get(SHOW_EVERYTHING_KEY) === 'on');
 
-// A group of the Stream: a numbered round of work (n), or MR preparation (n null: the MR text's
-// prompt and the conflict turns, until the implementation resumes); it, the iteration the round
-// published (its changes entry), whose Report gives the summary.
+// The display number `n` is null for MR preparation. `it` selects the published iteration's
+// Report and is null until a changes entry records the publication.
 interface Round {
   id: string;
   n: number | null;
@@ -29,9 +17,8 @@ interface Round {
   entries: ShownEntry[];
 }
 
-// A prompt the Implementer works on in a new round: the implement prompt, the first Fix section of
-// its number, and a message of the user (t user). A Fix section sent again (the same fix_n), a
-// message before the round's publication and a continue prompt stay in their round.
+// A user message, implementation prompt or new Fix opens a round when there is no round yet,
+// the current round has published, or MR preparation is open. A repeated Fix cannot open a round.
 function groupRounds(list: readonly ShownEntry[]): Round[] {
   const rounds: Round[] = [];
   const prefix: ShownEntry[] = [];
@@ -66,8 +53,8 @@ function groupRounds(list: readonly ShownEntry[]): Round[] {
       prefix.push(entry);
       continue;
     }
-    // A verdict, a simplification pass, a last review or a workspace's own step of an earlier round (a
-    // message opened the next one before the reviews ended) joins the round it read.
+    // A user message can start the next round before reviews and other checks finish.
+    // Keep their results with the round that published the iteration they checked.
     const target = entry.t === 'verdict' || entry.t === 'simplify' || entry.t === 'last_review' || entry.t === 'own_step' ? rounds.find((round) => round.it === entry.it) : undefined;
     (target ?? current).entries.push(entry);
     if (entry.t === 'changes' && target === undefined) {
@@ -82,33 +69,25 @@ function groupRounds(list: readonly ShownEntry[]): Round[] {
   return rounds;
 }
 
-// A finding the round's row counts and the round shows: a blocker or a major one (an item without a
-// severity reads as major, as severityTag does).
+// Match severityTag's default of major for findings without a severity.
 const isSerious = (item: { severity?: unknown }): boolean => item.severity === undefined || item.severity === null || item.severity === 'blocker' || item.severity === 'major';
 const verdictItems = (entry: Extract<ShownEntry, { t: 'verdict' }>): StreamItem[] => (Array.isArray(entry.items) ? entry.items : []);
-// A note of the gate level (watch.ts describes it "Codex gate: <level>, runs|skipped (<reasons>)").
+// Match the note formats in src/watch.ts so housekeeping stays out of the default Stream.
 const isGateLevelNote = (entry: ShownEntry): boolean => entry.t === 'note' && /^Codex gate: [a-z]+, (?:runs|skipped) /.test(String(entry.text ?? ''));
-// The factory's housekeeping, which a round leaves out: the gate level, and the sandbox's placeholders
-// it removed (watch.ts: "placeholders removed: <paths>").
 const isHousekeeping = (entry: ShownEntry): boolean => isGateLevelNote(entry) || (entry.t === 'note' && /^placeholders removed: /.test(String(entry.text ?? '')));
 
-// A line of Markdown as words only: without a heading's or a list item's mark, its ** and its
-// backticks. An underscore stays (names of files and settings hold it), and so does what a code span
-// holds (the ** of a glob).
+// Keep underscores in file and setting names and preserve glob stars inside code spans.
 const LIST_MARK = /^(\s*)(?:[-*+]|\d+\.)\s/;
 const HEADING = /^#{1,6}(?:\s|$)/;
 const plainText = (line: string): string => line.trim().replace(LIST_MARK, '').trim().replace(HEADING, '')
   .split(/(`[^`]+`)/).map((part) => (/^`[^`]+`$/.test(part) ? part.slice(1, -1) : part.replace(/\*\*|`/g, ''))).join('').trim();
 
-// A text of a Report's Done section: a list item (sub: its marker was indented), or lead, the lines
-// before the first item (the whole paragraph when it has no item).
 interface DoneItem {
   kind: 'lead' | 'item' | 'sub';
   text: string;
 }
 
-// The first paragraph of a Report's ## Done section as its items; a line without a list marker goes
-// on the one before it. Empty without one.
+// Read the first paragraph of ## Done. Unmarked lines form the lead or continue a list item.
 function doneItems(text: string | undefined): DoneItem[] {
   const lines = (text ?? '').split('\n');
   const at = lines.findIndex((line) => /^##\s+Done\b/.test(line));
@@ -133,16 +112,13 @@ function doneItems(text: string | undefined): DoneItem[] {
   return items.filter((item) => item.text !== '');
 }
 
-// How many items of the Done section stand under a round's end; the rest is in the Report.
 const DONE_SHOWN = 6;
-// The Done section under a round's end: the lead, then the items one under the other.
 function doneNode(done: readonly DoneItem[]): HTMLElement {
   const block = el('div', 'summary rdone prose');
   const add = (line: HTMLElement, text: string): void => {
     line.append(...prose(text));
     block.append(line);
   };
-  // A lead is only ever the first.
   const lead = done[0]?.kind === 'lead' ? done[0] : undefined;
   if (lead !== undefined) {
     add(el('div'), lead.text);
@@ -157,24 +133,18 @@ function doneNode(done: readonly DoneItem[]): HTMLElement {
   return block;
 }
 
-// The Done section in one line: its first text's first sentence, plain; a text that ends with a
-// colon goes on with the next one's.
 function doneLine(done: readonly DoneItem[]): string {
   const [first = '', next = ''] = done.map((item) => plainText(item.text));
   const line = first.endsWith(':') ? `${first} ${next}`.trim() : first;
   return line.split(/(?<=[.!?])\s+/)[0] ?? line;
 }
 
-// A message in one line: its first line that is neither empty nor a heading; its first heading when
-// it has headings only.
 function messageLine(text: unknown): string {
   const lines = String(text ?? '').split('\n').map((line) => line.trim()).filter((line) => plainText(line) !== '');
   return plainText(lines.find((line) => !HEADING.test(line)) ?? lines[0] ?? '');
 }
 
-// The round's row text: the first sentence of its Report's Done section once read, else a line of its
-// latest message (the Implementer's, the MR writer's), else what its first prompt says (nothing
-// for the MR preparation's own prompt, which is written for the Implementer).
+// Prefer the Report's Done section over the latest Implementer or MR writer message.
 function roundSummary(round: Round): string {
   const done = round.it === null ? [] : doneItems(state.cache.get(`${round.it}/report`));
   if (done.length > 0) {
@@ -188,8 +158,6 @@ function roundSummary(round: Round): string {
   return prompt?.t === 'prompt' && prompt.kind !== 'mr' ? firstLine(prompt.first) : '';
 }
 
-// The round's chips: each reviewer's latest verdict in it (✓, or how many findings to fix), stopped
-// when a stop came in it (waiting for you while it is the live one), working while it runs.
 function roundChips(round: Round, current: boolean): HTMLElement[] {
   const chips: HTMLElement[] = [];
   for (const [who, name] of [['claude', 'Claude'], ['codex', 'Codex']] as const) {
@@ -211,7 +179,6 @@ function roundChips(round: Round, current: boolean): HTMLElement[] {
   return chips;
 }
 
-// The round's time: from its first entry to its last, and how long; since its first while it runs.
 function roundTime(round: Round, current: boolean): string {
   const times = round.entries.map((entry) => entry.ts).filter((ts): ts is string => typeof ts === 'string' && !Number.isNaN(Date.parse(ts)));
   const [start, end] = [times[0], times.at(-1)];
@@ -222,8 +189,7 @@ function roundTime(round: Round, current: boolean): string {
   return current && job !== null && RUNNING.includes(job.state) ? `since ${clock(start)}` : `${clock(start)}–${clock(end)} · ${dur(Date.parse(end) - Date.parse(start))}`;
 }
 
-// What a round shows of an entry while Show everything is off: null to leave it out, 'same' for the
-// entry as the full Stream draws it, or its own body.
+// With Show everything off, null hides the entry and 'same' keeps its full Stream rendering.
 function readBody(entry: ShownEntry): Array<Node | string> | 'same' | null {
   switch (entry.t) {
     case 'prompt':
@@ -236,8 +202,6 @@ function readBody(entry: ShownEntry): Array<Node | string> | 'same' | null {
     case 'text':
       return entry.who === 'implementer' || entry.who === 'mr' ? 'same' : null;
     case 'state':
-      // The stop, its resolution, and a change the factory explains in its own line (a park on a
-      // usage limit and the resume from it); every other change with Show everything.
       return entry.to === 'needs_human' || (typeof entry.text === 'string' && entry.text !== '') ? 'same'
         : entry.from === 'needs_human' ? [el('b', '', `After the stop: ${STATE_TEXT(entry)}`)] : null;
     case 'verdict':
@@ -257,8 +221,6 @@ function readBody(entry: ShownEntry): Array<Node | string> | 'same' | null {
   }
 }
 
-// A verdict as a round shows it: who, the round, the pill and the count, the summary's first line,
-// the blocker and major findings (path, problem, expected) and the nits behind Show the notes.
 function readVerdict(entry: Extract<ShownEntry, { t: 'verdict' }>): HTMLElement {
   const items = verdictItems(entry);
   const effective = entry.effective ?? entry.verdict;
@@ -292,8 +254,6 @@ function readVerdict(entry: Extract<ShownEntry, { t: 'verdict' }>): HTMLElement 
   return block;
 }
 
-// The entries of an open round as li.e (who hidden while the same author goes on); a round with
-// nothing to read says so.
 function roundEntries(round: Round, everything: boolean): HTMLElement[] {
   const nodes: HTMLElement[] = [];
   let prev: string | null = null;
@@ -314,8 +274,7 @@ function roundEntries(round: Round, everything: boolean): HTMLElement[] {
   return nodes.length > 0 ? nodes : [el('li', 'rempty muted', 'Nothing to read in this round yet. Show everything lists each step.')];
 }
 
-// Whether a round is open: the current one (the last) unless closed, the others once opened
-// (ui.open holds round/<id> for each round turned from its default).
+// ui.open records departures from the default, which opens only the last round.
 const roundOpen = (round: Round, current: boolean): boolean => ui.open.has(`round/${round.id}`) !== current;
 
 function roundNode(round: Round, current: boolean, everything: boolean): HTMLElement {
@@ -337,8 +296,6 @@ function roundNode(round: Round, current: boolean, everything: boolean): HTMLEle
   return item;
 }
 
-// The line above the rounds: how many rounds, stops and messages to the job ("loaded" until the
-// last page of the Stream came), Open all rounds and the Show everything switch.
 function roundsBar(rounds: readonly Round[]): HTMLElement[] {
   const all = shownEntries();
   const numbered = rounds.filter((round) => round.n !== null).length;
@@ -357,9 +314,7 @@ function roundsBar(rounds: readonly Round[]): HTMLElement[] {
   return [counts, tools];
 }
 
-// The Report of each published round, read once for its row's summary into the page's cache of the
-// shown job (state.cache); the Stream is drawn again as each arrives. What was asked is kept with that
-// cache: selecting a job makes a new one (main.js select), so a job shown again reads its Reports again.
+// Remember in-flight Report reads for this job selection so a redraw won't request them again.
 let reportsAsked: { cache: Map<string, string>; its: Set<number> } = { cache: state.cache, its: new Set() };
 function askReports(rounds: readonly Round[]): void {
   const key = state.key;
@@ -382,14 +337,10 @@ function askReports(rounds: readonly Round[]): void {
   }
 }
 
-// The controls of the Stream the focus may be on, and what holds them: an entry (by its key), a
-// round (its row, by its id) or the line above the rounds.
 const STREAM_CONTROLS = 'button, input, textarea, select, a[href]';
 const STREAM_HOLDERS = 'li.e[data-k], li.round[data-id], #rounds-bar';
 
-// Runs work (a redraw of the Stream) with the focus kept: on the control at the same place among the
-// controls of the same entry, round or line (a settle button, a file link, a toggle, a note's box; a
-// link to another page at its address), and a box's text selection too. A focus anywhere else is left alone.
+// Restore focus to the same entry, round or toolbar control, with its text selection.
 function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   const active = document.activeElement;
   const holder = active !== null && active !== undefined && isElement(active) && wrap.contains(active) ? active.closest<HTMLElement>(STREAM_HOLDERS) : null;
@@ -407,7 +358,7 @@ function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   const again = holder.id === 'rounds-bar' ? $('rounds-bar')
     : [...wrap.querySelectorAll<HTMLElement>(k !== undefined ? 'li.e[data-k]' : 'li.round[data-id]')].find((node) => (k !== undefined ? node.dataset.k === k : node.dataset.id === id)) ?? null;
   const controls = [...(again?.querySelectorAll<HTMLElement>(STREAM_CONTROLS) ?? [])];
-  // A link by its address first: a test run's gets its output's button before it.
+  // Match a link by href first because a test result can insert a button before it.
   const control = (href === null ? undefined : controls.find((node) => node.getAttribute('href') === href)) ?? controls[place];
   if (control === undefined || control === document.activeElement) {
     return;
@@ -419,8 +370,7 @@ function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   }
 }
 
-// The whole Stream of the open job, as rounds: the scroll kept (at the bottom when it was there),
-// the focus kept on the control it was on (keepStreamFocus), the live stop's signature taken.
+// Stay at the bottom if the user was there, otherwise keep the scroll position.
 function renderRounds(): void {
   const wrap = byId('streamwrap');
   const bottom = wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 8;
@@ -437,7 +387,6 @@ function renderRounds(): void {
   askReports(rounds);
 }
 
-// A round's row (data-round), Open all or Close all (data-rounds) and the Show everything switch.
 function roundsAct(data: DOMStringMap): void {
   const rounds = groupRounds(shownEntries());
   if (data.round !== undefined) {
@@ -448,7 +397,6 @@ function roundsAct(data: DOMStringMap): void {
   } else if (data.rounds !== undefined) {
     rounds.forEach((round, index) => {
       const current = index === rounds.length - 1;
-      // Open: every round turned from closed (the current one at its default); Close: the reverse.
       if ((data.rounds === 'open') !== current) {
         ui.open.add(`round/${round.id}`);
       } else {
@@ -462,17 +410,17 @@ function roundsAct(data: DOMStringMap): void {
   renderRounds();
 }
 
-// ---------- The progress strip: the job's seven steps ----------
+// Progress strip
 
 type StripState = 'done' | 'current' | 'waiting' | 'stopped';
-// wrap: a long note shown whole on several lines (the e2e run's Cypress progress).
+// Cypress progress can wrap so the full note stays visible.
 interface StripStep {
   name: string;
   state: StripState;
   note: string;
   wrap?: true;
 }
-// The stops each step shows as stopped (canonical stop codes, src/stops.ts).
+// These groups use canonical stop codes from src/stops.ts.
 const TURN_STOPS: readonly string[] = ['max_turns', 'session_failed', 'usage_limit', 'serve_restarted', 'sandbox_unavailable', 'tool_stalled', 'implementer_question', 'publish_failed', 'unreviewed_change'];
 const CLAUDE_STOPS: readonly string[] = ['review_failed'];
 const CODEX_STOPS: readonly string[] = ['gate_failed', 'gate_rounds', 'gate_budget'];
@@ -480,14 +428,12 @@ const LEDGER_STOPS: readonly string[] = ['escalated', 'review_disputed', 'review
 const MR_STOPS: readonly string[] = ['mr_failed', 'mr_serve_restarted', 'guard_hit', 'mr_text_missing', 'mr_empty', 'mr_conflict', 'builds_on_not_ready', 'fetch_failed', 'worktree_remove_failed', 'simplify_offered'];
 const PUSH_STOPS: readonly string[] = ['mr_push_failed', 'mr_push_protected'];
 const OFF: Omit<StripStep, 'name'> = { state: 'done', note: 'Off' };
-// A step whose facts could not be read (the server logged why): it waits.
 const UNKNOWN: Omit<StripStep, 'name'> = { state: 'waiting', note: 'not known' };
 
-// The ISO time as a result attempt's id starts (20261214T101500123Z), for comparing the two.
+// Strip punctuation to compare an ISO UTC time with the timestamp prefix of an attempt ID.
 const attemptTime = (iso: string): string => iso.replace(/[-:.]/g, '');
 
-// Plan: done, as the job has started; the latest Task check before the start, "not checked" without
-// one, "not known" before the detail came.
+// Only Task checks started before the job count toward its Plan step.
 function planStep(job: JobRow, detail: JobDetail | null): StripStep {
   const start = attemptTime(String(job.created_at ?? ''));
   const check = (detail?.review_results ?? []).filter((result) => result.step === 'task_check' && result.attempt < start).at(-1);
@@ -496,8 +442,6 @@ function planStep(job: JobRow, detail: JobDetail | null): StripStep {
   return { name: 'Plan', state: 'done', note };
 }
 
-// Implement: current while the Implementer works, stopped at a stop of its turn (or a pause of it),
-// done once the round is published.
 function implementStep(job: JobRow): StripStep {
   const round = `round ${shownIteration(job)}`;
   const stopped = (job.state === 'needs_human' && TURN_STOPS.includes(job.stop_code ?? ''))
@@ -508,36 +452,28 @@ function implementStep(job: JobRow): StripStep {
   return stopped ? { name: 'Implement', state: 'stopped', note: `${round}: stopped` } : job.iteration > 0 ? { name: 'Implement', state: 'done', note: `round ${job.iteration}` } : { name: 'Implement', state: 'waiting', note: 'not yet' };
 }
 
-// The two reviewers by their record's field of an iteration: the step's handler and name, and the
-// reviewer as a sentence starts with it.
 type Reviewer = 'review' | 'gate';
 const REVIEWERS: Readonly<Record<Reviewer, { handler: 'claude_review' | 'codex_gate'; name: string; subject: string }>> = {
   review: { handler: 'claude_review', name: "Claude's review", subject: "Claude's review" },
   gate: { handler: 'codex_gate', name: 'Codex check', subject: 'The Codex check' },
 };
-// Whether a reviewer's step runs on the job, by the facts: false is off; null (the workflow's snapshot or
-// checkpoint, the gate level could not be read) is not known, and no earlier verdict, phase or the job's
-// classic claude_review stands in for it. Only a detail without facts falls back on claude_review.
+// Null means unknown. Without step facts, assume the gate runs and use the job's Claude setting.
 const reviewerRuns = (job: JobRow, detail: JobDetail | null, kind: Reviewer): boolean | null =>
   (detail?.steps_facts !== undefined ? detail.steps_facts.enabled[REVIEWERS[kind].handler] : kind === 'gate' || claudeOn(job));
 
-// Which reviewers review the job's iteration, for its sentence (board.ts sentence): reviewerRuns, and no
-// gate at level none; null is not known. The facts count only when the detail is of the same job and
-// iteration: one read before says nothing of this iteration.
 interface ReviewersNow {
   review: boolean | null;
   gate: boolean | null;
 }
+// Review facts apply only to the same job and iteration as the row.
 function reviewersNow(job: JobRow, detail: JobDetail | null): ReviewersNow {
   const own = detail !== null && keyOf(detail.job) === keyOf(job) && detail.job.iteration === job.iteration ? detail : null;
   const gate = reviewerRuns(job, own, 'gate');
   return { review: reviewerRuns(job, own, 'review'), gate: gate === true && own?.steps_facts?.gate_level === 'none' ? false : gate };
 }
 
-// The states after a job's reviews: a reviewer without a record of the round reviews it no more.
 const PAST_REVIEWS: readonly string[] = ['preparing_mr', 'ready_for_human_review', 'handed_over', 'pushed'];
-// Whether the job went past its reviews without this reviewer's record of its round (job.iteration): the
-// round is in the detail, and the detail was read past the reviews too (one read before may lack the record).
+// A detail read before reviews finished may be missing a verdict that will arrive.
 function passedOver(job: JobRow, detail: JobDetail | null, kind: Reviewer): boolean {
   if (detail === null || !PAST_REVIEWS.includes(job.state) || !PAST_REVIEWS.includes(detail.job.state)) {
     return false;
@@ -546,9 +482,6 @@ function passedOver(job: JobRow, detail: JobDetail | null, kind: Reviewer): bool
   return round !== null && (round[kind] ?? null) === null;
 }
 
-// A reviewer's step: off; skipped by the gate level, or passed over (passedOver); current while it
-// reviews; stopped at its live stop; done for a clean verdict of the round on display
-// (shownIteration); else waiting, with its latest verdict (round, clean, how many to fix, or failed).
 function reviewerStep(job: JobRow, detail: JobDetail | null, kind: Reviewer): StripStep {
   const { name, handler } = REVIEWERS[kind];
   const facts = detail?.steps_facts;
@@ -568,7 +501,7 @@ function reviewerStep(job: JobRow, detail: JobDetail | null, kind: Reviewer): St
   const items = record !== null && 'items' in record && Array.isArray(record.items) ? record.items : [];
   const note = latest === undefined || verdict === null ? 'not yet'
     : `round ${latest.number}: ${verdict === 'clean' ? 'clean' : verdict === 'failed' ? 'failed' : `${items.filter(isSerious).length || items.length} to fix`}`;
-  // The facts' running handlers; without them (an older detail) the phase of the job's progress.
+  // Use the progress phase only when the detail lacks step facts.
   const phase = job.progress?.phase;
   const active = facts !== undefined ? facts.active.includes(handler) : job.state === 'awaiting_review' && phase === (kind === 'review' ? 'claude' : 'codex');
   if (active) {
@@ -583,20 +516,18 @@ function reviewerStep(job: JobRow, detail: JobDetail | null, kind: Reviewer): St
   if (own.includes(code) || ledger) {
     return { name, state: 'stopped', note };
   }
-  // Done only for a clean verdict of the round on display: while the Implementer is on a newer one
-  // (working, paused or stopped in its turn: shownIteration ahead), the last verdict waits for it.
+  // A clean verdict from an earlier round leaves the new round waiting for review.
   return { name, state: verdict === 'clean' && latest?.number === shownIteration(job) ? 'done' : 'waiting', note };
 }
 
 const REVIEWER_KINDS: readonly Reviewer[] = ['review', 'gate'];
-// A reviewer's verdict of a round; null without one: no record, or a review that failed.
+// Null covers missing and failed reviews.
 function verdictIn(round: IterationRow | undefined, kind: Reviewer): 'clean' | 'fix' | null {
   const verdict = verdictOf(round?.[kind]);
   return verdict === 'clean' || verdict === 'fix' ? verdict : null;
 }
 
-// Why a reviewer has no verdict of a round, as far as the page knows: the first reason that applies.
-// The gate level is of the job's last round (job.iteration) alone.
+// The recorded gate level applies only to the job's latest published iteration.
 function noVerdictReason(detail: JobDetail, round: IterationRow, kind: Reviewer): string {
   const { subject } = REVIEWERS[kind];
   if (reviewerRuns(detail.job, detail, kind) === false) {
@@ -617,12 +548,9 @@ function noVerdictReason(detail: JobDetail, round: IterationRow, kind: Reviewer)
   return `${subject} did not run.`;
 }
 
-// The paragraph of "Before you push" (job-delivery.js) when the card has nothing to list: which
-// reviews passed the job's last round that is no quick fix, by that round's verdicts, with when the
-// tests passed (null: no time known); why the other one has no verdict there and when it was last clean;
-// and a quick fix after the round. Calm only when a review passed the round and none asked for a fix.
-// The round is counted back from job.iteration, over the quick fixes of the history alone: the detail
-// leaves out a round whose record is missing, and no earlier round's verdicts stand in for that one's.
+// Skip only iterations marked as quick fixes. If the review record is missing for the
+// resulting iteration, older verdicts cannot stand in for it.
+// A request for fixes takes precedence over a clean verdict from the other reviewer.
 function reviewsParagraph(detail: JobDetail, testsPassedAt: string | null): HTMLElement {
   const quick = (detail.history ?? []).filter((entry) => entry.event === 'quick_fix').map((entry) => entry.iteration);
   let number = detail.job.iteration;
@@ -652,10 +580,8 @@ function reviewsParagraph(detail: JobDetail, testsPassedAt: string | null): HTML
   return el('p', 'calm', sentences.join(' '));
 }
 
-// Tests: never off (the tests are required: docs/adr/0006's quality floor; the e2e specs when the
-// workspace has an e2e command); waiting while whether they run is not known; current while one runs
-// (the running e2e run's Cypress progress, whole, as its note when it has one); stopped at a test or e2e stop; done once every required check of the round on display has credit (a
-// pass, or your Accept over a proved failure). Missing required tests earn none.
+// ADR 0006, Quality floor. Tests are required, plus e2e when configured.
+// Credit comes from a proved pass or your Accept over a proved failure.
 function testsStep(job: JobRow, detail: JobDetail | null): StripStep {
   const facts = detail?.steps_facts;
   const name = 'Tests';
@@ -668,7 +594,6 @@ function testsStep(job: JobRow, detail: JobDetail | null): StripStep {
   }
   const label = (kind: 'tests' | 'e2e'): string => (kind === 'tests' ? 'tests' : 'e2e');
   if (kinds.some((kind) => facts.checks[kind] === 'running' || facts.active.includes(kind))) {
-    // The e2e run's Cypress progress, whole, while it shows one.
     const cypress = facts.cypress_progress;
     if (typeof cypress === 'string' && cypress !== '' && (facts.checks.e2e === 'running' || facts.active.includes('e2e'))) {
       return { name, state: 'current', note: cypress, wrap: true };
@@ -678,8 +603,7 @@ function testsStep(job: JobRow, detail: JobDetail | null): StripStep {
   if (job.state === 'needs_human' && job.stop_group === 'tests') {
     return { name, state: 'stopped', note: job.stop_code?.endsWith('_unavailable') === true ? 'could not run' : 'failed' };
   }
-  // A round under way (the Implementer works on the next one: shownIteration ahead of the published
-  // job.iteration): the checks read are the published round's, so none is credit for this one.
+  // The published round's checks cannot give credit to the next round.
   if (shownIteration(job) !== job.iteration) {
     return { name, state: 'waiting', note: 'after the reviews' };
   }
@@ -692,8 +616,6 @@ function testsStep(job: JobRow, detail: JobDetail | null): StripStep {
   return { name, state: 'waiting', note: failed !== undefined ? `${label(failed)} ${facts.checks[failed] === 'failed' ? 'failed' : 'could not run'}` : 'after the reviews' };
 }
 
-// MR text: current from its prompt in MR preparation, stopped at an MR error (the checks' aside),
-// done with its text once the job is ready, handed over or pushed.
 function mrTextStep(job: JobRow, detail: JobDetail | null): StripStep {
   const name = 'MR text';
   const facts = detail?.steps_facts;
@@ -712,9 +634,7 @@ function mrTextStep(job: JobRow, detail: JobDetail | null): StripStep {
   return detail?.mr === true && ['ready_for_human_review', 'handed_over', 'pushed'].includes(job.state) ? { name, state: 'done', note: 'written' } : { name, state: 'waiting', note: 'after the tests' };
 }
 
-// The last step: Landing in a workspace whose ready jobs the factory lands (its outcome, held or
-// refused kept after the queue let go), else Merge request (current once the job is ready, handed
-// over or pushed without one; stopped at a failed push; done with an open or merged one).
+// An automatic landing can remain held or refused after the queue releases the job.
 function lastStep(job: JobRow, detail: JobDetail | null): StripStep {
   const workspace = (state.workspaces ?? []).find((row) => row.name === job.workspace);
   if (workspace?.auto_land === true) {
@@ -736,12 +656,10 @@ function lastStep(job: JobRow, detail: JobDetail | null): StripStep {
   return ['ready_for_human_review', 'handed_over', 'pushed'].includes(job.state) ? { name, state: 'current', note: job.state === 'pushed' ? 'pushed, no MR yet' : 'yours to open' } : { name, state: 'waiting', note: 'not yet' };
 }
 
-// The seven steps of the job as the strip shows them.
 function stripSteps(job: JobRow, detail: JobDetail | null): StripStep[] {
   return [planStep(job, detail), implementStep(job), reviewerStep(job, detail, 'review'), reviewerStep(job, detail, 'gate'), testsStep(job, detail), mrTextStep(job, detail), lastStep(job, detail)];
 }
 
-// The strip: one cell per step, its name and its note, marked by its state.
 function progressStrip(job: JobRow, detail: JobDetail | null): HTMLElement {
   const strip = el('ol', 'strip');
   strip.setAttribute('aria-label', 'Progress');

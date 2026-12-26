@@ -1,17 +1,8 @@
-// The issue read: one Jira issue, by its key, read through Claude Code's Atlassian MCP server
-// (`atlassian`, signed in by the user in Claude Code; the factory holds no Jira token) in one
-// short structured session with no built-in tool, no setting sources and that server alone. The
-// session may call only getJiraIssue, listJiraIssueComments and executeRead for getJiraIssue, each
-// for the typed key on the workspace's site (its cloudId; dontAsk denies every other call), and
-// every call first goes through the
-// factory's PreToolUse callback, which runs the user's own allowlist hook (the workspace's
-// issue_import.hook) and refuses the call on any refusal, failure, rewrite or unclear answer of it.
-// The factory, not the model, writes the ticket's request text from the session's output: the
-// issue's texts redacted, marked as other people's words, and cut to the request's bound. Nothing
-// is stored: the caller gets the title and the request text. The read asks for every field with
-// their names, and the factory takes the issue's estimate from the results of the approved reads
-// alone (readResults, issueEstimate), never from the model's answer: jira_points, or null without
-// one.
+// Read one Jira issue through Claude Code's Atlassian MCP server. Only calls for the
+// requested key and site can reach the workspace's allowlist hook, which may only pass
+// or refuse them. Render the request from redacted session output. Derive Jira points
+// from approved tool results only. The caller decides what to save.
+// The server uses the user's Claude Code sign-in. The factory holds no Jira token.
 import { execFile, type ExecFileException } from 'node:child_process';
 import { access, constants, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,7 +20,6 @@ import { jiraTaskPoints } from './task-file.js';
 
 export const ATLASSIAN_SERVER = 'atlassian';
 export const ATLASSIAN_MCP_URL = 'https://mcp.atlassian.com/v2/mcp';
-// The Atlassian tools the read may call; the session's allowedTools add the SDK's answer tool.
 export const ISSUE_TOOLS = ['mcp__atlassian__getJiraIssue', 'mcp__atlassian__listJiraIssueComments', 'mcp__atlassian__executeRead'];
 export const ISSUE_ALLOWED_TOOLS = [...ISSUE_TOOLS, 'StructuredOutput'];
 export const ISSUE_KEY_PATTERN = /^([A-Z][A-Z0-9_]{0,19})-([0-9]{1,10})$/;
@@ -42,13 +32,12 @@ export const MAX_LISTED_IMAGES = 20;
 const STRUCTURED_OUTPUT_TOOL = 'StructuredOutput';
 const GET_ISSUE = 'getJiraIssue';
 const TOOL_PREFIX = `mcp__${ATLASSIAN_SERVER}__`;
-// The bounds of the one-line texts, in UTF-16 units.
 const MAX_META_CHARS = 100;
 const MAX_FILENAME_CHARS = 200;
 const MAX_URL_CHARS = 500;
 const MAX_REASON_CHARS = 300;
 const MAX_STDERR_REASON_CHARS = 200;
-// The attachments listed as images: the formats sf attach takes (src/attachments.ts).
+// Match the formats accepted by sf attach.
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
 const DESCRIPTION_CUT_NOTE = '[The rest of the description is left out: a request holds at most 64 KB.]';
@@ -71,11 +60,11 @@ export const issueOutput = z.strictObject({
 });
 export type IssueOutput = z.output<typeof issueOutput>;
 
-// The schema sent as outputFormat, draft-07 without $schema (as the Task check's).
+// Send draft-07 without the $schema field.
 const { $schema: _draft, ...issueSchema } = z.toJSONSchema(issueOutput, { target: 'draft-7' });
 export const ISSUE_SCHEMA: Record<string, unknown> = issueSchema;
 
-// The read asks for every field and their names: the estimate's field is found by its name (issueEstimate).
+// Request field names so issueEstimate can match the estimate by display name.
 export function issuePrompt(key: string, site: string): string {
   return [
     'Read one Jira issue for the Software Factory and give it back as your structured output.',
@@ -92,12 +81,10 @@ export function issuePrompt(key: string, site: string): string {
 
 export interface IssueImage {
   name: string;
-  // The image's link on the Jira site; null when the issue gave another.
+  // Null when there is no usable HTTPS link on the configured Jira site.
   url: string | null;
 }
 
-// The issue's Jira estimate: the issue read, its raw value and its points (jiraTaskPoints), left
-// out above the largest.
 export interface JiraPoints {
   issue: string;
   raw: number;
@@ -109,11 +96,9 @@ export interface ImportedIssue {
   title: string;
   request: string;
   images: IssueImage[];
-  // The estimate, or null without one usable.
   jira_points: JiraPoints | null;
 }
 
-// A text cut to at most max UTF-16 units; a surrogate pair the cut would split is left out whole.
 function cutUnits(text: string, max: number): string {
   if (text.length <= max) {
     return text;
@@ -122,11 +107,9 @@ function cutUnits(text: string, max: number): string {
   return text.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max);
 }
 
-// A redaction of one text (Redactor.freeText in a read).
 type Redact = (text: string) => string;
 
-// One text of the issue as the request may hold it: redacted, line breaks as \n, no NUL and no lone
-// surrogate half, and no <issue or </issue that could close or open the request's marker.
+// Escape issue tags so imported text stays inside its marker.
 function cleanText(text: string, redact: Redact): string {
   return redact(text).replace(/\r\n?/g, '\n').replace(/\0|\p{Surrogate}/gu, '').replace(/<(?=\/?issue)/gi, '&lt;');
 }
@@ -136,17 +119,13 @@ const isImage = (attachment: IssueOutput['attachments'][number]): boolean => {
   return IMAGE_TYPES.has(attachment.mime_type.toLowerCase()) || IMAGE_EXTENSIONS.some((extension) => filename.endsWith(extension));
 };
 
-// An image's link when it is the site's: https://<site>/..., no whitespace, at most MAX_URL_CHARS.
 function siteUrl(url: string, site: string): string | null {
   return url.startsWith(`https://${site}/`) && !/\s/.test(url) && url.length <= MAX_URL_CHARS ? url : null;
 }
 
 const plural = (count: number, one: string, many: string): string => (count === 1 ? one : many);
 
-// The ticket's title, request text and listed images from the session's output: every text
-// redacted and cleaned (cleanText), the one-line texts cut to their bounds, the issue inside
-// <issue key="...">, its images listed by name with the site's links, and the request cut to
-// MAX_REQUEST_BYTES: the oldest comments first, then the description.
+// Keep the most recent comments that fit. Shorten the description only after dropping all comments.
 export function issueRequest(key: string, site: string, output: IssueOutput, redact: Redact): Omit<ImportedIssue, 'ticket' | 'jira_points'> {
   const clean = (text: string): string => cleanText(text, redact);
   const line = (text: string, max: number): string => cutUnits(oneLine(clean(text)), max);
@@ -189,7 +168,7 @@ export function issueRequest(key: string, site: string, output: IssueOutput, red
     request = render(kept, comments.length - kept.length, description);
   }
   if (!fits(request)) {
-    // The longest prefix of whole code points that fits with the note after it.
+    // Cut between code points so truncation does not split a surrogate pair.
     const points = Array.from(description);
     const cutAt = (count: number): string => render([], comments.length, `${points.slice(0, count).join('')}\n\n${DESCRIPTION_CUT_NOTE}`);
     let low = 0;
@@ -216,8 +195,7 @@ const NOT_AN_OBJECT = 'The Atlassian allowlist hook answered something that is n
 const NO_REASON = 'no reason given';
 const cannotRun = (code: string): string => `The Atlassian allowlist hook could not be run (${code}); the call is refused.`;
 
-// The hook's environment: the session's (no SF_*) without the credentials sandboxed commands never
-// see (the Anthropic and cloud ones, Claude Code's OAuth token).
+// Keep provider credentials out of the external hook, as for sandboxed commands.
 function hookEnvironment(): Record<string, string> {
   const environment = sessionEnvironment();
   for (const { name } of sandboxEnvDenials(environment)) {
@@ -226,9 +204,7 @@ function hookEnvironment(): Record<string, string> {
   return environment;
 }
 
-// A reason of the hook as a refusal may quote it: redacted, on one line, without the hook's own
-// "Atlassian allowlist: " lead and its list of allowed projects, cut to max; NO_REASON when nothing
-// is left or it is not a string.
+// Omit the hook's allowed-project list from user-facing refusals.
 function hookReason(value: unknown, max: number, redact: Redact): string {
   if (typeof value !== 'string') {
     return NO_REASON;
@@ -242,9 +218,7 @@ function hookReason(value: unknown, max: number, redact: Redact): string {
   return text !== '' ? text : NO_REASON;
 }
 
-// The verdict of a finished hook run, by the first rule that matches: a spawn error, too much
-// output, a timeout, a signal, exit 2, another non-zero exit; at exit 0 an empty stdout passes, and a
-// JSON object passes unless it blocks, denies, stops, asks, rewrites the call or is unclear.
+// Exit zero with empty stdout is a pass. Refuse ambiguous verdicts and rewritten calls.
 function hookVerdict(error: ExecFileException | null, stdout: string, stderr: string, timeoutMs: number, redact: Redact): HookVerdict {
   const refuse = (refusal: string): HookVerdict => ({ pass: false, refusal });
   if (error !== null) {
@@ -273,7 +247,7 @@ function hookVerdict(error: ExecFileException | null, stdout: string, stderr: st
   let answer: unknown;
   try {
     answer = JSON.parse(stdout);
-  } catch { // not JSON: an unclear answer, refused below
+  } catch { // Invalid JSON is refused below.
     answer = undefined;
   }
   if (!isObject(answer)) {
@@ -306,9 +280,8 @@ function hookVerdict(error: ExecFileException | null, stdout: string, stderr: st
   return { pass: true };
 }
 
-// Runs the user's allowlist hook once, as Claude Code runs a command hook: the PreToolUse input as
-// JSON on its stdin, its exit code, stdout and stderr read back (hookVerdict). Never rejects. The
-// hook is killed (SIGKILL) when it times out, answers too much or the read is stopped (signal).
+// Send the PreToolUse input as JSON on stdin. Kill the hook on timeout, excess output or abort.
+// Return a refusal on hook failure.
 export function runAllowlistHook(hook: string, input: unknown, options: { timeoutMs?: number; redact: Redact; signal?: AbortSignal }): Promise<HookVerdict> {
   const timeoutMs = options.timeoutMs ?? HOOK_TIMEOUT_MS;
   return new Promise((resolve) => {
@@ -319,7 +292,7 @@ export function runAllowlistHook(hook: string, input: unknown, options: { timeou
     let text: string;
     try {
       text = JSON.stringify(input);
-    } catch { // an input that is not JSON (a cycle, a BigInt) cannot be given to the hook
+    } catch { // Refuse if the input cannot be serialized.
       resolve({ pass: false, refusal: 'The issue read could not give this call to the Atlassian allowlist hook; it is refused.' });
       return;
     }
@@ -342,11 +315,11 @@ export function runAllowlistHook(hook: string, input: unknown, options: { timeou
       return;
     }
     child.stdin?.on('error', () => {
-      // EPIPE when the hook exits without reading: its exit and output decide.
+      // EPIPE can mean the hook exited without reading. Its exit and output decide.
     });
     try {
       child.stdin?.end(text);
-    } catch { // the hook closed its stdin: its exit and output decide
+    } catch { // If stdin closes early, use the hook's exit and output.
     }
   });
 }
@@ -359,34 +332,24 @@ export interface IssueImportOptions {
   configDir: string;
   claudePath: string | undefined;
   model: string | undefined;
-  // The session; runStructuredSession by default (tests give a fake).
   session?: IssueSession;
-  // The whole read's time; ISSUE_IMPORT_TIMEOUT_MS by default.
   timeoutMs?: number;
   signal?: AbortSignal;
-  // A Refresh's saved site: a workspace whose issue_import site is another one is refused
-  // (issue_import_refused) before any session.
+  // Refuse before launching if the saved Jira site differs.
   expectedSite?: string;
-  // A plan read's settings as its caller read them (src/planning-source.ts planSettings): a
-  // workspace whose issue_import settings are now other ones is refused (issue_import_refused,
-  // SETTINGS_CHANGED) before any session.
+  // Refuse before launching if the settings differ from the caller's.
   expectedSettings?: IssueImportSettings;
 }
 
-// The refusal of a plan read whose saved source names another site than the workspace's.
 export const SITE_DIFFERS = 'The configured Jira site differs from the saved source.';
-// The refusal of a plan read whose issue_import settings changed since its caller read them.
 export const SETTINGS_CHANGED = 'The issue_import settings in workspaces.json changed while the issue was read; try again.';
 
-// Whether two issue_import settings are the same: prefixes (in order), site, hook and points_field.
 export function sameIssueImport(a: IssueImportSettings, b: IssueImportSettings): boolean {
   return a.site === b.site && a.hook === b.hook && a.points_field === b.points_field && a.prefixes.length === b.prefixes.length && a.prefixes.every((prefix, at) => prefix === b.prefixes[at]);
 }
 
 const deny = (reason: string): HookJSONOutput => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
 
-// Whether a call names the key: getJiraIssue and listJiraIssueComments by their issueIdOrKey,
-// executeRead only as getJiraIssue with inputs.issueIdOrKey.
 function namesKey(tool: string, input: unknown, key: string): boolean {
   if (!isObject(input)) {
     return false;
@@ -397,8 +360,7 @@ function namesKey(tool: string, input: unknown, key: string): boolean {
   return input.issueIdOrKey === key;
 }
 
-// Whether a call is for the workspace's site: it gives a cloudId, and every cloudId it gives is the
-// site (executeRead's at its top level or in its inputs, the live server's form being unknown).
+// For executeRead, cloudId may be at either level. Every supplied value must match.
 function namesSite(tool: string, input: unknown, site: string): boolean {
   if (!isObject(input)) {
     return false;
@@ -409,19 +371,14 @@ function namesSite(tool: string, input: unknown, site: string): boolean {
   return given.length > 0 && given.every((cloudId) => cloudId === site);
 }
 
-// What the read's callback saw: the first refusal of the user's hook (or of the callback's own
-// failure), whether a call reading the issue passed the hook, and the tool-use IDs of those calls.
 interface CallRecord {
   refusal: string | undefined;
   read: boolean;
   reads: Set<string>;
 }
 
-// A hook's reason redacted with the typed key kept: the user's hook quotes it
-// (issueIdOrKey='ABC-123'), which the redactor's key-assignment patterns would take for a secret,
-// though it is the name the user typed and ISSUE_KEY_PATTERN checked. Two private-use characters
-// stand in for the quoted key while the text is redacted; a text that already holds one is redacted
-// as it is.
+// Mask the validated, quoted key before redaction so it survives secret detection.
+// If the text already contains a placeholder, redact it directly.
 const SINGLE_QUOTED_KEY = String.fromCodePoint(0xe000);
 const DOUBLE_QUOTED_KEY = String.fromCodePoint(0xe001);
 function keepingKey(text: string, key: string, redact: Redact): string {
@@ -432,10 +389,8 @@ function keepingKey(text: string, key: string, redact: Redact): string {
   return redact(marked).replaceAll(SINGLE_QUOTED_KEY, `'${key}'`).replaceAll(DOUBLE_QUOTED_KEY, `"${key}"`);
 }
 
-// The session's PreToolUse callback: the answer tool passes; any other tool than ISSUE_TOOLS, a call
-// that does not name the key, or one whose cloudId is not the site, is denied without the user's
-// hook (the read goes on); every
-// other call runs the user's hook, and only its plain pass lets the call through. Never throws.
+// Check the tool, key and site before calling the external hook.
+// Save the first hook refusal so it cannot be hidden by the session's answer.
 function issueCallback(hook: string, key: string, site: string, redact: Redact, record: CallRecord, readSignal: AbortSignal): HookCallback {
   const refused = (refusal: string): HookJSONOutput => {
     record.refusal ??= refusal;
@@ -459,7 +414,7 @@ function issueCallback(hook: string, key: string, site: string, redact: Redact, 
       const stop = AbortSignal.any([signal, readSignal]);
       const verdict = await runAllowlistHook(hook, input, { redact: (text) => keepingKey(text, key, redact), signal: stop });
       if (!verdict.pass) {
-        // A hook run cut short by a stop is no refusal of the hook: the stopped session's outcome decides.
+        // On abort, let the session's outcome decide the read.
         return stop.aborted ? deny(verdict.refusal) : refused(verdict.refusal);
       }
       if (tool === GET_ISSUE || tool === 'executeRead') {
@@ -470,7 +425,7 @@ function issueCallback(hook: string, key: string, site: string, redact: Redact, 
         }
       }
       return {};
-    } catch { // anything the checks did not foresee: the call is refused, as a refusal of the read
+    } catch { // If validation fails unexpectedly, refuse the read.
       return refused('The issue read could not check this call; it is refused.');
     }
   };
@@ -478,25 +433,20 @@ function issueCallback(hook: string, key: string, site: string, redact: Redact, 
 
 // ---------- The estimate ----------
 
-// The display names of the estimate's field when the workspace sets no points_field, compared in lower case.
 const STORY_POINT_NAMES = ['story points', 'story point estimate'];
 const CUSTOM_FIELD_ID = /^customfield_[0-9]+$/;
-// What one read result says of the estimate: its value, none usable, or more than one usable field.
 export type ReadEstimate = number | 'none' | 'ambiguous';
 
 const parsedJson = (text: string): unknown => {
   try {
     return JSON.parse(text);
-  } catch { // not JSON: a text result holds no issue to read
+  } catch { // Skip non-JSON tool output.
     return undefined;
   }
 };
 
-// The JSON values of one SDK message that results of the approved issue reads (approved: their
-// tool-use IDs) hold: each tool_result block of the user message with an approved tool_use_id and
-// no is_error, its content parsed when a string, else each of its text blocks parsed on its own;
-// when the message has exactly that one tool_result block, its tool_use_result object and that
-// object's MCP structuredContent too. Text that is not JSON gives nothing.
+// Use tool-use IDs to match results to approved reads. The SDK's top-level tool_use_result
+// is attributable only when the message contains one tool_result block.
 export function readResults(message: SDKMessage, approved: ReadonlySet<string>): unknown[] {
   const content: unknown = message.type === 'user' && isObject(message.message) ? message.message.content : undefined;
   if (!Array.isArray(content)) {
@@ -519,11 +469,9 @@ export function readResults(message: SDKMessage, approved: ReadonlySet<string>):
   return values;
 }
 
-// The estimate one read result gives: undefined unless it is the issue key with object-valued
-// fields and names; else the one usable value (a finite positive JSON number) of the estimate's
-// fields, 'none' without one, 'ambiguous' with more than one. The fields: points_field as a
-// customfield_<digits> ID, else every field whose display name (Jira's names) is points_field in
-// any case; without points_field, every field named Story Points or Story point estimate.
+// Return undefined if the issue key differs or fields or names are missing or invalid.
+// For a matching issue, none means no usable estimate and ambiguous means several fields qualify.
+// Use the configured field ID or match Jira display names without regard to case.
 export function issueEstimate(value: unknown, key: string, pointsField: string | undefined): ReadEstimate | undefined {
   if (!isObject(value) || value.key !== key || !isObject(value.fields) || !isObject(value.names)) {
     return undefined;
@@ -538,8 +486,7 @@ export function issueEstimate(value: unknown, key: string, pointsField: string |
   return usable.length === 0 ? 'none' : usable.length === 1 ? usable[0]! : 'ambiguous';
 }
 
-// The issue's estimate from every read result's (issueEstimate): null when one is ambiguous, when
-// none gives a value or when two give different values; else the value with its points.
+// Ignore absent values. A conflicting value or an ambiguous result voids the estimate.
 export function jiraPointsOf(key: string, estimates: readonly ReadEstimate[]): JiraPoints | null {
   const raws = new Set(estimates.filter((estimate) => typeof estimate === 'number'));
   if (estimates.includes('ambiguous') || raws.size !== 1) {
@@ -550,16 +497,9 @@ export function jiraPointsOf(key: string, estimates: readonly ReadEstimate[]): J
   return { issue: key, raw, ...(points !== undefined ? { points } : {}) };
 }
 
-// Reads one issue of a workspace by its key (see the header). Throws FactoryError: the workspace
-// (workspace_not_found, issue_import_off), the key (issue_key_invalid, issue_key_not_allowed), a plan
-// read's expected site and settings (issue_import_refused) and the hook (issue_import_unavailable)
-// before any session; then the timeout (issue_import_failed), the
-// server's sign-in (issue_import_unavailable), the hook's refusal (issue_import_refused), the
-// session's failure (issue_import_failed), the issue not found (issue_not_found) and an answer
-// without a read of the issue (issue_import_failed).
 export async function importIssue(workspace: string, key: string, options: IssueImportOptions): Promise<ImportedIssue> {
   const { workspaces } = await loadRegistry(options.configDir);
-  // Own properties only: "constructor" is a valid name but must not reach Object.prototype.
+  // A valid workspace name such as constructor must not resolve through Object.prototype.
   const entry = WORKSPACE_NAME_PATTERN.test(workspace) && Object.hasOwn(workspaces, workspace) ? workspaces[workspace] : undefined;
   if (entry === undefined) {
     throw new FactoryError('workspace_not_found', `Workspace "${workspace}" is not registered.`);
@@ -587,7 +527,7 @@ export async function importIssue(workspace: string, key: string, options: Issue
       throw new Error('not a file');
     }
     await access(hook, constants.X_OK);
-  } catch { // missing, not a file or not executable: the read never runs without the hook
+  } catch { // Refuse the read unless the hook is an executable file.
     throw new FactoryError('issue_import_unavailable', `The issue_import hook of workspace "${workspace}" is not an executable file; the factory reads no issue without it.`);
   }
   const timeoutMs = options.timeoutMs ?? ISSUE_IMPORT_TIMEOUT_MS;

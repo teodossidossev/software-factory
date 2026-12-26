@@ -1,6 +1,4 @@
-// The reports sf prints from the state directory without sf serve: `sf metrics` (the gate's cost and
-// yield, src/metrics.ts) and `sf budget <workspace>` (the workspace's budget calibration,
-// src/budget-calibration.ts, computed as the Goals page computes it). Loaded by src/cli-main.ts.
+// Read metrics and budget reports from the state directory without sf serve.
 import { parseArgs } from 'node:util';
 import type { BudgetCalibration } from './budget-calibration.js';
 import { checkName, UsageError } from './commands.js';
@@ -9,7 +7,6 @@ import { Goals } from './goals.js';
 import { JobStore } from './jobs.js';
 import { collectMetrics, metricsLines } from './metrics.js';
 
-// `sf metrics`: the gate's runs, tokens, items and yield per job and in total.
 export async function metrics(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: { since: { type: 'string' }, json: { type: 'boolean' } } });
   if (positionals.length > 1) {
@@ -23,14 +20,11 @@ export async function metrics(args: string[]): Promise<void> {
   console.log(values.json === true ? JSON.stringify(result, null, 2) : metricsLines(result).join('\n'));
 }
 
-// The columns of the calibration table, as the Goals page shows them.
+// Keep these columns in the same order as the Goals page.
 export const BUDGET_COLUMNS = ['Points', 'Provider', 'Unit', 'Observed', 'Measured', 'Measured share', 'Partial', 'Without usable measurements', 'Median', 'Warning', 'Stop', 'Reason'] as const;
 
-// A value as the text shows it: a number in full, a null as —.
 const cell = (value: number | string | null): string => (value === null ? '—' : String(value));
 
-// The calibration as text: the workspace, the window, the sample minimum, what the
-// thresholds do, the table and the coverage.
 export function budgetLines(report: BudgetCalibration): string[] {
   const { coverage } = report;
   return [
@@ -54,7 +48,6 @@ export function budgetLines(report: BudgetCalibration): string[] {
   ];
 }
 
-// `sf budget <workspace> [--json]`: the workspace's budget calibration, read-only.
 export async function budgetCommand(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: { json: { type: 'boolean' } } });
   if (positionals.length === 0) {

@@ -1,7 +1,5 @@
-// The Task check's path guard (src/task-check.ts): the read rules on top of it, the PreToolUse hook
-// that refuses every Read, Grep or Glob reaching outside the check's worktree or into a
-// .software-factory folder there and every other tool but the SDK's StructuredOutput, and the cut of
-// the symbolic links out of the worktree. src/task-check.ts re-exports all of it.
+// The Task check guards direct reads and replaces unsafe links before a search
+// can follow them.
 import { readdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
@@ -9,18 +7,14 @@ import { inTmpRoot, TMP_REFUSAL } from './host-tmp.js';
 import { absoluteRule } from './sandbox-denials.js';
 import { TASK_DIR } from './task-file.js';
 
-// Read rules on top of the guard (defence in depth): the work checkout's .software-factory folder
-// (the other Task files, the MR texts, the archive), the factory's state (jobs, ledgers, requests,
-// checks) and its config.
+// These read denials back up the PreToolUse hook.
 export function checkDeniedRules(checkout: string, stateDir: string, configDir: string): string[] {
   return [join(checkout, TASK_DIR), stateDir, configDir].map((dir) => `Read(${absoluteRule(dir)}/**)`);
 }
 
-// Glob characters: a pattern segment with one of them is not a fixed directory.
 const GLOB_CHARS = /[*?[\]{}]/;
 
-// The path with its deepest existing ancestor's symlinks resolved, so a link inside the root that
-// points outside it is seen where it leads.
+// Resolve symlinks in existing parents even when the final path does not exist.
 async function realTarget(path: string): Promise<string> {
   const rest: string[] = [];
   let existing = path;
@@ -38,24 +32,18 @@ async function realTarget(path: string): Promise<string> {
   }
 }
 
-// The keys of a tool input that name a path; Claude Code reads any of them (Grep takes file_path
-// for path, for one), so each one present is a target.
+// Grep accepts file_path too. Check every supplied path key.
 const PATH_KEYS = ['file_path', 'path', 'notebook_path'];
 
-// A path value the guard cannot resolve as Claude Code will: one it trims or expands (~, ~/...,
-// ~user); such a call is refused rather than guessed.
+// Refuse paths the tool could trim or expand differently from the guard.
 const unresolvable = (value: string): boolean => value !== value.trim() || value.startsWith('~');
 
-// The most alternatives a pattern's braces may expand to, the most brace groups it may have and
-// the longest path or pattern value; more refuse the call (before any expansion).
+// Bound the inputs before expanding braces.
 const MAX_ALTERNATIVES = 64;
 const MAX_BRACE_GROUPS = 16;
 const MAX_VALUE_CHARS = 4096;
 
-// A glob pattern's brace alternatives, nested ones included ("src/{a,{b,c}}" -> src/a, src/b,
-// src/c), each to be checked on its own. undefined: braces that do not pair, a backslash (an
-// escape the guard does not interpret), an extglob or "|" (alternatives it does not expand) or
-// more than MAX_ALTERNATIVES.
+// Undefined means the guard cannot safely expand the pattern.
 export function braceAlternatives(pattern: string): string[] | undefined {
   if (pattern.length > MAX_VALUE_CHARS || pattern.split('{').length - 1 > MAX_BRACE_GROUPS || pattern.includes('\\') || pattern.includes('|') || /[@!+*?]\(/.test(pattern)) {
     return undefined;
@@ -92,11 +80,8 @@ export function braceAlternatives(pattern: string): string[] | undefined {
   return undefined;
 }
 
-// The paths a tool call reads, relative to the root or absolute: every path key present (the root
-// when Grep or Glob has none) and, for each brace alternative of Glob's pattern, its part up to
-// the first glob segment. undefined: a tool the check may not use, a Read without a path, a value
-// it trims or expands, a pattern it cannot expand, an alternative that climbs with "..", or an
-// absolute alternative of Grep's glob filter.
+// For each Glob alternative, check the path up to its first wildcard segment.
+// Grep's glob filters its base. Undefined means the call must be refused.
 function toolTargets(tool: string, input: Record<string, unknown>): string[] | undefined {
   if (tool !== 'Read' && tool !== 'Grep' && tool !== 'Glob') {
     return undefined;
@@ -133,23 +118,18 @@ function toolTargets(tool: string, input: Record<string, unknown>): string[] | u
   return targets;
 }
 
-// The SDK's tool through which the session gives its structured output (outputFormat): it carries
-// the answer, not a file access, so the guard lets it through unchecked, by this exact name only.
+// Only this exact tool name bypasses path checks. It carries the SDK's answer.
 const STRUCTURED_OUTPUT_TOOL = 'StructuredOutput';
 
-// Why a tool call of the check is refused, or undefined when it is the session's answer
-// (STRUCTURED_OUTPUT_TOOL) or every path it reads is inside root (symlinks resolved) and outside a
-// .software-factory folder there. root is the check's worktree, a real path; temporary: the host's
-// temporary roots (tmpRoots), whose refusal says so (TMP_REFUSAL). Never throws: a call the guard
-// fails to check is refused (Claude Code would take a hook that throws as no decision and let the
-// call through).
+// Pass the worktree's real path as root. Undefined allows the call.
+// Return a refusal on error because Claude Code can let a call through if its hook throws.
 export async function guardReason(root: string, tool: string, input: unknown, temporary: readonly string[] = []): Promise<string | undefined> {
   if (tool === STRUCTURED_OUTPUT_TOOL) {
     return undefined;
   }
   try {
     return await checkedReason(root, tool, input, temporary);
-  } catch { // never throws: a call it fails to check is refused
+  } catch { // path check failed: refuse the call
     return `The Task check could not check this ${tool} call; it is refused.`;
   }
 }
@@ -169,7 +149,6 @@ async function checkedReason(root: string, tool: string, input: unknown, tempora
   return undefined;
 }
 
-// The check's PreToolUse hook: guardReason (with the temporary roots) first; a refusal is a deny.
 export function guardHooks(root: string, temporary: readonly string[] = []): { PreToolUse: Array<{ hooks: HookCallback[] }> } {
   const guard: HookCallback = async (input) => {
     if (input.hook_event_name !== 'PreToolUse') {
@@ -181,12 +160,10 @@ export function guardHooks(root: string, temporary: readonly string[] = []): { P
   return { PreToolUse: [{ hooks: [guard] }] };
 }
 
-// What a symbolic link out of the check's worktree becomes there.
 export const OUTSIDE_LINK_NOTE = 'A symbolic link out of the repository checkout; the Task check does not follow it.\n';
 
-// Replaces every symbolic link under root (.git left alone) whose target is outside root, or does
-// not resolve, with a regular file holding OUTSIDE_LINK_NOTE: a search from the root that follows
-// links then stays inside the worktree. Links that stay inside are kept. Returns the paths replaced.
+// Replace broken links and links to paths outside root or into its Task folder
+// so searches cannot follow them. Leave .git directories alone.
 export async function cutOutsideLinks(root: string): Promise<string[]> {
   const cut: string[] = [];
   const walk = async (dir: string): Promise<void> => {

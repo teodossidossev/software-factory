@@ -1,24 +1,15 @@
-// The turn limit of an Implementer turn: when a turn ends at its maxTurns, the factory goes on by
-// itself, at most as often per chain of turns as the turn allows (both limits: SF_MAX_TURNS and
-// SF_TURN_LIMIT_CONTINUES, or those the job's workflow froze: src/execution/workflow-step-model.ts),
-// while the turn made progress: the worktree changed during it and it was not repeating one tool call.
-// Otherwise the job stops with a plain sentence. The session driver (src/session.ts) counts the
-// chain; this module judges a turn and words the outcome. The worktree state is the Patch's view
-// (src/patch.ts, patchDigest): the changed paths and a hash of the whole patch, never the one cut
-// for display, taken at the start of every turn.
+// Decides whether to continue an Implementer turn after it reaches maxTurns.
 import { type Job, TERMINAL_STATES } from './jobs.js';
 import { patchDigest } from './patch.js';
 import type { ToolCall } from './session.js';
 
-// The continuation sent into the same session.
+// Sent into the same session.
 export const CONTINUE_PROMPT = 'You reached the turn limit of this turn. Continue where you stopped; do not redo finished work.';
-// The repetition test: among the last REPEAT_WINDOW tool calls, one call (same tool, same input)
-// more than MAX_REPEATS times.
 export const REPEAT_WINDOW = 20;
 export const MAX_REPEATS = 3;
 const INPUT_CHARS = 120;
 
-// What the worktree holds against the base: its changed paths, sorted, and the sha256 of the whole patch.
+// Hash the full diff, including binaries, so edits beyond the displayed patch count.
 export interface WorktreeState {
   paths: string[];
   hash: string;
@@ -28,8 +19,7 @@ export function worktreeState(cwd: string, baseCommit: string): Promise<Worktree
   return patchDigest(cwd, baseCommit);
 }
 
-// Whether the worktree changed between the two states; undefined when either is unknown (Git
-// failed), which counts as no progress.
+// An unreadable worktree gives undefined and cannot justify continuing.
 export function worktreeChanged(start: WorktreeState | undefined, end: WorktreeState | undefined): boolean | undefined {
   if (start === undefined || end === undefined) {
     return undefined;
@@ -41,8 +31,6 @@ function callKey(call: ToolCall): string {
   return `${call.name} ${JSON.stringify(call.input ?? {})}`;
 }
 
-// The call made more than MAX_REPEATS times among the last REPEAT_WINDOW calls, as "<tool> <input>"
-// (the input cut short); undefined when the turn was not repeating itself.
 export function repeatedCall(calls: readonly ToolCall[]): string | undefined {
   const counts = new Map<string, number>();
   for (const call of calls.slice(-REPEAT_WINDOW)) {
@@ -57,20 +45,18 @@ export function repeatedCall(calls: readonly ToolCall[]): string | undefined {
 }
 
 export interface LimitInput {
-  // maxTurns of the turn, and whether the job's workflow froze it at its claim (else SF_MAX_TURNS).
   maxTurns: number;
+  // True if the job's workflow froze maxTurns at claim time.
   frozen?: boolean;
-  // Whether the worktree changed during the turn; undefined when it could not be read.
+  // Undefined means the worktree could not be read.
   changed: boolean | undefined;
   calls: readonly ToolCall[];
-  // Continuations already sent in this chain, and how many the chain may have.
   continued: number;
   allowed: number;
 }
 
 export type LimitDecision = { continue: true } | { continue: false; message: string };
 
-// Go on (progress, and a continuation left) or stop with the sentence of why not.
 export function limitDecision(turn: LimitInput): LimitDecision {
   const steps = `The Implementer used all ${turn.maxTurns} steps of this turn`;
   const repeating = repeatedCall(turn.calls);
@@ -88,9 +74,7 @@ export function limitDecision(turn: LimitInput): LimitDecision {
   return { continue: true };
 }
 
-// The one line of a job whose current chain went on by itself after a turn limit, for sf status,
-// the notifications and the board; undefined without one, once the job has ended, and when the
-// chain stopped at a later turn limit (its max_turns error says so).
+// The max_turns error takes precedence over the continuation notice.
 export function turnLimitLine(job: Pick<Job, 'state' | 'turn_limit' | 'error'>): string | undefined {
   if (job.turn_limit === undefined || TERMINAL_STATES.includes(job.state) || job.error?.code === 'max_turns') {
     return undefined;

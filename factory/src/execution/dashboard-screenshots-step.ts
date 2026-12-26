@@ -1,17 +1,6 @@
-// MR preparation's dashboard screenshots step, after its test and e2e steps and before the MR text
-// turn: for an iteration that changes the dashboard of the factory's own workspace
-// (src/dashboard-screenshots.ts dashboardEligiblePaths), the capture of the pages those paths show
-// by the change's own fixture, in both themes (captureDashboard: sandboxed, offline, on the change's
-// fixture data), registered as the job's running review so
-// abort and stop() cancel it and the runner waits for it. It runs outside the operation lock; its end
-// applies under it, only for the run that is still the job's (the same job, iteration, preparation
-// and running review): the screenshots published as one attempt with the labels the capture took
-// (saveDashboardScreenshots), the
-// iteration's last review removed (it saw none of them, or older ones), the dashboard_screenshots
-// event, a workflow job's gate (bound to that attempt), then the MR text turn. A capture that gave
-// no complete set stops the job (dashboard_screenshots_missing, Retry captures again); a cancelled
-// one leaves no trace. A replay (a workflow job's pickup) uses the iteration's complete published
-// set when there is one instead of capturing again.
+// Capture dashboard changes from the job's fixtures before drafting the MR text.
+// Register capture as a running review so abort and runner shutdown can cancel it.
+// Capture outside the operation lock and publish under it only for the owning preparation.
 import { FactoryError } from '../errors.js';
 import { type Job, now } from '../jobs.js';
 import type { Workspace } from '../registry.js';
@@ -25,22 +14,17 @@ import type { JobStorePort } from './ports.js';
 import { DASHBOARD_SCREENSHOTS_RUNNER, type RunningReview } from './shared.js';
 import type { TestStepPorts } from './test-step.js';
 
-// What the step uses: the test step's ports (no Fix: a capture never asks for one).
 export type DashboardScreenshotsPorts = Omit<TestStepPorts, 'fix'>;
 
-// What comes after the step: the MR text turn, with the job as the step left it.
 export type AfterScreenshots = (job: Job, workspace: Workspace) => Promise<void>;
 
-// How a capture ended: its screenshots, why there are none, or cancelled.
 type Captured = { capture: CaptureResult } | { reason: string } | { aborted: true };
 
-// The result file of an attempt, for a decision row's note.
 const resultFile = (iteration: number, attempt: string): string => `dashboard-screenshots-${iteration}.result-${attempt}.json`;
 
 export class DashboardScreenshotsStep {
   readonly #ports: DashboardScreenshotsPorts;
-  // The job store, held apart so every state change of the step is written as
-  // this.#store.transition, the call form factory/test/transitions.test.ts finds.
+  // The transition test discovers calls written as this.#store.transition.
   readonly #store: JobStorePort;
 
   constructor(ports: DashboardScreenshotsPorts) {
@@ -48,11 +32,8 @@ export class DashboardScreenshotsStep {
     this.#store = ports.store;
   }
 
-  // The step for the job's iteration, then next: nothing to capture (no dashboard change, another
-  // workspace) goes on at once; with reuse (a replay), the iteration's complete published capture
-  // goes on through its gate, verified against its recorded labels before any capture starts;
-  // otherwise the capture starts and this returns (its end goes on). The workspace's name and product
-  // as the registry holds them now, else as in hand. Only under the lock, in the runner.
+  // Call under the runner's operation lock. A new capture finishes asynchronously.
+  // When reuse is allowed, verify the newest attempt's screenshots against its recorded labels.
   async continue(job: Job, workspace: Workspace, reuse: boolean, next: AfterScreenshots): Promise<void> {
     const registry = await this.#ports.settings.resolve(job.workspace).catch(() => workspace);
     const paths = await dashboardEligiblePaths(this.#store.jobs, job, registry);
@@ -71,13 +52,10 @@ export class DashboardScreenshotsStep {
     this.#start(job, workspace, paths, next);
   }
 
-  // A workflow job's gate of the step: its pass bound to the published attempt.
   #gate(job: Job, attempt: string): Promise<{ go: boolean } | undefined> {
     return this.#ports.settings.steps?.gate(job, 'dashboard_screenshots', { status: 'pass', attempt }, { expect: ['mr_text'], note: { results: [resultFile(job.iteration, attempt)] } }) ?? Promise.resolve(undefined);
   }
 
-  // The capture started, registered as the job's running review (one an earlier step left is
-  // cancelled), outside the lock.
   #start(job: Job, workspace: Workspace, paths: string[], next: AfterScreenshots): void {
     const { runner, stop, sessions } = this.#ports;
     runner.runnerJob();
@@ -91,8 +69,6 @@ export class DashboardScreenshotsStep {
     this.#run(job, workspace, paths, running, next).catch((error: unknown) => console.error(error));
   }
 
-  // The capture with the job's path denials hidden (as the Implementer's), then its end under the
-  // lock, however it went.
   async #run(job: Job, workspace: Workspace, paths: string[], running: RunningReview, next: AfterScreenshots): Promise<void> {
     const { config } = this.#ports.settings;
     const startedAt = now();
@@ -106,7 +82,7 @@ export class DashboardScreenshotsStep {
       } else if (error instanceof FactoryError) {
         captured = { reason: error.message };
       } else {
-        // Not one of the capture's own reasons: logged whole, named by its code only (its message may hold a host path).
+        // Unexpected error messages may expose host paths. Return only the code or name.
         console.error(error);
         captured = { reason: `the capture failed inside the factory (${(error as NodeJS.ErrnoException).code ?? (error as Error).name}).` };
       }
@@ -114,10 +90,6 @@ export class DashboardScreenshotsStep {
     await this.#ports.locks.locked(() => this.#ended(job, running, startedAt, captured, next));
   }
 
-  // The end of a capture, for the run that is still the job's only (the same running review, not
-  // cancelled; the same job, still preparing_mr at the iteration and preparation it began in). Its
-  // screenshots published, the last review removed, the event, the gate, then next; no complete set,
-  // a stop (dashboard_screenshots_missing) through the gate first.
   async #ended(started: Job, running: RunningReview, startedAt: string, captured: Captured, next: AfterScreenshots): Promise<void> {
     const { sessions, settings } = this.#ports;
     const { workspace: name, ticket, iteration } = started;
@@ -144,6 +116,7 @@ export class DashboardScreenshotsStep {
     }
     try {
       if (result !== undefined) {
+        // Clear the last review so the reviewer sees the new screenshots.
         await removeLastReview(this.#store.jobs, current);
         await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: DASHBOARD_STEP, attempt: result.attempt, shots: result.evidence.length });
         if ((await this.#gate(current, result.attempt))?.go !== false) {
@@ -155,13 +128,11 @@ export class DashboardScreenshotsStep {
       if ((await settings.steps?.gate(current, 'dashboard_screenshots', { status: 'needs_human', unpublished: true }, { classic }))?.go === false) {
         return;
       }
-      // from: preparing_mr (the dashboard capture)
       await this.#store.transition(current, 'needs_human', 'mr_turn_end', classic);
     } catch (error) {
       console.error(error);
       const latest = await this.#store.jobs.read(name, ticket);
       if (latest?.state === 'preparing_mr') {
-        // from: preparing_mr (the dashboard capture)
         await this.#store.transition(latest, 'needs_human', 'mr_turn_end', { code: 'mr_failed', message: `MR preparation failed inside the factory: ${(error as Error).message}`.slice(0, 1000) });
       }
     }

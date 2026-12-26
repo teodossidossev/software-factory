@@ -1,6 +1,4 @@
-// Read-only access to UTF-8 files of one workspace read checkout, for the read_file tool. Callers pass
-// checkout-relative paths only; the root is a real path verified by the registry. A read is refused
-// for a credential-like name (isForbidden) and for a file Git ignores (outside .software-factory/).
+// Read UTF-8 files from a verified checkout. Apply read restrictions to symlink targets too.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
@@ -15,7 +13,6 @@ export const MAX_PAGE_BYTES = 32768;
 export const MAX_PATH_LENGTH = 4096;
 const READ_CHUNK_BYTES = 65536;
 const CHECK_IGNORE_TIMEOUT_MS = 10_000;
-// git check-ignore -q prints nothing; a bound for the unexpected.
 const CHECK_IGNORE_MAX_BYTES = 4096;
 
 export type RepoReadErrorCode =
@@ -28,7 +25,7 @@ export type RepoReadErrorCode =
   | 'invalid_range'
   | 'read_failed';
 
-// Messages never contain absolute host paths, only the caller's relative path.
+// Keep absolute host paths out of read errors. Use the caller's relative path.
 export class RepoReadError extends Error {
   readonly code: RepoReadErrorCode;
 
@@ -60,7 +57,7 @@ const ALLOWED_ENV_NAMES = new Set(['.env.example', '.env.sample', '.env.template
 const FORBIDDEN_NAMES = new Set(['.npmrc', '.netrc', '.git-credentials', '.envrc']);
 const FORBIDDEN_EXTENSIONS = ['.key', '.p12', '.pfx', '.pem', '.tfvars'];
 
-// Minimal deny list for read_file and search, tracked or not; it is not a general secret detector.
+// This only checks names. Tracked files are subject to the same deny list.
 export function isForbidden(relativePath: string): boolean {
   const segments = relativePath.split('/');
   if (segments.includes('.git')) {
@@ -83,7 +80,7 @@ export function isForbidden(relativePath: string): boolean {
   return FORBIDDEN_EXTENSIONS.some((extension) => lowerName.endsWith(extension));
 }
 
-// Syntactic checks only: no shell expansion, no URL decoding.
+// Treat request paths literally. Do not expand shell syntax or decode URL escapes.
 export function normalizeRequestPath(path: string): string {
   if (path.length === 0 || path.length > MAX_PATH_LENGTH) {
     throw new RepoReadError('invalid_path', `path must be 1 to ${MAX_PATH_LENGTH} characters long.`);
@@ -117,8 +114,7 @@ export interface Page {
   next_offset: number | null;
 }
 
-// One page of a UTF-8 buffer: at most maxBytes from offset, ending on a character boundary;
-// bytes and sha256 describe the whole buffer, which must be valid UTF-8.
+// Callers must validate the whole buffer as UTF-8. The hash and byte count cover the whole buffer.
 export function pageBuffer(buffer: Buffer, offset: number, maxBytes: number, name: string): Page {
   if (offset > buffer.length || isContinuationByte(buffer[offset])) {
     throw new RepoReadError(
@@ -126,7 +122,7 @@ export function pageBuffer(buffer: Buffer, offset: number, maxBytes: number, nam
       `offset ${offset} is beyond the end of ${name} (${buffer.length} bytes) or inside a UTF-8 character.`,
     );
   }
-  // Move the page end back to a character boundary; max_bytes >= 4 keeps the page non-empty.
+  // The four-byte minimum lets a non-EOF page advance by at least one UTF-8 character.
   let end = Math.min(offset + maxBytes, buffer.length);
   while (end < buffer.length && isContinuationByte(buffer[end])) {
     end -= 1;
@@ -144,7 +140,7 @@ export function pageBuffer(buffer: Buffer, offset: number, maxBytes: number, nam
 export class RepoFiles {
   readonly #root: string;
 
-  // root must be a real path (see verifyCheckout).
+  // Pass the real checkout root from verifyCheckout.
   constructor(root: string) {
     this.#root = root;
   }
@@ -164,7 +160,7 @@ export class RepoFiles {
     let content: string;
     try {
       content = strictUtf8.decode(buffer);
-    } catch { // not UTF-8: reported as unsupported_content
+    } catch { // Invalid UTF-8 is reported as unsupported_content.
       throw new RepoReadError('unsupported_content', `${path} is not valid UTF-8 text.`);
     }
     if (content.includes('\0')) {
@@ -174,8 +170,7 @@ export class RepoFiles {
     return { path, encoding: 'utf-8', ...pageBuffer(buffer, offset, maxBytes, path) };
   }
 
-  // Applies the deny list to the requested path and to its symlink-free target, keeps the target
-  // inside the root by comparing path segments, and then refuses either path when Git ignores it.
+  // Check credential names and Git ignore rules on both paths so a symlink cannot bypass them.
   async #resolve(path: string): Promise<string> {
     if (isForbidden(path)) {
       throw new RepoReadError('forbidden_path', `${path} is excluded from repository reads.`);
@@ -205,21 +200,18 @@ export class RepoFiles {
     return real;
   }
 
-  // Refuses the read of requested when Git ignores checked (requested itself or its target), as
-  // search skips it: `git check-ignore --no-index` with the read checkout's .gitignore files, info/exclude
-  // and core.excludesFile, with no hooks and no fsmonitor (runGit). The Task directory is ignored
-  // by info/exclude on purpose and stays readable. Exit 0 is ignored, 1 not; any other end (a path
-  // beyond a symbolic link or in a submodule, a timeout, no Git) refuses, as it cannot tell.
+  // The Task directory stays readable even when info/exclude hides it from Git.
+  // Use --no-index to check ignore rules even for tracked files. Refuse on Git failure.
   async #refuseIgnored(requested: string, checked: string): Promise<void> {
     if (checked.startsWith(`${TASK_DIR}/`)) {
       return;
     }
     let code: number | null;
     try {
-      // -q takes one path. check-ignore refuses --literal-pathspecs (search's way); the ./ prefix
-      // keeps a leading ':' from being read as pathspec magic instead.
+      // check-ignore rejects --literal-pathspecs.
+      // The ./ prefix stops Git from treating a leading colon as pathspec magic.
       code = (await runGit(this.#root, ['check-ignore', '-q', '--no-index', '--', `./${checked}`], CHECK_IGNORE_MAX_BYTES, CHECK_IGNORE_TIMEOUT_MS)).code;
-    } catch { // Git could not run or timed out: refused below, as it cannot tell
+    } catch { // Git failed to run. Refuse the read below.
       code = null;
     }
     if (code === 0) {
@@ -230,7 +222,7 @@ export class RepoFiles {
     }
   }
 
-  // Reads at most MAX_FILE_BYTES + 1 bytes, so a growing file cannot force an unbounded read.
+  // Bound the read in case the file grows.
   async #readWhole(path: string): Promise<Buffer> {
     const real = await this.#resolve(path);
     if (!(await stat(real)).isFile()) {
@@ -238,7 +230,7 @@ export class RepoFiles {
     }
     let handle;
     try {
-      // O_NONBLOCK keeps a FIFO swapped in after the stat from blocking the open.
+      // O_NONBLOCK keeps a FIFO swapped in after stat from blocking open.
       handle = await open(real, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     } catch (error) {
       throw new RepoReadError('read_failed', `${path} could not be opened (${(error as NodeJS.ErrnoException).code ?? 'unknown error'}).`);

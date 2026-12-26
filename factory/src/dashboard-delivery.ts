@@ -1,16 +1,6 @@
-// How a job reaches its target, as the Merge request screen shows it (JobDetail.delivery, and the
-// archived run's ArchivedMrView.delivery): whether its workspace lands its own jobs (auto_land, read
-// live from the registry), manual (the user pushes) or automatic (the factory lands it), the one
-// reason it stays manual, the proof of its tests and e2e run, the files that were in conflict while
-// its branch was brought onto the target (logFacts: kept after later preparations) and, while the factory lands it, the landing's steps (the rail).
-//
-// Automatic: auto_land on and the run's current revision owned by a landing record, a dispatched
-// recovery of the run (landing_recovery), or the revision eligible now (auto-land-eligibility.ts),
-// waiting for the landing slot included. Manual otherwise, with the reason: the current eligibility's
-// exclusion or refusal (it supersedes the landing_exclusion events of earlier passes), else a released
-// landing record's own reason for the revision (the fallback). Read only; the detail is read again
-// every few seconds while the screen shows it, so the eligibility runs only for a ready or pushed job
-// of an opted-in workspace without an owning record.
+// Delivery evidence and landing progress for live and archived runs.
+// The landing screen polls detail. Only check eligibility for opted-in ready or pushed jobs
+// without an owning landing or active recovery.
 import { readdir } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import { landingEligibility } from './execution/auto-land-eligibility.js';
@@ -24,19 +14,16 @@ import { commandClassic, readCommandAttempt } from './review-result-store.js';
 import { ATTEMPT_ID, commandSha256, type ReviewResult } from './review-results.js';
 import { evidenceBytes } from './result-evidence.js';
 
-// What proves a check of the delivered revision: a pass (its own, or a reuse proved on the same tree
-// and command), a failure the user accepted, nothing that proves it, or no such check configured.
 export type CheckProof = 'passed' | 'accepted_failure' | 'missing' | 'not_required';
 
-// One step of the landing's rail: its words, where it stands, and a line about it (null: none).
 export interface LandingStep {
   label: string;
   state: 'done' | 'current' | 'waiting' | 'failed';
   detail: string | null;
 }
 
-// See the top of the file. test_passed_at: the end of the pass that proves the tests (the original
-// run's on a proved reuse), null without one; steps: [] in manual mode.
+// On reuse, test_passed_at comes from the original pass.
+// It is null when no pass is proved, including when a failure was accepted.
 export interface DeliveryView {
   auto_land: boolean;
   update_pending: boolean;
@@ -48,31 +35,23 @@ export interface DeliveryView {
   evidence: { tests: CheckProof; e2e: CheckProof };
 }
 
-// What the projection reads of the setup: the workspace as the registry holds it now, and the
-// dependency rule's states (the eligibility's lands_after).
 export type DeliverySetup = Pick<DashboardSetup, 'deliveryWorkspace' | 'dependencyStates'>;
 type Listed = Awaited<ReturnType<typeof listLandings>>;
 
-// An archived job directory of the ticket: <ticket>.<YYYYMMDDTHHMMSSZ> (JobStore.archive).
+// JobStore.archive uses <ticket>.<YYYYMMDDTHHMMSSZ>.
 const ARCHIVED_STAMP = /^\d{8}T\d{6}Z$/u;
 export const archivedRunDir = (name: string, ticket: string): boolean => name.startsWith(`${ticket}.`) && ARCHIVED_STAMP.test(name.slice(ticket.length + 1));
 
 const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/u;
-// Only landings of an earlier version went on with an update of the install after the archive: a record of one has the update's
-// start (update_started_at) and did not end with landed. Its rail shows the update's step.
+// Show the update step for a saved landing that started an update and lacks the landed result.
 const withUpdate = (record: LandingRecord | undefined): boolean => record !== undefined && record.update_started_at !== null && record.result?.code !== LANDED_CODE;
-// The outcomes of such an update: the install updated, or a failure (it held the run queue).
 const UPDATED_CODES: readonly string[] = ['updated', 'up_to_date'];
 const UPDATE_FAILED_CODES: readonly string[] = ['update_failed', 'rollback_failed', 'smoke_failed', 'serve_not_started', 'update_interrupted'];
-// The states of a job whose dispatched recovery the factory still runs.
 const RECOVERING_STATES: readonly JobState[] = ['starting', 'working', 'awaiting_review', 'preparing_mr', 'waiting_limit'];
 const log = (job: Pick<Job, 'workspace' | 'ticket'>, what: string, error: unknown): void => console.error(`${job.workspace}/${job.ticket}: the Merge request screen cannot read ${what}: ${error instanceof Error ? error.message : String(error)}`);
 
-// What the rail reads of the job's log (the run's own: a run's events.jsonl is its own), of the base
-// preparations only the run's own (no landing) and the given landing's (its recovery's merge), never
-// another landing's: the latest of them; the files that were in conflict in them, each once in the
-// order they came (a later preparation without conflicts keeps the earlier ones); the latest merge
-// check's outcome; and whether a merge on the target was marked.
+// Ignore base preparations from other landings. Keep conflicts across preparations so a
+// successful retry does not erase the files that needed resolution.
 interface LogFacts {
   base: { method: 'rebase' | 'merge'; state: 'current' | 'done' | 'failed'; landing_id: string | null; conflict_files: string[] } | null;
   conflicted: string[];
@@ -89,7 +68,7 @@ function logFacts(text: string, landing: string | null): LogFacts {
     let record: Record<string, unknown>;
     try {
       record = JSON.parse(line) as Record<string, unknown>;
-    } catch { // a cut or foreign line says nothing
+    } catch { // Skip a torn or malformed log line.
       continue;
     }
     if (record.type === 'base_preparation' && (record.method === 'rebase' || record.method === 'merge') && (record.state === 'current' || record.state === 'done' || record.state === 'failed')) {
@@ -111,10 +90,8 @@ function logFacts(text: string, landing: string | null): LogFacts {
   return facts;
 }
 
-// Whether a check needs proof: its command configured now (configured, null for an archived run,
-// which reads no registry), or any trace of a run of it in the iteration: its classic record, a record
-// that cannot be read (missing proof, never "nothing to prove"), or a unified result of its step.
-// classic: whether the classic record is there (absent: the unified results alone can prove it).
+// An unreadable check record still requires proof. The classic flag means a separate check
+// record exists or could not be read. With no workspace configuration, use the saved results.
 async function required(jobs: JobStore, job: Job, step: 'tests' | 'e2e', configured: boolean | null): Promise<{ needed: boolean; classic: boolean }> {
   if (job.iteration <= 0) {
     return { needed: configured === true, classic: false };
@@ -133,17 +110,15 @@ async function required(jobs: JobStore, job: Job, step: 'tests' | 'e2e', configu
   return { needed: runs === 'unreadable' || runs.length > 0, classic: false };
 }
 
-// The unified results of the check's runs on the job's iteration, oldest first: every attempt file
-// of the check in the job's directory (<stem>-<N>.result-<attempt>.json), each read back whole
-// (readCommandAttempt); 'unreadable' when the directory cannot be listed or any one of them cannot be
-// read, so neither an absent check nor an older result stands in for it.
+// Read <stem>-<N>.result-<attempt>.json in attempt ID order. Any unreadable attempt
+// invalidates the set so an older pass cannot stand in for a missing result.
 async function unifiedRuns(jobs: JobStore, job: Job, step: 'tests' | 'e2e'): Promise<ReviewResult[] | 'unreadable'> {
   const classic = commandClassic(jobs.dir(job.workspace, job.ticket), step, job.iteration);
   const prefix = `${basename(classic).slice(0, -'.json'.length)}.result-`;
   let names: string[];
   try {
     names = await readdir(dirname(classic));
-  } catch (error) { // no directory: no run; any other failure: the runs are not known
+  } catch (error) { // A missing directory has no attempts.
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : 'unreadable';
   }
   const attempts = names.filter((name) => name.startsWith(prefix) && name.endsWith('.json')).map((name) => name.slice(prefix.length, -'.json'.length)).sort();
@@ -159,20 +134,15 @@ async function unifiedRuns(jobs: JobStore, job: Job, step: 'tests' | 'e2e'): Pro
   return runs;
 }
 
-// Whether the result's evidence proves its run: at least one file listed, each one readable as the
-// evidence route reads it (evidenceBytes); an e2e attempt's comparison with the frozen target proves
-// nothing of the run and is left out.
+// A comparison with the frozen target cannot prove the check ran.
 async function readableEvidence(jobs: JobStore, job: Job, result: ReviewResult): Promise<boolean> {
   const jobDir = jobs.dir(job.workspace, job.ticket);
   const files = result.evidence.filter((entry) => entry.kind !== 'comparison');
   return files.length > 0 && (await Promise.all(files.map((entry) => evidenceBytes(jobDir, result, entry.path)))).every((bytes) => bytes !== undefined);
 }
 
-// An archived run without its classic record: the latest unified result of the check proves a pass
-// when it passed with a command proof on the reviewed tree (both known and the same) and readable
-// evidence; a reuse only when its source attempt is a pass of its own run, of the same command, on
-// the same tree, with readable evidence. Its end the proof's, on a reuse the source's. Anything else
-// (an unreadable result among them included) proves nothing.
+// An archived check without a separate check record must prove the reviewed tree. A reuse
+// must cite a direct pass of the same command and tree with readable evidence.
 async function unifiedPass(jobs: JobStore, job: Job, step: 'tests' | 'e2e', tree: string | null): Promise<{ ended_at: string } | undefined> {
   const runs = await unifiedRuns(jobs, job, step);
   const latest = runs === 'unreadable' ? undefined : runs.at(-1);
@@ -192,12 +162,7 @@ async function unifiedPass(jobs: JobStore, job: Job, step: 'tests' | 'e2e', tree
   return (await readableEvidence(jobs, job, source)) ? { ended_at: original.ended_at } : undefined;
 }
 
-// The proof of the tests and the e2e run of the job's iteration on its reviewed tree (deliveryEvidence,
-// each cited evidence file readable; for a live job, of the command configured now: each cited
-// attempt's command_proof is of it), and when that leaves a configured check of a live job unproved, the automatic landing's own proof on
-// the prepared commit (commandProved, once changeProof says it carries the reviewed change: a pass, or
-// an accepted failure when the result that proves it is the user's Accept); the end of
-// the tests' pass (the cited attempt's, or the one commandProved names: the original run's on a reuse).
+// Use a prepared commit's proof only after changeProof verifies it carries the reviewed change.
 async function proofs(jobs: JobStore, job: Job, workspace: Workspace | null): Promise<{ evidence: DeliveryView['evidence']; test_passed_at: string | null }> {
   const asked = {
     tests: await required(jobs, job, 'tests', workspace === null ? null : workspace.testCommand !== undefined),
@@ -211,7 +176,6 @@ async function proofs(jobs: JobStore, job: Job, workspace: Workspace | null): Pr
   const meta = job.iteration > 0 ? await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined) : undefined;
   const tree = meta?.commit_tree ?? null;
   let testEnd: string | null = null;
-  // An archived run whose classic record is gone: its unified results alone prove what they can.
   if (workspace === null) {
     for (const step of (['tests', 'e2e'] as const).filter((each) => needed[each] && !asked[each].classic)) {
       const pass = await unifiedPass(jobs, job, step, tree);
@@ -228,13 +192,13 @@ async function proofs(jobs: JobStore, job: Job, workspace: Workspace | null): Pr
       if (!needed[step] || found.gaps.some((gap) => gap.step === step) || refs.length === 0) {
         continue;
       }
-      // A live job's proof is of the command configured now: a pass of another command proves nothing.
+      // A configured check must prove the command in the live workspace.
       const configured = workspace === null ? undefined : step === 'tests' ? workspace.testCommand : workspace.e2eCommand;
       const cited = await Promise.all(refs.map((ref) => readCommandAttempt(jobs, job, step, ref.iteration, ref.attempt)));
       if (configured !== undefined && !cited.every((attempt) => attempt?.command_proof?.command_sha256 === commandSha256(configured))) {
         continue;
       }
-      // Each cited file read as the evidence route reads it: a listed file that cannot be read proves nothing.
+      // Read cited files through the same checks as the evidence route.
       const jobDir = jobs.dir(job.workspace, job.ticket);
       const readable = await Promise.all(refs.map(async (ref, index) => cited[index] !== undefined && (await evidenceBytes(jobDir, cited[index]!, ref.path)) !== undefined));
       if (!readable.every(Boolean)) {
@@ -256,7 +220,6 @@ async function proofs(jobs: JobStore, job: Job, workspace: Workspace | null): Pr
       const preparedTree = change.missing === undefined ? change.preparedTree : undefined;
       for (const step of preparedTree === undefined ? [] : unproved) {
         const command = (step === 'tests' ? workspace.testCommand : workspace.e2eCommand)!;
-        // What proved it says which: a pass, or an Accept of a proved failure (never read again apart).
         const proved = await commandProved(jobs, job, step, tree, command, preparedTree!);
         if (!('gap' in proved)) {
           evidence[step] = proved.accepted ? 'accepted_failure' : 'passed';
@@ -272,9 +235,8 @@ async function proofs(jobs: JobStore, job: Job, workspace: Workspace | null): Pr
   return { evidence, test_passed_at: testEnd };
 }
 
-// The record of the run's current revision that owns it, else the record its dispatched recovery
-// names (landing_recovery), else the revision's record released (finished without an archive): the
-// match, by the record's own id and key.
+// Prefer the record owning the current revision, then the recovery's record, then any
+// record for the current revision.
 function matchRecord(listed: Listed, job: Job): { id: string; record: LandingRecord } | undefined {
   const sha = job.prepared_commit;
   const id = sha !== null && FULL_OID.test(sha) ? landingId({ workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, iteration: job.iteration, sha }) : null;
@@ -284,10 +246,8 @@ function matchRecord(listed: Listed, job: Job): { id: string; record: LandingRec
     ?? ofRun.find((entry) => entry.id === id);
 }
 
-// The rail's steps: each step done or not (failed: it stopped there), a step before a done one done
-// too (the steps run in order: a merged run's earlier conflict is behind it), except a step alone (a
-// proof: its own state only, never implied by later steps); the first one not done is the current
-// one, or the failed one, and those after it wait.
+// A completed landing step marks earlier steps done on the rail, even after a conflict.
+// The tests row needs its own proof and cannot mark an earlier step done.
 function rail(rows: Array<{ label: string; done: boolean; failed?: boolean; detail?: string | null; alone?: boolean }>): LandingStep[] {
   const lastDone = rows.findLastIndex((row) => row.done && row.alone !== true);
   const done = rows.map((row, index) => row.done || (index < lastDone && row.alone !== true));
@@ -298,8 +258,6 @@ function rail(rows: Array<{ label: string; done: boolean; failed?: boolean; deta
   }));
 }
 
-// The rail's tests step by what proves the tests: a proved pass ("Tests passed", the only pass), a
-// failure the user accepted, no test command to prove, or no proof yet (the step still to come).
 const TEST_STEPS: Readonly<Record<CheckProof, { label: string; detail: string | null }>> = {
   passed: { label: 'Tests passed', detail: null },
   accepted_failure: { label: 'Tests failed, accepted by you', detail: 'The tests failed on this change and you accepted the failure.' },
@@ -307,9 +265,6 @@ const TEST_STEPS: Readonly<Record<CheckProof, { label: string; detail: string | 
   missing: { label: 'No proved test pass', detail: 'No passing test run proves the change as it is now.' },
 };
 
-// The rail of a run the factory lands: the proof, the MR text, the base, the push and the merge
-// request, the merge and the archive, then the update of a landing that had one (withUpdate), from the
-// job, its log and its landing record.
 function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: LogFacts; record: LandingRecord | undefined; recovering: boolean }): LandingStep[] {
   const { facts, record } = input;
   const base = facts.base;
@@ -345,9 +300,6 @@ function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: Log
   ]);
 }
 
-// The phases of such an update and the steps of the record (each a command, restart or smoke) each
-// ends with: the pull, the build (npm ci when the lockfile changed, the build, the typecheck: the
-// typecheck ends it), the restart and the installed smoke.
 const UPDATE_PHASES: ReadonlyArray<{ word: string; steps: (name: string) => boolean; last: (name: string) => boolean }> = [
   { word: 'pull', steps: (name) => name.startsWith('git pull'), last: (name) => name.startsWith('git pull') },
   { word: 'build', steps: (name) => name === 'npm ci' || name === 'npm run build' || name === 'npm run typecheck', last: (name) => name === 'npm run typecheck' },
@@ -355,11 +307,6 @@ const UPDATE_PHASES: ReadonlyArray<{ word: string; steps: (name: string) => bool
   { word: 'smoke test', steps: (name) => name === 'smoke', last: (name) => name === 'smoke' },
 ];
 
-// The update step's detail: before the update and once it updated the install, its phases; while it
-// runs or after it failed, each phase as the record's steps say (done: its last step ended 0; failed:
-// a step of it ended otherwise or never ended; the first phase neither runs, or failed when the update
-// failed without a step that says where; the rest wait), a rollback (a git reset step) said, and the
-// failure's reason before it.
 function updateProgress(record: LandingRecord | undefined, updated: boolean, failure: string | null): string {
   const recorded = Object.entries(record?.steps ?? {});
   if (updated || record === undefined || (recorded.length === 0 && failure === null && record.status !== 'updating')) {
@@ -377,11 +324,8 @@ function updateProgress(record: LandingRecord | undefined, updated: boolean, fai
   return failure === null ? progress : `${failure} ${progress}`;
 }
 
-// The delivery of a live job (see the top of the file). read: the job's events.jsonl as jobDetail
-// read it, the landing records it listed, whether the job has its MR text.
+// This view is read-only. A fresh eligibility refusal takes precedence over a saved landing reason.
 export async function deliveryView(jobs: JobStore, job: Job, setup: DeliverySetup, read: { events: string; landings: Listed; mrText: boolean }): Promise<DeliveryView> {
-  // A workspace the registry does not resolve (none behind the dashboard, or removed) lands nothing by
-  // itself: its landing reads as off, without a log line on every read of the detail.
   const workspace = await setup.deliveryWorkspace(job.workspace).catch(() => null);
   const autoLand = workspace?.autoLand === true;
   const proof = await proofs(jobs, job, workspace);
@@ -389,7 +333,6 @@ export async function deliveryView(jobs: JobStore, job: Job, setup: DeliverySetu
   const facts = logFacts(read.events, matched?.id ?? null);
   const record = matched?.record;
   const owning = record !== undefined && OWNING_STATUSES.includes(record.status);
-  // A recovery under way: the factory's own run, until the job is ready again (the eligibility decides then) or waits for the user.
   const recovering = job.landing_recovery !== undefined && matched?.id === job.landing_recovery.landing_id && RECOVERING_STATES.includes(job.state);
   const released = record !== undefined && record.status === 'finished' && record.archive_dir === null && record.result !== null && record.result.code !== 'recovery';
   let mode: DeliveryView['mode'] = autoLand && (owning || recovering) ? 'automatic' : 'manual';
@@ -416,11 +359,8 @@ export async function deliveryView(jobs: JobStore, job: Job, setup: DeliverySetu
   };
 }
 
-// The delivery of an archived run: job is its record with ticket the archived directory's name (the
-// job store reads that directory by it), record the landing record whose archive_dir is that
-// directory and whose key is the run's (undefined: landed by hand). Automatic with that record, its
-// rail through its archive (or the update, when it had one); manual without one. Only the
-// archive's own files and the record are read: no registry, no newer run of the ticket.
+// Pass the archive directory name as job.ticket so all reads stay in the archived run.
+// Pass its matching landing record, if any. This view does not read the registry.
 export async function archivedDelivery(jobs: JobStore, job: Job, read: { events: string; record: LandingRecord | undefined; mrText: boolean }): Promise<DeliveryView> {
   const record = read.record;
   const facts = logFacts(read.events, record === undefined ? null : landingId(record.key));

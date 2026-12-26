@@ -1,24 +1,6 @@
-// sf serve's automatic landing of the factory's own ready jobs (auto_land in workspaces.json, only software-factory without product: src/registry.ts), under
-// the user's standing approval of 2026-12-13 (the push, the merge request's creation and merge, the simplification Skip; that workspace alone; autoLand read live
-// by both engines). Passes run after sf serve's recovery, on every ready or pushed state change and every five seconds, never overlapping: the records are
-// reconciled, then, unless a record owns the slot or cannot be read, sf update runs or the run queue is held, at most one job is claimed.
-// Eligible: an opted-in workspace's job, ready_for_human_review or pushed, that auto-land-eligibility.ts finds eligible: without continues (the
-// refusal reported once per revision), in its current iteration, not pushed from handed_over, no cut-off hand-over step; every lands_after ticket merged
-// (Setup.dependencyStates, fresh), a builds_on ticket merged and moved off; its prepared commit's tree the reviewed commit_tree, or its change from the target it was prepared on exactly the reviewed
-// change (auto-land-evidence.ts); the review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other); the test
-// and e2e commands, when configured, proved passed with the command configured now: on classic by the iteration's record and its embedded output, on the
-// reviewed tree or the prepared commit's (the record and its attachment on one tree), else on the reviewed tree by the unified results (a pass, a reuse on
-// the same tree and command, or a failure the user accepted) and a readable evidence file; on the workflow engine by those results alone, a pass on either
-// tree, an Accept on the reviewed tree only.
-// Anything missing stays with the user, its reason recorded once as the job's landing_exclusion event (never notified). Order: the latest readiness, oldest first (else the push's time, else updated_at), then workspace and ticket.
-// The claim, under the operation lock with the job read again, creates <stateDir>/auto-land/<id>.json exclusively before any effect (id: the SHA-256 hex of
-// [workspace, ticket, created_at, iteration, sha]); a record not finished owns the slot and its ticket (Start, Reset, the Archive, Merged — archive, the pass of
-// merged jobs and the merge request actions refuse it). Landing: the push and the merge request, origin's branch the attempted commit, the merge check and the
-// merge (MrPart); a forge error is a landing only when the fetched base contains the commit; marked once (merged_on_target), then archived with its Task file.
-// A conflict goes to recovery at once; a failed or timed-out check retries once on a calm machine (the 5-minute load below availableParallelism, sampled every
-// 30 s) or after 30 minutes, then goes to recovery with its diagnostic and output tail (auto-land-recovery.ts); a cancelled check leaves the job pushed; any
-// other refusal leaves the revision to the user. A landing ends with its archive; src/auto-update.ts installs what landed, apart from it. A record that
-// an earlier version left waiting for its update (planner_wait) or in it (updating) is finished at the next pass.
+// Land opted-in software-factory jobs under the standing delegation in ADR 0006,
+// Decision modes, batches and the arbiter. Claim a revision before changing it.
+// An unfinished record owns the landing slot and its ticket through recovery or archive.
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile } from 'node:fs/promises';
 import { availableParallelism, loadavg } from 'node:os';
@@ -45,25 +27,22 @@ import { recoveryFix } from './auto-land-recovery.js';
 import { landingEligibility, landingEvidence } from './auto-land-eligibility.js';
 import { claimFields, confirmedMerge, RECOVERED_REVISION } from './workflow-landing-recovery.js';
 
-export const AUTO_LAND_DIR = 'auto-land'; // the records' folder in the state directory
-export const LANDING_STATUSES = ['pending', 'retry_wait', 'recovering', 'archiving', 'planner_wait', 'updating', 'finished'] as const; // a record's steps, in order
+export const AUTO_LAND_DIR = 'auto-land';
+export const LANDING_STATUSES = ['pending', 'retry_wait', 'recovering', 'archiving', 'planner_wait', 'updating', 'finished'] as const;
 export type LandingStatus = (typeof LANDING_STATUSES)[number];
-export const OWNING_STATUSES: readonly LandingStatus[] = LANDING_STATUSES.filter((status) => status !== 'finished'); // they own the slot and the ticket
+// Each unfinished status owns both the slot and the ticket.
+export const OWNING_STATUSES: readonly LandingStatus[] = LANDING_STATUSES.filter((status) => status !== 'finished');
 
-// The pass's timer, the retry's waits.
 export const PASS_EVERY_MS = 5_000, CHECK_RETRY_CAP_MS = 30 * 60_000, LOAD_SAMPLE_MS = 30_000;
-// What the report (once per revision) of a job that continues another ticket's merge request says.
 export const CONTINUES_REFUSAL = "continues another ticket's MR: lands by hand";
-// The result of a landing that merged and archived its job.
 export const LANDED_CODE = 'landed';
 const LANDED = { code: LANDED_CODE, reason: 'Merged and archived.' };
 
 const iso = z.iso.datetime();
 export const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/u, oid = z.string().regex(FULL_OID);
 const mrSchema = z.strictObject({ host: z.enum(['github', 'gitlab']), number: z.number().int().min(1), url: z.string().min(1) });
-// A landing record: its key; status; ready_at, the readiness it was sorted by; retries of the merge check (0 or 1); the retry's deadline; request_id (unused: null);
-// merge_commit and archive_dir once known; the merge request; steps, what the job's runner marks of a recovery; the result. Only records of an earlier version, whose
-// landing went on with an update, hold the update's deadline and start, when it asked for a restart by hand, its updater, each of its steps' exit codes and its outcome.
+// Keep the update fields readable for saved records. ready_at is the readiness time,
+// which can precede the claim.
 const recordSchema = z.strictObject({
   key: z.strictObject({ workspace: z.string().min(1), ticket: z.string().min(1), created_at: iso, iteration: z.number().int().min(0), sha: oid }),
   status: z.enum(LANDING_STATUSES), ready_at: iso, retries: z.union([z.literal(0), z.literal(1)]),
@@ -76,13 +55,12 @@ export type LandingRecord = z.output<typeof recordSchema>;
 export type LandingKey = LandingRecord['key'];
 export type LandingMr = NonNullable<LandingRecord['mr']>;
 
-// The landing's id: the SHA-256 (hex) of the JSON array [workspace, ticket, created_at, iteration, sha] (LANDING_ID its form); its record's path.
+// Keep the ID calculation stable so a saved claim continues to cover its revision.
 export const landingId = (key: LandingKey): string => createHash('sha256').update(JSON.stringify([key.workspace, key.ticket, key.created_at, key.iteration, key.sha])).digest('hex');
 export const LANDING_ID = /^[0-9a-f]{64}$/;
 const landingDir = (stateDir: string): string => join(stateDir, AUTO_LAND_DIR);
 export const landingPath = (stateDir: string, id: string): string => join(landingDir(stateDir), `${id}.json`);
 
-// The records' folder, made when missing; refused (landing_dir_unsafe) when it is a link or no folder.
 async function ensureDir(stateDir: string): Promise<string> {
   const dir = landingDir(stateDir);
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -93,7 +71,7 @@ async function ensureDir(stateDir: string): Promise<string> {
   return dir;
 }
 
-// One record: undefined when there is none; refused (landing_record_invalid) when it is a link, no regular file, or does not parse.
+// Return undefined for a missing record. Malformed JSON throws before schema validation.
 export async function readLanding(stateDir: string, id: string): Promise<LandingRecord | undefined> {
   const path = landingPath(stateDir, id);
   const found = await lstat(path).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
@@ -104,8 +82,8 @@ export async function readLanding(stateDir: string, id: string): Promise<Landing
   return parsed?.data;
 }
 
-// Every record, and the ids of the files that could not be read (a link, a non-regular file, an invalid one; the folder itself when it is a link, no
-// folder, or its lstat or listing fails but for ENOENT, EACCES among them): those leave the ownership unresolved. No folder (ENOENT): none.
+// A missing directory has no records. Use AUTO_LAND_DIR in unreadable when the directory
+// itself cannot be listed safely. Any unreadable entry leaves ownership unresolved.
 export async function listLandings(stateDir: string): Promise<{ records: Array<{ id: string; record: LandingRecord }>; unreadable: string[] }> {
   const dir = landingDir(stateDir);
   const top = await lstat(dir).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : null));
@@ -121,7 +99,6 @@ export async function listLandings(stateDir: string): Promise<{ records: Array<{
   return { records, unreadable };
 }
 
-// The job store port of the landing's transition-free MR creation and merge: each merge_request event marked as the landing's (auto_land), no decision row.
 export function landingStore(store: JobStorePort, landingId: string): JobStorePort {
   const mark = (record: EventRecord): EventRecord => ('type' in record && record.type === 'merge_request' ? { ...record, auto_land: { landing_id: landingId } } : record);
   const jobs = new Proxy(store.jobs, { get: (target, name) => (name === 'appendEvent' ? (w: string, t: string, record: EventRecord) => target.appendEvent(w, t, mark(record))
@@ -129,15 +106,13 @@ export function landingStore(store: JobStorePort, landingId: string): JobStorePo
   return { jobs, job: (w, t) => store.job(w, t), transition: (...args) => store.transition(...args) };
 }
 
-// The record replaced atomically (a temporary file renamed over it, never through a link).
 export async function writeLanding(stateDir: string, id: string, record: LandingRecord): Promise<void> {
   await ensureDir(stateDir);
   await writeFileAtomic(landingPath(stateDir, id), Buffer.from(`${JSON.stringify(recordSchema.parse(record), null, 2)}\n`));
 }
 
-// The claim: the record published whole or not at all, exclusively (publishOnce: a complete file linked to its name, which
-// an existing file or link refuses); false when the id has a record already (a revision is attempted once), looked up
-// first, so that it is the answer on a full disk too.
+// Publish the complete record exclusively before any landing effects.
+// Check for an existing claim before writing so a full disk can still return false.
 export async function claimLanding(stateDir: string, id: string, record: LandingRecord): Promise<boolean> {
   await ensureDir(stateDir);
   const path = landingPath(stateDir, id);
@@ -155,18 +130,15 @@ export async function claimLanding(stateDir: string, id: string, record: Landing
   return true;
 }
 
-// The record that owns the ticket (a status of OWNING_STATUSES), if any; 'unresolved' while a record or the folder cannot be read (it might).
 export async function landingOwner(stateDir: string, workspace: string, ticket: string): Promise<{ id: string; record: LandingRecord } | 'unresolved' | undefined> {
   return ticketLandingOwner(await listLandings(stateDir), workspace, ticket);
 }
 
-// landingOwner's rule over one listLandings result (the dashboard reads it once per payload): an unreadable record or folder first.
 export function ticketLandingOwner(listed: Awaited<ReturnType<typeof listLandings>>, workspace: string, ticket: string): { id: string; record: LandingRecord } | 'unresolved' | undefined {
   return listed.unreadable.length > 0 ? 'unresolved' : listed.records.find(({ record }) => OWNING_STATUSES.includes(record.status) && record.key.workspace === workspace && record.key.ticket === ticket);
 }
 
-// The fence of an action on the ticket while the automatic landing owns it, failing closed: refused with code (landing_in_progress
-// by default) unless the action is the owning landing's own (landingId), and while the ownership cannot be resolved.
+// An unreadable record can own any ticket, so block even actions carrying a landing ID.
 export async function checkLandingFence(stateDir: string, workspace: string, ticket: string, landingId?: string, code = 'landing_in_progress'): Promise<void> {
   const owner = await landingOwner(stateDir, workspace, ticket);
   if (owner === 'unresolved' || (owner !== undefined && owner.id !== landingId)) {
@@ -175,20 +147,17 @@ export async function checkLandingFence(stateDir: string, workspace: string, tic
   }
 }
 
-// The landing's texts redacted: every key by its form, every environment value of 8+ characters (the forge tokens) and Claude Code's credentials (Redactor.freeText).
 let redactor: Redactor | undefined;
 export function scrubText(text: string): string {
   redactor ??= new Redactor({ cwd: process.cwd() });
   return scrubCredentials(redactor.freeText(text));
 }
 
-// A detail as an event, a notification and the Stream show it: scrubbed, the state folder as <state>, one line, at most 500 characters.
 export function scrubDetail(text: string, stateDir: string): string {
   const scrubbed = scrubText(text).replaceAll(stateDir, '<state>').replace(/\s+/gu, ' ').trim();
   return scrubbed.length > 500 ? `${scrubbed.slice(0, 499)}…` : scrubbed;
 }
 
-// Whether the job's log holds a landing_exclusion of the run and iteration with the landing's ID and detail.
 async function hasExclusion(jobs: JobStore, job: Job, id: string | null, detail: string): Promise<boolean> {
   const text = await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch(() => '');
   return text.split('\n').some((line) => {
@@ -198,48 +167,40 @@ async function hasExclusion(jobs: JobStore, job: Job, id: string | null, detail:
     try {
       const record = JSON.parse(line) as { iteration?: unknown; created_at?: unknown; landing_id?: unknown; detail?: unknown };
       return record.iteration === job.iteration && record.created_at === job.created_at && record.landing_id === id && record.detail === detail;
-    } catch { // a line that is not JSON is no exclusion
+    } catch { // Malformed JSON does not count as an exclusion.
       return false;
     }
   });
 }
 
-// Whether the job's log holds an auto_land event of the landing with the action.
 async function hasLandingEvent(jobs: JobStore, workspace: string, name: string, id: string, action: AutoLandAction): Promise<boolean> {
   const text = await readFile(jobs.eventsPath(workspace, name), 'utf8').catch(() => '');
   return text.split('\n').some((line) => line.includes('"type":"auto_land"') && line.includes(`"landing_id":"${id}"`) && line.includes(`"action":"${action}"`));
 }
 
-// What the automatic landing needs of sf serve.
 export interface AutoLandPorts {
   stateDir: string; jobs: JobStore; locks: Pick<LockPort, 'locked' | 'gitLocked'>; resolve(name: string): Promise<Workspace>;
-  // MrPart.createMergeRequest and mergeMergeRequest with the landing's id (and the job and attempt it began on, and its push's approval under the user's standing delegation: the run and the prepared commit it verified; the attempted commit and the check's observer).
   createMergeRequest(workspace: string, ticket: string, landing: { id: string; job: Job; attempt: DeliveryAttempt; approval: { run: string; oid: string } }): Promise<MrOutcome>;
   mergeMergeRequest(workspace: string, ticket: string, landing: { id: string; sha: string; onOutcome: (observed: MergeCheckObservation) => void }): Promise<{ mr: JobMr }>;
-  // The landing marked once (archive.ts markLanded; the job when marked); the job archived with its Task file (ControlPart.archiveFinished); an archived
-  // job's Task file moved (Setup.archiveTicket); the runner's recover_landing request (ControlPart.request).
   markLanded(job: Job, id: string, commit: string | null): Promise<Job | undefined>; archive(workspace: string, ticket: string, id: string): Promise<Retired>;
   archiveTask(workspace: string, ticket: string, id: string): Promise<void>; recover(workspace: string, ticket: string, request: { landing_id: string; fix: string }): Promise<unknown>;
-  // updating: whether an update has not ended yet, its smoke test included (AutoUpdate.moving); an action's notification (landingNotifier).
   dependencyStates(refs: TicketRef[], options: { fresh: boolean }): Promise<DependencyRow[]>; updating(): boolean | Promise<boolean>; queueHeld(): Promise<boolean>;
   notify(workspace: string, ticket: string, action: AutoLandAction, detail: string): void;
-  // origin's tip of the branch ('' when unreadable) and whether origin's fetched base contains the commit; default: Git in the checkout under its Git lock.
+  // An empty remote tip means no readable branch. The base check uses the fetched origin ref.
   remoteTip?: (workspace: Workspace, branch: string) => Promise<string>; baseContains?: (workspace: Workspace, base: string, sha: string) => Promise<boolean>;
-  // The clock (ms), the 5-minute load average and the parallelism it is compared with, the log.
+  // The clock returns milliseconds. The load port returns the five-minute average.
   clock?: () => number; load?: () => number; parallelism?: () => number; log?: (line: string) => void;
 }
 
-// What became of the merge, for the record's next step; a candidate: the job, its workspace, the time it is sorted by and its attempted commit.
 type Landed = { kind: 'archive' } | { kind: 'retry'; observed: MergeCheckObservation } | { kind: 'recover'; observed: MergeCheckObservation } | { kind: 'release'; code: string; reason: string };
 interface Candidate { job: Job; workspace: Workspace; readyAt: string; sha: string }
 
-// sf serve's automatic landing: its serialized passes (pass), the eligible jobs (candidates) and their evidence (evidence), each record's steps.
 export class AutoLand {
   readonly #ports: AutoLandPorts;
   #running: Promise<void> | undefined;
   #lastSample = Number.NEGATIVE_INFINITY;
   #again = false; #calm = false; #closed = false;
-  readonly #logged = new Set<string>(); // the problems logged
+  readonly #logged = new Set<string>();
 
   constructor(ports: AutoLandPorts) {
     this.#ports = ports;
@@ -249,7 +210,6 @@ export class AutoLand {
   #iso = (offset = 0): string => new Date(this.#now() + offset).toISOString();
   #log = (line: string): void => (this.#ports.log ?? ((text: string) => console.error(text)))(line);
 
-  // Once per key until it clears: a repeated problem is logged once.
   #logOnce(key: string, line: string): void {
     if (!this.#logged.has(key)) {
       this.#logged.add(key);
@@ -257,10 +217,11 @@ export class AutoLand {
     }
   }
 
-  // No pass starts after close; one under way ends on its own.
+  // Closing lets the pass in progress finish and suppresses further passes.
   close = (): void => void (this.#closed = true);
 
-  // One pass, serialized: a pass asked while one runs runs once more after it. Never rejects.
+  // Coalesce requests that arrive during a pass into one more pass.
+  // Log landing errors here so callers can schedule passes without catching them.
   pass(): Promise<void> {
     if (this.#closed || this.#running !== undefined) {
       this.#again = this.#running !== undefined;
@@ -287,10 +248,10 @@ export class AutoLand {
         await this.#advance(id, record);
       }
     }
-    if (listed.unreadable.length > 0) { // ownership unresolved: no claim
+    if (listed.unreadable.length > 0) {
       return this.#logOnce(`unreadable ${listed.unreadable.join(',')}`, `The automatic landing claims nothing: ${listed.unreadable.length} landing record(s) cannot be read (${listed.unreadable.join(', ')}).`);
     }
-    const after = await listLandings(stateDir); // a slot owned or unresolved, an update or a held queue: no claim
+    const after = await listLandings(stateDir); // Advancing records can change who owns the slot.
     if (after.unreadable.length > 0 || after.records.some(({ record }) => OWNING_STATUSES.includes(record.status)) || (await this.#ports.updating()) || (await this.#ports.queueHeld())) return;
     for (const candidate of await this.candidates()) {
       const claimed = await this.#claim(candidate);
@@ -301,7 +262,6 @@ export class AutoLand {
     }
   }
 
-  // The eligible jobs, in the order they land.
   async candidates(): Promise<Candidate[]> {
     const { jobs } = this.#ports;
     const found: Candidate[] = [];
@@ -325,8 +285,6 @@ export class AutoLand {
       || a.job.workspace.localeCompare(b.job.workspace) || a.job.ticket.localeCompare(b.job.ticket));
   }
 
-  // The job's eligibility (auto-land-eligibility.ts): an eligible job is a candidate; a continues refusal is reported once (notified);
-  // an exclusion stays with the user, recorded once (#exclude, never notified), a missing proof logged once as well.
   async #eligible(job: Job, workspace: Workspace): Promise<Candidate | undefined> {
     const found = await landingEligibility({ ...this.#ports, evidence: (at, where, sha) => this.evidence(at, where, sha) }, job, workspace);
     switch (found.kind) {
@@ -346,8 +304,7 @@ export class AutoLand {
     }
   }
 
-  // An exclusion recorded: under the operation lock, with the job read again and still the same run, iteration, state and prepared
-  // commit, a landing_exclusion event unless the log has one of the run and iteration with the same ID and detail. Never notified.
+  // Reread the job under the lock so an exclusion cannot be attached to a changed revision.
   async #exclude(job: Job, id: string | null, reason: string): Promise<void> {
     const { jobs, locks, stateDir } = this.#ports;
     const detail = scrubDetail(reason, stateDir);
@@ -363,13 +320,10 @@ export class AutoLand {
     });
   }
 
-  // Why the job's iteration lacks the evidence a landing needs, or undefined when it has it all.
   evidence(job: Job, workspace: Workspace, sha: string): Promise<string | undefined> {
     return landingEvidence(this.#ports.jobs, job, workspace, sha);
   }
 
-  // A refusal of a revision reported once: its auto_land event (refused), unless the log has one of
-  // the landing, and its notification.
   async #reportOnce(job: Job, id: string, reason: string): Promise<void> {
     const { jobs, stateDir } = this.#ports;
     if (await hasLandingEvent(jobs, job.workspace, job.ticket, id, 'refused')) {
@@ -380,10 +334,7 @@ export class AutoLand {
     this.#ports.notify(job.workspace, job.ticket, 'refused', detail);
   }
 
-  // The claim: under the operation lock, with the job read again and still the candidate (state,
-  // created_at, iteration, prepared commit), not marked merged (merged_on_target: the pass of merged jobs or Merged — archive,
-  // before its Archive), and no record owning the ticket, the record created exclusively. undefined when it was not claimed.
-  // An update that began since the pass looked refuses it too, asked last: the updater is started under the same lock (src/auto-update.ts), so the two never cross.
+  // Recheck the updater under the operation lock because it starts under the same lock.
   async #claim(candidate: Candidate): Promise<{ id: string; record: LandingRecord } | undefined> {
     const { jobs, locks, stateDir } = this.#ports;
     const { job, sha } = candidate;
@@ -391,6 +342,7 @@ export class AutoLand {
     const id = landingId(key);
     return locks.locked(async () => {
       const current = await jobs.read(job.workspace, job.ticket).catch(() => undefined);
+      // The merge marker blocks a new claim even if the job has yet to be archived.
       if (current === undefined || current.created_at !== job.created_at || current.iteration !== job.iteration || current.state !== job.state || current.prepared_commit !== sha
         || (await mergedOnTarget(jobs.eventsPath(job.workspace, job.ticket)))) {
         return undefined;
@@ -410,16 +362,15 @@ export class AutoLand {
 
   #write = async (id: string, record: LandingRecord): Promise<LandingRecord> => (await writeLanding(this.#ports.stateDir, id, record), record);
 
-  // The record's next step, by its status.
   async #advance(id: string, start: LandingRecord): Promise<void> {
     let record = start;
     switch (record.status) {
-      case 'pending': // cut off (a pass takes its own claim and retry on at once): it goes on from where it stood
+      case 'pending':
         await this.#land(id, record);
         return;
       case 'retry_wait':
         if (this.#retryDue(record)) {
-          await this.#land(id, await this.#write(id, { ...record, status: 'pending', retries: 1, check_deadline: null })); // its retry event went out with retry_wait
+          await this.#land(id, await this.#write(id, { ...record, status: 'pending', retries: 1, check_deadline: null }));
         }
         return;
       case 'recovering':
@@ -428,7 +379,7 @@ export class AutoLand {
       case 'archiving':
         await this.#archive(id, record);
         return;
-      case 'planner_wait': // of an earlier version, both: merged and archived
+      case 'planner_wait': // Saved update states finish without an update here.
       case 'updating':
         await this.#finish(id, { ...record, result: record.result ?? LANDED });
         return;
@@ -437,8 +388,6 @@ export class AutoLand {
     }
   }
 
-  // The retry is due at the deadline, or once the 5-minute load is below the parallelism (sampled
-  // at most every LOAD_SAMPLE_MS).
   #retryDue(record: LandingRecord): boolean {
     if (record.check_deadline !== null && this.#now() >= Date.parse(record.check_deadline)) {
       return true;
@@ -450,13 +399,11 @@ export class AutoLand {
     return this.#calm;
   }
 
-  // The job of the record's key, as it is now; undefined when gone or another job or revision.
   async #keyJob(record: LandingRecord): Promise<Job | undefined> {
     const job = await this.#ports.jobs.read(record.key.workspace, record.key.ticket).catch(() => undefined);
     return job !== undefined && job.created_at === record.key.created_at && job.iteration === record.key.iteration && job.prepared_commit === record.key.sha ? job : undefined;
   }
 
-  // An auto_land event of the record's current job, and its notification.
   async #event(record: LandingRecord, id: string, action: AutoLandAction, detail: string): Promise<void> {
     const { jobs, stateDir } = this.#ports;
     const { workspace, ticket } = record.key;
@@ -469,14 +416,11 @@ export class AutoLand {
     this.#ports.notify(workspace, ticket, action, text);
   }
 
-  // The revision left to the user: the record finished with the reason, its refused event.
   async #release(id: string, record: LandingRecord, code: string, reason: string): Promise<void> {
     await this.#finish(id, { ...record, result: { code, reason: scrubDetail(reason, this.#ports.stateDir) } });
     await this.#event(record, id, 'refused', `${code}: ${reason}`);
   }
 
-  // The landing of a pending record: the push and the merge request, the remote branch, the check
-  // and the merge; then the archive, a retry, the recovery or the release.
   async #land(id: string, start: LandingRecord): Promise<void> {
     let record = start;
     const outcome = await this.#landing(id, record).catch(async (error: unknown): Promise<Landed> => {
@@ -502,19 +446,18 @@ export class AutoLand {
     const { stateDir, locks } = this.#ports;
     const { workspace: workspaceName, ticket, sha } = record.key;
     let job = await this.#keyJob(record);
-    // A recovered revision's is taken up under the operation lock before anything else, however far it came (workflow-landing-recovery.ts, takeUpLanding).
+    // Validate the recovered revision against its original merge request before proceeding.
     const recovered = record.steps[RECOVERED_REVISION] === 1;
     const host = job !== undefined && recovered ? await this.#request(id, record, job) : undefined;
     if (host !== undefined) job = await this.#keyJob(record);
     if (job === undefined || (job.state !== 'ready_for_human_review' && job.state !== 'pushed')) {
-      // A job archived before an interruption goes on to its archive's replay; anything else is released.
+      // A missing or replaced run may be archived with its Task file still waiting to move.
       const current = await this.#ports.jobs.read(workspaceName, ticket).catch(() => undefined);
       if (current === undefined || current.created_at !== record.key.created_at) {
         return { kind: 'archive' };
       }
       return { kind: 'release', code: 'job_changed', reason: `The job is ${current.state}, iteration ${current.iteration}; the landing began on iteration ${record.key.iteration}.` };
     }
-    // Merged already (before an interruption, or on the host): marked once (logMerged writes no second mark), then archived; a recovered revision's once confirmed.
     if (job.state === 'pushed' && (job.mr?.state === 'merged' || host?.state === 'merged')) return recovered ? this.#recoveredMerge(id, record, job) : this.#mark(job, id, job.mr?.merge_commit ?? null);
     if ((await this.#ports.resolve(workspaceName)).autoLand !== true) return { kind: 'release', code: 'auto_land_off', reason: 'auto_land is off for the workspace.' };
     if (job.state === 'ready_for_human_review' || job.mr === null) {
@@ -535,7 +478,7 @@ export class AutoLand {
     let observed: MergeCheckObservation | undefined;
     try {
       const merged = await this.#ports.mergeMergeRequest(workspaceName, ticket, { id, sha, onOutcome: (seen) => void (observed = seen) });
-      if (recovered) return await this.#recoveredMerge(id, record, job); // the merge's answer names no base; not confirmed: looked up once more below, then thrown
+      if (recovered) return await this.#recoveredMerge(id, record, job);
       const marked = await this.#mark((await this.#keyJob(record)) ?? job, id, merged.mr.merge_commit ?? null);
       await this.#write(id, { ...((await readLanding(stateDir, id)) ?? record), merge_commit: merged.mr.merge_commit ?? null });
       return marked;
@@ -550,21 +493,21 @@ export class AutoLand {
       if (seen !== undefined && (seen.outcome === 'failed' || seen.outcome === 'timed_out')) {
         return record.retries === 0 ? { kind: 'retry', observed: seen } : { kind: 'recover', observed: seen };
       }
-      // A forge error on the merge (or before it): a landing only when the base contains the commit, and a recovered revision's exact request is merged too.
+      // The forge can report a failed merge after accepting it. Verify the base before releasing.
       if (recovered) return this.#recoveredMerge(id, record, job, error);
       if (await this.#baseContains(workspace, job.base, sha)) return this.#mark((await this.#keyJob(record)) ?? job, id, null);
       throw error;
     }
   }
 
-  // The push and the merge request, approved by the standing delegation (decided by rule); a failure throws, which releases the landing.
   async #request(id: string, { key }: LandingRecord, job: Job): Promise<JobMr | undefined> {
     const { error, mr } = await this.#ports.createMergeRequest(key.workspace, key.ticket, { id, job, attempt: openAttempt(), approval: { run: key.created_at, oid: key.sha } });
     if (error !== undefined) throw new FactoryError(error.code, error.message);
     return mr;
   }
 
-  // A recovered revision's merge, confirmed on the host and on the base now (confirmedMerge), then marked; failure: what its own merge failed with.
+  // The merge response omits the target branch. Verify the original request merged into the
+  // expected base and the fetched base contains the claimed commit.
   async #recoveredMerge(id: string, record: LandingRecord, job: Job, failure?: unknown): Promise<Landed> {
     const { workspace, sha } = record.key;
     const mr = await confirmedMerge(job, sha, await this.#request(id, record, job), async () => this.#baseContains(await this.#ports.resolve(workspace), job.base, sha), failure);
@@ -572,11 +515,9 @@ export class AutoLand {
     return this.#mark({ ...job, mr }, id, mr.merge_commit ?? null);
   }
 
-  // The landing marked, then to be archived; released when the job changed meanwhile.
   #mark = async (job: Job, id: string, commit: string | null): Promise<Landed> =>
     ((await this.#ports.markLanded(job, id, commit)) === undefined ? { kind: 'release', code: 'job_changed', reason: 'The job changed before its landing could be marked.' } : { kind: 'archive' });
 
-  // `git fetch --no-tags origin <base>` under the Git lock, then whether origin/<base> contains sha (the port's own answer, when given).
   async #baseContains(workspace: Workspace, base: string, sha: string): Promise<boolean> {
     if (this.#ports.baseContains !== undefined) return this.#ports.baseContains(workspace, base, sha);
     return this.#ports.locks.gitLocked(workspace.name, async () => {
@@ -585,11 +526,10 @@ export class AutoLand {
     });
   }
 
-  // The recovery: the runner's recover_landing request with the Fix; the record finished either way
-  // (dispatched, or the refusal), which releases the ticket.
   async #recover(id: string, start: LandingRecord, observed: MergeCheckObservation): Promise<void> {
     const fix = recoveryFix(observed);
-    await writeFileAtomic(`${landingPath(this.#ports.stateDir, id)}.fix`, Buffer.from(fix)); // kept for a dispatch after a restart
+    // Save the Fix before writing recovering so a restart can resend the original instructions.
+    await writeFileAtomic(`${landingPath(this.#ports.stateDir, id)}.fix`, Buffer.from(fix));
     const record = await this.#write(id, { ...start, status: 'recovering' });
     await this.#event(record, id, 'recovery', observed.outcome === 'conflict' ? 'The merge check conflicted; the base is merged into the branch.' : `The merge check ${observed.outcome === 'timed_out' ? 'timed out' : 'failed'} again; a Fix is sent.`);
     await this.#dispatch(id, record, fix);
@@ -604,11 +544,11 @@ export class AutoLand {
     }
   }
 
-  // A recovering record found by a later pass (sf serve restarted before the dispatch's answer): done when the job left pushed with this
-  // landing's record (dispatched); else dispatched again with the Fix kept beside the record (the runner takes up a cut-off attempt once, or refuses one begun on the workflow engine).
+  // Dispatch is durable once the job leaves pushed with this landing ID in its recovery fields.
+  // Otherwise resend the saved Fix. The runner refuses if the record marks the take-back started.
   async #recoverAgain(id: string, record: LandingRecord): Promise<void> {
     const job = await this.#ports.jobs.read(record.key.workspace, record.key.ticket).catch(() => undefined);
-    if (job?.landing_recovery?.landing_id === id && job.state !== 'pushed') { // dispatched: the job left pushed; still pushed, it is taken up again
+    if (job?.landing_recovery?.landing_id === id && job.state !== 'pushed') {
       await this.#finish(id, { ...record, result: { code: 'recovery', reason: 'The recovery was dispatched.' } });
       return;
     }
@@ -616,8 +556,7 @@ export class AutoLand {
     await this.#dispatch(id, record, kept ?? recoveryFix({ outcome: 'failed', diagnostic: 'The merge check did not pass; its details were not kept.', outputTail: [] }));
   }
 
-  // The archive: the job (still of the key) archived with its Task file; one archived before an
-  // interruption is found by its created_at and its Task file's move resumed. Then the landing is finished, in one write with archive_dir and result.
+  // Match an already archived run by created_at so replay moves that run's Task file.
   async #archive(id: string, record: LandingRecord): Promise<void> {
     const { jobs } = this.#ports;
     const { workspace, ticket, created_at } = record.key;
@@ -646,7 +585,7 @@ export class AutoLand {
     }
   }
 
-  // Every path that finishes a landing ends here. The steps the job's runner wrote on the record meanwhile (its recovery's marker) stay on it.
+  // Re-read the record to keep recovery markers written by the runner during dispatch.
   async #finish(id: string, record: LandingRecord): Promise<void> {
     const written = await readLanding(this.#ports.stateDir, id);
     await this.#write(id, { ...record, steps: { ...written?.steps, ...record.steps }, status: 'finished' });

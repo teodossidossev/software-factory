@@ -1,26 +1,5 @@
-// The quality floor of an effective workflow (ADR 0006): every route to a delivery step (one whose
-// action's handler is commit, handover or push) runs the tests, the e2e specs when the workspace
-// has an e2e command, at least one review and the evidence check. A step counts for a category only
-// when it is marked with that floor and fits it:
-//   tests, e2e  a command step bound solely to the registry's test_command or e2e_command setting;
-//   review      a claude_review or last_review handler run by a Claude executor, or a codex_gate
-//               handler run by a Codex executor;
-//   evidence    the builtin evidence handler.
-// and only where it surely runs: not disabled, and its `when` true under the facts resolved for
-// the job (a fact left unresolved may skip it; a result predicate always may).
-//
-// Routes follow the flow's graph as src/workflow-graph.ts numbers it: every node has an entry and
-// an exit point in depth-first child order, control moves from each point to the next (so a
-// sequence runs its children in order and a parallel group, joined only when all pass, runs every
-// child), and each transition jumps from its source's exit to its destination's entry. A branch of
-// a parallel group may also run alone up to a jump out of it, its siblings' checks not counted. A
-// route
-// misses a category when it reaches a delivery step's entry without passing the entry of a step
-// that counts for it. A transition whose `when` the facts make false is no route, nor is one from a
-// step that never runs.
-//
-// A claim with an unwaived review principle also needs its Design review and the commit after it on
-// every such route (designReviewHolds).
+// Check every delivery route against ADR 0006, "Quality floor".
+// A check earns credit only if it must run. A jump out of a parallel branch can skip its siblings.
 import { decisionBinding } from './workflow-decision-policy.js';
 import { FLOORS, type Group, isGroup, type Node, type Predicate, type Step, type Template } from './workflow-schema.js';
 import { isStockTransition, type Path } from './workflow-graph.js';
@@ -28,15 +7,12 @@ import { isStockTransition, type Path } from './workflow-graph.js';
 export type Floor = (typeof FLOORS)[number];
 const DELIVERY_HANDLERS: ReadonlySet<string> = new Set(['commit', 'handover', 'push']);
 
-// A category a route misses, at the delivery step it reaches.
 export type FloorGap = { floor: Floor; path: Path };
 
 export type FloorReport = {
-  // Each category missed, once, in FLOORS order; none when the floor holds.
+  // The first gap per category, in FLOORS order.
   gaps: FloorGap[];
-  // The IDs of the steps that fit each category, are not disabled or ruled out by the facts and lie
-  // on a route from the flow's entry to a delivery step: the checks that can run before delivery,
-  // one in a parallel branch beside a delivery step's included.
+  // Checks that may run before delivery, including in a sibling of the delivery branch.
   eligible: Record<Floor, string[]>;
 };
 
@@ -57,8 +33,7 @@ function place(flow: Group): Placed[] {
   return placed;
 }
 
-// A predicate under the resolved facts: true, false, or undefined when it turns on what is not
-// resolved (Kleene's three values).
+// Undefined means the resolved facts cannot decide the predicate.
 function evaluate(predicate: Predicate, facts: ReadonlyMap<string, boolean>): boolean | undefined {
   if ('fact' in predicate) {
     const value = facts.get(predicate.fact);
@@ -76,7 +51,6 @@ function evaluate(predicate: Predicate, facts: ReadonlyMap<string, boolean>): bo
   return values.includes(decisive) ? decisive : values.includes(undefined) ? undefined : !decisive;
 }
 
-// The category a step fits, by its floor mark and its bindings; undefined when it fits none.
 function fits(step: Step, workflow: Template): Floor | undefined {
   const { executors = {}, actions = {}, commands = {} } = workflow.bindings;
   const executor = Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined;
@@ -101,7 +75,6 @@ function fits(step: Step, workflow: Template): Floor | undefined {
   }
 }
 
-// The workflow's flow as routes walk it under the resolved facts (the file's header).
 function flowGraph(workflow: Template, facts: ReadonlyMap<string, boolean>) {
   const placed = place(workflow.flow);
   const end = placed.length * 2;
@@ -113,17 +86,14 @@ function flowGraph(workflow: Template, facts: ReadonlyMap<string, boolean>) {
   }
   const live = (step: Step): boolean => step.enabled !== false && (step.when === undefined || evaluate(step.when, facts) !== false);
   const sure = (step: Step): boolean => step.enabled !== false && (step.when === undefined || evaluate(step.when, facts) === true);
-  // Every jump that may happen: none whose `when` the facts rule out, nor from a step that never
-  // runs (disabled, or its `when` ruled out). A stock command edge (classic.yaml's, isStockTransition)
-  // is no route of its own: the user's command reaches it only through its classic handler, whose
-  // guarded MR preparation (MrPart.prepareMr) and evidence check keep the floor. None leads past the
-  // MR text, so none skips a Design review, which comes after it (designReviewsStart).
   const possible = (transition: { when?: Predicate | undefined }): boolean => transition.when === undefined || evaluate(transition.when, facts) !== false;
   const jumps = new Map<number, number[]>();
   for (const transition of workflow.transitions ?? []) {
     const from = byId.get(transition.from.node);
     const to = byId.get(transition.to);
     const sourceRuns = from !== undefined && (isGroup(from.node) || live(from.node));
+    // Stock command handlers preserve the floor checks. Their edges land before the MR text,
+    // so they cannot bypass Design review either.
     if (isStockTransition(workflow.id, transition)) {
       continue;
     }
@@ -138,24 +108,20 @@ function flowGraph(workflow: Template, facts: ReadonlyMap<string, boolean>) {
       branches.set(item.entry, item.node.children.map((child) => ({ entry: byNode.get(child)!.entry, exit: byNode.get(child)!.exit, lo: item.entry, hi: item.exit })));
     }
   }
-  // The branches that run beside the one holding point, in every parallel group around it: they
-  // may start before or after it, whatever their declared order.
+  // Siblings can run in either order, including across nested parallel groups.
   const siblings = (point: number): { entry: number; exit: number }[] => [...branches.values()].flatMap((children) => {
     const own = children.find((child) => child.entry <= point && point <= child.exit);
     return own === undefined ? [] : children.filter((child) => child !== own);
   });
-  // The points that can come after start in the flow's order and by jumps; with beside, also those
-  // of each branch beside start's own (a check's siblings, computed once by the caller), each walked
-  // from its entry and not past its exit into a following sibling (a jump that stays inside the
-  // sibling keeps that bound, one that leaves it walks free), so the check's own branch is never
-  // entered again from a sibling (where a check can run before a delivery step).
   type Bound = { entry: number; exit: number };
+  // A sibling walk stops at its exit so it cannot fall through to the check's own branch.
+  // A jump outside the sibling removes that bound.
   const reach = (start: number, beside: readonly Bound[] = []): Set<number> => {
     const seen = new Set<number>();
     const walked = new Set<string>();
     const queue: { point: number; bound?: Bound }[] = [{ point: start }, ...beside.map((bound) => ({ point: bound.entry, bound }))];
     for (const { point, bound } of queue) {
-      // A point walked within a sibling is walked again unbounded when a free walk reaches it.
+      // Revisit a point without the sibling's exit bound so the walk can reach later steps.
       const key = `${point}|${bound?.exit ?? ''}`;
       if (walked.has(key)) {
         continue;
@@ -167,13 +133,9 @@ function flowGraph(workflow: Template, facts: ReadonlyMap<string, boolean>) {
     }
     return seen;
   };
-  // The points a route reaches without entering a blocked one, where a parallel group's branch may
-  // also run on its own: from the group's entry a route may enter any child alone, confined to it
-  // (its exit does not lead on to the next sibling) until a jump leaves the group. So a jump out of
-  // one branch never counts its siblings' checks, which may not have run yet; the join, reached
-  // through every child in turn, counts them all.
   type Frame = { exit: number; lo: number; hi: number };
-  // starts: where the routes begin, the flow's entry by default.
+  // Walk every child in order for the join. Also walk each branch alone, since a jump out can
+  // happen before a sibling's check. A branch walked alone cannot fall through at its exit.
   const routes = (blocked: ReadonlySet<number>, starts: readonly number[] = [0]): Set<number> => {
     const reached = new Set<number>();
     const seen = new Set<string>();
@@ -202,21 +164,15 @@ function flowGraph(workflow: Template, facts: ReadonlyMap<string, boolean>) {
   return { placed, byId, steps, delivery, live, sure, possible, siblings, reach, routes };
 }
 
-// The handler a step's action is bound to; undefined for an unbound action.
 function handlerOf(step: Step, workflow: Template): string | undefined {
   const { actions = {} } = workflow.bindings;
   return Object.hasOwn(actions, step.action) ? actions[step.action]!.handler : undefined;
 }
 
-// The steps MR preparation goes on from to a Design review: its gates after the MR text and after the
-// last review, evidence and triage that follow it are the ones that start one. No other step's gate does.
 const BEFORE_DESIGN_REVIEW: ReadonlySet<string> = new Set(['mr_text', 'last_review', 'visual', 'evidence', 'design_review', 'last_review_triage']);
 
-// Whether MR preparation can start every Design review that may run where the flow puts it: reached only
-// past an MR text that surely runs, with nothing but BEFORE_DESIGN_REVIEW's steps between (the triage not
-// where its comments are the user's to answer: a dismissal goes on to the commit alone), and leading to
-// no other MR text but through an Implementer step. A review elsewhere stops the job at its gate, so it
-// is refused even beside one in its place.
+// Only MR preparation can launch a Design review. If the user dismisses last-review comments,
+// triage goes straight to Commit. Another MR text requires Implement or Fix after Design review.
 function designReviewsStart(workflow: Template, { steps, live, sure, routes }: ReturnType<typeof flowGraph>): boolean {
   const at = (...handlers: string[]) => steps.filter((item) => live(item.node) && handlers.includes(handlerOf(item.node, workflow) ?? ''));
   const asked = decisionBinding(workflow, 'last_review_comments') !== undefined ? at('last_review_triage') : [];
@@ -228,20 +184,8 @@ function designReviewsStart(workflow: Template, { steps, live, sure, routes }: R
   return !reviews.some((item) => early.has(item.entry)) && !texts.some((item) => again.has(item.entry));
 }
 
-// Whether the flow delivers (a commit that counts is reached from its entry), every route to a
-// delivery step passes a Design review of each of these principles, and every route to a hand-over or
-// a push passes the commit after it. A flow without such a commit is no proof of anything: MR
-// preparation delivers whatever the flow declares. A review counts only where it surely runs with no
-// fact but design_review_due resolved, on a Claude executor with its own handler, in a fresh session
-// (the default; its launch takes no other), outside every parallel group (the runtime runs it alone at
-// the cursor), and for all the principles: a step that names its principles must name each of these.
-// Every review a route reaches, one that does not count too, must be of that executor and session, outside
-// every parallel group, and where MR preparation can start it (designReviewsStart): one that cannot be
-// launched stops the job before the review that counts. A commit counts only as
-// the builtin one that surely runs. Routes begin at the flow's entry, after each Implementer step (it
-// changes the tree a review judged) and, past a review or a commit, wherever a result of it (or of a
-// group around it) other than a pass leads by a transition the resolved fact does not rule out, so a
-// failed one never falls through to a delivery.
+// Every delivery route needs a passing Design review for all the principles and then a Commit
+// before hand-over or push (ADR 0006, "Principles and proof").
 export function designReviewHolds(workflow: Template, principles: readonly string[]): boolean {
   const graph = flowGraph(workflow, new Map([['design_review_due', true]]));
   if (!designReviewsStart(workflow, graph)) {
@@ -251,18 +195,22 @@ export function designReviewHolds(workflow: Template, principles: readonly strin
   const executorOf = (step: Step) => (Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined);
   const around = (item: Placed): Placed[] => graph.placed.filter((each) => isGroup(each.node) && each.entry < item.entry && item.exit < each.exit);
   const inParallel = (item: Placed): boolean => around(item).some((each) => isGroup(each.node) && each.node.kind === 'parallel');
+  // Implement and Fix can change the tree the review judged.
   const changing = graph.steps.filter((item) => graph.live(item.node) && ['implement', 'fix'].includes(handlerOf(item.node, workflow) ?? '')).map((item) => item.exit);
+  // After a non-pass jump from a Design review, Commit or enclosing group, require a new pass.
   const failed = (counted: readonly Placed[]): number[] => {
     const sources = new Set(counted.flatMap((item) => [item, ...around(item)]).map((item) => item.node.id));
     return (workflow.transitions ?? []).filter((transition) => sources.has(transition.from.node) && transition.from.status !== 'pass' && graph.possible(transition))
       .flatMap((transition) => graph.byId.get(transition.to)?.entry ?? []);
   };
+  // The runner starts Design review alone at the cursor, so a parallel child cannot launch it.
   const launches = (item: Placed & { node: Step }): boolean => {
     const executor = executorOf(item.node);
     return !inParallel(item) && executor?.kind === 'agent' && executor.handler === 'claude' && (item.node.session === undefined || item.node.session === 'fresh');
   };
   const reached = graph.routes(new Set());
   const designs = graph.steps.filter((item) => graph.live(item.node) && handlerOf(item.node, workflow) === 'design_review');
+  // Even an extra review must be launchable or the cursor stops there.
   if (designs.some((item) => reached.has(item.entry) && !launches(item))) {
     return false;
   }
@@ -270,11 +218,11 @@ export function designReviewHolds(workflow: Template, principles: readonly strin
   const commits = graph.steps.filter((item) => graph.sure(item.node) && !inParallel(item) && executorOf(item.node)?.kind === 'builtin' && handlerOf(item.node, workflow) === 'commit');
   const unreviewed = graph.routes(new Set(reviews.map((item) => item.entry)), [0, ...changing, ...failed(reviews)]);
   const uncommitted = graph.routes(new Set(commits.map((item) => item.entry)), [0, ...changing, ...reviews.map((item) => item.exit), ...failed(commits)]);
+  // Require a reachable Commit even if there is no hand-over or push to check.
   return reviews.length > 0 && commits.some((item) => reached.has(item.entry)) && !graph.delivery.some((item) => unreviewed.has(item.entry) || (handlerOf(item.node, workflow) !== 'commit' && uncommitted.has(item.entry)));
 }
 
-// The workflow's floor under the resolved facts; e2e: whether the workspace has an e2e command
-// (without one, no route needs e2e specs).
+// Require e2e only when the workspace has an e2e command.
 export function validateQualityFloor(workflow: Template, facts: ReadonlyMap<string, boolean>, e2e: boolean): FloorReport {
   const { steps, delivery, live, sure, siblings, reach, routes } = flowGraph(workflow, facts);
   const gaps: FloorGap[] = [];

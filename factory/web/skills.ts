@@ -1,21 +1,10 @@
-// skills.js, the dashboard's script after setup.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/skills.ts into dist/web/: the Skills section of Settings (#settings/skills, settings.js), its
-// filters and its Refresh (settings.js binds it). It shows and switches nothing. One row per installed
-// skill (GET api/skills): the steps that use it, by workspace, and what the coordinator has, the Claude
-// Code session in the factory's own checkout, whose skills its own /skills menu switches. The agents'
-// skills are chosen in the workflow's YAML, by step, so a step's name leads to the step on the Workflow
-// page. Above the table the workspaces that could not be counted, under it how a list is changed, the
-// coordinator's line and the listed skills that are not installed. A skill's name opens its SKILL.md
-// (GET api/skills/<name>) in a side panel as plain text, never as HTML. A classic script, loaded in
-// order with defer, sharing the page's globals with the others. This file has no import or export on
-// purpose: the compiler keeps it a script, so its top-level names stay the page's globals.
+// skills.js, shows installed skills and where the active workflows use them.
+// The view reads workflow and coordinator settings without changing them.
 'use strict';
 
 type SkUsed = 'all' | 'used' | 'unused';
 
-// The Skills section: the list as last read, a read's error, the read under way, the filter by words and
-// the one by use, and the side panel: the skill shown, its text or error, the read under way. In page
-// memory only; read when Settings opens and on Refresh, never on a timer.
+// Read the list on demand and keep the last result in page memory.
 const sk: {
   data: SkillsPayload | null;
   error: string | null;
@@ -30,8 +19,7 @@ const sk: {
 
 type SkSkill = SkillsPayload['skills'][number];
 
-// One read of the list; its answer is applied only when it is the last read. The index of Settings
-// counts the skills in use, also after Settings was left.
+// Refresh the index count even if the user left Settings during the read.
 async function loadSkills(): Promise<void> {
   sk.load += 1;
   const load = sk.load;
@@ -52,7 +40,6 @@ async function loadSkills(): Promise<void> {
   renderSkills();
 }
 
-// The skill's SKILL.md in the side panel, read once per opening.
 async function openSkillText(name: string): Promise<void> {
   sk.panelSkill = name;
   sk.text = null;
@@ -76,10 +63,8 @@ async function openSkillText(name: string): Promise<void> {
   }
 }
 
-// Whether the side panel is open (Escape closes it before it leaves the page: routing.js onKey).
 const skillTextShown = (): boolean => ui.screen === 'settings' && sk.panelSkill !== null;
 
-// Closes the side panel, the focus back on the skill's name.
 function closeSkillText(): void {
   const name = sk.panelSkill;
   sk.panelSkill = null;
@@ -90,18 +75,15 @@ function closeSkillText(): void {
   [...byId('set-skills-body').querySelectorAll<HTMLElement>('[data-sk-open]')].find((node) => node.dataset.skOpen === name)?.focus();
 }
 
-// Whether a step of a workspace has the skill in a list that is in force.
+// In use means a workflow step includes the skill in its active list.
 const skillInUse = (skill: SkSkill): boolean => skill.used_by.length > 0;
 
-// Whether a skill passes both filters: its name or description holds the filter's words, any case, and
-// it is in use or not, as chosen.
 function skillShown(skill: SkSkill): boolean {
   const filter = sk.filter.trim().toLowerCase();
   return (sk.used === 'all' || skillInUse(skill) === (sk.used === 'used'))
     && (filter === '' || skill.name.toLowerCase().includes(filter) || (skill.description ?? '').toLowerCase().includes(filter));
 }
 
-// The rows that the filters let through, and a line in their place when there is none.
 function filterSkills(data: SkillsPayload, body: HTMLElement): void {
   const shown = new Set(data.skills.filter(skillShown).map(({ name }) => name));
   for (const row of body.querySelectorAll<HTMLElement>('[data-sk-row]')) {
@@ -113,7 +95,6 @@ function filterSkills(data: SkillsPayload, body: HTMLElement): void {
   }
 }
 
-// The filter by words, and All, In use and Not in use, each with how many of all the skills it holds.
 function skillFilters(data: SkillsPayload, body: HTMLElement): HTMLElement {
   const filter = el('input', 'sk-filter');
   filter.type = 'search';
@@ -145,9 +126,7 @@ function skillFilters(data: SkillsPayload, body: HTMLElement): HTMLElement {
   return row;
 }
 
-// A step's name as a link to the step in a workspace's workflow, which its accessible name says; key: the
-// link's own, by which it keeps the focus. The steps of a workspace called plan are text: before a colon
-// that word is the address of the planning (routeWorkflowStep in workflow-view.js).
+// The workflow route reserves plan: for planning stages, so a workspace named plan uses text.
 function skStepLink(text: string, name: string, step: string, workspace: string | undefined, key: string): HTMLElement | string {
   if (workspace === undefined || workspace === 'plan') {
     return text;
@@ -159,15 +138,12 @@ function skStepLink(text: string, name: string, step: string, workspace: string 
   return link;
 }
 
-// A place's name as the Workflow page has it, with whose list it is where the place has more than one.
 function skPlaceName({ step, label, agent }: SkillPlace): string {
   const name = label ?? (Object.hasOwn(WP_COPY, step) ? WP_COPY[step]!.name : wpHuman(step));
   return agent === null ? name : `${name} (${WP_AGENTS[agent]!.name})`;
 }
 
-// An entry of a skill: its steps, each a link, and their workspaces. A link leads to the workspace last
-// chosen on the Workflow page where the entry has it, else to the entry's first; where that one is
-// called plan, the steps are text (skStepLink), never links to another workspace of the entry.
+// Link to the selected workspace if it uses the skill in these steps, or the first that does.
 function skUse(skill: string, { places, workspaces, all }: SkillUse): Array<HTMLElement | string> {
   const chosen = wf.chosen ?? store.get(WF_WORKSPACE_KEY);
   const workspace = workspaces.find((name) => name === chosen) ?? workspaces[0];
@@ -181,9 +157,7 @@ function skUse(skill: string, { places, workspaces, all }: SkillUse): Array<HTML
   ];
 }
 
-// The table: the skill (its name, a link to its SKILL.md; its description's first line, the whole
-// on hover; its source and updated date, muted), a line for each entry of its uses, and the
-// coordinator's state, a column that is left out where it could not be read.
+// An absent entry in readable coordinator settings means the skill is on by default.
 function skillsTable(data: SkillsPayload): HTMLElement {
   const states = 'error' in data.coordinator ? null : data.coordinator.skills;
   const table = el('table', 'sk-table');
@@ -230,7 +204,6 @@ function skillsTable(data: SkillsPayload): HTMLElement {
   return wrap;
 }
 
-// The workspaces whose workflow could not be loaded, each a link to the Workflow page, which says why.
 function skUnread(names: readonly string[]): HTMLElement {
   const line = el('p', 'fs13 sk-unread', 'Not counted here: ');
   names.forEach((name, index) => line.append(index === 0 ? '' : ', ', skStepLink(name, skPlaceName({ step: 'implement', label: null, agent: null }), 'implement', name, `unread:${name}`)));
@@ -238,7 +211,6 @@ function skUnread(names: readonly string[]): HTMLElement {
   return line;
 }
 
-// The skills that a list in force names and that are not installed, a line for each with its uses.
 function skMissing(missing: SkillsPayload['missing']): HTMLElement[] {
   const list = el('ul', 'sk-missing');
   for (const { name, used_by: uses } of missing) {
@@ -249,7 +221,7 @@ function skMissing(missing: SkillsPayload['missing']): HTMLElement[] {
   return [el('p', 'muted fs13', 'Not installed, so the steps go without them (npx skills add <source> installs one):'), list];
 }
 
-// The side panel: the skill's SKILL.md as text (textContent: never read as HTML), Close and Esc.
+// Use textContent so a skill file cannot inject markup into the dashboard.
 function skillPanel(name: string): HTMLElement {
   const panel = el('aside', 'sk-panel');
   panel.setAttribute('role', 'dialog');
@@ -273,7 +245,6 @@ function skillPanel(name: string): HTMLElement {
   return panel;
 }
 
-// The list as read, under the section's own sentence.
 function skillsList(data: SkillsPayload, body: HTMLElement): void {
   if (data.unread.length > 0) {
     body.append(skUnread(data.unread));
@@ -293,7 +264,6 @@ function skillsList(data: SkillsPayload, body: HTMLElement): void {
   }
 }
 
-// The Skills section of Settings, drawn while Settings shows.
 function renderSkills(): void {
   if (ui.screen !== 'settings') {
     return;
@@ -312,7 +282,7 @@ function renderSkills(): void {
   } else if (sk.error === null) {
     body.append(el('p', 'muted fs13', 'Loading the skills…'));
   }
-  // The focus stays on the control it was on.
+  // Restore focus by data-sk because the redraw replaces the controls.
   const active = document.activeElement;
   const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.sk : undefined;
   page.replaceChildren(body, ...(sk.panelSkill === null ? [] : [skillPanel(sk.panelSkill)]));

@@ -1,25 +1,9 @@
-// header.js, the dashboard's fourth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/header.ts into dist/web/: the top bar of the two main views, the Home and the Board
-// (home.js), which the Stats and Settings pages carry while shown (reports.js openStats,
-// settings.js openSettings; leavePages puts it back), and the run queue's controls in the board's
-// Waiting header. One row from 1100 px: the name, Home with the count of what waits for the user
-// (every workspace, whatever the filter), Board and Settings (each marked while its page is shown;
-// Settings holds the workspaces, the digest, the worklog, the skills and the Workflow link), More (a menu of Goals, Stats, Digest and Worklog, each with what it
-// shows), the health dot (health.js), the workspace select and New ticket; below 1100 px a second
-// row holds a page select with those seven destinations and the workspace select (app.css). The
-// Waiting header's "N of M running" opens the run queue: the run limit's stepper, Hold or Release,
-// the hold's reason, the usage limit's hold and the rule at a usage limit's reset; all hidden
-// without the queue. A classic script, loaded in order with defer, sharing the page's globals with
-// the others. This file has no import or export on purpose: the compiler keeps it a script, so its
-// top-level names stay the page's globals.
+// header.js, the shared top bar and the run queue controls in the Board’s Waiting column.
 'use strict';
 
-// The run limit's range.
 const LIMIT_MIN = 1;
 const LIMIT_MAX = 20;
 
-// The pages of the page select (below 1100 px) and what each opens: the same as the tabs and the
-// More menu.
 const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   home: () => openHome(),
   board: () => showMain('board'),
@@ -30,22 +14,14 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   worklog: () => openWorklog(),
 };
 
-// The states of a job that waits for the user and counts on the board's Needs you header and the
-// page's title: a stop, a branch ready for review, a branch in the user's checkout (src/jobs.ts,
-// the waiting trait). A job the factory lands by itself waits for nobody. Home's tab counts by the
-// Home's own groups (home.js homeCount).
+// Keep automatic landings out of the global Needs you count because the factory owns them.
 const WAITING_STATES: readonly JobState[] = ['needs_human', 'ready_for_human_review', 'handed_over'];
 const isLanding = (job: JobRow): boolean => typeof job.landing === 'string' && job.landing !== '';
-// The jobs that count as needing the user, in every workspace whatever the filter.
 const actionableJobs = (): JobRow[] => state.jobs.filter((job) => WAITING_STATES.includes(job.state) && !isLanding(job));
-// The plans whose planner session waits for the user's answer, every workspace's: a ticket without
-// a live job (or after a failed or aborted one) whose tickets row carries planner_waiting_since.
+// A planner's unanswered question counts only for a ticket without a live job.
 const waitingPlans = (): TicketRow[] => (state.tickets ?? []).filter((row) => typeof row.planner_waiting_since === 'string' && row.planner_waiting_since !== '' && isPlanned(row));
-// What needs the user, counted globally: the three waiting job states and the waiting plans.
 const actionableCount = (): number => actionableJobs().length + waitingPlans().length;
 
-// Home's count: what the Home's Decide, Review and In your checkout hold in every workspace (home.js
-// homeCount, the Home's own classifier); hidden at 0 and until the jobs arrive.
 function renderHomeCount(): void {
   const node = byId('home-count');
   const n = homeCount();
@@ -54,7 +30,6 @@ function renderHomeCount(): void {
   byId('open-home').setAttribute('title', n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
 }
 
-// The workspace filter: a select with every workspace, its full name and its count of jobs.
 function renderFilter(): void {
   const names = (state.workspaces ?? []).map((row) => row.name);
   if (state.filter !== '' && state.workspaces !== null && !names.includes(state.filter)) {
@@ -71,19 +46,12 @@ function renderFilter(): void {
   node.value = state.filter;
 }
 
-// The main view shown, as the tabs and the page select name it: the home while it is shown, else
-// the board.
 const mainShown = (): MainView => (ui.screen === 'home' ? 'home' : 'board');
-// The page the bar marks current: Stats or Settings while it is shown (its page carries the bar),
-// else the main view.
 const pageShown = (): MainView | 'stats' | 'settings' => (ui.screen === 'stats' || ui.screen === 'settings' ? ui.screen : mainShown());
 
-// The top bar: Home's count, the filter, the current page's tab (More and its Stats item for
-// Stats) and page, the health dot, and the Waiting header's run queue.
 function renderHeader(): void {
   renderHomeCount();
   renderFilter();
-  // The New ticket page marks New ticket, no tab.
   const view = ui.screen === 'new-ticket' ? 'new-ticket' : pageShown();
   for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board'], ['open-settings', 'settings'], ['open-more', 'stats'], ['open-stats', 'stats'], ['open-new-ticket', 'new-ticket']] as const) {
     if (tab === view) {
@@ -97,8 +65,6 @@ function renderHeader(): void {
   renderRunQueue();
 }
 
-// The More menu: open or closed; open puts the focus on its first item, closed back on More when
-// focus says so.
 let moreOpen = false;
 function setMoreNav(open: boolean, focus = false): void {
   moreOpen = open;
@@ -110,7 +76,6 @@ function setMoreNav(open: boolean, focus = false): void {
     byId('open-more').focus();
   }
 }
-// Escape on the open More menu closes it, the focus back on More; false when it was not open.
 function closeMoreNav(focus: boolean): boolean {
   if (!moreOpen) {
     return false;
@@ -118,7 +83,6 @@ function closeMoreNav(focus: boolean): boolean {
   setMoreNav(false, focus);
   return true;
 }
-// Arrow Down and Up move between the open menu's items shown.
 function moreNavKey(event: KeyboardEvent): boolean {
   if (!moreOpen || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) {
     return false;
@@ -130,17 +94,13 @@ function moreNavKey(event: KeyboardEvent): boolean {
   return true;
 }
 
-// The running count of the Waiting header: "4 of 7 running".
 function runningText(queue: QueueView): string {
   return `${queue.running} of ${queue.max_running} running`;
 }
 
-// Whether the run queue's controls are open under the Waiting header (the page's choice, not stored).
+// Keep the queue controls’ open state in page memory.
 let queueOpen = false;
 
-// The Waiting header's run queue: "N of M running" (the toggle), and while open the stepper, Hold
-// or Release (as queue.held says), the manual hold's reason, the usage limit's hold (with its reset
-// time, or what to do once it reset) and the rule; hidden without the queue.
 function renderRunQueue(): void {
   const queue = state.queue;
   const toggle = byIdAs('queue-toggle', 'button');
@@ -164,8 +124,7 @@ function renderRunQueue(): void {
   const free = Math.max(0, queue.max_running - queue.running);
   const status = byId('qstatus');
   status.className = queue.held ? 'qstatus held' : 'qstatus';
-  // A hold that is not the user's (the usage limit reset's, an automatic landing's or its failure's)
-  // says so; its reason and Release stay.
+  // An explicit false marks an automatic hold. An omitted flag uses the manual label.
   status.textContent = queue.held
     ? `${queue.manual_hold === false ? 'Held' : 'Held by you'}${queue.hold_reason ? `: ${queue.hold_reason}` : ''}`
     : `${free} slot${free === 1 ? '' : 's'} free · next: ${queue.next?.ticket ?? 'nothing ready'}`;
@@ -182,14 +141,12 @@ function renderRunQueue(): void {
   }
 }
 
-// The run queue's toggle in the Waiting header.
 function toggleRunQueue(): void {
   queueOpen = !queueOpen;
   renderRunQueue();
 }
 
-// Hold or Release: posted once with {} as queue.held says, without a question; the board shows
-// the server's queue. Release clears the manual hold only.
+// Release clears the queue hold. Parked jobs can keep the separate usage limit hold in effect.
 function holdQueue(): void {
   const queue = state.queue;
   if (queue === null) {
@@ -200,14 +157,11 @@ function holdQueue(): void {
     ({ level: 'ok', text: release ? 'The queue is released: it starts tickets again.' : 'The queue is held: it starts nothing until you release it.' }));
 }
 
-// The toast after a rule was saved.
 const RULE_TEXT: Readonly<Record<string, string>> = {
   'resume-then-queue': 'At a usage limit reset the parked jobs resume, then the queue goes on.',
   'resume-only': 'At a usage limit reset the parked jobs resume; the queue stays held until you release it.',
   wait: 'At a usage limit reset nothing resumes: you resume the parked jobs.',
 };
-// A rule chosen in the run queue: posted once unless it is the queue's already (api/queue/rule);
-// the board shows the server's queue.
 function setRule(rule: string): void {
   if (state.queue === null || !ON_LIMIT_RULES.some((known) => known === rule) || rule === state.queue.on_limit) {
     return;
@@ -215,7 +169,6 @@ function setRule(rule: string): void {
   void setupRequest('queue:rule', 'api/queue/rule', { rule }, 'toast', (data) => ({ level: 'ok', text: RULE_TEXT[String(fieldOf(data, 'on_limit'))] ?? 'Rule saved.' }));
 }
 
-// One job more or fewer at once (the stepper), within 1-20.
 function setLimit(delta: number): void {
   const queue = state.queue;
   const next = queue === null ? NaN : queue.max_running + delta;
@@ -226,21 +179,17 @@ function setLimit(delta: number): void {
     ({ level: 'ok', text: `Run up to ${fieldOf(data, 'max_running')} job${fieldOf(data, 'max_running') === 1 ? '' : 's'} at once.` }));
 }
 
-// Each destination of the bar and the page select goes through ntGuard (planning-source.js): from
-// the New ticket page with a draft, only after the discard question.
+// Route navigation through ntGuard so a New ticket draft gets a discard prompt.
 function initHeader(): void {
   byId('open-home').addEventListener('click', () => ntGuard(openHome));
   byId('open-board').addEventListener('click', () => ntGuard(() => showMain('board')));
   byId('open-settings').addEventListener('click', () => ntGuard(() => openSettings(null)));
   byId('open-more').addEventListener('click', () => setMoreNav(!moreOpen));
-  // The Worklog item, shown with its count of open days while the worklog is on (worklog.js).
   byId('open-worklog').addEventListener('click', () => ntGuard(openWorklog));
-  // A choice in the More menu closes it.
   byId('more-menu').addEventListener('click', () => setMoreNav(false));
   byId('queue-toggle').addEventListener('click', toggleRunQueue);
   byId('queue-hold').addEventListener('click', holdQueue);
-  // The page select opens what the tabs open, then shows the page shown (the bar is the main
-  // views' and Stats').
+  // Restore the displayed page before ntGuard asks, in case the user keeps editing.
   const pages = byIdAs('page-select', 'select');
   pages.value = pageShown();
   pages.addEventListener('change', () => {
@@ -258,7 +207,6 @@ function initHeader(): void {
     if (ui.screen === 'board') {
       setHash();
     }
-    // Stats reads the workspace chosen at once.
     if (ui.screen === 'stats') {
       renderStats();
       void loadStats();

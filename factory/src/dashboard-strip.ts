@@ -1,8 +1,4 @@
-// The job page's progress strip: what a job's detail carries of its steps (steps_facts of
-// src/dashboard-payloads.ts jobDetail) besides the job record: the gate level, per step handler
-// whether it runs and which run now, the current iteration's tests and e2e with the credit each
-// has, the MR text's prompt and the automatic landing of this revision. Read-only; what cannot be
-// read is logged and leaves its fact empty, so the page keeps that step waiting.
+// Read facts for the job's progress strip. The workflow decides whether delivery can proceed.
 import { claudeReviews, type Job, type JobStore, oldRun } from './jobs.js';
 import { landingId, type listLandings, OWNING_STATUSES } from './execution/auto-land.js';
 import type { Progress } from './progress.js';
@@ -15,29 +11,19 @@ import { place } from './workflow-graph.js';
 import { isGroup, type Step } from './workflow-schema.js';
 import { readWorkflowSnapshot } from './workflow-snapshot.js';
 
-// The handlers of the steps the strip shows, as the workflow's action bindings name them.
 const STRIP_HANDLERS = ['claude_review', 'codex_gate', 'tests', 'e2e', 'mr_text'] as const;
 type StripHandler = (typeof STRIP_HANDLERS)[number];
 type CheckFact = 'running' | 'passed' | 'failed' | 'unavailable' | 'accepted_failing' | null;
 const UNKNOWN_STEPS = (): Record<StripHandler, boolean | null> => ({ claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null });
-// Per handler whether its step runs (null: not known), and the handlers running now.
+// An enabled value of null keeps the step waiting when the server cannot tell if it is enabled.
 type StripSteps = { enabled: Record<StripHandler, boolean | null>; active: string[] };
-// The landing records of one listLandings read (src/execution/auto-land.ts).
 type Listed = Awaited<ReturnType<typeof listLandings>>;
 const NO_SCRUB = { freeText: (text: string) => text };
 const logFact = (job: Job, what: string, error: unknown): void => console.error(`${job.workspace}/${job.ticket}: the job page cannot read ${what}: ${error instanceof Error ? error.message : String(error)}`);
-// A read of the strip: its value, or failed (logged) when it throws.
 const factRead = <T>(job: Job, what: string, read: () => Promise<T>): Promise<T | 'failed'> => read().catch((error: unknown) => (logFact(job, what, error), 'failed' as const));
 
-// What the progress strip reads besides the job (jobDetail's reads passed on): gate_level, the current
-// iteration's; enabled and active, per handler whether its step runs and the handlers running now
-// (workflowSteps, classicSteps); checks (checkFact); mr_prompt, an MR text prompt since the latest change
-// to preparing_mr; landing, the automatic landing's ownership of this very revision (workspace, ticket,
-// created_at, iteration, prepared commit; unresolved while a record cannot be read) and the latest
-// held, refused or updated auto_land event of its id, a refusal without a record too; cypress_progress,
-// while the e2e run of the MR preparation shows Cypress progress, that progress with the minutes so
-// far and the run's limit (src/dashboard-preparation.ts), absent otherwise. What cannot be read is
-// logged and leaves its fact empty.
+// Landing ownership is for this prepared revision. Any unreadable record leaves it unresolved.
+// A matching landing event can explain a refusal even without a record.
 export async function stepsFacts(jobs: JobStore, job: Job, read: { gate: boolean; results: ReviewResult[]; events: string; landings: Listed; progress: Progress | null; configRoot: string; cypress?: string | undefined }) {
   const gateLevel = job.iteration > 0 ? await factRead(job, 'the gate level', () => jobs.readGateLevel(job.workspace, job.ticket, job.iteration)) : undefined;
   const id = typeof job.prepared_commit === 'string'
@@ -50,7 +36,6 @@ export async function stepsFacts(jobs: JobStore, job: Job, read: { gate: boolean
   };
   const steps: StripSteps = oldRun(job) ? await classicSteps(job, read.gate, read.configRoot, read.progress, checks, seen.mrPrompt)
     : await workflowSteps(jobs, job, read.gate);
-  // A gate level that cannot be read leaves whether the gate runs unknown.
   steps.enabled = gateLevel === 'failed' ? { ...steps.enabled, codex_gate: null } : steps.enabled;
   const owner: 'owned' | 'free' | 'unresolved' = read.landings.unreadable.length > 0 ? 'unresolved' : read.landings.records.some(({ id: owning, record }) => owning === id && OWNING_STATUSES.includes(record.status)) ? 'owned' : 'free';
   if (owner === 'unresolved') {
@@ -62,9 +47,7 @@ export async function stepsFacts(jobs: JobStore, job: Job, read: { gate: boolean
   };
 }
 
-// What the strip reads of the job's log: the run ids of the test and e2e runs started since the
-// latest change to preparing_mr without their end, whether an MR text prompt came since then, and the
-// latest held, refused or updated auto_land event of the landing (id; none without one).
+// A new MR preparation clears earlier check starts and MR text prompts.
 function eventFacts(text: string, id: string | null) {
   const open = { tests: new Set<string>(), e2e: new Set<string>() };
   let mrPrompt = false;
@@ -76,7 +59,7 @@ function eventFacts(text: string, id: string | null) {
     let record: Record<string, unknown>;
     try {
       record = JSON.parse(line) as Record<string, unknown>;
-    } catch { // a cut or foreign line says nothing
+    } catch { // Skip malformed log lines, including a partial write.
       continue;
     }
     const state = record.state as { to?: unknown } | undefined;
@@ -96,13 +79,9 @@ function eventFacts(text: string, id: string | null) {
   return { open, mrPrompt, outcome };
 }
 
-// The current iteration's run of the test command (kind tests) or the e2e command (e2e): running,
-// else the latest of its classic record (tests-<N>.json, which an Accept rewrites) and its unified
-// result. Credited, as docs/adr/0006's quality floor says: a pass run on this iteration; a pass reused
-// from an earlier run only when that run is proved (provedResultReuse, provedRecordReuse); an Accept
-// over a proved failure (accepted_from failed, with its accepted_at: the proof ready-to-test.ts asks).
-// Anything else that is no failure (an unproved reuse, an Accept over a run that could not run or
-// one whose record does not prove which) is unavailable. null when the iteration has neither.
+// A running check wins. Only a later, different attempt can override the saved record.
+// ADR 0006, Quality floor. Reuse needs proof. Accept needs a recorded failure and acceptance time.
+// Null means neither source yielded a check.
 async function checkFact(jobs: JobStore, job: Job, kind: 'tests' | 'e2e', results: readonly ReviewResult[], running: boolean): Promise<CheckFact> {
   if (running) {
     return 'running';
@@ -110,6 +89,7 @@ async function checkFact(jobs: JobStore, job: Job, kind: 'tests' | 'e2e', result
   const read = job.iteration > 0 ? await factRead(job, `the ${kind} record`, () => jobs.readTests(job.workspace, job.ticket, job.iteration, kind)) : undefined;
   const record = read === 'failed' ? undefined : read;
   const result = results.filter((each) => each.step === kind && each.iteration === job.iteration).at(-1);
+  // Accept updates the saved record. The result from that attempt would hide the acceptance.
   const newer = result !== undefined && (record === undefined || (record.workflow_result?.attempt !== result.attempt && (result.command_proof?.started_at ?? '') > record.started_at));
   if (newer) {
     if (result.status === 'pass') {
@@ -129,9 +109,7 @@ async function checkFact(jobs: JobStore, job: Job, kind: 'tests' | 'e2e', result
   return record.accepted_from === 'failed' && isIsoUtc(record.accepted_at) && record.reused === undefined ? 'accepted_failing' : 'unavailable';
 }
 
-// A unified pass that reused an earlier run: proved when its proof names that run (its source, of the
-// iteration reused_from names) and the job's results hold it as a pass of its own (no reuse) of the
-// same command (its sha-256) on the same tree.
+// Reuse must point directly to the original pass on the same command and tree.
 function provedResultReuse(result: ReviewResult, results: readonly ReviewResult[]): boolean {
   const proof = result.command_proof;
   const source = proof?.source;
@@ -143,9 +121,7 @@ function provedResultReuse(result: ReviewResult, results: readonly ReviewResult[
     && original.command_proof?.command_sha256 === proof.command_sha256 && original.command_proof.tree === proof.tree;
 }
 
-// A classic record of a pass that reused an earlier run (reused): proved when that run's record, of an
-// iteration up to this one, is a pass of its own (no reuse) that started when reused says, of the same
-// command on the same known tree (as ready-to-test.ts's legacyEvidence asks).
+// The saved record identifies the original pass by iteration and exact start time.
 async function provedRecordReuse(jobs: JobStore, job: Job, kind: 'tests' | 'e2e', record: TestsRecord): Promise<boolean> {
   const reused = record.reused;
   if (reused === undefined || !Number.isInteger(reused.iteration) || reused.iteration < 1 || reused.iteration > job.iteration || record.tree === undefined) {
@@ -157,9 +133,7 @@ async function provedRecordReuse(jobs: JobStore, job: Job, kind: 'tests' | 'e2e'
     && original.command === record.command && original.started_at === reused.started_at;
 }
 
-// The classic engine's steps: enabled by the job's Claude review, the gate setting, the tests always
-// (docs/adr/0006's quality floor), the e2e by the registry's e2e command (null while it cannot be read),
-// the MR text always. Active by the phase; in MR preparation the running checks and the prompted MR text.
+// For an old run, read the saved phase. A missing workspace entry leaves tests and e2e unknown.
 async function classicSteps(job: Job, gate: boolean, configRoot: string, progress: Progress | null, checks: Record<'tests' | 'e2e', CheckFact>, mrPrompt: boolean): Promise<StripSteps> {
   const registry = await factRead(job, 'the workspace registry', () => loadRegistry(configRoot));
   const entry = registry === 'failed' ? undefined : registry.workspaces[job.workspace];
@@ -170,11 +144,8 @@ async function classicSteps(job: Job, gate: boolean, configRoot: string, progres
   return { enabled: { claude_review: claudeReviews(job), codex_gate: gate, tests: known, e2e: known && entry?.e2e_command !== undefined, mr_text: true }, active };
 }
 
-// The workflow engine's steps, from the job's frozen snapshot (a handler enabled when a step bound
-// to it is enabled with all its ancestors; the Codex gate only while it is on in sf serve too (gate),
-// since the frozen step holds the workflow's word alone) and its checkpoint (the handlers of the active cursor and
-// parallel child attempts). A snapshot or checkpoint that cannot be read is logged: every step unknown
-// (which one runs is not known either), none active.
+// The frozen workflow and the live gate setting both govern whether the gate is shown as enabled.
+// A missing checkpoint leaves no active attempts. A read error also leaves enabled steps unknown.
 async function workflowSteps(jobs: JobStore, job: Job, gate: boolean): Promise<StripSteps> {
   const dir = jobs.dir(job.workspace, job.ticket);
   const snapshot = await factRead(job, 'the workflow snapshot', () => readWorkflowSnapshot(dir));
@@ -185,7 +156,7 @@ async function workflowSteps(jobs: JobStore, job: Job, gate: boolean): Promise<S
   const workflow = snapshot.workflow;
   const handlerOf = (step: Step): string | undefined => workflow.bindings.actions?.[step.action]?.handler;
   const placed = place(workflow.flow);
-  // The tests are required whatever the workflow says (docs/adr/0006's quality floor).
+  // Show tests even without a bound step (ADR 0006, Quality floor).
   const enabled = Object.fromEntries(STRIP_HANDLERS.map((handler) => [handler, handler === 'tests' || placed.some(({ node, ancestors }) => !isGroup(node) && handlerOf(node) === handler
     && ancestors.every((each) => isGroup(each) || each.enabled !== false))])) as Record<StripHandler, boolean>;
   const steps = new Map(placed.flatMap(({ node }) => (isGroup(node) ? [] : [[node.id, node] as const])));

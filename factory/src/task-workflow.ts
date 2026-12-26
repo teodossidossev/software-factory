@@ -1,20 +1,7 @@
-// What a Task file asks of its workflow: `workflow:` (an installed template, by its file's name
-// without .yaml) and `overrides:` (bounded changes to the effective workflow's steps). Both are read
-// from the front matter as parseFrontMatter reads every key (a trailing comment and one pair of
-// surrounding quotes dropped); the raw header is scanned as well, so that either key given twice,
-// continued on a following line as YAML would continue it, or on a line holding a lone carriage
-// return, U+2028 or U+2029 (or starting after one), is refused rather than half read.
-//
-// overrides: up to MAX_OVERRIDES comma-separated `step-id:field=value` entries on one line, whose
-// raw text after `overrides:` (spaces, quotes and a comment included, the line ending not) takes at
-// most MAX_OVERRIDES_BYTES bytes of UTF-8. A field is model, effort, executor, enabled or skills; a
-// value is taken literally, never substituted; enabled takes exactly true or false; skills takes
-// skill IDs joined by + (implement:skills=implement+tdd), in the order they are followed, each once,
-// or [] for none, and replaces the step's list whole. A blank overrides (an only comment included)
-// is refused. Whether a skill ID is registered is src/workflow-skills.ts's check, on a workflow
-// claim and in sf workflow validate. Which steps exist, which
-// executors are declared and what each step accepts is src/workflow.ts's check, against the
-// workflow the Task's overrides apply to. No diagnostic quotes a supplied value.
+// A Task selects an installed workflow by its filename without .yaml (ADR 0006, Tasks).
+// Scan the raw header to reject duplicates, continuations and alternate line breaks.
+// The override byte limit covers everything after the colon through the end of the line.
+// Parser errors omit supplied values.
 import { parseFrontMatter } from './task-file.js';
 import { type Diagnostic, WorkflowError } from './workflow.js';
 import { ID_PATTERN } from './workflow-schema.js';
@@ -23,47 +10,36 @@ export const MAX_OVERRIDES = 32;
 export const MAX_OVERRIDES_BYTES = 4096;
 export const OVERRIDE_FIELDS = ['model', 'effort', 'executor', 'enabled', 'skills'] as const;
 export type OverrideField = (typeof OVERRIDE_FIELDS)[number];
-// The value of skills that clears the step's list.
 export const NO_SKILLS = '[]';
 
-// One entry of overrides: its one-based place on the line, the step, the field and its value
-// (a boolean for enabled, the ordered skill IDs for skills, the literal text otherwise).
+// Entry numbers in diagnostics start at one.
 export type TaskOverride = { entry: number; step: string; field: OverrideField; value: string | boolean | string[] };
 
 export type TaskWorkflow = {
-  // The Task file's name in diagnostics.
   label: string;
-  // The template the Task selects; undefined without the key.
   workflow: string | undefined;
   overrides: readonly TaskOverride[];
 };
 
-// A key's line, its value whatever characters it holds (a carriage return, U+2028 or U+2029 included: s), so that a key
-// parseFrontMatter skips for one of them is still found here, never read as absent.
+// Match across alternate line breaks so a malformed key line cannot pass for an omitted key.
 const KEY_LINE = /^([A-Za-z_][A-Za-z0-9_-]*):(.*)$/s;
 const KEYS: ReadonlySet<string> = new Set(['workflow', 'overrides']);
-// The design claim's keys (src/workflow-principles.ts), scanned as workflow and overrides are.
 export const DESIGN_KEYS = ['plan_flags', 'prototype', 'principle_exceptions'] as const;
 export type DesignKey = (typeof DESIGN_KEYS)[number];
 
-// The front matter's raw lines, as parseFrontMatter finds them; [] without a front matter.
 function headerLines(content: string): string[] {
   const lines = content.split(/\r?\n/);
   const end = lines[0] === '---' ? lines.indexOf('---', 1) : -1;
   return end < 0 ? [] : lines.slice(1, end);
 }
 
-// The characters other readers take as a line's end but parseFrontMatter does not (it splits on LF and CRLF only, and
-// skips a line that holds one): a lone carriage return, U+2028 and U+2029.
+// parseFrontMatter only splits on LF and CRLF. Other readers can treat these as line breaks.
 const OTHER_BREAK = new RegExp([0x0d, 0x2028, 0x2029].map((code) => String.fromCharCode(code)).join('|'));
 
-// One key of the raw header: its text after the colon on its first line (the line ending not),
-// whether it is given more than once, whether a following line continues it as YAML would, and
-// whether its line holds another line break (OTHER_BREAK) or it starts after one.
+// Raw is the first value with whitespace and comments intact, excluding the line ending.
 export type RawKey = { raw: string; repeated: boolean; continued: boolean; broken: boolean };
 
-// The raw header's lines of keys: each one found, in the order first given. A key that starts after another line break
-// within a line is found too, broken, as is one whose own line holds one.
+// Mark keys with an alternate line break in their value or immediately before their name.
 export function rawHeaderKeys(content: string, keys: ReadonlySet<string>): Map<string, RawKey> {
   const found = new Map<string, RawKey>();
   const add = (key: string, raw: string, broken: boolean): RawKey => {
@@ -95,14 +71,11 @@ export function rawHeaderKeys(content: string, keys: ReadonlySet<string>): Map<s
   return found;
 }
 
-// The Task's workflow and overrides, checked for their form; a WorkflowError carries the
-// diagnostics, each naming label and the key or the one-based entry at fault.
 export function taskWorkflow(content: string, label = 'Task file'): TaskWorkflow {
   const problems: Diagnostic[] = [];
   const problem = (path: string, message: string): void => {
     problems.push({ file: label, path, message });
   };
-  // The raw header: each key once, never continued nor broken, the raw overrides within its byte limit.
   for (const [key, { raw, repeated, continued, broken }] of rawHeaderKeys(content, KEYS)) {
     if (repeated) {
       problem(key, 'The key is given more than once.');
@@ -129,7 +102,7 @@ export function taskWorkflow(content: string, label = 'Task file'): TaskWorkflow
   return { label, workflow, overrides };
 }
 
-// The entries of an overrides value; none without the key, a blank value refused.
+// Override values are literal. A skills override replaces the entire ordered list.
 function parseOverrides(value: string | undefined, problem: (path: string, message: string) => void): TaskOverride[] {
   if (value === undefined) {
     return [];

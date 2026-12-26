@@ -1,32 +1,8 @@
-// The store of a job's workflow checkpoint (src/workflow-checkpoint-schema.ts) in its folder (JobStore.dir).
-//
-// Reading (load) verifies the checkpoint against the job's verified snapshot: no checkpoint
-// without a snapshot, the job's workspace and ticket, the snapshot's digest, and steps the frozen
-// workflow has, and the run's created_at (a restart's new run never reads the old run's); each refusal is a FactoryError coded checkpoint_<problem> (or snapshot_<problem>)
-// with its fixed message, and leaves the file's bytes as they are.
-//
-// Every change is one read, validate and replace, serialized with every other store of the same
-// job's folder in this process, and allowed only to the job's runner: the live owner of runner.pid
-// (src/runner.ts's lockPath) must be this process (else checkpoint_lock_required), which keeps any
-// other process from writing. The change is made on the state read, validated whole, and published
-// at mode 0600 as a complete file renamed over the old one (src/atomic.ts) after the file is read
-// again: bytes that changed since the first read refuse the change (checkpoint_conflict). A change
-// whose expectation the state does not meet (another position, an attempt no longer active, a
-// staged decision of another ID) is checkpoint_conflict too; one already made is inert, and returns
-// the checkpoint unchanged.
-//
-// What the change keeps is scrubbed by the injected redaction (checkpointRedactor: the worktree the
-// attempt ran in, relocated on a takeover, and the factory's tokens of the state directory that
-// runs the job): each finding's text by review-results.ts's safeText, its path by safePath, a
-// withheld path's line cleared. Artifacts are paths relative to the job's folder; nothing else of
-// an attempt is kept.
-//
-// Usage is settled once per attempt, when it ends (interrupted or completed): each reading added
-// to its provider's total (Claude in SDK USD, Codex in input plus output tokens), and an expected
-// provider without a reading leaves its total incomplete. A provider no attempt used stays at zero,
-// complete. The change that reaches the frozen fuse's warning first commits the run's budget_warning,
-// and a new attempt (beginAttempt, beginJoin, replaceChild) passes the final budget admission, both
-// in the same serialized change (src/workflow-checkpoint-budget.ts).
+// Stores the checkpoint for one job run. Reads verify the snapshot and run identity.
+// Only the runner that owns runner.pid may write. Stores for the same folder share a queue.
+// Each change checks the original bytes before replacing the file atomically at mode 0600.
+// Budget admission and warnings use that same queue, so they see usage settled by earlier writes.
+// A missing reading for an expected provider leaves its total incomplete.
 import { resolve, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
@@ -53,13 +29,9 @@ import {
 import { appendEffect, type JournalEffect, type JournalKind, markEffect, stagedForm } from './workflow-continuation-journal.js';
 import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
 
-// A bound result's canonical path and verified read live with the result files; the checkpoint's
-// callers keep importing them from here.
 export { canonicalResultPath, readBoundResult } from './review-result-store.js';
 
-// What a completion adds beside its result: facts (merged over the context's), the provider limit the attempt hit (null clears the
-// context's), the artifacts it kept, its after hooks' receipts with the hook_failed request a failed one stages (src/workflow-hook-checkpoint.ts),
-// an e2e attempt's comparison with the frozen target and a Design review's proof (markCompleted), in the same replacement.
+// Save completion metadata with the result. A null providerLimit clears the saved limit.
 export interface CompletionMetadata {
   facts?: Readonly<Record<string, boolean>>;
   providerLimit?: ProviderLimit | null;
@@ -69,19 +41,17 @@ export interface CompletionMetadata {
   e2eBaseline?: E2eBaselineRecord; designProof?: DesignProofV1;
 }
 
-// The redaction a store scrubs with: the worktree the job's attempts run in (on a takeover, the
-// relocated one) and the tokens of the state directory of the factory that runs the job.
+// After takeover, use the relocated worktree so findings from it are scrubbed correctly.
 export async function checkpointRedactor(site: { worktree: string; stateDir: string }): Promise<Redactor> {
   return new Redactor({ cwd: site.worktree, secrets: await factoryTokens({ stateDir: site.stateDir }) });
 }
 
-// The changes in progress by job folder: each change waits for the one before it.
 const queues = new Map<string, Promise<void>>();
 
-// Runs work after every change queued before it for the same folder (whatever their outcome).
 async function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
   const before = queues.get(key) ?? Promise.resolve();
   const run = before.then(work);
+  // A failed change must not block later writes to this job's checkpoint.
   const tail = run.then(() => undefined, () => undefined);
   queues.set(key, tail);
   try {
@@ -97,24 +67,20 @@ const conflict = (): FactoryError => new FactoryError('checkpoint_conflict', 'Th
 const mismatch = (): FactoryError => stateError('checkpoint', 'mismatch');
 const malformed = (): FactoryError => stateError('checkpoint', 'malformed');
 
-// Whether two positions are the same: cursor and counters, an edge's missing use equal to zero.
+// A missing edge-use count equals zero.
 export function samePosition(a: WorkflowPosition, b: WorkflowPosition): boolean {
   const uses = (position: WorkflowPosition): string => canonical(Object.fromEntries(Object.entries(position.edgeUses).filter(([, value]) => value !== undefined && value !== 0)));
   return a.stepId === b.stepId && a.attempt === b.attempt && a.iterations === b.iterations && uses(a) === uses(b);
 }
 
-// The checkpoint's position as the evaluator reads it.
 export const positionOf = (checkpoint: WorkflowCheckpointV1): WorkflowPosition => ({ ...checkpoint.position, ...checkpoint.counters });
 
-// The run a store is bound to: the job's workspace, ticket and created_at; its frozen engine (the
-// snapshot's read, when known) and its iteration (a budget warning's).
 export type CheckpointJob = Pick<Job, 'workspace' | 'ticket' | 'created_at'> & Partial<Pick<Job, 'engine' | 'iteration'>>;
 
 type State = { snapshot: VerifiedSnapshot | undefined; checkpoint: WorkflowCheckpointV1 | undefined; bytes: Buffer | undefined };
-// A change to the state read: the next checkpoint, or undefined when it is made already (inert).
+// Return undefined to keep the checkpoint without writing.
 type Change = (checkpoint: WorkflowCheckpointV1 | undefined, snapshot: VerifiedSnapshot | undefined) => WorkflowCheckpointV1 | undefined;
 
-// One job's checkpoint: its reads and its changes (the file's header).
 export class WorkflowCheckpointStore {
   readonly jobDir: string;
   readonly #job: CheckpointJob;
@@ -122,9 +88,7 @@ export class WorkflowCheckpointStore {
   readonly #path: string;
   readonly #onWarning: ((warning: BudgetWarning) => Promise<void>) | undefined;
 
-  // jobDir: JobStore.dir of the job; job: its run (a restart's new run has a new created_at);
-  // scrub: checkpointRedactor's, or another Scrub; onWarning: what publishes the run's budget warning
-  // once its first change committed it, still in the change (best effort: its failure is logged).
+  // The warning callback runs under the queue after the write. A rejection is logged.
   constructor(jobDir: string, job: CheckpointJob, scrub: Scrub, onWarning?: (warning: BudgetWarning) => Promise<void>) {
     this.jobDir = jobDir;
     this.#onWarning = onWarning;
@@ -133,19 +97,15 @@ export class WorkflowCheckpointStore {
     this.#path = join(jobDir, CHECKPOINT_FILE);
   }
 
-  // The checkpoint, verified; undefined when the job has none.
+  // Undefined means the checkpoint file is absent. Invalid state raises a FactoryError.
   async load(): Promise<WorkflowCheckpointV1 | undefined> {
     return (await this.#read()).checkpoint;
   }
 
-  // The job's verified snapshot; undefined when it has none.
   async snapshot(): Promise<VerifiedSnapshot | undefined> {
     return (await this.#read()).snapshot;
   }
 
-  // The first checkpoint: at the position (no attempt yet) with the context's facts, edge caps,
-  // provider limit and results; usage at zero, complete. Only with a verified snapshot and no
-  // checkpoint yet.
   initialize(position: WorkflowPosition, context: WorkflowContext): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       if (snapshot === undefined) {
@@ -169,8 +129,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A new attempt at the expected position (else checkpoint_conflict), whose attempt is none yet or
-  // an interrupted one, with no decision staged: a fresh attemptId(startedAt) becomes the cursor's.
   beginAttempt(expectedPosition: WorkflowPosition, startedAt: string, usageKeys: readonly UsageKey[]): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
@@ -186,10 +144,7 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // An active attempt that may run (the cursor's, or a current child of an active join) ended
-  // without a result: interrupted, its usage settled. Only once every effect it intended is proven
-  // absent (else checkpoint_conflict): an effect that ran, or may have, is the recovery's to settle
-  // first. A group's attempt whose children still run cannot be (malformed).
+  // Prove every effect absent before interrupting an attempt. Recovery handles uncertain effects.
   interruptAttempt(attempt: string, usage: Usage): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -204,10 +159,7 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // The cursor's active attempt completed with its result (of its step and attempt, else
-  // checkpoint_conflict): the result kept scrubbed, the usage settled, the metadata applied, in one
-  // replacement. Only once each effect it intended has a receipt or is proven absent (else
-  // checkpoint_conflict): an effect that may have run is the recovery's to settle first.
+  // Completion needs a receipt or proof of absence for each intended effect.
   completeAttempt(result: WorkflowResult, usage: Usage, metadata: CompletionMetadata = {}): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -236,9 +188,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A completion's hook receipts and the request a failed one stages, on the copy (addReceipt's and
-  // stageRequest's rules; a request of another run or snapshot is checkpoint_mismatch).
-  // False when nothing changed (no receipt, the same request staged already).
   #hooks(next: WorkflowCheckpointV1, metadata: Pick<CompletionMetadata, 'receipts' | 'request'>): boolean {
     for (const receipt of metadata.receipts ?? []) {
       addReceipt(next, receipt, this.#scrub);
@@ -247,20 +196,17 @@ export class WorkflowCheckpointStore {
     return staged || (metadata.receipts ?? []).length > 0;
   }
 
-  // A hook's receipt recorded, with the hook_failed request a failure stages, in one replacement
-  // (#hooks). A stale or duplicate receipt is checkpoint_conflict.
+  // Save the hook receipt and any decision request together so recovery sees both.
   recordHookReceipt(receipt: HookReceiptV1, request?: WorkflowDecisionRequestV1): Promise<WorkflowCheckpointV1> {
     return this.amend((next) => this.#hooks(next, { receipts: [receipt], ...(request !== undefined ? { request } : {}) }));
   }
 
-  // The redaction this store keeps findings with.
   get scrub(): Scrub {
     return this.#scrub;
   }
 
-  // The session an attempt of the reference's source step left, kept as the latest for its provider
-  // and step. Only the step's latest attempt (the last allocated) reports one: a late report of an
-  // earlier attempt is checkpoint_conflict and leaves the newer handle.
+  // Only the last allocated attempt for the step can report a session. This keeps late reports
+  // from overwriting a newer handle.
   recordSession(attempt: string, reference: SessionReference): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -275,12 +221,8 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A decision staged under its stable ID, decided from the current position (else
-  // checkpoint_conflict) with no other staged; its findings scrubbed. A wait is never staged: it
-  // is decided again until the reset. Staging an applied ID again, or the staged ID with the same
-  // decision, is inert; the staged ID with another decision is checkpoint_conflict. accept: the
-  // user's Accept the decision routes, set on the cursor's attempt in the same replacement
-  // (recordAccept's rules).
+  // A provider wait is temporary. Reevaluate it against the reset time before staging a decision.
+  // Save an Accept in the same write as the decision it authorizes.
   stageDecision(id: string, decision: WorkflowDecision, accept?: AcceptRecord): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
@@ -288,7 +230,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // stageDecision's change on next: false when inert (applied, or the same staged).
   #stage(next: WorkflowCheckpointV1, snapshot: VerifiedSnapshot, id: string, decision: WorkflowDecision, accept?: AcceptRecord): boolean {
     if (next.decisions.applied.includes(id)) return false;
     const kept = parseDecision({ ...decision, findings: decision.findings.map((finding) => scrubFinding(finding, this.#scrub)) });
@@ -310,17 +251,13 @@ export class WorkflowCheckpointStore {
     return true;
   }
 
-  // A continuation staged under its key, continued_at null, with a workflow route's decision staged
-  // in the same replacement (stageDecision's rules, an Accept's record with it): the same record again
-  // is inert, another under the key checkpoint_conflict. Its original stop's message is redacted. The
-  // same record compares whether it has an intent and the intent's iteration, never its effects: a
-  // repeat keeps the stored journal.
+  // Stage the continuation and its workflow decision together. A repeat keeps the saved decision,
+  // destination and journal progress.
   stageContinuation(key: string, record: ContinuationRecord, accept?: AcceptRecord): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
       const kept: ContinuationRecord = { ...record, original_stop: { code: record.original_stop.code, message: safeText(record.original_stop.message, this.#scrub) }, continued_at: null };
       const found = next.continuations?.[key];
-      // The same record again (whatever became of its decision and its journal since) is inert.
       const plain = (each: ContinuationRecord): string => stagedForm(each as ContinuationRecord & Record<string, unknown>);
       if (found !== undefined && plain(found) !== plain(kept)) {
         throw conflict();
@@ -337,8 +274,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A workflow continuation's destination attempt, once its applied decision's step was begun at the
-  // cursor: inert when set to it already; checkpoint_conflict for another, or a cursor elsewhere.
   setContinuationDestination(key: string, attempt: string): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -350,9 +285,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // An effect of a journaled continuation recorded before its write (src/workflow-continuation-journal.ts's
-  // appendEffect): done false; the same input again inert, even once carried out; another input,
-  // a continuation without intent or a new effect on a carried-out one checkpoint_conflict.
   recordContinuationEffect(key: string, entry: Omit<JournalEffect, 'done'>): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -360,8 +292,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // An effect marked done once its durable proof was seen: once (inert again); a missing one
-  // checkpoint_conflict.
   markContinuationEffect(key: string, kind: JournalKind, selector: string): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -369,9 +299,7 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A journaled continuation finalized: continued_at set and, for a consumed decision, its request
-  // marked continued, in one replacement; only once every effect has its proof (else
-  // checkpoint_conflict). Inert when both are set already.
+  // Mark the continuation and any consumed request complete together after every effect is proved.
   finalizeContinuation(key: string, at: string, requestIdValue?: string): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -389,7 +317,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A continuation carried out at the time: continued_at set once (inert again).
   markContinuation(key: string, at: string): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -401,10 +328,8 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A continuation whose classic handler refused before any change, removed with its staged decision
-  // and Accept (drop); or one whose handler failed after its decision applied, the job still at its
-  // stop, withdrawn with the cursor back at its source (abandon); in one replacement each
-  // (withdrawContinuation's rules). Inert when gone; checkpoint_conflict otherwise.
+  // Drop an unapplied continuation, or use abandon to return an applied one to its source.
+  // Abandon only at the original stop. A continuation with a journal cannot be abandoned.
   dropContinuation(key: string, abandon = false): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -416,10 +341,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // The staged decision of this ID applied: the cursor moved (a dispatch to its node, no attempt
-  // yet, whatever its rule clearing the provider limit; a stop or completion stays), the counters
-  // charged, the ID applied and the staging cleared, in one replacement. An applied ID is inert; another ID
-  // than the staged one is checkpoint_conflict.
   applyDecision(id: string): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -435,7 +356,7 @@ export class WorkflowCheckpointStore {
         uses[decision.incrementEdgeIndex] = (uses[decision.incrementEdgeIndex] ?? 0) + 1;
       }
       if (decision.kind === 'back' || decision.kind === 'retry' || (decision.kind === 'advance' && decision.to !== null)) {
-        // The limit is the one the position's failed attempt hit: it never outlives the position.
+        // Clear the failed attempt's provider limit so it cannot affect the next attempt.
         next.position = { stepId: decision.to!, attempt: null };
         delete next.context.providerLimit;
       }
@@ -444,14 +365,11 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A decision request staged under its ID (src/workflow-decision-records.ts's stageIn and stageRequest).
   stageDecisionRequest(request: WorkflowDecisionRequestV1): Promise<WorkflowCheckpointV1> {
     return this.amend((next) => stageIn(next, request, (text) => safeText(text, this.#scrub)));
   }
 
-  // An answer to a request (resolveRequest's rules), its reason redacted: the resolution and whether
-  // it is the receipt of one recorded already (nothing written then). alongside: what goes into the
-  // same replacement with a new resolution (the arbiter's notice). A refusal changes no byte of the file.
+  // The alongside callback runs even for a repeat. Only a new resolution saves its changes.
   async resolveDecisionRequest(input: ResolutionInput, alongside?: (next: WorkflowCheckpointV1, resolution: WorkflowDecisionResolution) => void): Promise<{ checkpoint: WorkflowCheckpointV1; resolution: WorkflowDecisionResolution; receipt: boolean }> {
     let answer: { resolution: WorkflowDecisionResolution; receipt: boolean } | undefined;
     const write = (next: WorkflowCheckpointV1): WorkflowCheckpointV1 | undefined => {
@@ -462,28 +380,23 @@ export class WorkflowCheckpointStore {
     return { checkpoint: await this.#change((current) => write(existing(current))), ...answer! };
   }
 
-  // The resolution an answer exactly repeats (resolveRequest's receipt), read without a change or the runner's lock; else undefined.
+  // A receipt lookup does not require the runner lock.
   async findReceipt(input: ResolutionInput): Promise<WorkflowDecisionResolution | undefined> {
     return receiptOf((await this.load())?.decision_requests, { ...input, reason: safeText(input.reason, this.#scrub) });
   }
 
-  // A decision batch frozen (src/workflow-decision-records.ts's freezeBatch): the same batch again is inert.
   stageDecisionBatch(batch: WorkflowDecisionBatchV1): Promise<WorkflowCheckpointV1> {
     return this.amend((next) => freezeBatch(next, batch));
   }
 
-  // The user's answer to a batch (answerBatch's rules, in one replacement); a repeat writes nothing, a refusal no byte.
   async answerDecisionBatch(id: string, answer: BatchAnswer, at: string): Promise<{ checkpoint: WorkflowCheckpointV1; batch: WorkflowDecisionBatchV1; repeat: boolean }> {
     let answered: { batch: WorkflowDecisionBatchV1; repeat: boolean } | undefined;
     const write = (next: WorkflowCheckpointV1): WorkflowCheckpointV1 | undefined => ((answered = answerBatch(next, id, answer, at, (text) => safeText(text, this.#scrub))).repeat ? undefined : next);
     return { checkpoint: await this.#change((current) => write(existing(current))), ...answered! };
   }
 
-  // A request's head resolution consumed and, in the same replacement, its decision staged and its
-  // continuation record kept under decision:<resolution ID> (stageDecision's rules: from the current
-  // position, nothing else staged). The same resolution again is inert; any other checkpoint_conflict.
-  // triage: the last review's triage settled with it (completeAttempt's rules for the cursor's attempt:
-  // its result, the facts, and the results a selection's Fix edge clears). inPlace: siblings carried out with it (consumeInPlace).
+  // Consume the answer, stage its continuation and settle any triage or siblings in one write.
+  // The continuation key is decision:<resolution ID>.
   consumeDecisionResolution(requestIdValue: string, resolution: string, continuation?: WorkflowDecision, record?: ContinuationRecord, triage?: { result: WorkflowResult; facts: Record<string, boolean>; clear: readonly string[] },
     inPlace: readonly { request: string; resolution: string }[] = []): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
@@ -524,7 +437,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A consumed request's continuation published: marked continued (once; inert again).
   markDecisionContinued(requestIdValue: string): Promise<WorkflowCheckpointV1> {
     return this.amend((next) => {
       const entry = next.decision_requests?.[requestIdValue];
@@ -535,8 +447,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A change apply makes to the checkpoint read (the arbitration's, src/execution/workflow-arbiter.ts):
-  // false when there is nothing to write; validated and published as every change.
   amend(apply: (next: WorkflowCheckpointV1) => boolean): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -544,9 +454,7 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // An effect's intent, before it runs: of the cursor's active attempt and step, its key derived
-  // from it. The same intent again is inert; an effect that already has a receipt is
-  // checkpoint_conflict.
+  // Save the intent before running the effect so recovery can check whether it happened.
   recordEffectIntent(intent: EffectIntent): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -567,10 +475,8 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // The effect's outcome as it ran: the receipt of exactly its recorded intent and attempt. An
-  // effect with a recorded proof takes none (checkpoint_conflict): an absence may have let a
-  // replacement attempt run, and a conflicting or unavailable stop holds until the user's explicit
-  // resolution (recordEffectProof, through the recovery) settles it.
+  // Once recovery records proof, a late receipt cannot replace it. A proof of absence may already
+  // have allowed another attempt to start.
   recordEffectReceipt(receipt: EffectReceipt): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -586,10 +492,7 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // What a probe or the user found of an effect whose outcome was not recorded: a present proof's
-  // receipt (of exactly its intent) is kept as the receipt too; absent, conflicting or unavailable
-  // as the proof. An effect with a receipt, or whose absence is recorded, takes no other proof
-  // (checkpoint_conflict).
+  // A proof of absence is final because it can authorize another attempt.
   recordEffectProof(key: string, attempt: string, proof: EffectProof): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -610,9 +513,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // The unified result an active attempt's adapter published, bound to it: the adapter's attempt,
-  // the result's reference (its canonical path for the step, iteration and attempt) and, for a
-  // reused check, its source. The same binding again is inert; another is checkpoint_conflict.
   bindResult(attempt: string, binding: { adapterAttempt: string; resultRef?: BoundResultRef; sourceRef?: CommandSource }): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
@@ -637,17 +537,12 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // The user's Accept over the cursor's completed attempt, recorded with the routing it authorizes:
-  // its target is the attempt's own adapter result or a joined child's (acceptTargets), else
-  // checkpoint_conflict. The same Accept again is inert; another is checkpoint_conflict.
+  // Accept targets the adapter attempt of the completed step or one of its joined children.
   recordAccept(accept: AcceptRecord): Promise<WorkflowCheckpointV1> {
     return this.amend((next) => applyAccept(next, accept));
   }
 
-  // The children of the cursor's active parallel group attempt begun: the planned children (the
-  // group's direct children eligible at entry, in declaration order, as src/workflow-parallel.ts
-  // planned them) each given a fresh active attempt. Once per group attempt: a plan already
-  // recorded is returned unchanged when it is the same, else checkpoint_conflict.
+  // Plan child eligibility at group entry. Reuse the saved plan for the same group attempt.
   beginJoin(plan: ParallelPlan, startedAt: string, usageKeys: (childId: string) => readonly UsageKey[]): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
@@ -677,9 +572,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A child of an active join completed with its result (of the child's current attempt, else
-  // checkpoint_conflict) and its descendants' latest results: the child attempt completed, its
-  // usage settled, its result kept scrubbed and its completion added, in one replacement.
   completeChild(groupAttempt: string, result: WorkflowResult, descendantResults: readonly WorkflowResult[], usage: Usage, metadata: CompletionMetadata = {}): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
@@ -709,10 +601,8 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // A child of an active join that ended without a result: interrupted with its usage settled
-  // (only once every effect it intended is proven absent), and given a new active attempt in its
-  // place, no failure recorded and nothing charged. An interrupted child is only replaced. The
-  // interruption is its own change, so the usage stays settled when the replacement is refused.
+  // Settle the interrupted child's usage before admitting a replacement. A budget refusal must
+  // leave the settlement on disk.
   async replaceChild(groupAttempt: string, childId: string, startedAt: string, usage: Usage, usageKeys: readonly UsageKey[]): Promise<WorkflowCheckpointV1> {
     const before = await this.load();
     const old = before?.joins?.[groupAttempt]?.childAttempts[childId];
@@ -725,7 +615,7 @@ export class WorkflowCheckpointStore {
       if (current === undefined || record === undefined || record.disposition !== 'interrupted') {
         throw conflict();
       }
-      admitBudget(next, snapshot); // the replacement is a new launch
+      admitBudget(next, snapshot);
       const id = freshAttempt(next, startedAt);
       next.attempts[id] = { stepId: childId, startedAt, usageKeys: [...new Set(usageKeys)], disposition: 'active', artifacts: [] };
       join.childAttempts = { ...join.childAttempts, [childId]: id };
@@ -733,7 +623,6 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // The state: the verified snapshot, and the checkpoint verified against it with the bytes read.
   async #read(): Promise<State> {
     const snapshot = await readVerifiedSnapshot(this.jobDir, this.#job.engine);
     const bytes = await readStateBytes(this.#path, 'checkpoint');
@@ -756,8 +645,6 @@ export class WorkflowCheckpointStore {
     return { snapshot, checkpoint, bytes };
   }
 
-  // One change: under the job folder's queue and the runner's lock, made on the state read,
-  // validated, and published unless the file changed meanwhile.
   #change(change: Change): Promise<WorkflowCheckpointV1> {
     return serialized(resolve(this.jobDir), async () => {
       if ((await liveOwner(lockPath(this.jobDir))) !== process.pid) {

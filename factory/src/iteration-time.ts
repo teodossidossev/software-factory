@@ -1,17 +1,14 @@
-// An iteration's time from the job's events.jsonl: the working time of every Implementer
-// turn of the iteration, also across a usage-limit park, a pause, turn-limit continuations and
-// sf say, and when its first prompt was sent.
+// Recover the first counted prompt time and total Implementer duration from events.jsonl.
+// Include turns on either side of a pause or usage-limit park.
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 export interface IterationTime {
-  // The ts of the first counted prompt recorded with the iteration's number; undefined when none.
+  // Undefined when no counted prompt has a timestamp.
   startedAt: string | undefined;
-  // The sum of duration_ms of the counted turns' SDK result messages.
   durationMs: number;
 }
 
-// The fields of one line that matter here; anything else is ignored.
 interface Line {
   ts?: unknown;
   iteration?: unknown;
@@ -22,25 +19,15 @@ interface Line {
   state?: { to?: unknown } | null;
 }
 
-// The opening line of the conflict prompt that MR preparation sent in earlier runs: it marks a
-// conflict turn recorded without mr_conflict.
+// Recognize conflict prompts in logs without mr_conflict.
 const CONFLICT_PROMPT = /^The factory's rebase of \S+ onto .+ stopped with conflicts in these files:\n/;
 
-// The time of iteration `number` read line by line from events.jsonl at `path`. A turn counts when
-// its prompt (the latest prompt line before its messages) carries the number and was not sent while
-// the job was preparing_mr (the state of the latest state change before the prompt, in file order,
-// which is the order of their ts), except in a conflict turn: MR preparation's MR text turn and its
-// guard re-turns never publish, the conflict turn does. A conflict turn begins with a prompt marked
-// mr_conflict or worded as CONFLICT_PROMPT, and its continuations follow it up to the next state
-// change. Only the Implementer's records count ({message} without a type; never review_message or
-// gate_event). A line that cannot be parsed is skipped. Undefined when the file is missing or cannot
-// be read (a read error other than a missing file is logged), or no counted result is recorded:
-// the caller keeps its own values.
+// In preparing_mr, only conflict resolution can publish an iteration. Count its prompt and
+// continuations until the next state change. On read failure or without a counted result,
+// return undefined so the caller can use the last turn's values.
 export async function iterationTime(path: string, number: number): Promise<IterationTime | undefined> {
   let state: unknown = null;
-  // Whether a conflict turn began since the latest state change.
   let conflict = false;
-  // Whether the messages that follow belong to a counted turn of the iteration.
   let counting = false;
   let startedAt: string | undefined;
   let durationMs = 0;
@@ -51,7 +38,7 @@ export async function iterationTime(path: string, number: number): Promise<Itera
       let record: Line;
       try {
         record = JSON.parse(raw) as Line;
-      } catch { // a cut or broken line
+      } catch { // Skip a partial or malformed event.
         continue;
       }
       if (record === null || typeof record !== 'object') {
@@ -71,6 +58,7 @@ export async function iterationTime(path: string, number: number): Promise<Itera
         continue;
       }
       const message = record.message;
+      // Typed events can carry review or gate results. Count only Implementer messages.
       if (!counting || record.type !== undefined || record.iteration !== number || message === null || typeof message !== 'object' || message.type !== 'result') {
         continue;
       }

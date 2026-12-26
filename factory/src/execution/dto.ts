@@ -1,5 +1,3 @@
-// The data shapes of the job lifecycle: what Execution's calls return or take, and the listener of
-// its state changes. src/execution.ts exports them.
 import type { MergeRequestStatus } from '../forge.js';
 import type { Job, JobMr, JobState, PauseStep } from '../jobs.js';
 import type { Page } from '../repo-files.js';
@@ -13,11 +11,11 @@ export interface CheckResult {
   error?: { code: string; message: string };
   report?: string;
   patch?: Page;
-  // The MR text, once MR preparation produced one.
   mr?: string;
-  // The sensitive and the deleted paths of the last published iteration.
+  // Paths are from the last published iteration.
   files?: { sensitive: Array<{ path: string; declared: boolean }>; deleted: string[] };
-  // The Claude review of the last published iteration, and the gate's after a clean one.
+  // For the last published iteration. The gate can appear if Claude is off or its review
+  // is treated as clean after dropped findings are excluded.
   review?: ReviewStatus & { gate?: ReviewStatus };
 }
 
@@ -27,26 +25,23 @@ export interface ReviewStatus {
   summary?: string;
 }
 
-// lines: extra notification lines (the MR title and link when pushed, the file summary).
+// lines adds to the state change notification.
 export type StateListener = (job: Job, from: JobState | null, lines?: string[]) => void;
 
-// How approve (the push) or sf mr create ended: error is the failed push (needs_human), or, with
-// the job pushed, the merge request that could not be opened.
+// An error can report a failed push or a failure to open the MR after a successful push.
 export interface MrOutcome {
   state: JobState;
   branch: string;
   error?: { code: string; message: string };
   title?: string;
   link?: string;
-  // The merge request opened (or reused) on the Git host.
   mr?: JobMr & { reused: boolean };
-  // What was pushed of a handed-over job: the factory's commit or the user's.
+  // For a handed-over job, message identifies whose commit was pushed.
   message?: string;
 }
 
-// sf mr status: what the host says of the job's merge request. A job without a record has it looked
-// up by its branch and base: found says how many open ones the host has (the newest is recorded); with
-// none, mr is null and there is no status.
+// found counts open MRs for the branch and base when a job without a record is looked up.
+// A lookup with no matches returns a null mr and omits status.
 export interface MrStatusOutcome {
   state: JobState;
   branch: string;
@@ -55,14 +50,11 @@ export interface MrStatusOutcome {
   found?: { count: number };
 }
 
-// The merge request's title and body, from the MR text.
 export interface MrContent {
   title: string;
   body: string;
 }
 
-// A Save of the Merge request screen: the title, the body and, when they change, the
-// branch and the base.
 export interface MrInput {
   title: string;
   body: string;
@@ -70,7 +62,6 @@ export interface MrInput {
   base?: string;
 }
 
-// The Merge request screen's view of a job's MR text (GET mr-view).
 export interface MrView {
   title: string;
   body: string;
@@ -90,24 +81,22 @@ export interface MrView {
   editable: boolean;
   readonly_reason: string | null;
   target: { host: string | null; repository: string | null };
-  // What the page checks a draft with, of the form of the job's merge request (src/mr-form.ts). title: the
-  // pattern of a whole title and the form as a person reads it; commit_types: the types its message names,
-  // empty for a form without {type}; required_headings: each with its "## ", with exact_headings the only
-  // ones of their level, in their order (a template of the workspace's own).
+  // An empty commit_types means the title form has no {type}.
+  // required_headings includes the ## prefix. With exact_headings, only those ## headings
+  // may appear, in the listed order.
   rules: {
     title: { source: string; flags: string; shown: string }; commit_types: string[]; max_header_chars: number;
     required_headings: string[]; exact_headings: boolean; manual_claim: { source: string; flags: string };
   };
   commit: { title: string; body: string } | null;
   commit_differs: boolean;
-  // The full OID of the commit a push as it is, or a handed-over branch's push, would send (the branch's tip, or the
-  // handed-over source), resolved as the push resolves it; null when it cannot be read. A plain push sends the prepared commit.
+  // Full OID an as-is push would send, using the branch tip or the handed-over source.
+  // Null if it cannot be resolved.
   push_commit: string | null;
-  // The factory's notes for the user (src/mr-notes.ts mrNotes): Markdown, '' without any; never part of the MR text.
+  // Markdown shown separately from the MR text. Empty when there are no notes.
   notes: string;
 }
 
-// What a Save or Reset of the MR text left.
 export interface MrSaved {
   state: JobState;
   branch: string;
@@ -116,8 +105,6 @@ export interface MrSaved {
   prepared_commit: string | null;
 }
 
-// What a Resume did: the job's state and iteration, the step it went on with, and
-// whether the Task file had changed.
 export interface Resumed {
   state: JobState;
   iteration: number;
@@ -125,20 +112,17 @@ export interface Resumed {
   task_changed: boolean;
 }
 
-// What the retirement of a job did: the archived job directory, the branch left as it is, and
-// whether the checkout could not be cleaned (workspace unregistered or gone).
 export interface Retired {
   archived: string;
   branch: string;
+  // The workspace could not be resolved, so worktree cleanup was skipped.
   checkout?: 'unavailable';
 }
 
-// What exclusive() hands its work: new calls only until the work settles; the lock is held until
-// every call made has settled.
+// New calls are accepted until the callback settles. The lock stays held until all
+// started retirements settle, even if the callback did not await them.
 export interface ExclusiveScope {
-  // Retires the ticket's current job, which must be terminal (job_active otherwise), as reset
-  // does; job_not_found without a job. A failure also fails the exclusive section.
-  // landingId: the automatic landing's own retirement of a ticket it owns (src/execution/auto-land.ts);
-  // without it such a ticket is refused (landing_in_progress).
+  // Requires a terminal job. A failed retirement fails the exclusive section.
+  // Pass the owning landing's ID when automatic landing holds the ticket.
   retireFinished(workspace: string, ticket: string, landingId?: string): Promise<Retired>;
 }

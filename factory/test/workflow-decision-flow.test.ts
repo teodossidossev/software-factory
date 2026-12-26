@@ -116,7 +116,7 @@ const PENDING = 'A decision is pending: sf decision list app T-1';
 
 type World = { core: Core; job: Job; dir: string; root: string; config: Config; ports: WorkflowPorts };
 
-// A workflow job awaiting review on Core's ports (the engine its claim froze), its snapshot frozen
+// A job awaiting review on Core's ports, with its snapshot frozen
 // with the decision bindings given and its checkpoint at step a. The snapshot names the limits a claim
 // resolves that its workflow holds; not with named false, as one frozen before they were on that list.
 async function world(decisions: Record<string, unknown> | null = BINDINGS, extra: Record<string, unknown> = {}, fuse?: FrozenBudgetFuse, named = true): Promise<World> {
@@ -229,7 +229,7 @@ const edges = (at: Readonly<Record<string, 'findings' | 'pass'>>): Record<string
 });
 
 // An answer that the frozen workflow has no route for is refused, named so in the refusal, before anything of it is
-// recorded: no file of the job changes, so its request stays as it was and the run is not pinned.
+// recorded: no job file changes, so the request stays as it was.
 async function refusedUnrouted(current: World, name: string, answered: () => Promise<unknown>, label = name): Promise<void> {
   const before = await jobFiles(current);
   await assert.rejects(answered(), refusedWith('invalid_state', `The workflow engine has no route for ${name} here. Nothing was changed. Choose another answer, or start again with the files: sf abort app T-1, then sf restart app T-1 --keep-files.`), label);
@@ -1802,7 +1802,7 @@ async function refusedAsOldRun(current: World, label: string, answers: Array<() 
   assert.deepEqual([await jobFiles(current), await exists(join(current.dir, 'queue'))], [before, false], label);
 }
 
-test('sf decision resolve on an old run of each kind, stopped or finished: every answer (an exact repeat, a further one, one nothing offers, an unknown request) meets the old run\'s refusal and changes no file; the authority and a missing job are refused first; a finished run on the workflow engine gets its receipt', async () => {
+test('sf decision resolve on an old run of each kind, stopped or finished: every answer (an exact repeat, a further one, one nothing offers, an unknown request) meets the old run\'s refusal and changes no file; the authority and a missing job are refused first; a finished workflow run gets its receipt', async () => {
   const current = await world();
   await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, capStop, { code: 'iteration_limit', message: 'm' }));
   const stopped = await current.core.transition(current.job, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: WAITING });
@@ -1830,7 +1830,7 @@ test('sf decision resolve on an old run of each kind, stopped or finished: every
   assert.equal((await execution.resolveDecision('app', 'T-1', stop, authority)).resolution_id, result.resolution_id);
 });
 
-test('sf decide and the dashboard\'s batch answer on an old run of each kind, stopped or finished: a batch not answered and one answered already meet the old run\'s refusal and change no file; on the workflow engine a repeat gets its receipt', async () => {
+test('sf decide and the dashboard\'s batch answer on an old run of each kind, stopped or finished: a batch not answered and one answered already meet the old run\'s refusal and change no file; for a workflow run a repeat gets its receipt', async () => {
   for (const answered of [false, true]) {
     const current = await routed([dispute(RERUN)], ROUTED);
     await freeze(current);
@@ -2113,7 +2113,7 @@ const FLOOR_MR_TEXT = [
   '## Checklist', '- [x] Branch name', '- [x] Target branch', '',
 ].join('\n');
 
-test('Retry at the quality floor\'s stop with the tests\' evidence missing runs the checks again on the workflow through MR preparation\'s stock Retry edge, which a snapshot frozen before has: never pinned, the commit follows; the stop names only Retry', async () => {
+test('Retry at the quality floor\'s stop with the tests\' evidence missing runs the checks again through MR preparation\'s stock Retry edge, which a snapshot frozen before has: never pinned, the commit follows; the stop names only Retry', async () => {
   const env = await newEnv('workflow-floor-retry', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'workflow-floor-retry-repo', true);
   // The first run prints an environment dump (its log withheld whole), the run after the marker a clean line.
@@ -4028,7 +4028,7 @@ const counted = () => {
 const confirm = (current: Proposing, batch: string, answer: 'yes' | 'no', going = counted(), actor: 'user' = 'user', admit: Admit = admitAll) =>
   asRunner(current.dir, async () => confirmBatch(current.ports, going, (await current.core.jobs.read('app', 'T-1'))!, { kind: 'confirm_decision_batch', batch, answer, actor }, admit));
 const byRequestId = (requests: WorkflowDecisionRequestV1[]): string[] => requests.map((request) => request.id).sort();
-// An answer went on by the workflow's edge: the cursor at the Fix that edge leads to, the run not pinned to classic.
+// The answer takes its declared edge to Fix.
 async function tookEdge(current: Proposing, label?: string): Promise<void> {
   const { position, superseded } = (await (await checkpointStore(current.ports, current.job)).load())!;
   assert.deepEqual([position.stepId, superseded, (await jobNow(current)).workflow_superseded], ['fix', undefined, undefined], label);
@@ -4481,7 +4481,7 @@ test('a correction whose follow-up was answered and rerun, the job at a later ne
   const load = async () => (await (await checkpointStore(current.ports, current.job)).load())!;
   const followUps = async () => Object.values((await load()).decision_requests!).filter((each) => each.request.cause.kind === 'follow_up');
   const [followUp] = await followUps();
-  // The follow-up answered (its rerun), the review run again on the workflow, the cursor moved on, a later stop.
+  // The follow-up reruns review and advances the cursor to a later stop.
   await resolve({ request: followUp!.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' });
   assert.notEqual((await load()).decision_requests![followUp!.request.id]!.consumed, null);
   await tookEdge(current);
@@ -5050,7 +5050,7 @@ test('a correction at an agent\'s native hold is offered no follow-up: a login h
   }
 });
 
-test('the pickup runs a consumed guarded Retry as the dispatch runs it live: on the workflow, never pinned', async () => {
+test('pickup replays a consumed guarded Retry through the same route as live dispatch', async () => {
   const current = await proposing([{ ...unavailable(), cause: { kind: 'infrastructure', code: 'builtin_unavailable', phase: 'prelaunch', reason: 'capability_missing' } }]);
   const [request] = current.requests;
   const store = await checkpointStore(current.ports, current.job);
@@ -5782,7 +5782,7 @@ async function answerThroughRunner(current: Proposing, request: WorkflowDecision
 // Manual siblings answered one by one through the runner: the first recorded alone (the job held at its
 // decision stop, nothing consumed, advanced or pinned, both still answerable), the second carrying out
 // the compatible continuation: the first's settlement applied in place, the second's settlement taken by
-// the declared settle edge into the Fix, on the workflow.
+// the declared settle edge into Fix.
 async function answerSiblings(current: Proposing, first: [WorkflowDecisionRequestV1, string, unknown], second: [WorkflowDecisionRequestV1, string, unknown], label: string): Promise<void> {
   const store = await checkpointStore(current.ports, current.job);
   const ledger = await current.core.jobs.readLedger('app', 'T-1');
@@ -5846,7 +5846,7 @@ async function heldSettlements(): Promise<{ current: Proposing; first: WorkflowD
   await answerThroughRunner(current, first!, 'settle_findings', fixOf('R1'));
   return { current, first: first!, second: second! };
 }
-// Both siblings consumed and carried out once: R1 and R2 user_fix with one settle event each, the declared settle edge taken into the Fix, on the workflow.
+// Both siblings consumed and carried out once: R1 and R2 user_fix with one settle event each, the declared settle edge taken into Fix.
 async function carriedOnce(current: Proposing, label: string): Promise<void> {
   const after = (await (await checkpointStore(current.ports, current.job)).load())!;
   const job = await jobNow(current);

@@ -1,39 +1,21 @@
-// routing.js, the dashboard's sixth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/routing.ts into dist/web/: the view shown, the routing, leavePages (which hides the pages
-// besides the board) and the page's delegated click, input, change and key handlers. A classic script, loaded in order with defer, sharing the
-// page's globals with the others. This file has no import or export on purpose: the compiler keeps
-// it a script, so its top-level names stay the page's globals.
+// routing.js, routes dashboard views and delegates their events.
+// Keep per-part URL decoding for routes that carry queries or encoded run IDs.
 'use strict';
 
-// An event's target as the page's element, or null when it is none (the tests' fake events may
-// have no target: undefined).
+// Synthetic events in tests can omit the target.
 const targetOf = (target: EventTarget | null | undefined): HTMLElement | null => (target !== undefined && isElement(target) && hasDataset(target) ? target : null);
-// Whether a control is disabled (an element that has no disabled is not). No instanceof: the
-// tests' fake page has no element classes.
+// Check the property directly because test page elements have no DOM classes.
 const isDisabled = (node: HTMLElement): boolean => 'disabled' in node && node.disabled === true;
-// A form field of the page: an input, a textarea or a select (by its tag name).
 type Field = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 const isField = (node: Element | null): node is Field => isTag(node, 'input') || isTag(node, 'textarea') || isTag(node, 'select');
 
-// ---------- The job page and the routing (the prototype's go, openTicket, route, setHash) ----------
+// Views and routing
 
-// The two main views under the top bar (home.js showMain): the Home and the Board. FIRST_VIEW is
-// the view of an empty hash, and of a hash that names nothing the page has.
+// The default for an empty or unrecognized hash is Home.
 type MainView = 'home' | 'board';
 const FIRST_VIEW: MainView = 'home';
 
-// The view shown: a main view, 'home' or 'board', a job's 'stream', 'changes' or 'mr' (ui.job is
-// its key "<ws>/<ticket>"), or a planned ticket's page 'ticket' (ui.ticket); main: the main view
-// shown last, the one back() returns to (home.js); ui.opener is the key
-// of the card that opened it, focused again by the main view back() shows (home.js);
-// pending: the hash names a job or ticket not loaded yet. On the Stream: sel, the selected
-// entry (j, k, G), and open, the toggles open.
-// related: the card whose dependencies and dependents the board shows, or null. On
-// Changes, cx as the prototype's: the view ('all' or an iteration), the selected file, the
-// tree's cursor and rows, the filter, the flat list, the closed folders, the diff layout ('side' or
-// 'uni', kept in localStorage), Collapse unchanged, the folds opened, the path a path link
-// opened, checked against its iteration's list once it is read, and the file and new-side line a
-// last review comment's link opened, used by that file's next draw only.
+// pending lets the jobs and tickets events retry an unresolved route.
 interface UiState {
   screen: string;
   main: MainView;
@@ -64,13 +46,11 @@ const ui: UiState = {
   cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', flat: false, collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, line: null },
 };
 
-// The pages besides the board, a job's and a ticket's, hidden (a page that opens shows its own).
 function leavePages(): void {
   byId('digest').hidden = true;
   leaveDigest();
   byId('stats').hidden = true;
-  // The top bar Stats carries goes back to the board, above its hint; a read a landing queued
-  // for the end of its 60 seconds is dropped.
+  // Restore the shared top bar and cancel queued Stats refreshes when leaving a page.
   const bar = byId('topbar');
   if (bar.parentElement !== byId('board')) {
     byId('board-hint').before(bar);
@@ -85,8 +65,6 @@ function leavePages(): void {
   leaveNewTicket();
 }
 
-// The board's query in its hash: the workspace filter (ws) and the search (q), each left out when
-// empty; '' when both are.
 function boardQuery(): string {
   const params = new URLSearchParams();
   if (state.filter !== '') {
@@ -99,12 +77,9 @@ function boardQuery(): string {
   return text === '' ? '' : `?${text}`;
 }
 
-// The URL hash of the view: #board for the board, #board?ws=<name>&q=<text> with a filter or a
-// search (the board only), #home, #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes, /mr,
-// /ticket and the pages' own (the Workflow page's with its query, workflowQuery); a new one is a new history entry, so Back and Forward move between
-// them, each pushed one with the next history mark (planning-source.js navMark); replace (the search's typing) changes the current entry
-// instead, its mark kept. An empty hash shows the Home and is left as it is while the Home shows. Each call records the view's hash (planning-source.js shownHash).
-// Every view change comes here, so the archived run's page (job-delivery.js) shows only on its own view.
+// Replacing a hash keeps its history mark for the New ticket discard guard.
+// Record the displayed hash even when Home leaves the URL empty.
+// Leaving an archived merge request also stops its poll.
 function setHash(replace = false): void {
   syncArchivedPage();
   let h: string;
@@ -116,7 +91,6 @@ function setHash(replace = false): void {
     const page = ['home', 'stats', 'goals', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
-  // An archived run's merge request has its own hash, its parts encoded by job-delivery.js.
   if (ui.screen === 'archive-mr' && archived !== null) {
     h = archivedHash(archived);
   }
@@ -130,16 +104,12 @@ function setHash(replace = false): void {
   }
 }
 
-// The board's filter and search from a #board?… hash's query: each read as URLSearchParams gives
-// it, an unknown workspace dropped by the next filter render, missing ones empty.
 function readBoardQuery(query: string): void {
   const params = new URLSearchParams(query);
   state.filter = params.get('ws') ?? '';
   state.search = params.get('q') ?? '';
 }
 
-// The job page's screen (the prototype's renderJobScreen): the header, the workflow confirmation (hidden and empty while
-// the job's detail loads), and the Stream, the Changes or the Merge request screen; an open action's confirmation and the delivery timers follow the screen.
 function renderJobScreen(): void {
   renderHead();
   renderWorkflowConfirmation();
@@ -158,10 +128,7 @@ function renderJobScreen(): void {
   syncDeliveryTimers();
 }
 
-// Opens a job's page on a screen; focus ('composer', 'stop', 'handover' or 'planner') is where its
-// card's action points; confirm ('approve', 'mr-create', 'mr-merge', 'archive') opens that
-// confirmation once its detail is shown. The Merge request screen opens before Clean too: it says
-// when the factory writes the text.
+// Defer a requested confirmation until the matching job detail arrives.
 function go(key: string, screen = 'stream', focus: WantedFocus | undefined = undefined, confirm: string | undefined = undefined): void {
   if (jobByKey(key) === null) {
     return;
@@ -197,17 +164,13 @@ function go(key: string, screen = 'stream', focus: WantedFocus | undefined = und
   if (screen === 'stream' && state.wantFocus === null && state.confirm === null) {
     byId('streamwrap').focus();
   } else if (screen === 'changes') {
-    // The selected row, now or once the list arrives.
+    // If the tree has not loaded, ask it to focus the selected row when it arrives.
     const row = document.querySelector<HTMLElement>('#tlist .trow.sel');
     state.cx.focusTree = row === null;
     row?.focus();
   }
 }
 
-// Where a card's button points once the job's detail is shown: the message box, or the primary
-// action when the box takes nothing now ('composer'); the stop block ('stop'); the hand-over panel
-// (#handover-panel, 'handover') or the planner block (#planner, 'planner'), scrolled to and focused
-// once the composer draws them (else the message box, as 'composer').
 function applyWantedFocus(): void {
   const focus = state.wantFocus;
   if (focus === null || state.detail === null || keyOf(state.detail.job) !== ui.job) {
@@ -236,7 +199,7 @@ function applyWantedFocus(): void {
       byId('acts').querySelector<HTMLElement>('.btn.primary')?.focus();
     }
   } else {
-    // The stop block may come with the Stream, after the detail.
+    // Keep the request pending if the Stream has yet to render the stop block.
     const stop = $('stopblock');
     if (stop !== null) {
       stop.scrollIntoView({ block: 'center' });
@@ -246,18 +209,15 @@ function applyWantedFocus(): void {
   }
 }
 
-// The view of the URL hash (on load and on every hashchange): an empty hash and #home the Home,
-// #board the Board; a hash of a job or ticket the board does not have, or an unknown one, shows
-// FIRST_VIEW (the Home); a job or ticket is tried again when the jobs and tickets first arrive; a New ticket draft holds another hash (ntRoute).
-// The retired Merge requests page's hash (#merge-requests) shows the Board, #board in its place.
 function route(): void {
   let raw = location.hash.slice(1);
   if (ntRoute(raw)) return;
+  // Send saved #merge-requests links to the Board in the same history entry.
   if (raw === 'merge-requests') {
     history.replaceState(history.state, '', '#board');
     raw = 'board';
   }
-  // The board with its filter and search (#board?ws=…&q=…), read before the hash is decoded.
+  // Parse the board query before decoding so escaped delimiters stay inside values.
   const boardHash = /^board(?:\?(.*))?$/.exec(raw);
   if (boardHash !== null) {
     ui.pending = false;
@@ -271,18 +231,17 @@ function route(): void {
     }
     return;
   }
-  // The Workflow page with its workspace and view (#workflow?ws=…&view=yaml, workflow-yaml.js).
+  // Parse the workflow query before decoding so escaped delimiters stay inside values.
   const workflowHash = /^workflow(?:\?(.*))?$/.exec(raw);
   if (workflowHash !== null) return readWorkflowQuery(workflowHash[1] ?? '');
-  // An archived run's merge request (#archive/<ws>/<ticket>/<encoded run>/mr), read before the hash
-  // is decoded: the run's own escapes stay in its part (job-delivery.js).
+  // Split archived merge request paths before decoding so escaped slashes stay inside their parts.
   if (archiveRoute(raw)) {
     return;
   }
   let hash: string;
   try {
     hash = decodeURIComponent(raw);
-  } catch { // a malformed escape: the hash names nothing, the first view shows
+  } catch { // A malformed escape falls back to Home.
     hash = '';
   }
   if (hash === 'home') {
@@ -292,7 +251,6 @@ function route(): void {
     }
     return;
   }
-  // The morning digest: #digest, the newest, or #digest/<id>.
   const digest = /^digest(?:\/([0-9A-Za-z-]+))?$/.exec(hash);
   if (digest !== null) {
     const id = digest[1] ?? null;
@@ -301,8 +259,7 @@ function route(): void {
     }
     return;
   }
-  if (routeSettings(hash)) return; // #settings, #settings/<section>, the old #skills (settings.js)
-  // The Stats, the Goals, the Worklog and the New ticket pages.
+  if (routeSettings(hash)) return;
   if (hash === 'stats' || hash === 'goals' || hash === 'worklog' || hash === 'new-ticket') {
     if (ui.screen !== hash) {
       ({ stats: openStats, goals: openGoals, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
@@ -317,7 +274,6 @@ function route(): void {
     }
     return;
   }
-  // The key's group always matches when the hash does.
   const key = match[1] ?? '';
   const sub = match[2];
   if (sub === 'ticket') {
@@ -335,18 +291,14 @@ function route(): void {
     }
     return;
   }
-  // #workflow/<step> (workflow-view.js), once the jobs are known: a job of that key comes first.
+  // A job key takes precedence over a workflow step address.
   if (state.jobsLoaded && routeWorkflowStep(hash)) return;
-  // A job's or a ticket's key that the jobs or the tickets still to come may hold: routed again then.
   ui.pending = state.tickets === null || !state.jobsLoaded;
   if (ui.screen !== FIRST_VIEW) {
     showMain(FIRST_VIEW);
   }
 }
 
-// The jobs changed (the stream, a read): the main views and the open job's header, its composer
-// and its stop; a job page whose job left the board (its ticket archived or deleted) goes back to
-// the main view back() shows (home.js).
 function renderJobs(): void {
   goToStarted();
   if (ui.job !== null && jobByKey(ui.job) === null) {
@@ -362,22 +314,17 @@ function renderJobs(): void {
   }
 }
 
-// The delegated click listener of the top bar, the board, the cards, the job page (its header, the
-// Stream and the composer), the planned ticket page and the toast (the drawer keeps its own
-// listeners).
 function onClick(event: MouseEvent): void {
   const clicked = targetOf(event.target);
   const target = clicked !== null
     ? clicked.closest<HTMLElement>('[data-group],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-archive],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-wc],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
     : null;
-  // The health details close on a click outside them, the More menu on a click outside it.
   if (clicked !== null && clicked.closest('#health-wrap') === null) {
     closeHealth(false);
   }
   if (clicked !== null && clicked.closest('#more-wrap') === null) {
     closeMoreNav(false);
   }
-  // The composer's More menu closes on a choice and on a click outside it.
   if (state.moreMenu && clicked !== null && clicked.closest('[data-homenu]') === null
     && (clicked.closest('.ho-menu') === null || clicked.closest('[role="menuitem"]') !== null)) {
     setMoreMenu(false);
@@ -394,7 +341,7 @@ function onClick(event: MouseEvent): void {
     dismissOutcome();
     return;
   }
-  // A link (a merge request's) goes where it points; it does not open the card around it.
+  // Let links navigate without also activating the containing card.
   if (target === null || isDisabled(target) || (clicked !== null && clicked.closest('a') !== null)) {
     return;
   }
@@ -406,8 +353,6 @@ function onClick(event: MouseEvent): void {
     tkImageAction(target.dataset.tkimg, target.dataset.name);
     return;
   }
-  // The Merge request screen (job-delivery.js): its buttons, Edit | Preview, and the diff against the
-  // factory's text; a landed card's archived run opens its merge request.
   if (target.dataset.mr !== undefined) {
     mrAction(target.dataset.mr);
     return;
@@ -440,7 +385,6 @@ function onClick(event: MouseEvent): void {
   } else if (target.id === 'open-digest' || target.id === 'open-stats' || target.id === 'open-goals') {
     ntGuard(target.id === 'open-digest' ? () => openDigest(null) : target.id === 'open-stats' ? openStats : openGoals);
   } else if (target.dataset.qact !== undefined) {
-    // A Waiting row's buttons carry data-key (board.js waitingRow); no ticket has the key ''.
     queueAction(target.dataset.qact, target.dataset.key ?? '');
   } else if (target.dataset.qtoggle !== undefined) {
     queueToggle(target.dataset.qtoggle);
@@ -451,7 +395,6 @@ function onClick(event: MouseEvent): void {
   } else if (target.id === 'limUp' || target.id === 'limDown') {
     setLimit(target.id === 'limUp' ? 1 : -1);
   } else if (target.dataset.run !== undefined) {
-    // A card's buttons carry data-key (board.js); no job has the key ''.
     cardRun(target.dataset.run, target.dataset.key ?? '');
   } else if (target.dataset.open !== undefined) {
     go(target.dataset.open, target.dataset.screen ?? 'stream', focusOf(target.dataset.focus), target.dataset.confirm);
@@ -474,7 +417,6 @@ function onClick(event: MouseEvent): void {
   } else if (target.dataset.fstep !== undefined) {
     fileStep(Number(target.dataset.fstep));
   } else if (target.dataset.trow !== undefined) {
-    // A click on the folder under the cursor opens or closes it.
     const row = ui.cx.rows.find((x) => x.id === target.dataset.trow);
     if (row?.type === 'dir' && ui.cx.cursor === row.id) {
       if (row.open) ui.cx.collapsed.add(row.path);
@@ -499,7 +441,7 @@ function onClick(event: MouseEvent): void {
   } else if (target.dataset.act !== undefined) {
     act(target.dataset.act);
   } else if (target.dataset.settle !== undefined) {
-    // "<id>:<decision>" (composer.js stopCard): both parts are there.
+    // The stop card packs its ID and decision with a colon.
     const [id = '', decision = ''] = target.dataset.settle.split(':');
     settle(id, decision);
   } else if (target.dataset.sf !== undefined || target.dataset.sfpick !== undefined) {
@@ -507,10 +449,9 @@ function onClick(event: MouseEvent): void {
   } else if (target.dataset.lr !== undefined) {
     lastReviewAct(target.dataset.lr);
   } else if (target.dataset.wc !== undefined) {
-    // Yes or No of a workflow proposals' batch (workflow-confirmation.js).
     workflowConfirmationAct(target.dataset.wc);
   } else if (target.dataset.lrpick !== undefined) {
-    // A comment's box: its native toggle stays; the choice follows what it shows.
+    // Use the checkbox's native toggle and read the resulting choice.
     lastReviewPick(target.dataset.lrpick, target);
   } else if (target.dataset.round !== undefined || target.dataset.rounds !== undefined || target.dataset.everything !== undefined) {
     roundsAct(target.dataset);
@@ -520,23 +461,17 @@ function onClick(event: MouseEvent): void {
   }
 }
 
-// A card's data-focus (board.js): where its button points on the job page; a value other than
-// 'composer', 'handover' and 'planner' is the stop block's, as applyWantedFocus reads it.
 const focusOf = (value: string | undefined): WantedFocus | undefined => (value === undefined ? undefined
   : value === 'composer' || value === 'handover' || value === 'planner' ? value : 'stop');
 
-// What typing in the job page keeps: the draft of the message box (and Send follows it), the stop
-// card's field (composer.js cardInput).
 function onInput(event: Event): void {
   const node = targetOf(event.target);
   const target = isField(node) ? node : null;
-  // The board's search: the cards and the landings follow each change.
   if (target?.id === 'board-search') {
     setSearch(target.value);
     return;
   }
   if (target?.id === 'tkText' && ui.screen === 'ticket') {
-    // The planned ticket page's editor: Unsaved changes and Save follow it (the page has its ticket).
     if (ui.ticket !== null) {
       const s = tkState(ui.ticket);
       s.text = target.value;
@@ -545,7 +480,6 @@ function onInput(event: Event): void {
     }
     return;
   }
-  // The Merge request screen (job-delivery.js): the draft, and the checks and the side panel after it.
   if (target !== null && mrTyped(target)) {
     return;
   }
@@ -557,7 +491,6 @@ function onInput(event: Event): void {
   } else if (target?.id === 'sf-note') {
     cardInput(target.value);
   } else if (target?.id === 'cxq') {
-    // The Changes filter: the tree follows; the diff shows the first match when the selected file is filtered out.
     ui.cx.q = target.value;
     renderTree(false);
     const { files } = visibleFiles();
@@ -568,11 +501,9 @@ function onInput(event: Event): void {
   }
 }
 
-// The Changes screen's selector and Collapse unchanged.
 function onChange(event: Event): void {
   const node = targetOf(event.target);
   const target = isField(node) ? node : null;
-  // A rule of the factory pill's popover.
   if (isTag(target, 'input') && target.name === 'rule' && target.checked) {
     setRule(target.value);
     return;
@@ -586,21 +517,12 @@ function onChange(event: Event): void {
   }
 }
 
-// The delegated keys: on a main view j and k move between its
-// cards (the home's, or the board's unfolded columns'), Enter opens the focused one. On a
-// job page: Escape closes an open confirmation, then goes back one level (a screen of the job to
-// its Stream, the Stream to the main view back() shows, home.js); c, m and s switch the screens; on the Stream j and k select
-// an entry, G the last, Enter toggles the selected one; Ctrl+Enter in the message box sends.
-// Escape closes the toast first, and on the Goals page the Tasks panel before going back. Alt+Up and Alt+Down move a queued card with the run queue (the board). On
-// Changes: / the filter (Arrow Down or Enter in it goes to the tree), the tree's keys
-// (treeKey), F7 / Shift+F7 and n / p the next and previous file, Arrow Left and Right on the
-// divider its width.
+// Handle overlay keys before page shortcuts so one Escape does not close two things.
 function onKey(event: KeyboardEvent): void {
   if (event.defaultPrevented) {
     return;
   }
   const target = targetOf(event.target);
-  // Escape closes the open health details or More menu first; Arrow Down and Up move in the menu.
   if (event.key === 'Escape' && (closeHealth(true) || closeMoreNav(true))) {
     event.preventDefault();
     return;
@@ -608,8 +530,6 @@ function onKey(event: KeyboardEvent): void {
   if (moreNavKey(event)) {
     return;
   }
-  // The composer's More menu: Escape closes it only (the page stays), the focus back
-  // on More; Arrow Down and Up move between its items.
   if (state.moreMenu && event.key === 'Escape') {
     event.preventDefault();
     setMoreMenu(false);
@@ -629,19 +549,17 @@ function onKey(event: KeyboardEvent): void {
     dividerKey(event);
     return;
   }
-  // The Merge request screen: Ctrl+S saves, in a field or not.
+  // Handle save shortcuts before the field guard so they work inside editors.
   if (ui.screen === 'mr' && (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === 's' || event.key === 'S')) {
     event.preventDefault();
     mrAction('save');
     return;
   }
-  // The planned ticket page: Ctrl+S saves while editing.
   if (ui.screen === 'ticket' && (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === 's' || event.key === 'S') && ui.ticket !== null && TK[ui.ticket]?.tab === 'edit') {
     event.preventDefault();
     tkAction('save');
     return;
   }
-  // The Workflow page: Ctrl+S saves and Escape leaves its panel, in a field or not (workflow-view.js).
   if (ui.screen === 'workflow' && (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === 's' || event.key === 'S')) {
     event.preventDefault();
     workflowSave();
@@ -678,11 +596,11 @@ function onKey(event: KeyboardEvent): void {
     toast(null);
     return;
   }
-  // The drawer and the ticket confirmation handle their own keys.
+  // Leave remaining shortcuts to the open drawer or ticket confirmation.
   if (state.drawer !== null || state.ticketConfirm !== null) {
     return;
   }
-  // Alt+Up / Alt+Down move the focused queued row one place among the queued rows shown.
+  // Move to the visible neighbor's queue position, or one global slot if there is no neighbor.
   if (ui.screen === 'board' && event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
     const item = closestOf(document.activeElement, '#list-waiting .card[data-q]');
     const row = item ? ticketByKey(item.dataset.ticket ?? null) : null;
@@ -695,20 +613,17 @@ function onKey(event: KeyboardEvent): void {
   if (event.altKey || event.ctrlKey || event.metaKey) {
     return;
   }
-  // / puts the focus in the board's search, outside the fields (handled above).
   if (ui.screen === 'board' && event.key === '/') {
     event.preventDefault();
     byId('board-search').focus();
     return;
   }
   if ((ui.screen === 'board' || ui.screen === 'home') && event.key === 'Escape' && ui.related !== null) {
-    // Escape clears the highlight.
     event.preventDefault();
     relate(null);
     return;
   }
   if (ui.screen === 'board' || ui.screen === 'home') {
-    // The home's cards, or the board's. Escape on a main view goes nowhere.
     const cards = [...document.querySelectorAll<HTMLElement>(ui.screen === 'home' ? '#home .card' : '#cols .card:not(.static)')];
     const at = cards.findIndex((card) => card === document.activeElement);
     if (event.key === 'j' || event.key === 'k') {
@@ -781,7 +696,6 @@ function onKey(event: KeyboardEvent): void {
       const toggleOf = all[ui.sel]?.querySelector<HTMLElement>('[data-toggle]');
       if (toggleOf !== null && toggleOf !== undefined) {
         event.preventDefault();
-        // The selector asks for its data-toggle.
         toggle(toggleOf.dataset.toggle ?? '');
       }
     }
@@ -798,9 +712,6 @@ function onKey(event: KeyboardEvent): void {
   }
 }
 
-// The buttons of an expanded Waiting row: Start now… asks first, naming the Task, the workspace
-// and the base, the Task check's note, what it waits for and how many queued tickets it passes;
-// Remove from queue… and Delete… ask first too; Archive goes at once.
 function queueAction(action: string, key: string): void {
   const row = ticketByKey(key);
   if (row === null) {
@@ -817,7 +728,6 @@ function queueAction(action: string, key: string): void {
   }
 }
 
-// Retry review, Retry and Resume of a Your turn card: posted at once, once; Merged — archive armed first (armOrRun).
 function cardRun(action: string, key: string): void {
   const job = jobByKey(key);
   if (job === null || availability(action, job) !== '' || (action === 'review' && !reviewFailed(job)) || (action === 'retry' && !retryOn(job))) {

@@ -1,30 +1,16 @@
-// The conversation that plans a ticket: the first message the dashboard offers for a ticket, and
-// the prefilled ChatGPT link that carries it when ChatGPT plans. The Context owner only plans: it
-// reads the repository, grills the User on the ticket and writes the Task file; the User starts
-// the job on the dashboard. While a job waits for the User, the conversation about its result
-// (resultConversation) and the ticket's planning chat link (planningChatUrl).
+// Builds ticket planning and result messages and validates saved planning chat links.
 import { FactoryError } from './errors.js';
 
-// Who plans a ticket, chosen in New ticket and switched on the ticket's page: ChatGPT through the
-// connector, or Claude Code in the User's terminal through the local MCP server.
 export const TICKET_OWNERS = ['chatgpt', 'claude_code'] as const;
 export type TicketOwner = (typeof TICKET_OWNERS)[number];
 
-// The owner kept in a ticket's .owner file: its text, or null without one; anything but a known
-// owner (a missing file, other text) is chatgpt.
+// A missing or unrecognized .owner file value defaults to ChatGPT.
 export function ownerOf(text: string | null): TicketOwner {
   return text?.trim() === 'claude_code' ? 'claude_code' : 'chatgpt';
 }
 
-// The first sentence of a conversation's message: how the Context owner reaches the factory.
 const connection = (owner: TicketOwner): string => (owner === 'claude_code' ? 'Use the software-factory MCP server.' : 'Use the Software Factory connector.');
 
-// The message that opens the planning conversation of a ticket from the dashboard: the connector
-// (for claude_code, the software-factory MCP server), guide, the User's own words (never written
-// into the Task file), the investigation and the Task file written with write_task, then the
-// hand-back to the User. attachments: the names of the ticket's images; with any, how to read them
-// and refer to them comes before the last sentence; for claude_code, so does the throwaway
-// prototype it may build.
 export function ticketConversation(workspace: string, ticket: string, request?: string, attachments: string[] = [], owner: TicketOwner = 'chatgpt'): string {
   const words = request === undefined || request.trim() === '' ? '' : `Here is what I want, in my words:\n\n${request.trim()}\n\n`;
   const images = attachments.length === 0
@@ -49,21 +35,16 @@ export function ticketConversation(workspace: string, ticket: string, request?: 
   );
 }
 
-// Above this length the prefilled link is not offered; the message is copied by hand instead.
+// Above this URL length, offer the message for copying instead.
 export const MAX_CONVERSATION_URL = 7500;
 
-// The ChatGPT composer prefilled with the message; sending it may still need Enter. static/core.js
-// keeps the same prefix to check the URL it links to.
+// Keep in sync with CHATGPT_PREFILL_URL in web/core.ts, which checks outgoing links.
 export const CHATGPT_PREFILL_URL = 'https://chatgpt.com/?q=';
 
 export function conversationUrl(message: string): string {
   return `${CHATGPT_PREFILL_URL}${encodeURIComponent(message)}`;
 }
 
-// The message that opens the conversation about a job's result while the job waits for the User:
-// the connector (for claude_code, the software-factory MCP server), guide, the Task file with
-// read_file, the latest Report and reviews with read_job, a short summary and the discussion; the
-// User gives the Implementer the agreed change on the dashboard (the planner proposes none there).
 export function resultConversation(workspace: string, ticket: string, owner: TicketOwner = 'chatgpt'): string {
   return (
     `${connection(owner)} Call guide. ` +
@@ -76,20 +57,12 @@ export function resultConversation(workspace: string, ticket: string, owner: Tic
   );
 }
 
-// The longest planning chat link a ticket keeps.
 export const MAX_CHAT_LINK = 2048;
 
-// A Claude planner session link exactly as the factory makes it (planner-session.ts, notify.ts):
-// https://claude.ai/code/ and one session id, nothing before or after. web/core.ts
-// PLANNING_CLAUDE_LINK is the same pattern.
+// Keep in sync with PLANNING_CLAUDE_LINK in web/core.ts.
 const CLAUDE_SESSION_LINK = /^https:\/\/claude\.ai\/code\/[A-Za-z0-9_-]{1,128}$/;
 
-// A ticket's planning chat link as the User gave it, of at most MAX_CHAT_LINK characters as given:
-// a https://chatgpt.com/ URL (no subdomain, no port, no credentials, its href at most
-// MAX_CHAT_LINK characters too), returned as the href; or the trimmed text itself when it is a
-// whole Claude planner session link (CLAUDE_SESSION_LINK, tested on the text, not a parsed URL);
-// anything else is invalid_chat_link. The page checks a stored one again before it links it
-// (web/core.ts planningChatHref).
+// ChatGPT links are normalized. Claude session links must match the generated form after trimming.
 export function planningChatUrl(text: string): string {
   const invalid = new FactoryError('invalid_chat_link', 'Only a https://chatgpt.com/ conversation link or a https://claude.ai/code/<session> link can be saved.');
   if (text.length > MAX_CHAT_LINK) {
@@ -106,14 +79,13 @@ export function planningChatUrl(text: string): string {
   throw invalid;
 }
 
-// A stored planning chat link, or null when there is none or it no longer passes planningChatUrl.
 export function storedChatUrl(text: string | null): string | null {
   if (text === null) {
     return null;
   }
   try {
     return planningChatUrl(text);
-  } catch { // a stored value that is no link: read as none
+  } catch { // Invalid stored links read as absent.
     return null;
   }
 }

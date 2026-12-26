@@ -1,23 +1,7 @@
-// The job's worktree brought onto its target before a Fix of a run on the workflow engine. The tests step
-// asks for it after a run of the tests on the merge that failed and after a merge that conflicts, Commit
-// after its rebase stopped on a conflict. movesOnto (the tests step) and whyItStays (Commit) say whether the
-// worktree may go there, conflictAt gives the merge as Git writes it, moveOnto makes the move, and
-// failedRunFix and conflictFixContent write what the Implementer is told. After the turn, markersLeft finds
-// the conflict markers it left, and mergedBaseline gives the delta round what it measures from (turns.ts).
-// mergeTreeAt makes the merge that conflictAt reads, and a clean one for the tests step's run of a part.
-//
-// At Commit the reviewed change is a commit by then, in a stopped rebase: backToBase aborts that and puts the
-// change back on its base, uncommitted, before anything else is asked. abortLeftRebase aborts the rebase that
-// a cut left there, for a message (user-turns.ts).
-//
-// The move is two steps: the files (the merge's tree, uncommitted) with job.json's base_commit, then the
-// branch, a reset that keeps the files. The base is saved before the branch moves, because a Restart is
-// refused while the branch has a commit beyond the job's base (shared.ts's restartableBranch): with the
-// new base saved first, neither the old branch nor the moved one has any. Where the worktree goes is
-// saved with the Fix (fix-history.ts's Onto), so a move that was cut off is made again whole by a second
-// call: before the base was saved every step again, over what the cut left in the files; after it only
-// the branch and the index, which changes nothing when it was done already. A stop may lie between the two
-// calls, so each looks first at what a person did to the branch and the files since (moveOnto).
+// Move the reviewed worktree onto the target before a Fix for a failed merge test
+// or a conflict. See ADR 0006, A conflict or a failed test on the merge is mended on the target.
+// The saved Fix lets the move resume after a crash. Save base_commit before moving
+// the branch so Restart does not mistake the new target for an extra commit.
 import { isUtf8 } from 'node:buffer';
 import { lstat, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -40,7 +24,6 @@ import { onOwnBranch, recordedCommits } from './delivery-effects.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 import { needsProof } from './workflow-design-proof.js';
 
-// The title of a conflict's Fix: ## Fix N: Conflict.
 export const CONFLICT_TITLE = 'Conflict';
 
 export interface OntoPorts {
@@ -49,13 +32,13 @@ export interface OntoPorts {
   locks: Pick<LockPort, 'gitLocked'>;
 }
 
-// The bound of a list of paths, and of the merge's output: one that is longer counts as not read.
+// An overlong Git listing or merge output is unusable.
 const MAX_LIST_BYTES = 64 * 1024 * 1024;
 const SUBMODULE_MODE = '160000';
 const NO_MODE = '000000';
-const UNKNOWN_OPTION = 129; // Git's exit code for an option it does not know
-const DEFAULT_MARKER = 7; // the length of Git's conflict markers without conflict-marker-size
-// The most of Git's messages that a conflict's Fix quotes; both keep the text within a Fix's size.
+const UNKNOWN_OPTION = 129; // Git's exit code for an unknown option.
+const DEFAULT_MARKER = 7; // Git's default conflict-marker length.
+// Cap the quoted Git output so the Fix fits.
 const MAX_SAID = 50;
 const MAX_SAID_BYTES = 32 * 1024;
 
@@ -63,7 +46,6 @@ const short = (oid: string): string => oid.slice(0, 12);
 const oneLine = (text: string): string => text.replace(/\s*[\r\n]\s*/gu, ' ').trim();
 const entries = (output: Buffer, names: BufferEncoding = 'utf8'): string[] => output.toString(names).split('\0').filter((entry) => entry !== '');
 
-// The output of a Git command that must succeed, within Commit's time limit.
 async function gitText(cwd: string, args: string[]): Promise<string> {
   const result = await runGit(cwd, args, undefined, GIT_TIMEOUT_MS);
   if (result.code !== 0) {
@@ -72,7 +54,7 @@ async function gitText(cwd: string, args: string[]): Promise<string> {
   return result.stdout.toString('utf8').trim();
 }
 
-// The commit a branch holds, within the same limit; undefined when Git finds none. Any other failure throws.
+// Undefined if Git cannot resolve the ref to a commit. Other Git failures throw.
 async function commitOf(cwd: string, branch: string): Promise<string | undefined> {
   const args = ['rev-parse', '--verify', '--quiet', `${branch}^{commit}`];
   const result = await runGit(cwd, args, undefined, GIT_TIMEOUT_MS);
@@ -82,8 +64,8 @@ async function commitOf(cwd: string, branch: string): Promise<string | undefined
   return result.code === 0 ? result.stdout.toString('utf8').trim() : undefined;
 }
 
-// How a list reads its names, which may be in any bytes. By default a byte that is not UTF-8 becomes U+FFFD,
-// so a name may read like another file's. exact: such a name throws. bytes: one character for each byte.
+// UTF-8 replacement can make distinct names look the same.
+// exact rejects invalid UTF-8. bytes preserves each byte in one character.
 interface Listing {
   names?: 'exact' | 'bytes';
   settings?: readonly string[];
@@ -91,9 +73,8 @@ interface Listing {
   signal?: AbortSignal;
 }
 
-// The entries of a NUL-separated list; throws when Git fails or the list is too long.
 async function list(cwd: string, args: string[], { names, settings = [], env = {}, signal }: Listing = {}): Promise<string[]> {
-  const result = await runGit(cwd, [...settings, ...args], MAX_LIST_BYTES + 1, GIT_TIMEOUT_MS, env, undefined, signal); // cut once it reaches its bound
+  const result = await runGit(cwd, [...settings, ...args], MAX_LIST_BYTES + 1, GIT_TIMEOUT_MS, env, undefined, signal);
   if (result.truncated) {
     throw new Error(`git ${args[0]} listed more than ${MAX_LIST_BYTES} bytes`);
   }
@@ -106,47 +87,40 @@ async function list(cwd: string, args: string[], { names, settings = [], env = {
   return entries(result.stdout, names === 'bytes' ? 'latin1' : 'utf8');
 }
 
-// A path that differs between two commits or trees, with its mode in each (NO_MODE: it is not there).
 interface Difference {
   path: string;
   before: string;
   after: string;
 }
 
-// Every path that differs between two commits or trees, submodules too.
 async function differences(cwd: string, from: string, to: string, listing?: Listing): Promise<Difference[]> {
   const raw = await list(cwd, ['diff', '--raw', '-z', '--no-renames', '--ignore-submodules=none', from, to], listing);
   return Array.from({ length: Math.floor(raw.length / 2) }, (_, index) => {
-    const [before = '', after = ''] = raw[index * 2]!.slice(1).split(' '); // after its ":"
+    const [before = '', after = ''] = raw[index * 2]!.slice(1).split(' ');
     return { path: raw[index * 2 + 1]!, before, after };
   });
 }
 
-// The first submodule or .gitignore that differs between two commits: the worktree keeps the submodules
-// it was made with, and other ignore rules would take a new file out of the change or an ignored one in.
+// A move keeps existing submodules. Changed ignore rules could hide or expose files.
 async function firstUnmovable(cwd: string, from: string, to: string): Promise<string | undefined> {
   return (await differences(cwd, from, to))
     .find(({ path, before, after }) => before === SUBMODULE_MODE || after === SUBMODULE_MODE || path.split('/').at(-1) === '.gitignore')?.path;
 }
 
-// The settings of the trial of the move (wouldLose) and of the move itself (moveOnto), the same for both, so
-// what the trial says holds for the move. With them Git looks at every file under its own name and marks
-// none as unchanged, whatever the user or the repository has set (runGit keeps core.fsmonitor off); an index
-// is written whole, with no part in the repository's folder; a submodule's files are its own.
+// Use the same settings to inspect and move files. Disable stat and sparse shortcuts
+// that can hide files. Keep the temporary index self-contained and leave submodules alone.
 const MOVE_SETTINGS = ['core.ignoreCase=false', 'core.ignoreStat=false', 'core.sparseCheckout=false', 'core.untrackedCache=false', 'core.splitIndex=false', 'submodule.recurse=false']
   .flatMap((setting) => ['-c', setting]);
 
-// The settings under which the next iteration's change could leave out a file of the merge, whatever the move
-// itself does: Git takes no edit of a file outside a sparse checkout's selection into an index, and with
-// core.ignoreCase it takes two names that differ only in case for one. With either on the worktree stays.
+// The next iteration uses the checkout's settings. Sparse checkout or case folding
+// could hide a file even if the move itself succeeds.
 const STAYS_WITH = ['core.sparseCheckout', 'core.ignoreCase'];
 
-// The first of STAYS_WITH that is on for the worktree; throws when Git cannot tell.
 async function settingInTheWay(cwd: string): Promise<string | undefined> {
   for (const setting of STAYS_WITH) {
     const args = ['config', '--type=bool', '--get', setting];
     const result = await runGit(cwd, args, undefined, GIT_TIMEOUT_MS);
-    if (result.code !== 0 && result.code !== 1) { // 1: not set
+    if (result.code !== 0 && result.code !== 1) { // Git returns 1 for an unset key.
       throw new Error(gitFailure(args, result));
     }
     if (result.stdout.toString('utf8').trim() === 'true') {
@@ -156,13 +130,11 @@ async function settingInTheWay(cwd: string): Promise<string | undefined> {
   return undefined;
 }
 
-// The two reasons that name a file, its name in bytes.
 const readable = (path: string): string => Buffer.from(path, 'latin1').toString('utf8');
 const unseen = (path: string): string => `${readable(path)} is not as the reviewers saw it`;
 const overwrites = (path: string | undefined): string | undefined => (path === undefined ? undefined : `the merge would overwrite ${readable(path)}, which no review showed`);
 
-// Work on an index of its own that has tree and none of the marks of the worktree's (--assume-unchanged,
-// --skip-worktree), with the settings of the move; git: a command on it, which throws when it did not finish.
+// Use a fresh index so assume-unchanged and skip-worktree cannot hide edits.
 async function onIndexOf<T>(cwd: string, tree: string, work: (git: (args: string[]) => Promise<GitResult>, env: Record<string, string>) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), 'sf-onto-'));
   try {
@@ -178,20 +150,18 @@ async function onIndexOf<T>(cwd: string, tree: string, work: (git: (args: string
     if (read.code !== 0) {
       throw new Error(gitFailure(['read-tree'], read));
     }
-    await git(['update-index', '-q', '--refresh']); // its exit code says only that files differ
+    await git(['update-index', '-q', '--refresh']); // Differences can give a nonzero exit.
     return await work(git, env);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-// Why the move from the reviewed tree to tree would lose something in the worktree that no review showed:
-// Git itself is asked, on an index that has the reviewed tree (onIndexOf). Every file of the reviewed tree
-// must be there as that has it, since the move writes each one that is not. Then Git tries the move without
-// making it (-n): a file in the way refuses it, and so does any warning, which is all it says of a folder it
-// cannot list. What Git's ignore rules name it would overwrite without a word: standingWhere.
+// Use a dry run to catch paths in the way. Git may only warn about an unreadable
+// directory and may silently overwrite ignored files, which need a separate check.
 async function wouldLose(cwd: string, reviewed: string, tree: string): Promise<string | undefined> {
   const why = await onIndexOf(cwd, reviewed, async (git, env) => {
+    // The move can rewrite any reviewed file, even one the merge would leave unchanged.
     for (const file of await editedIn(cwd, env)) {
       if (!(await sameBytes(cwd, file))) {
         return unseen(file.path);
@@ -208,8 +178,6 @@ async function wouldLose(cwd: string, reviewed: string, tree: string): Promise<s
   return overwrites(await standingWhere(cwd, paths(moved.filter(({ before }) => before === NO_MODE)), new Set(paths(moved.filter(({ after }) => after === NO_MODE)))));
 }
 
-// A file that Git calls changed between an index and the worktree: its name in bytes, its mode in both
-// (after is NO_MODE when it is missing in the worktree) and its object in the index.
 interface Edited {
   path: string;
   before: string;
@@ -217,28 +185,25 @@ interface Edited {
   oid: string;
 }
 
-// The files that Git calls changed between the index in env and the worktree.
 async function editedIn(cwd: string, env: Record<string, string>): Promise<Edited[]> {
   const raw = await list(cwd, ['diff-files', '--raw', '--no-abbrev', '-z', '--no-renames', '--ignore-submodules=all'], { names: 'bytes', settings: MOVE_SETTINGS, env });
   return Array.from({ length: Math.floor(raw.length / 2) }, (_, index) => {
-    const [before = '', after = '', oid = ''] = raw[index * 2]!.slice(1).split(' '); // after its ":"
+    const [before = '', after = '', oid = ''] = raw[index * 2]!.slice(1).split(' ');
     return { path: raw[index * 2 + 1]!, before, after, oid };
   });
 }
 
-// Whether a file that Git calls changed has just the bytes of its object all the same, as one committed with
-// other line ends than .gitattributes asks for.
+// Ignore a filter-induced difference if the regular file's bytes match the blob.
 async function sameBytes(cwd: string, { path, before, after, oid }: Edited): Promise<boolean> {
-  const sameKind = before === after && after.startsWith('100') && isUtf8(Buffer.from(path, 'latin1')); // a regular file, not a link
+  const sameKind = before === after && after.startsWith('100') && isUtf8(Buffer.from(path, 'latin1'));
   return sameKind && (await runGit(cwd, ['hash-object', '--no-filters', '--', readable(path)], undefined, GIT_TIMEOUT_MS)).stdout.toString('utf8').trim() === oid;
 }
 
-// The attributes (line ends, filters) of a tree in place of the worktree's, whose .gitattributes a cut may have
-// left in either version. A Git before 2.41 does not know this and keeps to the worktree's.
+// A cut can leave either version of .gitattributes. Read attributes from the tree
+// on Git 2.41 or later.
 const attributesOf = (tree: string): Record<string, string> => ({ GIT_ATTR_SOURCE: tree });
 
-// Whether the file is as Git writes its object of tree to a worktree, or the beginning of that: Git was cut off
-// in it. Whole it may still read as changed, where the line ends of the object are mixed.
+// An interrupted write can leave just a prefix of the filtered blob.
 async function asWritten(cwd: string, tree: string, { path, before, after, oid }: Edited): Promise<boolean> {
   if (!after.startsWith('100') || !isUtf8(Buffer.from(path, 'latin1'))) {
     return false;
@@ -248,20 +213,17 @@ async function asWritten(cwd: string, tree: string, { path, before, after, oid }
   return whole.code === 0 && !whole.truncated && whole.stdout.subarray(0, written.length).equals(written) && (written.length < whole.stdout.length || before === after);
 }
 
-// Why a move from the reviewed tree to tree, which may have been cut off in the files before, would lose
-// something: as wouldLose, but a path that differs between the two may also be as a cut leaves it, which is as
-// tree has it, missing, or cut short. One that a person deleted or cut short is not told from that, whether a
-// move had begun or not: the move brings it back as tree has it.
+// For paths the merge changes, a retry accepts missing files or prefixes of the new files.
+// It can overwrite a user's deletion or truncation that looks like an interrupted write.
 async function wouldLoseAgain(cwd: string, reviewed: string, tree: string): Promise<string | undefined> {
   const editedFrom = (from: string): Promise<Edited[]> => onIndexOf(cwd, from, async (_git, env) => {
-    // Once more with the attributes of from: what is unchanged by either counts as unchanged.
+    // Refresh with the tree's attributes too, because either .gitattributes version can be on disk.
     await runGit(cwd, [...MOVE_SETTINGS, 'update-index', '-q', '--refresh'], undefined, GIT_TIMEOUT_MS, { ...env, ...attributesOf(from) });
     return editedIn(cwd, env);
   });
   const moved = new Map((await differences(cwd, reviewed, tree, { names: 'bytes' })).map((one) => [one.path, one]));
   const fromTree = new Map((await editedFrom(tree)).map((file) => [file.path, file]));
   const missing = (path: string): boolean => fromTree.get(path)?.after === NO_MODE;
-  // Of a path that tree has: whether the move wrote it, whole or not.
   const written = async (path: string): Promise<boolean> => {
     const file = fromTree.get(path);
     return file === undefined || (await sameBytes(cwd, file)) || (await asWritten(cwd, tree, file));
@@ -278,17 +240,13 @@ async function wouldLoseAgain(cwd: string, reviewed: string, tree: string): Prom
       return overwrites(path);
     }
   }
-  // Git calls a file missing too when a folder stands in its place, or something else on the way to it.
+  // Git also reports a file as missing when a directory or another path blocks it.
   const paths = [...moved.keys()];
   return overwrites(await standingWhere(cwd, paths.filter(missing), new Set(paths.filter((path) => !missing(path)))));
 }
 
-// The first thing in the worktree, its name in bytes, that stands at one of paths, where the merge brings a
-// file, or in a folder's place on the way there: looked up by its name in bytes, so nothing has to list or name
-// it. A file or a link at a path of own may stand there (a reviewed file that the merge removes); a folder in its
-// place is looked through like every other one, and one that is empty or has nothing but those files is not in
-// the way. paths are of the merge's tree, not of the target alone: a conflict of a file with a folder gets a name
-// there (spot~<commit>) that neither side has.
+// Look up raw path bytes, including names Git creates for file and directory conflicts.
+// An empty directory or one holding only reviewed files due for removal can be replaced.
 async function standingWhere(cwd: string, paths: string[], own: Set<string>): Promise<string | undefined> {
   const at = (path: string): Buffer => Buffer.concat([Buffer.from(`${cwd}/`), Buffer.from(path, 'latin1')]);
   const look = async (path: string): Promise<'nothing' | 'folder' | 'file'> => lstat(at(path)).then(
@@ -307,16 +265,16 @@ async function standingWhere(cwd: string, paths: string[], own: Set<string>): Pr
     }
     return false;
   };
-  const passed = new Set<string>(); // the folders on the way to an earlier file
+  const passed = new Set<string>();
   for (const path of paths) {
-    let free = false; // nothing is at a folder on the way, so nothing below it either
+    let free = false;
     for (let end = path.indexOf('/'); end >= 0 && !free; end = path.indexOf('/', end + 1)) {
       const folder = path.slice(0, end);
       if (passed.has(folder)) {
         continue;
       }
       const found = await look(folder);
-      // A repository of its own is no folder of this one.
+      // Do not enter a nested repository.
       if (found === 'file' || (found === 'folder' && (await look(`${folder}/.git`)) !== 'nothing')) {
         return folder;
       }
@@ -332,11 +290,7 @@ async function standingWhere(cwd: string, paths: string[], own: Set<string>): Pr
   return undefined;
 }
 
-// A path of the merged change (what differs between the target and the merge's tree) that the next
-// iteration's change would leave out without a word, asked of the rule that builds a change (patch.ts's
-// included) and of what its lists leave out besides: a submodule (mr.ts's commitPaths), and a file that the
-// target does not track and the ignore rules name (tracked on the base and removed by the target, or a name
-// that Git made for a conflict). A sandbox placeholder, which they skip too, is never written by Git.
+// A file added by the merge can match an ignore rule even if it was tracked on the old base.
 async function droppedOnTarget(cwd: string, merged: Difference[]): Promise<string | undefined> {
   const dropped = merged.find(({ path, after }) => !included(path) || after === SUBMODULE_MODE)?.path;
   const added = merged.filter(({ before }) => before === NO_MODE);
@@ -345,17 +299,14 @@ async function droppedOnTarget(cwd: string, merged: Difference[]): Promise<strin
   }
   const args = ['check-ignore', '--no-index', '-z', '--stdin'];
   const result = await runGit(cwd, args, MAX_LIST_BYTES, GIT_TIMEOUT_MS, {}, added.map(({ path }) => `${path}\0`).join(''));
-  if (result.code !== 0 && result.code !== 1) { // 1: none is ignored
+  if (result.code !== 0 && result.code !== 1) { // Git returns 1 if none is ignored.
     throw new Error(gitFailure(args, result));
   }
   return entries(result.stdout)[0];
 }
 
-// Whether the job's worktree may go onto into.commit, as the tests step asks: its run takes the Fix on its
-// frozen workflow (takesGuardFix) and is in no landing's recovery, and nothing speaks against it
-// (whyItStays; before a Fix is saved it is always asked with the tree). A reason, and what cannot be read,
-// counts as no and is logged. Asked without the operation lock it is a look: the caller that writes asks
-// again under it.
+// An unlocked check is advisory. Recheck under the operation lock before saving a move.
+// If the worktree check throws, log the reason and return false so the move is skipped.
 export async function movesOnto(ports: OntoPorts, job: Job, into: MergedInto, tree?: string): Promise<boolean> {
   let why: string | undefined;
   try {
@@ -372,13 +323,8 @@ export async function movesOnto(ports: OntoPorts, job: Job, into: MergedInto, tr
   return why === undefined;
 }
 
-// Why the job's worktree may not go onto into.commit; undefined: it may. Reads only; an error passes through.
-// It may when the merge is of the job's and the iteration's base and of the job's target; that target changed
-// no submodule and no .gitignore; and, under one hold of the workspace's Git lock, the worktree is on the
-// job's branch, has none of the settings in STAYS_WITH on, holds the reviewed tree, and no ignored file stands
-// where the target brings one. tree: the files the worktree would get, once the merge is known; then the move
-// would lose nothing that no reviewer saw (wouldLose), each name of the merged change is in UTF-8, and none
-// drops out of the change there (droppedOnTarget).
+// Pass the merged tree when available to check for paths the target alone cannot show,
+// such as a file Git renames to represent a conflict.
 export async function whyItStays(ports: OntoPorts, job: Job, into: MergedInto, tree?: string): Promise<string | undefined> {
   const { worktree } = job;
   if (worktree === null) {
@@ -408,24 +354,20 @@ export async function whyItStays(ports: OntoPorts, job: Job, into: MergedInto, t
     if (ignored !== undefined || tree === undefined) {
       return ignored;
     }
-    // The reviewed tree is built from Git's lists of the worktree, which leave some files out: this asks without them.
+    // A matching reviewed tree can hide files that the commit path list excludes.
     const lost = await wouldLose(worktree, reviewed, tree);
     if (lost !== undefined) {
       return lost;
     }
-    // The change as it will stand on the target. The next iteration's tree is built from a list that reads a
-    // name that is not UTF-8 as another's (patch.ts's changedPaths), so with one the file could drop out.
+    // Reject non-UTF-8 names before changedPaths can misread them.
     const merged = await differences(worktree, into.commit, tree, { names: 'exact' });
     const dropped = await droppedOnTarget(worktree, merged);
     return dropped === undefined ? undefined : `the change would lose ${dropped} there: a file of the Task directory, one with a credential's name, a submodule or an ignored file is no part of a change`;
   });
 }
 
-// The reviewed change back on its base, uncommitted, after Commit's rebase stopped: the commit that held it.
-// The rebase is aborted, then the branch goes from that commit to the job's base and the index with it; the
-// files stay. Only the factory's own commit is taken off the branch: it has the reviewed tree and the base as
-// its one parent, and in a run that needs a design proof its exact OID is recorded (own-commits). Any other
-// stays, and this throws. All in one hold of the workspace's Git lock; only under the operation lock.
+// Call under the operation lock. Only remove the reviewed single-parent commit.
+// When design proof is required, the exact commit must also be in own-commits.
 export async function backToBase(ports: OntoPorts, job: Job): Promise<string> {
   const { worktree, base_commit: base } = job;
   if (worktree === null || base === null) {
@@ -445,13 +387,13 @@ export async function backToBase(ports: OntoPorts, job: Job): Promise<string> {
     if (tree !== reviewed || parents !== base || (proved && !(await recordedCommits(jobs.dir(job.workspace, job.ticket))).includes(commit))) {
       throw new Error(`${job.branch} holds ${short(commit)}, which is not the factory's commit of iteration ${job.iteration}, so it was left there`);
     }
-    await git(['update-ref', '-m', 'reset: the reviewed change back on its base', branch, base, commit]); // refused when the branch moved meanwhile
+    await git(['update-ref', '-m', 'reset: the reviewed change back on its base', branch, base, commit]);
     await git(['reset', '-q', '--mixed']);
     return commit;
   });
 }
 
-// What Git keeps of the rebase in progress in the worktree under name, for either way it rebases; '' for nothing.
+// Read both rebase layouts. An absent state file gives an empty string.
 async function rebaseState(worktree: string, name: string): Promise<string> {
   for (const folder of ['rebase-merge', 'rebase-apply']) {
     const path = resolve(worktree, await gitText(worktree, ['rev-parse', '--git-path', `${folder}/${name}`]));
@@ -463,18 +405,12 @@ async function rebaseState(worktree: string, name: string): Promise<string> {
   return '';
 }
 
-// Whether the rebase in progress runs the factory's own command after each commit, as only the rebase of a run
-// that needs a design proof does (delivery-effects.ts's ownCommits). No rebase of a person's has it.
 const runsOwnExec = async (worktree: string): Promise<boolean> =>
   new RegExp(`^(exec|x) .*${REBASE_ACTION} `, 'mu').test(`${await rebaseState(worktree, 'done')}\n${await rebaseState(worktree, 'git-rebase-todo')}`);
 
-// The rebase in progress aborted, with the branch left at the commit it holds; whether there was one. Git's own
-// abort puts the branch back where the rebase began, over a commit that a person put on it since; abortRebase
-// keeps such a commit only for a rebase with the factory's exec. For any other the worktree goes back onto the
-// branch here. A branch without a commit is made again where the rebase began, which Git refuses while there is
-// one: this throws then, with nothing changed. The entries of this in HEAD's reflog are the factory's, so one
-// that is cut off is made again. Git's own abort is left the one thing only it does: the changes it put aside
-// before the rebase (rebase.autoStash) back into the worktree, while the branch is where the rebase began.
+// Git's normal abort can discard a commit added during the rebase. Detach HEAD before
+// resetting, or use abortRebase for a factory exec. Use normal abort to reapply an
+// autostash only when the branch still points to the original tip.
 async function abortOnBranch(worktree: string): Promise<boolean> {
   if (!(await rebaseInProgress(worktree))) {
     return false;
@@ -486,28 +422,25 @@ async function abortOnBranch(worktree: string): Promise<boolean> {
   const said = ['-m', `${REBASE_ACTION} (abort)`];
   let held = await commitOf(worktree, branch);
   if (held === undefined) {
+    // Require the branch to be absent so a concurrent recreation keeps its commit.
     await gitText(worktree, ['update-ref', ...said, branch, began, '']);
     held = began;
   }
   if (held === began && (await rebaseState(worktree, 'autostash')) !== '') {
     return abortRebase(worktree);
   }
-  await gitText(worktree, ['update-ref', '--no-deref', ...said, 'HEAD', held]); // on no branch, so the reset moves none
+  await gitText(worktree, ['update-ref', '--no-deref', ...said, 'HEAD', held]);
   await gitText(worktree, ['reset', '-q', '--hard']);
   await gitText(worktree, ['symbolic-ref', ...said, 'HEAD', branch]);
   await gitText(worktree, ['rebase', '--quit']);
   return true;
 }
 
-// The entry that abortRebase writes in HEAD's reflog when it aborts a rebase with the factory's exec; Git's
-// own abort says more in its entry.
 const OWN_ABORT = 'rebase (abort)';
 
-// Aborts a rebase in progress when it is the factory's own; whether it did. Only under the workspace's Git lock.
-// Its own is one whose newest entry in HEAD's reflog is the factory's: a person who began the rebase, or went
-// on with it, has another entry last. An abort by abortRebase of a rebase with the factory's exec that was cut
-// off has that abort's entry last (it moves HEAD before it ends the rebase): it is done again whole, or the
-// message's turn would go on in the rebase.
+// Call under the workspace's Git lock. Use the latest HEAD reflog entry to establish
+// ownership. An interrupted abort of a rebase with the factory's exec needs another
+// abort before the worktree can take a message.
 export async function abortLeftRebase(worktree: string): Promise<boolean> {
   if (!(await rebaseInProgress(worktree))) {
     return false;
@@ -516,18 +449,12 @@ export async function abortLeftRebase(worktree: string): Promise<boolean> {
   return (newest.startsWith(REBASE_ACTION) || (newest === OWN_ABORT && (await runsOwnExec(worktree)))) && (await abortOnBranch(worktree));
 }
 
-// What the merges below use of a run's options: its checkout, Git lock, time limit and signal.
 type MergeOptions = Pick<CheckWorktreeOptions, 'checkout' | 'gitLocked' | 'gitTimeoutMs' | 'signal'>;
 
-// A merge as `git merge-tree -z` gives it: its tree, or a conflict's output, as Git wrote it: listed, the tree
-// with the markers and at least one file in conflict, and messages, what Git says of each conflict.
 export type MergedTree = { clean: true; tree: string } | { clean: false; listed: Buffer; messages: Buffer };
 
-// The merge of the commit change into into.commit, in the workspace's checkout and without a worktree: no
-// branch, index or file changes. mergeBase: the base that Git measures both from in place of the one it
-// finds, for a change that sits on commits of another ticket (its rebase is --onto); it needs Git 2.40. Under
-// the merge's own Git lock, time limit and signal. Throws when Git ends in neither a clean merge nor a
-// conflict that names a file.
+// Use mergeBase for a change that builds on another ticket, as with rebase --onto.
+// It requires Git 2.40 or later. This merge writes Git objects without a worktree.
 export async function mergeTreeAt(options: MergeOptions, into: MergedInto, change: string, mergeBase?: string): Promise<MergedTree> {
   const args = ['-c', 'merge.conflictStyle=merge', 'merge-tree', '--write-tree', ...(mergeBase === undefined ? [] : [`--merge-base=${mergeBase}`]), '--name-only', '-z', into.commit, change];
   const limit = options.gitTimeoutMs ?? MERGE_TIMEOUT_MS;
@@ -548,20 +475,18 @@ export async function mergeTreeAt(options: MergeOptions, into: MergedInto, chang
   if (code !== 1) {
     throw new Error(gitFailure(args, { code, stdout, stderr }));
   }
-  // The tree and the files, up to the first empty entry; then the messages.
+  // Git separates the tree and file list from the messages with an empty entry.
   const end = stdout.indexOf('\0\0');
   const listed = stdout.subarray(0, Math.max(end, 0));
   if (!listed.includes('\0')) {
-    // Git ends so for a commit it does not have too.
+    // Exit 1 can also mean a missing commit.
     throw new Error(stderr.trim() === '' ? 'git merge-tree named no file in conflict' : gitFailure(args, { code, stdout, stderr }));
   }
   return { clean: false, listed, messages: stdout.subarray(end + 2) };
 }
 
-// The conflict of that merge (mergeTreeAt, with its parameters) as Git writes it: the tree with its conflict
-// markers, the files in conflict, and what Git says of each conflict, one line each, the target's commit
-// named as its ref and the change's as "your change" (after a "~" either is part of a file's name). Throws
-// for a merge without a conflict too, and for a name that is not UTF-8.
+// Keep the commit ID when it is part of a path Git made for the conflict.
+// Reject non-UTF-8 names so they can be looked up without loss.
 export async function conflictAt(options: MergeOptions, into: MergedInto, change: string, mergeBase?: string): Promise<{ onto: Onto; said: string[] }> {
   const merged = await mergeTreeAt(options, into, change, mergeBase);
   if (merged.clean) {
@@ -571,7 +496,7 @@ export async function conflictAt(options: MergeOptions, into: MergedInto, change
   const named = (text: string): string => oneLine(text)
     .replace(new RegExp(`(?<!~)${into.commit}`, 'gu'), () => into.ref)
     .replace(new RegExp(`(?<!~)${change}`, 'gu'), 'your change');
-  // Each message: how many paths, the paths, its type, its text.
+  // Git gives the path count, the paths, the type and the message.
   const fields = merged.messages.toString('utf8').split('\0');
   const said: string[] = [];
   for (let index = 0; index + 2 < fields.length;) {
@@ -587,53 +512,41 @@ export async function conflictAt(options: MergeOptions, into: MergedInto, change
   return { onto: { target: into.commit, tree, files }, said };
 }
 
-// The first path by which a merge's tree has other submodules than into.commit: a submodule, or the .gitmodules
-// that says where each is fetched from. A new worktree at such a tree would fetch, with the user's own access,
-// from a remote that the change names, and register it in the repository's shared configuration.
+// Check .gitmodules too. A new worktree could fetch from a remote named by the change
+// with the user's credentials and save it in shared Git config.
 export async function submodulesChanged({ checkout, signal }: Pick<MergeOptions, 'checkout' | 'signal'>, into: MergedInto, tree: string): Promise<string | undefined> {
   return (await differences(checkout, into.commit, tree, { signal }))
     .find(({ path, before, after }) => path === '.gitmodules' || before === SUBMODULE_MODE || after === SUBMODULE_MODE)?.path;
 }
 
-// The reviewed files in whose place the merge has a folder that a cut-off move made already. Git would warn
-// that it cannot delete such a file, so the move made again takes each out of the index first.
+// Remove these index entries first. Git may warn if asked to delete a file whose
+// place an interrupted move already turned into a directory.
 async function foldersNow(cwd: string, reviewed: string, tree: string): Promise<string[]> {
   const removed = (await differences(cwd, reviewed, tree)).filter(({ after }) => after === NO_MODE).map(({ path }) => path);
   const isFolder = await Promise.all(removed.map((path) => lstat(join(cwd, path)).then((info) => info.isDirectory(), () => false)));
   return removed.filter((_path, index) => isFolder[index]);
 }
 
-// Whether the branch of a run that needs a design proof holds a commit that the factory left there, by its exact
-// OID, as Commit asks before it starts (delivery-effects.ts's ownStart). A checkpoint that cannot be read throws.
 async function leftByFactory({ store: { jobs } }: OntoPorts, job: Job, commit: string): Promise<boolean> {
   const dir = jobs.dir(job.workspace, job.ticket);
   const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
   return [checkpoint?.delivered_commit?.oid, checkpoint?.branch_tip, ...(await recordedCommits(dir))].includes(commit);
 }
 
-// Whether the commit was made before the Fix of the job's iteration was saved, for a run that needs no design
-// proof: the factory has no record of its commits there. The branch may still hold an earlier one, whose change
-// is in the worktree, and Commit too starts from the base whatever the branch holds. False when the time of the
-// Fix cannot be read; a commit of the second in which it was saved counts as later.
+// Without design proof, the saved Fix's mtime is a cutoff for branch changes.
+// Commits from the same second or a missing Fix fail the check.
 async function madeBeforeFix({ store: { jobs } }: OntoPorts, job: Job, worktree: string, commit: string): Promise<boolean> {
   const saved = await stat(join(jobs.dir(job.workspace, job.ticket), fixPath({ kind: 'iteration', n: job.iteration }))).then((info) => info.mtimeMs, () => undefined);
   const made = Number(await gitText(worktree, ['log', '-1', '--no-show-signature', '--format=%ct', commit, '--']));
   return saved !== undefined && made < Math.floor(saved / 1000);
 }
 
-// The stop of a move that would lose what a person changed since the Fix was saved: a Retry goes on with the Fix.
 const keepsTheirs = ({ workspace, ticket }: Job, { target }: Onto, why: string, how: string): FactoryError =>
   new FactoryError('mr_failed', scrubText(`The worktree was not moved onto ${short(target)}, because ${why.replace(/\.$/u, '')}. Nothing of it was changed. ${how} Then run sf retry ${workspace} ${ticket}.`));
 
-// The worktree on onto.target with the files of onto.tree, uncommitted: the job with its new base_commit,
-// saved (the header: the order, and what a second call does). Nothing is staged or committed, and ignored
-// files stay. A worktree that is not on the job's branch throws before anything changes. So does one that a
-// person changed since the Fix was saved (a stop may lie between): the branch holds another commit than the
-// iteration's base, the target or an earlier one of the factory's (leftByFactory, madeBeforeFix), or a file that
-// the move writes is neither as reviewed nor as a cut in a move leaves it (wouldLoseAgain, on every call: the
-// index does not say whether a move began). What is only staged is not kept, as at every Commit. A Git command
-// that fails, takes longer than Commit's or cannot start throws where the move stands then, and so does one that
-// writes the files with a warning; a second call finishes it. Only under the operation lock.
+// Call under the operation lock. Recheck the branch on retry in case the user moved it.
+// Once base_commit is saved, retry only the branch and index updates. A mixed reset
+// keeps worktree files but discards staged changes.
 export async function moveOnto(ports: OntoPorts, job: Job, onto: Onto): Promise<Job> {
   const { worktree } = job;
   if (worktree === null) {
@@ -674,11 +587,11 @@ export async function moveOnto(ports: OntoPorts, job: Job, onto: Onto): Promise<
         throw keepsTheirs(job, onto, lost, `Keep your change elsewhere: move a new file away, and take a reviewed one back with "git restore --source=${short(reviewed)} -- <file>" in the worktree.`);
       }
       await git(['read-tree', reviewed]);
-      await git(['update-index', '-q', '--refresh'], false); // its exit code says only that files differ
+      await git(['update-index', '-q', '--refresh'], false); // Differences can give a nonzero exit.
       for (const path of await foldersNow(worktree, reviewed, onto.tree)) {
         await git(['update-index', '--force-remove', '--', path]);
       }
-      // As in its trial, any word is a failure: of a file it could not delete or write Git may only warn.
+      // Git may only warn if it cannot write or delete a file.
       const files = ['read-tree', '--reset', '-u', onto.tree];
       const written = await git(files);
       if (written.stderr !== '') {
@@ -688,15 +601,14 @@ export async function moveOnto(ports: OntoPorts, job: Job, onto: Onto): Promise<
       await ports.store.jobs.write(moved);
     }
     if (held !== onto.target) {
-      await git(['update-ref', '-m', `reset: moving to ${onto.target}`, branch, onto.target, held]); // refused when the branch moved meanwhile
+      // Require the tip we checked so a concurrent branch update keeps its commit.
+      await git(['update-ref', '-m', `reset: moving to ${onto.target}`, branch, onto.target, held]);
     }
     await git(['reset', '-q', '--mixed']);
     return moved;
   });
 }
 
-// The text of a failed run's Fix and, when its worktree moves first, where to: the merge the run was on,
-// its commit and tree as the record has them. Otherwise the text of a worktree that stays, and no onto.
 export async function failedRunFix(ports: OntoPorts, job: Job, record: TestsRecord): Promise<{ content: string; onto?: Onto }> {
   const { merged_into: into, tree } = record;
   if (into === undefined || tree === undefined || !(await movesOnto(ports, job, into, tree))) {
@@ -705,10 +617,8 @@ export async function failedRunFix(ports: OntoPorts, job: Job, record: TestsReco
   return { content: testsFixContent(record, true), onto: { target: into.commit, tree } };
 }
 
-// The clean iteration's meta.json as the round after a move without a conflict measures its delta from it
-// (patch.ts's iterationDelta): the merge's tree on the target. Its file list also gets the merged change's
-// files there: a file that the target renamed has the job's edit under a name the reviewed change never had,
-// and a Fix that takes the edit back leaves that name in no other list. Throws when Git cannot list them.
+// Measure the delta from the merge tree. Add paths the target renamed so the
+// review can see a Fix that removes the edit under its new name.
 export async function mergedBaseline(cwd: string, clean: IterationMeta, { target, tree }: Onto, marks: (path: string) => Marks): Promise<IterationMeta> {
   const merged = await treeChanges(cwd, target, tree, await list(cwd, ['diff', '--name-only', '-z', '--no-renames', target, tree]));
   const known = new Set(clean.files?.map((file) => file.path));
@@ -716,22 +626,20 @@ export async function mergedBaseline(cwd: string, clean: IterationMeta, { target
   return { ...clean, commit_tree: tree, base_commit: target, ...(clean.files === undefined ? {} : { files: [...clean.files, ...files] }) };
 }
 
-// The files of a conflict that still hold a marker line in tree, what the turn's end would publish: Git's
-// own objects are read, never the worktree's files, so a link or a special file that the turn left there is
-// not opened. A file's markers have the length that Git wrote into onto.tree, right before the target's id
-// (conflict-marker-size in .gitattributes sets it); a merge driver of the user's may name its sides
-// otherwise, and then Git's default length counts. A file without a marker there has none to leave.
+// Read Git objects so a symlink or special file in the worktree is never opened.
+// Infer marker length from the target label. Try Git's default length for other labels.
 export async function markersLeft(cwd: string, onto: Onto, tree: string): Promise<string[]> {
   const grep = async (of: string, path: string, options: string[], patterns: string[]): Promise<string[]> => {
     const args = ['grep', '-a', '-h', '-E', '--no-color', '--no-line-number', '--no-column', ...options, ...patterns.flatMap((pattern) => ['-e', pattern]), of, '--', `:(literal)${path}`];
     const result = await runGit(cwd, args, MAX_LIST_BYTES, GIT_TIMEOUT_MS, { LC_ALL: 'C' });
-    if (result.truncated || (result.code !== 0 && result.code !== 1)) { // 1: no line matches
+    if (result.truncated || (result.code !== 0 && result.code !== 1)) { // 1 means no match.
       throw new Error(gitFailure(args.slice(0, 1), result));
     }
     return result.stdout.toString('latin1').split('\n').filter((line) => line !== '');
   };
   const left: string[] = [];
   for (const path of onto.files ?? []) {
+    // Only check for marker lengths that appeared in the original merge tree.
     const written = await grep(onto.tree, path, ['-o'], [`^<+ ${onto.target}`]);
     const named = written.length > 0 ? written : await grep(onto.tree, path, ['-o'], [`^${'<'.repeat(DEFAULT_MARKER)} `]);
     const patterns = [...new Set(named.map((line) => line.indexOf(' ')))]
@@ -743,11 +651,9 @@ export async function markersLeft(cwd: string, onto: Onto, tree: string): Promis
   return left;
 }
 
-// What a conflict's Fix says first: how the factory met the conflict in the tests step, and at Commit.
 const metInTests = ({ ref, commit }: MergedInto): string => `The factory merged your change into ${ref} as it is now (${short(commit)}) to test it there, and the two conflict. No test ran.`;
 export const metAtCommit = ({ ref, commit }: MergedInto): string => `The factory was about to commit your change onto ${ref} (${short(commit)}), and the two conflict. Nothing was committed.`;
 
-// The text of a conflict's Fix. reviewed: the iteration's commit_tree; said: conflictAt's; met: its first sentences.
 export function conflictFixContent(into: MergedInto, reviewed: string, said: readonly string[], met: string = metInTests(into)): string {
   const { ref } = into;
   const [base, commit] = [short(into.base), short(into.commit)];

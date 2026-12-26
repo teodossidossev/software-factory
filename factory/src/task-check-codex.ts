@@ -1,18 +1,5 @@
-// The Task check's Codex part: a Task file whose text ChatGPT did not write through write_task (the
-// ticket's planner is Claude Code, you wrote it on the ticket's page, the factory added a Fix section
-// or revised the plan, or it was written outside the factory's tools) is read by the Codex CLI too, so that a second model
-// family checks it, as the Claude check does for a ChatGPT plan (codexCheckDue). Codex gets the Claude
-// check's prompt with its tools sentence adapted, in the same check worktree and at the same time,
-// through the gate's runner (runCodex, src/gate.ts) with the check's schema in strict form, inside
-// the gate's bubblewrap wrapper over a job session's denials with the work checkout's
-// .software-factory folder and the check's own hidden too (readOnlyCodexWrapper, which the plan
-// revision shares); its model, time limit and token cap are the gate's settings.
-// Its answer is redacted as a reviewer's. A Codex that is off, missing, fails, times out, answers
-// invalidly or goes over the token cap is a failed part, which holds nothing: the Claude check then
-// decides alone. Nothing here throws. That is the default; a workspace's plan check policy
-// (src/task-check-settings.ts) may select both checkers whoever wrote the Task (the same part, its
-// reason BOTH_REASON), or Codex alone: the same run as the primary check (role primary), its output
-// the record's own and a gate that is off a failed check.
+// Codex reads the Task as a primary or supplemental checker and can revise it.
+// Checks use the read-only wrapper when enabled. Revisions require it.
 import { mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -37,16 +24,10 @@ import { checkTaskContent, TASK_DIR, taskSha256, type TicketRef, withFrontMatter
 import type { CheckFinding, CheckOutput, CheckRecord } from './task-check.js';
 import { type RecordedKind, TicketHistory } from './ticket-history.js';
 
-// The Codex part of a check record (the supplemental check beside Claude's), with the model and
-// reasoning effort the run started with and their sources (codexRunSettings, src/gate.ts; overlay:
-// the workspace's plan check policy supplied it); model null: unknown. A part written before the
-// sources has model only: SF_CODEX_MODEL, or null for Codex's default; an older one has no executor
-// (it is codex all the same). skills and skills_omitted: its own, when it or the Claude check beside it
-// has a list of skills in the workspace's settings; else both got the same, which the record names.
+// A missing executor means Codex here. A null model means unknown.
+// Skill names, when present, belong to this check's own list.
 export interface CodexCheck extends Partial<Omit<CodexRunSettings, 'model'>>, SkillNames {
   executor?: 'codex';
-  // Why Codex checked: who wrote the Task file's text (codexCheckDue's reason), or the workspace's
-  // choice of both checkers (BOTH_REASON).
   reason: string;
   status: 'checked' | 'failed';
   output: CheckOutput | null;
@@ -57,63 +38,47 @@ export interface CodexCheck extends Partial<Omit<CodexRunSettings, 'model'>>, Sk
   ended_at: string;
 }
 
-// The Codex check's settings, from the gate's: the executable (or why it is off), SF_CODEX_MODEL,
-// SF_CODEX_EFFORT, SF_GATE_TIMEOUT_MS and SF_GATE_MAX_TOKENS.
 export interface CodexCheckSettings {
   gate: Gate;
   model: string | undefined;
-  // undefined: Codex's own config decides.
+  // Omitted effort uses Codex's config.
   effort?: CodexEffort | undefined;
   timeoutMs: number;
   maxTokens: number;
-  // The fields the workspace's plan check policy supplied (withPolicy, src/task-check-settings.ts):
-  // their source is overlay.
+  // Policy overrides are recorded as overlay.
   overlay?: { model?: true; effort?: true };
-  // The run's list of skills (planning.task_check.codex.skills, or the plan revision's own); absent
-  // without one: the run has none.
   skills?: SkillList;
 }
 
-// One Codex check's run, beside the Claude check's session.
 export interface CodexCheckRun {
-  // Its name and work checkout.
   workspace: Workspace;
-  // The check's worktree (its check-*/repo).
   root: string;
-  // The check's copies of the Task's images, absolute.
+  // Absolute paths to the copied images.
   images: readonly string[];
   stateDir: string;
   worktreeRoot: string;
   configDir: string;
-  // false with SF_SANDBOX=off: no wrapper.
   sandbox: boolean;
   signal: AbortSignal;
-  // Why Codex checks (CodexCheck.reason).
   reason: string;
-  // The check's schema (CHECK_SCHEMA, or an estimating one for a primary Codex check) and its zod
-  // definition, given by the caller: this module imports only types from src/task-check.ts, which
-  // imports it.
+  // The caller supplies the schema to avoid a runtime import cycle.
   schema: Record<string, unknown>;
   output: z.ZodType<CheckOutput>;
-  // primary: the workspace selected Codex alone, and its check is the record's; supplemental (the
-  // default): beside the Claude check.
+  // Omitted role means supplemental.
   role?: 'primary' | 'supplemental';
-  // Called once Codex's process has spawned.
+  // Called on the runner's spawn event.
   onSpawn?: () => void;
 }
 
-// Why Codex checks beside Claude when the workspace selects both.
 export const BOTH_REASON = 'the workspace\'s plan check runs both Claude and Codex';
 
-// The files of a Codex check run, in the codex folder beside the check's worktree.
+// Stored in the codex directory beside the check worktree.
 export const CODEX_CHECK_SCHEMA_FILE = 'codex-check-schema.json';
 export const CODEX_CHECK_OUTPUT_FILE = 'codex-check-output.json';
-// The tools sentence of the Claude check's prompt (checkPrompt's second line, src/prompts.ts) and
-// the one Codex gets in its place: it has a shell.
+// Keep this sentence in sync with the second line of checkPrompt.
 export const CHECK_TOOLS_SENTENCE = 'Your tools are Read, Grep and Glob, inside this directory only; nothing else is available.';
 export const CODEX_TOOLS_SENTENCE = 'You work read-only: you may run read-only commands inside this directory (`rg`, `git log`, `git show`, reading files); do not leave it, and do not read credentials (`.env*` files, keys, `~/.ssh`, `~/.config`). Answer with JSON matching the output schema: paraphrase, findings, files and verdict.';
 
-// A JSON schema without its minLength keys, at any depth.
 function withoutMinLength(schema: unknown): unknown {
   if (Array.isArray(schema)) {
     return schema.map(withoutMinLength);
@@ -124,14 +89,12 @@ function withoutMinLength(schema: unknown): unknown {
   return Object.fromEntries(Object.entries(schema).filter(([key]) => key !== 'minLength').map(([key, value]) => [key, withoutMinLength(value)]));
 }
 
-// The schema sent with --output-schema: the Claude check's, strict, without minLength (checkOutput
-// still refuses an empty paraphrase when the answer is read).
+// Omit minLength from the schema sent to Codex. The local parser rejects an empty paraphrase.
 export function codexCheckSchema(schema: Record<string, unknown>): Record<string, unknown> {
   return withoutMinLength(strictSchema(schema)) as Record<string, unknown>;
 }
 
-// The Claude check's prompt with the tools sentence of its second line replaced; every other line,
-// a quote of either sentence in a rule, a skill or the Task included, as it is.
+// Replace only the tools line so quoted text elsewhere stays intact.
 export function codexCheckPrompt(prompt: string): string {
   const lines = prompt.split('\n');
   if (lines.length > 1) {
@@ -140,11 +103,9 @@ export function codexCheckPrompt(prompt: string): string {
   return lines.join('\n');
 }
 
-// The kinds of the history's events that write the Task file's text, each with the reason Codex
-// checks what it wrote (null: ChatGPT's write_task, no Codex check); queued_by_itself records a text
-// the queue took and did not write; revised: the factory's plan revision (src/plan-revision.ts).
 const PAGE_REASON = 'you wrote it on the ticket\'s page';
 export const REVISED_REASON = 'the factory revised the plan';
+// Skip events that only recorded the text. A null reason marks a ChatGPT write that skips Codex.
 const WRITTEN_BY: Partial<Record<RecordedKind, string | null>> = {
   created: PAGE_REASON,
   written: null,
@@ -155,11 +116,8 @@ const WRITTEN_BY: Partial<Record<RecordedKind, string | null>> = {
 export const CLAUDE_CODE_REASON = 'the ticket\'s planner is Claude Code';
 export const OUTSIDE_REASON = 'it was written outside the factory\'s tools (an editor or a session\'s file tools)';
 
-// Whether Codex checks this Task text, and why: due when the ticket's planner (its .owner file) is
-// Claude Code; else by the last write event of the ticket's history that left this text: written
-// (ChatGPT's write_task) is not due, created or edited (the ticket's page), fix_added and revised are due, and
-// a text no event left (written by hand or by a session's file tools) is due. Never throws: an owner
-// file or a history that cannot be read counts as none.
+// Claude Code ownership takes precedence over write history.
+// Owner or history reads never throw here. Check text with no matching write event.
 export async function codexCheckDue(stateDir: string, workspace: string, ticket: string, task: string): Promise<{ due: true; reason: string } | { due: false }> {
   const owner = await readFile(requestFile(stateDir, workspace, ticket, 'owner'), 'utf8').catch(() => null);
   if (ownerOf(owner) === 'claude_code') {
@@ -175,16 +133,10 @@ export async function codexCheckDue(stateDir: string, workspace: string, ticket:
   return typeof reason === 'string' ? { due: true, reason } : { due: false };
 }
 
-// The denials with the .software-factory folder of each checkout given (the work checkout's: the
-// other Task files, the MR texts; the check's own, should one appear in it) hidden too, as the Claude
-// check denies it.
 export function withTaskFolderHidden(denials: PathDenials, ...checkouts: string[]): PathDenials {
   return { ...denials, sandbox: { ...denials.sandbox, denyRead: [...denials.sandbox.denyRead, ...checkouts.map((checkout) => join(checkout, TASK_DIR))] } };
 }
 
-// What the read-only wrapper of a Codex run in a check's checkout is built from: the workspace (its
-// work checkout), the check's worktree (root), the run's folder (dir: its schema and output files),
-// the images bound in read-only, the Codex executable and the factory's directories.
 export interface ReadOnlyWrapperRun {
   workspace: Workspace;
   root: string;
@@ -196,10 +148,8 @@ export interface ReadOnlyWrapperRun {
   configDir: string;
 }
 
-// The bubblewrap wrapper of a Codex run that only reads a check's checkout (the Codex check and the
-// plan revision, src/plan-revision.ts): the gate's wrapper over a job session's denials, with the
-// .software-factory folder of the work checkout and of the check's checkout hidden. Throws when the
-// denials cannot be built.
+// Hide both checkouts' Task folders so Codex cannot read unrelated plans.
+// Mount the supplied image copies read-only. Errors building the path denials propagate.
 export async function readOnlyCodexWrapper(run: ReadOnlyWrapperRun): Promise<string[]> {
   const denials = await pathDenials({
     session: 'job', workspace: run.workspace.name, checkout: run.workspace.workCheckout, worktree: run.root,
@@ -210,11 +160,9 @@ export async function readOnlyCodexWrapper(run: ReadOnlyWrapperRun): Promise<str
   });
 }
 
-// Runs the Codex check of one Task check. Never throws: every way it cannot check is a failed part
-// with its error, and every part has the model and effort the run started with, a field the
-// workspace's policy supplied cited as overlay. The output is redacted and not yet settled (the
-// caller settles it). A gate that is off fails it with the gate's reason: a supplemental part leaves
-// the Claude check to decide alone, a primary one fails the check.
+// The caller settles the redacted output. A failed supplemental check leaves
+// the verdict to the primary check.
+// Setup and runner failures return a failed part with an error.
 export async function runCodexCheck(prompt: string, settings: CodexCheckSettings, run: CodexCheckRun): Promise<CodexCheck> {
   const read: CodexRunSettings = await codexRunSettings({ model: settings.model, effort: settings.effort });
   const resolved: CodexRunSettings = {
@@ -268,12 +216,10 @@ export async function runCodexCheck(prompt: string, settings: CodexCheckSettings
     }
     return part({ status: 'checked', output: outcome.output, error: null, ...times });
   } catch (error) {
-    // runCodex never throws; the redactor's token files are read here.
     return failedNow(`The Codex check failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 1000));
   }
 }
 
-// The Codex part as sf check-task prints it, after the Claude check's Files lines; none without one.
 export function codexCheckLines(codex: CodexCheck | undefined): string[] {
   if (codex === undefined) {
     return [];
@@ -294,24 +240,16 @@ export function codexCheckLines(codex: CodexCheck | undefined): string[] {
   return lines;
 }
 
-// ------------------------------------------------------------------ the plan revision's run
-
-// The factory's plan revision (src/plan-revision.ts) runs here too: Codex in a check's checkout at the
-// check's commit, inside readOnlyCodexWrapper only, with both checks' findings and the Task text.
-
-// Which check found a finding.
 export type Checker = 'claude' | 'codex';
 
-// A finding the revision is given, with the checks that found it.
 export interface RevisionFinding extends CheckFinding {
   checkers: Checker[];
 }
 
 const SEVERITY_RANK: Record<Severity, number> = { nit: 0, major: 1, blocker: 2 };
 
-// Both outputs of a record combined by kind, where and problem at the highest severity, in the order
-// found (the primary check's first: Claude's, or Codex's for a record whose executor is codex; a
-// record without one is Claude's), each with the checkers that found it.
+// Keep the first wording and the highest severity for findings with the same kind,
+// location and problem. A missing primary executor means Claude.
 export function revisionFindings(record: Pick<CheckRecord, 'output' | 'codex'> & Partial<Pick<CheckRecord, 'executor'>>): RevisionFinding[] {
   const result: RevisionFinding[] = [];
   const add = (item: CheckFinding, checker: Checker): void => {
@@ -332,8 +270,6 @@ export function revisionFindings(record: Pick<CheckRecord, 'output' | 'codex'> &
   return result;
 }
 
-// The counts every revision decision reads (src/plan-revision.ts): both checks' findings combined at
-// the highest severity, so a finding either check calls a blocker is a blocker whatever the other says.
 export function combinedCounts(record: Pick<CheckRecord, 'output' | 'codex'> & Partial<Pick<CheckRecord, 'executor'>>): Record<Severity, number> {
   const counts: Record<Severity, number> = { blocker: 0, major: 0, nit: 0 };
   revisionFindings(record).forEach((item) => (counts[item.severity] += 1));
@@ -343,8 +279,6 @@ export function combinedCounts(record: Pick<CheckRecord, 'output' | 'codex'> & P
 const CHECKER_NAMES: Record<Checker, string> = { claude: 'the Claude check', codex: 'the Codex check' };
 export const REVISION_TOOLS_SENTENCE = 'You work read-only: you may run read-only commands inside this directory, the repository at the commit the check read (`rg`, `git log`, `git show`, reading files); do not leave it, and do not read credentials (`.env*` files, keys, `~/.ssh`, `~/.config`).';
 
-// The prompt of a revision: the rules, the <skill> blocks of its list (skills; none when empty), both
-// checks' findings and the Task text.
 export function revisionPrompt(ticket: string, task: string, findings: readonly RevisionFinding[], skills = ''): string {
   return [
     `You revise the Task file of ticket ${ticket} so that an Implementer can build it without a design decision of their own: the findings below come from its plan check (the Claude check and the Codex check).`,
@@ -370,16 +304,8 @@ export function revisionPrompt(ticket: string, task: string, findings: readonly 
   ].join('\n');
 }
 
-// The lines of a Task's body (after its front matter) a revision must keep exactly, trimmed, empty ones
-// left out, in their order. The whole rule:
-// 1. A decisions section runs from a heading that names decisions to the next heading of the same or a
-//    higher level: every line of it, its heading, its subheadings and their lines, is protected.
-// 2. A unit is a list item with its continuation lines (up to the next list item, heading or blank line),
-//    or a paragraph of consecutive non-blank lines that are neither list items nor headings. Every line
-//    of a unit is protected when the unit's joined text holds a quotation (“…” or "…", 3 characters or
-//    more inside, across lines too) or names an approval, a waiver or a grant.
-// A decision in any other form (no quotation, no permission word, outside a decisions section) is not
-// detected. Only the user supersedes the protected text (the Task's decisions); a revision may add lines.
+// Protect decisions sections and whole list items or paragraphs containing
+// a quote of at least three characters or an approval, waiver or grant word.
 const QUOTATION = /“[^”]{3,}”|"[^"]{3,}"/;
 const PERMISSION = /\b(?:approv|waiv|grant)\w*/i;
 const HEADING = /^(#{1,6})\s/;
@@ -425,13 +351,12 @@ export function protectedLines(task: string): string[] {
   return lines.filter((_, index) => kept.has(index));
 }
 
-// The protected lines of the input (protectedLines) the output does not hold as a line of its own.
+// Match trimmed lines anywhere in the output. Order and repetition do not matter.
 export function droppedProtected(input: string, output: string): string[] {
   const kept = new Set(output.split(/\r?\n/).map((line) => line.trim()));
   return protectedLines(input).filter((line) => !kept.has(line));
 }
 
-// The answer of a revision: strict JSON with one string, task, and nothing else.
 export const REVISION_SCHEMA: Record<string, unknown> = { type: 'object', properties: { task: { type: 'string' } }, required: ['task'], additionalProperties: false };
 export const revisionOutput = z.strictObject({ task: z.string() });
 export const REVISION_SCHEMA_FILE = 'revision-schema.json';
@@ -444,17 +369,13 @@ const REVISION_TASK: CodexTask<z.infer<typeof revisionOutput>> = {
   },
 };
 
-// A revision's checkout: the check's worktree at the record's commit (root), the Task's images beside
-// it (absolute paths) and its removal.
+// The checkout is at the checked commit. Image paths are absolute.
 export interface RevisionCheckout {
   root: string;
   images: string[];
   remove: () => Promise<void>;
 }
 
-// One revision's run: the workspace, the ticket, the Task text and the findings, the factory's
-// directories, whether the sandbox is on (SF_SANDBOX), its signal, and prepare, which makes its
-// checkout (src/plan-revision.ts: checkoutAtCommit with the check's images) and throws when it cannot.
 export interface RevisionRun {
   workspace: Workspace;
   ticket: string;
@@ -468,16 +389,13 @@ export interface RevisionRun {
   prepare: () => Promise<RevisionCheckout>;
 }
 
-// How a revision ended: its text (redacted, the saved front matter kept, valid Task content), or why
-// not: failed (a failure), sandbox (none to run in: never launched, nothing counted) or cancelled
-// (nothing counted); tokens: what Codex used; names: the skills its session got from its list (absent
-// without a list or a session).
+// Sandbox failures and cancellations do not count as revision rounds.
+// Skill names can be recorded even if Codex did not spawn.
 export type RevisionOutcome = { names?: SkillNames } & (
   | { ok: true; task: string; tokens: GateTokens }
   | { ok: false; kind: 'failed' | 'sandbox' | 'cancelled'; error: string; tokens: GateTokens }
 );
 
-// The parts runRevision uses, replaceable in the tests.
 export interface RevisionRunDeps {
   runCodex?: typeof runCodex;
   findBwrap?: () => string | undefined;
@@ -485,15 +403,11 @@ export interface RevisionRunDeps {
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-// Runs one revision. Never throws: Codex off, no sandbox (SF_SANDBOX off, no bwrap, a platform bwrap
-// cannot hold: never launched), a listed skill that is not installed (before the checkout is made), a
-// checkout or images that cannot be made, a wrapper that cannot be
-// built, a failed or timed-out run, a run over SF_GATE_MAX_TOKENS and an answer that is not a usable
-// Task file each end it without a text; the error is redacted. The checkout goes on every way out.
+// Require bubblewrap before preparing a checkout. Once prepared, always attempt
+// cleanup, including on cancellation.
+// Setup and run errors return a redacted failure.
 export async function runRevision(run: RevisionRun, settings: CodexCheckSettings, deps: RevisionRunDeps = {}): Promise<RevisionOutcome> {
-  // Every error is also cleared of the factory's tokens and the environment's long values (freeText).
   const quiet = new Redactor({ cwd: run.workspace.workCheckout, secrets: await factoryTokens({ stateDir: run.stateDir }).catch(() => []) });
-  // The names of the skills the session got, once one was started with a list.
   let sent: { names?: SkillNames } = {};
   const fail = (kind: 'failed' | 'sandbox' | 'cancelled', error: string, tokens: GateTokens = noTokens()): RevisionOutcome => ({ ok: false, kind, error: quiet.freeText(error).slice(0, 1000), tokens, ...sent });
   const cancelled = (tokens?: GateTokens): RevisionOutcome => fail('cancelled', 'The plan revision was cancelled.', tokens);
@@ -560,7 +474,7 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     let text: string;
     try {
       text = withFrontMatterOf(redactor.freeText(outcome.output.task), run.task);
-      // A Jira plan's snapshot stays as imported: a revision that touches it is not staged.
+      // Keep the imported Jira snapshot intact. See ADR 0006, Jira plan protection.
       guardJiraWrite(run.task, text, run.ticket);
       checkTaskContent(run.ticket, text);
     } catch (error) {
@@ -578,14 +492,13 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
   }
 }
 
-// Why the plan revision asks the user (src/plan-revision.ts), with what the question names.
 export type QuestionReason =
   | { kind: 'blockers' | 'majors'; rounds: number; findings: readonly RevisionFinding[] }
   | { kind: 'approved'; findings: readonly RevisionFinding[] }
   | { kind: 'failed'; error: string | null }
   | { kind: 'sandbox'; detail: string };
 
-// A text cut to MAX_QUESTION_CHARS characters, the last one "…" when cut.
+// The question limit counts Unicode code points.
 export function capQuestion(text: string): string {
   const chars = [...text.trim()];
   return chars.length <= MAX_QUESTION_CHARS ? chars.join('') : `${chars.slice(0, MAX_QUESTION_CHARS - 1).join('')}…`;
@@ -593,7 +506,6 @@ export function capQuestion(text: string): string {
 
 const findingLines = (findings: readonly RevisionFinding[]): string[] => findings.filter((item) => item.severity !== 'nit').map((item) => `- [${item.severity}] ${item.where}: ${item.problem}`);
 
-// The coordinator question of a held plan: <ws>/<ticket>, why, and what remains.
 export function revisionQuestion(workspace: string, ticket: string, reason: QuestionReason): string {
   const head = `${workspace}/${ticket}: `;
   switch (reason.kind) {
@@ -612,23 +524,20 @@ export function revisionQuestion(workspace: string, ticket: string, reason: Ques
   }
 }
 
-// The coordinator's questions as the plan revision uses them: ask (attributed to the ticket, at the
-// time given; answers the id), answer (an id no longer open counts as answered) and recover (the id of
-// the ticket's question asked at that time, open or answered).
+// Answering an already closed question succeeds.
 export interface RevisionQuestions {
   ask(text: string, at: Date, about: TicketRef): Promise<string>;
   answer(id: string): Promise<void>;
+  // Recover the ID by ticket and ask time, even after the question was answered.
   recover(about: TicketRef, askedAt: string): Promise<string | undefined>;
 }
 
-// The id of the ticket's question asked at askedAt, among the open questions and the answered receipts.
 export function recoveredQuestion(state: CoordinatorState, about: TicketRef, askedAt: string): string | undefined {
   const mine = (workspace: string | null | undefined, ticket: string | null | undefined): boolean => workspace === about.workspace && ticket === about.ticket;
   return state.questions.find((entry) => mine(entry.workspace, entry.ticket) && entry.at === askedAt)?.id
     ?? state.answered_questions.find((entry) => mine(entry.workspace, entry.ticket) && entry.asked_at === askedAt)?.id;
 }
 
-// The coordinator's questions of the state directory (sf serve).
 export function coordinatorQuestions(stateDir: string, configDir?: string): RevisionQuestions {
   return {
     ask: async (text, at, about) => (await askQuestion(stateDir, text, at, { ...about, ...(configDir !== undefined ? { configDir } : {}) })).id,

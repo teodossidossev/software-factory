@@ -1,38 +1,15 @@
-// One value of a workspace's workflow file changed in its text: a step's model, effort, switch or what
-// becomes of its findings, one of the plan check's or one of the plan revision's. Only that value's
-// line changes, with the keys above it that it is the first or the last to need: the rest of the text
-// stays byte for byte, its comments, its order and its line ends too. A function of the text alone;
-// the text is not checked as a workflow here, nor whether the value fits its place
-// (src/workflow-overlay.ts does that with the result).
-//
-// The places come from the parsed document, the changes are made in the text: the value replaced
-// with its quotes, a missing key added after the last entry of the block it belongs to (a block of
-// the first level at the end of the file), a value given back by removing its line and then each key
-// above it that has nothing left. A comment at the end of a removed line stays as a line of its own.
-// The result is parsed again, and refused unless this value is all that differs. What cannot be
-// changed this way is refused with a sentence for the person, a line in it counted from one.
-//
-// A whole step that the file adds is added and removed the same way: addWorkflowStep puts its entry
-// first in insert_after, removeWorkflowStep takes its lines out, from the dash to the last value. The
-// comments between those lines go along; one above or below them stays.
-//
-// workflowPlaces says of each line of such a text which key it belongs to.
+// Edit workflow YAML without reformatting it. Use parsed offsets to splice the source.
+// Reparse changed text to catch unintended changes. The overlay validates the resulting workflow.
 import { isDeepStrictEqual } from 'node:util';
 import { type CST, isAlias, isMap, isScalar, isSeq, LineCounter, type Node, type Pair, parseDocument, Parser, type YAMLMap, type YAMLSeq } from 'yaml';
 import type { Path } from './workflow-graph.js';
 import { ID_PATTERN, MODEL_PATTERN } from './workflow-schema.js';
 
-// Where such a value stands: steps.<step>.model, .effort, .enabled or .findings,
-// planning.task_check.enabled or .executor, planning.task_check.<claude|codex>.model or .effort,
-// planning.plan_revision.model, .effort, .enabled or .rounds.
 export const WORKFLOW_VALUE_PATTERN = new RegExp(
   `^(?:steps\\.${ID_PATTERN.source.slice(1, -1)}\\.(?:model|effort|enabled|findings)|planning\\.(?:task_check\\.(?:enabled|executor|(?:claude|codex)\\.(?:model|effort))|plan_revision\\.(?:model|effort|enabled|rounds)))$`,
 );
-// Such a value: a name or a word, a number, on (true) or off (false).
 export type WorkflowValue = string | number | boolean;
-// A step to add: the step it comes right after, its ID and the one skill that Claude reads the change by.
 export type WorkflowNewStep = { after: string; id: string; skill: string };
-// The text changed, or the sentence that says why not.
 export type WorkflowEdit = { content: string } | { refused: string };
 
 const IN_YAML = 'Change it in the YAML:';
@@ -40,7 +17,6 @@ const CANNOT = `${IN_YAML} this value cannot be changed alone here.`;
 const CANNOT_STEP = `${IN_YAML} this step cannot be changed alone here.`;
 const MODEL_NAME = 'A model\'s name starts with a letter or a digit, has only letters, digits and . _ : / -, and may end in one part in square brackets.';
 
-// A refusal's sentence on its way out of the walk.
 class Refused extends Error {}
 
 type Entry = { map: YAMLMap; pair: Pair; item: CST.CollectionItem };
@@ -48,8 +24,7 @@ type Json = { [key: string]: unknown };
 
 const isMapping = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
 const lineStart = (text: string, offset: number): number => text.lastIndexOf('\n', offset - 1) + 1 || (text.charCodeAt(0) === 0xfeff ? 1 : 0);
-// The start of the line after the one an offset is in, or the text's end; the offset itself where a
-// line starts there already (a block text ends with its last line break).
+// A block scalar can end at the start of the next line. Advancing again would skip that line.
 function nextLine(text: string, offset: number): number {
   if (offset > 0 && text[offset - 1] === '\n') {
     return offset;
@@ -58,8 +33,7 @@ function nextLine(text: string, offset: number): number {
   return end === -1 ? text.length : end + 1;
 }
 
-// A value as YAML reads it back: a number, true and false as such; a word plain, or in quotes where
-// the plain form is something else.
+// Quote strings that YAML would read differently.
 function written(value: WorkflowValue): string {
   if (typeof value !== 'string') {
     return String(value);
@@ -67,12 +41,11 @@ function written(value: WorkflowValue): string {
   const plain = parseDocument(`- ${value}`);
   try {
     return plain.errors.length === 0 && isDeepStrictEqual(plain.toJS(), [value]) ? value : JSON.stringify(value);
-  } catch { // "*name": an alias that names nothing
+  } catch { // An unresolved YAML alias throws. Quote the string.
     return JSON.stringify(value);
   }
 }
 
-// What an edit gives: its text, or the sentence it was refused with.
 function edited(edit: () => string): WorkflowEdit {
   try {
     return { content: edit() };
@@ -84,7 +57,7 @@ function edited(edit: () => string): WorkflowEdit {
   }
 }
 
-// The text with one value changed (null: given back), or the sentence that says why not.
+// Pass null to remove the override.
 export function changeWorkflowText(content: string, at: string, value: WorkflowValue | null): WorkflowEdit {
   if (!WORKFLOW_VALUE_PATTERN.test(at)) {
     return { refused: CANNOT };
@@ -95,17 +68,11 @@ export function changeWorkflowText(content: string, at: string, value: WorkflowV
   return edited(() => change(content, at, value));
 }
 
-// The text with a step added by which Claude reads the change: the first entry of insert_after, or that
-// block at the end of the file. A text without any key takes it too.
 export const addWorkflowStep = (content: string, step: WorkflowNewStep): WorkflowEdit => edited(() => withStep(content, step));
 
-// The text without the step that it adds under this ID, and without insert_after where nothing else is in
-// it. Whether the entry is a step of the job, one that reads the plan or a message after the merge the
-// text alone does not say: src/workflow-overlay.ts refuses the message (insertedAction).
 export const removeWorkflowStep = (content: string, id: string): WorkflowEdit => edited(() => withoutStep(content, id));
 
-// The document of a text and its value; the parser's defaults are what the loader reads with
-// (src/workflow-source.ts parseSource). An error is refused with its line.
+// Parse for source offsets. Parser diagnostics use one-based line numbers.
 function parsed(text: string): { contents: Node | null; value: unknown; line: (offset: number) => number } {
   const lines = new LineCounter();
   const doc = parseDocument(text, { lineCounter: lines, prettyErrors: false, keepSourceTokens: true });
@@ -116,12 +83,11 @@ function parsed(text: string): { contents: Node | null; value: unknown; line: (o
   }
   try {
     return { contents: doc.contents, value: doc.toJS(), line };
-  } catch { // an alias that names nothing: the loader refuses the file
+  } catch { // YAML conversion can fail on an unresolved alias. Refuse the edit.
     throw new Refused(CANNOT);
   }
 }
 
-// The tokens before a text's first node: where its anchor or tag stands.
 const rootProps = (text: string): CST.SourceToken[] => [...new Parser().parse(text)].find((token) => token.type === 'document')?.start ?? [];
 
 function change(text: string, at: string, value: WorkflowValue | null): string {
@@ -129,7 +95,6 @@ function change(text: string, at: string, value: WorkflowValue | null): string {
   const path = pathOf(before, at);
   const way: Entry[] = [];
   let node: unknown = contents;
-  // The tokens before the node: where its anchor or tag stands.
   let props = rootProps(text);
   for (const [depth, key] of path.entries()) {
     if (value === null && !isAlias(node) && !has(before, path)) {
@@ -185,21 +150,17 @@ function change(text: string, at: string, value: WorkflowValue | null): string {
   return checked(next, before, path, value);
 }
 
-// The entries of insert_after, and the numbers of those that add a step under this ID.
 const insertsOf = (root: unknown): unknown[] => (isMapping(root) && Array.isArray(root.insert_after) ? (root.insert_after as unknown[]) : []);
 const insertsAs = (root: unknown, id: string | undefined): number[] =>
   insertsOf(root).flatMap((insert, index) => (isMapping(insert) && isMapping(insert.step) && insert.step.id === id ? [index] : []));
 
-// The action of the step that insert_after adds under this ID, of a text that removeWorkflowStep takes it
-// out of.
+// Call with the original text after removeWorkflowStep has accepted the removal.
 export function insertedAction(content: string, id: string): string {
   const { value } = parsed(content);
   return String((insertsOf(value)[insertsAs(value, id)[0]!] as { step: Json }).step.action);
 }
 
-// The key insert_after of a text's first level with its value, null where the text has none; refused
-// where the text, that key or its value is written in a way that no entry can be put in or taken out of
-// line by line. An empty text has none either.
+// A missing insert_after returns null. A block that cannot be edited by line is refused.
 function insertsIn(text: string, contents: Node | null): Entry | null {
   if (contents === null || (isEmpty(contents) && isPlain(contents, rootProps(text)))) {
     return null;
@@ -219,7 +180,6 @@ function insertsIn(text: string, contents: Node | null): Entry | null {
   return { map, pair, item };
 }
 
-// The place of an entry's dash.
 const dashOf = (list: YAMLSeq, index: number): number => (list.srcToken as CST.BlockSequence).items[index]!.start.find((token) => token.type === 'seq-item-ind')!.offset;
 
 function withStep(text: string, { after, id, skill }: WorkflowNewStep): string {
@@ -227,8 +187,7 @@ function withStep(text: string, { after, id, skill }: WorkflowNewStep): string {
   const found = insertsIn(text, contents);
   const root = isMap(contents) ? contents as YAMLMap : undefined;
   const last = root?.items.at(-1);
-  // The columns of the block's key, of the dash and of the keys after it, and how far the step's own are
-  // indented from there: an entry that is there shows them.
+  // Match the existing entry's indentation, including the space after its dash.
   const list = found !== null && isSeq(found.pair.value) ? found.pair.value : null;
   const first = list?.items[0];
   const entry = isMap(first) && first.srcToken?.type !== 'flow-collection' && first.items.length > 0 ? first as YAMLMap : undefined;
@@ -241,13 +200,14 @@ function withStep(text: string, { after, id, skill }: WorkflowNewStep): string {
     `${' '.repeat(dash)}-${' '.repeat(Math.max(1, inner - dash - 1))}after: ${written(after)}`, `${' '.repeat(inner)}step:`,
     `${field}id: ${written(id)}`, `${field}executor: claude`, `${field}action: skill`, `${field}skills: [${written(skill)}]`, `${field}optional: true`,
   ];
-  // Right after the key's line, so that a comment above the entry that was the first stays with it.
+  // Insert above the first entry's leading comment so it stays with that entry.
   const next = found !== null ? withLines(text, nextLine(text, colon(found) + 1), lines)
     : withLines(text, endOfBlocks(text, last === undefined ? 0 : nextLine(text, endOf(last))), [`${' '.repeat(key)}insert_after:`, ...lines]);
   const added = { after, step: { id, executor: 'claude', action: 'skill', skills: [skill], optional: true } };
   return checkedStep(next, { ...(isMapping(before) ? before : {}), insert_after: [added, ...insertsOf(before)] });
 }
 
+// Remove comments inside the entry with it. Keep comments above and below it.
 function withoutStep(text: string, id: string): string {
   const { contents, value: before } = parsed(text);
   const found = insertsIn(text, contents);
@@ -270,7 +230,7 @@ function withoutStep(text: string, id: string): string {
   return checkedStep(left.length > 0 ? next : withoutLine(next, (found.pair.key as Node).range![0], colon(found) + 1), left.length > 0 ? { ...rest, insert_after: left } : rest);
 }
 
-// The changed text, once it parses to what is expected of it; one without any key left says nothing.
+// An empty document counts as an empty map when checking a step edit.
 function checkedStep(text: string, expected: Json): string {
   let after: unknown;
   try {
@@ -284,8 +244,6 @@ function checkedStep(text: string, expected: Json): string {
   return text;
 }
 
-// The value's place in the file: a step the file adds is in its entry of insert_after, every other
-// one under steps.
 function pathOf(root: unknown, at: string): Path {
   const keys = at.split('.');
   const own = keys[0] !== 'steps' ? [] : insertsAs(root, keys[1]);
@@ -295,11 +253,9 @@ function pathOf(root: unknown, at: string): Path {
   return own.length === 1 ? ['insert_after', own[0]!, 'step', keys[2]!] : keys;
 }
 
-// The place each line of a text belongs to, one entry for each line split at \n: the last key at or
-// above the line, the first where several stand on one line, null above the first key. A place is the
-// key's dotted path, an entry of a list by its number; an entry of insert_after is the step it puts
-// in, its after and step lines too (steps.<step>, steps.<step>.effort), wherever its id stands. A
-// text that cannot be read has no places: null for every line.
+// Each line takes its first key's path or inherits the preceding line's path.
+// Lines before the first key are null. A refused parse makes every line null.
+// Paths use list indexes. An insert with a step ID uses steps.<id>, including its after key.
 export function workflowPlaces(content: string): Array<string | null> {
   const places: Array<string | null> = content.split('\n').map(() => null);
   let contents: Node | null;
@@ -323,7 +279,6 @@ export function workflowPlaces(content: string): Array<string | null> {
   return places.map((_, index) => (last = own.get(index) ?? last));
 }
 
-// Every key below a node in the order of the text, with its place; above: the node's own place.
 function keyPlaces(node: unknown, above: string, found: (offset: number, place: string) => void): void {
   const inside = (key: string | number): string => (above === '' ? String(key) : `${above}.${key}`);
   if (isSeq(node)) {
@@ -351,7 +306,6 @@ function keyPlaces(node: unknown, above: string, found: (offset: number, place: 
   }
 }
 
-// Whether the document has the key at a path, whatever its value.
 function has(root: unknown, path: Path): boolean {
   let value = root;
   for (const key of path) {
@@ -366,7 +320,6 @@ function has(root: unknown, path: Path): boolean {
 const markOf = (props: readonly CST.SourceToken[]): CST.SourceToken | undefined => props.find((token) => token.type === 'anchor' || token.type === 'tag');
 const inBrackets = (node: unknown): boolean => (node as Node | null)?.srcToken?.type === 'flow-collection';
 
-// Refuses a node on the way that is an alias, has an anchor or a tag, or is a {…} or […].
 function plainly(node: unknown, props: readonly CST.SourceToken[], line: (offset: number) => number): void {
   const prop = markOf(props);
   const start = (node as Node | null)?.range?.[0] ?? 0;
@@ -379,15 +332,14 @@ function plainly(node: unknown, props: readonly CST.SourceToken[], line: (offset
 }
 const isPlain = (node: unknown, props: readonly CST.SourceToken[]): boolean => !isAlias(node) && markOf(props) === undefined && !inBrackets(node);
 
-// A key's value that is not there at all (an explicit null is a value).
+// An explicit YAML null counts as a value.
 const isEmpty = (node: unknown): boolean => isScalar(node) && node.value === null && node.source === '';
 const colon = ({ item }: Entry): number => item.sep!.find((token) => token.type === 'map-value-ind')!.offset;
 
-// The column of a place, and of an entry's key, counted from zero.
 const columnAt = (text: string, offset: number): number => offset - lineStart(text, offset);
 const column = (text: string, pair: Pair): number => columnAt(text, (pair.key as Node).range![0]);
 
-// Where an entry's last value ends, without what follows it on its line.
+// End at the last value so comments on later lines stay outside a step's removal range.
 function endOf(entry: Pair | Node): number {
   const node = 'key' in entry ? (entry.value ?? entry.key) as Node : entry;
   const items: unknown[] = (isMap(node) || isSeq(node)) && node.srcToken?.type !== 'flow-collection' ? node.items : [];
@@ -395,8 +347,6 @@ function endOf(entry: Pair | Node): number {
   return last === undefined ? node.range![1] : endOf(last);
 }
 
-// How far a key's entries are indented from it: as a neighbour's are, the nearest block's first; two
-// spaces where no block on the way shows it.
 function unit(text: string, way: readonly Entry[], map?: YAMLMap): number {
   for (const block of [...(map === undefined ? [] : [map]), ...way.map((entry) => entry.map).reverse()]) {
     for (const pair of [...block.items].reverse()) {
@@ -409,20 +359,16 @@ function unit(text: string, way: readonly Entry[], map?: YAMLMap): number {
   return 2;
 }
 
-// Where a block of the first level is added: the end of the text, or the closing ... after the last
-// entry (from: the line after it).
+// Insert before the YAML document terminator, if present.
 function endOfBlocks(text: string, from: number): number {
   const close = /^\.\.\.(?=\s|$)/m.exec(text.slice(from));
   return close === null ? text.length : from + close.index;
 }
 
-// The text with the keys added at the start of a line (or at the text's end), each inside the one
-// before it, the last with the value.
 const added = (text: string, place: number, indent: number, step: number, keys: Path, value: WorkflowValue): string =>
   withLines(text, place, keys.map((key, index) => `${' '.repeat(indent + index * step)}${written(String(key))}:${index === keys.length - 1 ? ` ${written(value)}` : ''}`));
 
-// The text with lines put in at the start of a line, or at the text's end; with the line end of the
-// line before, at the very start of a text with that of its first line.
+// Use the preceding line's ending, or the document's first at the start. Default to LF.
 function withLines(text: string, place: number, lines: readonly string[]): string {
   const [head, tail] = [text.slice(0, place), text.slice(place)];
   const other = /\r?\n/.exec(text)?.[0] ?? '\n';
@@ -430,15 +376,13 @@ function withLines(text: string, place: number, lines: readonly string[]): strin
   return `${head}${lines.map((item) => (eol === undefined ? `${other}${item}` : `${item}${eol}`)).join('')}${tail}`;
 }
 
-// The text without its lines from one line's start to another's. The last line without a line end
-// takes the one before it along.
+// Removing an unterminated last line also removes the preceding line ending.
 function cut(text: string, from: number, to: number): string {
   const head = text.slice(0, from);
   return `${/\n$/.test(text.slice(from, to)) ? head : head.replace(/\r?\n$/, '')}${text.slice(to)}`;
 }
 
-// The text without the value's line and without the line of each key above it that has nothing left,
-// from the last line up, so the places before it hold.
+// Remove from the bottom up so earlier source offsets remain valid.
 function removed(text: string, way: readonly Entry[], start: number, end: number): string {
   const entry = way.at(-1)!;
   const keyOf = ({ pair }: Entry): number => (pair.key as Node).range![0];
@@ -452,8 +396,7 @@ function removed(text: string, way: readonly Entry[], start: number, end: number
   return next;
 }
 
-// The text without the line of what stands between start and end; a comment after it stays as a line
-// at the same indent.
+// Keep a trailing comment on its own line at the original indent.
 function withoutLine(text: string, start: number, end: number): string {
   const from = lineStart(text, start);
   const to = nextLine(text, end);
@@ -468,7 +411,6 @@ function withoutLine(text: string, start: number, end: number): string {
   return cut(text, from, to);
 }
 
-// The changed text, once it parses to what the text before says with this one value changed.
 function checked(text: string, before: unknown, path: Path, value: WorkflowValue | null): string {
   let after: unknown;
   try {
@@ -482,9 +424,7 @@ function checked(text: string, before: unknown, path: Path, value: WorkflowValue
   return text;
 }
 
-// The document's value with the value at a path set, or (null) removed with every mapping it leaves
-// empty. Only the document's own keys are read: a step may be named as what every object inherits
-// (constructor), which the document does not hold.
+// Use own keys so a step named constructor cannot resolve to an inherited property.
 function expected(root: unknown, path: Path, value: WorkflowValue | null): unknown {
   const [key, ...rest] = path as [string | number, ...Array<string | number>];
   const owner = (root ?? {}) as Json;

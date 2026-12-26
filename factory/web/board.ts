@@ -1,81 +1,40 @@
-// board.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after zen.js, built
-// from web/board.ts into dist/web/: the board, the workspaces and dependencies on it, its cards,
-// the search and the toast. A classic script, loaded in order with defer, sharing the page's
-// globals with the others. This file has no import or export on purpose: the compiler keeps it a
-// script, so its top-level names stay the page's globals.
-//
-// The board has four columns, one card per ticket:
-// - Waiting: the run queue's tickets in their global order, in two groups: Next (everything they
-//   land after is merged) and After other Tasks land (the first eight, then Show N more); then,
-//   folded, Not in the queue (planned tickets without a job) and Drafts. Its header holds the run
-//   queue's "N of M running" (header.js). An empty column shrinks to its name and 0.
-// - Working: the jobs the factory works on (starting, implementing, reviewing, preparing the merge
-//   request, waiting for a usage limit, landing), then, folded, Paused.
-// - Needs you: the stops, the branches ready for review, the branches in the user's checkout and
-//   the plans whose planner waits for an answer; then, folded, Stopped (failed or aborted jobs) and
-//   Pushed, waiting for merge. Its count is global: the three waiting job states and the waiting
-//   plans of every workspace, whatever the filter or the search.
-// - Landed today: the merged jobs and the landings (the jobs payload's last 72 hours) whose merge
-//   time is today by the browser's clock, Zen's lamps at the header's right end (zen.js) with
-//   every workspace's count; with a search, Earlier landings and From the archive under it.
-// A job card opens the job's Stream and holds at most one button.
+// board.js, draws the dashboard board and its dependencies. The Needs you count spans all workspaces
+// and ignores the search.
 'use strict';
 
-// The board's columns (#col-<name>, #list-<name>, #count-<name>).
+// Column names match the col-, list- and count- IDs in dashboard.html.
 type BoardColumn = 'waiting' | 'working' | 'you' | 'landed';
 
-// The element an event's target is in that matches the selector, or null (a target that is no
-// element too; the tests' fake events may have none, undefined).
 const closestOf = (target: EventTarget | null | undefined, selector: string): HTMLElement | null => (target !== undefined && isElement(target) ? target.closest<HTMLElement>(selector) : null);
-// A field of a setup request's result (setupRequest's describe), undefined for anything but an object.
 const fieldOf = (data: unknown, name: string): unknown => (isRecord(data) ? data[name] : undefined);
-// A ticket in the run queue: it has its position.
 const isQueued = (row: TicketRow): row is QueuedRow => Number.isInteger(row.queue_position);
 
 const RESTARTABLE: readonly JobState[] = ['failed', 'aborted'];
-// The states of a running job: the step line, the progress, the cost "so far"; a job parked on a
-// usage limit holds its slot and counts as running.
+// A job waiting for a usage limit holds its slot.
 const RUNNING: readonly JobState[] = ['starting', 'working', 'awaiting_review', 'preparing_mr', 'waiting_limit'];
-// While a card runs and the page is visible, api/jobs is read again this often; while the board is
-// shown and nothing runs, at IDLE_REFRESH_MS, so Landed today follows the landings.
 const REFRESH_MS = 15000;
 const IDLE_REFRESH_MS = 60000;
-// An ok or info message of the toast goes after this long, unless the pointer is on it.
 const TOAST_MS = 6000;
-// After other Tasks land shows this many rows before Show N more; a row shows this many of what it
-// waits for before "+ N more".
 const BLOCKED_SHOWN = 8;
 const DEPS_SHOWN = 2;
 
-// The job can be pushed: the branch prepared at Clean is ready, or its push failed and approve
-// tries again.
 const canApprove = (job: JobRow): boolean => job.state === 'ready_for_human_review' || job.state === 'handed_over' || (job.state === 'needs_human' && typeof job.prepared_commit === 'string');
 
-// The hand-over: the line of a job in the user's checkout, and why a job ready for review
-// was not handed over ('' when it was not refused).
 const checkoutLine = (job: JobRow): string => `In your checkout on ${job.branch}`;
 const skippedNote = (job: JobRow): string => (job.handoff_skipped !== null && typeof job.handoff_skipped === 'object' ? `Not handed over to your checkout: ${job.handoff_skipped.message} ` : '');
 
-// The merge request on the Git host: the job has one; mrOff: why the merge request actions are off
-// for the job's workspace, or ''.
 const hasMr = (job: JobRow): job is JobRow & { mr: JobMr } => job.mr !== null && typeof job.mr === 'object';
 const mrOff = (job: JobRow): string => (job.mr_host === null || typeof job.mr_host !== 'object' ? 'the Git host is not known yet.'
   : typeof job.mr_host.reason === 'string' && job.mr_host.reason !== '' ? `${job.mr_host.reason}.` : '');
 
-// The iteration a job shows, numbered from 1, the same on its card and on its page: the one under
-// way while the Implementer works on it (starting, working, paused in its turn, stopped by its
-// session), else the last one published; never 0. A workflow command's sandbox refusal
-// (sandbox_unavailable, whose stop_code is workflow_sandbox_unavailable) stopped no session: it
-// shows the published iteration.
 const SESSION_CODES: readonly string[] = ['serve_restarted', 'session_failed', 'turn_failed', 'max_turns', 'sandbox_unavailable', 'permission_mode_mismatch', 'publish_failed', 'tool_stalled'];
+// A workflow_sandbox_unavailable stop shows the published iteration because no session stopped.
 function shownIteration(job: JobRow): number {
   const underWay = job.state === 'starting' || job.state === 'working' || (job.availability?.resume === '' && job.paused?.step === 'turn')
     || (job.state === 'needs_human' && SESSION_CODES.includes(job.error?.code ?? '') && job.stop_code !== 'workflow_sandbox_unavailable');
   return Math.max(1, underWay ? job.iteration + 1 : job.iteration);
 }
 
-// The sentence of a job awaiting the reviews of iteration it: who reviews it; nobody named while one
-// of the two is not known, or when neither reviews.
 function reviewSentence(it: number, { review, gate }: ReviewersNow): string {
   if (review === null || gate === null || (!review && !gate)) {
     return `Awaiting review of iteration ${it}`;
@@ -83,8 +42,7 @@ function reviewSentence(it: number, { review, gate }: ReviewersNow): string {
   return `${review && gate ? 'Claude and Codex are' : review ? 'Claude is' : 'The Codex gate is'} reviewing iteration ${it}`;
 }
 
-// The sentence of a job's state, as the job page's header says it. reviewers: who reviews it
-// (job-rounds.ts reviewersNow); without them (a card has no detail) the job's Claude setting alone decides.
+// Without detail, assume Codex reviews and use the job's Claude setting.
 function sentence(job: JobRow, reviewers?: ReviewersNow): string {
   const it = shownIteration(job);
   switch (job.state) {
@@ -95,7 +53,6 @@ function sentence(job: JobRow, reviewers?: ReviewersNow): string {
     case 'paused':
       return `Paused by you during iteration ${it}`;
     case 'waiting_limit': {
-      // Parked on a usage limit, or on an expired Claude login (kind login).
       if (job.limit?.kind === 'login') {
         return job.limit.reset_seen === true ? `The Claude login retry is due (iteration ${it})` : `Waiting for the Claude login to renew (retry at ${limitClock(job) ?? 'its time'}, iteration ${it})`;
       }
@@ -108,14 +65,12 @@ function sentence(job: JobRow, reviewers?: ReviewersNow): string {
     case 'awaiting_review':
       return reviewSentence(it, reviewers ?? { review: claudeOn(job), gate: true });
     case 'preparing_mr':
-      // What the preparation does now ("Running the end-to-end tests"), when the payload says it.
       return typeof job.preparation_label === 'string' && job.preparation_label !== '' ? job.preparation_label : 'Writing the MR text';
     case 'needs_human':
       return stopEntry(job.stop_code, job.error?.message).sentence(job).replace(/\.$/, '');
     case 'ready_for_human_review':
       return 'Reviews are clean and the MR text is written. Push when you are happy';
     case 'handed_over':
-      // The branch waits in the user's checkout.
       return checkoutLine(job);
     case 'pushed':
       return `Pushed at ${clock(job.updated_at)}`;
@@ -126,8 +81,6 @@ function sentence(job: JobRow, reviewers?: ReviewersNow): string {
   }
 }
 
-// Who acts now on a running job and what it does: the jobs payload's now, or what the state says
-// while the log has nothing yet.
 function nowLine(job: JobRow): { who: string; what: string } {
   if (job.now !== null && typeof job.now === 'object' && typeof job.now.who === 'string') {
     return { who: job.now.who, what: String(job.now.what ?? '') };
@@ -145,62 +98,47 @@ const jobByKey = (key: string | null): JobRow | null => state.jobs.find((job) =>
 const ticketByKey = (key: string | null): TicketRow | null => (state.tickets ?? []).find((row) => keyOf(row) === key) ?? null;
 const titleOf = (job: JobRow): string => (typeof job.title === 'string' && job.title !== '' ? job.title : job.branch);
 
-// The dependency graph: "<ws>/<ticket>" -> its lands_after rows, and -> the keys that wait for it.
 interface DependencyGraph {
   deps: Map<string, DependencyRow[]>;
   needed: Map<string, string[]>;
 }
-// What the cards need of the board as a whole: the dependency graph, and the key a dependency chip
-// asked to show (its group opens for one drawing).
+// A dependency chip can temporarily open a folded group so its target card can be focused.
 const board: { graph: DependencyGraph; reveal: string | null } = { graph: { deps: new Map(), needed: new Map() }, reveal: null };
 
-// ---------- Workspaces and dependencies on the board ----------
-
-// The workspace palette: the --ws-<name> tokens of app.css. The server sends each workspace's
-// colour (its own, else the one its name picks); the page only reads it.
+// These names match the workspace color tokens in app.css.
 const WS_COLORS: readonly string[] = ['blue', 'teal', 'green', 'olive', 'orange', 'red', 'purple', 'grey'];
 
-// The colour class of a workspace ("ws-teal"), or '' when the registry does not list it.
 function wsClass(name: string): string {
   const color = (state.workspaces ?? []).find((row) => row.name === name)?.color;
   return color !== undefined && WS_COLORS.includes(color) ? `ws-${color}` : '';
 }
 
-// What a card calls a workspace: its label (the registry's label), else its whole name.
 function wsLabel(name: string): string {
   const label = (state.workspaces ?? []).find((row) => row.name === name)?.label;
   return label !== undefined && label !== '' ? label : name;
 }
 
-// The workspace's colour dot (decoration: the name always goes with it).
 function wsDot(name: string): HTMLElement {
   const dot = el('i', `wsdot ${wsClass(name)}`.trim());
   dot.setAttribute('aria-hidden', 'true');
   return dot;
 }
 
-// The workspace chip of a card's first line and the page headers: a pill in the workspace's colour
-// with its label or whole name, never shortened; its title gives the name.
 function wsChip(name: string): HTMLElement {
   const chip = el('span', `wschip ${wsClass(name)}`.trim(), wsLabel(name));
   chip.setAttribute('title', `Workspace ${name}`);
   return chip;
 }
 
-// A dependency's state as a mark and in words (the mark is never the only signal: the title and
-// the label say it).
+// The title spells out the state because some dependency marks are shared.
 const DEP_MARK: Readonly<Record<DependencyState, string>> = { merged: '✓', pushed: '⧗', running: '⧗', planned: '⧗', missing: '✗' };
 const DEP_WORD: Readonly<Record<DependencyState, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', planned: 'planned, not started', missing: 'no Task file and no job' };
 const depState = (dep: DependencyRow): DependencyState => (Object.hasOwn(DEP_MARK, dep.state) ? dep.state : 'missing');
-// The key a card shows for another ticket: the ticket alone in the same workspace.
 const depLabel = (key: string, workspace: string): string => (key.startsWith(`${workspace}/`) ? key.slice(workspace.length + 1) : key);
 
-// The tickets the live jobs' Task files land after (state.jobLandsAfter, main.js: the tickets
-// payload's job_lands_after, else []), which core.ts's state leaves unknown.
 const jobLandsAfter = (): JobDependencies[] => state.jobLandsAfter as JobDependencies[];
 
-// The dependency graph: "<ws>/<ticket>" -> its lands_after rows (the planned tickets and the live
-// jobs' Task files), and the reverse: who waits for it.
+// Nonempty dependency rows for live jobs take precedence over planned rows.
 function dependencyGraph(): DependencyGraph {
   const deps = new Map<string, DependencyRow[]>();
   for (const row of [...(state.tickets ?? []), ...jobLandsAfter()]) {
@@ -218,14 +156,12 @@ function dependencyGraph(): DependencyGraph {
   return { deps, needed };
 }
 
-// The shortest cycle through key ("A → B → A" as keys), or null: a breadth-first walk over what
-// key waits for, each ticket visited once, so a loop of any length ends.
+// Breadth-first search finds the shortest cycle through key, or returns null.
 function cycleThrough(key: string, deps: ReadonlyMap<string, DependencyRow[]>): string[] | null {
   const parent = new Map<string, string | null>([[key, null]]);
   const queue = [key];
   while (queue.length > 0) {
     const at = queue.shift();
-    // Never: the queue is not empty.
     if (at === undefined) {
       break;
     }
@@ -233,7 +169,6 @@ function cycleThrough(key: string, deps: ReadonlyMap<string, DependencyRow[]>): 
       const next = keyOf(dep);
       if (next === key) {
         const path: string[] = [];
-        // Every key walked has its parent (null for key).
         for (let step: string | null = at; step !== null; step = parent.get(step) ?? null) {
           path.unshift(step);
         }
@@ -248,7 +183,6 @@ function cycleThrough(key: string, deps: ReadonlyMap<string, DependencyRow[]>): 
   return null;
 }
 
-// A chip of another ticket: a click scrolls to its card and focuses it.
 function depChip(key: string, workspace: string, stateName?: DependencyState): HTMLButtonElement {
   const label = depLabel(key, workspace);
   const chip = button(stateName === undefined ? 'dchip' : `dchip dep-${stateName}`, undefined, { dep: key });
@@ -260,9 +194,7 @@ function depChip(key: string, workspace: string, stateName?: DependencyState): H
   return chip;
 }
 
-// The dependency lines of a card or the job page header, each null when it does not apply: Waits
-// for (only while one is not merged), Needed by, and a cycle in the error colour; lines: those that
-// apply, in that order; open: the keys not merged yet, for Start's text.
+// Show merged dependencies too while at least one dependency is open.
 function dependencyLines(key: string, graph: DependencyGraph, className: 'div' | 'span'): { waits: HTMLElement | null; needed: HTMLElement | null; cycle: HTMLElement | null; lines: HTMLElement[]; open: string[] } {
   const workspace = key.slice(0, key.indexOf('/'));
   const deps = graph.deps.get(key) ?? [];
@@ -283,15 +215,13 @@ function dependencyLines(key: string, graph: DependencyGraph, className: 'div' |
   return { waits, needed, cycle, lines: [waits, needed, cycle].filter((line) => line !== null), open };
 }
 
-// The phrase of a chain's first part not merged, by its state (src/chains.ts ChainState).
 const CHAIN_PHRASES: Readonly<Record<ChainState, (part: ChainPart) => string>> = {
   ready: () => 'ready to submit', on_part: (part) => `to be moved onto ${part.base}`, submitted: () => 'submitted',
   working: () => 'in progress', stopped: () => 'waits for you', planned: () => 'planned', merged: () => 'merged',
 };
 
-// How far each chain the card's ticket belongs to is (a part of it, or its main ticket): one line
-// per chain. k counts the numbers 1..count with a merged part (parts may merge out of order); the
-// phrase is that of the first number with none (its first part by ticket: parts come sorted).
+// Count a part number as merged as soon as any of its tickets merges, even out of order.
+// Describe the first part number with no merge using its first ticket in server order.
 function chainLinesOf(key: string): HTMLElement[] {
   const rows = state.chains.filter((row) => `${row.workspace}/${row.ticket}` === key || row.parts.some((part) => `${row.workspace}/${part.ticket}` === key));
   return rows.map((row) => {
@@ -307,12 +237,8 @@ function chainLinesOf(key: string): HTMLElement[] {
   });
 }
 
-// The card of a ticket on the board, or null.
 const cardOf = (key: string): HTMLElement | null => [...document.querySelectorAll<HTMLElement>('#cols .card')].find((card) => card.dataset.key === key) ?? null;
 
-// A chip's click: the board with that ticket's card scrolled to and focused; a filter or a search
-// that hides it is lifted and a folded group that holds it opens; a ticket without a card says so.
-// It shows the board as the Board tab does, whatever Back's view.
 function showCard(key: string): void {
   if (ui.screen !== 'board') {
     showMain('board');
@@ -337,8 +263,6 @@ function showCard(key: string): void {
   relate(key);
 }
 
-// Hovering or focusing a card shows its dependencies and dependents (outlined) and dims the other
-// cards; null clears it. Only a card with either relates.
 function relate(key: string | null): void {
   if (ui.related === key) {
     return;
@@ -347,32 +271,26 @@ function relate(key: string | null): void {
   showRelated();
 }
 
-// Applies ui.related to the cards drawn: rel on its dependencies and dependents, dim on the rest
-// (nothing when it has neither); called on a change and after every drawing of the board.
 function showRelated(): void {
   const graph = board.graph;
   const key = ui.related;
   const related = new Set(key === null ? [] : [...(graph.deps.get(key) ?? []).map(keyOf), ...(graph.needed.get(key) ?? [])]);
   const on = related.size > 0;
   for (const card of document.querySelectorAll<HTMLElement>('#cols .card')) {
-    // Every card has its key (boardCard).
     const cardKey = card.dataset.key ?? '';
     card.classList.toggle('rel', on && related.has(cardKey));
     card.classList.toggle('dim', on && card.dataset.key !== key && !related.has(cardKey));
   }
 }
 
-// The card under the pointer or with the focus (mouseover, focusin), none outside the cards.
 function onCardHover(event: Event): void {
   if (ui.screen !== 'board') {
     return;
   }
   const card = closestOf(event.target, '#cols .card');
-  // Every card has its key (boardCard).
   relate(card === null ? null : card.dataset.key ?? null);
 }
 
-// The focus left the cards (focusout to outside one).
 function onCardBlur(event: FocusEvent): void {
   const next = event.relatedTarget;
   if (next === null || next === undefined || !isElement(next) || next.closest('#cols .card') === null) {
@@ -380,7 +298,6 @@ function onCardBlur(event: FocusEvent): void {
   }
 }
 
-// Every card: its key for the dependency highlight and its workspace's colour stripe.
 function boardCard(key: string, workspace: string): HTMLLIElement {
   const item = el('li', `card ${wsClass(workspace)}`.trim());
   item.setAttribute('tabindex', '0');
@@ -388,37 +305,26 @@ function boardCard(key: string, workspace: string): HTMLLIElement {
   return item;
 }
 
-// ---------- Where each ticket goes ----------
-
-// The state of a ticket's last job: the jobs list (read from the stream) before the tickets list,
-// which may be older; null without one.
+// Prefer the jobs list because the tickets list may be older. Null means neither has a job.
 function lastJobState(row: TicketRow): JobState | null {
   return jobByKey(keyOf(row))?.state ?? row.job ?? null;
 }
 
-// A planned ticket: no job, or a failed or aborted last one (its plan page opens; Start starts it
-// again).
 function isPlanned(row: TicketRow): boolean {
   const last = lastJobState(row);
   return last === null || RESTARTABLE.includes(last);
 }
 
-// A job the factory lands by itself (an automatic landing owns its run and revision).
 const landingOf = (job: JobRow): string | null => (typeof job.landing === 'string' && job.landing !== '' ? job.landing : null);
-// A pushed job whose current run is merged (the merge request merged or found on its target).
 const isMerged = (job: JobRow): boolean => job.state === 'pushed' && job.merged === true;
 
-// A ticket waits for what it lands after: one of them is not merged.
 const landsAfter = (row: TicketRow): DependencyRow[] => (Array.isArray(row.lands_after) ? row.lands_after : []);
 const waitsForOthers = (row: TicketRow): boolean => landsAfter(row).some((dep) => depState(dep) !== 'merged');
 
-// Whether a planned ticket's planner session waits for the user's answer.
 const planWaits = (row: TicketRow): boolean => typeof row.planner_waiting_since === 'string' && row.planner_waiting_since !== '';
 
-// The workspace filter: '' shows every workspace.
 const visible = (workspace: string): boolean => state.filter === '' || workspace === state.filter;
 
-// The search: a key ("<ws>/<ticket>" or the ticket alone) or a title holding the text, in any case.
 function searched(workspace: string, ticket: string, title: string): boolean {
   const q = state.search.trim().toLowerCase();
   return q === '' || ticket.toLowerCase().includes(q) || `${workspace}/${ticket}`.toLowerCase().includes(q) || title.toLowerCase().includes(q);
@@ -426,7 +332,6 @@ function searched(workspace: string, ticket: string, title: string): boolean {
 const jobOnBoard = (job: JobRow): boolean => visible(job.workspace) && searched(job.workspace, job.ticket, titleOf(job));
 const ticketOnBoard = (row: TicketRow): boolean => visible(row.workspace) && searched(row.workspace, row.ticket, row.title);
 
-// The board's jobs and tickets, placed: each column's groups in order, each group's entries.
 interface Placed {
   next: QueuedRow[];
   blocked: QueuedRow[];
@@ -439,10 +344,8 @@ interface Placed {
   pushed: JobRow[];
 }
 
-// Places the jobs and the planned tickets the filter and the search show. A failed or aborted job
-// whose ticket is queued again is left out: its queued row stands for it. A planned ticket whose
-// planner waits for an answer goes to Needs you once, not also to Waiting. An unqueued ticket of a
-// failed or aborted job on the board is shown by that job's card.
+// Hide failed or aborted jobs queued again. Put plans waiting for answers in Needs you even if
+// queued. For other plans, an existing job takes precedence over a draft or unqueued plan.
 function placeAll(): Placed {
   const placed: Placed = { next: [], blocked: [], unqueued: [], drafts: [], working: [], paused: [], you: [], stopped: [], pushed: [] };
   const queuedKeys = new Set<string>();
@@ -488,10 +391,6 @@ function placeAll(): Placed {
   return placed;
 }
 
-// ---------- Landed today ----------
-
-// A landed row of the board: the key, the title, the run's created_at, the merge time (null:
-// undated), the automatic landing's status, and the job of that run when the board has it.
 interface LandedRow {
   workspace: string;
   ticket: string;
@@ -499,21 +398,18 @@ interface LandedRow {
   created_at: string;
   merged_at: string | null;
   landing: string | null;
-  // Whether the run's job directory is archived (LandingRow's); false for a run the board holds.
+  // Whether the run's job directory is archived.
   archived_run: boolean;
   job: JobRow | null;
 }
 
-// Whether a landed run shows over another of its ticket: the later merge time, a dated one over an
-// undated one, then the newer run.
+// The latest merge wins. Dated beats undated, then the newer run breaks ties.
 const landedOver = (a: LandedRow, b: LandedRow): boolean => (a.merged_at === null) !== (b.merged_at === null) ? a.merged_at !== null
   : a.merged_at !== b.merged_at && a.merged_at !== null && b.merged_at !== null ? Date.parse(a.merged_at) > Date.parse(b.merged_at) : a.created_at > b.created_at;
 
-// The merged jobs and the landings of the last 72 hours, one row per ticket, the run merged last
-// (landedOver). A merged job's merge time is its landing's, else its merged merge request's, else
-// none (an undated merge is never today, so it shows only under a search's Earlier landings). A row
-// opens its job only for the board's current run of the ticket. A live job its automatic landing
-// still owns is Working's ("Landing") until the landing archives it, so its run is not also here.
+// A landed card can open a live job only when both rows refer to the same run.
+// Skip runs displayed in Working during automatic landing so they appear only once.
+// Undated merges appear only in search results.
 function landedRows(older: readonly LandingRow[] = []): LandedRow[] {
   const landings = [...state.landings, ...older];
   const landing = new Set(state.jobs.filter((job) => landingOf(job) !== null).map(keyOf));
@@ -540,16 +436,11 @@ function landedRows(older: readonly LandingRow[] = []): LandedRow[] {
   return [...rows.values()];
 }
 
-// The browser's local date of a time (YYYY-MM-DD), '' for none or no time.
 const localDay = (ts: string | null): string => (ts === null || !Number.isFinite(Date.parse(ts)) ? '' : localTime(ts).slice(0, 10));
 const today = (): string => localTime(new Date().toISOString()).slice(0, 10);
 const landedToday = (row: LandedRow): boolean => localDay(row.merged_at) === today();
 const newestFirst = (a: LandedRow, b: LandedRow): number => (b.merged_at ?? '').localeCompare(a.merged_at ?? '');
 
-// What a landed row opens: the job's Stream when the board has that run (data-open), else the
-// archived run's merge request when its job directory is archived (data-archive, by the run's
-// created_at), else the archived Task (data-task) when the archive has the ticket, else nothing (a
-// plain row).
 function landedCard(row: LandedRow | (LandingRow & { job?: JobRow | null }) | ArchivedRow, archived: boolean): HTMLLIElement {
   const key = keyOf(row);
   const item = boardCard(key, row.workspace);
@@ -584,9 +475,6 @@ function landedCard(row: LandedRow | (LandingRow & { job?: JobRow | null }) | Ar
   return item;
 }
 
-// ---------- A card's last outcome (the job cards are board-cards.js's and home.js's) ----------
-
-// The job's last outcome on its card, and the warning of an unknown one.
 function cardOutcome(key: string, doubts: boolean): HTMLElement[] {
   const parts: HTMLElement[] = [];
   const outcome = state.outcomes.get(key) ?? null;
@@ -600,9 +488,6 @@ function cardOutcome(key: string, doubts: boolean): HTMLElement[] {
   return parts;
 }
 
-// The Task check of a Waiting row in words: checking…, check: ready, not ready: N blocker, M major,
-// check failed (each with " · stale" once the Task file changed after the check), check not
-// needed, not checked; a skeleton is a draft.
 function checkNote(row: TicketRow): string {
   if (row.draft) {
     return 'draft';
@@ -621,8 +506,6 @@ function checkNote(row: TicketRow): string {
   return `${text}${check.stale ? ' · stale' : ''}`;
 }
 
-// What a Waiting row waits for, short: the first DEPS_SHOWN of its lands_after as chips, then
-// "+ N more"; null without any.
 function depsShort(row: TicketRow): HTMLElement | null {
   const deps = landsAfter(row);
   if (deps.length === 0) {
@@ -636,12 +519,6 @@ function depsShort(row: TicketRow): HTMLElement | null {
   return line;
 }
 
-// A Waiting row: the queue position of a queued one (its drag and Alt+Up / Alt+Down move it
-// among every workspace's queued tickets), the key, the workspace chip, the check in words
-// ("not checked" too), the title and what it waits for in short; the queue's failed start or next
-// try and why its plan holds it. A click expands a queued row: Waits for and Needed by in full,
-// the chain lines, Open the plan, Start now… and Remove from queue…. A row out of the queue shows
-// Open the plan and Add to queue at once; a draft Open the plan. Each then has Archive and Delete….
 function waitingRow(row: TicketRow): HTMLLIElement {
   const key = keyOf(row);
   const item = boardCard(key, row.workspace);
@@ -677,7 +554,6 @@ function waitingRow(row: TicketRow): HTMLLIElement {
     failed.title = row.queue_error.code;
     item.append(failed);
   }
-  // A start that could not fetch: the queue tries again at its next try (HH:MM, local time).
   const retry = queued ? row.queue_retry : null;
   if (retry !== null) {
     const line = el('div', 'waits qretry', `start failed (${retry.code}); next try ${localTime(retry.at).slice(11, 16)}`);
@@ -719,8 +595,6 @@ function waitingRow(row: TicketRow): HTMLLIElement {
       act.append(add);
     }
   }
-  // The planned ticket's Archive (one request) and Delete… (its confirmation), after the row's own
-  // buttons: the board is where a planned ticket is archived or deleted.
   const archive = button('btn small', 'Archive', { qact: 'archive', key });
   archive.title = 'Move the Task file to .software-factory/archive/';
   const remove = button('btn small danger', 'Delete…', { qact: 'delete', key });
@@ -731,11 +605,8 @@ function waitingRow(row: TicketRow): HTMLLIElement {
   return item;
 }
 
-// The queued tickets of every workspace, in their order.
 const queuedRows = (): QueuedRow[] => (state.tickets ?? []).filter(isQueued).sort((a, b) => a.queue_position - b.queue_position);
 
-// Add to queue of a row out of the queue, or the confirmed Remove from queue: posted once with the
-// workspace and the ticket; the board shows the server's queue.
 function queueToggle(key: string): void {
   const row = ticketByKey(key);
   if (row === null || state.queue === null) {
@@ -746,8 +617,7 @@ function queueToggle(key: string): void {
     ({ level: 'ok', text: queued ? `${key} is out of the queue.` : `${key} is queued at position ${fieldOf(data, 'position')}.` }));
 }
 
-// A queued ticket to position to (1-based, in the global queue), by a drop or Alt+Up / Alt+Down;
-// nothing outside the queue.
+// The destination is a one-based position in the global queue.
 function moveQueued(key: string, to: number): void {
   const row = ticketByKey(key);
   const count = queuedRows().length;
@@ -759,8 +629,8 @@ function moveQueued(key: string, to: number): void {
     ({ level: 'ok', text: `${key} moved to position ${fieldOf(data, 'position')}.` }));
 }
 
-// Alt+Up / Alt+Down on a queued row: it takes the global position of the queued row shown above or
-// below it (the filter and the search may hide the ones between), one place without either.
+// Alt+Up or Alt+Down moves to the next visible row in queue order, skipping hidden tickets.
+// With no visible row in that direction, try one slot in the global queue.
 function moveQueuedBy(key: string, step: -1 | 1): void {
   const row = ticketByKey(key);
   if (row === null || !isQueued(row)) {
@@ -772,14 +642,12 @@ function moveQueuedBy(key: string, step: -1 | 1): void {
   moveQueued(key, target ?? row.queue_position + step);
 }
 
-// Drag and drop in the queue: a queued row dropped on another takes its global position.
 const clearDrop = (): void => document.querySelectorAll('.dragging, .dropbefore').forEach((node) => node.classList.remove('dragging', 'dropbefore'));
 function onDragStart(event: DragEvent): void {
   const item = closestOf(event.target, '#list-waiting .card[data-q]');
   if (!item) {
     return;
   }
-  // A queued row has its key (waitingRow).
   const ticket = item.dataset.ticket ?? '';
   state.drag = ticket;
   item.classList.add('dragging');
@@ -787,11 +655,10 @@ function onDragStart(event: DragEvent): void {
     event.dataTransfer.effectAllowed = 'move';
     try {
       event.dataTransfer.setData('text/plain', ticket);
-    } catch { // some browsers refuse data here; the drag goes on without it
+    } catch { // A browser can refuse setData. state.drag still tracks the drag.
     }
   }
 }
-// Over a queued row: the drop place shows before it; anywhere in Waiting the drop is allowed.
 function onDragOver(event: DragEvent): void {
   if (state.drag === null) {
     return;
@@ -805,7 +672,7 @@ function onDragOver(event: DragEvent): void {
     event.preventDefault();
   }
 }
-// The drop: api/queue/move to the place of the row it lands on; elsewhere nothing moves.
+// Insert before the target. For a downward drop, removing the source shifts the target up.
 function onDrop(event: DragEvent): void {
   if (state.drag === null) {
     return;
@@ -824,13 +691,11 @@ function onDrop(event: DragEvent): void {
     renderBoard();
   }
 }
-// A drag that ends without a drop.
 function onDragEnd(): void {
   state.drag = null;
   clearDrop();
 }
 
-// A click on a queued row (not on its buttons or chips): it expands or folds.
 function toggleExpanded(key: string): void {
   if (!state.expanded.delete(key)) {
     state.expanded.add(key);
@@ -839,10 +704,6 @@ function toggleExpanded(key: string): void {
   cardOf(key)?.focus();
 }
 
-// ---------- Groups and columns ----------
-
-// A group's toggle of a folded group ("Paused 2") or Show N more: open or closed, the page's
-// choice ("<column>:<group>" in state.groupsOpen).
 function toggleGroup(name: string): void {
   if (!state.groupsOpen.delete(name)) {
     state.groupsOpen.add(name);
@@ -851,10 +712,7 @@ function toggleGroup(name: string): void {
   document.querySelector<HTMLElement>(`[data-group="${name}"]`)?.focus();
 }
 
-// A group of a column: an optional heading (a folding button with the count for a folded group, a
-// plain label otherwise; count: the group's entries, its cards unless some are not drawn) and its
-// list of cards (none while folded). A folded group opens while it holds the key a chip asked to
-// show.
+// A dependency reveal opens a folded group without changing the saved toggle.
 function groupOf(column: BoardColumn, name: string, label: string | null, cards: HTMLLIElement[], folds: boolean, count = cards.length): HTMLElement {
   const id = `${column}:${name}`;
   const box = el('div', `grp grp-${name}`);
@@ -879,8 +737,6 @@ function groupOf(column: BoardColumn, name: string, label: string | null, cards:
   return box;
 }
 
-// After other Tasks land: the first BLOCKED_SHOWN rows, then Show N more (Show fewer once open);
-// its heading counts them all.
 function blockedGroup(rows: QueuedRow[]): HTMLElement {
   const id = 'waiting:blocked-all';
   const all = state.groupsOpen.has(id) || rows.slice(BLOCKED_SHOWN).some((row) => keyOf(row) === board.reveal);
@@ -891,17 +747,14 @@ function blockedGroup(rows: QueuedRow[]): HTMLElement {
   return box;
 }
 
-// One column: its count, its body, and the empty class (the column shrinks to its name and 0). known:
-// whether the column's data has arrived; until then the count is blank and the column keeps its size.
+// Until the data arrives, leave the count blank and keep the column full size.
 function fillColumn(column: BoardColumn, count: number, parts: HTMLElement[], known = true): void {
   byId(`count-${column}`).textContent = known ? String(count) : '';
   byId(`list-${column}`).replaceChildren(...parts);
   byId(`col-${column}`).classList.toggle('empty', known && count === 0 && parts.length === 0);
 }
 
-// Landed today, and with a search Earlier landings and From the archive: Zen spells every
-// workspace's count of today, before the filter and the search, from the first landings on (an
-// empty list too); before them Zen's screen and the count stay empty, so the lamps never flash a 0.
+// Wait for the first landings payload before showing Zen or the count to avoid a flash of zero.
 function renderLanded(): void {
   const rows = landedRows();
   const todays = rows.filter(landedToday);
@@ -915,8 +768,6 @@ function renderLanded(): void {
   if (q !== '') {
     const seen = new Set(shown.map(keyOf));
     const found = state.found !== null && state.found.workspace === state.filter && state.found.q === q ? state.found.data : null;
-    // The search's older landings join the payload's runs in the same choice of one run per ticket
-    // (landedRows: the latest merge time, dated over undated; the job only for the current run).
     const earlier = landedRows(found?.landings ?? []).filter((row) => !landedToday(row) && !seen.has(keyOf(row)))
       .filter((row) => visible(row.workspace) && searched(row.workspace, row.ticket, row.title))
       .sort((a, b) => (b.merged_at ?? '').localeCompare(a.merged_at ?? ''));
@@ -936,8 +787,7 @@ function renderLanded(): void {
   fillColumn('landed', shown.length, parts, state.landingsLoaded);
 }
 
-// The search's answer for the workspace and the text shown: GET api/landings once per change; an
-// answer for an older read, or for another workspace or text, is dropped.
+// Drop responses from older reads or a workspace or search that the user has left.
 function searchLandings(): void {
   const q = state.search.trim();
   const workspace = state.filter;
@@ -960,7 +810,6 @@ function searchLandings(): void {
   }, () => undefined);
 }
 
-// The search's text typed: the board redraws, the URL keeps it, the older landings are read.
 function setSearch(text: string): void {
   if (state.search === text) {
     return;
@@ -970,8 +819,6 @@ function setSearch(text: string): void {
   setHash(true);
 }
 
-// The board: the top bar (header.js), the four columns and the Home (home.js), whichever main view
-// is shown. The focus stays on the card it was on.
 function renderBoard(): void {
   renderHeader();
   const active = document.activeElement;
@@ -995,7 +842,6 @@ function renderBoard(): void {
   if (placed.drafts.length > 0) {
     waiting.push(groupOf('waiting', 'drafts', 'Drafts', placed.drafts.map(waitingRow), true));
   }
-  // A count shows once its column's data has arrived: the jobs, and for Waiting and Needs you the tickets too.
   const ticketsKnown = state.jobsLoaded && state.tickets !== null;
   fillColumn('waiting', placed.next.length + placed.blocked.length + placed.unqueued.length + placed.drafts.length, waiting, ticketsKnown);
   const working: HTMLElement[] = [];
@@ -1007,7 +853,6 @@ function renderBoard(): void {
   }
   fillColumn('working', placed.working.length + placed.paused.length, working, state.jobsLoaded);
   const you: HTMLElement[] = [];
-  // The oldest wait first.
   const since = (entry: JobRow | TicketRow): string => ('state' in entry ? entry.updated_at : entry.planner_waiting_since ?? '');
   const main = [...placed.you].sort((a, b) => since(a).localeCompare(since(b)) || keyOf(a).localeCompare(keyOf(b)));
   if (main.length > 0) {
@@ -1023,8 +868,6 @@ function renderBoard(): void {
   fillColumn('you', actionable, you, ticketsKnown);
   renderLanded();
   document.title = `${actionable > 0 ? `(${actionable}) ` : ''}Software Factory`;
-  // The loading or the failure line above the Board's columns (which stay in place) while the data
-  // is missing (the Home says it in its title); once it is all there, the first steps of an empty factory.
   const loading = loadLine();
   let hint = loading !== null && ui.screen === 'board' ? loading : '';
   if (loading === null && (state.workspaces ?? []).length === 0) {
@@ -1045,8 +888,8 @@ function renderBoard(): void {
   scheduleMidnight();
 }
 
-// The new ticket's row, once the stream lists it: scrolled to and focused once; it stays
-// highlighted until another ticket is created. A folded group holding it opens.
+// Wait for the new ticket's row to arrive before scrolling to it. Reveal its group if folded.
+// Scroll only once. Keep the highlight until the next ticket is created.
 function showHighlight(): void {
   if (state.highlight === null || state.highlightShown || ui.screen !== 'board') {
     return;
@@ -1066,9 +909,8 @@ function showHighlight(): void {
   }
 }
 
-// While a card runs and the page is visible, api/jobs is read again every REFRESH_MS, so the steps
-// and the cost move; while a main view (the Board, or the Home's Today in the factory) is shown and
-// nothing runs, every IDLE_REFRESH_MS, so the landings follow. One timer, one read at a time.
+// Poll for progress and cost while jobs run, and for landings on the idle Board or Home.
+// Keep the timer set through the read to prevent overlaps.
 const anyRunning = (): boolean => state.jobs.some((job) => visible(job.workspace) && RUNNING.includes(job.state));
 const refreshDue = (): number | null => (document.visibilityState === 'hidden' ? null : anyRunning() ? REFRESH_MS : ui.screen === 'board' || ui.screen === 'home' ? IDLE_REFRESH_MS : null);
 function scheduleRefresh(): void {
@@ -1081,7 +923,7 @@ function scheduleRefresh(): void {
       state.refresh = null;
       return;
     }
-    // A jobs event of the stream during the read is newer than its answer.
+    // A jobs stream event during the read wins over the HTTP response.
     const seen = state.jobsSeen;
     getText('api/jobs').then((text) => {
       if (state.jobsSeen === seen) {
@@ -1095,8 +937,7 @@ function scheduleRefresh(): void {
   }, due);
 }
 
-// At the browser's local midnight the board draws again: Landed today, Zen and the Home's Today in
-// the factory start empty for the new day.
+// Redraw at the browser's local midnight so today's counts roll over without a payload.
 let midnightTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleMidnight(): void {
   if (midnightTimer !== null) {
@@ -1110,10 +951,6 @@ function scheduleMidnight(): void {
   }, Math.max(1000, next.getTime() - now.getTime()));
 }
 
-// ---------- The toast: the board's messages ----------
-
-// One message at a time, a new one replacing the old: ok and info go after TOAST_MS (not while
-// the pointer is on it), errors stay until closed; × and Escape close it.
 function toast(outcome: Outcome | null): void {
   const node = byId('toast');
   clearTimeout(state.toastTimer ?? undefined);

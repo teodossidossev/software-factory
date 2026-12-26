@@ -3350,7 +3350,7 @@ test('dashboard: a pins.json from before keeps its exact bytes through a start a
       await assert.rejects(stat(file), { code: 'ENOENT' });
     }
   }
-  // No production source names the file but the historical 6 → 7 note of the state migrations.
+  // No production source names the file.
   const sources = new URL('../../src/', import.meta.url);
   const naming = [];
   for (const name of await readdir(sources, { recursive: true })) {
@@ -3358,7 +3358,7 @@ test('dashboard: a pins.json from before keeps its exact bytes through a start a
       naming.push(name);
     }
   }
-  assert.deepEqual(naming, ['state-version.ts']);
+  assert.deepEqual(naming, []);
 });
 
 test('dashboard (SF-398): visual_judgement is null without a current capture, the matching batch by case id (expected ones with their frozen criterion) while its capture is current, null for a stale one or one the approval does not bear out', async () => {
@@ -3970,7 +3970,7 @@ test('dashboard: the delivery\'s proof: tests and e2e not required without a com
   await attachCommandResult(jobs, second, 'tests', again, reuse, own!);
   assert.deepEqual(await proofOf(second), [{ tests: 'passed', e2e: 'not_required' }, END]);
   // The landing's own proof (the screen's fallback on the prepared commit) names the same original
-  // pass's end from the unified results, with no classic record read for it (the workflow engine).
+  // pass's end from the unified results, with no classic record read for it.
   assert.deepEqual(await commandProved(jobs, { ...second, engine: 'workflow' }, 'tests', TREE, 'npm test', TREE), { accepted: false, ended_at: END });
   // An e2e record makes the e2e required: without its proof, missing.
   await jobs.writeTests('app', 'T-8', 2, { ...classic, command: 'npm run e2e', outcome: 'failed', exit_code: 1 }, 'e2e');

@@ -942,11 +942,11 @@ test('budget fuse: a join\'s interrupted child is settled before its replacement
 
 test('budget fuse: the snapshot\'s fuse is digested and verified after the raw digest, against the switch and the job\'s frozen engine; the checkpoint keeps legacy cost stops and refuses incoherent ones', async () => {
   const fused = await fusedJob(flow());
-  // The workflow engine requires it, the classic one refuses it, an unknown engine reads it.
+  // The budget fuse reads with engine: workflow or no filter. The classic filter rejects it.
   assert.deepEqual((await readVerifiedSnapshot(fused.dir, 'workflow'))!.payload.budget_fuse, FUSE);
   await assert.rejects(readVerifiedSnapshot(fused.dir, 'classic'), { code: 'snapshot_malformed' });
   assert.deepEqual((await readVerifiedSnapshot(fused.dir))!.payload.budget_fuse, FUSE);
-  // Opted in without a fuse: malformed on the workflow engine (a takeover refuses to pick it up).
+  // An opted-in snapshot without a fuse blocks pickup.
   const missing = await fusedJob(flow(), null);
   await assert.rejects(readVerifiedSnapshot(missing.dir, 'workflow'), { code: 'snapshot_malformed' });
   await assert.rejects(new WorkflowCheckpointStore(missing.dir, FUSED_JOB, new Redactor({ cwd: WORKTREE, env: {}, secrets: [] })).load(), { code: 'snapshot_malformed' });
@@ -979,7 +979,7 @@ test('budget fuse: the snapshot\'s fuse is digested and verified after the raw d
     await write(missing.dir, workflow, fuse);
     await assert.rejects(readVerifiedSnapshot(missing.dir), { code: 'snapshot_malformed' }, JSON.stringify(fuse));
   }
-  // A legacy snapshot (no switch, no fuse) verifies by its raw digest and reads as opted out on either engine.
+  // A legacy snapshot verifies by its raw digest and defaults to no budget fuse.
   const { calibrated_budget: _off, ...older } = flow().limits;
   const legacyPayload = { schema_version: 1, template_id: 'mini', workflow: { ...flow(), limits: older }, required_check_ids: [], floor_gaps: [], command_fingerprints: {} } as unknown as WorkflowSnapshotV1;
   await writeWorkflowSnapshot(missing.dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(legacyPayload), payload: legacyPayload })));

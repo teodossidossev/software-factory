@@ -1,10 +1,4 @@
-// The commands that go to sf serve over its socket, in one table (sf coordinator's, sf norms's, sf checks's and sf vision's
-// entries are written in src/coordinator.ts, src/norms.ts, src/rule-checks.ts, src/vision.ts and src/worklog.ts and spread into it): for each, its name, its
-// arguments and flags as the help shows them, its help description, whether it answers while sf
-// update drains or builds, and the call it makes in sf serve. The CLI (src/cli.ts) builds its help
-// lines, its argument check and its socket call from it; sf serve's socket handler
-// (src/ipc-handlers.ts) looks the command up in it, checks the arguments with the same checkArgs,
-// applies the update gate and calls run. The CLI shows the answer with answerLines, at the end.
+// Commands shared by the CLI and the server socket. The server validates arguments again.
 import { parseArgs } from 'node:util';
 import type { ToInstall } from './auto-update.js';
 import type { Digests } from './digest-run.js';
@@ -31,7 +25,7 @@ import { VISION_ANSWERS, VISION_COMMANDS } from './vision.js';
 import { DECISION_ANSWERS, DECISION_COMMANDS } from './decision-commands.js';
 import { type Worklog, WORKLOG_ANSWERS, WORKLOG_COMMANDS } from './worklog.js';
 
-// A wrong command line: exit 2 from the CLI (with the help), bad_request from the socket.
+// The CLI prints help and exits 2. The socket returns bad_request.
 export class UsageError extends FactoryError {
   constructor(message: string) {
     super('bad_request', message);
@@ -39,7 +33,6 @@ export class UsageError extends FactoryError {
   }
 }
 
-// What a command reaches in sf serve.
 export interface Serve {
   execution: Execution;
   queue: RunQueue;
@@ -47,44 +40,35 @@ export interface Serve {
   revisions: Pick<PlanRevisions, 'atWork'>;
   digests: Digests;
   worklog: Worklog;
-  // The start screen's Setup: sf plan approve.
   setup: Setup;
-  // The port the MCP endpoint bound; undefined until it listens.
+  // Undefined until the MCP endpoint listens.
   mcpPort(): number | undefined;
-  // What sf serve has landed and not installed yet (AutoUpdate.waiting); undefined: nothing, or no automatic update.
+  // Undefined when automatic updates are off or nothing is due.
   toInstall?: () => Promise<ToInstall | undefined>;
-  // The local CLI socket handler's authority for sf decision resolve and sf decide (src/ipc-handlers.ts);
-  // absent for every other caller.
+  // Only the local CLI socket supplies authority to resolve decisions.
   decisionAuthority?: DecisionAuthority;
 }
 
 export type Flags = Readonly<Record<string, string | boolean | undefined>>;
 
 export interface Command {
-  // The words after sf ('accept', 'queue add'); on the socket joined by '-' ('queue-add').
   name: string;
-  // The positional arguments as the help writes them: <workspace>, [workspace] and <ticket> are
-  // checked as names, <N> as a whole number, <x> is any word, a|b one of the words, [x] may be left out,
-  // <x...> and [x...] take the rest.
+  // Brackets mark optional arguments, ... takes the rest, and a|b lists choices.
+  // <workspace>, [workspace] and <ticket> check names. <N> requires digits.
   args: readonly string[];
-  // '--as-is' (boolean), '--at N' (a whole number) or '--x <value>' (a string; <workspace> and
-  // <ticket> checked as names, <sha256> as a full lowercase hexadecimal sha256), each optional
-  // unless requiredFlags names it.
+  // Use --flag for booleans and --flag <value> for strings. N requires digits.
+  // <workspace> and <ticket> check names. <sha256> requires 64 lowercase hex digits.
   flags?: readonly string[];
-  // The flags that must be given, by their bare names ('reported'): the help writes them without
-  // brackets, and a command line without one is a UsageError once the argument count fits.
+  // Use bare flag names, such as reported.
   requiredFlags?: readonly string[];
-  // The help's description; none for the requests no CLI command sends (sf info's ping, the tests' hooks).
+  // A description opts the command into table-driven CLI dispatch and help.
   description?: string;
-  // Answers while sf update drains or builds: pause (the update's own tool), mr status
-  // (it starts nothing) and the reads.
+  // Allows the socket request while sf update drains or builds.
   openWhileUpdating?: true;
-  // Answered only with SF_TEST_HOOKS=on.
+  // The socket only exposes this with SF_TEST_HOOKS=on.
   testOnly?: true;
-  // A check of the arguments and flags beyond their words (a decision's fields, a flag that needs
-  // another): the UsageError's message, or undefined.
+  // Return a UsageError message to refuse arguments that passed the checks above.
   refuse?(args: readonly string[], flags: Flags): string | undefined;
-  // The call in sf serve, with the checked arguments.
   run(serve: Serve, args: readonly string[], flags: Flags): Promise<unknown>;
 }
 
@@ -94,12 +78,10 @@ export const COMMANDS = {
     description: 'Start the job for .software-factory/<ticket>.md in a worktree of its own',
     run: (s, [w = '', t = '']) => s.execution.start(w, t),
   },
-  // sf queue: the run queue of sf serve.
   queueList: {
     name: 'queue list', args: [], openWhileUpdating: true,
     description: 'The run queue: the limit of jobs at once, the running count, held or not (by hand, or by a job parked on a usage limit), what the factory has landed and not installed yet and what that waits for, the rule at a limit\'s reset, and the queued tickets in order with what each waits for, and the starts that failed',
-    // landing_updates_off and to_install only while they apply, by the registry as it is now; a registry or a look
-    // of the automatic update that fails (logged) leaves its line out and the queue still shown.
+    // A failed update lookup is logged and leaves the queue view available.
     run: async (s) => {
       const logUnknown = (what: string) => (error: unknown): undefined => {
         console.error(`sf queue list: ${what} is not known: ${error instanceof Error ? error.message : String(error)}`);
@@ -184,16 +166,14 @@ export const COMMANDS = {
     description: 'Settle an escalated or contested finding of the ledger (needs_human): accept the risk, or the Implementer must fix it; the job goes on once nothing is left to settle',
     run: (s, [w = '', t = '', id = '', decision = '', ...note]) => s.execution.settle(w, t, id, decision as Decision, note.join(' ')),
   },
-  // sf decision and sf decide: a workflow job's decision requests and batches (src/decision-commands.ts).
   ...DECISION_COMMANDS,
   approve: {
     name: 'approve', args: ['<workspace>', '<ticket>'], flags: ['--as-is', '--commit <oid>'],
     description: 'Push the branch prepared at Clean; --as-is pushes it even if its tip was edited by hand; --commit approves the exact commit pushed (its full OID), for the job\'s current run: a workflow job pushes only with it',
     run: (s, [w = '', t = ''], flags) => s.execution.approve(w, t, flags['as-is'] === true, typeof flags.commit === 'string' ? { commit: flags.commit } : undefined),
   },
-  // sf plan approve: the user's approval of a planned ticket's saved Task file (src/plan-approval.ts),
-  // under the run queue's lock of the ticket, as the page's. An approval, recorded now or before, asks the
-  // queue for a pass outside that lock (a queued ticket held for it may start) and answers at once.
+  // Release the ticket lock before scheduling a pass so the queue can start this ticket.
+  // Ask for a pass even if the revision was already approved.
   planApprove: {
     name: 'plan approve', args: ['<workspace>', '<ticket>'], flags: ['--sha256 <sha256>', '--proposal <sha256>'],
     description: 'Approve the plan: your approval of the saved Task file (a written Task, no live job) goes into the ticket\'s History with its sha256, once per revision; --sha256 approves only the revision you reviewed (task_changed when the file is another one now); --proposal (with --sha256) also writes the Task check\'s proposed points of that revision, with that proposal id, into the Task file and approves the revision written',
@@ -204,14 +184,12 @@ export const COMMANDS = {
       return receipt;
     },
   },
-  // sf plan refresh: the Refresh of a Jira plan (src/setup-ticket.ts) over the version saved when it
-  // starts (its sha256 read before the issue), as the page's: {changed, sha256, jira_points}.
+  // Refresh uses the Task revision read before fetching Jira to catch edits during the fetch.
   planRefresh: {
     name: 'plan refresh', args: ['<workspace>', '<ticket>'],
     description: 'Refresh a Jira plan: read its saved Jira issue again and save what changed (a new revision, which needs a new plan check and approval); local notes, other front matter and images stay',
     run: (s, [w = '', t = '']) => s.setup.refreshPlan(w, t),
   },
-  // sf mr create|merge|status, and the reads list and comments.
   mrCreate: {
     name: 'mr create', args: ['<workspace>', '<ticket>'], flags: ['--commit <oid>'],
     description: 'Open the merge request of a pushed job on GitHub or GitLab (or reuse the open one); from ready_for_human_review: approve, then open it (--commit: the exact commit the push sends, its full OID, for the job\'s current run; a workflow job pushes only with it)',
@@ -237,7 +215,6 @@ export const COMMANDS = {
     description: 'The review threads of merge request N of the workspace\'s origin, oldest first; nothing is written to the host',
     run: async (s, [w = '', n = '']) => ({ threads: await s.execution.mergeRequestThreads(w, Number(n)) }),
   },
-  // sf pause, resume and restart.
   pause: {
     name: 'pause', args: ['<workspace>', '<ticket>'], openWhileUpdating: true,
     description: 'Pause a working job, one awaiting review or one preparing its MR: the turn, review, gate or check stops at once; worktree, branch, session and history stay',
@@ -253,7 +230,6 @@ export const COMMANDS = {
     description: 'Start the ticket again from its current Task file on a fresh worktree and branch (paused, waiting_limit, aborted, failed or needs_human); the old job is archived, its branch deleted only without commits and never pushed; --keep-files copies the old worktree\'s changed and new files in first',
     run: (s, [w = '', t = ''], flags) => s.execution.restart(w, t, flags['keep-files'] === true),
   },
-  // sf handover, takeback and handed-done.
   handover: {
     name: 'handover', args: ['<workspace>', '<ticket>'],
     description: 'Hand over to my checkout: the job\'s branch in the workspace\'s checkout at its base, the job\'s changes as Local Changes, the commit message prefilled (ready_for_human_review; automatic with hand-over on: the workspace\'s handoff, else SF_HANDOFF=checkout)',
@@ -279,43 +255,33 @@ export const COMMANDS = {
     description: 'End the session, remove the worktree and archive the job; the branch is untouched',
     run: (s, [w = '', t = '']) => s.execution.reset(w, t),
   },
-  // sf bug link: a reported bug linked to the first landing of a Task (src/bug-links.ts).
   bugLink: {
     name: 'bug link', args: ['<workspace>', '<ticket-or-mr>', '<bug-id>'], flags: ['--reported <time>'], requiredFlags: ['reported'],
     description: 'Link a reported bug to a Task\'s first landing',
     run: (s, [w = '', origin = '', bug = ''], { reported }) => s.execution.linkBug(w, origin, bug, typeof reported === 'string' ? reported : ''),
   },
-  // sf screenshots confirm: the user's confirmation of the job's current paired screenshots (src/execution/visual-confirm.ts).
   screenshotsConfirm: {
     name: 'screenshots confirm', args: ['<workspace>', '<ticket>', '<sha256>'],
     description: 'Confirm the differences of the job\'s current paired screenshots, named by the SHA-256 of their result (the refusal names the current one); automatic landing waits for it',
     run: (s, [w = '', t = '', sha256 = '']) => s.execution.confirmScreenshots(w, t, sha256, 'cli'),
   },
-  // sf skills: the installed skills with the steps that use each and the coordinator's state of each
-  // (src/skill-uses.ts). It only shows them: the lists are changed in the workflow files.
   skills: {
     name: 'skills', args: [], openWhileUpdating: true,
     description: 'The installed skills (~/.agents/skills): source, updated, on or - for the coordinator, and description; then the steps of each workspace that use each, and the listed skills that are not installed',
     run: async () => skillsView(),
   },
-  // sf coordinator: the dashboard's Coordinator card (src/coordinator.ts); each write tells the pages.
   ...COORDINATOR_COMMANDS,
-  // sf norms: the norms in force, norms.json read at each call (src/norms.ts); sf checks: the
-  // workspaces' rule checks, checks.json read at each call (src/rule-checks.ts); sf vision (src/vision.ts).
   ...NORMS_COMMANDS, ...CHECKS_COMMANDS, ...VISION_COMMANDS,
-  ...FINDINGS_COMMANDS, // sf findings: a workspace's findings checklist (src/findings-checklist.ts).
-  ...WORKLOG_COMMANDS, // sf worklog: the daily worklog (src/worklog.ts).
+  ...FINDINGS_COMMANDS,
+  ...WORKLOG_COMMANDS,
 
-  // The requests of sf's own steps, no command of their own.
-  // sf info: whether sf serve answers; sf service install: which process does.
   ping: { name: 'ping', args: [], openWhileUpdating: true, run: async () => ({ pid: process.pid }) },
-  // sf update's drain and sf service install: the Task checks, the hand-over operations and the plan revision running here now.
   serveBusy: {
     name: 'serve-busy', args: [], openWhileUpdating: true,
     run: async (s): Promise<ServeBusy> => ({ checks: s.checks.running(), handovers: s.execution.handoversRunning(), revisions: s.revisions.atWork }),
   },
-  // sf update --auto after a failure (src/auto-update.ts): a free queue held with the reason; a held one stays as it is, in the same
-  // step. Answers with the reason in force. A name of the queue group, so the pages hear of it as of every queue command.
+  // The check and hold are atomic so an update failure preserves an existing hold.
+  // Keep the queue prefix so the socket handler tells the dashboard about the change.
   queueHoldFree: {
     name: 'queue hold-free', args: ['<reason>'],
     run: (s, [reason = '']) => s.queue.changeHold((hold) => {
@@ -325,7 +291,6 @@ export const COMMANDS = {
       return { held: true, hold_reason: hold.hold_reason };
     }),
   },
-  // sf digest --now and sf digest.
   digestRun: {
     name: 'digest-run', args: [],
     run: async (s) => {
@@ -340,7 +305,6 @@ export const COMMANDS = {
       return latest === undefined ? { digest: null } : { digest: latest.id, period: latest.period, counts: latest.counts, error: latest.error };
     },
   },
-  // sf mcp-url with SF_PORT=0: the port the MCP endpoint bound.
   mcpPort: {
     name: 'mcp-port', args: [], openWhileUpdating: true,
     run: async (s) => {
@@ -351,8 +315,6 @@ export const COMMANDS = {
       return { port };
     },
   },
-  // Tests only: check, and a reviewer's verdict without a review session, so the end-to-end tests
-  // drive the cycle step by step.
   check: {
     name: 'check', args: ['<workspace>', '<ticket>', '[offset]', '[max_bytes]'], openWhileUpdating: true, testOnly: true,
     run: (s, [w = '', t = '', ...page]) => {
@@ -370,34 +332,26 @@ export const COMMANDS = {
   },
 } satisfies Record<string, Command>;
 
-// The table in order: the help lists the commands in it.
+// Table order sets help order.
 export const COMMAND_LIST: readonly Command[] = Object.values(COMMANDS);
 
-// The command's name on the socket.
 export const socketName = (command: Command): string => command.name.replaceAll(' ', '-');
 
-// The commands of the CLI: those with a description.
 const CLI_COMMANDS = COMMAND_LIST.filter((command) => command.description !== undefined);
 
-// The bare name of a flag's spec: 'reported' of '--reported <time>'.
 const flagName = (spec: string): string => (spec.split(' ')[0] ?? '').slice(2);
 
-// The arguments and flags as the help writes them: '<workspace> <ticket> [--as-is]', a required
-// flag without brackets.
 function argumentText(command: Command): string {
   return [...command.args, ...(command.flags ?? []).map((flag) => (command.requiredFlags?.includes(flagName(flag)) === true ? flag : `[${flag}]`))].join(' ');
 }
 
-// The command's help line: 'sf accept <workspace> <ticket>', its description from column 56.
 export function usageLine(command: Command): string {
   const text = argumentText(command);
   return `${`  sf ${command.name}${text === '' ? '' : ` ${text}`}`.padEnd(54)}  ${command.description ?? ''}`;
 }
 
-// The help lines of the CLI's commands, in the table's order.
 export const usageLines = (): string[] => CLI_COMMANDS.map(usageLine);
 
-// The one message of a wrong argument count (or a word not among a|b): 'accept needs <workspace> <ticket>.'
 export function usageMessage(command: Command): string {
   const text = argumentText(command);
   return text === '' ? `${command.name} takes no arguments.` : `${command.name} needs ${text}.`;
@@ -406,7 +360,6 @@ export function usageMessage(command: Command): string {
 const rest = (token: string): boolean => token.endsWith('...>') || token.endsWith('...]');
 const optional = (token: string): boolean => token.startsWith('[');
 
-// Whether the count fits and every a|b word is one of its words.
 function fits(tokens: readonly string[], args: readonly string[]): boolean {
   const required = tokens.filter((token) => !optional(token)).length;
   const most = tokens.some(rest) ? Infinity : tokens.length;
@@ -431,7 +384,6 @@ function checkTicket(ticket: string): string {
   return ticket;
 }
 
-// The <workspace> <ticket> of a command that stays in the CLI.
 export function checkJob(args: readonly string[], command: string): [string, string] {
   const [workspace, ticket] = args;
   if (workspace === undefined || ticket === undefined) {
@@ -440,17 +392,12 @@ export function checkJob(args: readonly string[], command: string): [string, str
   return [checkName(workspace), checkTicket(ticket)];
 }
 
-// A 1-based position or a limit as typed: digits only.
 function wholeNumber(value: string, what: string): void {
   if (!/^\d+$/.test(value)) {
     throw new UsageError(`${what} must be a whole number.`);
   }
 }
 
-// The one argument check of the CLI and of sf serve's socket handler: the flags parsed, the count
-// (and the a|b words), the required flags' presence, the flags' values, then each argument from
-// left to right. A wrong count, a missing required flag or a wrong flag is a UsageError; a wrong
-// name is invalid_name or invalid_ticket.
 export function checkArgs(command: Command, argv: readonly string[]): { args: string[]; flags: Flags } {
   let args = [...argv];
   let flags: Flags = {};
@@ -463,7 +410,6 @@ export function checkArgs(command: Command, argv: readonly string[]): { args: st
     try {
       ({ positionals: args, values: flags } = parseArgs({ args, allowPositionals: true, strict: true, options }));
     } catch (error) {
-      // parseArgs reports an unknown or malformed flag with an ERR_PARSE_ARGS_* code.
       throw (error as NodeJS.ErrnoException).code?.startsWith('ERR_PARSE_ARGS') === true ? new UsageError((error as Error).message) : error;
     }
   }
@@ -510,15 +456,14 @@ export function checkArgs(command: Command, argv: readonly string[]): { args: st
   return { args, flags };
 }
 
-// The CLI's command of argv, with the arguments after its name; undefined when argv names none.
-// A group (queue, mr) without one of its words is a UsageError.
+// Unknown top-level names return undefined. Incomplete or unknown subcommands can throw UsageError.
 export function cliCommand(argv: readonly string[]): { command: Command; args: string[] } | undefined {
   const [first, second] = argv;
   const group = CLI_COMMANDS.filter((command) => command.name.split(' ')[0] === first);
   if (group.length === 0) {
     return undefined;
   }
-  // A word of its own wins over the group's command (sf vision put over sf vision).
+  // Match a named subcommand before falling back to the bare command.
   const single = group.find((command) => command.name === first && !group.some((sub) => sub.name === `${first} ${second}`));
   if (single !== undefined) {
     return { command: single, args: argv.slice(1) };
@@ -532,29 +477,23 @@ export function cliCommand(argv: readonly string[]): { command: Command; args: s
   return { command: sub, args: argv.slice(2) };
 }
 
-// sf serve's command of a socket request; undefined for an unknown one.
 export function socketCommand(name: string): Command | undefined {
   return COMMAND_LIST.find((command) => socketName(command) === name);
 }
 
-// ------------------------------------------------------------------ the CLI's output
-
 export type Result = Record<string, unknown>;
 export interface Answer {
   lines: string[];
-  // sf exits 1, or exitCode when given (wait-request's timeout: 3).
+  // A failed answer exits 1 by default.
   failed: boolean;
   exitCode?: number;
 }
 
-// The answer as key: value lines, objects as JSON.
 function resultLines(result: Result): string[] {
   const show = (value: unknown): string => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value));
   return Object.entries(result).map(([key, value]) => `${key}: ${show(value)}`);
 }
 
-// sf queue list: the limit, the running count, held or not, the landing updates when they are off, else what is
-// not installed yet, the entries in order with what each waits for, the next one to start and the starts that failed.
 function queueLines(view: QueueView & { landing_updates_off?: true; to_install?: ToInstall }): string[] {
   const due = view.to_install;
   const ref = (row: { workspace: string; ticket: string }): string => `${row.workspace}/${row.ticket}`;
@@ -564,18 +503,15 @@ function queueLines(view: QueueView & { landing_updates_off?: true; to_install?:
     `held: ${view.held ? `yes${view.hold_reason !== null ? ` (${view.hold_reason})` : ''}` : 'no'}`,
     ...(view.landing_updates_off === true ? ['Landing updates are off.'] : []),
     ...(due !== undefined ? [`Not installed yet: ${due.tickets.join(', ')}, landed since ${localTime(due.since)?.slice(0, 16) ?? due.since}; ${due.waits_for ?? 'the update starts now'}.`] : []),
-    // The limit hold: parked jobs hold the queue, whatever the hold by hand.
+    // A parked job holds the queue even after a manual release.
     ...(view.limit_hold !== null ? [`usage limit: ${view.limit_hold.parked} parked job${view.limit_hold.parked === 1 ? ' holds' : 's hold'} the queue${view.limit_hold.resets_at !== null ? `, resets at ${localTime(view.limit_hold.resets_at)}` : ''}`] : []),
     `on limit reset: ${view.on_limit}`,
-    // The resource gate's words when it has any (the busy machine, an unreadable metric).
     `next: ${view.next_text ?? (view.next !== null ? ref(view.next) : 'nothing ready')}`,
   ];
   lines.push(view.entries.length === 0 ? 'queue: empty' : 'queue:');
   for (const entry of view.entries) {
     const waits = entry.waits_for.map((dep) => `${ref(dep)} (${dep.state})`).join(', ');
-    // Forced (Start anyway) and why the plan still holds it (its approval), each when there is one.
     const plan = [...(entry.force ? ['forced (Start anyway)'] : []), ...(entry.plan_reason !== null ? [entry.plan_reason] : [])].map((part) => `  ${part}`).join('');
-    // The next try of a start that could not fetch, HH:MM of the local time.
     const retry = entry.retry !== null ? `  start failed (${entry.retry.code}); next try ${localTime(entry.retry.at)?.slice(11, 16) ?? entry.retry.at}` : '';
     lines.push(`  ${entry.position}. ${ref(entry)}${waits !== '' ? `  waits for ${waits}` : ''}${retry}${plan}`);
   }
@@ -590,7 +526,6 @@ function queueLines(view: QueueView & { landing_updates_off?: true; to_install?:
 
 const NO_MR_LINK = 'No merge request link: the origin URL could not be parsed. Open the merge request for the branch above.';
 
-// sf approve: exit 1 unless pushed.
 function approved(result: Result): Answer {
   const failed = result.state === 'needs_human' || (result.state === 'handed_over' && result.error !== undefined);
   const noLink = result.state === 'pushed' && result.link === undefined;
@@ -600,8 +535,8 @@ function approved(result: Result): Answer {
   };
 }
 
-// sf retry: MR preparation again, shown as sf review shows its outcome; on mr_push_failed
-// the push again, shown and ended as sf approve (exit 1 unless pushed).
+// A Retry reply with an iteration reports the job state and exits 0 even if the job stops.
+// A push retry succeeds only if the branch was pushed.
 function retried(result: Result): Answer {
   const lines = resultLines(result);
   if ('iteration' in result) {
@@ -613,7 +548,6 @@ function retried(result: Result): Answer {
   return { lines: [...lines, ...(result.link === undefined ? [NO_MR_LINK] : [])], failed: false };
 }
 
-// sf mr create|merge|status: exit 1 when the push or the merge request failed.
 function mergeRequestShown(command: Command, result: Result): Answer {
   const mr = result.mr as { number: number; url: string; state: string; reused?: boolean; merge_commit?: string | null } | undefined;
   const error = result.error as { code: string; message: string } | undefined;
@@ -632,14 +566,14 @@ function mergeRequestShown(command: Command, result: Result): Answer {
     }
   } else if (command === COMMANDS.mrMerge && mr !== undefined) {
     lines.push(`merge request: #${mr.number} merged`, ...(typeof mr.merge_commit === 'string' ? [`merge commit: ${mr.merge_commit}`] : []), `url: ${mr.url}`);
-    // The pushed branch, which for a job with continues differs from the branch line.
+    // A job that continues another branch pushes that branch, so show its deletion separately.
     const remote = result.remote_branch as { name: string; outcome: 'deleted' | 'gone' | 'kept'; reason?: string } | undefined;
     if (remote !== undefined) {
       const said = { deleted: 'deleted', gone: 'already gone', kept: `kept: ${remote.reason}` };
       lines.push(`remote branch: ${remote.name} ${said[remote.outcome]}`);
     }
   } else if (command === COMMANDS.mrStatus) {
-    // A job without a record, looked up by its branch: how many open ones, or none.
+    // The branch lookup runs when the job has no saved MR. A count of zero is a lookup result.
     const found = result.found as { count: number } | undefined;
     if (found !== undefined) {
       lines.push(found.count === 0 ? `No open merge request for branch ${String(result.branch)}.`
@@ -658,17 +592,13 @@ function mergeRequestShown(command: Command, result: Result): Answer {
   return { lines, failed: error !== undefined };
 }
 
-// sf mr list: one line per open merge request.
 function openRequestLines(result: Result): string[] {
   const requests = result.merge_requests as OpenRequest[];
   return requests.length === 0 ? ['No open merge requests.'] : requests.map((mr) => `!${mr.number}  ${mr.source} → ${mr.target}  ${mr.author}  ${mr.title}`);
 }
 
-// A thread's place: path:line, the path alone, or general for a comment on no file.
 const threadPlace = (thread: ReviewThread): string => (thread.path === null ? 'general' : thread.line === null ? thread.path : `${thread.path}:${thread.line}`);
 
-// sf mr comments: each thread's place (path:line or general) and whether it is resolved, then
-// each comment's author and time, and its body indented.
 function threadLines(result: Result): string[] {
   const threads = result.threads as ReviewThread[];
   if (threads.length === 0) {
@@ -681,7 +611,6 @@ function threadLines(result: Result): string[] {
   ]);
 }
 
-// The answers the CLI shows in a way of their own; any other is its key: value lines.
 const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.queueList, (result) => ({ lines: queueLines(result as unknown as QueueView), failed: false })],
   [COMMANDS.approve, approved],
@@ -718,7 +647,6 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   })],
 ]);
 
-// How the CLI shows the answer of sf serve to the command: its lines, and whether sf exits 1.
 export function answerLines(command: Command, result: Result, flags: Flags): Answer {
   return ANSWERS.get(command)?.(result, flags) ?? { lines: resultLines(result), failed: false };
 }

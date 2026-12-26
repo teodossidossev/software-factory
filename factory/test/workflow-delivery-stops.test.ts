@@ -1,6 +1,5 @@
-// A commit or a hand-over of a run on the workflow engine that did not succeed, end to end with the real
-// sf serve, CLI and runner on a workflow claim: its attempt ends, the job stops as on classic, and Retry or
-// a message goes on from there on the frozen workflow. A commit that failed, a change to ready that failed,
+// A failed commit or hand-over through sf serve, CLI and runner: Retry or a message resumes the frozen
+// workflow. Cases include a failed commit, a failed change to ready,
 // a runner killed around them; a change that no reviewer has seen, found by the commit, with the runner
 // killed at each step of its way back to the review; a rebase conflict without the stock Say routes, and a
 // runner killed in it, with Retry and with a message after it; the messages of a cut's stops; and a delivery
@@ -55,10 +54,6 @@ async function run(name: string, options: Options, work: (w: World) => Promise<v
   await mkdir(skill);
   await writeFile(join(skill, 'SKILL.md'), '---\nname: last-review\ndescription: Reads a change.\n---\nRead every changed line.\n');
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: `echo run >> '${join(env.home, 'test-runs')}'`, ...(options.lastReview === true ? { last_review_skill: skill } : {}) } } }, env.config);
-  const engines = join(env.state, 'workspace-engines');
-  await mkdir(engines, { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   if (options.overlay !== undefined) {
     await mkdir(join(env.config, 'workflows'), { recursive: true });
     await writeFile(join(env.config, 'workflows', 'app.yaml'), options.overlay);
@@ -88,8 +83,7 @@ const ran = async (w: World): Promise<{ tests: number; reviews: number; texts: n
   texts: (await fakeLog(w.env)).filter((turn) => turn.prompt.includes(`${T}.mr.md`)).length,
 });
 
-// The job at the stop given, or delivered (ready, or handed over), its runner ended: its run is never pinned, and
-// a ready job's branch is at the prepared commit.
+// The runner has ended. A ready job's branch is at the prepared commit.
 async function settled(w: World, stop?: string): Promise<{ job: Job; checkpoint: WorkflowCheckpointV1 }> {
   await until(stop ?? 'the job delivered', async () => {
     const { state, error } = await jobOf(w);

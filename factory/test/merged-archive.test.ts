@@ -950,7 +950,7 @@ test('merged pass, hand merges: a job revised, or whose tracked merge request wa
   assert.equal(existsSync(ready.worktree!), true);
 });
 
-test('merged pass, parts: a handed-over part on the workflow engine that was moved, revised, pinned or replaced since the pass listed the jobs stays in the user\'s checkout, refused under the lock; the part as listed is taken back', TIMEOUT, async (t) => {
+test('merged pass, parts: a handed-over part that was moved, revised, marked as old or replaced since the pass listed the jobs stays in the user\'s checkout, refused under the lock; the part as listed is taken back', TIMEOUT, async (t) => {
   const w = await world('merged-part-stale');
   const one = pushedBranch(w, 'T-1-one', 'one.txt');
   mergeOnHost(w, 'T-1-one');

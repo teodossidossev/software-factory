@@ -1,26 +1,6 @@
-// The findings of human reviews on a landed merge request: the record the Archive stages in the job
-// directory (mr-findings.json, src/execution/archive.ts archiveWithFindings) and its drain after
-// each scheduled pass of merged jobs (MrFindings.drain, from MergedPass.run).
-//
-// A record is text-free: the run's created_at, the merge request's canonical key
-// (src/landings.ts), the landing's observed time, the cutoff (the host's merge time when known,
-// else the observed time), the attempts made and the last one's time, the status (pending,
-// complete or gap) and, once complete, the qualifying roots' ids and times. A gap is final: the
-// landing named no merge request, or two names of it disagree, or the origin is of another
-// project, or the reads failed three times.
-//
-// The drain reads the archived job directories by their actual names, never inside a job lock and
-// one drain at a time (a drain asked while one runs is that one). A record that is pending with
-// three attempts made (a drain stopped during its third read) becomes a gap first. Then at most
-// DRAIN_BATCH records that are pending with fewer attempts, the oldest cutoff first, ties by
-// workspace and directory name, one after the other: a workspace that is not registered, or whose
-// merge requests are off (chooseForge: no token, a host not supported), uses an attempt with no
-// request; an origin of another kind, host or project than the key's makes the record a gap
-// without an attempt or a request. Otherwise the attempt is written first, then one 60-second
-// signal bounds the reads, which name the origin's project path decoded (originProject): the merge request's status (merged, of the same key, with its author's
-// account id) and its root comments (Forge.threads with snapshot). The roots that count are
-// those strictly before the cutoff whose author is not the merge request's (by account id) and
-// that are no bot's. A failure leaves the record pending for the next pass; the third makes it a gap.
+// Record human review roots on landed merge requests without keeping comment text.
+// Archive stages the record before moving the job. The drain works on archived jobs
+// outside the job lock.
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { readOwnFile } from './decision-settings.js';
@@ -34,7 +14,6 @@ import type { Workspace } from './registry.js';
 export const FINDINGS_FILE = 'mr-findings.json';
 export const FINDINGS_MAX_ATTEMPTS = 3;
 export const DRAIN_BATCH = 10;
-// The one signal of an attempt's reads.
 export const FINDINGS_READ_MS = 60_000;
 
 export type FindingsStatus = 'pending' | 'complete' | 'gap';
@@ -46,17 +25,16 @@ export interface FindingsRoot {
 
 export interface FindingsRecord {
   version: 1;
-  // The run's created_at (job.json).
   created_at: string;
-  // The merge request's canonical key; null when the landing named none usable (a gap).
+  // Null if the landing has no usable MR key.
   mr_key: string | null;
-  // The landing mark's time, and the cutoff the roots must come strictly before.
   observed_at: string;
+  // Host merge time, or observed_at if unknown.
   cutoff: string;
   attempts: number;
   attempted_at: string | null;
   status: FindingsStatus;
-  // Complete: the qualifying roots, oldest first; otherwise empty.
+  // Only complete records have roots, oldest first. A complete record can have none.
   roots: FindingsRoot[];
 }
 
@@ -64,14 +42,12 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 const isTime = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const KEY = /^(github|gitlab):([^/\s]+)\/(.+)#([1-9]\d*)$/;
 
-// A key's parts (src/landings.ts keyOf): undefined when it is no key.
 export function keyParts(key: string): Pick<MrIdentity, 'kind' | 'host' | 'project' | 'number'> | undefined {
   const match = KEY.exec(key);
   const number = match === null ? NaN : Number(match[4]);
   return match === null || !Number.isSafeInteger(number) ? undefined : { kind: match[1] as ForgeKind, host: match[2]!, project: match[3]!, number };
 }
 
-// A record as stored, or undefined when it is not one (any field missing or malformed).
 export function findingsRecord(value: unknown): FindingsRecord | undefined {
   if (!isObject(value) || value.version !== 1 || !isTime(value.created_at) || !isTime(value.observed_at) || !isTime(value.cutoff)) {
     return undefined;
@@ -94,16 +70,13 @@ export function findingsRecord(value: unknown): FindingsRecord | undefined {
   return { version: 1, created_at: value.created_at, mr_key: key as string | null, observed_at: value.observed_at, cutoff: value.cutoff, attempts: attempts as number, attempted_at: attemptedAt as string | null, status, roots: kept };
 }
 
-// Whether a record is the one of a run's landing: the run's created_at, the landing's time and the
-// canonical key of the merge request the landing names (landingIdentity; null when it names none
-// usable), each the same.
+// Compare times by instant so equivalent offsets match.
 export function recordOfLanding(record: FindingsRecord, createdAt: string, landing: Pick<Landing, 'ts' | 'mr'>): boolean {
   return Date.parse(record.created_at) === Date.parse(createdAt) && Date.parse(record.observed_at) === Date.parse(landing.ts)
     && record.mr_key === (landingIdentity(landing.mr)?.key ?? null);
 }
 
-// The record of a job directory: undefined without one, 'invalid' when it cannot be read (a
-// symbolic link, not a regular file) or is no record.
+// Return undefined for a missing file and 'invalid' for an unreadable or malformed one.
 export async function readFindings(dir: string): Promise<FindingsRecord | 'invalid' | undefined> {
   let text: string | undefined;
   try {
@@ -121,7 +94,6 @@ export async function readFindings(dir: string): Promise<FindingsRecord | 'inval
   }
 }
 
-// Written atomically, keys in a fixed order.
 export async function writeFindings(dir: string, record: FindingsRecord): Promise<void> {
   const ordered: FindingsRecord = {
     version: 1, created_at: record.created_at, mr_key: record.mr_key, observed_at: record.observed_at, cutoff: record.cutoff,
@@ -130,7 +102,6 @@ export async function writeFindings(dir: string, record: FindingsRecord): Promis
   await writeFileAtomic(join(dir, FINDINGS_FILE), Buffer.from(`${JSON.stringify(ordered, null, 2)}\n`));
 }
 
-// What the drain reaches: the job store, the registry and the hosts' settings, read at each drain.
 export interface FindingsPorts {
   jobs: JobStore;
   resolve(name: string): Promise<Workspace>;
@@ -156,7 +127,7 @@ export class MrFindings {
     this.#now = now;
   }
 
-  // One drain (see the top of the file); while one runs, that one. Never rejects: a failure is logged.
+  // Concurrent calls share one drain. Failures are logged and the promise resolves.
   drain(): Promise<void> {
     if (this.#running === undefined) {
       this.#running = this.#drain().catch((error: unknown) => {
@@ -180,6 +151,7 @@ export class MrFindings {
       if (record === undefined || record === 'invalid' || record.status !== 'pending') {
         continue;
       }
+      // A crash during the final read can leave an exhausted record pending.
       if (record.attempts >= FINDINGS_MAX_ATTEMPTS) {
         await this.#write(dir, path, { ...record, status: 'gap' });
         continue;
@@ -203,7 +175,6 @@ export class MrFindings {
     }
   }
 
-  // One attempt of a due record (see the top of the file).
   async #attempt(ports: FindingsPorts, entry: Due): Promise<void> {
     const parts = keyParts(entry.record.mr_key!)!;
     const workspace = await ports.resolve(entry.workspace).catch(() => undefined);
@@ -211,18 +182,17 @@ export class MrFindings {
     const choice = workspace === undefined ? undefined : chooseForge(origin, ports.forge);
     const attempted: FindingsRecord = { ...entry.record, attempts: entry.record.attempts + 1, attempted_at: this.#now().toISOString() };
     const exhausted = attempted.attempts >= FINDINGS_MAX_ATTEMPTS;
-    // An origin that cannot be read is one chooseForge refuses already.
     if (choice === undefined || !choice.ok || origin === undefined) {
       await this.#write(entry, entry.dir, exhausted ? { ...attempted, status: 'gap' } : attempted);
       return;
     }
-    // The project path the requests name: the origin's, decoded as ofProject compared it (a URL
-    // origin's path keeps its escapes, which the requests would encode again).
+    // Decode the origin path before the forge encodes it for API requests.
     const project = originProject(choice, origin);
     if (project === undefined || !ofProject(parts, choice, origin)) {
       await this.#write(entry, entry.dir, { ...entry.record, status: 'gap' });
       return;
     }
+    // Persist the attempt before calling the host so a crash cannot reset the retry count.
     if (!(await this.#write(entry, entry.dir, attempted))) {
       return;
     }
@@ -239,7 +209,7 @@ export class MrFindings {
     await this.#write(entry, entry.dir, { ...attempted, status: 'complete', roots });
   }
 
-  // The reads of one attempt under one signal: the status, then the roots that qualify.
+  // Share one timeout across the status and comment requests.
   async #read(forge: Forge, record: FindingsRecord, number: number): Promise<FindingsRoot[]> {
     const signal = AbortSignal.timeout(FINDINGS_READ_MS);
     const status = await forge.status(number, { signal });

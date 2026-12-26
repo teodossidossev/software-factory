@@ -1,11 +1,4 @@
-// The dashboard's posts: the User's actions as POST endpoints, each validated and dispatched as
-// the one call it stands for: the job and queue actions of POST_ROUTES (src/dashboard-routes.ts,
-// routePost), the setup actions (setupPost), the Task check's start (checkPost), the planned
-// ticket page's Save (taskPost), a ticket's images (attachmentAddPost, attachmentRemovePost), a
-// ticket's planner session (plannerPost), a request for the coordinator's status, New
-// ticket's issue read and the daily worklog's actions (through setupPost); handlePost runs the
-// transport checks, the call, and tells the open pages through the change feed. Nothing here changes a job by itself; a job action and the Start of a ticket, once
-// carried out, leave the user's request in the job's log (src/acted.ts).
+// The dashboard's POST handlers. recordActed logs successful user commands it recognizes.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as z from 'zod/v4';
 import { recordActed } from './acted.js';
@@ -31,17 +24,13 @@ import { DISMISS_REASONS } from './worklog-store.js';
 import { ENGINE_STATUS } from './workspace-engine.js';
 import { PLANNING_SOURCES } from './workflow-schema.js';
 
-// The raw body of an action request, in bytes: a transport bound, not a lifecycle rule.
 export const MAX_ACTION_BODY_BYTES = 128 * 1024;
-export const MAX_WORKLOG_ROWS_BODY_BYTES = 256 * 1024; // A worklog day's row list: a few dozen rows, far below it.
-// The raw body of the planned ticket page's Save: a whole Task file as a JSON string, whose
-// escapes can take up to twice its bytes; the content's own size is checked by the Task file writer.
-// A file of mostly non-ASCII or control characters can need more and is written with write_task.
+export const MAX_WORKLOG_ROWS_BODY_BYTES = 256 * 1024;
+// Allow for JSON escapes around a full Task. If the encoded body is too large, use write_task.
+// The Task writer checks the decoded size separately.
 export const MAX_TASK_BODY_BYTES = 2 * MAX_TASK_BYTES + 1024;
 
-// The request body of each setup, Task check, task, attachment, planner and pin POST, strict: unknown keys, null,
-// arrays and wrong types are refused; shape is what the refusal names. The job and queue actions
-// have theirs in POST_ROUTES (src/dashboard-routes.ts).
+// The shape strings are used in invalid_body responses.
 const BODIES = {
   'workspace-add': {
     shape: `{"name": string, "path": string, "handoff"?: "checkout" | "off", "color"?: ${WORKSPACE_COLORS.map((color) => `"${color}"`).join(' | ')}, "description"?: string, "app"?: string, "digest"?: {"track": boolean, "my_work": boolean}}`,
@@ -50,10 +39,9 @@ const BODIES = {
       description: z.string().optional(), app: z.string().optional(), digest: z.strictObject({ track: z.boolean(), my_work: z.boolean() }).optional(),
     }),
   },
-  // Edit of a workspace: the fields that change, each one left out keeping its stored value (the
-  // Edit form sends the ones changed, the Morning digest app and digest); "" removes description,
-  // app and label, "default" the handoff, "auto" the color; auto_land true sets it (this machine
-  // only: auto_land_local_only), false removes it.
+  // Omitted fields keep their values. "" clears description, app and label.
+  // "auto" clears color and false removes auto_land.
+  // With auto_land on, handoff is forced to "off". Otherwise "default" clears it.
   'workspace-edit': {
     shape: `{"path"?: string, "description"?: string, "app"?: string, "handoff"?: "default" | "checkout" | "off", "color"?: "auto" | ${WORKSPACE_COLORS.map((color) => `"${color}"`).join(' | ')}, "label"?: string, "digest"?: {"track": boolean, "my_work": boolean}, "auto_land"?: boolean} with at least one key`,
     schema: z.strictObject({
@@ -64,36 +52,30 @@ const BODIES = {
       auto_land: z.boolean().optional(),
     }).refine((body) => Object.keys(body).length > 0),
   },
-  // The Morning digest section of the Setup and the Digest page's schedule: the keys given change.
+  // Omitted keys keep their stored values.
   'digest-settings': {
     shape: '{"times"?: ["HH:MM", ...], "weekdays_only"?: boolean, "language"?: string} with at least one key',
     schema: z.strictObject({ times: z.array(z.string()).optional(), weekdays_only: z.boolean().optional(), language: z.string().optional() })
       .refine((body) => Object.keys(body).length > 0),
   },
-  // Generate now on the Digest page.
   'digest-run': { shape: '{}', schema: z.strictObject({}) },
   'workspace-remove': { shape: '{}', schema: z.strictObject({}) },
   'ticket-archive': { shape: '{}', schema: z.strictObject({}) },
   'ticket-restore': { shape: '{}', schema: z.strictObject({}) },
   'ticket-delete': { shape: '{}', schema: z.strictObject({}) },
   'ticket-start': { shape: '{}', schema: z.strictObject({}) },
-  // Approve plan of the planned ticket page: the full lowercase sha256 of the saved revision shown;
-  // with Approve plan and N points, the id of the points proposal its button shows.
+  // Use the hash of the saved revision shown and the proposal ID for an approval with points.
   'ticket-plan-approve': {
     shape: '{"sha256": <64 lowercase hexadecimal digits>, "proposal_id"?: <64 lowercase hexadecimal digits>}',
     schema: z.strictObject({ sha256: z.string().regex(SHA256), proposal_id: z.string().regex(SHA256).optional() }),
   },
   'ticket-check': { shape: '{}', schema: z.strictObject({}) },
-  // Save of the planned ticket page: the whole Task file and the sha256 of the version read.
+  // Send the hash of the saved Task first loaded for editing to detect concurrent changes.
   'ticket-task': { shape: '{"content": string, "sha256": string}', schema: z.strictObject({ content: z.string(), sha256: z.string() }) },
-  // A ticket's images: the upload's body is the image's raw bytes (Content-Type:
-  // application/octet-stream), not JSON; removing one takes {}.
   'ticket-attachment-add': { shape: 'the image\'s bytes', schema: z.instanceof(Buffer) },
   'ticket-attachment-remove': { shape: '{}', schema: z.strictObject({}) },
-  // New ticket: owner, who plans it, chatgpt when left out; jira_points, the Jira estimate that Fill
-  // from the issue read, with a positive finite raw; planning_source, the source the form shows
-  // (src/setup-ticket.ts createTicket; a Jira plan reads the issue afresh and uses neither title,
-  // request nor jira_points).
+  // The owner defaults to chatgpt. Jira planning fetches the issue again and ignores
+  // the submitted title, request and estimate.
   'ticket-new': {
     shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira"}',
     schema: z.strictObject({
@@ -101,25 +83,18 @@ const BODIES = {
       jira_points: z.strictObject({ issue: z.string(), raw: z.number().positive().finite() }).optional(), planning_source: z.enum(PLANNING_SOURCES).optional(),
     }),
   },
-  // The ticket page's switch of who plans the ticket.
   'ticket-owner': { shape: '{"owner": "chatgpt" | "claude_code"}', schema: z.strictObject({ owner: z.enum(TICKET_OWNERS) }) },
-  // The ticket's planning chat link: a https://chatgpt.com/ URL or a https://claude.ai/code/<session>
-  // link, or null to remove it.
+  // Null removes the planning chat link.
   'ticket-chat': { shape: '{"url": string | null}', schema: z.strictObject({ url: z.string().nullable() }) },
-  // The ticket's planner session: its start, its end and its start on the job's result take {}.
   'ticket-planner': { shape: '{}', schema: z.strictObject({}) },
   'ticket-planner-stop': { shape: '{}', schema: z.strictObject({}) },
   'ticket-planner-discuss': { shape: '{}', schema: z.strictObject({}) },
-  // New ticket's issue read of the key in the path: {}; the Refresh of a Jira plan: refresh and the
-  // sha256 of the version the page shows.
+  // Pass the displayed Task hash when refreshing a Jira plan.
   'ticket-import': {
     shape: '{} | {"refresh": true, "sha256": <64 lowercase hexadecimal digits>}',
     schema: z.union([z.strictObject({}), z.strictObject({ refresh: z.literal(true), sha256: z.string().regex(SHA256) })]),
   },
-  // A request for the coordinator's status (POST api/coordinator/request).
   'coordinator-request': { shape: '{}', schema: z.strictObject({}) },
-  // The daily worklog (src/worklog.ts checks the values; a row's, of any type, as invalid_row naming the row and the
-  // field): settings, a run, a day's rows (only their keys here), approve and dismiss.
   'worklog-settings': {
     shape: '{"on"?: boolean, "command"?: string, "day_minutes"?: number, "site"?: string, "hook"?: string, "jira_account_id"?: string} with at least one key',
     schema: z.strictObject({
@@ -127,6 +102,7 @@ const BODIES = {
       jira_account_id: z.string().optional(),
     }).refine((body) => Object.keys(body).length > 0) },
   'worklog-run': { shape: '{"date"?: "YYYY-MM-DD"}', schema: z.strictObject({ date: z.string().optional() }) },
+  // Let the worklog service validate row values so it can name the row and field.
   'worklog-rows': {
     shape: '{"rows": [{"id"?: string, "issue": string, "minutes": number, "comment": string, "kind": "task" | "meeting", "deleted"?: boolean, "from_left_out"?: number}, ...]}',
     schema: z.strictObject({ rows: z.array(z.strictObject(Object.fromEntries(['id', 'issue', 'minutes', 'comment', 'kind', 'deleted', 'from_left_out'].map((key) => [key, z.unknown().optional()])))) }),
@@ -135,16 +111,12 @@ const BODIES = {
   'worklog-dismiss': { shape: `{"reason": ${DISMISS_REASONS.map((reason) => `"${reason}"`).join(' | ')}}`, schema: z.strictObject({ reason: z.enum(DISMISS_REASONS) }) },
 };
 type SetupRoute = keyof typeof BODIES;
-// A setup POST's route and the body as its refusal names it.
 const setupBody = (route: SetupRoute): { route: SetupRoute; shape: string } => ({ route, shape: BODIES[route].shape });
 
-// The posts' handlers, each a Post for handle in startDashboard or undefined (an empty 404).
 export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'changed' | 'jobChanged'>) {
   const { stateDir, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, planner, issues, worklog, empty } = ctx;
-  // The dashboard's own batch authority, kept here and given to decide alone: a batch's Yes or No, never
-  // an individual resolution (src/execution/workflow-confirmation.ts).
+  // This authority is for batch decisions only. Individual resolutions require other authority.
   const batchAuthority = issueDecisionAuthority('dashboard_batch');
-  // The workspace change succeeded: the hook hears of it (a failing hook is logged).
   const workspacesChanged = <T>(result: T): T => {
     try {
       onWorkspacesChanged?.();
@@ -154,8 +126,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     return result;
   };
 
-  // POST api/tickets/<ws>/<ticket>/check: starts a check and answers at once; its end reaches every
-  // page through refreshSetup.
+  // The POST waits for check setup. The onSettled hook reports completion separately.
   function checkPost(key: [string, string]): Post | undefined {
     if (checks === undefined) {
       return undefined;
@@ -164,10 +135,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     return { ...setupBody('ticket-check'), call: (data) => (BODIES['ticket-check'].schema.safeParse(data).success ? run : undefined), refreshSetup: true };
   }
 
-  // A job or queue action of POST_ROUTES as the one call it stands for, its body checked by
-  // the route's schema only. A job's action gets the job (key), which is looked up first (decide's is
-  // not: a retired selector is the Execution's decision_batch_stale); a queue's needs the run queue
-  // (none without it: an empty 404).
+  // Let decide handle a missing job so a retired selector can return decision_batch_stale.
   function routePost(name: string, route: JobRoute, key: JobKey): Post;
   function routePost(name: string, route: QueueRoute): Post | undefined;
   function routePost(name: string, route: PostRoute, key?: JobKey): Post | undefined {
@@ -179,7 +147,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       }
       const [workspace, ticket] = key;
       const call = (body: unknown): Promise<unknown> => route.call(actions, queue, key, body, decide ? batchAuthority : undefined);
-      // Merged — archive leaves no event: its job is archived, and the ticket's next one may already stand there.
+      // Skip the acted event when archiving so it cannot land in the next run's log.
       run = name === 'merged-archive' ? call
         : (body) => recordActed(jobs, { workspace, ticket, command: route.command ?? name, by: 'user' }, () => call(body));
     } else {
@@ -195,7 +163,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       exists: key === undefined || decide ? undefined : async () => (await jobs.read(...key)) !== undefined,
       confirm: route.confirm === true ? key?.[1] : undefined,
       refreshJob: refresh === 'job' ? key : undefined, refreshJobs: refresh === 'jobs', refreshSetup: refresh === 'setup',
-      // Only the last review's Send and Dismiss throw its code: a 409, not statusOf's 500.
+      // Send and Dismiss use 409 for review_changed so the page can ask for a reload.
       statuses: LAST_REVIEW_STATUS,
       call: (data) => {
         const parsed = body.safeParse(data);
@@ -204,10 +172,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  // POST api/tickets/<ws>/<ticket>/task: Save of the planned ticket page, through
-  // Setup.saveTask; the new version (and the check it made stale) reaches every page. With the run
-  // queue, under its lock of the ticket: never between its last look at the plan and the
-  // start.
+  // Hold the queue's ticket lock so a save cannot slip between its final plan check and start.
   function taskPost([workspace, ticket]: [string, string]): Post {
     return {
       ...setupBody('ticket-task'),
@@ -224,9 +189,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  // POST api/tickets/<ws>/<ticket>/attachments[?name=<name>]: one image as raw bytes, at
-  // most MAX_ATTACHMENT_BYTES; the next number when name is left out. The ticket's new images reach
-  // every page (its row, its conversation).
+  // Without a name, the attachment store assigns the next number.
   function attachmentAddPost([workspace, ticket]: [string, string], name: string | undefined): Post {
     return {
       ...setupBody('ticket-attachment-add'),
@@ -237,7 +200,6 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  // POST api/tickets/<ws>/<ticket>/attachments/<name>/remove with {}.
   function attachmentRemovePost([workspace, ticket]: [string, string], name: string): Post {
     return {
       ...setupBody('ticket-attachment-remove'),
@@ -246,17 +208,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  // POST api/tickets/<ws>/<ticket>/planner: the ticket's planner session starts
-  // (DashboardPlanner.start, sf planner start), only for a ticket of the tickets list (else an
-  // empty 404 before the body is read); the answer comes once start has watched the new session:
-  // {started, session}, started false with the session that runs already. POST
-  // .../planner/stop (stop) ends it (DashboardPlanner.stop) for any ticket names: {stopped}, the
-  // session it ended or null. POST .../planner/discuss (discuss), only for a ticket with a job
-  // (else an empty 404 before the body is read): with the job read again, refused without one
-  // (job_not_found), for a merged pushed job (job_merged) and for any other job the planner cannot
-  // discuss (invalid_state; discussable, plannerOf's rule), else start on the job's result at its
-  // iteration, answered as start; a refusal starts nothing. Every page gets the tickets again, so an
-  // open ticket page reads its payload, with the session, again. None without the planner.
+  // Read the job again for Discuss because it can change after the existence check.
   function plannerPost([workspace, ticket]: [string, string], action: 'start' | 'stop' | 'discuss'): Post | undefined {
     if (planner === undefined) {
       return undefined;
@@ -299,10 +251,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  // POST api/coordinator/request with {}: a request for the coordinator's status (requestStatus,
-  // src/coordinator.ts), answered {requested_at, opened}. Only a request it opened marks the feed's
-  // coordinator kind, so every page reads api/coordinator again; one open already writes nothing.
-  // Allowed from another device without confirm: it changes only a time.
+  // A request from the remote port needs no confirmation because it only sets a timestamp.
   function coordinatorRequestPost(): Post {
     const run = async (): Promise<{ requested_at: string; opened: boolean }> => {
       const result = await requestStatus(stateDir);
@@ -314,14 +263,12 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     return { ...setupBody('coordinator-request'), call: (data) => (BODIES['coordinator-request'].schema.safeParse(data).success ? run : undefined) };
   }
 
-  // POST api/worklog/...: a call of the Worklog service each (none without it), telling the pages; rows takes up to
-  // MAX_WORKLOG_ROWS_BODY_BYTES (a day's whole list); on the remote port settings refuses "command" and "hook" (command_local_only), approve needs "confirm".
+  // The worklog service rejects command and hook changes from the remote port.
   function worklogPost({ action, date }: Extract<Target, { kind: 'worklog' }>): Post | undefined {
     const log = worklog;
     if (log === undefined) {
       return undefined;
     }
-    // The body checked by its schema, then the call with it.
     const checked = <T>(schema: z.ZodType<T>, then: (body: T) => Promise<unknown>) => (data: unknown): (() => Promise<unknown>) | undefined =>
       ((parsed) => (parsed.success ? () => then(parsed.data) : undefined))(schema.safeParse(data));
     const calls = {
@@ -349,7 +296,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       if (name === undefined || !WORKSPACE_NAME_PATTERN.test(name)) {
         return undefined;
       }
-      // auto_land true only from this machine: refused before anything is read or written.
+      // Enabling auto_land requires the local listener and handoff: "off" in the edit.
       return {
         ...setupBody('workspace-edit'),
         call: (data, remote) => {
@@ -390,16 +337,11 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       }
       const [workspace, ticket] = key;
       if (target.action === 'start') {
-        // sf start: the Execution refuses a skeleton (task_draft), a live job and every other
-        // reason a job cannot start; the new job and the shorter ticket list reach every page.
         const run = (): Promise<unknown> => recordActed(jobs, { workspace, ticket, command: 'start', by: 'user' }, () => actions.start(workspace, ticket));
-        // Start answers registry_invalid and workflow_routing_variant by ENGINE_STATUS.
         return { ...setupBody('ticket-start'), call: (data) => (BODIES['ticket-start'].schema.safeParse(data).success ? run : undefined), refreshJobs: true, statuses: ENGINE_STATUS };
       }
       if (target.action === 'plan-approve') {
-        // Setup.approvePlan over the revision the page shows ({sha256, approved_at, recorded}), with
-        // the points proposal when given; another revision on disk is task_changed. With the run
-        // queue, under its lock of the ticket, as Save. The History reaches every page.
+        // Use the same queue lock as Task Save so approval cannot race with start.
         return {
           ...setupBody('ticket-plan-approve'),
           call: (data) => {
@@ -408,7 +350,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
               return undefined;
             }
             const approve = (): ReturnType<DashboardSetup['approvePlan']> => setup.approvePlan(workspace, ticket, parsed.data.sha256, parsed.data.proposal_id);
-            // An approval, recorded now or before, asks the queue for a pass outside its lock, and answers at once.
+            // Schedule a queue pass after releasing the ticket lock, even for an existing approval.
             return () => (queue === undefined ? approve() : queue.withTicket(workspace, ticket, approve).then((receipt) => {
               void queue.schedule();
               return receipt;
@@ -423,12 +365,8 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       return { ...setupBody(route), call: (data) => (BODIES[route].schema.safeParse(data).success ? () => method(workspace, ticket) : undefined), refreshSetup: true, refreshJobs: target.action !== 'restore' };
     }
     if (target.kind === 'ticket-import') {
-      // POST api/tickets/<ws>/<ticket>/import with {}: Fill, the issue read of the ticket key
-      // (DashboardIssues.import); its answer {ticket, title, request, images, jira_points} is the New
-      // ticket form's preview, jira_points null without a usable estimate. Nothing is stored and no
-      // page is told. With {refresh: true, sha256}: the Refresh of the ticket's Jira plan over that
-      // version (Setup.refreshPlan), {changed, sha256, jira_points}; only a change reaches every page.
-      // None without the issue read.
+      // Fill previews the issue without saving a Task. Refresh updates the saved Jira plan.
+      // The preview has null jira_points when the issue has no usable estimate.
       const key = jobKey(target.workspace, target.ticket);
       const read = issues;
       if (key === undefined || read === undefined) {
@@ -456,8 +394,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       };
     }
     if (target.kind === 'ticket-owner') {
-      // Setup.setTicketOwner: the names, a live job and a missing Task file refused as the other
-      // ticket actions; the answer is the ticket's row with its new conversation, which every page gets.
+      // Changing the planning owner requires a ticket without a live job.
       const key = jobKey(target.workspace, target.ticket);
       if (key === undefined) {
         return undefined;
@@ -472,10 +409,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       };
     }
     if (target.kind === 'ticket-chat') {
-      // Setup.setPlanningChat: the names and a missing Task file refused, a live job allowed, a link
-      // that is neither a https://chatgpt.com/ one nor a https://claude.ai/code/<session> one refused
-      // (invalid_chat_link); the ticket and the jobs reach every page again (the job's card and page
-      // show the link).
+      // Changing the planning chat link is allowed during a live job.
       const key = jobKey(target.workspace, target.ticket);
       if (key === undefined) {
         return undefined;
@@ -521,8 +455,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  // A POST: the transport checks, then one call. A page that goes away while the call runs stops
-  // waiting; the call itself goes on and settles here.
+  // Once an action starts, finish it and send any configured refresh after a disconnect.
   async function handlePost(req: IncomingMessage, res: ServerResponse, post: Post, remote: boolean): Promise<void> {
     let gone = false;
     res.once('close', () => {
@@ -531,12 +464,12 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     const fail = (status: number, code: string, message: string, headers: Record<string, string> = {}): void => {
       sendJson(res, status, { ok: false, error: { code, message } }, headers);
     };
-    // The page's exact origin: the local one on the local port, a listed one on the remote port.
+    // Require an allowed Origin even when a request has a valid session cookie.
     if (remote ? req.headers.origin === undefined || !remoteOrigins.includes(req.headers.origin) : req.headers.origin !== ctx.origin) {
       fail(403, 'invalid_origin', `Actions need the Origin ${remote ? remoteOrigins.join(' or ') : ctx.origin}.`);
       return;
     }
-    // The updating marker's gate, before anything is read or changed.
+    // Check the update marker before consuming the body.
     if (post.openWhileUpdating !== true) {
       try {
         refuseWhileUpdating(stateDir);
@@ -571,7 +504,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     if (post.bytes !== true) {
       try {
         data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
-      } catch { // not UTF-8 JSON: answered 400 invalid_json
+      } catch { // Answer malformed UTF-8 or JSON with invalid_json.
         fail(400, 'invalid_json', 'The body must be UTF-8 JSON.');
         return;
       }
@@ -581,7 +514,6 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       fail(400, 'invalid_body', post.invalidBodyMessage ?? `${post.route} expects ${post.shape}; no other keys, no null.`);
       return;
     }
-    // The second confirmation from another device: the job's ticket (or the route's confirmWhat), typed by the user.
     if (remote && post.confirm !== undefined && (data as { confirm?: unknown }).confirm !== post.confirm) {
       fail(409, 'confirm_required', `From another device, ${post.route} needs "confirm": ${post.confirmWhat ?? 'the job\'s ticket'} (${post.confirm}).`);
       return;

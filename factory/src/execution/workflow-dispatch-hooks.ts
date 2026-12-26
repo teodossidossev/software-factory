@@ -1,21 +1,7 @@
-// What the workflow's gate (src/execution/workflow-dispatch-steps.ts) reads of an ending step before
-// it completes it: the unified result its classic step published (discoverResult, which the gate
-// binds), a review round's reviewers each from its own record (roundReviewers), and the step's after
-// hooks with the effective result routing takes (completeHooked, src/execution/workflow-hooks.ts).
-//
-// After hooks: once the attempt's result is bound, its original (the result as the checkpoint keeps
-// it, scrubbed, with the bound sidecar's own evidence) and the exact bound reference are staged
-// (stageResult) before any hook runs; the staged, scrubbed original is the hooks' input. The sidecar
-// is read back in evidence mode (readBoundResult: its canonical path through directories of the
-// job's own, a single-link regular file, its digest, and the step, iteration and attempt it was
-// launched for); an absent sidecar offers no evidence, nor does one of another attempt than the one
-// bound; one there that does not read back verified stops the job (invalid recovery data) before any
-// after hook runs. A reuse (a reused pass, reused_from; a reused proof, command_proof.source; a carried check,
-// sourceRef; a Design review's is no proof: ownReview) and a step that never ran or counts as not run (skipped: a reviewer that failed beside a Fix too; unpublished) run no hook at all. The hooks run in
-// order with the operation lock given up; their receipts, the effective result
-// (src/workflow-hook-checkpoint.ts's effectiveResult over the attempt's ok receipts, before, during
-// and after) and a failure's request are persisted by the completion itself (completeAttempt,
-// completeChild), in one replacement.
+// Binds results and settles attempts at a workflow boundary.
+// When after hooks run, stage the scrubbed original and its exact result reference first.
+// Release the operation lock for the hooks and verify the attempt on return.
+// Persist the effective result, hook receipts and any failure request in the same checkpoint write.
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -45,19 +31,11 @@ import { checkpointStore, RECOVERY_INVALID, stopInvalidRecovery, validateRecover
 import { type HookHeld, type HookRun, type HookSite, hookSiteFor, runHooks, withRequest } from './workflow-hooks.js';
 import { attemptSessions, unsettled } from './workflow-sessions.js';
 
-// The result steps a gate completes in passing: their classic step ran before their attempt began.
 const PASSING: readonly string[] = ['simplify', 'last_review'];
 
-// What bindStep (src/execution/workflow-gate-reads.ts) records for an attempt: the unified result its classic step published for
-// the job's iteration, found as the newest sidecar of the step at its canonical path whose result
-// names the step and the iteration, with its lowercase SHA-256 and a reuse's source (a check's
-// attachment). null when there is nothing to bind (a step that publishes none: Clean, the evidence
-// check; an attempt bound already); undefined when no readable sidecar started inside the attempt's
-// start-time bound (the caller fails closed). published: the attempt id the classic step says it
-// published (the dashboard's capture), found only as that one. A last review that passed is bound
-// only as the publication its record saved (result_attempt), read as proof (readLastReviewResult: a
-// single-link file, its digest from the bytes parsed); a Retry's run of the same iteration saves its
-// own, bound to the new attempt.
+// Null means the step publishes no result or the attempt is bound already. Undefined means
+// the expected sidecar could not be verified and routing must stop.
+// A saved last review reference uses the digest of the bytes checked for a passing result.
 export async function discoverResult(jobs: Pick<JobStore, 'readTests' | 'readLastReview'>, job: Job, jobDir: string, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string):
   Promise<{ adapterAttempt: string; resultRef: BoundResultRef; sourceRef?: CommandSource } | null | undefined> {
   const step = RESULT_STEP[stepHandler(workflow, stepId) ?? ''];
@@ -69,20 +47,17 @@ export async function discoverResult(jobs: Pick<JobStore, 'readTests' | 'readLas
   const attached = record?.workflow_result as { attempt?: unknown; source?: unknown } | undefined;
   const review = step === 'last_review' ? await jobs.readLastReview(job.workspace, job.ticket, iteration).catch(() => undefined) : undefined;
   const saved = review !== undefined && 'comments' in review ? review.result_attempt?.id : undefined;
-  // The paired screenshots and the Design review publish under the checkpoint's own attempt: only that exact attempt binds.
+  // Commit, handover, visual and Design review publish under the checkpoint attempt ID.
   const known = step === 'commit' || step === 'handover' || step === 'visual' || step === 'design_review' ? attempt : step === 'dashboard_screenshots' ? published : saved !== undefined ? saved
     : typeof attached?.attempt === 'string' && ATTEMPT_ID.test(attached.attempt) ? attached.attempt : undefined;
   const sample = canonicalResultPath(step, iteration, 'X')!;
   const dir = join(jobDir, dirname(sample));
   const prefix = basename(sample).slice(0, basename(sample).indexOf('X'));
-  // A step binds only a result that started inside its start-time bound, never an earlier run's (an
-  // attempt id's first 19 characters are its start, sortable): a step begun before its classic step
-  // ran, its own attempt's start; a step completed in passing (the simplification pass, the last
-  // review), whose classic step ran before its attempt began, the start of the attempt whose
-  // decision led to it (Clean's, MR preparation's), which began before that classic step ran.
+  // For Simplify and the last review, the work can finish before the workflow attempt begins.
+  // Use the source attempt's start as the lower bound. The first 19 ID characters encode the time.
   const boundFrom = PASSING.includes(step) ? checkpoint.decisions.last?.decision.source.attempt ?? null : attempt;
   const since = (checkpoint.attempts[boundFrom ?? attempt] ?? checkpoint.attempts[attempt]!).startedAt.replace(/[-:.]/g, '').slice(0, 19);
-  // A known id (a check's attached result, a delivery step's own attempt) is held to the same bound.
+  // With an exact result ID, reject a stale or missing file instead of binding a different run.
   const names = (known !== undefined ? [`${prefix}${known}.json`] : (await readdir(dir).catch(() => [] as string[])))
     .filter((name) => name.startsWith(prefix) && name.endsWith('.json') && name.slice(prefix.length, prefix.length + 19) >= since).sort().reverse();
   for (const name of names) {
@@ -95,7 +70,8 @@ export async function discoverResult(jobs: Pick<JobStore, 'readTests' | 'readLas
     }
     const resultRef = { attempt: id, path: path!, step, iteration, sha256: proof?.sha256 ?? createHash('sha256').update(bytes).digest('hex') };
     const result = await readBoundResult(jobDir, resultRef);
-    if (result === undefined || (step === 'design_review' && !freshJudgment(result))) { // a reused judgment proves nothing of this tree
+    // A reused Design review judgment cannot prove this tree.
+    if (result === undefined || (step === 'design_review' && !freshJudgment(result))) {
       continue;
     }
     const source = attached?.source === undefined ? undefined : readSource(attached.source);
@@ -104,16 +80,13 @@ export async function discoverResult(jobs: Pick<JobStore, 'readTests' | 'readLas
   return undefined;
 }
 
-// A child's settlement: its outcome and usage.
 export type Settled = { outcome: StepOutcome; usage: Usage };
 
-// A finding of a reviewer's item, as the result keeps it.
 const itemFinding = (item: { severity?: string; path?: string | null; problem?: string }, source: string): ResultFinding => ({
   severity: item.severity === 'blocker' || item.severity === 'major' || item.severity === 'nit' ? item.severity : 'major', path: item.path ?? null, line: null, text: item.problem ?? '', source,
 });
 
-// A reviewer's record of the iteration as a step's outcome: clean is a pass, a Fix its items as
-// findings, a failure (no verdict) fails; with its usage (Claude USD, Codex input plus output tokens).
+// Usage is in USD for Claude and input plus output tokens for Codex.
 function reviewerOutcome(record: ReviewRecord | GateRecord | undefined, source: string): Settled {
   if (record === undefined || !('verdict' in record)) {
     return { outcome: { status: 'fail' }, usage: {} };
@@ -124,39 +97,32 @@ function reviewerOutcome(record: ReviewRecord | GateRecord | undefined, source: 
   return { outcome: acted === 'clean' ? { status: 'pass' } : { status: 'findings', findings: items.map((item) => itemFinding(item, source)) }, usage };
 }
 
-// A gate that never ran in the round: its gate level skipped it, or its token budget held it. It
-// published no result to bind, and its usage is a proven zero.
+// A gate that never ran has proven zero usage and nothing to bind.
 const GATE_NEVER_RAN: Settled = { outcome: { status: 'pass', unpublished: true }, usage: { codex: 0 } };
 
-// The gate its token budget held. gate.json is not read: a failed one of the iteration does not count.
-// A run this very attempt already made is still charged (a gate that failed over the budget before its
-// runner ended, the attempt kept by the pickup), one without a reading as unknown.
+// Ignore the iteration's gate record at a budget stop. It can contain an unrelated failure.
+// Charge unsettled sessions of this attempt. A session without a reading leaves usage unknown.
 async function heldGate(jobs: JobStore, job: Job, attempt: AttemptRecord): Promise<Settled> {
   const tokens = unsettled(attempt, (await attemptSessions(jobs, job, 'codex_gate', attempt, true)) ?? []).map((session) => session.readings.codex ?? null);
   return { ...GATE_NEVER_RAN, usage: tokens.includes(null) ? {} : { codex: tokens.reduce<number>((sum, used) => sum + (used ?? 0), 0) } };
 }
 
-// A planned reviewer's outcome from its own record of the iteration.
 async function reviewer(jobs: JobStore, job: Job, childId: string): Promise<Settled> {
   const gate = childId === 'codex_gate';
   const record = gate ? await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined) : await jobs.readReview(job.workspace, job.ticket, job.iteration).catch(() => undefined);
   if (gate && record === undefined && (await gateSkipped(jobs, job))) {
-    return GATE_NEVER_RAN; // the iteration's gate-level record says why
+    return GATE_NEVER_RAN;
   }
   return reviewerOutcome(record, gate ? 'codex' : 'claude');
 }
 
-// A reviewer's status in a round that asks for a Fix: one that failed counts as not run (skipped, no
-// after hook), so the joined result is the other's findings.
+// A failed reviewer counts as skipped beside a Fix so its failure cannot block the join.
 export const failedAsSkipped = (status: StepOutcome['status']): StepOutcome['status'] => (status === 'fail' ? SKIPPED : status);
 
-// The round's own Fix item, for a reviewer that carries the round's Fix without a blocking finding of its own.
 const ROUND_FIX: ResultFinding = { severity: 'major', path: null, line: null, text: 'The review round asked for a Fix (the factory\'s own items or the ledger\'s open entries).', source: 'factory' };
 
-// The outcome a finished reviewer completes with while its round waits for the other one's usage limit,
-// as the round reads its verdict (standingFix). A completed child is not settled again after the reset,
-// so the Fix the verdict asks for (an unaccepted marked path included) goes into its findings now. own
-// (the outcome from its record alone) stands when the round holds no verdict of this reviewer.
+// Keep the round's Fix findings before parking. The completed child will not be settled again
+// after the usage reset.
 function parkedOutcome(round: RoundInput | undefined, childId: string, own: StepOutcome): StepOutcome {
   const side = childId === 'codex_gate' ? 'gate' : 'claude';
   const record = round?.[side]?.record;
@@ -171,13 +137,8 @@ function parkedOutcome(round: RoundInput | undefined, childId: string, own: Step
   return { status: 'findings', findings: isBlocking({ status: 'findings', findings }) ? findings : [...findings, ROUND_FIX] };
 }
 
-// The round's planned reviewers still active, each from its own record (its verdict, items and
-// usage, ranReviewer: a failed record's measured usage, else its published result's), aligned with the round's decision as the classic round made it (the status reviews.ts
-// passes): a stop makes each needs_human; a clean round leaves none blocking (each a pass, its
-// findings kept); a Fix round with no blocking reviewer (the factory's own items, the ledger's
-// pending fixes) gives the first planned reviewer that did not fail the round's Fix item, so the join
-// takes review_fix.
-// The gate of a round its token budget held (outcome.gateHeld): heldGate.
+// When the round asks for a Fix without a blocking reviewer result, attach the round's finding
+// to the first reviewer that did not fail. The join then takes review_fix.
 export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, join: JoinRecord, outcome: StepOutcome): Promise<Map<string, Settled>> {
   const reviewers = new Map<string, Settled>();
   for (const childId of join.plan.childIds) {
@@ -185,7 +146,7 @@ export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: Workf
     if (attempt?.disposition !== 'active') {
       continue;
     }
-    const own = childId === 'codex_gate' && outcome.gateHeld === true ? await heldGate(jobs, job, attempt) : await ranReviewer(jobs, job, childId, undefined); // a failed record's measured usage kept, a skipped gate a proven zero
+    const own = childId === 'codex_gate' && outcome.gateHeld === true ? await heldGate(jobs, job, attempt) : await ranReviewer(jobs, job, childId, undefined);
     const status = outcome.status === 'needs_human' ? 'needs_human' : outcome.status === 'pass' ? 'pass' : failedAsSkipped(own.outcome.status);
     reviewers.set(childId, { ...own, outcome: { ...own.outcome, status } });
   }
@@ -198,20 +159,9 @@ export async function roundReviewers(jobs: JobStore, job: Job, checkpoint: Workf
   return reviewers;
 }
 
-// A review round whose reviewer's after hook was held (its guarded hold): the hold's rerun reviews
-// anew (agent-holds.ts's rerunHeldRound), so every reviewer gets a new attempt now, before that rerun
-// starts, which its new results bind to (a result binds only to an attempt begun before it): an
-// active one interrupted with what its own record measured (the held one's run included), a completed
-// one kept as it ended; the join's completions cleared, so the rerun's results alone decide. Once the
-// hold is published (its refusal names the attempts as they were). Only under the operation lock.
-// since: the hold's time (agent-holds.ts's heldAt), for the rerun's own call (rerunHeldRound), which
-// finishes what a stop cut short: only a child whose attempt began before since is replaced (one
-// replaced at the hold already keeps its attempt and is charged once); the completions are cleared
-// only in a call that replaced a child, and a call that replaces none writes nothing. Without since
-// (the hold's own call, #halted) every child is replaced.
-// Each new attempt passes the final budget admission under the checkpoint's ownership (replaceChild's,
-// admitBudget here); a refusal leaves the round's hold as published, the attempts as far as they got,
-// and its rerun's own launches refused (src/execution/workflow-stock-launch.ts), which publish the stop.
+// Hold the operation lock and publish the hold first so it names the original attempts.
+// On retry, renew only active or completed attempts older than the hold.
+// Renew before rerunning so new results can bind. A budget refusal can leave partial renewal.
 export async function rerunRound(ports: WorkflowPorts, job: Job, group: string, since?: string): Promise<WorkflowCheckpointV1> {
   const store = await checkpointStore(ports, job);
   try {
@@ -249,19 +199,14 @@ async function renewRound(ports: WorkflowPorts, job: Job, store: WorkflowCheckpo
         join.childAttempts = { ...join.childAttempts, [childId]: id };
       }
     }
+    // Drop the old completions so the join waits for the rerun's results.
     join.completions = [];
     return true;
   });
 }
 
-// An admitted reviewer that ran, as this attempt left it (end: its end in the round). The iteration's
-// record is this attempt's only when it names end's attempt (or end names none): a retry's earlier
-// record is not. Its verdict and measured usage: the own record's (its verdict, else a failure; the
-// review's cost_usd, the gate's input plus output tokens, a failed gate's included), else the
-// attempt's published result's (a usage-limited end writes no record: its status, findings and
-// metrics); a reading neither gives is unknown, all-zero gate tokens too (a launch that reported
-// nothing, not a proven zero). Without a record or a result: as reviewer() reads it (a gate its level
-// skipped: a proven zero).
+// Use the session's result reference to reject records left by an earlier attempt.
+// A usage-limited reviewer can publish a sidecar without writing its iteration record.
 async function ranReviewer(jobs: JobStore, job: Job, childId: string, end: SessionEnd | undefined): Promise<Settled> {
   const gate = childId === 'codex_gate';
   const record: ReviewRecord | GateRecord | undefined = gate ? await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined) : await jobs.readReview(job.workspace, job.ticket, job.iteration).catch(() => undefined);
@@ -272,7 +217,7 @@ async function ranReviewer(jobs: JobStore, job: Job, childId: string, end: Sessi
   if (own === undefined && published === undefined) {
     return record === undefined ? reviewer(jobs, job, childId) : { outcome: { status: 'fail' }, usage: {} };
   }
-  // All-zero counts are no measurement (a launched gate that failed before it reported usage): unknown.
+  // All-zero token counts can mean the gate failed before reporting usage. Treat them as unknown.
   const counted = (value: { input: number; cached_input: number; output: number } | null | undefined): typeof value => (value !== null && value !== undefined && value.input + value.cached_input + value.output > 0 ? value : undefined);
   const tokens = counted(own !== undefined && 'tokens' in own ? own.tokens : undefined) ?? counted(published?.metrics.tokens);
   const cost = own !== undefined && typeof (own as { cost_usd?: unknown }).cost_usd === 'number' ? (own as { cost_usd: number }).cost_usd : published?.metrics.cost_usd;
@@ -283,21 +228,9 @@ async function ranReviewer(jobs: JobStore, job: Job, childId: string, end: Sessi
   return { outcome: { status: published!.status, findings: [...published!.findings] }, usage };
 }
 
-// The reviewers of the cursor's round that ran beside one whose launch the budget fuse refused
-// (src/execution/workflow-stock-launch.ts settled that one as a proven zero): each child still active
-// completed with this attempt's verdict and what it measured (ranReviewer: its own record, else its
-// published result; ends: the round's ends by child), its published result bound and its after hooks
-// run, so no admitted attempt stays active and no result or usage is dropped. An after hook's guarded
-// hold, or a completion gone stale, leaves the child of this run interrupted with what it measured
-// instead: the budget stop wins over the hold, the round reruns no reviewer. Before the budget stop is
-// published (src/execution/workflow-budget.ts's publishRefusedRound). Only under the operation lock, in
-// the runner. seams: a test's (completeHooked's).
-// parking: the round parks on a usage limit (reviews.ts's #applyRound) instead: a reviewer that failed
-// (the limited one, or a failed one) is replaced, its attempt interrupted with what it measured and
-// a new one, admitted afresh, left for the round's rerun after the reset; one that finished completes
-// as above, its result kept for the join, with the Fix its verdict asks for in the round (parking.round:
-// what the round read; parkedOutcome). A run without a checkpoint is left as it is. hookFailed: an after hook failed for good (its receipt, the run's durable stop):
-// every child still settled with its usage, the caller publishes the hook stop, never a park.
+// Hold the operation lock. Settle admitted reviewers before publishing a budget stop or parking.
+// When parking, replace failed reviewers and keep completed results for the join after reset.
+// A durable hook failure takes precedence over budget and usage stops.
 export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: Partial<Record<string, SessionEnd>> = {}, seams: HookSeams = {}, parking?: { round: RoundInput | undefined }): Promise<{ hookFailed: boolean }> {
   const store = await checkpointStore(ports, job);
   const snapshot = await store.snapshot();
@@ -316,8 +249,7 @@ export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: P
     const own = await ranReviewer(ports.store.jobs, job, childId, ends[childId]);
     const usage = own.usage;
     if (parking !== undefined && own.outcome.status === 'fail') {
-      // Its usage settled, and a new attempt for the rerun after the reset, admitted afresh; refused
-      // past the cap, the child stays interrupted and Resume or the reset publishes the budget stop.
+      // Interruption settles usage even if the budget refuses a replacement.
       checkpoint = await store.replaceChild(group, childId, new Date().toISOString(), usage, usageKeysOf(snapshot.payload.workflow, childId))
         .catch(async (error: unknown): Promise<WorkflowCheckpointV1> => {
           if (error instanceof BudgetRefusal) {
@@ -339,8 +271,7 @@ export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: P
       hookFailed ||= done.failed;
       continue;
     }
-    // Held or stale: the child of this run, still active, interrupted with what it measured (another
-    // run's checkpoint is refused on read, and left as it is).
+    // A pending budget stop wins over a temporary hook hold. Interrupt the child to keep its usage.
     const now = await store.load().catch(() => undefined);
     if (now?.attempts[child]?.disposition === 'active') {
       checkpoint = await store.interruptAttempt(child, usage);
@@ -349,9 +280,6 @@ export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: P
   return { hookFailed };
 }
 
-// What an ending attempt completes with once its after hooks ran: the effective result, the receipts
-// and the request a failure stages (both persisted by the completion), a Design review's proof of that
-// result (persisted with them), and whether a hook failed (the run's durable stop: nothing routes on it).
 export interface Hooked {
   result: WorkflowResult;
   receipts: HookReceiptV1[];
@@ -360,11 +288,9 @@ export interface Hooked {
   failed: boolean;
 }
 
-// The bound result of an attempt read back in evidence mode (its own attempt's), and whether it is a
-// reuse (a reused pass, reused_from; a reused proof, command_proof.source), whose run was not this
-// attempt's: no hook runs on it, nor may one cite its evidence. none: no sidecar to read. unverified:
-// the bound reference names a sidecar that is there (or cannot be looked at) but does not read back
-// verified (changed, unreadable, invalid): the hooks must not run on empty evidence (fail closed).
+// Evidence mode verifies the canonical path, single-link file and digest. A missing sidecar
+// supplies no evidence. If it is present or cannot be inspected, failed verification sets
+// unverified. Reused results supply no evidence.
 async function boundOf(jobDir: string, checkpoint: WorkflowCheckpointV1, attempt: string): Promise<{ result: ReviewResult | undefined; reused: boolean; unverified: boolean }> {
   const record = checkpoint.attempts[attempt];
   const ref = record?.resultRef;
@@ -372,16 +298,13 @@ async function boundOf(jobDir: string, checkpoint: WorkflowCheckpointV1, attempt
     return { result: undefined, reused: record?.sourceRef !== undefined, unverified: false };
   }
   const read = await readBoundResult(jobDir, ref, { evidence: true });
-  // Only an absent sidecar (its path missing) offers no evidence; anything else unverified fails closed.
   const unverified = read === undefined && (await lstatOrMissing(join(jobDir, ref.path)).then((found) => found !== undefined, () => true));
   const result = read?.result as ReviewResult | undefined;
   const reused = record!.sourceRef !== undefined || (result !== undefined && (result.reused_from !== null || result.command_proof?.source !== undefined));
   return { result: result === undefined || result.attempt !== ref.attempt || reused ? undefined : result, reused, unverified };
 }
 
-// The after hooks running now, by their job's folder, cancelled when that job's runner stops
-// (cancelAfterHooks: WorkflowDispatch.stop, the Abort's drain): each then records nothing. Another
-// job's hooks go on.
+// Cancel by job folder so stopping a runner leaves other jobs' hooks running.
 const running = new Map<string, Set<AbortController>>();
 export function cancelAfterHooks(jobDir: string): void {
   for (const controller of running.get(jobDir) ?? []) {
@@ -389,22 +312,16 @@ export function cancelAfterHooks(jobDir: string): void {
   }
 }
 
-// How a hooked completion ended: done (the checkpoint after the completion, the effective result
-// routed, whether a hook failed or a sibling's failure was recorded while these hooks ran: the run's
-// durable stop, nothing routes); held (an after hook's sandbox stopped: the
-// step's guarded hold, nothing completed); stale (the run, the attempt or its staged original changed
-// while the lock was given up, or the hooks were cancelled: nothing completed, nothing routes).
+// Held leaves a sandbox stop to publish. Stale leaves no completed result to route.
+// A failed completion can also mean a sibling recorded a durable hook stop.
 export type Completion = { kind: 'done'; checkpoint: WorkflowCheckpointV1; result: WorkflowResult; failed: boolean } | { kind: 'held'; held: HookHeld } | { kind: 'stale' };
 
-// A completion's metadata of a hooked result: the facts, the receipts, a failure's request and a Design review's proof.
 export const completion = (hooked: Hooked, facts?: Readonly<Record<string, boolean>>): CompletionMetadata => ({
   ...(facts !== undefined ? { facts } : {}), receipts: hooked.receipts, ...(hooked.request !== undefined ? { request: hooked.request } : {}), ...(hooked.designProof !== undefined ? { designProof: hooked.designProof } : {}),
 });
 
-// A test's seams: the settings root, the guarded run and the path denials of the hooks' site.
 export type HookSeams = Partial<Pick<HookSite, 'root' | 'run' | 'hidden'>>;
 
-// Whether the run's recovery data is missing or does not read back (validateRecovery's refusal).
 const recoveryLost = (ports: WorkflowPorts, job: Job): Promise<boolean> => validateRecovery(ports, job).then(() => false, (error: unknown) => {
   if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
     return true;
@@ -412,16 +329,9 @@ const recoveryLost = (ports: WorkflowPorts, job: Job): Promise<boolean> => valid
   throw error;
 });
 
-// An ending attempt completed after its after hooks (the file's header): complete persists the
-// effective result, the receipts and a failure's request in one write (completeAttempt or
-// completeChild). ran: the adapter really ran; a skipped or unpublished step, and a reuse, run no
-// hook and complete as they are. The original and its bound reference are staged under the
-// operation lock; the hooks run with it given up (locks.unlocked), cancellable; once it is taken
-// again the run, the attempt (still running) and the staged original are checked before the
-// completion; recovery data lost meanwhile in the job's same MR preparation stops the job
-// (workflow_recovery_invalid). A step without hooks completes with its before and during additions.
+// Pass ran for an adapter run whose result counts for hooks. Skips and reuses bypass them.
 export async function completeHooked(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, attempt: string, plain: WorkflowResult, ran: boolean, complete: (hooked: Hooked) => Promise<WorkflowCheckpointV1>, seams: HookSeams = {}): Promise<Completion> {
-  // A failure's request is staged in the completion's own write under the job's decision lock (withRequest); a Design review's proof is of the effective result it completes with.
+  // Keep a failure request in the completion write under the decision lock.
   const finish = async (ended: Hooked): Promise<Completion> => {
     const designProof = await designProofOf(ports, job, store, attempt, ended.result);
     const hooked: Hooked = designProof === undefined ? ended : { ...ended, designProof };
@@ -439,9 +349,8 @@ export async function completeHooked(ports: WorkflowPorts, job: Job, store: Work
   if (found === undefined) {
     return finish({ result: effectiveResult(plain, bound.reused ? [] : earlier), receipts: [], failed: false });
   }
-  // A bound sidecar there but not verified: the job stops as invalid recovery data before any after
-  // hook runs; nothing completes, nothing routes. A Design review's is a lost proof instead, as is one
-  // that is not the attempt's own: it completes without a judgment, as unavailable, and holds the delivery.
+  // If after hooks are configured, unverified evidence stops the job before they run.
+  // A Design review that needs proof instead completes as unavailable and holds delivery.
   if (bound.unverified || (await foreignReview(store, job, checkpoint, attempt))) {
     if ((await designProofOf(ports, job, store, attempt, plain)) !== undefined) {
       return finish({ result: { ...plain, status: 'needs_human' }, receipts: [], failed: false });
@@ -452,7 +361,7 @@ export async function completeHooked(ports: WorkflowPorts, job: Job, store: Work
   const site: HookSite = { ...found, ...(seams.run !== undefined ? { run: seams.run } : {}), ...(seams.hidden !== undefined ? { hidden: seams.hidden } : {}) };
   const ref = checkpoint.attempts[attempt]?.resultRef ?? null;
   await store.amend((next) => stageResult(next, attempt, { original: { ...plain, evidence: bound.result?.evidence.map((entry) => ({ ...entry })) ?? [] }, ref }, store.scrub));
-  // The scrubbed original as kept: the hooks' input and the effective result's base.
+  // Use the saved, scrubbed original as both the hook input and the base for its changes.
   const staged = (await store.load())!.hook_results![attempt]!;
   const input = { evidence: staged.original.evidence ?? [], bound: bound.result, jobDir, result: staged.original, adapterAttempt: checkpoint.attempts[attempt]?.adapterAttempt ?? attempt };
   const own = running.get(jobDir) ?? new Set<AbortController>();
@@ -469,7 +378,7 @@ export async function completeHooked(ports: WorkflowPorts, job: Job, store: Work
   }
   const now = await ports.store.jobs.read(job.workspace, job.ticket).catch(() => undefined);
   const again = await store.load().catch(() => undefined);
-  // The same MR preparation, its recovery data lost while the hooks ran: no other step would stop the job, so it stops here.
+  // Stop the same MR preparation if its recovery data was lost while the lock was released.
   if (!controller.signal.aborted && now?.created_at === job.created_at && now.state === 'preparing_mr' && now.iteration === job.iteration && now.mr_attempts === job.mr_attempts && (await recoveryLost(ports, now))) {
     await stopInvalidRecovery(ports, now);
     return { kind: 'stale' };
@@ -477,12 +386,8 @@ export async function completeHooked(ports: WorkflowPorts, job: Job, store: Work
   if (controller.signal.aborted || now?.created_at !== job.created_at || again?.attempts[attempt]?.disposition !== 'active' || canonical(again.hook_results?.[attempt]) !== canonical(staged)) {
     return { kind: 'stale' };
   }
-  // runHooks starts no hook once the run has a durable stop (it ends cancelled then): the stop wins below.
   if (hookStopOf(again) !== undefined) {
-    // A sibling's durable stop recorded while the hooks ran wins (the gate's own check at a boundary):
-    // the attempt drains with its published original (as staged: its verified evidence kept) and
-    // usage, no addition or receipt of these hooks, and ends as the run's stop (failed), so its caller
-    // evaluates no join or edge and publishes the stop.
+    // Use the staged result and discard this run of the hooks so the sibling's failure wins.
     return finish({ result: staged.original, receipts: [], failed: true });
   }
   if (run.kind === 'cancelled') {

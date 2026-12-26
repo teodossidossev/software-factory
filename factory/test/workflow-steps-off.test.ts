@@ -1,6 +1,6 @@
 // The four steps a workflow file may turn off that the factory's own code starts: the Claude review, the
 // Codex gate, Simplify and the hand-over. Through the real sf serve, runner and CLI with the fake Claude and
-// Codex, on claims of the workflow engine: none of them runs where the job's frozen workflow has it off,
+// Codex, a step stays off when the frozen workflow disables it,
 // whatever starts it; the claims that would lose a review the Task names, or leave the review round without
 // a reviewer, are refused; and the strip. Simplify also turned on by the file or the Task, and who decides
 // on it. And the review rules a
@@ -123,7 +123,7 @@ async function frozen(w: World): Promise<Array<boolean | undefined>> {
     return step.enabled;
   });
 }
-// The run went to its end on the workflow engine, pinned nowhere.
+// The run completes.
 async function unpinned(w: World): Promise<void> {
   const checkpoint = JSON.parse(await readFile(join(w.dir, CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
   const job = await jobOf(w);
@@ -237,7 +237,7 @@ describe('who decides on Simplify', PARALLEL, () => {
     await unpinned(w);
   }
 
-  test('the workspace\'s file says enabled: true with SF_SIMPLIFY=off: the pass runs; the setting alone decides for a run pinned to classic and one that cannot be read', TIMEOUT, () => world('simplify-on', {
+  test('the workspace\'s file says enabled: true with SF_SIMPLIFY=off: the pass runs; the setting alone decides for a run marked old and one that cannot be read', TIMEOUT, () => world('simplify-on', {
     ...ROUNDS, own: file([], ['simplify']),
   }, async (w) => {
     await passed(w);
@@ -254,7 +254,7 @@ describe('who decides on Simplify', PARALLEL, () => {
     }
     await writeFile(join(w.dir, SNAPSHOT_FILE), snapshot);
     assert.deepEqual(await asked(w), [true, true]);
-    // Last: a pin never leaves the job.
+    // An old run uses the global setting.
     await w.jobs.write({ ...job, workflow_superseded: 'command' });
     assert.deepEqual(await asked(w), [true, false], 'pinned to classic');
   }));

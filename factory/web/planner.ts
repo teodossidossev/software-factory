@@ -1,55 +1,37 @@
-// planner.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after
-// ticket-page.js, built from web/planner.ts into dist/web/: the planner session of a planned
-// ticket (src/planner-session.ts, through api/tickets/<ws>/<ticket>/planner): the ticket page's
-// Planning block (Plan, Open the conversation, the session's line, End asked first in setup.js's
-// ticket confirmation, the ticket's prototypes, the folded first message), and the session read
-// again every TK_PLANNER_POLL_MS while it runs; on the job page of a waiting job Claude Code plans, the
-// session read every TK_PLANNER_POLL_MS and the controls of Discuss the result. A classic script, loaded in order with defer, sharing the
-// page's globals with the others. This file has no import or export on purpose: the compiler
-// keeps it a script, so its top-level names stay the page's globals.
+// planner.js, shows planner sessions on tickets and jobs. Ticket and job polling keep separate state.
 'use strict';
 
-// While the page shows a running session it reads it again this often: the session's link once its
-// hook recorded it (at its first wait for the user), and its end; neither reaches sf serve as an event.
+// Poll for the session link and end because neither arrives on the dashboard's event stream.
+// The waiting hook records the link on disk.
 const TK_PLANNER_POLL_MS = 10000;
-// The only planner link the page makes: a session page of claude.ai/code, as the hook records it.
 const TK_PLANNER_LINK = /^https:\/\/claude\.ai\/code\/[A-Za-z0-9_-]{1,128}$/;
 
-// The session the page shows: the ticket it is of ("<ws>/<ticket>"), the session as last read (null:
-// none runs), whether the page saw it end, the timer of the next read, and per ticket key the count
-// of the answers of Start the planner and End (a read of a ticket sent before its last one is not
-// applied).
+// Count Start and End replies per ticket so older reads cannot restore stale sessions.
 const tkPlanner: { key: string | null; session: PlannerSessionView | null; ended: boolean; timer: ReturnType<typeof setTimeout> | null; answers: Map<string, number> } = {
   key: null, session: null, ended: false, timer: null, answers: new Map(),
 };
 
-// The page's check of a prototype's name: the server's (src/prototypes.ts).
+// The pattern of file names in src/prototypes.ts. Check a name against it before using it in a link.
 const TK_PROTO_NAME = /^[a-z0-9][a-z0-9-]{0,58}\.html$/;
 
-// The prototypes of the ticket the page shows ("<ws>/<ticket>"), newest first, as the last read gave them.
 const tkProtos: { key: string | null; list: PrototypeEntry[] } = { key: null, list: [] };
 
-// A ticket's prototypes from a payload or the planner GET: each entry with a TK_PROTO_NAME name and
-// a string time, in the server's order; anything else gives [].
 function tkProtoList(value: unknown): PrototypeEntry[] {
   return Array.isArray(value)
     ? value.flatMap((entry) => (isRecord(entry) && typeof entry.name === 'string' && TK_PROTO_NAME.test(entry.name) && typeof entry.modified === 'string' ? [{ name: entry.name, modified: entry.modified }] : []))
     : [];
 }
 
-// The prototypes of ticket key as a payload or a read gives them: every read replaces the list.
 function tkProtosSeen(key: string, value: unknown): void {
   tkProtos.key = key;
   tkProtos.list = tkProtoList(value);
 }
 
-// A prototype's page, at the root, through the dashboard's cookie: never under the token.
+// Use the root path with the dashboard cookie to keep the access token out of prototype links.
 function tkProtoHref(key: string, name: string): string {
   return `/prototypes/${jobPath(key)}/${name}`;
 }
 
-// The ticket's prototypes in the Planning conversation card, newest first: each its time and a link
-// that opens it in a new tab; nothing when the ticket has none.
 function tkProtoLines(key: string): HTMLElement[] {
   const list = tkProtos.key === key ? tkProtos.list : [];
   if (list.length === 0) {
@@ -66,13 +48,11 @@ function tkProtoLines(key: string): HTMLElement[] {
   return [el('div', 'fs13', 'Prototypes the planner made, newest first:'), items];
 }
 
-// The count of the answers of Start the planner and End for ticket key so far: a read records it
-// when sent.
 function tkPlannerAnswers(key: string): number {
   return tkPlanner.answers.get(key) ?? 0;
 }
 
-// A session of the server's view (src/dashboard-context.ts plannerSessionView), else null.
+// A null result_of means the session started without a message about a job iteration.
 function tkPlannerSession(value: unknown): PlannerSessionView | null {
   if (!isRecord(value)) {
     return null;
@@ -83,20 +63,15 @@ function tkPlannerSession(value: unknown): PlannerSessionView | null {
     : null;
 }
 
-// The session's link, only a TK_PLANNER_LINK one.
 function tkPlannerHref(session: PlannerSessionView | null): string | null {
   return session !== null && session.link !== null && TK_PLANNER_LINK.test(session.link) ? session.link : null;
 }
 
-// Whether the page shows ticket key: only then do a read and an answer of Start or End change the
-// session shown (the page opened on a ticket reads its session with its payload).
 function tkPlannerShows(key: string): boolean {
   return ui.screen === 'ticket' && ui.ticket === key;
 }
 
-// An answer of Start the planner or End for ticket key: it counts for that ticket whether or not the
-// page shows it (a read of it sent before is not applied), and its session is shown when the page
-// shows that ticket; a ticket the page left leaves the shown one, its reads and their timer alone.
+// Count replies even after navigation so a later visit can discard an older read.
 function tkPlannerAnswered(key: string, session: PlannerSessionView | null): void {
   tkPlanner.answers.set(key, tkPlannerAnswers(key) + 1);
   if (tkPlannerShows(key)) {
@@ -104,10 +79,7 @@ function tkPlannerAnswered(key: string, session: PlannerSessionView | null): voi
   }
 }
 
-// The session of ticket key as a read or an answer gives it. answers: tkPlannerAnswers(key) when a
-// read was sent; a read older than the ticket's last answer changes nothing (an answer passes none). Another
-// ticket's session is forgotten first; one shown before and gone now has ended. While one runs, the
-// next read comes after TK_PLANNER_POLL_MS, on one timer.
+// For a read, pass the reply count from when it started. Start and End replies omit it.
 function tkPlannerSeen(key: string, session: PlannerSessionView | null, answers?: number): void {
   if (answers !== undefined && answers !== tkPlannerAnswers(key)) {
     return;
@@ -123,11 +95,8 @@ function tkPlannerSeen(key: string, session: PlannerSessionView | null, answers?
   tkPlanner.timer = session === null ? null : setTimeout(() => void tkPlannerRead(key), TK_PLANNER_POLL_MS);
 }
 
-// GET api/tickets/<ws>/<ticket>/planner while the page shows ticket key: none once it shows another
-// ticket or page (opening it again reads the payload, and the reads go on from there); while the
-// page is hidden there is no read and the timer goes on; a failed read keeps the session and the
-// prototypes shown. The answer's prototypes replace the list whatever Start's and End's answers,
-// once the page still shows the ticket (the answer of a ticket left never replaces another's).
+// While the tab is hidden, keep the timer without fetching.
+// A Start or End reply supersedes the session in an older read, which can still update prototypes.
 async function tkPlannerRead(key: string): Promise<void> {
   tkPlanner.timer = null;
   if (!tkPlannerShows(key) || tkPlanner.key !== key) {
@@ -135,14 +104,14 @@ async function tkPlannerRead(key: string): Promise<void> {
   }
   const answers = tkPlannerAnswers(key);
   let session = tkPlanner.session;
-  // The answer's prototypes, as it gave them; none read yet.
+  // Null means no successful read. A response without prototypes clears the list.
   let prototypes: { value: unknown } | null = null;
   if (document.visibilityState !== 'hidden') {
     try {
       const answer = await getJson(`api/tickets/${jobPath(key)}/planner`);
       session = tkPlannerSession(fieldOf(answer, 'session'));
       prototypes = { value: fieldOf(answer, 'prototypes') };
-    } catch { // no answer, an HTTP error or a body that is not JSON: the session and the prototypes shown stay until the next read
+    } catch { // A fetch or JSON error leaves the session and prototypes as shown.
     }
   }
   if (tkPlannerShows(key)) {
@@ -154,9 +123,6 @@ async function tkPlannerRead(key: string): Promise<void> {
   }
 }
 
-// The session's line in the Planning block: for a ticket Claude Code plans, and for any ticket whose
-// session runs or starts (so a running one can always be ended): that it starts, that it runs (with
-// End, asked first), that it ended, or that none runs.
 function tkPlannerLines(key: string, row: TicketEntry): HTMLElement[] {
   const session = tkPlanner.key === key ? tkPlanner.session : null;
   const starting = state.setupPending.has(`planner:${key}`);
@@ -184,9 +150,7 @@ function tkPlannerLines(key: string, row: TicketEntry): HTMLElement[] {
   return [line, acts];
 }
 
-// The one Open the conversation link: the running planner session's valid link (tkPlannerHref),
-// else the ticket's stored planning chat (planningChatHref) unless it is a ChatGPT prefill URL;
-// null without either.
+// Prefer the live session link. A ChatGPT prefill would start a new conversation.
 function tkConversationHref(key: string, row: TicketEntry): string | null {
   const session = tkPlannerHref(tkPlanner.key === key ? tkPlanner.session : null);
   if (session !== null) {
@@ -196,9 +160,6 @@ function tkConversationHref(key: string, row: TicketEntry): string | null {
   return chat !== null && !chat.startsWith(CHATGPT_PREFILL_URL) ? chat : null;
 }
 
-// Plan: for ChatGPT a new conversation with the first message (its prefilled link), or, when the
-// link would be too long, the message copied to paste; for Claude Code Start the planner (a running
-// session is reused).
 function tkPlanButton(key: string, row: TicketEntry): HTMLElement {
   const url = tkConversationUrl(row);
   if (row.owner !== 'claude_code' && url !== null) {
@@ -215,9 +176,6 @@ function tkPlanButton(key: string, row: TicketEntry): HTMLElement {
   return plan;
 }
 
-// Start the planner, and Create & plan with Claude Code (setup.js): POST
-// api/tickets/<ws>/<ticket>/planner with {}, once at a time (tkPost); the answer's session is shown
-// at once while the page shows the ticket, a refusal goes to the toast.
 function tkPlannerStart(key: string): Promise<void> {
   return tkPost(`planner:${key}`, `api/tickets/${jobPath(key)}/planner`, {}, (result) => {
     tkPlannerAnswered(key, tkPlannerSession(fieldOf(result, 'session')));
@@ -225,8 +183,6 @@ function tkPlannerStart(key: string): Promise<void> {
   }, 'Starting the planner failed');
 }
 
-// End, once confirmed (setup.js submitTicketConfirm): POST .../planner/stop with {}, once at a time
-// (tkPost); the page then shows the session ended, while it shows the ticket.
 function tkPlannerStop(key: string): Promise<void> {
   return tkPost(`planner-stop:${key}`, `api/tickets/${jobPath(key)}/planner/stop`, {}, (result) => {
     tkPlannerAnswered(key, null);
@@ -234,19 +190,13 @@ function tkPlannerStop(key: string): Promise<void> {
   }, 'Ending the planner failed');
 }
 
-// ---------- Discuss the result on the job page of a waiting job Claude Code plans ----------
+// Discussing a job result
 
-// The planner session of the waiting job the job page shows, apart from tkPlanner (the ticket
-// page's): its job ("<ws>/<ticket>") and iteration, the session as last read or answered (null:
-// none runs), whether a read is out, the timer of the next read, per job key the count of the
-// answers of Discuss the result (a read sent before the last one is not applied), and the count of
-// the times the page left the job (visits: a read sent before the last one is dropped whole).
 const jobPlanner: { key: string | null; iteration: number | null; session: PlannerSessionView | null; reading: boolean; timer: ReturnType<typeof setTimeout> | null; answers: Map<string, number>; visits: number } = {
   key: null, iteration: null, session: null, reading: false, timer: null, answers: new Map(), visits: 0,
 };
 
-// Whether the job page shows job key (its Stream, Changes or Merge request screen) and it is a job
-// Claude Code plans that waits for the user: only then is its session read.
+// Discuss is available while the job waits for the user or for its merge.
 function jobPlannerShows(key: string): boolean {
   if (ui.job !== key || !['stream', 'changes', 'mr'].includes(ui.screen)) {
     return false;
@@ -255,10 +205,7 @@ function jobPlannerShows(key: string): boolean {
   return planner?.owner === 'claude_code' && planner.discuss !== null;
 }
 
-// The job page draws the planner block of a waiting job Claude Code plans (renderPlanner, its one
-// caller): another job's state is dropped and a read starts; the same job at another iteration
-// reads at once, its session kept; else a read only when none is out and no timer is armed, so a
-// redraw sends nothing (leaving the job and coming back finds the timer gone and reads at once).
+// Read immediately on an iteration change. Ordinary redraws reuse the pending read or timer.
 function jobPlannerWatch(job: JobRow): void {
   const key = keyOf(job);
   if (jobPlanner.key !== key) {
@@ -273,29 +220,19 @@ function jobPlannerWatch(job: JobRow): void {
   void jobPlannerRead(key);
 }
 
-// The job page draws its planner block without a waiting job Claude Code plans: no job's detail
-// (select clears it each time the page opens a job, so leaving a job and coming back passes here),
-// or a job that does not wait or that ChatGPT plans. The page has left the job of jobPlanner: the
-// timer is cleared, no read counts as out, and a read sent before is dropped whole when it answers;
-// the session shown stays until the next read.
+// Invalidate in-flight reads even when the user leaves and reopens the same job.
 function jobPlannerLeave(): void {
   clearTimeout(jobPlanner.timer ?? undefined);
   Object.assign(jobPlanner, { timer: null, reading: false, visits: jobPlanner.visits + 1 });
 }
 
-// The next read of job key's session, after TK_PLANNER_POLL_MS, on one timer.
 function jobPlannerArm(key: string): void {
   clearTimeout(jobPlanner.timer ?? undefined);
   jobPlanner.timer = setTimeout(() => void jobPlannerRead(key), TK_PLANNER_POLL_MS);
 }
 
-// GET api/tickets/<ws>/<ticket>/planner while the job page shows job key waiting: none once it
-// shows another job or page, or the job no longer waits (no timer either); while the page is
-// hidden no read, the timer goes on. An answer that comes once the page left the job (another job,
-// another page, the job left and opened again, or the job no longer waiting) is dropped whole: no
-// change of the session, the read out, the timer or the page; else its session replaces the one
-// shown unless an answer of Discuss the result came after it was sent (a failed read keeps what is
-// shown), and the next read is armed.
+// A read from a previous visit changes nothing, including the timer.
+// Keep the Discuss session if its reply arrived after the poll was sent.
 async function jobPlannerRead(key: string): Promise<void> {
   jobPlanner.timer = null;
   if (jobPlanner.key !== key || !jobPlannerShows(key)) {
@@ -308,11 +245,10 @@ async function jobPlannerRead(key: string): Promise<void> {
   jobPlanner.reading = true;
   const answers = jobPlanner.answers.get(key) ?? 0;
   const visits = jobPlanner.visits;
-  // The answer's session, once read.
   let read: { session: PlannerSessionView | null } | null = null;
   try {
     read = { session: tkPlannerSession(fieldOf(await getJson(`api/tickets/${jobPath(key)}/planner`), 'session')) };
-  } catch { // no answer, an HTTP error or a body that is not JSON: the session shown stays until the next read
+  } catch { // A fetch or JSON error leaves the session as shown.
   }
   if (jobPlanner.key !== key || jobPlanner.visits !== visits || !jobPlannerShows(key)) {
     return;
@@ -325,11 +261,6 @@ async function jobPlannerRead(key: string): Promise<void> {
   renderComposer();
 }
 
-// Discuss the result without a session: POST api/tickets/<ws>/<ticket>/planner/discuss with {},
-// once at a time (state.setupPending "discuss:<key>"), the composer drawn before and after. Its
-// answer counts for the job (a read sent before is not applied) and, while the page shows the
-// job, its session is shown and the next read comes TK_PLANNER_POLL_MS later; the outcome goes
-// to the toast.
 async function jobPlannerDiscuss(key: string): Promise<void> {
   const id = `discuss:${key}`;
   if (state.setupPending.has(id)) {
@@ -358,12 +289,7 @@ async function jobPlannerDiscuss(key: string): Promise<void> {
   renderComposer();
 }
 
-// Discuss the result of a waiting job Claude Code plans, in the planner block (inMenu false) or as
-// a ready job's More ▾ items (inMenu true). No session known: the button that starts one (its
-// label while the start is out). A session with a TK_PLANNER_LINK link: that link in a new tab; the
-// click copies the message to paste, unless the session was started on this iteration's result.
-// Any other session: the line that it runs (in More ▾ the note of a disabled item), then Copy the
-// message for the planner unless it was started on this result.
+// A session started for this iteration already has the result message.
 function jobPlannerControls(job: JobRow, inMenu: boolean): HTMLElement[] {
   const key = keyOf(job);
   const session = jobPlanner.key === key ? jobPlanner.session : null;
@@ -382,7 +308,7 @@ function jobPlannerControls(job: JobRow, inMenu: boolean): HTMLElement[] {
     link.id = 'planner-discuss-link';
     const message = job.planner.discuss?.message;
     if (!fresh && typeof message === 'string') {
-      // The copy happens in the click, which the browser allows; the link opens the tab as well.
+      // Copy inside the click to keep the browser's user activation for clipboard access.
       link.addEventListener('click', () => copyValue(message, byIdAs('planner-copy-text', 'textarea'), (text) => toast({ level: 'info', text: `${text} The message for the planner: paste it into the session.` })));
     }
     link.setAttribute('title', fresh ? 'Opens the planner session, which got the message about this result' : 'Opens the planner session; the message about the result is copied, to paste there');
@@ -401,12 +327,6 @@ function jobPlannerControls(job: JobRow, inMenu: boolean): HTMLElement[] {
   return [line, ...copy];
 }
 
-// The ticket page's Planning block (a planner Task's; a Jira plan shows planning-source.js's Jira
-// source card instead): "Plan with: ChatGPT · Claude Code" (the one in use pressed, the other
-// switches); Plan and the one Open the conversation link; what the planner's new version does (by
-// the workspace's automatic checks); the planner session's line (for Claude Code, or a session that
-// runs or starts); the prototypes, newest first; then, folded, the first message with Copy and the
-// ticket's planning chat link with Save and Remove.
 function tkConversation(row: TicketEntry): HTMLElement {
   const key = keyOf(row);
   const url = tkConversationUrl(row);
@@ -442,9 +362,8 @@ function tkConversation(row: TicketEntry): HTMLElement {
   if (row.owner === 'claude_code') {
     folded.push(el('span', 'fs12 muted', 'Or paste it into a Claude Code session that has the software-factory MCP server (see the planning guide).'));
   }
-  // The ticket's planning chat link, saved or removed here (the stored one opens through Open the conversation).
   folded.push(chatLinkField('tk', key, typeof row.planning_chat === 'string' ? row.planning_chat : null, (what) => ({ tk: `chat-${what}` })));
-  // The copy-fallback textarea must exist while a copy runs: the fold keeps it drawn, hidden.
+  // Keep the fallback textarea mounted even when folded so Copy can find it.
   content.push(tkFold('message', 'First message', ...folded));
   return tkCard('Planning', null, ...content);
 }

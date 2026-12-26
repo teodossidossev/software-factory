@@ -1,13 +1,5 @@
-// A delta round: a review round of an iteration published after a clean round. The clean round is
-// the job's baseline (job.json's clean, set at the deciding clean verdict); every later iteration
-// carries in meta.json its delta from the baseline's tree (built at publish, src/patch.ts; recorded
-// as skipped when it can no longer be rebuilt for the review), and its round judges that delta,
-// with the rest of the change accepted. This module holds the records
-// (the clean baseline, the iteration's delta), the judged paths (the delta's and those whose mark
-// changed since the baseline), the filter of the items outside the delta (an item's outside_delta),
-// the gate decision of a delta round and the lines of its prompt. It is pure: it imports no value
-// of a module that reaches jobs.ts; the Execution (src/execution/reviews.ts, turns.ts) reads the
-// inputs and passes its reads in (DeltaReads).
+// Review changes from the last clean iteration. Use the already accepted changes as context.
+// Keep runtime imports independent of jobs.ts.
 import * as z from 'zod/v4';
 import { changedLines, fullRulePaths, type GateDecision, gateDecision, type GateLevelInput, type PathRules } from './gate-level.js';
 import type { UserMessage } from './job-stream.js';
@@ -15,9 +7,7 @@ import type { FileChange, GateRecord, IterationMeta, ReviewRecord } from './jobs
 import type { TreeChange } from './patch.js';
 import type { ReviewItem } from './review.js';
 
-// job.json's clean: the last deciding clean verdict of the job (the glossary's Clean), at
-// iteration, at when it was applied, with the job's gate_fixes then. Set once per iteration (a job
-// picked up again keeps it); an Accept over a stop sets none. Absent: no clean round yet.
+// job.json stores the last deciding clean verdict. Accepting a stop leaves this record alone.
 export const cleanSchema = z.strictObject({
   iteration: z.number().int().min(1),
   at: z.iso.datetime(),
@@ -25,26 +15,17 @@ export const cleanSchema = z.strictObject({
 });
 export type CleanBaseline = z.output<typeof cleanSchema>;
 
-// meta.json's delta, on an iteration published after a clean round (from, its iteration): the
-// baseline's tree and the delta's files (git diff --no-renames from_tree to the iteration's
-// commit_tree, limited to the paths of either iteration's file list; each path's marks as the
-// iteration's file list gives them, or the baseline's for a path the delta took out of the change;
-// the counts from the delta), or why it could not be built (skipped: the round reviews the whole
-// change). Absent: the iteration was reviewed whole.
+// meta.json stores the baseline tree and changed files from a diff without renames, limited to
+// paths in either iteration's file list. Review the whole change if delta is missing or skipped.
 export type IterationDelta = { from: number; from_tree: string; files: FileChange[] } | { from: number; skipped: string };
 export type BuiltDelta = Extract<IterationDelta, { files: FileChange[] }>;
 
-// An item's reason to stand on code outside the delta (ReviewItem's outside_delta): none, the delta
-// breaks that file (problem says which delta line, or what the delta requires there), or a user
-// message after the clean round asks for it (problem cites it).
 export const OUTSIDE_DELTA = ['', 'broken_by_delta', 'asked_by_user'] as const;
 export const OUTSIDE_DELTA_DESCRIPTION = 'Only in a delta round, for an item on a file outside the delta: "broken_by_delta" (say in problem which delta line breaks it, or what the delta requires there) or "asked_by_user" (cite the user message after the clean round); otherwise "".';
 
-// The marks of a path a delta round compares with the baseline's.
 const markOf = (file: FileChange): string => `${file.sensitive} ${file.scope}`;
 
-// The delta's files from the trees' changes: the marks of files (the new iteration's list), else
-// of baseFiles (the baseline's), else none; the counts from changes.
+// Keep the baseline's sensitivity and scope when a delta path leaves the iteration's file list.
 export function deltaFiles(changes: readonly TreeChange[], files: readonly FileChange[], baseFiles: readonly FileChange[]): FileChange[] {
   return changes.map((change) => {
     const marked = files.find((file) => file.path === change.path) ?? baseFiles.find((file) => file.path === change.path);
@@ -55,10 +36,8 @@ export function deltaFiles(changes: readonly TreeChange[], files: readonly FileC
   });
 }
 
-// The judged paths of an iteration: the paths of its built delta and every path of its change
-// (files) whose mark (sensitive, scope) differs from the baseline's (baseFiles; a path the baseline
-// did not change has none). undefined, every path of the change, when the iteration has no built
-// delta or the baseline's file list is not known.
+// Changes to sensitivity or scope need review even without a text change.
+// Undefined means review the whole change.
 export function judgedPaths(files: readonly FileChange[] | undefined, delta: IterationDelta | undefined, baseFiles: readonly FileChange[] | undefined): Set<string> | undefined {
   if (delta === undefined || !('files' in delta) || baseFiles === undefined) {
     return undefined;
@@ -73,13 +52,11 @@ export function judgedPaths(files: readonly FileChange[] | undefined, delta: Ite
   return judged;
 }
 
-// The files of the change on judged paths (judgedPaths; undefined: all of them).
 export function judgedFiles(files: FileChange[] | undefined, judged: ReadonlySet<string> | undefined): FileChange[] | undefined {
   return files === undefined || judged === undefined ? files : files.filter((file) => judged.has(file.path));
 }
 
-// The judged paths of an iteration's meta.json (judgedPaths), with the baseline's meta.json read
-// by read; a baseline that cannot be read, or holds no file list, leaves every path judged.
+// Review the whole change if the baseline file list is unavailable.
 export async function judgedOf(meta: IterationMeta | undefined, read: (iteration: number) => Promise<IterationMeta | undefined>): Promise<Set<string> | undefined> {
   const delta = meta?.delta;
   if (meta === undefined || delta === undefined || !('files' in delta)) {
@@ -94,39 +71,29 @@ export async function judgedOf(meta: IterationMeta | undefined, read: (iteration
   return judgedPaths(meta.files, delta, base?.files);
 }
 
-// The paths of a delta reviewed whole: those a full rule of the gate level names (fullRulePaths);
-// every one when the Task's may_touch could not be read (mayTouch undefined).
+// Review the full change on each delta path if the Task's may_touch could not be read.
 export function wholePaths(delta: BuiltDelta, rules: Omit<PathRules, 'mayTouch'> & { mayTouch: readonly string[] | undefined }): string[] {
   const paths = delta.files.map((file) => file.path);
   return rules.mayTouch === undefined ? paths : fullRulePaths(paths, { ...rules, mayTouch: rules.mayTouch });
 }
 
-// An item's path as a file: without a leading ./ and a trailing :line or :a-b.
 export const itemPath = (path: string): string => path.replace(/^(?:\.\/)+/, '').replace(/:\d+(?:-\d+)?$/, '');
 
-// What the filter of a delta round reads.
 export interface OutsideInput {
-  // The delta's paths; the whole paths (wholePaths) are among them.
   delta: ReadonlySet<string>;
-  // Which of the items' paths (itemPath) are files of the iteration's tree; undefined when that
-  // read failed: nothing is dropped.
+  // The finding paths verified as files in the tree. Undefined means keep every finding.
   files: ReadonlySet<string> | undefined;
-  // The baseline: a user message counts for asked_by_user only when its at is later than clean.at.
   clean: Pick<CleanBaseline, 'at'>;
   messages: readonly UserMessage[];
 }
 
-// Whether a user message was sent after the clean round (its at later than at; at null never).
 export function askedAfter(messages: readonly UserMessage[], at: string): boolean {
   const since = Date.parse(at);
   return messages.some((message) => message.at !== null && Date.parse(message.at) > since);
 }
 
-// The items of a delta round's verdict it keeps, and those it drops: an item on a file of the
-// tree outside the delta stands only with outside_delta broken_by_delta, or asked_by_user when a
-// user message came after the clean round. An item whose path is empty or not a file of the tree
-// (a directory, a glob, a path that is not there) is kept, and so is every item when the tree's
-// files could not be read.
+// Apply the outside-delta rules only to paths known to be files in the iteration tree.
+// For asked_by_user, require a message after the clean verdict.
 export function outsideDelta(items: readonly ReviewItem[], input: OutsideInput): { kept: ReviewItem[]; dropped: ReviewItem[] } {
   const asked = askedAfter(input.messages, input.clean.at);
   const kept: ReviewItem[] = [];
@@ -141,7 +108,6 @@ export function outsideDelta(items: readonly ReviewItem[], input: OutsideInput):
   return { kept, dropped };
 }
 
-// A verdict as it is stored: an item's outside_delta only when the reviewer gave a reason.
 export function withoutEmptyReasons<T extends { items: ReviewItem[] }>(output: T): T {
   return {
     ...output,
@@ -155,24 +121,18 @@ export function withoutEmptyReasons<T extends { items: ReviewItem[] }>(output: T
   };
 }
 
-// What a delta round reads of the job; the Execution gives it.
 export interface DeltaReads {
   meta(iteration: number): Promise<IterationMeta>;
   messages(): Promise<UserMessage[]>;
-  // Which of paths are files of tree in the job's worktree (filesOfTree of src/patch.ts).
+  // Return paths that are blobs in the iteration tree.
   filesOf(tree: string, paths: string[]): Promise<ReadonlySet<string>>;
-  // The text of the change between two trees, limited to paths, and whether it was cut at the
-  // Patch size limit (treeDiff of src/patch.ts).
   diff(from: string, to: string, paths: string[]): Promise<{ patch: Buffer; truncated: boolean }>;
-  // The Patch text per file (fileSections of src/patch.ts).
   sections(patch: string): Map<string, string>;
-  // Writes an iteration's meta.json again: its delta skipped because it could not be rebuilt.
+  // Persist a skipped delta in the iteration's meta.json.
   record(meta: IterationMeta): Promise<void>;
 }
 
-// The items of a verdict on the job's iteration that its delta round keeps and drops
-// (outsideDelta). Nothing is dropped outside a delta round (no built delta, or a clean baseline
-// that is not the delta's), nor when the iteration's meta.json or tree cannot be read.
+// Filter only when the built delta matches the current clean baseline.
 export async function dropOutside(job: { iteration: number; clean?: CleanBaseline }, items: ReviewItem[], reads: DeltaReads): Promise<{ kept: ReviewItem[]; dropped: ReviewItem[] }> {
   const none = { kept: items, dropped: [] };
   if (items.length === 0 || job.clean === undefined) {
@@ -198,8 +158,6 @@ export async function dropOutside(job: { iteration: number; clean?: CleanBaselin
   return outsideDelta(items, { delta: new Set(delta.files.map((file) => file.path)), files, clean: job.clean, messages: await reads.messages() });
 }
 
-// A verdict record without the items its delta round drops (dropOutside), and those items; a
-// record without a verdict as it is.
 export async function withinDelta<R extends ReviewRecord | GateRecord>(job: { iteration: number; clean?: CleanBaseline }, record: R | undefined, reads: DeltaReads): Promise<[R | undefined, ReviewItem[]]> {
   if (record === undefined || !('verdict' in record)) {
     return [record, []];
@@ -208,14 +166,12 @@ export async function withinDelta<R extends ReviewRecord | GateRecord>(job: { it
   return [{ ...record, items: kept }, dropped];
 }
 
-// The job with its iteration as the clean baseline, at at; the job itself when its clean names that
-// iteration already (a job picked up again).
+// Keep the original time and fix count when resuming the same clean iteration.
 export function withClean<J extends { iteration: number; gate_fixes: number; clean?: CleanBaseline }>(job: J, at: string): J {
   return job.clean?.iteration === job.iteration ? job : { ...job, clean: { iteration: job.iteration, at, gate_fixes: job.gate_fixes } };
 }
 
-// The files of the change at iteration on its judged paths (judgedOf); undefined when its meta.json
-// cannot be read or holds no file list.
+// Undefined means the iteration's file list is unavailable. An empty list means no judged files.
 export async function judgedChange(iteration: number, read: (iteration: number) => Promise<IterationMeta | undefined>): Promise<FileChange[] | undefined> {
   let meta: IterationMeta | undefined;
   try {
@@ -227,16 +183,12 @@ export async function judgedChange(iteration: number, read: (iteration: number) 
   return judgedFiles(meta?.files, await judgedOf(meta, read));
 }
 
-// The material of a delta round (ReviewInput's delta): the baseline's iteration and tree, the
-// delta's text, the whole paths and their sections of the iteration's Patch, the whole change's
-// file list (accepted_change) and its files on judged paths (marked_paths).
 export interface DeltaMaterial {
   from: number;
   fromTree: string;
-  // The iteration's commit_tree: git diff fromTree toTree is the delta, untracked new files included.
+  // The saved tree includes the iteration's new untracked files.
   toTree: string;
   patch: Buffer;
-  // Whether patch was cut at the Patch size limit as it was rebuilt: the review's note says so.
   patchCut: boolean;
   wholePaths: string[];
   whole: Buffer;
@@ -244,8 +196,6 @@ export interface DeltaMaterial {
   marked: FileChange[] | undefined;
 }
 
-// The text of the built delta of meta rebuilt from its two trees, with the iteration's tree; or why
-// it cannot be: no commit_tree, or Git cannot compare the trees (a tree object gone, a Git failure).
 async function rebuilt(meta: IterationMeta, delta: BuiltDelta, reads: DeltaReads): Promise<{ patch: Buffer; truncated: boolean; toTree: string } | string> {
   const toTree = meta.commit_tree;
   if (toTree === undefined) {
@@ -259,14 +209,10 @@ async function rebuilt(meta: IterationMeta, delta: BuiltDelta, reads: DeltaReads
   }
 }
 
-// meta with its delta skipped, with why: once recorded (reads.record), the round's gate level,
-// prompt, filter and judged paths, which all read meta.json, take the whole change.
 const skippedMeta = (meta: IterationMeta, delta: BuiltDelta, why: string): IterationMeta => ({ ...meta, delta: { from: delta.from, skipped: why } });
 
-// The iteration's meta.json as a round's gate level reads it: a built delta that can no longer be
-// rebuilt is recorded as skipped (skippedMeta) and returned so, the round whole. Throws when
-// meta.json cannot be read; a record that fails is logged, and the review meets the delta again
-// (deltaMaterial).
+// Use the whole change for the gate if the delta cannot be rebuilt, even if saving that fails.
+// Reading meta.json can throw. If saving fails, the review reads the original delta again.
 export async function checkedMeta(iteration: number, reads: DeltaReads): Promise<IterationMeta> {
   const meta = await reads.meta(iteration);
   const delta = meta.delta;
@@ -282,11 +228,8 @@ export async function checkedMeta(iteration: number, reads: DeltaReads): Promise
   return skipped;
 }
 
-// The material of the iteration of meta, with patch its Patch; undefined without a built delta, or
-// when its text can no longer be rebuilt (it went after checkedMeta, or no gate level was decided
-// in this round): the delta is then recorded as skipped (skippedMeta) and the round reviews the
-// whole change. Throws only when that record fails: the review fails visibly rather than judge the
-// whole change in a round whose filter would still read the delta.
+// Save a skipped delta before falling back to whole review. If the write fails, abort
+// the review so its filter cannot drop findings using the stale delta.
 export async function deltaMaterial(meta: IterationMeta, patch: Buffer, rules: Parameters<typeof wholePaths>[1], reads: DeltaReads): Promise<DeltaMaterial | undefined> {
   const delta = meta.delta;
   if (delta === undefined || !('files' in delta)) {
@@ -309,12 +252,8 @@ export async function deltaMaterial(meta: IterationMeta, patch: Buffer, rules: P
 
 const counted = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
-// The gate decision of a round (gate-level.json without its time). Outside a delta round (no delta
-// on the iteration's meta.json): gateDecision with the job's gate fixes, or without the Claude
-// review full with 'no Claude review'. In a round after the clean baseline the gate's fixes count
-// from it (gateFixes minus the baseline's): a built delta is decided on the delta's files, its
-// reasons beginning with 'delta since iteration N: F files, L lines', its counts the delta's; a
-// skipped one on the whole change (input), with 'whole change: <why>' last.
+// Count only fixes after the matching clean baseline.
+// Use the saved file counts for a built delta because the diff text may have been cut.
 export function roundGateDecision(input: GateLevelInput, job: { claudeReview: boolean; gateFixes: number; clean: CleanBaseline | undefined }, delta: IterationDelta | undefined): GateDecision {
   const baseline = delta !== undefined && job.clean?.iteration === delta.from ? job.clean : undefined;
   const fixes = baseline === undefined ? job.gateFixes : Math.max(0, job.gateFixes - baseline.gate_fixes);
@@ -339,8 +278,6 @@ export function roundGateDecision(input: GateLevelInput, job: { claudeReview: bo
   return { ...decision, reasons: [since, ...decision.reasons] };
 }
 
-// The lines that open a delta round's prompt: the baseline, what an item outside the delta needs,
-// the direct callers, and the whole paths when there are any.
 export function deltaLines(material: Pick<DeltaMaterial, 'from' | 'wholePaths'>): string[] {
   const { from } = material;
   return [
@@ -351,7 +288,6 @@ export function deltaLines(material: Pick<DeltaMaterial, 'from' | 'wholePaths'>)
   ];
 }
 
-// The lines of <accepted_change>: each path of the whole change with its status and counts.
 export function acceptedLines(change: readonly FileChange[]): string[] {
   return change.length === 0 ? ['None.'] : change.map((file) => `- ${file.path} (${file.status}, +${file.additions} -${file.deletions})`);
 }

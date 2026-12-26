@@ -1,20 +1,4 @@
-// The sf command, loaded by its entry point src/cli.ts. The commands that go to sf serve over its socket (start, say, the queue, the
-// merge request, pause, ...) are the table of src/commands.ts: checked, sent and shown here by it.
-// The others run here: `sf serve`, `sf up` (serve, the tunnel and the browser), `sf workspace
-// add|list|remove`, `sf status|watch|dashboard` (reading the state directory directly), `sf
-// check-task` (a Task check, run here and stored in the state directory), `sf rules`
-// (the coding rules, read here), `sf notify-test`, `sf info`, `sf metrics` (the gate's
-// cost and yield) and `sf budget` (a workspace's budget calibration), both reading the state
-// directory directly (src/metrics-cli.ts), `sf smoke` (the live smoke test,
-// src/live-smoke.ts: its own sf processes on a throwaway repository and state) and `sf
-// run`, the job's runner that sf serve starts (src/runner.ts), and `sf digest [--now]`
-// (the morning digest, through the socket of sf serve), `sf service` (sf serve as a systemd user
-// service, src/service.ts) and `sf update` (the install updated, drained first, src/update.ts) and
-// `sf guard` (the guard, src/guard.ts: run here, no sf serve needed; `sf guard install-hook` writes the pre-push hook)
-// and `sf planner setup` (a workspace's planning copy for Claude Code, src/planning-copy.ts: no sf serve needed)
-// and `sf workflow validate` (a workspace's effective workflow, src/workflow-cli.ts: after the settings files are read).
-// The help is src/cli-usage.ts's.
-// Exit codes: 0 ok, 1 error, 2 usage.
+// Implement the sf CLI. Socket commands share their argument rules with sf serve in commands.ts.
 import { basename, dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -113,38 +97,33 @@ import {
 
 const dashboardOn = (): boolean => process.env.SF_DASHBOARD !== 'off';
 
-// options.tunnel: sf up --no-tunnel's off, over SF_TUNNEL; fromEnvFile: the settings that the settings files gave (sf serve).
 async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] } = {}): Promise<{ dashboard: URL | undefined }> {
   const port = parsePort('SF_PORT', DEFAULT_PORT);
   const dashboardPort = parsePort('SF_DASHBOARD_PORT', DEFAULT_DASHBOARD_PORT);
-  // SF_DASHBOARD_REMOTE_ORIGINS: an invalid value stops the start; not read with the dashboard off.
   const remoteOrigins = dashboardOn() ? dashboardRemoteOrigins() : [];
-  // With them: the remote listener's port and the logins it serves, checked before anything starts.
+  // Check the remote listener settings before starting either listener.
   const remoteLogins = dashboardRemoteLogins(remoteOrigins);
   const remotePort = remoteOrigins.length > 0 ? parsePort('SF_DASHBOARD_REMOTE_PORT', DEFAULT_DASHBOARD_REMOTE_PORT) : DEFAULT_DASHBOARD_REMOTE_PORT;
   if (remoteOrigins.length > 0) {
     checkDashboardPorts(dashboardPort, remotePort);
   }
   const config = loadConfig();
-  // SF_HEALTH, SF_TUNNEL, SF_KEEP_AWAKE and SF_PROCESS_MEMORY_MAX: an invalid value stops the start here.
   const healthOn = healthSetting();
   const keepAwakeOn = keepAwakeSetting();
   const tunnelOn = tunnelSetting() === 'auto' && options.tunnel !== 'off';
-  await limitProcesses(); // before any other program starts: each one inherits the limit
+  await limitProcesses(); // Set the limit before spawning programs so they inherit it.
   const handbook = await prepareStateDir(config.stateDir).then(() => rolesWarning(config.stateDir)).then((line) => void (line === undefined || console.error(line))).then(() => loadHandbook(undefined, []));
-  await plannerMethod(configDir()); // startServer's own reading serves and logs it; one that cannot be read stops the start here, before any job runs
-  // Fail at startup on an invalid registry rather than on the first tool call.
+  await plannerMethod(configDir()); // Check the planner method before recovery can start jobs.
+  // Fail on an invalid registry before serving requests or starting jobs.
   const registry = await loadRegistry();
   registryWarnings(registry).forEach((line) => console.error(line));
-  // The Task checks' parent directory, which every other session denies: made here; an unsafe one (a link, another owner) is one warning, and every Task check then fails with task_check_dir_unsafe.
+  // An unsafe Task check directory blocks checks. Warn here so the service can still start.
   await prepareTaskChecksDir().catch((error: unknown) => console.error(`warning: ${error instanceof Error ? error.message : String(error)}`));
-  // The run queue: an invalid queue.json fails here, as an invalid registry does.
   const queueStore = new QueueStore(config.stateDir, config.maxJobs);
   await queueStore.read();
   const jobs = new JobStore(config.stateDir);
-  // Each notification reads the workspace's notify setting from the registry; the factory's own attempt at a technical failure comes before it.
+  // Hold notifications for technical stops while an automatic retry is planned or running.
   const { notify, settled: notified } = retriedNotifier(stateNotifier(notifyConfig(), jobs, workspaceNotifyMode), jobs, config);
-  // The dashboard starts after recovery; until then its listener is a no-op. So does the run queue's scheduler.
   let dashboard: RunningDashboard | undefined;
   let scheduling = false;
   const reschedule = (job: Job, from: JobState | null): void => {
@@ -153,9 +132,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
       void revisions.wake();
     }
   };
-  // A job of the ticket that runs (non-terminal, not paused) cancels its automatic Task checks.
   let autoChecks: AutoChecks | undefined;
-  // The automatic landing and the automatic update (src/auto-land-serve.ts), made after the recovery: a pass of the landing on every ready or pushed job.
   let landing: ReturnType<typeof startAutoLand> | undefined;
   const landingPass = (job: Job): void => void (job.state === 'ready_for_human_review' || job.state === 'pushed' ? landing?.autoLand.pass() : undefined);
   const onStateChange: StateListener = (job, from, lines) => {
@@ -166,31 +143,20 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     landingPass(job);
   };
   const tests = testHooks();
-  // The Archive of a job whose Task file is active archives the Task file too, through Setup (below).
+  // Archive an active Task file together with its job through Setup.
   const archiveTicket = async (workspace: string, ticket: string, landingId?: string): Promise<Retired | undefined> => (await setup.archiveTicket(workspace, ticket, landingId)).retired;
   const execution = new Execution(config, (name) => resolveWorkspace(name), onStateChange, handbook.text, { ...executionOptions(config, tests), archiveTicket });
-  // The tickets' history: New ticket and Save (Setup) and write_task (the MCP server) record the Task file's writes.
   const history = new TicketHistory(config.stateDir);
-  // The start screen: the registry and the Task files under the Execution's lock (a finished job leaves with its Task file in the action's acquisition); one issue read for Fill, Jira Create and Refresh.
   const importer = issueImporter({ configDir: configDir(), claudePath: config.claudePath, model: config.reviewModel });
+  // Share the Execution lock so a job cannot start while Setup archives or deletes its Task.
   const setup = new Setup({ configDir: configDir(), jobs, exclusive: (work) => execution.exclusive(work), history, handoffDefault: config.handoff, importer, withTicket: (w, t, work) => runQueue.withTicket(w, t, work) });
-  // The morning digest (Generate now, sf digest --now; a scheduled one is notified with its counts), then
-  // its timer and the daily worklog's, with the Worklog service (src/serve-timers.ts).
   const digests = new Digests({
     stateDir: config.stateDir, configDir: configDir(), claudePath: config.claudePath,
     notify: (notification) => sendNotification(notification, notifyConfig()),
   });
   const timers = serveTimers({ stateDir: config.stateDir, configDir: configDir(), digests, exclusive: (work) => execution.exclusive(work), onChange: () => dashboard?.refreshSetup(),
     claudePath: config.claudePath, model: config.reviewModel });
-  // The plain explanation of each stop: the job follower starts one when a job reaches a
-  // new needs_human stop, the start one for each stopped job without; the open pages get it.
   const explainer = new Explainer({ jobs, configDir: configDir(), claudePath: config.claudePath, onWritten: (workspace, ticket) => dashboard?.refreshJob(workspace, ticket) });
-  // The run queue's scheduler: a pass after recovery, on every job state change (sf serve's own and the
-  // runners', below), on every change of the queue; a pass that changed something refreshes every page.
-  // At a usage limit's reset it resumes the parked jobs (or marks them, under wait) and sends one
-  // notification. With the automatic checks the queue starts a ticket only when its plan is ready or
-  // forced, and a ticket added without a check, or found without one once nothing else holds it,
-  // gets one.
   const runQueue = new RunQueue(queueStore, execution, setup, jobs, {
     onChange: () => dashboard?.refreshSetup(),
     notify: (notification) => sendNotification(notification, notifyConfig()),
@@ -199,40 +165,29 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     onQueueChanged: () => void revisions.wake(),
     onAdded: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
     onUnchecked: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
-    // The updating marker: no start or limit reset until the update is over and its jobs run again.
     updating: () => updateMarked(config.stateDir),
-    // A ticket queued by itself (auto_queue) is recorded in its history.
     history,
-    // No queued start while the machine is busy (SF_QUEUE_MAX_LOAD, SF_QUEUE_MIN_MEMORY_GB, SF_QUEUE_MIN_DISK_GB).
     resourceCheck: createQueueResourceCheck({ stateDir: config.stateDir, maxLoad: config.queueMaxLoad, minMemoryGb: config.queueMinMemoryGb, minDiskGb: config.queueMinDiskGb }),
   });
-  // A ready check, automatic or the dashboard's Check, puts its ticket in the queue in a workspace
-  // with auto_queue (addByItself, which reads the workspace's plan check gate again under the lock).
+  // Recheck the gate and the checked Task version under the queue's locks before auto-queueing.
   const queueByItself = (workspace: string, ticket: string, record: CheckRecord): void => {
     void runQueue.addByItself(workspace, ticket, record.sha256, gateReader(configDir())).catch((error: unknown) => console.error(error));
   };
-  // The Task checks: started from the dashboard, read by the Context owner's task_check; an ended
-  // check reaches every page, and the page of the ticket's job gets its detail (its results).
-  // A check's worktree shares the checkout's Git directory: when the last check of the workspace
-  // ended, the config lock its sandbox left goes unless a job runs there.
   const checks: TaskChecks = new TaskChecks({
     ...checkSettings(config, configDir()), resolve: (name) => resolveWorkspace(name),
     onSettled: (workspace, ticket, settled) => {
       dashboard?.refreshSetup([workspace, ticket]);
+      // Another check in this workspace may still need the shared Git config lock.
       if (!checks.runningIn(workspace)) {
         void execution.afterTaskCheck(workspace, ticket);
       }
-      // The dashboard's Check that ended ready queues as an automatic one does (onReady).
       if (!settled.auto && settled.record !== undefined && recordVerdict(settled.record) === 'ready') {
         queueByItself(workspace, ticket, settled.record);
       }
-      // A queued ticket may be ready after this check, or its plan due for a revision.
       void runQueue.schedule();
       void revisions.wake();
     },
   });
-  // The factory's plan revision of queued Tasks from their checks' findings (src/plan-revision.ts), with the automatic checks: each
-  // workspace's policy read afresh (its gate with the overlay's patch, its workspaces.json plan_revision), the gate's Codex settings under it.
   const revisions = new PlanRevisions({
     stateDir: config.stateDir, enabled: config.taskCheckAuto, gate: gateReader(configDir()), resolve: (name) => resolveWorkspace(name), entries: async () => (await queueStore.read()).entries,
     queue: runQueue, checks, auto: () => autoChecks, jobs, history, questions: coordinatorQuestions(config.stateDir), codex: codexSettings(config),
@@ -246,63 +201,54 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
       dashboard?.coordinatorChanged();
     },
   });
-  // The automatic Task checks, unless SF_TASK_CHECK_AUTO=off: write_task, the watcher of every workspace's .software-factory
-  // folder, the run queue and its re-check sweep trigger them; a check that ends not ready or failed is notified like a job,
-  // except as task-check-auto.ts says. Those a change scheduled are saved, and armed again at the start (recover, below).
   if (config.taskCheckAuto) {
     autoChecks = new AutoChecks({
       checks, jobs, resolve: (name) => resolveWorkspace(name), parallel: config.taskCheckParallel,
       queued: async () => (await queueStore.read()).entries.map((entry) => ({ ...entry, force: entry.force === true })),
-      ...(tests.taskCheckDelayMs !== undefined ? { delayMs: tests.taskCheckDelayMs } : {}), // a test hook: a shorter time from the last trigger to the check
+      ...(tests.taskCheckDelayMs !== undefined ? { delayMs: tests.taskCheckDelayMs } : {}),
       workspaces: async () => Object.entries((await loadRegistry()).workspaces).map(([name, entry]) => ({ name, workCheckout: entry.read_checkout })),
       onCheckEnded: (record) => {
         dashboard?.refreshSetup();
         void notifyTaskCheck(record, notifyConfig(), workspaceNotifyMode);
       },
       onReady: queueByItself,
-      // The plan revision: full checks while a round's re-check is awaited, no notice of the plans it acts on.
+      // A pending revision recheck requires a full check. Suppress managed not-ready notices.
       fullDue: (workspace, ticket) => revisions.boundaryPending(workspace, ticket), managed: (workspace, ticket) => revisions.managed(workspace, ticket),
       onTaskChanged: () => void revisions.wake(), gate: gateReader(configDir()),
-      // The updating marker: a check due meanwhile is recorded for the catch-up.
+      // Save skipped checks so catch-up can schedule them when the update ends.
       update: { updating: () => updateMarked(config.stateDir), skipped: (workspace, ticket) => recordSkippedCheck(config.stateDir, { workspace, ticket }) },
     });
   }
-  // The port the MCP endpoint bound, once it listens (SF_PORT=0: any free port).
+  // With SF_PORT=0, IPC reports the actual MCP port once it is bound.
   let boundMcpPort: number | undefined;
-  // The socket first: it refuses a second sf serve on the same state before recovery touches it.
+  // Claim the socket before recovery so two servers cannot recover the same state.
   const socket = await listenSocket(config.stateDir, socketHandler({
     execution, queue: runQueue, checks, revisions, digests, worklog: timers.worklog, setup, mcpPort: () => boundMcpPort, toInstall: async () => landing?.updates.waiting(),
     stateDir: config.stateDir, testHooks: tests, onQueueChange: () => dashboard?.refreshSetup(), onCoordinatorChange: () => dashboard?.coordinatorChanged(),
-    // The plan's waiting mark is on the tickets payload: the open pages get the tickets again.
     onPlannerChanged: (workspace, ticket) => dashboard?.refreshSetup([workspace, ticket]),
   }));
   let server;
-  // The updating marker at the start, only read here: an update to finish once this start is over (a start that fails leaves
-  // it to the next sf serve), or one that is not over. Under both, recovery repairs the states but starts no runner.
   let atStart: Awaited<ReturnType<typeof markerAtServeStart>>;
   try {
-    // The state format: a newer one is refused (state_too_new) before anything reads it.
+    // Refuse newer job state before recovery reads or changes it.
     await checkStateVersion(config.stateDir);
-    // The MCP token: made on the first start; an invalid file stops the start.
     const narrowed = await ensureMcpToken(config.stateDir);
     if (narrowed !== undefined) {
       console.error(`warning: ${narrowed}`);
     }
+    // Read the update marker without clearing it so a failed start leaves it for the next start.
     atStart = await markerAtServeStart(config.stateDir);
-    await execution.recover({ startRunners: !atStart.gated && atStart.finish === undefined }); // under a marker the catch-up starts them
+    // Update catch-up starts any runners held here.
+    await execution.recover({ startRunners: !atStart.gated && atStart.finish === undefined });
     server = await startServer(port, config.stateDir, handbook, await packageVersion(), execution, checks, history, runQueue, autoChecks, configDir());
     boundMcpPort = server.port;
   } catch (error) {
     await socket.close();
     throw error;
   }
-  // The tunnel with SF_TUNNEL=auto and a tunnel profile: started once serve answers, below.
   const tunnel = tunnelOn && existsSync(tunnelProfile()) ? new TunnelChild({
     script: tunnelScript(), stateDir: config.stateDir, address: tunnelHealthAddress(), token: () => readMcpToken(config.stateDir),
   }) : undefined;
-  // The health checks, unless SF_HEALTH=off (src/recovery.ts): every CHECK_EVERY_MS (logins
-  // hourly), the traffic light of the dashboard, one notification when a check turns down or is ok
-  // again, the tunnel's recovery and the sandbox reaper before each sandboxes check.
   const upkept = upkeep({
     health: healthOn, tunnel, roots: () => factoryRoots(config), watch: new OrphanWatch(() => factoryRoots(config)),
     deps: healthDeps(config, {
@@ -313,22 +259,18 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     monitor: { onChange: () => dashboard?.healthChanged(), notify: (notification) => sendNotification(notification, notifyConfig()) },
   });
   const healthMonitor = upkept.monitor;
-  // The managed previews of handed-over workflow jobs (src/managed-preview.ts), reconciled once the listeners run.
   const preview = servePreview({ jobs, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, configDir: configDir(), sandboxOn: config.sandbox !== undefined, onChange: (w, t) => dashboard?.refreshJob(w, t) });
   try {
-    await autoChecks?.start(); // the watchers before the dashboard and the recovery: an edit the dashboard saves is seen from its first request on
+    // Start watchers before opening the dashboard so they catch its first Task edit.
+    await autoChecks?.start();
     if (dashboardOn()) {
-      // The ticket page's planner session (src/planner-session.ts), with this service's environment and folders.
       const sessionDeps = { env: process.env, stateDir: config.stateDir, configDir: configDir() };
-      // The planners' prototypes the ticket page links (src/prototypes.ts), in this service's planning folder.
       let prototypes: string | undefined;
       try {
         prototypes = prototypesRoot(planningDir());
       } catch (error) {
         console.error(`warning: ${error instanceof Error ? error.message : String(error)} The dashboard shows no prototypes.`);
       }
-      // The dashboard's actions (DashboardActions: start, approve, abort, say, retryReview,
-      // acceptGate and archiveFinished) run on the same Execution as the socket commands.
       dashboard = await startDashboard(dashboardPort, config.stateDir, jobs, execution, setup, {
         gate: config.gate.on, checks, ...(autoChecks !== undefined ? { autoChecks } : {}), queue: runQueue, onWorkspacesChanged: () => void autoChecks?.rereadWorkspaces(), digests, worklog: timers.worklog, remoteOrigins, remoteLogins, remotePort, workflowEditor: { config, configRoot: configDir() },
         planner: { start: (w, t, result) => startPlanner(w, t, sessionDeps, result), session: (w, t) => plannerSession(w, t, sessionDeps), stop: (w, t) => stopPlanner(w, t, sessionDeps) },
@@ -344,7 +286,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     throw error;
   }
   preview.start();
-  // No token in the output: the service's journal keeps it. sf dashboard prints the URL.
+  // Keep the dashboard token out of the service journal. sf dashboard prints the full URL.
   console.log(dashboard !== undefined
     ? `${SERVER_NAME} dashboard http://127.0.0.1:${dashboard.url.port}/d/${TOKEN_LABEL}/ (sf dashboard prints the full URL)`
     : `${SERVER_NAME} dashboard off (SF_DASHBOARD=off)`);
@@ -359,9 +301,9 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   }
   console.log(`${SERVER_NAME} listening on ${mcpUrl(server.port)}`);
   console.log(`${SERVER_NAME} socket ${socket.path}`);
-  // The runners write the state of their jobs; the dashboard hears of it from disk. A job that left working,
-  // awaiting_review or preparing_mr may free a hand-over that met the sandbox's config lock, and so may sf
-  // serve's start. The run queue hears of both: a runner's job that reached ready_for_human_review frees a slot.
+  // Runners write their state to disk. Follow their changes so they can free queue slots
+  // and unblock hand-over without a request to this server.
+  // A checkpoint write alone can change the confirmation panel without changing the job state.
   const followed = followJobs(jobs, (job, from) => {
     autoChecks?.jobChanged(job);
     explainer.jobChanged(job);
@@ -369,19 +311,18 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     execution.afterJobChange(job, from).catch((error: unknown) => console.error(error));
     reschedule(job, from);
     landingPass(job);
-  }, undefined, { onPreparationEvent: () => dashboard?.refreshJobs(), onCheckpoint: (w, t) => dashboard?.refreshJob(w, t) }); // a run's event in MR preparation: the board's Now line; a checkpoint-only change: the job's confirmation panel
+  }, undefined, { onPreparationEvent: () => dashboard?.refreshJobs(), onCheckpoint: (w, t) => dashboard?.refreshJob(w, t) });
   execution.handOverLocked().catch((error: unknown) => console.error(error));
-  await autoChecks?.recover().catch((error: unknown) => console.error(error)); // the saved automatic checks, before the queue's first pass looks
+  // Restore saved checks before the queue can schedule tickets.
+  await autoChecks?.recover().catch((error: unknown) => console.error(error));
   scheduling = true;
   void runQueue.schedule();
   void revisions.wake();
-  // A pass of the landing now, after the recovery, on every ready or pushed state change and every PASS_EVERY_MS; a look of the update after the timer's.
-  // The updater reads the memory limit of the settings files anew: a value corrected there holds without a restart of sf serve.
+  // Let the updater reload SF_SERVICE_MEMORY_MAX from disk if the shell did not set it.
   const updaterEnv = shellEnv((options.fromEnvFile ?? []).filter((name) => name === 'SF_SERVICE_MEMORY_MAX'));
   landing = startAutoLand(execution, { stateDir: config.stateDir, queueStore, runQueue, setup, checks, revisions, digests, worklog: timers.worklog, packageRoot: PACKAGE_ROOT, updaterEnv, cli: fileURLToPath(new URL('./cli.js', import.meta.url)) });
   timers.start();
-  // The updating marker while sf serve runs: the resume of the jobs of an update that is built or died, under the marker;
-  // its poll; the catch-up once the marker is gone (what the gates held back).
+  // After the update marker clears, resume the work the update held back.
   const catchUp = async (): Promise<void> => {
     void revisions.wake();
     await execution.ensureResumable().catch((error: unknown) => console.error(error));
@@ -402,22 +343,20 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     markerWatch.start();
   }
   explainer.start().catch((error: unknown) => console.error(error));
-  // The pass of merged jobs: a minute after the start, then every 10 minutes; the archived jobs leave every page.
   const archiveMerged = (): void => void execution.archiveMergedJobs().then((done) => done.forEach((job) => dashboard?.onStateChange(job, job.state)), (error: unknown) => console.error(error));
-  const findingsRefresh = startFindingsRefresh(config); // each workspace's findings checklist, once a day (SF_FINDINGS_CHECKLIST)
-  // The laptop stays awake while a job runs (src/keep-awake.ts), unless SF_KEEP_AWAKE=off.
+  const findingsRefresh = startFindingsRefresh(config);
   const keepAwake = keepAwakeOn ? new KeepAwake({ intervalMs: KEEP_AWAKE_EVERY_MS, jobs: () => jobs.list(), command: KEEP_AWAKE_COMMAND }) : undefined;
   keepAwake?.start();
-  // The tunnel's check needs the factory to answer, so it starts here; its group ends with sf serve.
+  // Start the tunnel after MCP is listening so the tunnel's startup check can reach it.
   if (tunnel !== undefined) {
     process.once('exit', () => tunnel.stopNow());
     await tunnel.start();
   } else {
     console.log(`tunnel: not started (${tunnelOn ? `no tunnel profile: ${tunnelProfile()}` : options.tunnel === 'off' ? '--no-tunnel' : 'SF_TUNNEL=off'})`);
   }
-  // The sessions' Bash sandboxes left over: before each sandboxes check, or every REAP_EVERY_MS with SF_HEALTH=off.
   upkept.start();
-  const retries = technicalRetryLook({ jobs, config, execution, notify: stateNotifier(notifyConfig(), jobs, workspaceNotifyMode), refresh: () => dashboard?.refreshJobs() }); // the factory's own attempts that are due: now, then every 30 s; nothing is awaited from here to the signals' handlers, which wait for a look
+  const retries = technicalRetryLook({ jobs, config, execution, notify: stateNotifier(notifyConfig(), jobs, workspaceNotifyMode), refresh: () => dashboard?.refreshJobs() });
+  // Install the signal handlers before yielding so shutdown can wait for the first retry pass.
   const passTimers = [setTimeout(archiveMerged, MERGED_FIRST_MS).unref(), setInterval(archiveMerged, MERGED_EVERY_MS).unref(), setTimeout(retries.look, 0).unref(), setInterval(retries.look, RETRY_LOOK_EVERY_MS).unref()];
 
   let stopping = false;
@@ -431,7 +370,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     markerWatch.close();
     runQueue.close();
     revisions.close();
-    const savedChecks = autoChecks?.close(); // the writes and removals of the saved automatic checks, waited for below
+    const savedChecks = autoChecks?.close();
     timers.close();
     explainer.close();
     upkept.close();
@@ -439,7 +378,8 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     passTimers.forEach((timer) => clearTimeout(timer));
     landing?.stop();
     findingsRefresh?.close();
-    // The waits of sf coordinator wait-request end first: their open connections would hold the socket's close. The factory's own attempts and their notifications are waited for even when another close fails.
+    // End coordinator waits before closing IPC or their connections can hold shutdown open.
+    // Wait for retries and their notifications even if another close fails.
     endRequestWaits();
     Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts(), preview.close(), savedChecks, retries.close()]).finally(() => Promise.all([retries.close(), notified()])).then(
       () => process.exit(0),
@@ -454,41 +394,36 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   return { dashboard: dashboard?.url };
 }
 
-// `sf up`: sf serve in this process (the tunnel is its child), the dashboard in the browser.
 async function up(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: { 'no-open': { type: 'boolean' }, 'no-tunnel': { type: 'boolean' } } });
   if (positionals.length !== 0) {
     throw new UsageError('up takes no arguments (only --no-open and --no-tunnel).');
   }
-  // The tunnel is serve's (SF_TUNNEL); --no-tunnel is SF_TUNNEL=off.
   const { dashboard } = await serve(values['no-tunnel'] === true ? { tunnel: 'off' } : {});
   if (values['no-open'] === true || dashboard === undefined) {
     return;
   }
   try {
-    // The real URL, in this process only: serve printed it with <token>.
     await openInBrowser(dashboard.href);
   } catch (error) {
-    // The launcher's "open the URL above by hand" does not hold: the line above has <token>.
+    // The printed URL uses a token placeholder. Send the user to sf dashboard for the full URL.
     const reason = (error instanceof Error ? error.message : String(error)).replace(/; open the URL above by hand\.$/, '');
     console.error(`sf: ${reason}; run sf dashboard for the URL and open it by hand.`);
   }
 }
 
-// The hand-over setting that decides for a workspace's jobs: its own handoff, else
-// SF_HANDOFF with this shell's value (sf serve reads its own environment).
+// The CLI label uses this shell's SF_HANDOFF. The running service has its own environment.
 function handoffLabel(entry: WorkspaceEntry): string {
   if (entry.handoff !== undefined) {
     return `${entry.handoff} (this workspace)`;
   }
   try {
     return `${handoffSetting()} (SF_HANDOFF)`;
-  } catch { // an invalid SF_HANDOFF: the row says so
+  } catch { // Show an invalid SF_HANDOFF in the workspace row.
     return 'SF_HANDOFF (invalid)';
   }
 }
 
-// The workspace's colour on the board: its own, else the one its name picks.
 function colorLabel(name: string, entry: WorkspaceEntry): string {
   return entry.color !== undefined ? entry.color : `${workspaceColor(name)} (by its name)`;
 }
@@ -518,8 +453,6 @@ async function workspace(args: string[]): Promise<void> {
       console.log('No workspaces registered.');
     }
     for (const [name, entry] of entries) {
-      // The label only when it has one, the notify setting only when it is not the default,
-      // auto-planner only when it is on, and the last review's skill only when it has one.
       const notify = workspaceNotify(entry);
       const label = entry.label !== undefined ? `\n  label: ${entry.label}` : '';
       const autoPlanner = entry.auto_planner === true ? '\n  auto-planner: on' : '';
@@ -528,7 +461,6 @@ async function workspace(args: string[]): Promise<void> {
     }
     return;
   }
-  // sf workspace notify <name> full|brief|off: full removes the key (the default).
   if (command === 'notify') {
     if (positionals.length > 2) {
       throw new UsageError(`unexpected argument "${positionals[2]}".`);
@@ -541,7 +473,6 @@ async function workspace(args: string[]): Promise<void> {
     console.log(`Workspace "${name}" notifies ${notify}.`);
     return;
   }
-  // sf workspace auto-planner <name> on|off: off removes the key (the default).
   if (command === 'auto-planner') {
     if (positionals.length > 2) {
       throw new UsageError(`unexpected argument "${positionals[2]}".`);
@@ -576,12 +507,11 @@ async function workspace(args: string[]): Promise<void> {
     if (color !== undefined && !isWorkspaceColor(color)) {
       throw new UsageError(`--color must be one of ${WORKSPACE_COLORS.join(', ')}, got "${String(color)}".`);
     }
-    // --label "" removes the label, a text sets it, no --label keeps it.
+    // An empty --label clears the label. An omitted --label preserves it.
     const labelGiven = typeof values.label === 'string';
     const label = typeof values.label === 'string' ? checkLabel(values.label) : undefined;
     const registry = await loadRegistry();
     const real = await checkout(read, '--read');
-    // Registered: the same checkout with --handoff, --color or --label changes those, the rest stays.
     const existing = Object.hasOwn(registry.workspaces, name) ? registry.workspaces[name] : undefined;
     if (existing !== undefined && (existing.read_checkout !== real || (handoff === undefined && color === undefined && !labelGiven))) {
       throw new FactoryError('workspace_exists', `workspace "${name}" is already registered; remove it first, or give the same --read with --handoff, --color or --label to change those.`);
@@ -608,7 +538,6 @@ async function workspace(args: string[]): Promise<void> {
   throw new UsageError(command === undefined ? 'a workspace command is required.' : `unknown workspace command "${command}".`);
 }
 
-// The result of a socket command of sf serve; a refusal throws its code and message.
 async function request(command: string, args: string[]): Promise<Record<string, unknown>> {
   const response = await callSocket(stateDir(), { command, args, by: requestSender(process.env) });
   if (!response.ok) {
@@ -617,8 +546,7 @@ async function request(command: string, args: string[]): Promise<Record<string, 
   return response.result as Record<string, unknown>;
 }
 
-// A command of the table (src/commands.ts): its arguments checked here, then sent as typed to sf
-// serve, which checks them again with the same checkArgs; the answer printed.
+// Forward the original arguments so the server validates them with the same rules.
 async function viaServer(command: Command, args: string[]): Promise<void> {
   const { flags } = checkArgs(command, args);
   const { lines, failed, exitCode } = answerLines(command, await request(socketName(command), args), flags);
@@ -628,27 +556,21 @@ async function viaServer(command: Command, args: string[]): Promise<void> {
   }
 }
 
-// What every Execution of sf serve, its runners and sf check-task is given: the /proc of a
-// test hook (TestHooks.procDir) for the sandbox's config lock check, the real one without
-// it; and the run queue's limit for its own starts, max_running of queue.json read at each.
 function executionOptions(config: Config, hooks: TestHooks): ExecutionOptions & { visual?: VisualStepOptions } {
   return {
     ...(hooks.procDir !== undefined ? { lockProc: hooks.procDir } : {}),
-    // The test hook's judgement session, held until its file exists (test-hooks.ts).
+    // The test judgement waits for its release file.
     ...(hooks.judgement !== undefined ? { visual: { judge: () => heldJudgement(hooks.judgement!) } } : {}),
     maxRunning: async () => (await new QueueStore(config.stateDir, config.maxJobs).read()).max_running,
   };
 }
 
-// `sf run <workspace> <ticket>`: the job's runner, started detached by sf serve. Runs the
-// queued requests, the turns, the reviews and the gate of the job, notifies like sf serve, and
-// ends when nothing is left to run; runner_running when the job has a runner already.
 async function run(args: string[]): Promise<void> {
   if (args.length !== 2) {
     throw new UsageError('run needs <workspace> <ticket>.');
   }
   const [workspace, ticket] = checkJob(args, 'run');
-  // Registry reads leave unknown entry keys out and log them in runner.log (a runner built before an update added a setting); then the memory policy (runner-memory.ts), before any job work.
+  // Let detached runners log and skip registry keys they do not recognize.
   setRegistryReadMode({ runner: runnerLog });
   try {
     await startRunnerMemory(workspace);
@@ -658,12 +580,10 @@ async function run(args: string[]): Promise<void> {
   }
 }
 
-// The body of sf run, with its registry reads in runner mode.
 async function runJobOf(workspace: string, ticket: string): Promise<void> {
   const config = loadConfig();
-  // The state format: a runner refuses a newer one (state_too_new).
   await checkStateVersion(config.stateDir);
-  const handbook = await loadHandbook(undefined, []); // its text alone: a job has no planning method
+  const handbook = await loadHandbook(undefined, []);
   const jobs = new JobStore(config.stateDir);
   if ((await jobs.read(workspace, ticket)) === undefined) {
     throw new FactoryError('job_not_found', `There is no job for ${workspace}/${ticket}.`);
@@ -681,10 +601,7 @@ async function runJobOf(workspace: string, ticket: string): Promise<void> {
   console.log(`${new Date().toISOString()} runner ${process.pid} for ${workspace}/${ticket} ended`);
 }
 
-// sf rules <workspace> [ticket]: the coding rules that would be given, without their text. A
-// ticket whose job has its rules stored: the job's own list (rules.json), as its agents are given them; a job with a base commit
-// and nothing stored: its error when it failed at Start (rules_failed, rules_over_budget), else none (it started without them). Else read at
-// the Task file's base or continues (fetched as Start does), at the checkout's HEAD without a ticket, ending with a line when a Start would be refused.
+// Once a job has a base commit, use its Start record. Live rules could give a different list.
 async function rules(args: string[]): Promise<void> {
   if (args.length < 1 || args.length > 2) {
     throw new UsageError('rules needs <workspace> [ticket].');
@@ -725,15 +642,13 @@ async function rules(args: string[]): Promise<void> {
   console.log([...rulesLines(name, list), ...overBudgetLines(list, budget.file)].join('\n'));
 }
 
-// sf check-task <workspace> <ticket>: one Task check in this process, without sf serve;
-// the record goes to the state directory, as from the dashboard's Check.
 async function checkTask(args: string[]): Promise<void> {
   if (args.length !== 2) {
     throw new UsageError('check-task needs <workspace> <ticket>.');
   }
   const [name, ticket] = checkJob(args, 'check-task');
   const config = loadConfig();
-  // It runs in this process, past sf serve's gates.
+  // Check the update marker here because this command bypasses the service.
   refuseWhileUpdating(config.stateDir);
   const workspace = await resolveWorkspace(name);
   const task = await readTask(workspace, ticket);
@@ -742,20 +657,16 @@ async function checkTask(args: string[]): Promise<void> {
   const abort = new AbortController();
   process.once('SIGINT', () => abort.abort());
   console.error(`Checking ${TASK_DIR}/${ticket}.md of ${name}: ${checkerWords(settings)} it and the repository; this takes a few minutes.`);
-  // A manual check: always full, never a follow-up.
   const run = await runTaskCheck(workspace, ticket, task, { ...settings, followUp: false, signal: abort.signal });
   const path = await commitCheck(new CheckStore(config.stateDir), run, { model: settings.model, effort: settings.effort });
   console.log([...checkLines(run.record), '', `stored: ${path}`].join('\n'));
-  // The check's worktree shared the checkout's Git directory: the config lock its sandbox left
-  // goes as after a check of sf serve's, unless a job of the workspace runs.
+  // Clear a stale Git config lock left by the check only if no job in this workspace needs it.
   await new Execution(config, (workspaceName) => resolveWorkspace(workspaceName), undefined, undefined, executionOptions(config, testHooks())).afterTaskCheck(name, ticket);
   if (run.record.status === 'failed') {
     process.exitCode = 1;
   }
 }
 
-// sf smoke [--keep] [--timeout-min N] [--budget-usd N]: the options checked here, the run
-// in src/live-smoke.ts. Returns the exit code: 0 when every step passed, 1 otherwise.
 async function smoke(args: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args, allowPositionals: true, strict: true,
@@ -780,7 +691,6 @@ async function smoke(args: string[]): Promise<number> {
   return runSmoke({ keep: values.keep === true, timeoutMin, budgetUsd });
 }
 
-// sf digest [--now], through the socket of sf serve.
 async function digest(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: { now: { type: 'boolean' } } });
   if (positionals.length > 0) {
@@ -806,7 +716,6 @@ async function digest(args: string[]): Promise<void> {
   ].join('\n'));
 }
 
-// sf explain <workspace> <ticket>: read from the state directory, without sf serve or a model call.
 async function explain(args: string[]): Promise<void> {
   if (args.length !== 2) {
     throw new UsageError('explain needs <workspace> <ticket>.');
@@ -833,8 +742,6 @@ async function notifyTest(args: string[]): Promise<void> {
   }
 }
 
-// `sf info`: one screen with everything a person asks before the first command. Works without
-// sf serve; what needs it says so.
 async function info(args: string[]): Promise<void> {
   if (args.length !== 0) {
     throw new UsageError('info takes no arguments.');
@@ -872,7 +779,6 @@ async function info(args: string[]): Promise<void> {
   } else if (gate !== undefined) {
     row('gate', `off (${gate.reason})`);
   }
-  // The gate level, whatever the gate's state.
   try {
     row('gate level', gateLevelSetting());
   } catch (error) {
@@ -880,8 +786,7 @@ async function info(args: string[]): Promise<void> {
   }
   const notify = notifyConfig();
   row('notify', `ntfy ${notify.ntfyUrl === undefined ? 'off' : 'on'}, desktop ${notify.desktop ? 'on' : 'off'}, iterations ${notify.iterations ? 'on' : 'off'}`);
-  // Whether the tokens are set, never their values; SF_GITLAB_URL as checked by forgeSettings (no
-  // credentials, query or fragment), or its refusal, which never shows them either.
+  // Show whether tokens are set. Validate the GitLab URL so error output redacts credentials.
   const isSet = (name: string): string => (process.env[name] ? 'set' : 'not set');
   try {
     const { gitlabUrl } = forgeSettings();
@@ -890,18 +795,17 @@ async function info(args: string[]): Promise<void> {
     row('git hosts', `invalid: ${(error as Error).message}`);
   }
 
-  // sf serve answers on its socket; the tunnel on its health port.
   try {
     await callSocket(state, { command: socketName(COMMANDS.ping), args: [] });
     row('serve', `running (${socketPath(state)})`);
-  } catch { // no socket or no answer: sf serve is not running
+  } catch { // With no socket reply, show the service as stopped.
     row('serve', 'not running (npm run serve)');
   }
   const health = tunnelHealthAddress();
   try {
     const reply = await fetch(`http://${health}/readyz`, { signal: AbortSignal.timeout(1500) });
     row('tunnel', `${reply.ok ? 'ready' : `answers ${reply.status}`} (http://${health}/readyz)`);
-  } catch { // refused or timed out: the tunnel is not running
+  } catch { // On a failed request, show the tunnel as stopped.
     row('tunnel', 'not running (npm run tunnel)');
   }
 
@@ -922,23 +826,20 @@ async function info(args: string[]): Promise<void> {
   }
 }
 
-// The Claude CLI the factory runs (for the logins check): SF_CLAUDE, else the Agent SDK's own
-// binary for this platform, else claude on PATH.
+// The login check prefers the configured Claude executable, then the SDK's bundled binary.
 function claudeExecutable(config: Config): string {
   if (config.claudePath !== undefined) {
     return config.claudePath;
   }
   try {
     return createRequire(import.meta.url).resolve(`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/claude`);
-  } catch { // no SDK binary for this platform: claude on PATH
+  } catch { // With no SDK binary, use claude on PATH.
     return 'claude';
   }
 }
 
-// What sf serve and sf health each read differently; each adds its own orphan scans (sandboxes).
 type HealthSources = Pick<HealthDeps, 'mcp' | 'queue' | 'digests'>;
 
-// The checks' dependencies, the same for sf serve and sf health but for sources.
 function healthDeps(config: Config, sources: HealthSources): Omit<HealthDeps, 'sandboxes'> {
   const jobs = new JobStore(config.stateDir);
   return {
@@ -962,7 +863,6 @@ function healthDeps(config: Config, sources: HealthSources): Omit<HealthDeps, 's
     run: runCheckCommand,
     logins: {
       claudePath: claudeExecutable(config),
-      // The Codex CLI only when the gate runs it.
       codexPath: config.gate.on ? config.gate.codexPath : undefined,
       forgeTargets: async () => forgeTargets(await loadRegistry(), originUrl, (origin) => chooseForge(origin, config.forge)),
       checkToken: (target) => checkForgeToken(target),
@@ -973,15 +873,13 @@ function healthDeps(config: Config, sources: HealthSources): Omit<HealthDeps, 's
   };
 }
 
-// The newest job's creation time (a start by hand counts as a start for the queue check).
+// A manual start counts for the queue health check.
 function newestJob(all: Job[]): string | undefined {
   return all.map((job) => job.created_at).sort().at(-1);
 }
 
-// The run queue's plan approval of a queued ticket (sf serve, sf health): checkPlanApproval of its saved Task file, read through history; in a view (through its look's reads), its principle waivers' approval too, in every mode.
 const queuePlanApproval = (history: TicketHistory): PlanApprovalCheck => principlesQueueApproval(history, (name) => resolveWorkspace(name), configDir);
 
-// The run queue as sf health sees it: a read-only RunQueue of its own, the plan checks as stored, with the revision's holds and the plan approvals.
 async function localQueueFacts(config: Config): Promise<QueueFacts> {
   const store = new QueueStore(config.stateDir, config.maxJobs);
   const jobs = new JobStore(config.stateDir);
@@ -995,9 +893,6 @@ async function localQueueFacts(config: Config): Promise<QueueFacts> {
   return { view: await queue.view(), lastStart: (await store.read()).last_start, newestJob: newestJob(await jobs.list()) };
 }
 
-// `sf health [--json]`: the checks computed here once, without asking sf serve; the orphan scan
-// twice 10 s apart with the reaper between them. Returns the exit code: 0 all ok or off, 3 any
-// recovering and none down, 1 any down. --notify: the watchdog (src/watchdog.ts), the MCP row only.
 async function health(args: string[]): Promise<number> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: { json: { type: 'boolean' }, notify: { type: 'boolean' }, force: { type: 'boolean' } } });
   if (positionals.length !== 0 || (values.force === true && values.notify !== true) || (values.notify === true && values.json === true)) {
@@ -1011,7 +906,7 @@ async function health(args: string[]): Promise<number> {
       queue: () => localQueueFacts(config),
       digests: new DigestStore(config.stateDir),
     }),
-    // The reaper between the two scans, as sf serve before each check.
+    // Scan twice with a reap between scans to distinguish persistent orphans.
     sandboxes: async () => {
       await watch.scan();
       await new Promise((resolve) => setTimeout(resolve, 10_000));
@@ -1036,8 +931,6 @@ function table(rows: StatusRow[]): string {
   return cells.map((row) => row.map((cell, column) => cell.padEnd(widths[column]!)).join('  ').trimEnd()).join('\n');
 }
 
-// The dashboard's full URL for sf status (sf serve prints it with <token>), or undefined with
-// the dashboard off, before the first sf serve, or when the token file or SF_DASHBOARD_PORT is unusable.
 async function dashboardStatusUrl(): Promise<string | undefined> {
   if (!dashboardOn()) {
     return undefined;
@@ -1045,16 +938,15 @@ async function dashboardStatusUrl(): Promise<string | undefined> {
   try {
     const token = await readToken(stateDir());
     return token === undefined ? undefined : dashboardUrl(parsePort('SF_DASHBOARD_PORT', DEFAULT_DASHBOARD_PORT), token).href;
-  } catch { // an unreadable token file or a bad SF_DASHBOARD_PORT: no URL to show
+  } catch { // An unreadable token or invalid port leaves no URL.
     return undefined;
   }
 }
 
 async function status(args: string[]): Promise<void> {
   const jobs = new JobStore(stateDir());
-  // One clock reading for every row.
+  // Use one clock reading so the status rows agree on elapsed times.
   const now = new Date();
-  // The updating marker, its phase, and what to do when the update was interrupted.
   const update = await markerLines(stateDir());
   if (args.length === 0) {
     if (update.length > 0) {
@@ -1062,8 +954,6 @@ async function status(args: string[]): Promise<void> {
     }
     const all = await jobs.list();
     console.log(all.length === 0 ? 'No jobs.' : table(await statusRows(jobs, all, now)));
-    // The jobs whose Implementer went on by itself after a turn limit, one line each.
-    // And the jobs parked on a usage limit, with the provider and the reset.
     const turnLimits = all.flatMap((job) => [turnLimitLine(job), limitLine(job)].flatMap((line) => (line === undefined ? [] : [`${job.workspace}/${job.ticket}: ${line}`])));
     if (turnLimits.length > 0) {
       console.log(`\n${turnLimits.join('\n')}`);
@@ -1093,12 +983,10 @@ async function status(args: string[]): Promise<void> {
   if (turnLimit !== undefined) {
     console.log(`\n${turnLimit}`);
   }
-  // A job parked on a usage limit.
   const limit = limitLine(job);
   if (limit !== undefined) {
     console.log(`\n${limit}`);
   }
-  // The job in the user's checkout, or why it is not.
   const handover = handoverLines(job, (await jobs.readMrText(workspace, ticket))?.split(/\r?\n/)[0]);
   if (handover.length > 0) {
     console.log(`\n${handover.join('\n')}`);
@@ -1106,12 +994,10 @@ async function status(args: string[]): Promise<void> {
   if (job.worktree !== null) {
     console.log(`\nworktree: ${job.worktree}`);
   }
-  // The dashboard's full URL, as for all jobs; before the marked paths, which end the output.
   const dashboard = await dashboardStatusUrl();
   if (dashboard !== undefined) {
     console.log(`${job.worktree !== null ? '' : '\n'}dashboard: ${dashboard}`);
   }
-  // The marked paths (sensitive, outside the Task's scope, deleted) of the last published iteration.
   if (job.iteration > 0) {
     try {
       const files = (await jobs.readMeta(workspace, ticket, job.iteration)).files ?? [];
@@ -1141,14 +1027,13 @@ async function watch(args: string[]): Promise<void> {
   await watchEvents(jobs.eventsPath(workspace, ticket), values.once !== true, (line) => console.log(line), abort.signal);
 }
 
-// sf attach: the attachments module's rules on the files directly, without sf serve.
 async function attach(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: { remove: { type: 'string' } } });
   if (values.remove !== undefined ? positionals.length !== 2 : positionals.length < 3 || positionals.length > 4) {
     throw new UsageError('attach needs <workspace> <ticket> <file> [name], or <workspace> <ticket> --remove <name>.');
   }
   const [name, ticket] = checkJob(positionals, 'attach');
-  // It changes the ticket's files in this process, past sf serve's gates.
+  // Check the update marker here because this command bypasses the service.
   refuseWhileUpdating(stateDir());
   const workspace = await resolveWorkspace(name);
   const jobs = new JobStore(stateDir());
@@ -1167,7 +1052,7 @@ async function attach(args: string[]): Promise<void> {
     if (!stats.isFile()) {
       throw new FactoryError('file_unreadable', `${basename(path)} is not a regular file.`);
     }
-    // Never read more than the limit allows: a larger file is refused unread.
+    // Check the file size before allocating a buffer for its contents.
     checkSize(stats.size);
     data = await handle.readFile();
   } finally {
@@ -1186,7 +1071,7 @@ async function dashboardCommand(args: string[]): Promise<void> {
     throw new FactoryError('dashboard_off', 'The dashboard is off (SF_DASHBOARD=off).');
   }
   if (values.rotate === true) {
-    // The running sf serve keeps its token in memory; the new one appears at the next start.
+    // The running dashboard keeps its token in memory until restart.
     await removeToken(stateDir());
     console.log('Dashboard token removed; the next sf serve start creates a new one and prints the new URL.');
     return;
@@ -1204,14 +1089,11 @@ async function dashboardCommand(args: string[]): Promise<void> {
   }
   console.log('The token stays the same across sf serve starts; sf dashboard --rotate makes the next start pick a new one.');
   if (values.open === true) {
-    // The URL is printed first so it can be opened by hand when the launcher fails.
+    // Print the URL first so the user can open it by hand if the launcher fails.
     await openInBrowser(url);
   }
 }
 
-// `sf mcp-url`: the MCP URL with its token for an MCP client, the rotation, and the
-// tunnel script's steps that need the token. The token is read from the state directory here and
-// is never on a command line; every line but the URL itself and --header shows it as <token>.
 const MCP_URL_OPTIONS = ['header', 'rotate', 'port', 'redact', 'probe', 'write-profile', 'check-profile'] as const;
 
 async function mcpUrlCommand(args: string[]): Promise<void> {
@@ -1238,10 +1120,11 @@ async function mcpUrlCommand(args: string[]): Promise<void> {
     return;
   }
   if (values.redact === true) {
-    // The filter outlives the tunnel client it reads: a missing token file still hides any token after /mcp/.
+    // Without the token file, redact 64-digit lowercase hex tokens in MCP URL paths.
     await redactStream(await readMcpToken(state).catch(() => undefined));
     return;
   }
+  // Read the token here so the tunnel script never has to pass it as an argument.
   const token = await requireMcpToken(state);
   if (values.probe === true) {
     await probe(token);
@@ -1250,9 +1133,9 @@ async function mcpUrlCommand(args: string[]): Promise<void> {
   const port = await mcpPort();
   const writeProfile = values['write-profile'];
   if (writeProfile !== undefined) {
-    // The file a link points at, so the link stays.
+    // Resolve the symlink so the atomic rewrite replaces its target.
     const target = await realpath(writeProfile);
-    // The file 0600 and the profile directory 0700, whether or not the URL changes (R4).
+    // Fix file and directory permissions even when the profile URL is unchanged.
     const narrowed = await keepProfilePrivate(target, dirname(resolve(writeProfile)), true);
     const { text, changed } = rewriteProfileUrl(await readFile(target, 'utf8'), mcpUrl(port, token));
     if (changed) {
@@ -1277,8 +1160,7 @@ async function mcpUrlCommand(args: string[]): Promise<void> {
   console.log(mcpUrl(port, token));
 }
 
-// The port of the MCP endpoint: SF_PORT, or with SF_PORT=0 (any free port) the one the
-// running sf serve bound, asked on its socket; mcp_port_unknown when none answers.
+// SF_PORT=0 needs the actual port from the running service's socket.
 async function mcpPort(): Promise<number> {
   const configured = parsePort('SF_PORT', DEFAULT_PORT);
   if (configured !== 0) {
@@ -1295,8 +1177,7 @@ async function mcpPort(): Promise<number> {
   return bound;
 }
 
-// sf mcp-url --probe: exit 0 when the factory answers the token, 1 when it refuses it (or answers
-// something else), 2 when nothing answers (a port that is not known included).
+// Probe exit codes are 0 for an MCP result, 1 for other replies, and 2 when unreachable.
 async function probe(token: string): Promise<void> {
   let port: number;
   try {
@@ -1324,13 +1205,11 @@ async function probe(token: string): Promise<void> {
   }
 }
 
-// sf mcp-url --redact: stdin to stdout, the token shown as <token>. Ignores SIGINT and SIGTERM
-// and ends at the end of its input, so the tunnel client's last lines come through. Bytes pass
-// as latin1 unchanged; the end of a chunk that may begin a token waits for the next one.
+// Ignore shutdown signals so the tunnel client's final output can drain.
+// Use latin1 to preserve bytes and hold a partial line's tail for tokens split across chunks.
 async function redactStream(token: string | undefined): Promise<void> {
   process.on('SIGINT', () => undefined);
   process.on('SIGTERM', () => undefined);
-  // A reader that went away ends the filter.
   process.stdout.on('error', () => process.exit(0));
   const hold = `/mcp/`.length + 64;
   const write = async (text: string): Promise<void> => {
@@ -1349,9 +1228,7 @@ async function redactStream(token: string | undefined): Promise<void> {
   await write(redactMcpToken(pending, token));
 }
 
-// sf guard: the guard's check of a workspace's commits, branch name, MR text or worktree,
-// run here; every hit printed with its matched text (a secret's never). Exit 1 on hits. Also
-// sf guard install-hook <workspace>: the pre-push hook.
+// Guard output must never include the text of a matched secret.
 async function guard(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args, allowPositionals: true, strict: true,
@@ -1443,64 +1320,53 @@ async function guard(args: string[]): Promise<void> {
   console.log(`No hits in ${commits.length} commits.`);
 }
 
-// Whether an sf serve answers on the state directory's socket.
 async function serveAnswers(): Promise<boolean> {
   try {
     return (await callSocket(stateDir(), { command: socketName(COMMANDS.ping), args: [] })).ok;
-  } catch { // no socket or no answer: no sf serve answers
+  } catch { // A failed socket call counts as no service.
     return false;
   }
 }
 
-// The pid the answering sf serve reports in its ping; none when nothing answers, it
-// refuses, or it names no pid (the ping of an sf serve built without the pid field).
 async function servePid(): Promise<number | undefined> {
   try {
     const response = await callSocket(stateDir(), { command: socketName(COMMANDS.ping), args: [] });
     const pid = response.ok ? (response.result as { pid?: unknown } | null)?.pid : undefined;
     return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : undefined;
-  } catch { // no socket or no answer: no pid to report
+  } catch { // A failed ping leaves the PID unknown.
     return undefined;
   }
 }
 
-// What runs inside the answering sf serve (sf service install refuses a restart while anything does).
 const serveBusy = async (): Promise<string[]> => serveBusyLines(await request(socketName(COMMANDS.serveBusy), []));
 
-// The environment of the shell that ran sf, without what the settings files added, for sf service.
 function shellEnv(fromEnvFile: readonly string[]): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(process.env).filter(([name]) => !fromEnvFile.includes(name)));
 }
 
-// sf service install|uninstall|status.
 async function service(args: string[], fromEnvFile: readonly string[]): Promise<void> {
   const [command] = args;
   if (args.length !== 1 || (command !== 'install' && command !== 'uninstall' && command !== 'status')) {
     throw new UsageError('service needs install, uninstall or status.');
   }
-  // SF_SERVICE_MEMORY_MAX for install's memory drop-in, from the shell or else the settings files (loadEnvFile
-  // sets only what the shell did not); an invalid value refuses before anything is written.
+  // Validate the service memory limit before install can write anything.
   const memoryMax = command === 'install' ? serviceMemoryMax(process.env) : undefined;
   await serviceCommand(command, { env: shellEnv(fromEnvFile), fromEnvFile, serveAnswers, servePid, serveBusy, memoryMax });
 }
 
-// This package's root (factory/): dist/src/cli-main.js is two levels below it.
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
-// sf update (src/update-command.ts): the install is the Git top level of this package's root. It loads
-// the settings files itself, as sf update --auto tells the user of one that cannot be read.
+// Let update handle settings errors so --auto can report them as update failures.
 async function update(args: string[]): Promise<void> {
   await updateCommand(args, { loadEnv: () => shellEnv(loadEnvFile()), serveAnswers, servePid, packageRoot: PACKAGE_ROOT });
 }
 
-// A failure of loadEnvFile in a caller's own words, which name the file only; one whose message says
-// what to do keeps it.
+// Preserve instructions for actionable settings errors. Other settings errors name only the file.
 function envFailure(error: unknown, words: (file: string) => Error): unknown {
   return error instanceof EnvFileError && !error.actionable ? words(error.file) : error;
 }
 
-// The settings files as every command reads them, for sf guard: one that cannot be read or parsed is
-// the guard's fail-closed guard_failed.
+// Stop the guard if settings cannot be loaded for secret checks.
 function guardEnvFile(): string[] {
   try {
     return loadEnvFile();
@@ -1510,10 +1376,9 @@ function guardEnvFile(): string[] {
 }
 
 async function main(argv: string[]): Promise<void> {
-  applyNetDefaults(); // before any connection: a longer connect attempt (src/net-defaults.ts)
+  applyNetDefaults(); // Set connection defaults before opening any sockets.
   const [command, ...rest] = argv;
-  // The planning copy's hooks never fail the planner's session: a settings file that loadEnvFile
-  // refuses is one stderr line (envFailure's) and exit 0.
+  // The planner hook reports a settings error on stderr and returns successfully.
   if (command === 'planner' && isPlannerHook(rest)) {
     await plannerHookCommand(rest, () => {
       try {
@@ -1527,9 +1392,9 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === 'workflow') {
     if (rest[0] === 'validate' && rest.length === 2) {
-      loadEnvFile(); // SF_* settings decide what validate refuses: they come first
+      loadEnvFile(); // Validation uses the loaded SF_* settings.
     }
-    // Loaded here: the YAML parser stays out of every other command's start.
+    // Load the workflow CLI here to keep its YAML parser out of other commands' startup.
     process.exitCode = await (await import('./workflow-cli.js')).workflowCommand(rest);
     return;
   }
@@ -1537,8 +1402,6 @@ async function main(argv: string[]): Promise<void> {
     await update(rest);
     return;
   }
-  // SF_* settings from the settings files, for every command below alike; sf guard words their failure
-  // itself (guardEnvFile).
   const fromEnvFile = command === 'guard' ? guardEnvFile() : loadEnvFile();
   if (command === 'service') {
     await service(rest, fromEnvFile);
@@ -1548,7 +1411,6 @@ async function main(argv: string[]): Promise<void> {
     await plannerCommand(rest, { env: process.env, stateDir: stateDir(), configDir: configDir(), mcpPort, print: (line) => console.log(line) });
     return;
   }
-  // The commands of the table (src/commands.ts), sent to sf serve.
   const job = cliCommand(argv);
   if (job !== undefined) {
     await viaServer(job.command, job.args);
@@ -1599,7 +1461,7 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === 'smoke') {
-    // Its children are stopped and its directory gone; nothing is left to wait for.
+    // Exit after smoke cleans up its children. The directory can be kept for inspection.
     process.exit(await smoke(rest));
   }
   if (command === 'status') {
@@ -1623,7 +1485,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === 'run') {
     await run(rest);
-    // Nothing is left to wait for; an idle HTTP keep-alive of a notification must not hold the exit.
+    // After notifications settle, their idle HTTP connections must not hold the exit.
     process.exit(0);
   }
   if (command === 'serve' && rest.length === 0) {
@@ -1646,7 +1508,6 @@ async function main(argv: string[]): Promise<void> {
 }
 
 main(process.argv.slice(2)).catch((error: unknown) => {
-  // parseArgs reports unknown or malformed options with ERR_PARSE_ARGS_* codes.
   const code = (error as NodeJS.ErrnoException).code ?? '';
   if (error instanceof UsageError || code.startsWith('ERR_PARSE_ARGS')) {
     console.error(`sf: ${(error as Error).message}\n\n${USAGE}`);

@@ -1,13 +1,11 @@
-// The automatic landing's steps inside the classic parts (src/execution/auto-land.ts): the Skip of a simplification offer by rule
-// (ReviewsPart), the attempted commit of a landing's merge and the checks of a recovered branch's push (MrPart), each one call there.
+// Apply the automatic landing rules for simplification and the merge head.
 import { FactoryError } from '../errors.js';
 import { type Job, now, type SimplifyRecord } from '../jobs.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
 
 export { checkRecoveryPush, recoveryRequest } from './auto-land-recovery.js';
 
-// Where jobs land by themselves (autoLand, the registry now) a simplification offer with suggestions is skipped by rule as the user's
-// Skip is (the record's skipped_by and the simplify_chosen event's by: rule); MR preparation follows. Whether it skipped.
+// ADR 0005, the delegated Skip. Read the setting live before recording a Skip by rule.
 export async function skipSimplifyByRule(settings: SettingsPort, store: JobStorePort, job: Job, record: Extract<SimplifyRecord, { suggestions: unknown }>): Promise<boolean> {
   if ((await settings.resolve(job.workspace).catch(() => undefined))?.autoLand !== true) {
     return false;
@@ -18,8 +16,7 @@ export async function skipSimplifyByRule(settings: SettingsPort, store: JobStore
   return true;
 }
 
-// The automatic landing's merge (landing: its attempted commit) goes only while the commit found (what: the prepared commit, or the head
-// the merge check tested) is the attempted one (landing_head_moved otherwise); a merge by hand has no landing.
+// For an automatic merge, match the claimed commit to the prepared commit and any tested head.
 export function checkLandingHead(landing: { sha: string } | undefined, found: string | null, what: string): void {
   if (landing !== undefined && found !== landing.sha) {
     throw new FactoryError('landing_head_moved', `${what} is not the attempted ${landing.sha}.`);

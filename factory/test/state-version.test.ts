@@ -225,8 +225,7 @@ test('the real migrations 1 → 2 (SF-131: claude_review in job.json), 2 → 3 (
     assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
     assert.equal(await readFile(handedPath, 'utf8'), handedText);
     assert.deepEqual(await jobs.read('app', 'V-2'), handed);
-    // From 12 alone: the one step 12 → 13. A job as version 12 wrote it, without engine and
-    // canary_revision, stays as written and reads as a classic claim; one with them reads back.
+    // Migration 12 → 13 preserves an old record and one with engine and canary_revision.
     assert.doesNotMatch(handedText, /engine|canary_revision/);
     await writeFile(join(dir, STATE_VERSION_FILE), '12\n');
     assert.deepEqual(await checkStateVersion(dir), { found: 12, version: 34, migrated: [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33] });

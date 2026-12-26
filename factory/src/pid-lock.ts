@@ -1,15 +1,12 @@
-// Locks between the factory's processes (sf serve and the job runners): a file holding the
-// pid of its owner and, where /proc tells it, the owner's start time, so a pid reused by another
-// process is not taken for the owner. The file is created atomically, as a hard link of a complete
-// temp file, so it is never seen empty. A lock whose owner is no longer alive is stale and is taken
-// over.
+// Process locks use a hard link to publish a complete file atomically.
+// A start time from /proc distinguishes owners from processes that reuse their PIDs.
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { FactoryError } from './errors.js';
 
-// Whether a process with this pid exists (EPERM: it exists but belongs to someone else).
+// EPERM means the process exists but cannot be signaled.
 export function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -19,8 +16,7 @@ export function isAlive(pid: number): boolean {
   }
 }
 
-// The start time of a process in clock ticks since boot (field 22 of /proc/<pid>/stat); undefined
-// where there is no /proc or no such process.
+// Field 22 of /proc/<pid>/stat is measured in clock ticks since boot.
 export function startTime(pid: number): string | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -30,7 +26,7 @@ export function startTime(pid: number): string | undefined {
   }
 }
 
-// What this process writes into a lock it takes.
+// The lock holds a PID and an optional start time separated by a space.
 function ownerText(): string {
   const start = startTime(process.pid);
   return `${process.pid}${start !== undefined ? ` ${start}` : ''}\n`;
@@ -41,7 +37,6 @@ export interface Owner {
   start: string | undefined;
 }
 
-// The lock file's text; undefined when there is no file.
 async function readText(path: string): Promise<string | undefined> {
   try {
     return await readFile(path, 'utf8');
@@ -53,7 +48,6 @@ async function readText(path: string): Promise<string | undefined> {
   }
 }
 
-// The owner a lock file's text names; undefined when it names no pid (a corrupt file).
 function parseOwner(text: string): Owner | undefined {
   const [pidText, start] = text.trim().split(' ');
   const pid = Number(pidText);
@@ -65,36 +59,30 @@ async function readOwner(path: string): Promise<Owner | undefined> {
   return text === undefined ? undefined : parseOwner(text);
 }
 
-// The owner is still the process that took the lock: alive, and started when it was then (also the
-// pid of the updating marker).
+// Fall back to the PID when either start time is unavailable.
 export function ownerAlive(owner: Owner): boolean {
   return isAlive(owner.pid) && (owner.start === undefined || startTime(owner.pid) === undefined || startTime(owner.pid) === owner.start);
 }
 
-// The pid written in the lock file; undefined when there is no file or no pid in it.
 export async function lockOwner(path: string): Promise<number | undefined> {
   return (await readOwner(path))?.pid;
 }
 
-// The pid of the live process holding the lock; undefined when it is free or stale.
 export async function liveOwner(path: string): Promise<number | undefined> {
   const owner = await readOwner(path);
   return owner !== undefined && ownerAlive(owner) ? owner.pid : undefined;
 }
 
-// The pid of a lock's owner that has ended without releasing it; undefined when the lock is free
-// or held.
 export async function staleOwner(path: string): Promise<number | undefined> {
   const owner = await readOwner(path);
   return owner !== undefined && !ownerAlive(owner) ? owner.pid : undefined;
 }
 
 export interface HeldLock {
-  // Removes the lock file while it still names this process.
+  // Release removes the file only if it still names this process's PID.
   release(): Promise<void>;
 }
 
-// Takes the lock for this process, or returns the pid of the live process that holds it.
 export async function tryLock(path: string): Promise<{ held: HeldLock } | { owner: number }> {
   const dir = dirname(path);
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -112,16 +100,12 @@ export async function tryLock(path: string): Promise<{ held: HeldLock } | { owne
       }
       const text = await readText(path);
       if (text === undefined) {
-        // Released meanwhile: try again.
         continue;
       }
       const owner = parseOwner(text);
       if (owner !== undefined && ownerAlive(owner)) {
         return { owner: owner.pid };
       }
-      // Stale: its owner ended without releasing it, or the file names none. Moved aside first and
-      // compared with the text read, so a lock that another process took meanwhile is put back
-      // rather than removed.
       await removeStale(path, text);
     }
     throw new FactoryError('lock_failed', `The lock ${path} could not be taken.`);
@@ -130,7 +114,8 @@ export async function tryLock(path: string): Promise<{ held: HeldLock } | { owne
   }
 }
 
-// Removes the lock file while it still holds text (the stale lock that was read).
+// Move the lock aside before comparing it with the stale contents we read.
+// If another process took the lock in between, try to restore its file with a hard link.
 async function removeStale(path: string, text: string): Promise<void> {
   const aside = join(dirname(path), `.${basename(path)}.${randomUUID()}.stale`);
   try {
@@ -150,7 +135,6 @@ async function removeStale(path: string, text: string): Promise<void> {
   }
 }
 
-// Removes the lock while it names this process.
 async function releaseLock(path: string): Promise<void> {
   if ((await lockOwner(path)) === process.pid) {
     await rm(path, { force: true });
@@ -159,7 +143,7 @@ async function releaseLock(path: string): Promise<void> {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Runs work while holding the lock, waiting for it as long as another live process holds it.
+// Wait without a timeout while another live process holds the lock.
 export async function withLock<T>(path: string, work: () => Promise<T>, pollMs = 50): Promise<T> {
   for (;;) {
     const taken = await tryLock(path);

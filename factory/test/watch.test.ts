@@ -147,7 +147,7 @@ test('the park on a usage limit and the resume from it (SF-072): their own lines
   assert.deepEqual(formatEvent(state('waiting_limit', 'awaiting_review')), ['10:11:12 [1] Resumed after the usage limit reset']);
   assert.deepEqual(formatEvent(state('waiting_limit', 'aborted')), ['10:11:12 [1] state waiting_limit -> aborted']);
   assert.deepEqual(formatEvent(state('waiting_limit', 'needs_human', { error: { code: 'worktree_missing', message: 'gone' } })), ['10:11:12 [1] state waiting_limit -> needs_human (worktree_missing: gone)']);
-  // A classic MR preparation's park and its resume.
+  // Parking and resuming during MR preparation.
   assert.deepEqual(formatEvent(state('preparing_mr', 'waiting_limit')), ['10:11:12 [1] Parked: usage limit reached']);
   assert.deepEqual(formatEvent(state('waiting_limit', 'preparing_mr')), ['10:11:12 [1] Resumed after the usage limit reset']);
   // Its interrupted step in words, never its ID; a paused turn keeps its line.

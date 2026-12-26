@@ -1,11 +1,5 @@
-// The Git host's merge requests: GitHub (github.com, REST API v3) and GitLab (gitlab.com or the
-// host of SF_GITLAB_URL, REST API v4), chosen from the workspace checkout's origin URL. Opens a
-// pull request / merge request from the job's branch into its base (or reuses the open one), reads
-// its state (with its pipeline and how far it is behind its base) and merges it through the host's API; finds the open and the merged ones of a branch (GET only); lists
-// the open ones and reads one's review threads (src/forge-comments.ts); nothing is pushed or forced here. The tokens
-// come from the environment file (SF_GITHUB_TOKEN, SF_GITLAB_TOKEN); each goes only in the
-// Authorization header of a request to its own host's API, redirects are never followed (where one is
-// the answer, HostClient.redirect names its address: src/github-runs.ts), and no message carries it.
+// Reads and updates merge requests through the GitHub or GitLab API selected from the origin.
+// Send tokens only to the selected API. Never follow redirects with credentials.
 import { FactoryError } from './errors.js';
 import { allPages, githubReads, gitlabReads, type OpenRequest, type ReviewThread } from './forge-comments.js';
 import { checkSummary, countOf, gitlabPipeline, type PipelineSummary } from './mr-overview.js';
@@ -18,28 +12,23 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_HOST_MESSAGE = 300;
 const GITHUB_HOST = 'github.com';
 const GITHUB_API = 'https://api.github.com';
-// The one GitLab known without SF_GITLAB_URL; a self-hosted GitLab is named by SF_GITLAB_URL.
 const GITLAB_HOST = 'gitlab.com';
 const GITLAB_API = 'https://gitlab.com/api/v4';
 
-// The hosts' settings, read once when sf serve starts.
 export interface ForgeSettings {
   githubToken: string | undefined;
-  // The GitHub API base: https://api.github.com, or SF_GITHUB_API on loopback (tests only).
+  // SF_GITHUB_API may override this on loopback for tests.
   githubApi: string;
   gitlabToken: string | undefined;
-  // SF_GITLAB_URL: the API base of the one GitLab the token goes to; required for a self-hosted
-  // GitLab (without it, only gitlab.com, at https://gitlab.com/api/v4).
+  // SF_GITLAB_URL selects the only GitLab API that receives the token.
   gitlabUrl: string | undefined;
 }
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
-// Whether a URL is https, or http on a loopback host (the tests' fake hosts).
 export const isSecure = ({ protocol, hostname }: URL): boolean => protocol === 'https:' || (protocol === 'http:' && LOOPBACK.has(hostname));
 
-// A configured URL as a message may show it: its credentials, query and fragment (which may hold a
-// token) replaced by [redacted]; a value that is not a URL is not shown at all.
+// Hide URL credentials, query and fragment because they can contain tokens.
 export function shownUrl(raw: string): string {
   const url = URL.parse(raw);
   if (url === null) {
@@ -50,7 +39,6 @@ export function shownUrl(raw: string): string {
   return `"${url.protocol}${authority}${url.pathname}${url.search !== '' ? '?[redacted]' : ''}${url.hash !== '' ? '#[redacted]' : ''}"`;
 }
 
-// An http(s) URL without credentials, query or fragment, without the trailing slash.
 function apiBase(name: string, raw: string): URL {
   const url = URL.parse(raw);
   if (url === null || (url.protocol !== 'https:' && url.protocol !== 'http:') || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
@@ -60,8 +48,6 @@ function apiBase(name: string, raw: string): URL {
   return url;
 }
 
-// SF_GITLAB_URL: https, or http on loopback only (the tests' fake GitLab), so the GitLab token
-// never travels in cleartext.
 function gitlabBase(raw: string): string {
   const url = apiBase('SF_GITLAB_URL', raw);
   if (!isSecure(url)) {
@@ -74,7 +60,7 @@ export function forgeSettings(env: NodeJS.ProcessEnv = process.env): ForgeSettin
   let githubApi = GITHUB_API;
   if (env.SF_GITHUB_API) {
     const url = apiBase('SF_GITHUB_API', env.SF_GITHUB_API);
-    // The GitHub token goes to GitHub's API only; another base is for the tests' fake host.
+    // A custom GitHub API is only for local tests.
     if (!LOOPBACK.has(url.hostname)) {
       throw new FactoryError('invalid_config', 'SF_GITHUB_API is for tests only and must point at loopback (127.0.0.1, localhost or [::1]).');
     }
@@ -88,10 +74,9 @@ export function forgeSettings(env: NodeJS.ProcessEnv = process.env): ForgeSettin
   };
 }
 
-// The environment for a child process (the tunnel, the browser launcher, notify-send) without the
-// Git hosts' tokens.
 export const HOST_TOKEN_NAMES: readonly string[] = ['SF_GITHUB_TOKEN', 'SF_GITLAB_TOKEN'];
 
+// Strip Git host tokens before passing the environment to unrelated child processes.
 export function withoutHostTokens(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !HOST_TOKEN_NAMES.includes(name)));
 }
@@ -104,11 +89,8 @@ export interface MergeRequest {
   state: MergeRequestState;
 }
 
-// What the host says of a merge request: mergeable is null while the host does not know yet;
-// reason says why it cannot be merged; checks summarizes the checks or the pipeline when the host
-// reports them. conflicts is there only when true; behind is how many commits of the target the
-// source lacks, when the host says (GitLab's diverged_commits_count, GitHub's compare); pipeline
-// when the host gives a pipeline or at least one check run.
+// A null mergeable value means the host cannot yet decide.
+// behind counts the target commits missing from the source.
 export interface MergeRequestStatus extends MergeRequest {
   draft: boolean;
   mergeable: boolean | null;
@@ -118,21 +100,18 @@ export interface MergeRequestStatus extends MergeRequest {
   conflicts?: boolean;
   behind?: number;
   pipeline?: PipelineSummary;
-  // When merged: the host's merge time, verbatim, only when it is a valid time (src/merge-time.ts).
+  // Valid host merge time, kept verbatim.
   merged_at?: string;
-  // The account id of its author (GitHub's user.id, GitLab's author.id) as a string, when the host gives one.
+  // The host's account ID as a string.
   author_id?: string;
 }
 
-// A read's options (and a deletion's): one signal that ends every request of the read (src/mr-findings.ts
-// gives one of 60 seconds), the bodies' reads included.
+// The same signal bounds all requests in an operation, including their bodies.
 export interface ReadOptions {
   signal?: AbortSignal;
 }
 
-// One root comment of a merge request as the findings read counts it, text-free: its id (GitHub's
-// namespaced by kind: diff-, conversation- or review-; GitLab's the discussion's first note's), its
-// author's account id, its time and whether it is a bot's.
+// GitHub prefixes IDs by comment kind. GitLab uses the first note's ID.
 export interface SnapshotRoot {
   id: string;
   author_id: string;
@@ -144,38 +123,23 @@ export type MergedRequest = MergeRequest & { merged_at: string; merge_commit?: s
 
 export interface Forge {
   readonly kind: ForgeKind;
-  // "GitHub" or "GitLab <host>", for messages.
   readonly name: string;
-  // The open merge request from branch into base, or a new one with title and body.
+  // Reuse an open request with the same branch and base.
   open(input: { branch: string; base: string; title: string; body: string }): Promise<MergeRequest & { reused: boolean }>;
-  // Read only (GET): every open merge request from branch into base, newest created first, read page
-  // by page to the last; an entry the host answers for another branch or base is dropped.
+  // Read every page. The host can return entries for a different branch or base.
   findOpen(branch: string, base: string): Promise<MergeRequest[]>;
-  // Read only (GET), for the pass of merged jobs: every merged merge request from branch into base,
-  // read page by page to the last, latest merged_at first; an entry of another branch, base or (GitLab)
-  // project, or without a valid merged_at (src/merge-time.ts), is dropped. merge_commit: the host's merge (GitLab: or squash) commit.
+  // Read every page and require a valid host merge time. GitLab can supply a squash commit.
   findMerged(branch: string, base: string): Promise<MergedRequest[]>;
   status(number: number, options?: ReadOptions): Promise<MergeRequestStatus>;
-  // Merges an open, mergeable merge request that goes into the branch into; mr_not_open or
-  // mr_not_mergeable (another target, or the host's reason) otherwise. GitHub: merge method merge with
-  // the host's commit title; GitLab: PUT .../merge.
-  // With head (the commit the merge check tested), the host merges only while the branch is there.
-  // merged_at: GitLab's reply's valid merge time; GitHub's merge reply never carries one.
+  // Pass the tested head so the host can refuse a merge after the branch moves.
+  // Only GitLab can return a merge time here.
   merge(number: number, into: string, head?: string): Promise<{ merge_commit: string | null; merged_at?: string }>;
-  // Deletes the branch on the host, after its merge request was merged: 'deleted', or 'gone' when
-  // the host has no such branch (already deleted). Any other answer throws, as merge does.
-  // The test step deletes its temporary branches with it too (src/execution/github-tests.ts).
   deleteBranch(branch: string, options?: ReadOptions): Promise<'deleted' | 'gone'>;
-  // Read only (src/forge-comments.ts): the open merge requests of the project, newest update
-  // first, at most 50; the review threads of one, oldest first; with snapshot, its published root
-  // comments instead (SnapshotRoot), every page read, or a failure.
   openRequests(): Promise<OpenRequest[]>;
   threads(number: number): Promise<ReviewThread[]>;
   threads(number: number, options: ReadOptions & { snapshot: true }): Promise<SnapshotRoot[]>;
 }
 
-// Which host a workspace's origin is on, and why the merge request actions are off when they are:
-// a token missing (missing names the variable), or an origin on no supported host.
 export type ForgeChoice =
   | { ok: true; kind: ForgeKind; host: string; path: string; api: string; token: string; tokenName: string }
   | { ok: false; kind: ForgeKind | null; code: 'mr_host_unsupported' | 'mr_token_missing'; reason: string; missing?: string };
@@ -197,8 +161,7 @@ export function chooseForge(origin: string | undefined, settings: ForgeSettings)
     }
     return { ok: true, kind: 'github', host, path, api: settings.githubApi, token: settings.githubToken, tokenName: 'SF_GITHUB_TOKEN' };
   }
-  // A host is GitLab only when it is gitlab.com or the host of SF_GITLAB_URL: the GitLab token goes
-  // to no other host. With SF_GITLAB_URL set, it goes to that host only, gitlab.com included.
+  // A custom GitLab URL replaces the gitlab.com default. Only its host can receive the token.
   const hostname = hostnameOf(host);
   let api: string;
   if (settings.gitlabUrl !== undefined) {
@@ -224,7 +187,6 @@ export function chooseForge(origin: string | undefined, settings: ForgeSettings)
   return { ok: true, kind: 'gitlab', host, path, api, token: settings.gitlabToken, tokenName: 'SF_GITLAB_TOKEN' };
 }
 
-// The Forge of the origin; mr_host_unsupported or mr_token_missing when the actions are off.
 export function forgeFor(origin: string | undefined, settings: ForgeSettings): Forge {
   const choice = chooseForge(origin, settings);
   if (!choice.ok) {
@@ -233,8 +195,7 @@ export function forgeFor(origin: string | undefined, settings: ForgeSettings): F
   return forgeOfChoice(choice);
 }
 
-// The Forge of a host chooseForge chose, for the project choice.path names (each part encoded in
-// the requests, so the path is given decoded).
+// Pass a decoded project path. The forge encodes it for API requests.
 export function forgeOfChoice(choice: Extract<ForgeChoice, { ok: true }>): Forge {
   if (choice.kind === 'github') {
     return githubForge(new HostClient(choice, 'GitHub'), choice.path);
@@ -242,12 +203,9 @@ export function forgeOfChoice(choice: Extract<ForgeChoice, { ok: true }>): Forge
   return gitlabForge(new HostClient(choice, `GitLab ${hostnameOf(choice.host)}`), choice.path);
 }
 
-// The forge tokens' check of sf health: one read-only "who am I" call to the host's API
-// (GitHub GET /user, GitLab GET /api/v4/user), the token in the Authorization header only, no
-// redirect followed. The answer's body is never read: the result names the host, the variable and
-// the status only.
 export const TOKEN_CHECK_TIMEOUT_MS = 10_000;
 
+// Check the token using the HTTP status alone. Discard the response body.
 export async function checkForgeToken(choice: Extract<ForgeChoice, { ok: true }>, timeoutMs = TOKEN_CHECK_TIMEOUT_MS): Promise<{ ok: true } | { ok: false; reason: string }> {
   const name = choice.kind === 'github' ? 'GitHub' : `GitLab ${hostnameOf(choice.host)}`;
   let response: Response;
@@ -280,8 +238,6 @@ interface Reply {
   data: unknown;
 }
 
-// Requests to one host's API with its token. Every failure is a FactoryError whose message holds
-// no token.
 export class HostClient {
   readonly #api: string;
   readonly #token: string;
@@ -297,13 +253,12 @@ export class HostClient {
     this.#kind = choice.kind;
   }
 
-  // The host's own words, cut short, never the token.
+  // The host may echo credentials. Redact full occurrences of the token in the excerpt.
   clean(text: string): string {
     const cut = text.replace(/\s+/g, ' ').trim().slice(0, MAX_HOST_MESSAGE);
     return this.#token === '' ? cut : cut.split(this.#token).join('[redacted]');
   }
 
-  // The message of an error reply: GitHub's message and errors, GitLab's message or error.
   hostMessage(data: unknown): string {
     if (data === null || typeof data !== 'object') {
       return typeof data === 'string' ? this.clean(data) : '';
@@ -332,7 +287,6 @@ export class HostClient {
     return this.clean(parts.join('; '));
   }
 
-  // The host's answer to a request, whatever its status but a refused token (401) and a redirect, which throw.
   async request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<Reply> {
     const { reply, location } = await this.#send(method, path, body, signal);
     if (location !== undefined) {
@@ -341,8 +295,7 @@ export class HostClient {
     return reply;
   }
 
-  // The address that a GET answered with a redirect points to, for a download that needs no token:
-  // https, or http on loopback (the tests' fake host). No message carries it: it may hold a signature.
+  // Return the URL for a separate download. Its signature must stay out of errors.
   async redirect(path: string, signal?: AbortSignal): Promise<string> {
     const { reply, location } = await this.#send('GET', path, undefined, signal);
     if (location === undefined) {
@@ -355,9 +308,8 @@ export class HostClient {
     return url.href;
   }
 
-  // One request and the read of its body; location: the Location of a redirect ('' without one),
-  // undefined for any other answer. signal: the read's own (ReadOptions), beside the request's
-  // REQUEST_TIMEOUT_MS; either ends the request and the read of its body.
+  // Both the request timeout and the caller's signal cover reading the body.
+  // Only redirects set location. An empty string means the redirect gave no URL.
   async #send(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body: unknown, signal: AbortSignal | undefined): Promise<{ reply: Reply; location: string | undefined }> {
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const ended = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
@@ -379,7 +331,6 @@ export class HostClient {
     try {
       response = await fetch(`${this.#api}${path}`, {
         method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        // A redirect would carry the token elsewhere.
         redirect: 'manual',
         signal: ended,
       });
@@ -395,7 +346,7 @@ export class HostClient {
     let data: unknown = text;
     try {
       data = text === '' ? null : JSON.parse(text);
-    } catch { // not JSON: the text itself is the message
+    } catch { // Invalid JSON. Use the response text as the message.
     }
     if (response.status === 401) {
       const said = this.hostMessage(data);
@@ -405,7 +356,6 @@ export class HostClient {
     return { reply: { status: response.status, data }, location: redirected ? response.headers.get('location') ?? '' : undefined };
   }
 
-  // A reply that must be one of the expected statuses; anything else is mr_host_error.
   expect(reply: Reply, what: string, ...statuses: number[]): unknown {
     if (statuses.includes(reply.status)) {
       return reply.data;
@@ -421,10 +371,8 @@ export const asRecord = (value: unknown): Json => (value !== null && typeof valu
 export const asArray = (value: unknown): Json[] => (Array.isArray(value) ? value.map(asRecord) : []);
 export const str = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
 const commitOf = (value: unknown): string | undefined => (typeof value === 'string' && /^[0-9a-f]{40,64}$/.test(value) ? value : undefined);
-// An account id as a string: a positive safe integer or a non-empty string; undefined otherwise.
 export const accountId = (value: unknown): string | undefined =>
   (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) || (typeof value === 'string' && value !== '') ? String(value) : undefined;
-// The author_id of a status from the host's user (GitHub) or author (GitLab) object, when it has an id.
 const authorOf = (user: unknown): { author_id?: string } => {
   const id = accountId(asRecord(user).id);
   return id === undefined ? {} : { author_id: id };
@@ -439,8 +387,6 @@ function numbered(client: HostClient, data: Json, key: 'number' | 'iid', urlKey:
   return { number, url, state };
 }
 
-// A merged entry of a list: its merged_at (a valid time) and merge commit; undefined without a
-// valid merged_at.
 function mergedEntry(client: HostClient, data: Json, key: 'number' | 'iid', urlKey: 'html_url' | 'web_url', commit: string | undefined): MergedRequest | undefined {
   const mergedAt = mergeTime(data.merged_at);
   if (mergedAt === undefined) {
@@ -449,18 +395,15 @@ function mergedEntry(client: HostClient, data: Json, key: 'number' | 'iid', urlK
   return { ...numbered(client, data, key, urlKey, 'merged'), merged_at: mergedAt, ...(commit !== undefined ? { merge_commit: commit } : {}) };
 }
 
-// The latest merged first.
 const latestMerged = (list: Array<MergedRequest | undefined>): MergedRequest[] =>
   list.filter((entry): entry is MergedRequest => entry !== undefined).sort((a, b) => Date.parse(b.merged_at) - Date.parse(a.merged_at));
 
-// A merge request's status and the branch it goes into, of the same read; undefined when the host does
-// not name the branch.
 interface TargetedStatus {
   status: MergeRequestStatus;
   target: string | undefined;
 }
 
-// Refuses (mr_not_mergeable) the merge of a request that does not go into the branch it was checked for.
+// The target can change after the merge check.
 function checkTarget(request: string, host: string, target: string | undefined, into: string): void {
   if (target !== into) {
     throw new FactoryError('mr_not_mergeable', `${request} goes into ${target ?? 'a branch the host does not name'} on ${host} now, but it was checked for ${into}; nothing was merged. Set its target back to ${into}, or merge it on ${host} yourself.`);
@@ -513,10 +456,10 @@ function githubForge(client: HostClient, path: string): Forge {
     let summary: ReturnType<typeof checkSummary>;
     let behind: number | undefined;
     if (sha !== undefined && state === 'open') {
-      // Best effort: a token without Checks read sees none.
+      // A token without Checks read can still read the pull request.
       const runs = await client.request('GET', `${base}/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`, undefined, signal).catch(() => undefined);
       summary = runs?.status === 200 ? checkSummary(asArray(asRecord(runs.data).check_runs), numberedPull.url) : undefined;
-      // Best effort too: how many commits of the base the head lacks; any failure leaves it out.
+      // A failed compare can leave the behind count unknown.
       if (target !== undefined) {
         const ref = target.split('/').map(encodeURIComponent).join('/');
         const compare = await client.request('GET', `${base}/compare/${ref}...${encodeURIComponent(sha)}`, undefined, signal).catch(() => undefined);
@@ -547,7 +490,7 @@ function githubForge(client: HostClient, path: string): Forge {
       }
       const reply = await client.request('POST', `${base}/pulls`, { title, head: branch, base: target, body });
       if (reply.status === 422) {
-        // Opened meanwhile by someone else: that one is reused.
+        // Another client may have opened the pull request after our lookup.
         const [raced] = await findOpen(branch, target);
         if (raced !== undefined) {
           return { ...raced, reused: true };
@@ -565,7 +508,7 @@ function githubForge(client: HostClient, path: string): Forge {
         throw new FactoryError('mr_not_open', `Pull request #${number} is ${status.state} on GitHub; nothing was merged.`);
       }
       checkTarget(`Pull request #${number}`, 'GitHub', target, into);
-      // A draft or a conflict is refused here; GitHub decides the rest (checks, reviews) and says why.
+      // GitHub decides whether checks and reviews block the merge.
       if (status.mergeable === false && (status.draft || /conflicts/.test(status.reason ?? ''))) {
         throw new FactoryError('mr_not_mergeable', `GitHub cannot merge pull request #${number}: ${status.reason}.`);
       }
@@ -581,7 +524,7 @@ function githubForge(client: HostClient, path: string): Forge {
       return { merge_commit: commitOf(data.sha) ?? null };
     },
     async deleteBranch(branch, options) {
-      // The ref path keeps the branch's slashes; each part is encoded.
+      // Preserve slashes as ref path separators.
       const ref = branch.split('/').map(encodeURIComponent).join('/');
       const reply = await client.request('DELETE', `${base}/git/refs/heads/${ref}`, undefined, options?.signal);
       if (reply.status === 422 && /reference does not exist/i.test(client.hostMessage(reply.data))) {
@@ -593,7 +536,6 @@ function githubForge(client: HostClient, path: string): Forge {
   };
 }
 
-// GitLab's detailed_merge_status in words, for the ones that block a merge.
 const GITLAB_REASONS: Record<string, string> = {
   conflict: 'it has conflicts with the target branch',
   draft_status: 'it is a draft',
@@ -613,7 +555,7 @@ const GITLAB_REASONS: Record<string, string> = {
 };
 const GITLAB_PENDING = new Set(['checking', 'unchecked', 'preparing', 'approvals_syncing']);
 
-// A fork's merge request of a branch of the same name comes from another project: dropped.
+// A numeric source project ID must match the target. Missing or nonnumeric IDs pass this check.
 const sameProject = (mr: Json): boolean => typeof mr.source_project_id !== 'number' || mr.source_project_id === mr.target_project_id;
 
 function gitlabForge(client: HostClient, path: string): Forge {
@@ -707,9 +649,9 @@ function gitlabForge(client: HostClient, path: string): Forge {
       return { merge_commit: commitOf(data.merge_commit_sha) ?? commitOf(data.squash_commit_sha) ?? null, ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}) };
     },
     async deleteBranch(branch, options) {
-      // The whole name is one path segment: its slashes are encoded too.
+      // GitLab takes the entire branch name as one path segment.
       const reply = await client.request('DELETE', `${project}/repository/branches/${encodeURIComponent(branch)}`, undefined, options?.signal);
-      // A missing project answers 404 too, with other words.
+      // GitLab also returns 404 for a missing project.
       if (reply.status === 404 && /branch not found/i.test(client.hostMessage(reply.data))) {
         return 'gone';
       }

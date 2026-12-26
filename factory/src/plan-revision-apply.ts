@@ -1,15 +1,6 @@
-// The plan revision's write of a revised Task file and its recovery after a restart
-// (src/plan-revision.ts runs them, under the queue's chain and the ticket's lock: RunQueue.reviseEntry).
-// The write looks at everything again first: the entry still queued and not forced by hand, the same
-// text and rounds, no live job, no approval, the same check with no boundary, no dependency that
-// defers it, and the revision still acting below its current cap (RevisionStance, read afresh). Then
-// the text is staged, the intent saved in queue.json, the stance and the cap looked at again, the Task
-// file written, the boundary written, and the round counted with the intent cleared in one queue
-// write. A write that cannot go on saves its cleared intent before its staged text goes, so a stop in
-// between leaves a staged text with no intent, never the reverse. After a restart an intent is
-// finished once when the Task file holds its proposed text (an unchanged round too), whatever the
-// policy says; with the input text on disk, the staged text written once only while the revision acts
-// below its cap and the check it came from still holds; else cleared.
+// Write revised Tasks under the queue's chain and ticket lock.
+// Stage text before saving the intent so recovery can replay a write.
+// On abandonment, save the cleared intent before deleting the stage.
 import { FactoryError } from './errors.js';
 import type { JobStore } from './jobs.js';
 import type { QueueEntry, RunQueue } from './queue.js';
@@ -22,14 +13,10 @@ import { combinedCounts } from './task-check-codex.js';
 import { readTask, taskSha256, type TicketRef, writeTask } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
 
-// The revision state of a text no round has touched yet.
 export const freshState =(textSha: string): RevisionState => ({ text_sha256: textSha, rounds: 0, failures: 0, retry_at: null, recheck_after: [], question_id: null, forced: null, apply: null });
 const keyOf = (ref: TicketRef): string => `${ref.workspace}/${ref.ticket}`;
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-// The revision state of the text of textSha that a write may change: the entry's own (fresh when it
-// has none), or undefined when the entry left, is forced by hand, has a write under way or belongs to
-// another text.
 export function writable(entry: QueueEntry | undefined, textSha: string): RevisionState | undefined {
   const state = entry?.revision ?? null;
   if (entry === undefined || entry.force === true || (state !== null && (state.apply !== null || state.text_sha256 !== textSha))) {
@@ -38,11 +25,8 @@ export function writable(entry: QueueEntry | undefined, textSha: string): Revisi
   return state ?? freshState(textSha);
 }
 
-// Whether a lands_after row defers the revision (with blockers, a running or pushed one too).
 export const defers = (state: string, blockers: boolean): boolean => state === 'planned' || state === 'missing' || (blockers && (state === 'running' || state === 'pushed'));
 
-// What the write and the recovery read and change: the service's files, queue, stores and clock, a
-// live job's look, and the revision's stance in a workspace now.
 export interface RevisionWrites {
   files: RevisionFiles;
   queue: Pick<RunQueue, 'reviseEntry' | 'revisionWaits'>;
@@ -55,8 +39,6 @@ export interface RevisionWrites {
   stance: (workspace: string) => Promise<RevisionStance>;
 }
 
-// What one write is about: the workspace, the ticket, the input text's sha256, the rounds counted
-// before it and the not_ready record it came from.
 export interface WriteTarget {
   workspace: Workspace;
   ticket: string;
@@ -65,10 +47,8 @@ export interface WriteTarget {
   record: CheckRecord;
 }
 
-// The History's revised event of a write.
 const recordOf = (w: RevisionWrites, ref: TicketRef) => (sha256: string): Promise<unknown> => w.history.append(ref.workspace, ref.ticket, { kind: 'revised', by: 'factory', sha256 });
 
-// The attempt's record with fields changed: the text it saved, or the write's refusal.
 async function markAttempt(w: RevisionWrites, ref: TicketRef, name: string | undefined, fields: Partial<RevisionAttempt>): Promise<void> {
   const attempt = name === undefined ? undefined : await w.files.attempt(ref, name).catch(() => undefined);
   if (name !== undefined && attempt !== undefined) {
@@ -76,18 +56,11 @@ async function markAttempt(w: RevisionWrites, ref: TicketRef, name: string | und
   }
 }
 
-// Whether the queue's dependency rows defer a revision from this record.
 async function deferred(w: RevisionWrites, entry: QueueEntry, record: CheckRecord): Promise<boolean> {
   const waits = await w.queue.revisionWaits(entry);
   return waits === 'gone' || waits.buildsOn !== null || waits.landsAfter.some((row) => defers(row.state, combinedCounts(record).blocker > 0));
 }
 
-// The write, under the queue's chain and the ticket's lock, after every look again: saved (a round
-// counted), failed (the writer refused it for anything but a change meanwhile) or dropped (nothing
-// counted). A stop (stopped: a cancel or a shutdown), or the revision no longer acting below its
-// current cap, up to the write drops it: looked at under the lock, before the intent is saved and once
-// it is saved (the intent then cleared); a stop of the process after that is finished by the
-// restart's recovery.
 export async function applyRevision(w: RevisionWrites, target: WriteTarget, text: string, attemptName: string, stopped: () => boolean): Promise<'saved' | 'failed' | 'dropped'> {
   const ws = target.workspace.name;
   const ref = { workspace: ws, ticket: target.ticket };
@@ -105,8 +78,8 @@ export async function applyRevision(w: RevisionWrites, target: WriteTarget, text
     if (record?.sha256 !== target.record.sha256 || record.started_at !== target.record.started_at || (await w.files.boundary(ref)) !== undefined || (await deferred(w, entry, record))) {
       return 'dropped';
     }
-    // The intent first, an unchanged text's too (intent and new the same sha256), with the check it came
-    // from: a restart finishes the round once, or replays the write only from that same check.
+    // Save an intent even for unchanged text so recovery can count the round.
+    // Keep the source check's identity so recovery can validate a replay.
     const newSha = taskSha256(text);
     await w.files.stage(ref, text, { intent_sha256: target.textSha, new_sha256: newSha, attempt: attemptName, check_sha256: record.sha256, check_started_at: record.started_at });
     if (stopped()) {
@@ -115,13 +88,13 @@ export async function applyRevision(w: RevisionWrites, target: WriteTarget, text
     }
     entry.revision = { ...state, apply: { intent_sha256: target.textSha, new_sha256: newSha, at: w.now() } };
     await save();
-    // A stop while the intent was being saved, or the revision no longer acting below its cap: the
-    // cleared intent is saved first, then the staged text goes.
+    // Save the cleared intent before deleting the staged text.
     const clear = async (): Promise<void> => {
       entry.revision = { ...state, apply: null };
       await save();
       await w.files.unstage(ref);
     };
+    // Cancellation or a policy change during the intent save can still stop the Task write.
     if (stopped() || !belowCap(await w.stance(ws), state.rounds)) {
       await clear();
       return 'dropped';
@@ -136,9 +109,7 @@ export async function applyRevision(w: RevisionWrites, target: WriteTarget, text
       if (!(error instanceof FactoryError)) {
         console.error(error);
       }
-      // The text, the job or the entry changed meanwhile: nothing counted. Any other refusal (the content, a
-      // folder or a disk the writer cannot use) is a failure, on the attempt's record: retried once later,
-      // then the user is asked.
+      // A concurrent change drops the revision without consuming a retry.
       if (error instanceof FactoryError && ['task_changed', 'job_active', 'task_not_found'].includes(error.code)) {
         return 'dropped';
       }
@@ -150,9 +121,8 @@ export async function applyRevision(w: RevisionWrites, target: WriteTarget, text
   });
 }
 
-// A written (or unchanged) revision is finished: a write's History event recorded unless it has one,
-// its boundary written, its attempt marked saved, the round counted with the intent cleared (the
-// caller's queue write), the staged text gone.
+// Write the boundary before saving the round so the queue waits for a new check.
+// Deleting staged text before the queue save is safe once the proposed Task text is on disk.
 async function finalize(w: RevisionWrites, entry: QueueEntry, written: string, attemptName: string | undefined): Promise<void> {
   const state = entry.revision!;
   const since = Date.parse(state.apply?.at ?? '') || 0;
@@ -166,19 +136,15 @@ async function finalize(w: RevisionWrites, entry: QueueEntry, written: string, a
   await w.files.unstage(entry);
 }
 
-// Whether a replay may write: the input text's check is still the one the revision came from (its
-// sha256 and start), it has no boundary, and its dependencies defer nothing (as applyRevision looks).
 async function replayable(w: RevisionWrites, entry: QueueEntry, workspace: Workspace, task: string, source: StagedRevision): Promise<boolean> {
   const record = await w.store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task));
   return record !== undefined && record.sha256 === source.check_sha256 && record.started_at === source.check_started_at && recordVerdict(record) === 'not_ready'
     && (await w.files.boundary(entry)) === undefined && !(await deferred(w, entry, record));
 }
 
-// A write under way after a restart: the proposed text on disk finishes it without a write, once,
-// whatever the policy says (an unchanged round too); the input text replays it once from the staged
-// text while the entry, its force, its job, its approval, its check and its dependencies allow it and
-// the revision acts below its current cap; else the intent is cleared, saved before the staged text
-// goes (any other text: the state goes, the outside edit resets it). True when a round was counted.
+// Proposed text on disk finishes the round even if revisions are disabled or the stage is gone.
+// If the input text is on disk, replay needs the stage, the source check and permission to revise.
+// Return true only if recovery counted a round.
 export async function recoverRevision(w: RevisionWrites, entry: QueueEntry): Promise<boolean> {
   return w.queue.reviseEntry(entry.workspace, entry.ticket, async (current, save) => {
     const state = current?.revision ?? null;

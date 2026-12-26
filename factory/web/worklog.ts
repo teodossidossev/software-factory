@@ -1,29 +1,15 @@
-// worklog.js, a dashboard script after reports.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built
-// from web/worklog.ts into dist/web/: the daily worklog's list as GET api/worklog gives it (read at
-// the page's start and on every workspaces event of the stream, kept in wl), and what shows it: the
-// Worklog tab with its count of open days and the page select's entry (both only while the feature
-// is on), the Digest page's Worklog row (digest-cards.js shows it), the Worklog page (#worklog: the open days oldest
-// first, the History of the last 30 days, folded, and the selected day, which worklog-day.js edits)
-// and the Worklog section of Settings (#worklog-form), shown on or off. Every value
-// goes in through textContent. A classic script, loaded in order with defer, sharing the page's
-// globals with the others. This file has no import or export on purpose: the compiler keeps it a
-// script, so its top-level names stay the page's globals.
+// worklog.js, the Worklog list feeds the dashboard navigation, Digest, Worklog page and settings.
+// Refresh it on workspaces events and keep unsaved day edits when new data arrives.
 'use strict';
 
-// The words of a day's state chip (src/worklog-store.ts DAY_STATES).
 const WL_STATE_WORDS: Readonly<Record<WorklogDayState, string>> = {
   proposing: 'generating', failed: 'failed', pending: 'waiting', approved: 'approved', logging: 'logging…', partly_logged: 'partly logged', logged: 'logged', dismissed: 'dismissed',
 };
-// The dismiss reasons as the page names them (src/worklog-store.ts DISMISS_REASONS).
 const WL_REASONS: ReadonlyArray<readonly [WorklogDismissReason, string]> = [['vacation', 'Vacation or sick day'], ['by_hand', 'Logged by hand'], ['other', 'Other']];
 const wlReasonText = (reason: WorklogDismissReason | null): string => WL_REASONS.find(([key]) => key === reason)?.[1] ?? '';
-// The daily target's bounds (src/registry.ts WORKLOG_DAY_MINUTES).
+// Match WORKLOG_DAY_MINUTES in src/registry.ts.
 const WL_DAY_MINUTES = { min: 60, max: 720 } as const;
 
-// The list as last read (null before the first answer), the last read's error, the read under way
-// (only the last one's answer is applied), the day selected on the page, whether History is
-// unfolded, whether the settings section has unsaved values, and whether api/jobs said which port
-// the page uses (state.remote; until then the command is not editable).
 const wl: {
   list: WorklogList | null;
   error: string | null;
@@ -31,20 +17,17 @@ const wl: {
   selected: string | null;
   historyOpen: boolean;
   settingsDirty: boolean;
-  portKnown: boolean;
+  portKnown: boolean; // Wait for the first jobs payload before allowing approval or command edits.
 } = { list: null, error: null, load: 0, selected: null, historyOpen: false, settingsDirty: false, portKnown: false };
 
-// ---------- Times and dates ----------
-
-// Minutes as the rows write them: 1h 30m, 45m, 2h.
 function wlTime(minutes: number): string {
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
   return hours === 0 ? `${rest}m` : rest === 0 ? `${hours}h` : `${hours}h ${rest}m`;
 }
 
-// A time as typed (1h 30m, 1h30m, 45m, 2h, any case) in minutes; null when it is none.
 const WL_TIME_PATTERN = /^(?:(\d{1,3})\s*h)?\s*(?:(\d{1,4})\s*m)?$/i;
+// Return minutes, or null for empty or malformed input.
 function wlParseTime(text: string): number | null {
   const match = WL_TIME_PATTERN.exec(text.trim());
   if (match === null || (match[1] === undefined && match[2] === undefined)) {
@@ -53,7 +36,7 @@ function wlParseTime(text: string): number | null {
   return Number(match[1] ?? 0) * 60 + Number(match[2] ?? 0);
 }
 
-// A YYYY-MM-DD date as the local day it names.
+// Construct a local date so the day stays the same when formatted in the browser's time zone.
 function wlDateOf(date: string): Date {
   const [year = 0, month = 1, day = 1] = date.split('-').map(Number);
   return new Date(year, month - 1, day);
@@ -61,14 +44,11 @@ function wlDateOf(date: string): Date {
 const wlLongDate = (date: string): string => wlDateOf(date).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 const wlShortDate = (date: string): string => wlDateOf(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
 
-// "6h 30m of 8h": a total against the daily target.
 const wlOfTarget = (minutes: number, target: number): string => `${wlTime(minutes)} of ${wlTime(target)}`;
-// "1h 30m under", "30m over" or "on target".
 function wlGap(minutes: number, target: number): string {
   return minutes === target ? 'on target' : `${wlTime(Math.abs(target - minutes))} ${minutes < target ? 'under' : 'over'}`;
 }
 
-// An inline confirmation's box (the day's Approve on the remote port, Dismiss day).
 function wlConfirmBox(label: string): HTMLElement {
   const box = el('div', 'confirm wl-confirm');
   box.setAttribute('role', 'group');
@@ -76,7 +56,6 @@ function wlConfirmBox(label: string): HTMLElement {
   return box;
 }
 
-// The day's Approve on the remote port: type the day's date to approve (the API's confirm).
 function wlApproveConfirm(date: string, confirm: WdConfirm, busy: boolean): HTMLElement {
   const box = wlConfirmBox('Confirm the approval');
   const input = el('input', 'wl-input');
@@ -97,7 +76,6 @@ function wlApproveConfirm(date: string, confirm: WdConfirm, busy: boolean): HTML
   return box;
 }
 
-// Dismiss day: the reason, the note that nothing goes to Jira, Dismiss and Cancel.
 function wlDismissConfirm(confirm: WdConfirm, busy: boolean): HTMLElement {
   const box = wlConfirmBox('Dismiss the day');
   const reasons = el('div', 'wl-reasons');
@@ -124,23 +102,17 @@ function wlDismissConfirm(confirm: WdConfirm, busy: boolean): HTMLElement {
   return box;
 }
 
-// A day's state chip.
 function wlChip(dayState: WorklogDayState): HTMLElement {
   return el('span', `wl-chip wl-${dayState}`, WL_STATE_WORDS[dayState]);
 }
 
-// ---------- A row's rules (the editor's, worklog-day.js) ----------
-
-// The longest comment (src/worklog-store.ts MAX_COMMENT_CHARS) and time (MAX_ROW_MINUTES); a ticket key (ISSUE_KEY_PATTERN).
+// Match MAX_COMMENT_CHARS, MAX_ROW_MINUTES and ISSUE_KEY_PATTERN in src/worklog-store.ts.
 const WL_MAX_COMMENT = 500;
 const WL_MAX_MINUTES = 720;
 const WL_ISSUE = /^[A-Z][A-Z0-9_]+-\d+$/;
-// A row's action at approval as the On approval column says it, and as the plan line counts it
-// (src/worklog-store.ts rowAction).
 const WL_ACTIONS: ReadonlyArray<readonly [Exclude<WorklogRowAction, null>, string]> = [
   ['add', 'will add'], ['update', 'will update'], ['move', 'will move (delete + new)'], ['delete', 'will delete'],
 ];
-// A row's fields as typed.
 interface WlTyped {
   issue: string;
   time: string;
@@ -148,12 +120,12 @@ interface WlTyped {
   kind: WorklogRowKind;
 }
 type WlField = 'issue' | 'time' | 'comment';
-// The left out item a new row is made of, and its place in the day's list when it was added.
+// at is the item's index when the row was added.
 type WlMade = { item: WorklogLeftOut; at: number };
 
-// The place in the day's left out list of each new row's item (made, null for a row not made of
-// one): its own place while that holds the same item, else the first free place holding an equal
-// one (a save shrinks the list); -1 when none is left. Equal items are added and sent apart.
+// A save removes used items from the left-out list, shifting the remaining indices.
+// Match rows at their original indices first so shifted items cannot take those matches.
+// Return -1 when a row has no matching item.
 function wlLeftOutPlaces(list: readonly WorklogLeftOut[], made: ReadonlyArray<WlMade | null>): number[] {
   const same = (at: number, item: WorklogLeftOut): boolean => at < list.length && JSON.stringify(list[at]) === JSON.stringify(item);
   const taken = new Set<number>();
@@ -169,7 +141,6 @@ function wlLeftOutPlaces(list: readonly WorklogLeftOut[], made: ReadonlyArray<Wl
   });
 }
 
-// What is wrong with a row's fields, each under its field; none when the row is valid.
 function wlProblems(row: WlTyped): Partial<Record<WlField, string>> {
   const problems: Partial<Record<WlField, string>> = {};
   if (!WL_ISSUE.test(row.issue)) {
@@ -189,9 +160,8 @@ function wlProblems(row: WlTyped): Partial<Record<WlField, string>> {
   return problems;
 }
 
-// The row's fields before the user changed them: the proposal's (the row's first correction, or
-// the row itself while it has none), with Jira's ticket, time and comment for a row in Jira (Jira
-// keeps no kind: the proposal's stays); none for a row the user made.
+// Use the first correction's before value or the unedited row. User-added rows have no baseline.
+// For a row in Jira, use Jira's fields and keep the proposal's kind, which Jira does not store.
 function wlBaseline(day: WorklogDay, id: string): { issue: string; minutes: number; comment: string; kind: WorklogRowKind } | null {
   const server = day.rows.find((row) => row.id === id);
   if (server === undefined || day.corrections.some((each) => each.before === null && each.after?.id === id)) {
@@ -201,7 +171,6 @@ function wlBaseline(day: WorklogDay, id: string): { issue: string; minutes: numb
   return server.jira === null ? proposed : { ...server.jira, kind: proposed.kind };
 }
 
-// "was …" under each field of the row that differs from its baseline.
 function wlWas(day: WorklogDay, id: string | undefined, row: WlTyped): Partial<Record<WlField | 'kind', string>> {
   const base = id === undefined ? null : wlBaseline(day, id);
   const was: Partial<Record<WlField | 'kind', string>> = {};
@@ -223,9 +192,7 @@ function wlWas(day: WorklogDay, id: string | undefined, row: WlTyped): Partial<R
   return was;
 }
 
-// Whether the day holds the row list sent (POST api/worklog/<date>/rows) as the store keeps it
-// (src/worklog-store.ts applyRowEdits): the rows in the order sent, with the values sent, each new
-// one under an id the day did not have before (ids).
+// Match the store's row order and values. A new row must have an ID absent before the save.
 function wlStored(day: WorklogDay, sent: ReadonlyArray<Record<string, unknown>>, ids: readonly string[]): boolean {
   return day.rows.length === sent.length && sent.every((row, index) => {
     const got = day.rows[index]!;
@@ -234,29 +201,22 @@ function wlStored(day: WorklogDay, sent: ReadonlyArray<Record<string, unknown>>,
   });
 }
 
-// "Approval will add 2 · update 1 in Jira", from the server's actions.
 function wlPlan(day: WorklogDay): string {
   const parts = WL_ACTIONS.map(([action]) => [action, day.rows.filter((row) => row.action === action).length] as const).filter(([, n]) => n > 0);
   return parts.length === 0 ? 'Nothing to write; approval closes the day' : `Approval will ${parts.map(([action, n]) => `${action} ${n}`).join(' · ')} in Jira`;
 }
 
-// ---------- The list ----------
-
 const wlOn = (): boolean => wl.list?.settings.on === true;
-// A day the user still approves or dismisses (src/worklog-store.ts OPEN_STATES, and partly_logged,
-// whose writes are retried).
+// Match OPEN_STATES in src/worklog-store.ts. A failed day can be dismissed.
+// Approving a partly logged day retries the remaining Jira writes.
 const wlIsOpen = (dayState: WorklogDayState): boolean => dayState === 'pending' || dayState === 'failed' || dayState === 'partly_logged';
-// The page's control with that data-wl, if it shows one.
 const wlControl = (key: string): HTMLElement | undefined => [...byId('worklog').querySelectorAll<HTMLElement>('[data-wl]')].find((node) => node.dataset.wl === key);
 const wlTarget = (): number => wl.list?.settings.day_minutes ?? 480;
 
-// GET api/worklog: at the page's start and on every workspaces event (main.js). Its answer is
-// applied only when it is the last read; then the tab, the page select, the digest line, the page
-// and the settings section show it, and the page's day is read again (worklog-day.js).
 async function refreshWorklog(): Promise<void> {
   wl.load += 1;
   const load = wl.load;
-  // The day's reads so far: one started after this read began is as fresh as this list.
+  // If a day read starts during the list request, the list needn't trigger another.
   const dayLoad = wd.load;
   try {
     const list = payload<WorklogList>(await getText('api/worklog'));
@@ -276,7 +236,6 @@ async function refreshWorklog(): Promise<void> {
   renderWorklogAll();
 }
 
-// Everything that shows the list.
 function renderWorklogAll(): void {
   renderWorklogNav();
   renderWorklogSettings();
@@ -286,7 +245,6 @@ function renderWorklogAll(): void {
   renderWorklog();
 }
 
-// The Worklog tab with "(N)" open days and the page select's entry: shown only while it is on.
 function renderWorklogNav(): void {
   const on = wlOn();
   const count = `(${wl.list?.open.length ?? 0})`;
@@ -298,11 +256,6 @@ function renderWorklogNav(): void {
   option.textContent = `Worklog ${count}`;
 }
 
-// The Digest page's Worklog row in Waits on you (digest-cards.js): only while the worklog is on
-// and has open days pending or failed. "Worklog", then the pending days, then the failed ones
-// (" · " between); pending only, Approve with "since <weekday>" of the oldest pending day; failed
-// or both, Open Worklog, without an age. Both links open #worklog. In the record's language as the
-// switch shows it, English without a record (dgSay).
 function worklogDigestLine(record: DigestRecord | null): HTMLElement | null {
   const list = wl.list;
   if (list === null || !list.settings.on) {
@@ -330,8 +283,6 @@ function worklogDigestLine(record: DigestRecord | null): HTMLElement | null {
   return row;
 }
 
-// ---------- The page ----------
-
 function openWorklog(): void {
   if (ui.job !== null) {
     leaveJob();
@@ -349,7 +300,7 @@ function openWorklog(): void {
   leavePages();
   const page = byId('worklog');
   page.hidden = false;
-  // The list is read again; the day picked meanwhile is read once (its read starts after the list's).
+  // Start the list read first so it won't trigger a duplicate read of the day picked below.
   void refreshWorklog();
   wlSync();
   renderWorklogAll();
@@ -357,13 +308,10 @@ function openWorklog(): void {
   page.querySelector<HTMLElement>('[data-back]')?.focus();
 }
 
-// The page closes (leavePages): a pending save is sent first.
 function leaveWorklog(): void {
   wdFlush();
 }
 
-// The day the page shows: the one selected while the list still has it (open, History or the run
-// going), else the oldest open day, else none.
 function wlPick(): string | null {
   const list = wl.list;
   if (list === null) {
@@ -376,8 +324,6 @@ function wlPick(): string | null {
   return list.open[0]?.date ?? null;
 }
 
-// On the page with the worklog on: the day picked is the one the editor holds (worklog-day.js
-// wdShow sends a pending save of the day left first).
 function wlSync(): void {
   if (ui.screen === 'worklog' && wlOn()) {
     wl.selected = wlPick();
@@ -385,8 +331,6 @@ function wlSync(): void {
   }
 }
 
-// A day of the left column: its date, its total against the target and its state chip; History's
-// with the dismiss reason.
 function wlDayItem(day: WorklogDaySummary, selected: string | null): HTMLElement {
   const item = el('li');
   const pick = button(`wl-dayitem${day.date === selected ? ' on' : ''}`, undefined, { wl: `day:${day.date}` });
@@ -402,7 +346,6 @@ function wlDayItem(day: WorklogDaySummary, selected: string | null): HTMLElement
   return item;
 }
 
-// A click on a day: the editor's pending save goes first (worklog-day.js), then the day is read.
 function wlSelect(date: string): void {
   if (date === wl.selected) {
     return;
@@ -412,7 +355,6 @@ function wlSelect(date: string): void {
   renderWorklog();
 }
 
-// The left column: the open days oldest first, then History, folded until its button opens it.
 function wlSide(list: WorklogList): HTMLElement {
   const side = el('aside', 'wl-side');
   const title = el('h3', '', 'Open days ');
@@ -444,9 +386,8 @@ function wlSide(list: WorklogList): HTMLElement {
   return side;
 }
 
-// Generate now in the page's head: a run for the selected open day (none selected: the previous
-// working day); "Generating…" while the run is the selected day's. Off while the day's edits are
-// not saved, an action or a run goes, or the day is closed.
+// An omitted date lets the server pick the previous working day.
+// The server accepts a run for a pending, failed or missing day.
 function wlGenerateButton(): HTMLButtonElement {
   const list = wl.list;
   const node = button('btn', wdRunning() ? 'Generating…' : 'Generate now', { wl: 'generate' });
@@ -457,7 +398,6 @@ function wlGenerateButton(): HTMLButtonElement {
   return node;
 }
 
-// The day's Calendar box: each meeting's time and title, and the ticket it goes to or its status.
 function wlCalendar(day: WorklogDay): HTMLElement {
   const calendar = el('div', 'card2');
   calendar.dataset.wl = 'calendar';
@@ -513,8 +453,7 @@ function renderWorklog(): void {
   keepWorklogFocus(page, () => page.replaceChildren(head, wrap));
 }
 
-// A redraw that keeps the focus on the control it was on (by its data-wl), with the caret where it
-// was in a text field.
+// Restore focus by data-wl because redraws can replace the focused node.
 function keepWorklogFocus(page: HTMLElement, work: () => void): void {
   const active = document.activeElement;
   const key = active !== null && active !== undefined && page.contains(active) && hasDataset(active) ? active.dataset.wl : undefined;
@@ -536,10 +475,6 @@ function keepWorklogFocus(page: HTMLElement, work: () => void): void {
   }
 }
 
-// ---------- The settings section (#worklog-form in Settings → Worklog) ----------
-
-// api/jobs said which port the page uses (main.js load): the section and the page as it allows,
-// and Settings' workspace Edit (Land it on its own is offered on this machine only).
 function worklogPortKnown(): void {
   wl.portKnown = true;
   renderWorklogSettings();
@@ -547,9 +482,7 @@ function worklogPortKnown(): void {
   renderSettings();
 }
 
-// The section as the list says, unless it has unsaved values: the switch with why the command
-// cannot run, the command (editable only on this machine, once the port is known: the API refuses
-// it from another device) and the hours a day.
+// The API rejects command changes from the remote port.
 function renderWorklogSettings(): void {
   const settings = wl.list?.settings ?? null;
   const on = byIdAs('worklog-on', 'input');
@@ -569,11 +502,9 @@ function renderWorklogSettings(): void {
   const problem = byId('worklog-problem');
   problem.textContent = settings === null ? (wl.error ?? '') : settings.command_ok ? '' : `${settings.command_problem ?? 'The command cannot run.'} The worklog can be turned on once it is an executable file.`;
   problem.hidden = problem.textContent === '';
-  // Settings' index says On or Off.
   renderSettingsIndex();
 }
 
-// Save: the switch, the hours a day and, on this machine and only when changed, the command.
 async function submitWorklogSettings(): Promise<void> {
   const settings = wl.list?.settings;
   if (settings === undefined) {
@@ -584,8 +515,7 @@ async function submitWorklogSettings(): Promise<void> {
     setSetupStatus('worklog-status', { level: 'error', text: `Hours a day: a time like 8h or 7h 30m, from ${wlTime(WL_DAY_MINUTES.min)} to ${wlTime(WL_DAY_MINUTES.max)}.` });
     return;
   }
-  // Only the values changed: saving the hours keeps working while the command is missing (turning
-  // it on again would be refused with worklog_command_missing).
+  // Omit an unchanged on flag so hours can be saved even if the command is missing.
   const on = byIdAs('worklog-on', 'input').checked === true;
   const command = byIdAs('worklog-command', 'input').value.trim();
   const body = {

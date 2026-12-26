@@ -1,27 +1,12 @@
-// settings.js, the dashboard's script after skills.js (DASHBOARD_SCRIPTS in src/dashboard.ts), built
-// from web/settings.ts into dist/web/: the Settings page (#settings, #settings/<section>), a full
-// page under the top bar, like the Stats page. Its title and lede, a sticky index of the five
-// sections with what four of them hold now (the workspaces' count, the digest's times, the worklog on
-// or off, the skills in use), and the sections: Workspaces (a row per workspace with its checkout, what
-// happens when a job is ready, its live jobs, Vision ↗ and Edit; Add above the rows,
-// Edit below its row, one form open at a time), Morning digest (its times, language, weekdays and
-// what it follows, one Save), Worklog (worklog.js), Skills (skills.js) and Workflow (a link to the
-// Workflow page). An index click is a new history entry; the hash's section is scrolled to on
-// entry, reload, Back and Forward; scrolling only moves the index's highlight. A classic script,
-// loaded in order with defer, sharing the page's globals with the others. This file has no import
-// or export on purpose: the compiler keeps it a script, so its top-level names stay the page's
-// globals.
+// settings.js, renders Settings and edits workspace registrations.
+// Index clicks update history. Scrolling only moves the highlight.
 'use strict';
-
-// ---------- The page, its index and its sections ----------
 
 type SettingsSection = 'workspaces' | 'digest' | 'worklog' | 'skills' | 'workflow';
 const SETTINGS_SECTIONS: readonly SettingsSection[] = ['workspaces', 'digest', 'worklog', 'skills', 'workflow'];
 const isSettingsSection = (value: string | undefined): value is SettingsSection => SETTINGS_SECTIONS.some((section) => section === value);
-// A section's element: set-<section>.
 const sectionNode = (section: SettingsSection): HTMLElement => byId(`set-${section}`);
 
-// A workspace's delivery: what happens when its job is ready.
 type Delivery = 'checkout' | 'off' | 'land';
 const DELIVERY_ROW: Readonly<Record<Delivery, string>> = { checkout: 'Handed over to you', off: 'Waits in Needs you', land: 'Lands on its own' };
 const DELIVERY_CHOICE: Readonly<Record<Delivery, string>> = { checkout: 'Hand it over to my checkout', off: 'Leave it in Needs you', land: 'Land it on its own' };
@@ -33,13 +18,7 @@ const DELIVERY_HINT: Readonly<Record<Delivery, string>> = {
 const DELIVERY_INHERITED = ' This is the factory\'s default for every workspace (SF_HANDOFF); a choice here sets it for this one.';
 const DELIVERY_LOCAL_ONLY = 'Landing on its own can be switched on only on this machine\'s dashboard.';
 
-// The open form: Add (above the rows) or one workspace's Edit (below its row), its element kept
-// across redraws so what is typed stays, the values it opened with (Save is on only once they
-// differ), its status line and whether Remove… asks; the addressed section (the hash's; null:
-// #settings) and the one the index highlights; the section to keep in view while the page fills
-// (entry, reload, Back and Forward; dropped at the user's first scroll); how many times Add has
-// opened, so a late answer can tell whether the form it was sent from is still the open one. The
-// Morning digest section's values: digest-brief.js.
+// Keep the Edit form element across redraws so it retains what the user typed.
 interface WorkspaceForm {
   name: string;
   node: HTMLFormElement;
@@ -57,9 +36,7 @@ const stg: {
   anchor: SettingsSection | null;
 } = { adding: false, addOpened: 0, edit: null, section: null, shown: 'workspaces', anchor: null };
 
-// Settings: the page, at the section given (the top for null). Each top bar destination opens
-// #settings (openSettings(null)); without an argument it opens the Workspaces section, as New
-// ticket's Workspaces link does. The skills are read on entry.
+// Null opens the top of Settings. The default opens Workspaces.
 function openSettings(section: SettingsSection | null = 'workspaces'): void {
   if (ui.screen !== 'settings') {
     if (ui.job !== null) {
@@ -78,7 +55,6 @@ function openSettings(section: SettingsSection | null = 'workspaces'): void {
     leavePages();
     const page = byId('settings');
     page.hidden = false;
-    // The main views' top bar, above the content; leavePages puts it back.
     page.prepend(byId('topbar'));
     renderHeader();
     void loadSkills();
@@ -89,7 +65,7 @@ function openSettings(section: SettingsSection | null = 'workspaces'): void {
   scrollToSection(section);
 }
 
-// The page hides (routing.js leavePages): a skill's text closes, nothing is kept in view.
+// Discard an in-flight SKILL.md response when Settings closes the skill's panel.
 function leaveSettings(): void {
   byId('settings').hidden = true;
   stg.anchor = null;
@@ -101,12 +77,9 @@ function leaveSettings(): void {
   }
 }
 
-// The page's hash (routing.js setHash): settings, or settings/<section>.
 const settingsHash = (): string => (stg.section === null ? 'settings' : `settings/${stg.section}`);
 
-// A hash of Settings (routing.js route), decoded: #settings, #settings/<section>, and the old Skills
-// page's #skills, replaced by #settings/skills in the same history entry. Settings opens, or on it
-// already, the section is scrolled to; false for any other hash.
+// Keep #skills bookmarks working by replacing the entry with #settings/skills.
 function routeSettings(hash: string): boolean {
   if (hash === 'skills') {
     history.replaceState(history.state, '', '#settings/skills');
@@ -125,8 +98,7 @@ function routeSettings(hash: string): boolean {
   return true;
 }
 
-// The section in view: the page's top for null. It stays the anchor while the page fills, until
-// the user scrolls.
+// Keep the requested section in view as content loads. User input releases the anchor.
 function scrollToSection(section: SettingsSection | null): void {
   stg.anchor = section;
   stg.shown = section ?? 'workspaces';
@@ -145,8 +117,7 @@ function applyAnchor(): void {
   }
 }
 
-// The page scrolled: the index highlights the last section whose top passed the page's top (the
-// addressed one, or the last, once the page cannot scroll further). The hash stays.
+// At the bottom, prefer the URL's section if its heading cannot scroll up to the threshold.
 function onSettingsScroll(): void {
   const scroller = byId('settings-scroll');
   const top = scroller.getBoundingClientRect().top + 24;
@@ -166,7 +137,6 @@ function onSettingsScroll(): void {
   }
 }
 
-// An index link: a new history entry for its section, and the section in view.
 function onSettingsIndex(event: MouseEvent): void {
   const link = closestOf(event.target, '[data-set-index]');
   const section = link?.dataset.setIndex;
@@ -179,8 +149,6 @@ function onSettingsIndex(event: MouseEvent): void {
   scrollToSection(section);
 }
 
-// The index: each section's link with what it holds now (nothing for Workflow, nor before a section's
-// first read), the highlighted one marked.
 function renderSettingsIndex(): void {
   const rows = state.workspaces;
   const digest = state.wsSettings.digest;
@@ -204,7 +172,6 @@ function renderSettingsIndex(): void {
   }
 }
 
-// The whole page from the state (nothing while it is hidden but the index's counts).
 function renderSettings(): void {
   renderSettingsIndex();
   if (ui.screen !== 'settings') {
@@ -218,16 +185,11 @@ function renderSettings(): void {
   }
 }
 
-// ---------- Workspaces ----------
-
-// The workspaces payload changed (setup.js renderSetup): the rows, the Add form's choices, the
-// Morning digest section and the Digest page, and New ticket, which follows the latest payload.
 function renderWorkspaces(): void {
   const rows = state.workspaces ?? [];
   if (stg.edit !== null && !rows.some((row) => row.name === stg.edit?.name)) {
     stg.edit = null;
   }
-  // The existing apps, the App fields' suggestions.
   const apps = [...new Set(rows.map((row) => row.app).filter((app): app is string => typeof app === 'string' && app !== ''))].sort();
   byId('workspace-apps').replaceChildren(...apps.map((app) => {
     const option = el('option');
@@ -241,18 +203,15 @@ function renderWorkspaces(): void {
   renderNewTicket();
 }
 
-// The hand-over the workspace has when it sets none: SF_HANDOFF's (checkout when unknown).
+// An unknown SF_HANDOFF default displays as checkout.
 const defaultHandoff = (): HandoffMode => (state.wsSettings.handoff_default === 'off' ? 'off' : 'checkout');
-// What happens to the row's ready job: it lands, or its own hand-over, else the default's.
 const workspaceDelivery = (row: WorkspaceRow): Delivery => (row.auto_land === true ? 'land' : row.handoff ?? defaultHandoff());
 
-// The local time as HH:MM.
 function clockNow(): string {
   const now = new Date();
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
 
-// The rows, and the open Edit form below its row.
 function renderWorkspaceRows(): void {
   const rows = state.workspaces ?? [];
   byId('no-workspaces').hidden = state.workspaces === null || rows.length > 0;
@@ -278,7 +237,7 @@ function renderWorkspaceRows(): void {
     delivery.setAttribute('role', 'cell');
     const live = el('span', 'set-ws-live', row.liveJobs > 0 ? String(row.liveJobs) : 'None');
     live.setAttribute('role', 'cell');
-    // The column's name, which a phone shows before the value (app.css), its heads hidden there.
+    // On phones, CSS uses this label in place of the column header.
     live.dataset.label = 'Live jobs';
     const actions = el('span', 'set-ws-actions');
     actions.setAttribute('role', 'cell');
@@ -303,8 +262,6 @@ function renderWorkspaceRows(): void {
   })));
 }
 
-// The Add form: shown while open, its When a job is ready on the default until changed, with the
-// choice explained below it.
 function renderAddForm(): void {
   const form = byId('workspace-form');
   form.hidden = !stg.adding;
@@ -320,7 +277,6 @@ function renderAddForm(): void {
   byIdAs('workspace-add', 'button').disabled = state.setupPending.has('workspace');
 }
 
-// Add: the empty form above the rows; an open Edit folds first (one form at a time).
 function openWorkspaceAdd(): void {
   if (stg.adding) {
     closeWorkspaceForm();
@@ -340,7 +296,6 @@ function openWorkspaceAdd(): void {
   byId('workspace-name').focus();
 }
 
-// Close, Cancel or Escape: the open form folds, nothing is sent.
 function closeWorkspaceForm(): void {
   const edited = stg.edit?.name;
   stg.adding = false;
@@ -351,7 +306,6 @@ function closeWorkspaceForm(): void {
   opener?.focus();
 }
 
-// The Add form as typed, every field and whether When a job is ready still shows the default.
 function addDraft(): string {
   const select = byIdAs('workspace-handoff', 'select');
   const fields = (['workspace-name', 'workspace-path', 'workspace-color', 'workspace-description', 'workspace-app'] as const).map((id) => (byId(id) as Field).value);
@@ -361,9 +315,7 @@ function addDraft(): string {
 async function submitWorkspace(): Promise<void> {
   const name = byIdAs('workspace-name', 'input').value.trim();
   const path = byIdAs('workspace-path', 'input').value.trim();
-  // When a job is ready: absent while it shows the default (SF_HANDOFF applies). Its colour on the
-  // board; empty: the server picks one by its name. Its description, app and digest switches;
-  // empty or off: none, its name, off.
+  // Omit inherited handoff so the workspace follows SF_HANDOFF.
   const select = byIdAs('workspace-handoff', 'select');
   const handoff = select.dataset.inherited === '1' ? '' : select.value;
   const color = byIdAs('workspace-color', 'select').value;
@@ -383,19 +335,15 @@ async function submitWorkspace(): Promise<void> {
   const sent = addDraft();
   const result = await setupRequest('workspace', 'api/workspaces', body, 'workspace-status', (data) =>
     ({ level: 'ok', text: `Registered ${fieldOf(data, 'name')} (${fieldOf(data, 'path')}). Next: New ticket.` }));
-  // Registered: the form folds only while it is still the one sent, unchanged. A value typed during
-  // the request, or Add closed and opened again for another workspace, is a newer draft: it stays
-  // open and unsent.
+  // Close only the submitted form if unchanged. A reopened form belongs to a new draft.
   if (result !== undefined && stg.adding && stg.addOpened === opened && addDraft() === sent) {
     stg.adding = false;
     renderAddForm();
   }
 }
 
-// The colour the Edit form opens with, or 'auto': the row's colour when it is not the one its name
-// picks (the sum of the name's UTF-16 code units mod the palette's size, src/registry.ts). The row
-// carries only the colour in effect, so a stored colour equal to the name's opens as 'auto'; the
-// colour is sent only once changed, so such a colour stays stored.
+// Match workspaceColor in src/registry.ts. The row carries only the effective colour.
+// An explicit colour matching the default shows as Automatic and stays stored until edited.
 function ownColor(row: WorkspaceRow): string {
   let sum = 0;
   for (let index = 0; index < row.name.length; index += 1) {
@@ -404,7 +352,6 @@ function ownColor(row: WorkspaceRow): string {
   return WS_COLORS.includes(row.color) && row.color !== WS_COLORS[sum % WS_COLORS.length] ? row.color : 'auto';
 }
 
-// A field of the Edit form: its label, the control and the help text under it.
 function wsField(label: string, control: HTMLElement, help: string, extra = ''): HTMLElement {
   const field = el('div', `field${extra === '' ? '' : ` ${extra}`}`);
   const id = `wsf-${control.dataset.wsf}`;
@@ -432,13 +379,11 @@ function wsSelect(key: string, options: ReadonlyArray<readonly [string, string]>
   return select;
 }
 
-// The copy of src/registry.ts MAX_LABEL_CHARS: the Label field's maxLength.
+// Match MAX_LABEL_CHARS in src/registry.ts.
 const WS_LABEL_CHARS = 24;
-// The workspace colours as the selects name them.
 const colorName = (color: string): string => `${color.charAt(0).toUpperCase()}${color.slice(1)}`;
 
-// A part of the Edit form, as openWorkspaceEdit made it: a missing one or one of another tag is a
-// broken form and throws.
+// A missing control or a tag mismatch is a form bug and throws.
 function wsPart<K extends keyof HTMLElementTagNameMap>(form: HTMLElement, key: string, tag: K): HTMLElementTagNameMap[K] {
   const node = form.querySelector(`[data-wsf="${key}"]`);
   if (!isTag(node, tag)) {
@@ -447,22 +392,17 @@ function wsPart<K extends keyof HTMLElementTagNameMap>(form: HTMLElement, key: s
   return node;
 }
 
-// The Edit form's fields and their values, as compared for Save.
 const EDIT_KEYS = ['path', 'delivery', 'description', 'color', 'label'] as const;
 type EditKey = typeof EDIT_KEYS[number];
 function editValues(form: HTMLElement): Record<EditKey, string> {
   return Object.fromEntries(EDIT_KEYS.map((key) => [key, (form.querySelector(`[data-wsf="${key}"]`) as Field | null)?.value ?? ''])) as Record<EditKey, string>;
 }
 
-// The fields changed since the form opened or was last saved.
 function editChanged(edit: WorkspaceForm): EditKey[] {
   const now = editValues(edit.node);
   return EDIT_KEYS.filter((key) => now[key] !== edit.initial[key]);
 }
 
-// Edit: below its row, the checkout's path, When a job is ready (Land it on its own only where it
-// may), Description (its placeholder the repository's own), Colour and Label beside it (its
-// placeholder the name), Save, Cancel and Remove…. An open Add folds first.
 function openWorkspaceEdit(name: string): void {
   const row = (state.workspaces ?? []).find((each) => each.name === name);
   if (row === undefined) {
@@ -544,9 +484,7 @@ function openWorkspaceEdit(name: string): void {
 
 const currentRow = (name: string): WorkspaceRow | undefined => (state.workspaces ?? []).find((row) => row.name === name);
 
-// The Edit form's live parts from its values and the row: the delivery's words, Save (on once a
-// value changed), Remove… (off with live jobs, the reason beside it), its confirmation and the
-// status line.
+// Only a local dashboard can enable automatic landing. A remote dashboard can turn it off.
 function renderEditForm(edit: WorkspaceForm, row: WorkspaceRow | undefined): void {
   const form = edit.node;
   if (row === undefined) {
@@ -599,10 +537,8 @@ function renderEditForm(edit: WorkspaceForm, row: WorkspaceRow | undefined): voi
   status.textContent = edit.status?.text ?? '';
 }
 
-// Save: only the fields changed, so the others stay as stored, also when saved meanwhile elsewhere
-// (the Morning digest's App and switches, another device). When a job is ready is sent only once
-// changed (an inherited hand-over stays inherited); landing sends auto_land true with handoff off,
-// leaving it auto_land false; other edits send no auto_land. The form stays, "Saved HH:MM".
+// Send only edited fields so values saved elsewhere are preserved.
+// Omitting handoff keeps the workspace on the factory default when it inherits that setting.
 async function submitWorkspaceEdit(edit: WorkspaceForm): Promise<void> {
   const row = currentRow(edit.name);
   const form = edit.node;
@@ -638,8 +574,7 @@ async function submitWorkspaceEdit(edit: WorkspaceForm): Promise<void> {
   }
   state.setupPending.delete('workspace');
   if (isRecord(saved) && saved.name === edit.name) {
-    // The answer is the saved row: the next Save compares with it, before the stream's event. The
-    // new baseline is what was sent, not the form now: a field typed during the Save stays unsaved.
+    // Compare the next Save with the values sent so edits made during this Save stay unsaved.
     replaceRow(saved);
     edit.delivery = workspaceDelivery(currentRow(edit.name) ?? row);
     edit.initial = values;
@@ -647,7 +582,6 @@ async function submitWorkspaceEdit(edit: WorkspaceForm): Promise<void> {
   renderSetup();
 }
 
-// Remove… confirmed: the registration only; the form folds once it is gone.
 async function removeWorkspace(edit: WorkspaceForm): Promise<void> {
   const done = await setupRequest('workspace', `api/workspaces/${encodeURIComponent(edit.name)}/remove`, {}, 'workspace-status', (data) =>
     ({ level: 'ok', text: `Removed ${fieldOf(data, 'removed')} from the factory; the checkout and its files are untouched.` }));
@@ -660,22 +594,18 @@ async function removeWorkspace(edit: WorkspaceForm): Promise<void> {
   }
 }
 
-// The answer of a workspace's Edit, the saved row, in place of the row read last (before the
-// stream's event says the same): a key it lacks (a label cleared) is gone; Vision, which only the
-// workspaces payload carries, stays.
+// Use the saved row so cleared fields disappear. Only the workspaces payload supplies Vision.
 function replaceRow(saved: unknown): void {
   if (isRecord(saved) && typeof saved.name === 'string' && state.workspaces !== null) {
     state.workspaces = state.workspaces.map((each) => (each.name === saved.name ? { ...(saved as unknown as WorkspaceRow), ...(each.vision === true ? { vision: true as const } : {}) } : each));
   }
 }
 
-// ---------- The page's controls ----------
-
 function initSettings(): void {
   byId('settings-index').addEventListener('click', onSettingsIndex);
   const scroller = byId('settings-scroll');
   scroller.addEventListener('scroll', onSettingsScroll);
-  // The user's own scroll ends the anchor: the page no longer pulls the section back.
+  // Release the anchor on user interaction so redraws cannot pull the section back.
   for (const name of ['wheel', 'touchstart', 'keydown', 'mousedown']) {
     scroller.addEventListener(name, () => {
       stg.anchor = null;
@@ -697,7 +627,7 @@ function initSettings(): void {
     delete byIdAs('workspace-handoff', 'select').dataset.inherited;
     renderAddForm();
   });
-  // The Morning digest section: typed values stay until saved.
+  // Mark schedule edits dirty so incoming settings cannot overwrite them.
   byId('digest-form').addEventListener('submit', (event) => {
     event.preventDefault();
     void submitDigestSettings();

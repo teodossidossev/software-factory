@@ -1,21 +1,4 @@
-// The checks of Clean and of a push (MrPart's prepareMr and the workflow's
-// Clean builtin, src/execution/workflow-builtin-guards.ts): MR preparation's target, the guard's
-// terms, the guard's scan of the change at Clean with its Fix limit (GUARD_MAX_FIXES), and the push
-// guard. prepareWorkflowClean runs Clean's checks and reports the outcome without acting on it: its
-// caller (the dispatch, MrPart.prepareMr) owns the Fix, the stop and the one transition into
-// preparing_mr.
-//
-// Clean's checks, in order: the state (checkPrepareMr, or checkRetryMr for sf retry), the sensitive
-// paths of the reviewed iteration each accepted (neither for a part's move onto its base, whose handler
-// checked the state and whose change was accepted before), the worktree, no turn of the Implementer running, a
-// saved Fix not applied yet (it starts as saved: staged), a rebase left in progress aborted under the
-// Git lock, beforeGuard (an Accept's settlement), the guard's scan of the change (journaledGuard: a
-// replay applies the saved branch and scan), then under the Git lock the rebase aborted again, the
-// branch free of the user's checkout and the target resolved, and last onAccepted (the user's Accept
-// recorded once every check passed).
-//
-// A Retry's checks before MR preparation (retryReady: the worktree on disk, then retryAccepted: the
-// clean verdict it needs and the paths it accepts), shared by the Retry and its admission.
+// Clean checks whether MR preparation can proceed. Its caller applies the outcome.
 import { buildsOnPoint, buildsOnTarget, notReadyAtPreparation } from '../builds-on.js';
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
@@ -38,27 +21,21 @@ import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js'
 import { markedGroups } from './prompts.js';
 import { exists } from './shared.js';
 
-// What MR preparation takes beside the job and the accepted sensitive paths (prepareMr,
-// prepareWorkflowClean and ControlMr share it): beforeGuard, an Accept's settlement written just
-// before the guard; onAccepted, the user's Accept recorded once every check passed; retry, sf retry's
-// state check (checkRetryMr) in place of checkPrepareMr; note, the transition's decision row.
 export interface PrepareMrOptions {
+  // Settle a ledger Accept before the guard scan.
   beforeGuard?: () => Promise<void>;
+  // Record the Accept once Clean has passed.
   onAccepted?: () => Promise<void>;
   retry?: boolean;
-  // A finished part's move onto its base, on the workflow engine (MrPart.moveInRunner): neither checkPrepareMr nor the question
-  // about sensitive paths, which the iteration's first preparation answered; the MR text turn is told no earlier error.
+  // The move handler checks state. The earlier preparation checked sensitive paths.
   move?: boolean;
   note?: DecisionNote;
-  // The guarded Clean's cancellation (a failed hook of the step): Clean stops before each of its
-  // steps (the rebase's abort, the guard's scan, the target's resolution), throwing the signal's reason.
+  // A failed hook can stop Clean between its checks.
   signal?: AbortSignal;
-  // The stored target an opted-in E2E Retry prepares on (src/execution/e2e-baseline.ts's e2eRetryPin):
-  // every check of Clean runs, but no target is resolved (no fetch, no builds_on resolution).
+  // An E2E retry can reuse a target without fetching or resolving builds_on.
   pinned?: MrTarget;
 }
 
-// MR preparation's target: its ref, its commit and whether it is a part's prepared commit.
 export interface MrTarget {
   ref: string;
   commit: string;
@@ -67,9 +44,6 @@ export interface MrTarget {
 
 const GUARD_ERRORS: readonly string[] = ['guard_terms_invalid', 'guard_failed'];
 
-// A Retry's checks in the runner before MR preparation (MrPart.retryMrInRunner, and its admission
-// with no effect, MrPart.admitRetry): the worktree on disk and the clean verdict it needs
-// (retryAccepted); the paths that preparation accepts.
 export async function retryReady(jobs: Pick<JobStore, 'readGate' | 'readGateOverride' | 'readReview'>, job: Job): Promise<string[]> {
   if (!(await exists(job.worktree!))) {
     throw new FactoryError('invalid_state', `sf retry needs the job's worktree; the job is ${job.state} (${job.error!.code}) and its worktree ${job.worktree} is missing.`);
@@ -77,10 +51,8 @@ export async function retryReady(jobs: Pick<JobStore, 'readGate' | 'readGateOver
   return retryAccepted(jobs, job);
 }
 
-// The paths a Retry's MR preparation accepts (MrPart.retryMrInRunner's header): those of the last
-// iteration's Claude review, and of its gate when the gate's verdict was clean; after a gate override,
-// the review's alone, whatever its verdict; without the Claude review the gate's (a clean one, or any
-// after an override). invalid_state without the clean verdict it needs.
+// After a gate override, accept paths from the Claude review alone, regardless of verdict.
+// Jobs without Claude can take paths from the overridden gate verdict.
 export async function retryAccepted(jobs: Pick<JobStore, 'readGate' | 'readGateOverride' | 'readReview'>, job: Job): Promise<string[]> {
   const { workspace: workspaceName, ticket } = job;
   const gate = job.iteration > 0 ? await jobs.readGate(workspaceName, ticket, job.iteration) : undefined;
@@ -99,14 +71,11 @@ export async function retryAccepted(jobs: Pick<JobStore, 'readGate' | 'readGateO
   return gate !== undefined && 'verdict' in gate ? gate.accepted_sensitive : [];
 }
 
-// Whether an error is one of the guard's own (its terms could not be read, or its scan failed).
 export const isGuardError = (error: unknown): error is FactoryError => error instanceof FactoryError && GUARD_ERRORS.includes(error.code);
 
-// The target of MR preparation, under the workspace's Git lock: a recovered pushed branch's base;
-// for a job that builds on a ticket not merged yet, that ticket's current prepared commit
-// (builds_on_not_ready when it has none: it is being changed); otherwise targetBranch on origin.
+// Call under the workspace's Git lock.
 export async function mrTarget(jobs: JobStorePort['jobs'], job: Job, checkout: string): Promise<MrTarget> {
-  // A recovered pushed branch is prepared against the base it merged, never a newer one: its Clean commit goes on that merge, not rebased.
+  // Keep the base from the recovered push so Clean does not rebase that merge onto a new target.
   if (job.landing_recovery !== undefined) {
     return { ref: targetBranch(job), commit: job.landing_recovery.base_sha, onPart: false };
   }
@@ -123,22 +92,20 @@ export async function mrTarget(jobs: JobStorePort['jobs'], job: Job, checkout: s
   return { ...(await resolveTarget(checkout, targetBranch(job))), onPart: false };
 }
 
-// The terms of a check of the guard: the secrets, and the names of the user's other workspaces when
-// the workspace is guarded as the registry holds it now (when it cannot be read, as in hand), and that guarded.
+// Use the registry's guard setting if it can be read. Secrets always count.
+// For guarded workspaces, add the private list and names from other unguarded workspaces.
 export async function guardTermsOf(settings: Pick<SettingsPort, 'config' | 'resolve'>, workspace: Workspace): Promise<{ terms: GuardTerm[]; guarded: boolean }> {
   const guarded = (await settings.resolve(workspace.name).catch(() => workspace)).guard === true;
   return { terms: (await checkTerms({ workspace, guarded, configDir: configDir(), stateDir: settings.config.stateDir, envFiles: envFilePaths() })).terms, guarded };
 }
 
-// The terms of the push check: the workspace as approve resolved it, just before.
+// Use the workspace settings that approval just resolved.
 export async function pushTerms(settings: Pick<SettingsPort, 'config'>, workspace: Workspace): Promise<GuardTerm[]> {
   return (await checkTerms({ workspace, guarded: workspace.guard === true, configDir: configDir(), stateDir: settings.config.stateDir, envFiles: envFilePaths() })).terms;
 }
 
-// The guard's check before a push or a merge request the factory makes: with commit, the commits the
-// push of it to origin publishes, and in a guarded workspace no LFS file (guard_failed); always the
-// branch name and the job's MR text. A hit refuses with guard_hit, naming the places only; nothing is
-// pushed and the job is not changed.
+// Without a commit, check only the branch and saved MR text.
+// Guard refusals name the match locations and withhold the terms.
 export async function checkPushGuard(jobs: JobStorePort['jobs'], settings: Pick<SettingsPort, 'config'>, job: Job, workspace: Workspace, commit: string | undefined): Promise<void> {
   const checkout = workspace.workCheckout;
   const terms = await pushTerms(settings, workspace);
@@ -162,18 +129,10 @@ export async function checkPushGuard(jobs: JobStorePort['jobs'], settings: Pick<
   throw new FactoryError('guard_hit', message.slice(0, MAX_GUARD_MESSAGE));
 }
 
-// A full lowercase commit OID (SHA-1 or SHA-256).
 const FULL_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u;
 
-// The push's explicit approval (MrPart's #prepareApprovedPush, under the lock, just before the send):
-// the run (the job's created_at) and the full commit OID the request carries, as the user saw and chose
-// them (the dashboard's Approve and Create MR, sf approve and sf mr create --commit), or as the automatic
-// landing verified them under the user's standing delegation. Every push needs one,
-// and both must be the job's run and the exact commit it sends, a tip pushed as it is (asIs) and a
-// handed-over branch's commit included: none, or a stale run or commit, is push_approval_required.
-// An approved commit that is not a full lowercase OID never is the commit sent. commit: the commit the push sends, undefined while it is not
-// known yet (the tip of a push as it is, a handed-over branch's): the refusal names the branch's tip.
-// compare: false before the commit is known for sure (MrPart's #guardedPush): the run and the form only.
+// Approval binds the run and full OID even for an as-is or handed-over push.
+// Use compare=false only until the exact commit to send can be checked.
 export function checkPushApproval(job: Pick<Job, 'workspace' | 'ticket' | 'created_at' | 'branch'>, commit: string | undefined, approval: { run: string; oid: string } | undefined, compare = true): void {
   const sends = commit ?? `the tip of ${job.branch}, its full OID`;
   const again = `sf approve --commit ${commit ?? `<the full OID of the tip of ${job.branch}>`}`;
@@ -185,19 +144,13 @@ export function checkPushApproval(job: Pick<Job, 'workspace' | 'ticket' | 'creat
   }
 }
 
-// How Clean ended: passed (the workspace, the target and whether an MR text turn ran before: the
-// next is told the previous error), a Guard Fix to write (its content), a stop (its code and message),
-// or a saved Fix that started as saved. guarded: the workspace's guard as the scan read it (null
-// when the scan did not get that far).
+// On a stop, guarded is null if loading the guard terms failed before scanning.
 export type CleanOutcome =
   | { kind: 'pass'; workspace: Workspace; target: MrTarget; afterTextTurn: boolean }
   | { kind: 'fix'; workspace: Workspace; content: string; guarded: boolean }
   | { kind: 'stop'; workspace: Workspace; code: string; message: string; guarded: boolean | null }
   | { kind: 'staged' };
 
-// What Clean reads and runs beside the job: the store, the locks, the settings, the live sessions,
-// the state checks (checkPrepareMr's accepted, checkRetryMr), the unaccepted sensitive paths, and a
-// saved Fix started as saved (TurnsPart.resumeFix, in the continuation's journal).
 export interface CleanDeps {
   store: JobStorePort;
   locks: Pick<LockPort, 'gitLocked'>;
@@ -209,10 +162,9 @@ export interface CleanDeps {
   stagedFix(job: Job): Promise<boolean>;
 }
 
-// Clean's checks (the file's header), its outcome reported, nothing acted on. Only under the lock.
+// Call under the operation lock.
 export async function prepareWorkflowClean(deps: CleanDeps, job: Job, sensitive: string[], options: PrepareMrOptions = {}): Promise<CleanOutcome> {
   const { workspace: workspaceName, ticket } = job;
-  // Whether the MR text turn is told the previous error: an earlier MR text turn ran.
   let afterTextTurn: boolean;
   if (options.move === true) {
     afterTextTurn = false;
@@ -234,14 +186,14 @@ export async function prepareWorkflowClean(deps: CleanDeps, job: Job, sensitive:
   if (live?.session.busy === true) {
     throw new FactoryError('turn_running', 'A turn of the Implementer is running; wait for it to end.');
   }
-  // A Fix of this iteration saved and not applied goes first, before the guard, the gate and any check: the guard reads its next iteration.
+  // Apply the staged Fix before scanning so the guard checks the next iteration.
   if (await deps.stagedFix(job)) {
     return { kind: 'staged' };
   }
   const workspace = live?.workspace ?? (await deps.settings.resolve(workspaceName));
   const cwd = job.worktree;
   options.signal?.throwIfAborted();
-  // A rebase left in progress when sf serve restarted during a conflict turn: aborted before the guard reads the worktree, so it sees the change and not the target's files.
+  // Abort the rebase so the guard reads the change on its own base.
   await deps.locks.gitLocked(workspaceName, () => abortRebase(cwd));
   options.signal?.throwIfAborted();
   await options.beforeGuard?.();
@@ -251,22 +203,15 @@ export async function prepareWorkflowClean(deps: CleanDeps, job: Job, sensitive:
   }
   options.signal?.throwIfAborted();
   const target = await deps.locks.gitLocked(workspaceName, async () => {
-    // A rebase left in progress when sf serve restarted during a conflict turn.
     await abortRebase(cwd);
-    // No turn while the user's checkout holds the branch.
     await checkBranchFree(workspace.workCheckout, cwd, job.branch, ticket);
-    // A pinned Retry keeps its stored target: only a new Clean resolves one.
     return options.pinned ?? mrTarget(deps.store.jobs, job, workspace.workCheckout);
   });
   await options.onAccepted?.();
   return { kind: 'pass', workspace, target, afterTextTurn };
 }
 
-// The guard's check of the change at Clean: the worktree's change as the factory would commit it.
-// Hits are a Guard Fix (the usual iteration and its reviews) until GUARD_MAX_FIXES were written, then
-// a stop; undefined when nothing was found. In a continuation's journal the branch is saved before
-// its writes with the scan it was chosen on (journaledGuard); a replay applies the saved branch and
-// scan and scans nothing again.
+// Journal the guard decision and scan before applying them so replay can skip a fresh scan.
 async function scanClean(deps: CleanDeps, job: Job, workspace: Workspace, cwd: string): Promise<CleanOutcome | undefined> {
   const { choice: branch, inputs } = await journaledGuard(job, async () => {
     let terms: GuardTerm[] = [], guarded: boolean | null = null, hits: GuardHit[] = [], failed: { code: string; message: string } | null = null;
@@ -277,11 +222,11 @@ async function scanClean(deps: CleanDeps, job: Job, workspace: Workspace, cwd: s
       if (!isGuardError(error)) throw error;
       failed = { code: error.code, message: error.message };
     }
-    // Counted on the original headings of the job's applied Fixes, pointers the Task dropped included (src/fix-history.ts).
+    // Count original headings even if the Task dropped their pointers.
     const fixes = failed === null && hits.length > 0 ? guardFixCount(await appliedFixHeadings(deps.store.jobs, job, await readTask(workspace, job.ticket))) : 0;
     return { choice: failed !== null ? 'guard_stop' : hits.length === 0 ? 'prepare' : fixes < GUARD_MAX_FIXES ? 'guard_fix' : 'guard_stop', inputs: { hits, failed, fixes, guarded } };
   });
-  if (inputs === undefined || branch === 'prepare') return undefined; // a replay of a staged Fix's branch has no guard step
+  if (inputs === undefined || branch === 'prepare') return undefined; // A staged Fix has no scan.
   const { hits, failed, fixes, guarded } = inputs;
   if (failed !== null) {
     return { kind: 'stop', workspace, code: failed.code, message: failed.message, guarded };

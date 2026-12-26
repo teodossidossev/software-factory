@@ -843,11 +843,10 @@ test('sf workflow validate: the effective workflow as YAML, exit 0', async () =>
 
 // ---------- sf workflow validate checks what a start checks ----------
 
-// A settings folder whose workspace demo has a check command, with a state folder of its own that holds
-// a file in workspace-engines/ with the given engine, which decides nothing, and the environment file; sf
-// workflow validate there, with both reviewers on unless extra or the environment file says otherwise.
+// Run sf workflow validate for workspace demo with its own settings, state and environment.
+// Both reviewers are on unless extra or the environment file says otherwise.
 // more: other settings files, by name.
-async function validated(own: string | undefined, { engine = 'workflow', env, extra = REVIEWERS, more = {}, entry = {} }: { engine?: 'workflow' | 'classic'; env?: string; extra?: Record<string, string>; more?: Record<string, string>; entry?: Record<string, unknown> } = {}): Promise<{ status: number | null; stdout: string; stderr: string; config: string }> {
+async function validated(own: string | undefined, { engine, env, extra = REVIEWERS, more = {}, entry = {} }: { engine?: 'workflow' | 'classic'; env?: string; extra?: Record<string, string>; more?: Record<string, string>; entry?: Record<string, unknown> } = {}): Promise<{ status: number | null; stdout: string; stderr: string; config: string }> {
   const config = await registered(own, JSON.stringify({ workspaces: { demo: { read_checkout: '/nonexistent', test_command: 'npm test', ...entry } } }));
   for (const [name, text] of Object.entries(more)) {
     await mkdir(join(config, name, '..'), { recursive: true });
@@ -857,10 +856,12 @@ async function validated(own: string | undefined, { engine = 'workflow', env, ex
     await writeFile(join(config, 'machine.env'), env);
   }
   const state = join(config, 'state');
-  await mkdir(join(state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  const switched = { mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] };
-  const history = engine === 'workflow' ? [switched] : [];
-  await writeFile(join(state, 'workspace-engines', 'demo.json'), JSON.stringify({ schema_version: 1, workspace: 'demo', mode: engine, revision: history.length, history }), { mode: 0o600 });
+  if (engine !== undefined) {
+    await mkdir(join(state, 'workspace-engines'), { recursive: true, mode: 0o700 });
+    const switched = { mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] };
+    const history = engine === 'workflow' ? [switched] : [];
+    await writeFile(join(state, 'workspace-engines', 'demo.json'), JSON.stringify({ schema_version: 1, workspace: 'demo', mode: engine, revision: history.length, history }), { mode: 0o600 });
+  }
   return { ...sf(['workflow', 'validate', 'demo'], config, { SF_STATE_DIR: state, ...extra }), config };
 }
 const REVIEWERS = { SF_REVIEW: 'on', SF_CLAUDE_REVIEW: 'always', SF_GATE: 'codex', SF_CODEX: process.execPath };
@@ -3653,7 +3654,7 @@ test('sf workflow validate warns of a message without an https address in secret
   assert.equal(await said({ entry: { test_command: undefined } }), `warning: ${NO_TEST_COMMAND_WARNING}\n${team}${boss}`);
 });
 
-test('ADR 0006, Snapshot and restart: an interrupted commit or hand-over gets no new attempt and the run stays on the workflow, followed by the dated approval of the rebase conflict at Commit on the workflow engine, now whatever Say routes the workflow has, its pickup stop and its holds\' Restart and Abort', async () => {
+test('ADR 0006 records interrupted delivery recovery and the approved Commit conflict behavior', async () => {
   const adr = (await readFile(join(PACKAGE, '..', 'docs', 'adr', '0006-workflow-engine.md'), 'utf8')).replace(/\s+/g, ' ');
   const paragraph = adr.slice(adr.indexOf('**Snapshot and restart.**'), adr.indexOf('**Switch and rollback**'));
   const kept = 'Delivery steps (commit, hand-over, push) are the exception for now (amended 2026-12-12, coordinator default): on both engines they use classic\'s delivery and its recovery, so a restart never gives an interrupted delivery step a new attempt. An interrupted commit stops the job, and an interrupted hand-over is undone or stops the job, as on classic, and the run stays on the workflow (SF-499-2).';

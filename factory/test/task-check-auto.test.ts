@@ -2855,16 +2855,7 @@ test('plan revision: a shutdown while the revision\'s write waits for the ticket
 
 const policyText = (lines: string[]): string => ['schema_version: 1', 'extends: classic', 'planning:', '  task_check:', ...lines.map((line) => `    ${line}`), ''].join('\n');
 
-// The workspace app's engine, as src/workspace-engine.ts writes it.
-async function engineFile(env: Env, mode: 'classic' | 'workflow'): Promise<void> {
-  const at = '2026-12-12T10:00:00.000Z';
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(mode === 'classic'
-    ? { schema_version: 1, workspace: 'app', mode, revision: 0, history: [] }
-    : { schema_version: 1, workspace: 'app', mode, revision: 1, history: [{ mode, revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }] }));
-}
-
-test('SF-412: the gate, read afresh from the workspace\'s workflow on either engine: on by default, off with its reason, invalid with a safe reason for invalid YAML, an unreadable overlay, an unrelated invalid patch, a missing template and a bad name', async () => {
+test('SF-412: the gate, read afresh from the workspace\'s workflow: on by default, off with its reason, invalid with a safe reason for invalid YAML, an unreadable overlay, an unrelated invalid patch, a missing template and a bad name', async () => {
   const env = await newEnv('gate-files');
   const folder = join(env.config, 'workflows');
   const overlay = join(folder, 'app.yaml');
@@ -2872,14 +2863,11 @@ test('SF-412: the gate, read afresh from the workspace\'s workflow on either eng
   const read = gateReader(env.config);
   const defaults: TaskCheckPolicy = { enabled: true, executor: undefined, claude: {}, codex: {} };
   assert.deepEqual(await read('app'), { kind: 'on', policy: defaults });
-  for (const engine of ['classic', 'workflow'] as const) {
-    await engineFile(env, engine);
-    await writeFile(overlay, policyText(['enabled: false', 'executor: codex', 'codex: {effort: low}']));
-    assert.deepEqual(await read('app'), { kind: 'off', policy: { enabled: false, executor: 'codex', claude: {}, codex: { effort: 'low' } }, reason: CHECKS_OFF_REASON }, engine);
-    // Edited: the next read has it.
-    await writeFile(overlay, policyText(['executor: both', 'claude: {model: claude-opus-4-1}']));
-    assert.deepEqual(await read('app'), { kind: 'on', policy: { ...defaults, executor: 'both', claude: { model: 'claude-opus-4-1' } } }, engine);
-  }
+  await writeFile(overlay, policyText(['enabled: false', 'executor: codex', 'codex: {effort: low}']));
+  assert.deepEqual(await read('app'), { kind: 'off', policy: { enabled: false, executor: 'codex', claude: {}, codex: { effort: 'low' } }, reason: CHECKS_OFF_REASON });
+  // Edited: the next read has it.
+  await writeFile(overlay, policyText(['executor: both', 'claude: {model: claude-opus-4-1}']));
+  assert.deepEqual(await read('app'), { kind: 'on', policy: { ...defaults, executor: 'both', claude: { model: 'claude-opus-4-1' } } });
   const secret = 'overlay-text-kept-out-of-reason';
   const head = 'The plan check settings of app cannot be read: workflows/app.yaml';
   const reasonOf = async (): Promise<string> => {

@@ -1,12 +1,6 @@
-// sf health --notify: the watchdog outside sf serve, run by the units sf service install writes
-// (src/service.ts): software-factory-watchdog.timer every five minutes, and
-// software-factory-alert.service with --force when systemd gave up restarting the service. It
-// watches only sf serve itself, since sf serve notifies its own checks: the MCP endpoint row, and
-// the service's systemd state, where only failed counts as down. watchdog.json in the state
-// directory holds the last state; one notification when sf serve stops answering, one when it
-// answers again, none while nothing changes. --force sends the down one even without a change and
-// records down. A missing or corrupt watchdog.json counts as up. The exit code is 0, or 1 when the
-// notification could not be sent, so the watchdog unit fails only for that.
+// The watchdog runs outside sf serve to check the MCP endpoint and systemd service.
+// sf serve reports its other health checks. Of the systemd states, only failed counts as down.
+// Missing or unreadable watchdog.json counts as up.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
@@ -18,7 +12,7 @@ import { JOURNAL_HINT, type RunCommand, runCommand, SERVICE_NAME } from './servi
 
 export const WATCHDOG_FILE = 'watchdog.json';
 
-// The last state the watchdog saw: whether sf serve was down, and since when (ISO 8601 UTC).
+// The transition time is in ISO 8601 UTC.
 export interface WatchdogState {
   down: boolean;
   since: string;
@@ -26,13 +20,11 @@ export interface WatchdogState {
 
 export interface WatchdogOptions {
   stateDir: string;
-  // The alert unit's run: systemd gave up restarting the service.
+  // Record the service as down and send a down alert even without a transition.
   force?: boolean;
-  // The MCP endpoint row, as sf health computes it.
+  // Return the MCP endpoint health check.
   check(): Promise<HealthCheck>;
-  // systemctl, for the service's ActiveState; by default the real one.
   run?: RunCommand;
-  // By default sendNotification with the settings of notifyConfig(), as sf serve sends.
   send?: (notification: Notification) => Promise<ChannelResult[]>;
   now?: () => Date;
   print?: (line: string) => void;
@@ -48,7 +40,6 @@ export function upNotification(downSince: string): Notification {
   return { title: 'Software Factory: sf serve answers again', body: `down since ${when(downSince)}`, priority: 'default', tags: 'white_check_mark' };
 }
 
-// The stored state; undefined when watchdog.json is missing or not a state.
 async function readState(path: string): Promise<WatchdogState | undefined> {
   try {
     const value: unknown = JSON.parse(await readFile(path, 'utf8'));
@@ -58,18 +49,18 @@ async function readState(path: string): Promise<WatchdogState | undefined> {
         return { down, since };
       }
     }
-  } catch { // missing or not JSON: up
+  } catch { // unreadable or invalid JSON: assume up
   }
   return undefined;
 }
 
-// The service's ActiveState; undefined when systemctl does not answer.
 async function activeState(run: RunCommand): Promise<string | undefined> {
   const shown = await run('systemctl', ['--user', 'show', SERVICE_NAME, '--property=ActiveState', '--value']);
   return shown.code === 0 ? shown.stdout.trim() : undefined;
 }
 
-// One watchdog run; returns the exit code.
+// Returns 1 on a notification failure or 0 on success or no change. Checks and writes can throw.
+// Save the transition before sending so an ordinary poll will not retry a failed alert.
 export async function watchdog(options: WatchdogOptions): Promise<number> {
   const print = options.print ?? console.log;
   const send = options.send ?? ((notification: Notification) => sendNotification(notification, notifyConfig()));

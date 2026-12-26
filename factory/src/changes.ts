@@ -1,13 +1,5 @@
-// The file versions of a job's iterations for the dashboard's Changes screen, read-only.
-// The tree of the job's files after iteration N is the tree of N's base (the base_commit of its
-// meta.json; job.base_commit for an older iteration while no MR preparation started) with N's
-// Patch applied, built by Git in a temporary index; the new objects go into the job's own object
-// directory (<job dir>/objects) with the workspace checkout's objects as alternates, so nothing is
-// written into the checkout's repository, its index, its refs or the job's worktree. The tree id is
-// kept in iterations/NNN/tree (derived; rebuilt when missing or when its objects are gone).
-// A section of the Patch that holds no exact text (binary, not UTF-8, a submodule, the section a
-// truncated Patch was cut in) is left out of the tree and its file marked binary or unavailable,
-// so no wrong content is ever shown as real. The results are cached in an LRU per job.
+// Rebuilds file versions for the dashboard's Changes view. Git writes to a temporary index and
+// the job's object store, with the checkout's objects read as alternates.
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -19,11 +11,9 @@ import { resolveWorkspace } from './registry.js';
 import { isForbidden } from './repo-files.js';
 import { TASK_DIR } from './task-file.js';
 
-// One side of one file is served up to this size.
+// Limit per side of a file.
 export const MAX_FILE_BYTES = 1024 * 1024;
-// A file list is cut after this many files (more: true).
 export const MAX_LIST_FILES = 3000;
-// Results kept in memory per job.
 export const CACHE_ENTRIES = 16;
 
 export type ChangeStatus = 'added' | 'modified' | 'deleted';
@@ -56,28 +46,23 @@ export const noBase = (n: number): string =>
 export const cutAt = (n: number): string => `The Patch of iteration ${n} was cut at 2 MB.`;
 export const notUtf8 = (n: number): string => `The Patch of iteration ${n} does not hold this file's exact bytes (not UTF-8).`;
 
-// The paths a Patch never contains (src/patch.ts, included): the Task directory and the
-// credential-like paths.
+// Keep this filter in step with patch.ts's included. The file endpoint must honor the same denials.
 function included(path: string): boolean {
   return path !== '' && !path.startsWith(`${TASK_DIR}/`) && !path.endsWith('/') && !isForbidden(path);
 }
 
-// The workspace's repository as the factory reads it: Git runs in the checkout with the job's
-// object directory as the one written to and the repository's objects as alternates.
 interface Repo {
   checkout: string;
   env: Record<string, string>;
 }
 
-// Iteration N after its Patch. failure: why every file of it is unavailable (then tree is null);
-// paths: its files (meta.json files and the Patch's sections); binary and unavailable: the files
-// left out of the tree; statuses: from meta.json files, else from the sections' mode lines.
 interface Side {
   n: number;
   base: string | null;
   repo: Repo | null;
   baseTree: string | null;
   tree: string | null;
+  // Reason all files after this iteration are unavailable, even if its base is readable.
   failure: string | null;
   paths: string[];
   sections: Map<string, string>;
@@ -86,7 +71,6 @@ interface Side {
   statuses: Map<string, ChangeStatus>;
 }
 
-// A file list before the cut at MAX_LIST_FILES.
 interface FullList {
   files: ListedFile[];
 }
@@ -103,7 +87,7 @@ class Lru {
     }
     const made = make();
     this.#entries.set(key, made);
-    // A failure is not kept: the next request tries again.
+    // Evict rejected promises so the next request can retry.
     made.catch(() => {
       if (this.#entries.get(key) === made) {
         this.#entries.delete(key);
@@ -138,8 +122,8 @@ class GitFailure extends Error {}
 
 const isObjectId = (text: string): boolean => /^[0-9a-f]{40,64}$/.test(text);
 
-// The base of an iteration: the base_commit of its meta.json; for a meta.json without one the job's
-// base_commit while MR preparation never started (no rebase can have moved it), else unknown.
+// For an iteration without a recorded base, use the job's base only while target_commit is null.
+// MR preparation can rebase the job once it records a target. This assumes no other rebase.
 export function baseOf(job: Job, meta: IterationMeta): string | null {
   if (typeof meta.base_commit === 'string') {
     return meta.base_commit;
@@ -155,7 +139,6 @@ export class Changes {
     this.#jobs = jobs;
   }
 
-  // The base and the published iterations.
   index(job: Job): Promise<ChangesIndex> {
     return this.#cache(job, 'index', async () => {
       const iterations: ChangesIndex['iterations'] = [];
@@ -167,8 +150,6 @@ export class Changes {
     });
   }
 
-  // The files of a valid pair: the base of iteration to against to, or to - 1 against to;
-  // undefined for any other pair.
   async files(job: Job, from: 'base' | number, to: number): Promise<{ files: ListedFile[]; more: boolean } | undefined> {
     if (!validPair(job, from, to)) {
       return undefined;
@@ -177,8 +158,8 @@ export class Changes {
     return { files: files.slice(0, MAX_LIST_FILES), more: files.length > MAX_LIST_FILES };
   }
 
-  // One side of one file: at the base of iteration of (at 'base') or after iteration at. Only a
-  // path of a list of a view that shows that side is served; undefined for any other.
+  // When at is 'base', of identifies the iteration whose base to read.
+  // Serve a path only if a Changes comparison that uses this version lists it.
   async file(job: Job, at: 'base' | number, of: number, path: string): Promise<FileVersion | undefined> {
     if (!included(path) || path.split('/').some((part) => part === '' || part === '.' || part === '..')) {
       return undefined;
@@ -190,7 +171,7 @@ export class Changes {
     const pairs: Array<['base' | number, number]> = at === 'base' ? [['base', n]] : [['base', n], [n - 1, n], [n, n + 1]];
     let listed = false;
     for (const [from, to] of pairs.filter(([from, to]) => validPair(job, from, to))) {
-      // The list as it is sent: cut at MAX_LIST_FILES.
+      // Apply the same cap as files() to enforce the displayed list.
       if ((await this.#list(job, from, to)).files.slice(0, MAX_LIST_FILES).some((file) => file.path === path)) {
         listed = true;
         break;
@@ -217,7 +198,6 @@ export class Changes {
 
   #cache<T>(job: Job, key: string, make: () => Promise<T>): Promise<T> {
     const id = `${job.workspace}/${job.ticket}`;
-    // A new job on the ticket, a rebase (target_commit) or a new iteration starts a new cache.
     const stamp = `${job.created_at}|${job.target_commit}|${job.base_commit}|${job.iteration}`;
     let entry = this.#caches.get(id);
     if (entry === undefined || entry.stamp !== stamp) {
@@ -240,7 +220,7 @@ export class Changes {
           listed.set(file.path, file);
         }
       }
-      // The binary and unavailable paths that changed between the two sides.
+      // Use the patch and saved file list to recover changed paths the trees cannot show.
       const extra = new Set<string>();
       if (left === null) {
         for (const path of [...right.binary, ...right.unavailable.keys(), ...(right.failure !== null ? right.paths : [])]) {
@@ -287,8 +267,6 @@ export class Changes {
     });
   }
 
-  // The entries of git diff-tree between two trees: status from the raw part, counts from numstat
-  // (a binary blob counts 0 and is binary); a submodule is unavailable.
   async #diffTree(repo: Repo, left: string, right: string): Promise<ListedFile[]> {
     const tokens = (await git(repo, ['diff-tree', '-r', '-z', '--raw', '--numstat', '--no-renames', left, right])).toString('utf8').split('\0');
     const files = new Map<string, ListedFile>();
@@ -323,7 +301,6 @@ export class Changes {
         file.deletions = match[2] === '-' ? 0 : Number(match[2]);
       }
     }
-    // A submodule's entry: unavailable, with no binary mark and no counts.
     for (const file of files.values()) {
       if (file.unavailable) {
         file.binary = false;
@@ -332,14 +309,12 @@ export class Changes {
     return [...files.values()];
   }
 
-  // One side of iteration n, cached in memory and its tree in iterations/NNN/tree.
   #side(job: Job, n: number): Promise<Side> {
     return this.#cache(job, `side|${n}`, async () => {
       const meta = await this.#jobs.readMeta(job.workspace, job.ticket, n);
       const patch = (await readFile(join(this.#jobs.iterationDir(job.workspace, job.ticket, n), 'patch.diff'))).toString('utf8');
       const sections = fileSections(patch);
       const { submodules } = changedFiles(patch);
-      // From meta.json files; for an iteration published without them, from the sections' mode lines.
       const statuses = new Map<string, ChangeStatus>();
       if (meta.files === undefined) {
         for (const [path, section] of sections) {
@@ -354,7 +329,7 @@ export class Changes {
         paths: [...new Set([...(meta.files ?? []).map((file) => file.path), ...sections.keys()])].filter(included),
         sections, binary: new Set(), unavailable: new Map(), statuses,
       };
-      // The sections that go into the tree, and the files left out.
+      // Omit sections with uncertain bytes so the view cannot show them as exact text.
       const applied: string[] = [];
       const entries = [...sections];
       entries.forEach(([path, section], index) => {
@@ -396,7 +371,7 @@ export class Changes {
         return side;
       }
       if (meta.patch_truncated && meta.files === undefined) {
-        // Without the file list, the files after the cut are unknown.
+        // Without the file list, the paths beyond the cut are unknown.
         side.failure = cutAt(n);
         return side;
       }
@@ -412,7 +387,7 @@ export class Changes {
     });
   }
 
-  // The tree of iteration n: the cached one when its object is there, else built and cached.
+  // iterations/NNN/tree caches the tree ID. Validate it in case the object store was cleared.
   async #tree(job: Job, repo: Repo, n: number, baseTree: string, applied: string[]): Promise<string> {
     const cachePath = this.#jobs.treePath(job.workspace, job.ticket, n);
     const cached = (await readFile(cachePath, 'utf8').catch(() => '')).trim();
@@ -439,12 +414,11 @@ export class Changes {
     }
   }
 
-  // The workspace's checkout with the job's object directory; null when it is not available.
   async #repo(job: Job): Promise<Repo | null> {
     let checkout: string;
     try {
       ({ readCheckout: checkout } = await resolveWorkspace(job.workspace));
-    } catch { // an unknown workspace or checkout: no repository (null)
+    } catch { // Workspace resolution failed. Changes has no checkout to read.
       return null;
     }
     const common = await runGit(checkout, ['rev-parse', '--git-common-dir']);
@@ -459,7 +433,6 @@ export class Changes {
     };
   }
 
-  // A file of a tree: absent, a submodule, binary (a NUL byte or not UTF-8), too large, or its text.
   async #blob(repo: Repo, tree: string, path: string): Promise<FileVersion> {
     const listing = (await git(repo, ['ls-tree', '-l', '-z', tree, '--', path], { GIT_LITERAL_PATHSPECS: '1' })).toString('utf8');
     const entry = listing.split('\0').find((line) => line.endsWith(`\t${path}`));
@@ -480,7 +453,7 @@ export class Changes {
     }
     try {
       return { kind: 'text', text: new TextDecoder('utf-8', { fatal: true }).decode(content) };
-    } catch { // not UTF-8: shown as binary
+    } catch { // Invalid UTF-8 is shown as binary.
       return { kind: 'binary', bytes };
     }
   }
@@ -490,7 +463,6 @@ function published(job: Job, n: number): boolean {
   return Number.isInteger(n) && n >= 1 && n <= job.iteration;
 }
 
-// from=base with any published to; from=to-1 with to >= 2.
 function validPair(job: Job, from: 'base' | number, to: number): boolean {
   return published(job, to) && (from === 'base' || (from === to - 1 && to >= 2));
 }

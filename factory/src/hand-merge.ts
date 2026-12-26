@@ -1,27 +1,19 @@
-// A job's change merged by the user by hand, as the work checkout's view of origin shows it: a
-// commit of origin/<base> after the job's base commit whose message names the job's ticket exactly,
-// that is no revert and that changes a path of the job's change (sf serve's pass of merged jobs,
-// src/execution/archive.ts). Read only: no fetch, no change of the checkout.
+// Find a hand merge using the checkout's existing origin/<base> ref.
+// The caller must fetch first to check the latest target.
 import { runGit } from './git.js';
 import type { Job } from './jobs.js';
 
-// A hand merge's commit: its full sha, subject and committer date (ISO, UTC).
 export interface HandCommit {
   commit: string;
   subject: string;
-  committed_at: string;
+  committed_at: string; // ISO UTC committer date.
 }
 
-// The bound on the output of one Git command of the check; an answer past it fails the check, never
-// gives a partial answer.
 const HAND_GIT_MAX_BYTES = 64 * 1024 * 1024;
 
-// The oldest commit of base_commit..refs/remotes/origin/<base> whose message names the ticket
-// exactly (namesTicket), whose subject does not start with `Revert "`, and that changes (against its
-// first parent; a root commit: its files) a path the job's change changes: the paths of
-// base_commit..prepared_commit, renames as both names. undefined when none does. Throws with Git's
-// own words when a Git command fails, does not finish within timeoutMs or writes HAND_GIT_MAX_BYTES
-// or more.
+// Take the first match in reverse rev-list order, excluding subjects that start with Revert ".
+// Compare paths against the first parent. Disable rename detection to compare both names.
+// A Git failure or truncated output throws.
 export async function handMergeCommit(
   checkout: string, job: Pick<Job, 'ticket' | 'base'> & { base_commit: string; prepared_commit: string }, timeoutMs: number,
 ): Promise<HandCommit | undefined> {
@@ -42,8 +34,6 @@ export async function handMergeCommit(
   return undefined;
 }
 
-// A Git command's stdout in the checkout, as text; throws with Git's own words on a failure, on a
-// run past timeoutMs and on output that reached HAND_GIT_MAX_BYTES.
 async function gitOut(checkout: string, args: string[], timeoutMs: number): Promise<string> {
   const result = await runGit(checkout, args, HAND_GIT_MAX_BYTES, timeoutMs);
   if (result.truncated) {
@@ -55,7 +45,7 @@ async function gitOut(checkout: string, args: string[], timeoutMs: number): Prom
   return result.stdout.toString('utf8');
 }
 
-// The first count - 1 NUL-separated fields of text, then the rest as the last one.
+// Split only the leading fields and keep the entire commit message as the last field.
 function splitNul(text: string, count: number): string[] {
   const fields: string[] = [];
   let rest = text;
@@ -70,16 +60,13 @@ function splitNul(text: string, count: number): string[] {
   return [...fields, rest];
 }
 
-// The names of a -z list of paths.
 const nulList = (text: string): string[] => text.split('\0').filter((name) => name !== '');
 
-// The characters of a ticket key (src/task-file.ts TICKET_PATTERN).
+// Keep these characters in sync with TICKET_PATTERN in task-file.ts.
 const KEY_CHAR = '[A-Za-z0-9._-]';
 
-// Whether a commit message names the ticket key exactly, case and all: no key character right
-// before it, and right after it neither a letter, digit or "_" nor a "." or "-" that goes on with
-// one. ABC-12 is not named by ABC-120 or ABC-12-2, and ABC-12-2 not by ABC-12; "ABC-12." and
-// "(ABC-12)" name ABC-12.
+// Allow trailing punctuation in prose while keeping longer ticket keys distinct.
+// For example, ABC-12. and (ABC-12) match ABC-12, and ABC-12-2 does not.
 export function namesTicket(message: string, ticket: string): boolean {
   const escaped = ticket.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&');
   return new RegExp(`(?<!${KEY_CHAR})${escaped}(?![A-Za-z0-9_]|[.-][A-Za-z0-9_])`).test(message);

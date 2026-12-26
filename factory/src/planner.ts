@@ -1,9 +1,4 @@
-// Back to the planner while a job waits for the User (the waiting trait of src/jobs.ts): the
-// planner's read of the job's result.
-// - read_job: the job's state, its stop, and one iteration's Report and reviews, each text with the
-//   job's worktree and the workspace's checkout paths replaced: a real path never reaches a client.
-// The planner proposes no change to a job any more (suggest_changes is gone): a
-// planner-suggestion.json or planner-send.json an older factory left in a job directory is never read.
+// Read a job's result for the planner. Mask the supplied checkout and known worktree paths.
 import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,18 +9,14 @@ import { cutBuffer, type Severity } from './review.js';
 
 export { MAX_REPORT_BYTES };
 
-// The states in which a job waits for the User: needs_human, ready_for_human_review, handed_over.
 export const WAITING_STATES: readonly JobState[] = statesWith('waiting');
 
-// The hex SHA-256 of a message's UTF-8 bytes (the last review's Send checks the message with it).
 export function noteSha256(note: string): string {
   return createHash('sha256').update(note, 'utf8').digest('hex');
 }
 
 export const waits = (state: JobState): boolean => WAITING_STATES.includes(state);
 
-// A review or gate as read_job gives it: the verdict, the summary and the items, or the error of a
-// failed run.
 export type ReviewView =
   | { verdict: 'clean' | 'fix'; summary: string; items: Array<{ path: string; problem: string; expected: string; severity: Severity }> }
   | { error: string };
@@ -41,9 +32,8 @@ export interface ReadJobAnswer {
   gate: ReviewView | null;
 }
 
-// The real paths read_job hides: the job's worktree as <worktree> (as recorded, and where the
-// factory puts it, worktreeDir: the record is null after Clean; each also resolved), the
-// workspace's checkout as <checkout>; the longest first, so a path inside another is replaced whole.
+// Use the configured worktree path too because Clean clears the recorded path.
+// Replace longer paths first so a nested path is masked whole.
 async function pathHider(job: Job, checkout: string, worktreeDir: string | undefined): Promise<(text: string) => string> {
   const pairs: Array<[string, string]> = [[checkout, '<checkout>']];
   for (const worktree of [job.worktree, worktreeDir]) {
@@ -74,11 +64,8 @@ function reviewView(record: ReviewRecord | GateRecord | undefined, hide: (text: 
   };
 }
 
-// read_job: the job's state and iteration, its stop while needs_human, and one iteration's Report
-// (at most MAX_REPORT_BYTES, cut on a character boundary after the paths are replaced) and reviews,
-// read only from the job's directory. iteration: 1..the job's iteration, default its last; 0 when it
-// has none yet. Refused: no job (job_not_found), an iteration outside the range (invalid_iteration).
-// worktreeRoot: where the factory puts the jobs' worktrees (Config.worktreeRoot).
+// An omitted iteration selects the latest, or zero before the first iteration.
+// Mask paths before capping the Report on a UTF-8 character boundary.
 export async function readJob(
   jobs: JobStore, workspace: { name: string; readCheckout: string }, ticket: string, iteration: number | undefined, worktreeRoot: string | undefined,
 ): Promise<ReadJobAnswer> {

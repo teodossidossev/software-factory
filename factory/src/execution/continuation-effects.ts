@@ -1,9 +1,5 @@
-// The effects a workflow continuation's classic handler leaves for the Implementer, each found again
-// by the continuation's key (repairEffects, and src/execution/workflow-continuations.ts's
-// pickUpContinuations): the Fix section it appends (its marker line, fix_added with the key) and the
-// Say it hands on (its delivery evidence, runner.ts's sayMarker); and what a settlement's Fix turn left
-// (fixTurn). The stopped round's records, which it is admitted on, are
-// src/execution/settled-round-evidence.ts's.
+// Continuation effects and their proof after a restart.
+// A Fix's continuation marker links its text to the ticket history.
 import { createHash } from 'node:crypto';
 import { type FixStage, fixTaskText, fixText, type FixVisibility, headingTitle } from '../fix-history.js';
 import { type Job, type JobStore, now, TERMINAL_STATES } from '../jobs.js';
@@ -31,12 +27,9 @@ import { SETTLEMENT_STOPS, unpublishedSettlement } from './workflow-dispute-sett
 import { sitsOnPart } from '../builds-on.js';
 import { partMove } from './workflow-command.js';
 
-// The line a continuation's Fix section carries under its heading: the continuation's key.
 export const fixMarker = (continuation: string): string => `<!-- continuation: ${continuation} -->`;
 
-// Whether the Fix section a continuation appended is there (its marker): in the Task file, or, given
-// the job, in the saved full text of its iteration's Fix (fix.md), which a Task that shows the
-// section cut or not at all still has; false outside a continuation.
+// Check fix.md too. A shortened or omitted Fix section in the Task can hide its marker.
 export async function hasContinuationFix(workspace: Workspace, ticket: string, continuation: string | undefined, saved?: { jobs: JobStore; job: Job }): Promise<boolean> {
   if (continuation === undefined) {
     return false;
@@ -45,10 +38,7 @@ export async function hasContinuationFix(workspace: Workspace, ticket: string, c
   return (full ?? '').split('\n').includes(fixMarker(continuation)) || (await readTask(workspace, ticket)).split('\n').includes(fixMarker(continuation));
 }
 
-// The content and record of a Fix appended at iteration fix (task-file.ts's FixRequest). Run as a
-// continuation's adapter (continuationScope: the Simplify edge's Fix), the content carries its key
-// under the heading and fix_added carries it too; a replay takes the saved Fix as it is (appendFix)
-// and records fix_added only when none carries the key yet (record absent then).
+// Use the same key in the Fix and fix_added so replay can fill a gap in history.
 export async function keyedFix(history: TicketHistory, workspaceName: string, ticket: string, fix: number, content: string):
   Promise<{ content: string; record?: (sha256: string, saved: FixStage) => Promise<unknown> }> {
   const continuation = continuationScope.getStore();
@@ -60,8 +50,6 @@ export async function keyedFix(history: TicketHistory, workspaceName: string, ti
   };
 }
 
-// A journaled Fix's saved input: its title, its marked body, its FixStage, the Task's digest it was
-// frozen on and the digest of the Task it renders.
 export interface FixInput {
   title: string | null;
   body: string;
@@ -74,9 +62,7 @@ type Appended = { text: string; fullFix: string; visibility: FixVisibility };
 export const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 const changed = (): FactoryError => new FactoryError('invalid_state', 'The Task file or the saved Fix changed since the Fix was recorded.');
 
-// Which saved parts of a journaled Fix are there, each probed apart: fix-ledger.json (the saved
-// FixStage), fix.md (the full text of the saved title and body) and the Task file (the saved rendered
-// digest; a Task showing the section cut or not at all is still that digest).
+// The rendered Task digest can match even when the Task omits the Fix section.
 export async function fixParts(workspace: Workspace, jobs: JobStore, job: Job, fix: number, input: FixInput): Promise<{ ledger: boolean; body: boolean; task: boolean }> {
   const ledger = await jobs.readFixLedger(job.workspace, job.ticket, fix).catch(() => undefined);
   const body = await jobs.readFix(job.workspace, job.ticket, { kind: 'iteration', n: fix }).catch(() => undefined);
@@ -87,11 +73,8 @@ export async function fixParts(workspace: Workspace, jobs: JobStore, job: Job, f
   };
 }
 
-// A journaled Fix made whole from its saved input (repair: one the job applied already): the Task must
-// be the one it was frozen on or the one it renders (else invalid_state, nothing written); a saved
-// fix.md missing its fix-ledger.json gets the saved FixStage first; appendFix then writes what is
-// missing (the Fix's files, the rendered Task), and the Task it leaves must have the saved rendered
-// digest (else invalid_state).
+// Refuse a Task that matches neither saved digest before writing anything.
+// Restore a missing ledger first because appendFix requires it when fix.md exists.
 export async function makeFix(workspace: Workspace, jobs: JobStore, job: Job, fix: number, input: FixInput, record?: FixRequest['record'], repair = false): Promise<Appended> {
   const now = sha256(await readTask(workspace, job.ticket));
   if (now !== input.task_before_sha256 && now !== input.task_after_sha256) {
@@ -108,19 +91,15 @@ export async function makeFix(workspace: Workspace, jobs: JobStore, job: Job, fi
   return appended;
 }
 
-// The title and body of a saved full Fix text (fixText's form); undefined for another form.
 function savedParts(fix: number, full: string): { title: string | null; body: string } | undefined {
   const heading = full.split('\n')[0]!;
   const parts = { title: headingTitle(heading), body: full.slice(heading.length + 2, -1) };
   return fixText(fix, parts.title, parts.body) === full ? parts : undefined;
 }
 
-// The job's Fix at iteration fix appended (task-file.ts's appendFix, keyedFix's content and record).
-// In a continuation's journal (src/execution/continuation-journal.ts) it is two effects. fix <n>: its
-// title, marked body and FixStage (a Fix saved before, as saved), the Task's digest and the digest of
-// the Task it renders (fixTaskText), all frozen before anything of it is written; replayed, its three
-// parts are probed apart (fixParts) and made whole from the saved input (makeFix), the Task checked
-// against both digests. fix_history <n>: fix_added with the saved rendered digest and FixStage.by.
+// Freeze the Fix and both Task digests before writing its files.
+// Journal fix_added separately so it can be recovered after the Task write.
+// Reuse a valid fix.md when freezing the input so replay preserves the saved Fix.
 export async function appendKeyedFix(workspace: Workspace, jobs: JobStore, history: TicketHistory, job: Job, fix: number, content: string, title: string | undefined, stage: FixStage): Promise<Appended> {
   const keyed = await keyedFix(history, job.workspace, job.ticket, fix, content);
   const journal = journalOf(job);
@@ -143,16 +122,10 @@ export async function appendKeyedFix(workspace: Workspace, jobs: JobStore, histo
   }, async (input) => Object.values(await fixParts(workspace, jobs, job, fix, input)).every(Boolean), async (input) => {
     appended = await makeFix(workspace, jobs, job, fix, input, record(input));
   });
-  // Done before (a replay): its parts are there; appendFix takes the saved Fix as it is and writes nothing new.
   return appended ?? makeFix(workspace, jobs, job, fix, saved, record(saved), true);
 }
 
-// The keyed effects a continuation's handler made, checked by its key in the handler's order, each
-// missing one made now when repair is set (its record found by the key, its event or history record
-// added from it); true when none is missing (any longer: repaired). A waiver (gate-override.json) or a Skip (simplify.json)
-// carrying the key without its event; the Fix section carrying the key (its marker) without its
-// fix_added or its simplify_chosen event. Effects of no record carrying the key are not this
-// continuation's: nothing to check.
+// Repair only records with this continuation's key. Later writes may belong to another command.
 export async function repairEffects(ports: WorkflowPorts, job: Job, key: string, record: ContinuationRecord, repair: boolean): Promise<boolean> {
   const { jobs } = ports.store;
   const missing: Array<() => Promise<void>> = [];
@@ -192,9 +165,7 @@ export async function repairEffects(ports: WorkflowPorts, job: Job, key: string,
   return repair || missing.length === 0;
 }
 
-// The records of the job's turns as their files hold them (src/implementer-results.ts's, in the job's
-// folder): the Implementer's receipt of the turn running, and each recorded result. Throws when one of
-// them is there and cannot be read: it could be the turn's that is looked for.
+// Unreadable turn records throw because they may belong to the turn being checked.
 async function turnRecords(jobDir: string): Promise<Array<{ name: string; value: unknown }>> {
   const names = [ACTIVE_RECEIPT, ...(await readdir(jobDir)).filter((name) => /^implementer\.result-.+\.json$/.test(name))];
   const records: Array<{ name: string; value: unknown }> = [];
@@ -213,25 +184,15 @@ async function turnRecords(jobDir: string): Promise<Array<{ name: string; value:
 }
 const iterationOf = (value: unknown): unknown => (value as { iteration?: unknown } | null)?.iteration;
 
-// How far file times may lag the clock the events are stamped with.
+// Allow for file timestamps lagging the event clock.
 const FILE_TIME_LAG_MS = 20;
 
-// The outcomes of a turn's result that only a turn whose provider ran comes to. A failure, a usage
-// limit (read from the failure's message) and an interruption may come before the provider started.
+// Failure and interruption can be recorded before the provider starts.
 const PROVIDER_RAN: readonly ImplementerOutcome[] = ['done', 'turn_limit', 'stall'];
 
-// What the records show of the turn a dispute's settlement (key, its Fix bound to the workflow attempt
-// binding) sent. A session records its turn, then its prompt, and only then starts the provider in the
-// Implementer's scratch, whose lease it takes first (src/agent-scratch.ts): the prompt alone proves no
-// launch.
-// - ran: a provider message of a turn whose prompt carries the key, or that turn's own valid result
-//   with an outcome only a provider that ran comes to (PROVIDER_RAN);
-// - unsent: no turn of the iteration at all, or none but those whose keyed prompt is recorded (a
-//   failure before the provider's start may be recorded for them), with the scratch never leased since
-//   the first of them;
-// - uncertain: anything else (a turn with no keyed prompt, a record of a turn that is not valid, a
-//   lease taken, a log line cut off since).
-// Throws when a record it judges by cannot be read.
+// A keyed prompt is written before the scratch lease and does not prove a launch.
+// Without provider evidence, a lease near the prompt or a torn line after it leaves uncertainty.
+// Unreadable records can throw.
 export async function fixTurn(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, key: string, binding: string): Promise<'ran' | 'unsent' | 'uncertain'> {
   const dir = jobs.dir(job.workspace, job.ticket);
   const keyed = new Set<unknown>();
@@ -241,7 +202,7 @@ export async function fixTurn(jobs: JobStore, job: Job, checkpoint: WorkflowChec
     let event: Record<string, unknown>;
     try {
       event = JSON.parse(line) as Record<string, unknown>;
-    } catch { // after the prompt, it may be the provider's first message
+    } catch { // A torn line after the prompt may be the provider's first message.
       torn ||= since !== undefined;
       continue;
     }
@@ -260,7 +221,7 @@ export async function fixTurn(jobs: JobStore, job: Job, checkpoint: WorkflowChec
     const receipt = name === ACTIVE_RECEIPT ? parseReceipt(value) : undefined;
     const result = name === ACTIVE_RECEIPT ? undefined : parseImplementerResult(value);
     if (receipt === undefined && (result === undefined || name !== `implementer.result-${result.attempt}.json`)) {
-      const other = iterationOf(value); // one that names another iteration, and no turn of this Fix, is not this turn's
+      const other = iterationOf(value);
       invalid ||= typeof other !== 'number' || other === iteration || [...keyed].some((attempt) => name.includes(String(attempt)));
       continue;
     }
@@ -275,7 +236,7 @@ export async function fixTurn(jobs: JobStore, job: Job, checkpoint: WorkflowChec
   if (torn || invalid || turns.some((attempt) => !keyed.has(attempt))) {
     return 'uncertain';
   }
-  // The scratch's folder changes with each lease taken or given back.
+  // Taking or releasing a lease changes the scratch folder's mtime.
   const leased = since === undefined ? undefined : await stat(join(scratchRoot(dir), IMPLEMENTER_SCRATCH_KEY)).then((folder) => folder.mtimeMs, (error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') {
       throw error;
@@ -285,14 +246,10 @@ export async function fixTurn(jobs: JobStore, job: Job, checkpoint: WorkflowChec
   return leased !== undefined && !(leased + FILE_TIME_LAG_MS < since!) ? 'uncertain' : 'unsent';
 }
 
-// Whether a continuation is a dispute's or an escalation's settlement, whose Fix is proved by fixTurn.
 const settlesDispute = (record: ContinuationRecord | undefined): record is Extract<ContinuationRecord, { route: 'workflow' }> => record?.action === 'settle_findings' && record.route === 'workflow' && SETTLEMENT_STOPS.includes(record.original_stop.code) && record.intent !== undefined;
 
-// Whether the Fix launch of a dispute's settlement (key) ended at a published stop, whatever its turn
-// left: job.json at a stop, the cursor still at the settlement's destination, and after the settlement's
-// own state row into working (its tags) one state row more: from working to that stop, of the same
-// iteration, with job.json's code. Throws, no proof, when job.json, the log or a line of it since that
-// row (it could be another state row) cannot be read.
+// A settlement may publish a stop without launching a turn. Require the stop to follow
+// its tagged working event with no intervening state change. Unreadable evidence throws.
 async function launchEnded(jobs: JobStore, { workspace, ticket }: Job, checkpoint: WorkflowCheckpointV1, key: string): Promise<boolean> {
   const record = checkpoint.continuations?.[key];
   const working = record?.intent?.effects.findLast((effect) => effect.kind === 'event' && effect.selector.startsWith('state/working/'));
@@ -309,20 +266,13 @@ async function launchEnded(jobs: JobStore, { workspace, ticket }: Job, checkpoin
     && stop?.state?.from === 'working' && stop.state.to === 'needs_human' && Number.isInteger(own.iteration) && stop.iteration === own.iteration && stop.state.error?.code === job.error.code;
 }
 
-// A launch's proof (journaledLaunch's binding: the workflow destination's attempt, else the job's
-// counter): a Fix turn by its keyed prompt (a dispute's settlement: by what its turn left, fixTurn),
-// a turn of the iteration it opens (its receipt or result), its destination's bound result, or that
-// iteration published; a review by its destination's bound
-// results or ended attempt, else by its durable admission: the job at that round or past it (a round
-// without its verdict is resumed by the step's recovery, StartPart.resumable); MR preparation by its
-// durable admission, which the step's recovery picks up: its destination begun with its join (a part's
-// move, whose destination is Clean: that attempt ended, by the gate that begins the join), else its
-// attempt counted on job.json (mr_attempts). Without one, the launch stays open (unmarked) while the
-// runner's pickup runs the interrupted step again.
+// A settlement's Fix needs stronger evidence than a keyed prompt.
+// For review and MR preparation, durable admission suffices because recovery resumes the step.
+// Without proof the launch stays open for pickup.
 export async function launchProved(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, key: string, selector: string, input: { binding: string | number }): Promise<boolean> {
   const { binding } = input;
   if (TERMINAL_STATES.includes(job.state)) {
-    return true; // an ended job (an Abort, a Stop) runs no step: nothing is left to launch
+    return true; // A terminal job has nothing left to launch.
   }
   const attempts = typeof binding === 'string' ? [binding, ...Object.values(checkpoint.joins?.[binding]?.childAttempts ?? {})] : [];
   const bound = attempts.some((attempt) => checkpoint.attempts[attempt]?.resultRef !== undefined);
@@ -342,10 +292,7 @@ export async function launchProved(jobs: JobStore, job: Job, checkpoint: Workflo
   return typeof binding === 'string' ? (checkpoint.attempts[binding] !== undefined && checkpoint.joins?.[binding] !== undefined) || (move !== undefined && partMove(move) && ended) : job.mr_attempts >= binding;
 }
 
-// The journaled continuation whose Fix launch is recorded without its proof (a runner cut before its
-// turn's prompt): the key a resent turn is keyed with (Execution's resend); undefined otherwise. A
-// checkpoint that cannot be read tells nothing: it is read up to four times, 100 ms apart, before the
-// answer is that there is none.
+// Retry a failed checkpoint read before resending without a continuation key.
 export async function pendingFixLaunch(ports: WorkflowPorts, job: Job): Promise<string | undefined> {
   if (!existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return undefined;
@@ -359,14 +306,8 @@ export async function pendingFixLaunch(ports: WorkflowPorts, job: Job): Promise<
   return Object.entries(checkpoint?.continuations ?? {}).find(([, record]) => record.continued_at === null && record.intent?.effects.some((effect) => effect.kind === 'launch' && effect.selector === 'fix' && !effect.done))?.[0];
 }
 
-// A journaled continuation reconciled (continuation-journal.ts's reconcileJournal, with the probes
-// the dispatch alone has: a Say's delivery by the journal's evidence, sayDelivered's journal; a
-// launch by its proof, launchProved, or a dispute's settlement's Fix ended at a published stop,
-// launchEnded; the written records by their saved input, a Fix's parts made again from it) and, once
-// every effect has its proof, finalized with its consumed request in one write and a Say's request
-// retired; a follow-up's rerun not published yet (unpublishedFollowUp) and a dispute's settlement whose
-// journal holds no publication (unpublishedSettlement) never are, nor is a part's move while the part has not
-// moved (atOriginalStop). True when finalized; false leaves it open (its guards hold).
+// A rerun, settlement or part move can finish its recorded effects before publishing the change.
+// Finalize the continuation and its consumed request together before retiring the Say request.
 export async function settleJournal(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, key: string): Promise<boolean> {
   const { jobs } = ports.store;
   const dir = jobs.dir(job.workspace, job.ticket);
@@ -376,7 +317,7 @@ export async function settleJournal(ports: WorkflowPorts, job: Job, store: Workf
   }
   const payload = record.action === 'settle_findings' ? (await store.snapshot())?.payload : undefined;
   if (payload !== undefined && unpublishedSettlement(record, payload)) {
-    return false; // a dispute's settlement cut before its publication: its recorded effects are not all of it
+    return false;
   }
   const history = new TicketHistory(ports.settings.config.stateDir);
   const workspace = await ports.settings.resolve?.(job.workspace).catch(() => undefined);
@@ -384,12 +325,10 @@ export async function settleJournal(ports: WorkflowPorts, job: Job, store: Workf
     say: (entry) => sayDelivered(dir, entry.selector, { sha256: entry.input_sha256!, continuation: key, journal: true }),
     launch: async (entry, input) => (await launchProved(jobs, job, checkpoint, key, entry.selector, input as { binding: string | number }))
       || (entry.selector === 'fix' && (await launchEnded(jobs, job, checkpoint, key).catch((error: unknown) => (console.error(error), false)))),
-    // The written records probed by their saved input; fix_added (a best-effort write) made again from it.
     ledger: async (_entry, input) => digestOf(await jobs.readLedger(job.workspace, job.ticket).catch(() => undefined)) === digestOf((input as { ledger: unknown }).ledger),
     gate_override: async (_entry, input) => (await jobs.readGateOverride(job.workspace, job.ticket, (input as { source_iteration: number }).source_iteration).catch(() => undefined))?.continuation === key,
     skip: async (_entry, input) => ((await jobs.readSimplify(job.workspace, job.ticket, (input as { source_iteration: number }).source_iteration).catch(() => undefined)) as { skipped_at?: string } | undefined)?.skipped_at === (input as { skipped_at: string }).skipped_at,
     check_waiver: async (entry, input) => (await jobs.readTests(job.workspace, job.ticket, record.intent!.iteration, entry.selector as 'tests' | 'e2e').catch(() => undefined))?.accepted_at === (input as { accepted_at: string }).accepted_at,
-    // A Fix by its three parts probed apart, each one missing made again from the saved input (makeFix).
     fix: async (entry, input) => {
       const fix = Number(entry.selector);
       if (workspace === undefined || !Object.values(await fixParts(workspace, jobs, job, fix, input as FixInput)).some((part) => !part)) {
@@ -421,14 +360,9 @@ export async function settleJournal(ports: WorkflowPorts, job: Job, store: Workf
   return true;
 }
 
-// Whether a continuation's handler never moved the job on: the job still at the stop it answers (a
-// held request's stop included) and the cursor still at the destination it began, active (or not
-// begun). A job that went on and came back to the same stop code moved on.
-// A journaled continuation is judged by the job alone: its publication is a job.json write of its journal, whatever the cursor did at a gate before it.
-// A follow-up's going on restores decision_follow_up, not its saved stop: that stop counts as the original one for its own continuation alone (atRestoredFollowUp).
-// A message to a finished job (its state is the stop's code: workflow-command.ts) is at its stop in that state at the iteration it was staged at, not at the next one's.
-// A part's move (partMove) often ends in the state and the iteration it began in: it is over once the change no longer sits on the other ticket's commit, which only
-// the change to preparing_mr clears. While it does, in that state and iteration, the move is not carried out, with or without the job's prepared commit.
+// For journaled continuations, the job write publishes the change even if the cursor moved first.
+// A part move may end in the same state and iteration. Check if it still builds on another part.
+// For Say on a finished job, the stop code is the state and the iteration is the staged one.
 export function atOriginalStop(job: Job, checkpoint: WorkflowCheckpointV1, record: ContinuationRecord, key: string): boolean {
   if (partMove(record)) return job.state === 'ready_for_human_review' && job.iteration === record.intent?.iteration && sitsOnPart(job);
   if (job.state === 'ready_for_human_review' || job.state === 'handed_over') return job.state === record.original_stop.code && job.iteration === record.intent?.iteration;
@@ -437,28 +371,19 @@ export function atOriginalStop(job: Job, checkpoint: WorkflowCheckpointV1, recor
   return stayed && ((job.state === 'needs_human' && (job.error?.code === record.original_stop.code || job.error?.code === 'decision_requested')) || atRestoredFollowUp(job, checkpoint, key));
 }
 
-// The workflow's native budget stops (src/execution/workflow-dispatch.ts's workflowStop): a reached
-// cost cap (dollars or Codex tokens) and incomplete usage.
 export const BUDGET_STOPS: readonly string[] = ['workflow_cost_cap', 'workflow_usage_incomplete'];
 
-// Whether key is the continuation of a follow-up request's consumed resolution.
 const followUpKey = (checkpoint: WorkflowCheckpointV1, key: string): boolean =>
   Object.values(checkpoint.decision_requests ?? {}).some((entry) => entry.request.cause.kind === 'follow_up' && entry.consumed !== null && `decision:${entry.consumed}` === key);
 
-// The job at the stop a follow-up's going on restored (src/execution/workflow-decision-continue.ts's
-// goOn: decision_follow_up), or at the native budget stop a refusal published over it in place (its
-// held write keeps the restore's tag), for the continuation key alone: key is the continuation of a
-// follow-up request's consumed resolution, job.json carries that continuation's journaled restore_stop
-// write, and the decision it publishes under key is not published yet.
+// A budget refusal can keep the follow-up's restore tag. Match it only to that continuation.
 function atRestoredFollowUp(job: Job, checkpoint: WorkflowCheckpointV1, key: string): boolean {
   const restored = job.continuation_write?.continuation === key && job.continuation_write.effect === effectId('job_write', 'restore_stop');
   const code = job.error?.code ?? '';
   return job.state === 'needs_human' && (code === FOLLOW_UP_CODE || BUDGET_STOPS.includes(code)) && restored && job.workflow_decision !== key && followUpKey(checkpoint, key);
 }
 
-// A follow-up's rerun whose decision under key is staged, or applied and not published: job.json does
-// not carry it (workflow_decision) and no decision but a budget stop (budget:<…>, whose publication
-// marks none) was applied after it. Never finalized (settleJournal): the rerun stays unfinished.
+// Budget decisions do not publish the follow-up's rerun.
 function unpublishedFollowUp(job: Job, checkpoint: WorkflowCheckpointV1, key: string): boolean {
   const { pending, applied } = checkpoint.decisions;
   const at = applied.indexOf(key);
@@ -466,12 +391,9 @@ function unpublishedFollowUp(job: Job, checkpoint: WorkflowCheckpointV1, key: st
   return decided && job.workflow_decision !== key && followUpKey(checkpoint, key);
 }
 
-// The consumed decisions' journaled continuations that left their stop (published) and whose effects
-// all have their proof now, finalized with their requests (settleJournal): the gate barrier's step for
-// decisions, so a launch proved after the continuation's own end (a Fix turn's keyed prompt) finalizes
-// it before the job's next boundary routes. One held at its stop is the pickup's (resumeDecisions).
+// Finalize proved journals before the next gate can change their evidence.
 export async function settleDecisionJournals(ports: WorkflowPorts, given: Job, checkpoint: WorkflowCheckpointV1): Promise<void> {
-  // Judged by the job as job.json holds it (a caller's copy may already show the state it moves to).
+  // The caller's job may describe a transition that has yet to reach job.json.
   const job = (await ports.store.jobs.read(given.workspace, given.ticket)) ?? given;
   const store = await checkpointStore(ports, job);
   for (const entry of Object.values(checkpoint.decision_requests ?? {})) {
@@ -483,14 +405,12 @@ export async function settleDecisionJournals(ports: WorkflowPorts, given: Job, c
   }
 }
 
-// RunnerWork.finalize's step: every journaled continuation of the job that left its stop (a stock
-// command's, a consumed decision's) and whose effects all have their proof now, finalized
-// (settleJournal); one still at its stop, or missing a proof, is left to the pickup. Runs no handler.
+// Leave incomplete journals for pickup without running their handlers.
 export async function finalizeJournals(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1): Promise<void> {
   await settleDecisionJournals(ports, job, checkpoint);
   const store = await checkpointStore(ports, job);
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
-    // A part's move ends at any stop; one that has not moved the part is left to settleJournal, which does not finalize it.
+    // settleJournal checks whether the part moved even if the job is in the same state.
     const atStop = !partMove(record) && job.state === 'needs_human' && (job.error?.code === record.original_stop.code || job.error?.code === 'decision_requested');
     if (key.startsWith('command:') && record.intent !== undefined && record.continued_at === null && checkpoint.decisions.applied.includes(key) && !atStop) {
       await settleJournal(ports, job, store, (await store.load())!, key).catch((error: unknown) => console.error(error));
@@ -498,10 +418,8 @@ export async function finalizeJournals(ports: WorkflowPorts, job: Job, checkpoin
   }
 }
 
-// The journal binding of a held Say (RunnerWork.sayBinding): the journaled continuation that saved
-// its request (its key) and the SHA-256 it saved, checked against the job's validated checkpoint;
-// undefined for a Say no journaled continuation binds (legacy or unbound). Recovery data that fails its checks, or a journal whose Say effect is not the request's, throws
-// (workflow_recovery_invalid): the Say stays held.
+// Invalid recovery data or a mismatched journal binding throws and leaves the Say held.
+// Undefined means no journaled continuation binds this Say request.
 export async function sayBindingOf(ports: WorkflowPorts, job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined> {
   if (!existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return undefined;
@@ -518,8 +436,6 @@ export async function sayBindingOf(ports: WorkflowPorts, job: Job, id: string): 
   return { sha256: record.input!.sha256, continuation };
 }
 
-// The delivery evidence a held Say's prompt is recorded with (runner.ts's sayMarker: the ID of the
-// request the runner applies, and the continuation's that sends it); none outside a held Say.
 export function sayEvidence(): string | undefined {
   const request = sayScope.getStore();
   return request === undefined ? undefined : sayMarker(request, continuationScope.getStore());

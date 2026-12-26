@@ -1,27 +1,6 @@
-// The stops of a guarded workflow command step or builtin (src/execution/workflow-command-launch.ts,
-// src/execution/workflow-builtin-guards.ts) and the decision requests a proved prelaunch refusal
-// stages: their classification, their proof and its check at admission and at every settlement.
-//
-// Typed stops: a refusal before the command's handshake or the builtin's entry
-// (sandbox_unavailable for a command, builtin_unavailable for a builtin), a protected path that
-// changed (sandbox_integrity_changed), and a command that could not be executed after its handshake or
-// whose e2e port stopped answering (command_unavailable). Only the prelaunch refusals become requests:
-// the refusal is checked against the job as it is now (the run: workspace, ticket, created_at; the
-// verified snapshot's digest; the checkpoint's cursor, or an active child of its join, or the
-// prelaunch position's iterations; the step's frozen handler and executor kind), recorded
-// (guarded-refusals/<launch ID>.json: those fields, its reason and time, no path and no diagnostic),
-// and its SHA-256 is the request's evidence; decisionRequestFor stages it (infrastructure_error, Retry
-// and the user's Stop as the binding offers them) before the stop publishes decision_requested. A
-// stale refusal is dropped (nothing published). Without a binding, or on a run whose recovery data
-// proves nothing, the native stop, whose row offers Retry and Abort. An integrity change and a
-// post-handshake unavailability are always the native stop: they hold for the user.
-//
-// The proof (guardedProof): exactly one refusal record among the request's evidence, read back with
-// its SHA-256 (no link, one link), naming the request's run, snapshot, origin (step, attempt,
-// iterations), cause (code, phase, reason) and the frozen step's handler and executor kind; and the
-// checkpoint's proof that the command's startup or the builtin's entry never occurred: the origin's
-// attempt, when there is one, has no bound result. The arbiter's admission and its settlement's
-// recheck (gatherFacts) and the user's settlement (workflow-decisions.ts's recheck) ask it.
+// Stages decision requests for current guarded refusals before a command or builtin starts.
+// The refusal file and verified checkpoint together prove that the operation never started.
+// Integrity changes and post-handshake failures stay native stops. A failed hook has its own stop.
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -45,16 +24,11 @@ import { hookStopError } from './workflow-hook-holds.js';
 
 export { BUILTIN_UNAVAILABLE, WORKFLOW_BUILTIN_STOP, WORKFLOW_COMMAND_SANDBOX_STOP };
 
-// Where the refusal records are kept, in the job's folder.
 export const GUARDED_REFUSALS_DIR = 'guarded-refusals';
 const LAUNCH_ID = /^[0-9a-f]{32}$/;
 
-// Every typed stop of a guarded step: the command's (test-command.ts's GUARDED_COMMAND_STOPS) and the builtin's.
 export type GuardedStop = GuardedCommandStop | typeof BUILTIN_UNAVAILABLE;
 
-// A guarded refusal before its command started or its builtin was entered: its reason, the launch's
-// ID and time, and where it belonged (the run, the snapshot, the step and its attempt or prelaunch
-// position, the frozen executor's kind and handler).
 export interface GuardedRefusal {
   reason: GuardedRefusalReason;
   launch_id: string;
@@ -71,16 +45,13 @@ export interface GuardedRefusal {
   };
 }
 
-// The words of a command that could not run after its handshake: why (reason), and the whole message
-// of a step that names its command (the test and e2e steps' unavailableMessage).
 export interface GuardedStopWords {
   reason?: string | undefined;
   message?: string | undefined;
 }
 
-// The message a typed stop publishes: the refusals' fixed words (no path, no diagnostic), the
-// integrity change's, and a post-handshake unavailability's: the step's own message as it is, else
-// its reason on a line of its own (the dashboard's sentence quotes the first line), then what to do.
+// Prelaunch refusal messages use fixed text to keep local paths and diagnostics out of the stop.
+// If an unavailable command supplies only a reason, put it first so the dashboard can quote it.
 export function guardedStopMessage(stop: GuardedStop, words: GuardedStopWords = {}): string {
   switch (stop) {
     case 'sandbox_unavailable':
@@ -96,21 +67,20 @@ export function guardedStopMessage(stop: GuardedStop, words: GuardedStopWords = 
   }
 }
 
-// Whether a cause is a guarded prelaunch refusal's.
 export const isGuardedCause = (cause: DecisionCause): cause is Extract<DecisionCause, { phase: 'prelaunch' }> =>
   cause.kind === 'infrastructure' && (GUARDED_CAUSE_CODES as readonly string[]).includes(cause.code);
 
-// The first words of a guarded request's decision_requested message ('' for any other request).
+// Keep the native prefix so builtinRefusalStop can recognize the wrapped stop.
 export const guardedPrefix = (request: { cause?: DecisionCause } | undefined): string =>
   (request?.cause === undefined || !isGuardedCause(request.cause) ? '' : `${request.cause.code === 'builtin_unavailable' ? WORKFLOW_BUILTIN_STOP : WORKFLOW_COMMAND_SANDBOX_STOP} `);
 
-// The cause of a refusal: a command's sandbox, or a builtin's capability, before its start.
 const causeOf = (refusal: GuardedRefusal): Extract<DecisionCause, { phase: 'prelaunch' }> => ({
   kind: 'infrastructure', code: refusal.context.executor.kind === 'builtin' ? 'builtin_unavailable' : 'command_sandbox_unavailable', phase: 'prelaunch', reason: refusal.reason,
 });
 
-// The refusal record of a launch, written once (atomically, no symbolic link on the way) in the job's
-// folder: its job-relative path and the SHA-256 of its bytes. The same refusal writes the same bytes.
+// Atomically replace guarded-refusals/<launch ID>.json with canonical JSON and a newline.
+// The record has no diagnostic or worktree path. Return its job-relative path and byte digest.
+// Reject a symlink at the records directory so the write stays in the job directory.
 export async function recordGuardedRefusal(jobDir: string, refusal: GuardedRefusal): Promise<{ path: string; sha256: string }> {
   if (!LAUNCH_ID.test(refusal.launch_id)) {
     throw new FactoryError('invalid_input', 'A refusal record needs its launch ID.');
@@ -136,16 +106,9 @@ export async function recordGuardedRefusal(jobDir: string, refusal: GuardedRefus
   return { path: `${GUARDED_REFUSALS_DIR}/${refusal.launch_id}.json`, sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 
-// Whether the verified checkpoint proves the origin never went past its refusal: the origin is still
-// where the checkpoint is (its cursor, or an active child of its join: launchCurrent); a prelaunch
-// origin (no attempt) at the checkpoint's iterations, nothing begun since; an attempt still active
-// that left no trace of entry: no result bound or published to it (resultRef, adapterAttempt), no
-// reuse or Accept, no kept artifact, no completion in its join, no effect intended under it (a
-// builtin's commit or push records its intent before it runs) and no session it left. An entered
-// operation leaves at least one of them by its end; its refusal record (written before any spawn or
-// entry) is the other half of the proof (guardedProof). No checkpoint proves nothing. evidence: the
-// refused builtin is the evidence check, whose gate completes its attempt with the refusal's needs_human
-// and stops there (stoppedEvidence): that completed attempt counts as still held, with no other trace.
+// The refusal proves prelaunch and this check rejects any later trace of entry. A builtin can
+// record intent before acting. The evidence check is the exception to an active attempt because
+// its gate completes the step with the refusal before holding it at the cursor.
 export function neverStarted(checkpoint: WorkflowCheckpointV1 | undefined, origin: { step_id: string; attempt: string | null; iterations: number }, evidence = false): boolean {
   if (checkpoint === undefined || !launchCurrent(checkpoint, origin)) {
     return false;
@@ -163,9 +126,6 @@ export function neverStarted(checkpoint: WorkflowCheckpointV1 | undefined, origi
     && record.accept === undefined && record.artifacts.length === 0 && !completed && !intended && !session;
 }
 
-// Whether the cursor's evidence attempt is the one its gate stopped on: at the cursor, completed with
-// its step's needs_human result, the decision applied there the needs_human stop of that position,
-// none pending (the evidence builtin's refusal; workflow-guarded-retry.ts's heldPosition too).
 export function stoppedEvidence(checkpoint: WorkflowCheckpointV1, attempt: string): boolean {
   const { stepId } = checkpoint.position;
   const result = checkpoint.results[stepId];
@@ -174,15 +134,11 @@ export function stoppedEvidence(checkpoint: WorkflowCheckpointV1, attempt: strin
     && checkpoint.decisions.pending === null && last?.kind === 'needs_human' && last.source.stepId === stepId && last.source.attempt === attempt;
 }
 
-// The stop a typed stop publishes (the file's header): the decision_requested pair of its staged
-// request, the native pair, or undefined for a stale refusal (dropped). Only under the operation lock.
-// words: guardedStopMessage's.
-// hook: the stop of an after hook of the step (its result bound before its hooks ran): its refusal is
-// the hook's, so neverStarted (the adapter's proof) does not apply; while it is current, its native
-// pair, whose Go on runs the held step again (no request: its proof would be the adapter's).
+// Hold the operation lock. Undefined drops a stale refusal. Without verified recovery or a
+// request binding, return the native stop. After-hook refusals also keep their native stop
+// because the refusal concerns the hook and adapter evidence cannot prove it.
 export async function guardedHold(ports: WorkflowPorts, job: Job, stop: GuardedStop, refusal: GuardedRefusal | undefined, words?: GuardedStopWords, hook = false): Promise<ClassicPair | undefined> {
   if (stop === HOOK_FAILED) {
-    // A failed hook of the step: the run's durable stop (workflow-hook-holds.ts), its request's event once.
     return hookStopError(ports, job);
   }
   const native: ClassicPair = { code: stop, message: guardedStopMessage(stop, words) };
@@ -215,12 +171,13 @@ export async function guardedHold(ports: WorkflowPorts, job: Job, stop: GuardedS
   const decision: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: { stepId: '', attempt: null, iterations: 0, edgeUses: {} }, findings: [], iterationDelta: 0, kind: 'needs_human', at: '', reason: { code: 'result_needs_human' } };
   const origin = { step_id: run.step_id, attempt: run.attempt, iterations: checkpoint.counters.iterations };
   const given = { category: 'infrastructure_error' as const, allowed: ['retry', 'stop'], cause: causeOf(refusal), extra: [proof], origin };
+  // Stage the request with its proof before returning the stop for publication.
   return (await decisionRequestFor(ports, job, decision, native, given)) ?? native;
 }
 
-// Whether a request's guarded prelaunch refusal is proved (the file's header); any other cause: true
-// (its proof is its evidence's own). checkpoint: the run's verified checkpoint, for the proof that
-// nothing started (neverStarted); without one a guarded refusal is not proved.
+// Other causes pass this check and have their own evidence rules. For a guarded cause, require
+// one refusal record matching the request and frozen step. The checkpoint must show no trace of
+// entry. Read the record without following a file symlink or accepting extra hard links.
 export async function guardedProof(jobDir: string, request: WorkflowDecisionRequestV1, checkpoint: WorkflowCheckpointV1 | undefined): Promise<boolean> {
   const { cause, origin } = request;
   if (!isGuardedCause(cause)) {
@@ -236,7 +193,7 @@ export async function guardedProof(jobDir: string, request: WorkflowDecisionRequ
   let record: Record<string, unknown>;
   try {
     record = JSON.parse(read.bytes.toString('utf8')) as Record<string, unknown>;
-  } catch { // a record that does not parse proves nothing
+  } catch { // Invalid JSON cannot prove a refusal.
     return false;
   }
   const snapshot = await readVerifiedSnapshot(jobDir).catch(() => undefined);
@@ -248,14 +205,10 @@ export async function guardedProof(jobDir: string, request: WorkflowDecisionRequ
     && record.iterations === origin.iterations && record.phase === cause.phase && record.reason === cause.reason;
 }
 
-// Whether a stop is a builtin's refusal (builtinStop's pair): the native builtin_unavailable, or its
-// decision request's decision_requested, whose message starts with the builtin's words.
 export const builtinRefusalStop = (error: { code: string; message: string }): boolean =>
   error.code === BUILTIN_UNAVAILABLE || (error.code === 'decision_requested' && error.message.startsWith(WORKFLOW_BUILTIN_STOP));
 
-// The latest builtin refusal recorded for the job's run (guarded-refusals/, by refused_at): the
-// held builtin's step, attempt or prelaunch position and handler; undefined when none reads back
-// (a record reached through a link, or not a plain file, does not count).
+// Order by refused_at. The record file itself must be regular and have one link.
 export async function latestBuiltinRefusal(jobDir: string, job: Pick<Job, 'workspace' | 'ticket' | 'created_at'>): Promise<GuardedRefusal['context'] & { refused_at: string } | undefined> {
   const dir = join(jobDir, GUARDED_REFUSALS_DIR);
   const names = await readdir(dir).catch(() => [] as string[]);
@@ -265,7 +218,7 @@ export async function latestBuiltinRefusal(jobDir: string, job: Pick<Job, 'works
     let record: Record<string, unknown>;
     try {
       record = read === undefined ? {} : (JSON.parse(read.bytes.toString('utf8')) as Record<string, unknown>);
-    } catch { // a record that does not parse counts as none
+    } catch { // Invalid JSON cannot identify a refusal.
       continue;
     }
     const executor = record.executor as { kind?: unknown; handler?: unknown } | undefined;
@@ -283,9 +236,7 @@ export async function latestBuiltinRefusal(jobDir: string, job: Pick<Job, 'works
   return latest;
 }
 
-// Whether a job waits at a guarded stop whose Retry is the guarded one (workflow-guarded-retry.ts): at
-// a typed stop (a command's sandbox refusal by its message), or at its request's saved stop. The run is
-// not asked: a command of an old run is refused before (refuseOldRun).
+// An agent's sandbox hold shares the code. Match the command sandbox message to tell them apart.
 export function atGuardedStop(job: Pick<Job, 'state' | 'error'>): boolean {
   if (job.state !== 'needs_human') {
     return false;

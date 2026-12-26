@@ -1,12 +1,6 @@
-// The delivery builtins both engines share (ADR 0006, Snapshot and restart: delivery goes the
-// classic way on both): the commit and rebase at Clean, the hand-over to the user's checkout and the
-// push, each one attempt with its own unified result (src/review-results.ts, DeliveryResult) in the
-// job's directory (src/review-result-store.ts, recordDeliveryResult). An attempt has an id and a
-// start; the classic engine opens it where the step begins, a caller may supply its own. An attempt
-// is settled once, under the operation lock: the job is read again and, unless it is still the job
-// and the iteration the attempt began on (created_at and iteration), nothing is written and nothing
-// logged. A result that cannot be written logs resultGapLine once; the classic outcome stands either
-// way. No checkpoint, intent, receipt or probe: an interrupted delivery goes the classic way.
+// Record delivery attempts for commit, hand-over and push.
+// Settle under the operation lock so a result cannot attach to a replacement run or iteration.
+// The record observes the outcome. A commit that needs a design proof also requires its result.
 import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
@@ -27,25 +21,20 @@ import type { MrPart } from './mr-steps.js';
 import type { LockPort } from './ports.js';
 import { bindCommit, moveBinding, needsProof, provedCommit, rebindCommit, unboundCommit } from './workflow-design-proof.js';
 
-// One delivery attempt: its id (attemptId of its start) and its start (ISO UTC).
+// startedAt is an ISO UTC timestamp.
 export interface DeliveryAttempt {
   id: string;
   startedAt: string;
 }
 
-// The job and the iteration an attempt began on, which its settlement matches.
 export type DeliveryOrigin = Pick<Job, 'workspace' | 'ticket' | 'created_at' | 'iteration'>;
 
-// A new attempt that starts at startedAt (now by default).
 export function openAttempt(startedAt: string = now()): DeliveryAttempt {
   return { id: attemptId(startedAt), startedAt };
 }
 
-// Settles the attempt of step that began on origin with outcome: its result written into the job's
-// directory, its seconds through now. Nothing is written or logged when the job is gone, unreadable
-// or not the one the attempt began on (another created_at or iteration); a write that fails logs
-// resultGapLine once. Returns the result's reference when written. Never throws. Only under the
-// operation lock. endedAt: the end the caller took already.
+// Call under the operation lock. An unreadable or replaced job gets no result or gap log.
+// A result write failure calls the supplied gap logger, which can throw.
 export async function settleDelivery(jobs: JobStore, origin: DeliveryOrigin, step: DeliveryStep, attempt: DeliveryAttempt, outcome: DeliveryOutcome, log: (line: string) => void = (line) => console.error(line), endedAt = now()): Promise<DeliveryResultRef | undefined> {
   const current = await jobs.read(origin.workspace, origin.ticket).catch(() => undefined);
   if (current === undefined || current.created_at !== origin.created_at || current.iteration !== origin.iteration) {
@@ -58,40 +47,33 @@ export async function settleDelivery(jobs: JobStore, origin: DeliveryOrigin, ste
   return ref;
 }
 
-// The object a revision names; undefined when there is none.
 export async function oidOf(cwd: string, revision: string): Promise<string | undefined> {
   const { code, stdout } = await runGit(cwd, ['rev-parse', '--verify', '--quiet', revision]);
   return code === 0 ? stdout.toString('utf8').trim() : undefined;
 }
 
-// Whether HEAD is on the job's branch.
 export async function onOwnBranch(cwd: string, job: Pick<Job, 'branch'>): Promise<boolean> {
   const { code, stdout } = await runGit(cwd, ['symbolic-ref', '--quiet', 'HEAD']);
   return code === 0 && stdout.toString('utf8').trim() === `refs/heads/${job.branch}`;
 }
 
-// The commits the factory made on the branch of a run that needs a design proof: a file of the job's
-// folder, one full OID a line, each written before the branch moves onto that commit. So a commit a
-// crash left there is known by its exact OID, and one amended since, whatever it kept, is not.
+// Store one full OID per line. Record each new commit before moving the branch so recovery
+// can recognize that exact commit after a crash. See ADR 0006, A design proof.
 const OWN_COMMITS = 'own-commits';
 const recordOwn = (jobDir: string, oid: string): Promise<void> => appendFile(join(jobDir, OWN_COMMITS), `${oid}\n`, { mode: 0o600 });
 
 const git = (cwd: string, args: string[], env?: Record<string, string>): ReturnType<typeof runGit> => runGit(cwd, args, undefined, GIT_TIMEOUT_MS, env);
 const text = ({ stdout }: { stdout: Buffer }): string => stdout.toString('utf8').trim();
 
-// The commit `git commit` would make of tree on parents (the user's identity and commit.gpgSign, which
-// commit-tree does not read itself; the message file verbatim), without a ref. env: another author.
+// git commit-tree needs explicit signing even when commit.gpgSign is enabled.
+// Pass author overrides in env when rewriting an existing commit.
 async function commitTree(cwd: string, tree: string, parents: readonly string[], messagePath: string, env?: Record<string, string>): ReturnType<typeof runGit> {
   const signed = text(await git(cwd, ['config', '--type=bool', '--get', 'commit.gpgSign'])) === 'true';
   return git(cwd, ['commit-tree', ...(signed ? ['-S'] : []), ...parents.flatMap((parent) => ['-p', parent]), '-F', messagePath, tree], env);
 }
 
-// commitAndRebase's and rebaseOnto's moves of the job's branch (OwnCommits), from the commit the caller
-// verified there (from). The branch is named, never read from HEAD: each move goes from the commit held
-// before to the new one, only while the worktree is on that branch, so neither another branch nor a
-// commit put on this one meanwhile is touched or built upon; the commit's parent is the one held. A
-// rebase that began at another commit stops at its exec, recording nothing, and is aborted, as one cut
-// off before its end is.
+// Pass the verified branch and tip. Use the held tip as the parent and update the named ref
+// only from that tip, so an edit or branch switch cannot redirect the commit.
 export function ownCommits(jobDir: string, cwd: string, branch: string, from: string): OwnCommits {
   let held = from;
   const moved = async (to: string, what: string): ReturnType<typeof runGit> => {
@@ -106,7 +88,8 @@ export function ownCommits(jobDir: string, cwd: string, branch: string, from: st
   return {
     start: async (commit) => {
       const done = await moved(commit, 'reset: the reviewed change');
-      return done.code === 0 ? git(cwd, ['reset', '-q', commit, '--', '.']) : done; // the index alone: with paths, no ref moves
+      // Passing a path makes reset update only the index.
+      return done.code === 0 ? git(cwd, ['reset', '-q', commit, '--', '.']) : done;
     },
     commit: async (messagePath, tree) => {
       const made = await commitTree(cwd, tree, [held], messagePath);
@@ -120,11 +103,9 @@ export function ownCommits(jobDir: string, cwd: string, branch: string, from: st
   };
 }
 
-// The --exec after each pick of a rebase of from onto target: appends to record the very commit that pick
-// (or the continue of a conflict) made, read from the entry this rebase wrote with it in HEAD's reflog
-// (REBASE_ACTION), never from HEAD, which may hold one amended by hand since. A commit that does not sit on
-// the target or on the one recorded before it (one by hand got under it) is not recorded, so the branch then
-// holds none of the factory's; it stops the rebase only when that began at another commit.
+// Use the tagged reflog entry because HEAD may hold a hand edit by the time --exec runs.
+// Record the commit only if its parent is the target or the previous recorded commit.
+// Fail --exec if the rebase started from a different commit.
 function rebasedExec(record: string, from: string, target: string): string {
   const file = `'${record.replaceAll('\'', '\'\\\'\'')}'`;
   return [
@@ -134,29 +115,25 @@ function rebasedExec(record: string, from: string, target: string): string {
   ].join('; ');
 }
 
-// The OIDs recorded so far, oldest first; none when the record cannot be read.
+// Treat an unreadable record as empty.
 export const recordedCommits = async (jobDir: string): Promise<string[]> => (await readFile(join(jobDir, OWN_COMMITS), 'utf8').catch(() => '')).split('\n').filter((line) => line !== '');
 
-// A Git operation (work) with the exact OIDs of the commits it recorded, oldest first: what it made,
-// whatever the branch holds once it returned.
 export async function withMade<T>(jobDir: string, work: () => Promise<T>): Promise<{ done: T; made: string[] }> {
   const earlier = (await recordedCommits(jobDir)).length;
   const done = await work();
   return { done, made: (await recordedCommits(jobDir)).slice(earlier) };
 }
 
-// The commit an operation left at HEAD, on the job's branch: the last one it made or, of a rebase that
-// dropped the change as already there, its target; undefined when the branch holds anything else now.
+// Git may drop the whole change during rebase and leave HEAD at the target.
 export async function leftAtHead(cwd: string, job: Pick<Job, 'branch'>, made: readonly string[], target: string | undefined): Promise<string | undefined> {
   const head = (await onOwnBranch(cwd, job)) ? await oidOf(cwd, 'HEAD^{commit}') : undefined;
   return head !== undefined && [made.at(-1), target].includes(head) ? head : undefined;
 }
 
-// The commit the job's branch holds, wherever the worktree is; undefined when it is missing.
 export const branchTip = (cwd: string, job: Pick<Job, 'branch'>): Promise<string | undefined> => oidOf(cwd, `refs/heads/${job.branch}^{commit}`);
 
-// The saved ref a handed-over branch's commit is pushed from still holds exactly that commit
-// (branch_changed otherwise): the push then sends the OID, never the ref. Only under the Git lock.
+// Call under the Git lock. Refuse the push if the saved ref no longer proves the handed-over OID.
+// Send the OID itself so a subsequent ref change cannot redirect the push.
 export async function checkSavedCommit(checkout: string, ref: string, commit: string): Promise<void> {
   const held = await oidOf(checkout, `${ref}^{commit}`);
   if (held !== commit) {
@@ -164,44 +141,30 @@ export async function checkSavedCommit(checkout: string, ref: string, commit: st
   }
 }
 
-// Whether the worktree left the job's branch, or that branch holds none of the commits known there.
 export const strayed = async (cwd: string, job: Pick<Job, 'branch'>, known: readonly (string | undefined)[]): Promise<boolean> =>
   !(await onOwnBranch(cwd, job)) || !known.includes((await branchTip(cwd, job)) ?? 'missing');
 
-// Whether the checkout is still exactly as the factory's commit left it: made at HEAD, on the job's
-// branch, nothing staged beyond it and the worktree of its tree.
 export async function untouched(cwd: string, job: Pick<Job, 'branch'>, made: string): Promise<boolean> {
   return (await onOwnBranch(cwd, job)) && (await oidOf(cwd, 'HEAD^{commit}')) === made
     && (await runGit(cwd, ['diff', '--cached', '--quiet', '--no-ext-diff', made])).code === 0 && (await worktreeTree(cwd, made)) === (await oidOf(cwd, `${made}^{tree}`));
 }
 
-// The commit where the commit and rebase of a run that needs a design proof may start here, since they
-// reset the branch: the tip of the job's own, which HEAD is on, at its base or at a commit the factory
-// left there (the bound one, branch_tip, or one ownCommits recorded and a crash left). Undefined for
-// anything else, which may be the user's; a record that cannot be read names none. A recovered pushed
-// branch's parent is its own commit step's to check (mr.ts's commitOnPushedBranch, before it changes
-// anything). Only under the workspace's Git lock.
+// Call under the workspace's Git lock. Reset only from the base or a known factory commit
+// so a user's commit cannot be lost. Landing recovery checks its own parent.
 export async function ownStart(cwd: string, job: Job, checkpoint: WorkflowCheckpointV1, jobDir: string): Promise<string | undefined> {
   const head = (await onOwnBranch(cwd, job)) ? await oidOf(cwd, 'HEAD^{commit}') : undefined;
   return head === undefined || job.landing_recovery !== undefined || [job.base_commit, checkpoint.delivered_commit?.oid, checkpoint.branch_tip].includes(head) || (await recordedCommits(jobDir)).includes(head) ? head : undefined;
 }
 
-// ---------- The prepared commit's message, before any push ----------
-
-// A Save or a Reset under way: of the run (the job's created_at), the job's branch and the name it gets
-// (the same without a rename), the prepared commit and the one that replaces it (the same without a new
-// message). A run that needs a design proof keeps it in its job's folder from before the first of them
-// changes until the job's record says so (mrChangeDone), so one a crash cut off is known by exactly this.
+// Keep mr-change.json from before a proved branch edit until job.json records it.
+// A crash between those writes leaves the exact ref and OIDs needed to undo the edit.
 interface MrChange { run: string; branch: string; renamed: string; from: string; to: string }
 const MR_CHANGE = 'mr-change.json';
 const changePath = (jobs: JobStore, job: Job): string => join(jobs.dir(job.workspace, job.ticket), MR_CHANGE);
 export const mrChangeDone = (jobs: JobStore, job: Job): Promise<void> => rm(changePath(jobs, job), { force: true });
 
-// A change taken back, whatever of it was done: the name, while the job's branch is gone, only from a
-// new one that holds the commit it was given; then the design proof, then the branch, only from that
-// commit to the prepared one. A branch that holds anything else, an amendment included, stays as it is.
-// What could not be taken back is logged and returned, nothing after it done and the record kept, a rename
-// still outstanding among them: the next change of the MR takes it back once it can. Never throws.
+// Undo a rename only from the expected tip, then restore the proof before moving the ref.
+// Return rollback errors and keep mr-change.json so the next Save can retry.
 async function takeBack(jobs: JobStore, job: Job, checkout: string, { branch, renamed, from, to }: MrChange): Promise<FactoryError | undefined> {
   const ok = async (args: string[]): Promise<void> => {
     const done = await git(checkout, args);
@@ -230,11 +193,8 @@ async function takeBack(jobs: JobStore, job: Job, checkout: string, { branch, re
   }
 }
 
-// A change of the MR that a crash cut off before the job's record, taken back before the next one checks
-// anything: only the very one recorded, of this run, from the branch and the prepared commit the job
-// still names. One that cannot be taken back refuses the next, its record kept. No record, one that
-// cannot be read or one of anything else changes nothing: the next change then checks the branch and the
-// proof as they are. Only under the Git lock.
+// Under the Git lock, undo a recorded edit before validating the next one.
+// Only a record matching this run, branch and prepared commit can authorize a rollback.
 export async function settleMrChange(jobs: JobStore, job: Job, checkout: string): Promise<void> {
   const change = await readFile(changePath(jobs, job), 'utf8').then((read) => JSON.parse(read) as Partial<MrChange> | null).catch(() => undefined);
   if (change?.run === job.created_at && change.branch === job.branch && change.from === job.prepared_commit && [change.renamed, change.to].every((each) => typeof each === 'string')) {
@@ -245,13 +205,8 @@ export async function settleMrChange(jobs: JobStore, job: Job, checkout: string)
   }
 }
 
-// A Save's or a Reset's change of the job's branch: the prepared commit replaced by one with message (a
-// new message only), then the branch renamed (another name only). The branch moves only from exactly the
-// prepared commit, and the design proof follows to that very OID, recorded first. A branch that holds
-// another commit by then is branch_changed, a failed rename branch_locked; after either, or a proof that
-// did not follow, everything is as before (takeBack). So it is, for a run that needs a proof, when the
-// branch holds another commit once all is done: a rename takes along whatever it finds, so the name goes
-// back with it. The job as its record is to be written. Only under the Git lock and the operation lock.
+// Hold both the Git and operation locks. Record proved edits before moving the ref.
+// Recheck the tip after renaming because Git renames the branch with whatever tip it finds.
 export async function changedMr(jobs: JobStore, job: Job, checkout: string, message: MrContent | undefined, renamed: string): Promise<Job> {
   const { branch, prepared_commit: prepared } = job;
   const to = message === undefined ? prepared : await rewrittenCommit(job, message);
@@ -284,15 +239,15 @@ export async function changedMr(jobs: JobStore, job: Job, checkout: string, mess
     }
   }
   if (proved && (await branchTip(checkout, { branch: renamed })) !== to) {
-    await (renamed === branch ? undefined : git(checkout, ['branch', '-m', renamed, branch])); // a failure leaves the rename to takeBack
+    // Restore the branch name even if a concurrent edit made the tip unsafe to reset.
+    await (renamed === branch ? undefined : git(checkout, ['branch', '-m', renamed, branch]));
     await takeBack(jobs, job, checkout, change);
     throw new FactoryError('branch_changed', `${branch} was edited by hand while the MR was saved, and that commit was left on it; nothing was saved. Put the branch back at ${prepared.slice(0, 12)}, then save again.`);
   }
   return { ...job, branch: renamed, prepared_commit: to };
 }
 
-// The prepared commit with another message: a new commit of its tree, parents, author and author date,
-// signed as at Clean, on no branch yet. mr_commit_failed when it cannot be made.
+// Preserve the author and author date when rewriting the message.
 async function rewrittenCommit(job: Job, message: MrContent): Promise<string> {
   const [prepared, cwd] = [job.prepared_commit!, job.worktree!];
   const failed = (args: string[], result: Awaited<ReturnType<typeof runGit>>): FactoryError => new FactoryError('mr_commit_failed', `The commit message could not be changed: ${gitFailure(args, result)}.`);
@@ -316,14 +271,10 @@ async function rewrittenCommit(job: Job, message: MrContent): Promise<string> {
   return text(made);
 }
 
-// How the commit and rebase at Clean ended (mr.ts's Prepared); an unreviewed change also says
-// whether the iteration it would commit was itself published by MR preparation (repeated: the job
-// then stops for the user instead of going back to review).
+// repeated means MR preparation already published this iteration as an unreviewed change.
+// Another unreviewed change on that iteration stops for the user.
 export type CommitEffectResult = Exclude<Prepared, { kind: 'unreviewed' }> | (Extract<Prepared, { kind: 'unreviewed' }> & { repeated: boolean });
 
-// The commit attempt's outcome: ready passes; nothing to commit, a failed rebase, any other failure
-// and a first unreviewed change (back to review) fail; a repeated unreviewed change needs the user, and a
-// conflict is recorded so too, whether the Fix `Conflict` or a stop then follows (MrPart's #conflictFix).
 export function commitOutcome(result: CommitEffectResult): DeliveryOutcome {
   switch (result.kind) {
     case 'ready':
@@ -337,20 +288,14 @@ export function commitOutcome(result: CommitEffectResult): DeliveryOutcome {
   }
 }
 
-// The commit and rebase at Clean (mr.ts's commitAndRebase, as it is) under the workspace's Git
-// lock, as one commit attempt: attempt, or one opened at entry. Settled at once (a conflict at its
-// detection, before its Fix or its stop, neither of which settles it again; an unreviewed change before its iteration is published); a
-// failure inside is settled as commit failed and thrown as it was. How the change was brought onto
-// the target is recorded as the job's base_preparation event (base-preparation.ts: a rebase outside
-// a landing), unless input names its own onBase. Only under the operation lock.
+// Call under the operation lock. Record conflicts on detection, before a Fix or stop.
+// By default the base_preparation event records the rebase outside a landing.
 export function commitEffect(jobs: JobStore, locks: Pick<LockPort, 'gitLocked'>, job: Job, cwd: string, input: Parameters<typeof commitAndRebase>[1], attempt?: DeliveryAttempt): Promise<CommitEffectResult> {
   return commitAttempt(jobs, locks, job, cwd, attempt ?? openAttempt(), (own) => commitAndRebase(cwd, { ...input, onBase: input.onBase ?? cleanRecorder(jobs, job), ...(own !== undefined ? { own } : {}) }), input.targetCommit);
 }
 
-// Why nothing may be committed in the worktree now, as the commit's failure (its Retry commits once the branch is
-// back); undefined when it may. A commit resets and moves the branch HEAD is on: on another branch it would move the
-// user's, on none it would leave the job's branch behind, and with the job's branch checked out elsewhere too it would
-// move that checkout's branch under its files. Changes nothing. Only under the Git lock the commit is made under.
+// Check under the Git lock so a reset cannot move another branch or a branch that is
+// checked out in the user's worktree.
 async function misplaced(cwd: string, job: Job): Promise<Extract<Prepared, { kind: 'failed' }> | undefined> {
   const on = (await runGit(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.toString('utf8').trim();
   const holders = await worktreesOn(cwd, job.branch);
@@ -358,12 +303,7 @@ async function misplaced(cwd: string, job: Job): Promise<Extract<Prepared, { kin
   return why === undefined ? undefined : { kind: 'failed', failure: { code: 'mr_commit_failed', message: `Nothing was committed: ${why}. Switch it back, then retry.` } };
 }
 
-// One commit attempt (commitEffect's and recoveryCommitEffect's); target: the commit it is rebased
-// onto. Nothing is committed while the worktree is misplaced, asked right before the commit and after the
-// design proof, whose own hold comes first. A run that needs a design proof
-// commits only the tree that proof passed, from where the factory left its branch, each commit
-// recorded before the branch holds it (provedCommit), and its commit is settled with it
-// (settleProved): the check, the commit, its settlement and its taking back are one hold of the Git lock.
+// Hold the Git lock across the proof check, commit and any rollback of a proved commit.
 async function commitAttempt(jobs: JobStore, locks: Pick<LockPort, 'gitLocked'>, job: Job, cwd: string, own: DeliveryAttempt, commit: Parameters<typeof provedCommit>[3], target?: string): Promise<CommitEffectResult> {
   let result: CommitEffectResult;
   try {
@@ -383,9 +323,9 @@ async function commitAttempt(jobs: JobStore, locks: Pick<LockPort, 'gitLocked'>,
   return result;
 }
 
-// The settlement of a proved commit: ready only once it is kept beside the result it is settled with
-// (bindCommit, before that result is written); else settled as failed, taken back (undo) and ended
-// with the proof's hold. Never throws. Only under the Git lock the commit was made under.
+// Bind the commit before writing the passing result. If either write fails, try to undo it.
+// Use the same end timestamp for the bound digest and the result on disk.
+// Return the proof refusal even if rollback cannot restore the branch.
 async function settleProved(jobs: JobStore, job: Job, own: DeliveryAttempt, { oid, undo }: NonNullable<Awaited<ReturnType<typeof provedCommit>>['proved']>): Promise<CommitEffectResult> {
   const endedAt = now();
   const ready: CommitEffectResult = { kind: 'ready' };
@@ -400,19 +340,13 @@ async function settleProved(jobs: JobStore, job: Job, own: DeliveryAttempt, { oi
   return { kind: 'failed', failure: refused };
 }
 
-// The Clean commit of a recovered pushed branch (mr.ts's commitOnPushedBranch: one commit on top of
-// the recovery's merge, no rebase) as one commit attempt, settled as commitEffect settles its own: a
-// first push uses commitEffect; only a branch the automatic landing recovers comes here.
+// Recovery adds one commit on top of the landing's merge without rebasing.
 export function recoveryCommitEffect(jobs: JobStore, locks: Pick<LockPort, 'gitLocked'>, job: Job, cwd: string, input: Parameters<typeof commitOnPushedBranch>[1], attempt?: DeliveryAttempt): Promise<CommitEffectResult> {
   return commitAttempt(jobs, locks, job, cwd, attempt ?? openAttempt(), (own) => commitOnPushedBranch(cwd, { ...input, ...(own !== undefined ? { own } : {}) }));
 }
 
-// The refusals of a hand-over that leave the checkout to the user (checkout_dirty, checkout_busy,
-// config_locked, handover_refused, and a commit without its design proof); handover_mismatch is a
-// hand-over the factory undid.
 const HANDOVER_REFUSALS: readonly string[] = ['checkout_dirty', 'checkout_busy', 'config_locked', 'handover_refused', 'design_proof_required'];
 
-// The hand-over attempt's outcome from its refusal's code (none: it passed).
 export function handoverOutcome(code: string | undefined): DeliveryOutcome {
   if (code === undefined) {
     return { status: 'pass', reason: null };
@@ -423,13 +357,10 @@ export function handoverOutcome(code: string | undefined): DeliveryOutcome {
   return HANDOVER_REFUSALS.includes(code) ? { status: 'needs_human', reason: 'handover refused' } : { status: 'fail', reason: 'handover failed' };
 }
 
-// The hand-over of a prepared job (HandoverPart.handOver) as the attempt given, which it records.
 export function handoverEffect(part: Pick<HandoverPart, 'handOver'>, job: Job, workspace: Workspace, content: MrContent, attempt: DeliveryAttempt): ReturnType<HandoverPart['handOver']> {
   return part.handOver(job, workspace, content, attempt);
 }
 
-// The push attempt's outcome from pushBranch's failure (none: sent): a protected branch is refused
-// for the user, a send or Git LFS failure fails.
 export function pushOutcome(failure: MrFailure | undefined): DeliveryOutcome {
   if (failure === undefined) {
     return { status: 'pass', reason: null };
@@ -437,30 +368,23 @@ export function pushOutcome(failure: MrFailure | undefined): DeliveryOutcome {
   return failure.code === 'mr_push_protected' ? { status: 'needs_human', reason: 'push refused' } : { status: 'fail', reason: 'push failed' };
 }
 
-// What a push is asked as: approve (asIs: a tip edited by hand is pushed as it is) or sf mr create
-// from ready_for_human_review (the push, then the merge request).
+// asIs permits pushing a tip the user edited.
 export type PushRequest = { kind: 'approve'; asIs: boolean } | { kind: 'create_mr' };
 
-// The user's explicit approval of a push: the run (the job's created_at) and the exact commit (its
-// full OID) it sends.
+// run is job.created_at and oid is the full commit ID.
 export interface PushApproval {
   run: string;
   oid: string;
 }
 
-// What a caller of the push hands MrPart: the job it began on (its origin), its attempt, and the
-// approval it carries (absent: the request's own, as MrPart read it when it was asked).
+// Without a supplied approval, use the approval from the request.
 export interface PushDelivery {
   job: Job;
   attempt: DeliveryAttempt;
   approval?: PushApproval;
 }
 
-// The push of the job (MrPart.approve or MrPart.createMergeRequest) as the attempt given, with the
-// user's explicit approval of the run and commit (MrPart's #prepareApprovedPush checks it under the
-// lock; absent: the approval of the request as MrPart reads it when asked; the guarded push builtin
-// always gives one): refused with invalid_state once the runner has settled when the job is no
-// longer the one given (another created_at or iteration); every refusal before the send records nothing.
+// Check the run and iteration after the runner settles. Refusals before send leave no result.
 export function pushEffect(part: Pick<MrPart, 'approve' | 'createMergeRequest'>, job: Job, request: PushRequest, attempt: DeliveryAttempt, approval?: PushApproval): Promise<MrOutcome> {
   const delivery: PushDelivery = { job, attempt, ...(approval !== undefined ? { approval } : {}) };
   return request.kind === 'approve' ? part.approve(job.workspace, job.ticket, request.asIs, delivery) : part.createMergeRequest(job.workspace, job.ticket, delivery);

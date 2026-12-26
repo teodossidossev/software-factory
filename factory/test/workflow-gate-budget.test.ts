@@ -1,4 +1,4 @@
-// A review round whose Codex gate its token budget holds, on the workflow engine, with the real sf
+// A review round whose Codex gate stops at its token budget, with the real sf
 // serve, runner and CLI, the fake Claude and the fake Codex: the held gate never ran, so its child of
 // the round completes without a result and the job stops with gate_budget, the stop the user accepts
 // or answers. With both reviewers the Claude review runs alone (clean, a Fix again, its usage limit,
@@ -45,11 +45,6 @@ const fixOf = (n: number, ...ids: string[]): unknown => ({ write: { 'a.txt': `${
 const CLEAN = { output: CLAUDE_CLEAN };
 const LIMITED = { subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 2 hours"] };
 
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
 // The workspace's file: with limits of its own (a line of YAML), and with the caps bound to a decision.
 const settingsFile = (limits?: string, bound = false): string => [
   'schema_version: 1', 'extends: classic', ...(limits === undefined ? [] : [`limits: {${limits}}`]), ...(!bound ? [] : ['bindings:', '  decisions:',
@@ -61,11 +56,9 @@ const budgetOf = (tokens: number, lines: number): Budget => ({ value: { tokens_p
 interface World { env: Env; jobs: JobStore; served: Served }
 interface Options { turns: unknown[]; reviews?: unknown[]; codex: unknown[]; extra?: Record<string, string>; overlay?: string; important?: true }
 
-// A job of the real flow, started, in a run on the workflow engine; without reviews the gate is its only reviewer.
+// A started job with the Codex gate as its only reviewer.
 async function started(name: string, options: Options, work: (w: World) => Promise<void>): Promise<void> {
   const env = await newEnv(`held-${name}`, gateEnv({ SF_GATE_MAX_TOKENS: String(BUDGET), ...options.extra }));
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, `held-${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   if (options.overlay !== undefined) {
@@ -119,7 +112,6 @@ async function sf(w: World, ...args: string[]): Promise<string> {
   return done.stdout;
 }
 
-// The run is still the workflow's: it was never moved to the classic engine.
 async function onWorkflow(w: World): Promise<void> {
   const job = (await w.jobs.read('app', T))!;
   assert.deepEqual([job.engine, job.workflow_superseded, (await checkpointOf(w)).superseded], ['workflow', undefined, undefined]);

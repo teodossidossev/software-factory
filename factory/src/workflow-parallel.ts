@@ -1,35 +1,5 @@
-// The parallel groups of an effective workflow (src/workflow.ts): the plan of a group's entry,
-// its join once every planned child settled, and the routing there. Pure, as the sequential
-// evaluator (src/workflow-evaluator.ts) whose edge selection, cap checks and cost stops the join
-// shares. Nothing in production calls it yet; attempt ids, their persistence and the execution
-// of the children are the caller's.
-//
-// Entry: the group's direct children eligible at entry, frozen in declaration order (a step by
-// its enabled and when, a sequential group when it has an eligible descendant, a parallel group
-// always; src/workflow-conditions.ts). The caller gives each planned child one current attempt
-// and evaluates each child within its branch (evaluateSequential with the child's ID, a nested
-// group by its own join); settleBranch turns that decision into the child's result, with the
-// findings of the branch's latest settled descendants.
-//
-// Join: a completion counts when it names the plan's group attempt and a planned child with its
-// current attempt; any other is stale or foreign and ignored, and a child given a new attempt
-// loses its earlier completion with its descendants. The latest counting completion per child
-// stands. Until every planned child has one, the group is pending (the rest in plan order, after
-// a failure too). Then the joined result, under the group's ID and attempt: the worst status
-// (needs_human, fail, findings, pass; an empty group passes) and the children's findings in
-// declaration order, each exact finding once.
-//
-// Routing at the join: a joined needs_human stops (result_needs_human). Else the group's own
-// edges and the edges its subtree defers to it, together in the workflow's order: an edge whose
-// source lies in one or more parallel groups and whose destination lies outside them waits for
-// the join of the outermost of those groups. Each edge reads its own source's accepted result;
-// the conditions read the accepted results of the subtree (not the context's for those nodes)
-// and the joined result under the group's ID. Without an edge, blocking findings or a failure
-// stop (unhandled_result) and a pass advances by the sequential order, which inside another
-// group's branch ends at that branch's end (to: null). A command edge (src/workflow-evaluator.ts's
-// isCommandEdge) is passed over here as in every result routing: only evaluateCommand takes one,
-// at the group's attempt with the joined result. The join is no attempt: a provider limit
-// in the context is a child's, waited for within its branch, and the join does not read it.
+// Plan parallel branches and route their joined result without mutating the inputs.
+// Freeze eligible children at entry. The caller allocates and persists their attempts.
 import type { ResultFinding } from './review-results.js';
 import type { EffectiveWorkflow } from './workflow.js';
 import { isBlocking, SKIPPED } from './workflow-conditions.js';
@@ -39,21 +9,18 @@ import {
 import { place, type Placed } from './workflow-graph.js';
 import { type Group, isGroup, type Status } from './workflow-schema.js';
 
-// A parallel group's position, at one of its attempts.
 export type ParallelPosition = WorkflowPosition & { attempt: string };
 
-// The children a group's attempt runs, frozen at its entry, in declaration order.
+// Child IDs are frozen at entry and kept in declaration order.
 export type ParallelPlan = Readonly<{
   groupId: string;
   groupAttempt: string;
   childIds: readonly string[];
 }>;
 
-// Each planned child's current attempt, by child ID.
 export type ChildAttempts = Readonly<Record<string, string>>;
 
-// A child's settled result within the group's attempt, with the latest settled result of each of
-// its proper descendants within that child attempt (none for a step).
+// Keep each settled descendant's latest result from this child attempt. A step has none.
 export type ParallelCompletion = Readonly<{
   groupAttempt: string;
   result: WorkflowResult;
@@ -65,8 +32,7 @@ export type ParallelPending = {
   outstanding: readonly { childId: string; attempt: string }[];
 };
 
-// The joined result, the accepted children's results each followed by its descendants' (for an
-// enclosing join), and the decision at the join.
+// Descendant results include each accepted child followed by its descendants, for enclosing joins.
 export type ParallelJoined = {
   kind: 'joined';
   result: WorkflowResult;
@@ -74,17 +40,14 @@ export type ParallelJoined = {
   decision: WorkflowDecision;
 };
 
-// The statuses from worst to best.
 const WORST_FIRST: readonly Status[] = ['needs_human', 'fail', 'findings', 'pass'];
 
 const copyResult = (result: WorkflowResult): WorkflowResult => ({ ...result, findings: result.findings.map((finding) => ({ ...finding })) });
 
-// The flow's nodes by ID.
 function placeAll(workflow: EffectiveWorkflow): Map<string, Placed> {
   return new Map(place(workflow.flow).map((placed) => [placed.node.id, placed]));
 }
 
-// A node by ID; throws for one the workflow does not have.
 function placedIn(byId: ReadonlyMap<string, Placed>, id: string): Placed {
   const placed = byId.get(id);
   if (placed === undefined) {
@@ -93,7 +56,6 @@ function placedIn(byId: ReadonlyMap<string, Placed>, id: string): Placed {
   return placed;
 }
 
-// The position's parallel group; throws for a node that is not one.
 function parallelGroup(byId: ReadonlyMap<string, Placed>, position: ParallelPosition): Placed & { node: Group } {
   const placed = byId.get(position.stepId);
   if (placed === undefined || !isGroup(placed.node) || placed.node.kind !== 'parallel') {
@@ -105,7 +67,6 @@ function parallelGroup(byId: ReadonlyMap<string, Placed>, position: ParallelPosi
   return placed as Placed & { node: Group };
 }
 
-// The children of the group eligible at entry, in declaration order, under the group's attempt.
 export function planParallel(workflow: EffectiveWorkflow, position: ParallelPosition, context: WorkflowContext): ParallelPlan {
   const group = parallelGroup(placeAll(workflow), position);
   const conditions = { facts: context.facts, results: context.results };
@@ -113,8 +74,6 @@ export function planParallel(workflow: EffectiveWorkflow, position: ParallelPosi
   return { groupId: group.node.id, groupAttempt: position.attempt, childIds };
 }
 
-// Throws unless the plan is the group's at the position's attempt, its children the group's in
-// declaration order, and childAttempts gives each of them, and only them, an attempt.
 function checkPlan(group: Group, position: ParallelPosition, plan: ParallelPlan, childAttempts: ChildAttempts): void {
   if (plan.groupId !== group.id || plan.groupAttempt !== position.attempt) {
     throw new Error('The plan is not the group\'s at the position\'s attempt.');
@@ -134,7 +93,6 @@ function checkPlan(group: Group, position: ParallelPosition, plan: ParallelPlan,
   }
 }
 
-// Throws unless each descendant result names a distinct proper descendant of the child.
 function checkDescendants(child: Placed, completion: ParallelCompletion, byId: ReadonlyMap<string, Placed>): void {
   const seen = new Set<string>();
   for (const descendant of completion.descendantResults) {
@@ -146,8 +104,7 @@ function checkDescendants(child: Placed, completion: ParallelCompletion, byId: R
   }
 }
 
-// The findings of the results in their order, each exact finding (severity, path, line, text and
-// source) once, at its first occurrence.
+// Keep the first occurrence of an exact finding, including its source.
 function distinctFindings(results: readonly WorkflowResult[]): ResultFinding[] {
   const seen = new Set<string>();
   const findings: ResultFinding[] = [];
@@ -161,10 +118,8 @@ function distinctFindings(results: readonly WorkflowResult[]): ResultFinding[] {
   return findings;
 }
 
-// The outermost parallel group an edge leaves: of the parallel groups holding its source (the
-// source itself included), the outermost one its destination lies outside of (an edge onto the
-// group itself from inside leaves it; a group's edge onto itself or into its own subtree does
-// not). Undefined when it leaves none.
+// Return the outermost parallel group the edge exits. Jumping back to a group from a descendant
+// exits that group. A group's self edge stays inside it.
 function leaves(from: Placed, to: Placed, byId: ReadonlyMap<string, Placed>): Placed | undefined {
   for (const ancestor of from.ancestors) {
     if (!isGroup(ancestor) || ancestor.kind !== 'parallel') {
@@ -179,8 +134,6 @@ function leaves(from: Placed, to: Placed, byId: ReadonlyMap<string, Placed>): Pl
   return undefined;
 }
 
-// The branch of an enclosing parallel group the group lies in (the innermost one's child on the
-// way, possibly the group itself); undefined outside every other parallel group.
 function containingBranch(group: Placed): string | undefined {
   const ancestors = group.ancestors;
   for (let depth = ancestors.length - 2; depth >= 0; depth -= 1) {
@@ -192,8 +145,8 @@ function containingBranch(group: Placed): string | undefined {
   return undefined;
 }
 
-// The group's state at its attempt: pending with the children still to settle, or joined with
-// its result and the decision there (the file's header).
+// Ignore completions outside the plan or current attempts. The last matching completion wins.
+// Wait for every planned child, even after a failure. The empty plan passes.
 export function evaluateParallel(
   workflow: EffectiveWorkflow,
   position: ParallelPosition,
@@ -220,7 +173,7 @@ export function evaluateParallel(
   }
   const settled = plan.childIds.map((childId) => accepted.get(childId)!);
   const childResults = settled.map((completion) => completion.result);
-  // A skipped child (it never ran) is never a pass: a join of ran passes and skipped children needs a human.
+  // If no child has a worse status than pass, a skipped child makes the join needs_human.
   const worst = WORST_FIRST.find((candidate) => childResults.some((child) => child.status === candidate)) ?? 'pass';
   const status = worst === 'pass' && childResults.some((child) => child.status === SKIPPED) ? 'needs_human' : worst;
   const result: WorkflowResult = { stepId: group.node.id, attempt: position.attempt, status, findings: distinctFindings(childResults) };
@@ -228,7 +181,6 @@ export function evaluateParallel(
   return { kind: 'joined', result: copyResult(result), descendantResults, decision: joinDecision(workflow, byId, group, position, result, descendantResults, context) };
 }
 
-// The decision at the join (the file's header).
 function joinDecision(
   workflow: EffectiveWorkflow,
   byId: ReadonlyMap<string, Placed>,
@@ -238,7 +190,7 @@ function joinDecision(
   accepted: readonly WorkflowResult[],
   context: WorkflowContext,
 ): WorkflowDecision {
-  // The context's results without the subtree's, then the accepted ones and the joined result.
+  // Use only accepted results inside the group so stale results cannot select an edge.
   const results: Record<string, WorkflowResult> = {};
   for (const [id, stored] of Object.entries(context.results)) {
     const placed = byId.get(id);
@@ -262,6 +214,8 @@ function joinDecision(
     }
     const owner = leaves(from, placedIn(byId, transition.to), byId);
     const source = Object.hasOwn(results, from.node.id) ? results[from.node.id] : undefined;
+    // Take an edge here if this is the outermost group it exits.
+    // Edges from the group to itself or its descendants also route here.
     if ((owner === group || (owner === undefined && from === group)) && source !== undefined) {
       candidates.push({ transition, edgeIndex, from, result: source });
     }
@@ -276,16 +230,9 @@ function joinDecision(
   return router.arrive(router.successor(group), { kind: 'sequential' });
 }
 
-// A branch's result (a direct child of a parallel group, at its attempt) from the decision of its
-// latest evaluation within the branch (evaluateSequential with the branch's ID, or a nested
-// group's join decision), the result that decision read and the latest settled result of each of
-// the branch's proper descendants within its attempt (those the completion carries; none for a
-// step); undefined while the branch goes on (an advance within it, a back, a retry or a wait).
-// The branch's findings are the descendants' in the order given, with the result read in place
-// of its node's entry (after them when it has none), each exact finding once: an earlier step's
-// findings stay when a later one passes. A completion carries the last result's status (a pass
-// when none ran); an unhandled result keeps its failure or blocking status for the join; every
-// other stop for the user settles as needs_human. Each with the branch's findings.
+// Only branch completion or a human stop settles the branch. Undefined means it is pending.
+// Keep earlier findings when a later step passes. Use the current result over a stored descendant.
+// Preserve the status of an unhandled result so the join can route it. Other stops need a human.
 export function settleBranch(
   branchId: string,
   attempt: string,

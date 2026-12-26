@@ -382,7 +382,7 @@ test('a job that continues another ticket\'s merge request is not landed: report
   assert.equal((await r.jobs.read(WS, 'SF-1'))!.state, 'ready_for_human_review');
 });
 
-test('a job that was once a workflow canary (canary_revision) is claimed and landed like any other, though its workspace\'s file in workspace-engines/ says classic', async () => {
+test('The landing pass claims a ready job despite legacy canary_revision and workspace routing', async () => {
   const r = await rig();
   const file = join(r.state, 'workspace-engines', `${WS}.json`);
   const text = JSON.stringify({ schema_version: 1, workspace: WS, mode: 'classic', revision: 0, history: [] });
@@ -399,7 +399,7 @@ test('a job that was once a workflow canary (canary_revision) is claimed and lan
   assert.equal(await readFile(file, 'utf8'), text);
 });
 
-test('a ready run that was made on the classic engine or pinned to it is not landed: the pass records why, once, and calls neither the host nor the evidence', async () => {
+test('The landing pass skips ready old runs, records the reason once and calls neither the host nor evidence', async () => {
   for (const old of [{ engine: undefined }, { engine: 'classic' }, { workflow_superseded: 'delivery' }] as Array<Partial<Job>>) {
     const r = await rig();
     await putTask(r.state, 'SF-1');

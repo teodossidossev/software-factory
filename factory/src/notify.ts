@@ -1,7 +1,5 @@
-// Notifications to the user: a desktop notification (notify-send) and ntfy (a push service for
-// the phone), for the states that need the user. The ntfy priority says who must act; a workspace's
-// notify setting (full, brief, off) says how much its notifications tell. Best-effort: a failure is
-// reported, never thrown.
+// Notify locally via notify-send and remotely via ntfy. Brief mode limits the body
+// sent to ntfy, while the desktop shows the full message.
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
@@ -22,59 +20,44 @@ import type { WorkflowArbitrationNoticeV1 } from './workflow-decision-records.js
 
 const DESKTOP_TIMEOUT_MS = 5_000;
 const NTFY_TIMEOUT_MS = 10_000;
-// The wait before the one retry of an ntfy send that got no HTTP response.
 export const NTFY_RETRY_MS = 3_000;
 export const NOTIFIED_STATES = statesWith('notified');
-// The name of a usage limit's provider in a notification.
 const PROVIDER_NAMES = { claude: 'Claude', codex: 'Codex' } as const;
 
 export interface NotifyConfig {
   desktop: boolean;
-  // SF_NOTIFY_ITERATIONS=on: awaiting_review (a published iteration) is notified too.
   iterations: boolean;
   ntfyUrl: string | undefined;
   ntfyToken: string | undefined;
-  // The wait before ntfy's retry; NTFY_RETRY_MS when not given (tests pass a short one).
   ntfyRetryMs?: number;
 }
 
 export interface Notification {
   title: string;
-  // At most three lines.
   body: string;
-  // The body ntfy sends instead of body (a brief workspace's); the desktop always shows body.
   ntfyBody?: string;
-  // ntfy's Priority: high when the user must act, low when nothing is to do.
   priority: 'high' | 'default' | 'low';
   tags: string;
-  click?: string; // ntfy's Click: the page a tap opens
+  click?: string; // Page ntfy opens on tap.
 }
 
-// The states whose notification is high: the job waits for the user (the waiting trait) or failed.
 const ACT_STATES: readonly JobState[] = [...statesWith('waiting'), 'failed'];
 
-// The priority of a job's notification: high when the user must act, low otherwise (pushed,
-// paused, waiting_limit, awaiting_review).
 export function jobPriority(state: JobState): 'high' | 'low' {
   return ACT_STATES.includes(state) ? 'high' : 'low';
 }
 
-// The workspace's notify setting (src/registry.ts), asked for each notification.
 export type NotifyModeOf = (workspace: string) => Promise<NotifyMode>;
 
-// A factory error code (snake_case); any other text is not a code and is not sent in a brief body.
+// Treat error.code as untrusted text. Send a generic label if it fails the format check.
 const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 
-// The one line ntfy sends for a job of a brief workspace: the workspace's name and, when the job
-// has an error, its code; never the branch, a path, the error's message, an MR title or a link.
 export function briefJobBody(job: Job): string {
   const code = job.error?.code;
   return code === undefined ? job.workspace : `${job.workspace} · ${ERROR_CODE.test(code) ? code : 'error'}`;
 }
 
-// The notification as the workspace's setting has it: undefined when off (no channel sends it);
-// brief, ntfy sends the brief body (a click is kept: only a planner's has one, its session's opaque
-// claude.ai page); full, as it is.
+// Brief mode preserves Click, which carries an opaque planner session URL.
 export function withNotifyMode(notification: Notification, mode: NotifyMode, brief: string): Notification | undefined {
   if (mode === 'off') {
     return undefined;
@@ -97,20 +80,12 @@ export function notifyConfig(env: NodeJS.ProcessEnv = process.env): NotifyConfig
   };
 }
 
-// The states notified with this configuration.
 export function notifiedStates(config: NotifyConfig): readonly JobState[] {
   return config.iterations ? [...NOTIFIED_STATES, 'awaiting_review'] : NOTIFIED_STATES;
 }
 
-// The notification for a job that reached state (or whose merge request was opened or merged);
-// extra: the MR title and link (or the merge request's) when pushed, the
-// sensitive, out-of-scope and deleted paths of the iteration. A part whose change is on its base
-// and that waits for the user is titled ready to submit (src/builds-on.ts sitsOnPart); lastReview:
-// the note of the iteration's last review (lastReviewNote), appended to the first body line of
-// handed_over and ready_for_human_review as " · <note>".
 export function jobNotification(job: Job, extra: string[] = [], lastReview?: string): Notification {
   const withNote = (line: string): string => (lastReview === undefined ? line : `${line} · ${lastReview}`);
-  // A chain that went on by itself after a turn limit says so in one line.
   const turnLimit = turnLimitLine(job);
   const lines = turnLimit !== undefined ? [turnLimit, ...extra] : extra;
   const readyToSubmit = (job.state === 'ready_for_human_review' || job.state === 'handed_over') && job.builds_on !== null && !sitsOnPart(job);
@@ -123,7 +98,6 @@ export function jobNotification(job: Job, extra: string[] = [], lastReview?: str
     };
   }
   if (job.state === 'paused') {
-    // What the pause interrupted, which Resume runs again.
     const step = job.paused?.step;
     return {
       title: `${job.ticket}: paused`,
@@ -133,7 +107,6 @@ export function jobNotification(job: Job, extra: string[] = [], lastReview?: str
     };
   }
   if (job.state === 'waiting_limit') {
-    // Whose usage limit, and until when (local time, HH:MM) the job is parked.
     const limit = job.limit;
     const until = limit !== undefined ? localTime(limit.resets_at)?.slice(11, 16) : undefined;
     return {
@@ -144,7 +117,6 @@ export function jobNotification(job: Job, extra: string[] = [], lastReview?: str
     };
   }
   if (job.state === 'handed_over') {
-    // The changes wait in the user's checkout; extra holds the MR title and the file lines.
     return {
       title: readyToSubmit ? `${job.ticket}: ready to submit` : `${job.ticket}: in your checkout`,
       body: [withNote(`in your checkout on ${job.branch}`), ...(job.error !== undefined ? [`${job.error.code}: ${job.error.message}`] : []), ...lines].slice(0, 3).join('\n'),
@@ -152,13 +124,10 @@ export function jobNotification(job: Job, extra: string[] = [], lastReview?: str
       tags: 'eyes',
     };
   }
-  // Why the automatic hand-over did not happen; not when hand-over is off: a
-  // setting the user chose is not news, and the files line stays in the body.
+  // Omit the reason when hand-over is disabled to leave room for file details in the body.
   const skipped = job.state === 'ready_for_human_review' && job.handoff_skipped !== undefined && job.handoff_skipped.code !== HANDOFF_OFF_CODE ? [job.handoff_skipped.message] : [];
-  // A pushed job names the branch it pushed (src/continues.ts).
   const branch = `branch: ${job.state === 'pushed' ? pushedBranch(job) : job.branch}`;
   const body = [job.state === 'ready_for_human_review' ? withNote(branch) : branch, ...(job.error !== undefined ? [`${job.error.code}: ${job.error.message}`] : []), ...skipped, ...lines].slice(0, 3);
-  // A pushed job's merge request on the Git host names the title once it is opened or merged.
   const mr = job.state === 'pushed' && job.mr !== null && job.mr !== undefined ? job.mr : undefined;
   return {
     title: mr !== undefined ? `${job.ticket}: merge request #${mr.number} ${mr.state === 'open' ? 'opened' : mr.state}` : readyToSubmit ? `${job.ticket}: ready to submit` : `${job.ticket}: ${job.state}`,
@@ -168,9 +137,6 @@ export function jobNotification(job: Job, extra: string[] = [], lastReview?: str
   };
 }
 
-// The notification of `sf notify-test`: that of a test job that waits for the user (needs_human),
-// with its title, tags and high priority, so the test shows what an important notification does
-// on the phone and the watch.
 export function testNotification(at: string): Notification {
   const job: Job = {
     workspace: 'test', ticket: 'SF-TEST', branch: 'SF-TEST-notification', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, worktree: null, prepared_commit: null,
@@ -179,17 +145,12 @@ export function testNotification(at: string): Notification {
   return jobNotification(job, ['A test notification from sf notify-test']);
 }
 
-// The one notification of the run queue at a usage limit's reset: the parked jobs it
-// resumed, or (rule wait) those that wait for the user.
 export function limitResetNotification(resumed: number, waiting: number): Notification {
   const jobs = (count: number): string => `${count} job${count === 1 ? '' : 's'}`;
   const parts = [...(resumed > 0 ? [`${jobs(resumed)} resumed`] : []), ...(waiting > 0 ? [`${jobs(waiting)} ${waiting === 1 ? 'waits' : 'wait'} for you`] : [])];
   return { title: 'Usage limit reset', body: `Usage limit reset: ${parts.join(', ')}`, priority: 'low', tags: 'hourglass' };
 }
 
-// The notification for an automatic Task check that ended not ready ("N blocker, M major ·
-// <workspace>", the counts of both checks as the board writes them) or failed (the first line of
-// its error); undefined for a ready one.
 export function taskCheckNotification(record: CheckRecord): Notification | undefined {
   const verdict = recordVerdict(record);
   if (verdict === 'ready') {
@@ -202,16 +163,12 @@ export function taskCheckNotification(record: CheckRecord): Notification | undef
   return { title: `${record.ticket}: plan not ready`, body: `${counts.blocker} blocker, ${counts.major} major · ${record.workspace}`, priority: 'default', tags: 'warning' };
 }
 
-// The one line ntfy sends for a Task check of a brief workspace: a "plan not ready" keeps its body
-// (the counts and the workspace), a "plan check failed" names the workspace only.
+// Failure details may contain repository text. Send only the workspace in a brief failure.
 function briefTaskCheckBody(record: CheckRecord, full: Notification): string {
   return recordVerdict(record) === 'failed' ? record.workspace : full.body;
 }
 
-// Sends the notification of an automatic Task check that ended not ready or failed, as the
-// workspace's notify setting has it (brief: "plan not ready" keeps its body, which holds no text
-// of the repository; "plan check failed" names the workspace only); each failed channel is
-// logged, nothing is stored. Never rejects.
+// Log send failures without rejecting or appending job events.
 export async function notifyTaskCheck(record: CheckRecord, config: NotifyConfig, notifyModeOf: NotifyModeOf, send: typeof sendNotification = sendNotification): Promise<void> {
   const full = taskCheckNotification(record);
   if (full === undefined) {
@@ -232,13 +189,12 @@ export async function notifyTaskCheck(record: CheckRecord, config: NotifyConfig,
   }
 }
 
-// The notification of a scheduled morning digest: counts only, never a name, subject or code.
+// Keep digests to counts so they can be sent without revealing project details.
 export function digestNotification(counts: { landed: number; impact: number }): Notification {
   return { title: 'Morning digest ready', body: `Morning digest ready: ${counts.landed} landed, ${counts.impact} of mine need attention`, priority: 'default', tags: 'newspaper' };
 }
 
-// The notification of a health check that turned down, or is ok again after it was down:
-// its label and detail (the checks' details carry no token).
+// Supply token-free health details. The notification sends this text as part of its body.
 export function healthNotification(check: { label: string; detail: string }, turned: 'down' | 'ok'): Notification {
   const detail = check.detail.replace(/\s+/g, ' ').trim().slice(0, 300);
   return turned === 'down'
@@ -246,12 +202,8 @@ export function healthNotification(check: { label: string; detail: string }, tur
     : { title: `Factory health: ${check.label} is ok again`, body: detail === '' ? `${check.label} is ok again` : detail, priority: 'default', tags: 'white_check_mark' };
 }
 
-// A Claude Code session id that may go into a claude.ai link.
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
-// The notification of a planner session that waits for the user (or for a permission): the
-// workspace as its body, the session's ticket first in its title when it has one, and the
-// session's page when its id is known.
 export function plannerNotification(workspace: string, permission: boolean, sessionId: string | undefined, ticket?: string): Notification {
   const waits = permission ? 'waits for a permission' : 'waits for you';
   return {
@@ -298,7 +250,6 @@ async function desktop(notification: Notification, config: NotifyConfig): Promis
   });
 }
 
-// One POST to ntfy, with its own timeout: the HTTP status, or the network error's one-line message.
 async function ntfyPost(notification: Notification, url: string, token: string | undefined): Promise<{ ok: boolean; status: number } | { error: string }> {
   try {
     const response = await fetch(url, {
@@ -313,7 +264,7 @@ async function ntfyPost(notification: Notification, url: string, token: string |
       },
       signal: AbortSignal.timeout(NTFY_TIMEOUT_MS),
     });
-    // The answer is in; a body that will not cancel does not make it a network error.
+    // Keep the HTTP status if cancelling the response body fails. A retry could send twice.
     await response.body?.cancel().catch(() => undefined);
     return { ok: response.ok, status: response.status };
   } catch (error) {
@@ -322,8 +273,7 @@ async function ntfyPost(notification: Notification, url: string, token: string |
   }
 }
 
-// A send that got no HTTP response (a network error or a timeout) is tried once more after
-// NTFY_RETRY_MS; an HTTP error status is not. The message names the retry.
+// Retry once when no HTTP response arrives. Any HTTP status ends the attempt.
 async function ntfy(notification: Notification, config: NotifyConfig): Promise<ChannelResult> {
   if (config.ntfyUrl === undefined) {
     return { channel: 'ntfy', status: 'skipped', message: 'SF_NTFY_URL is not set' };
@@ -343,26 +293,19 @@ async function ntfy(notification: Notification, config: NotifyConfig): Promise<C
   return { channel: 'ntfy', status: 'sent', message: `HTTP ${attempt.status}${retried ? ', after a retry' : ''}` };
 }
 
-// channels: those to send on (both by default), each result in that order.
 export async function sendNotification(notification: Notification, config: NotifyConfig, channels: readonly ChannelResult['channel'][] = ['desktop', 'ntfy']): Promise<ChannelResult[]> {
   return Promise.all(channels.map((channel) => (channel === 'desktop' ? desktop(notification, config) : ntfy(notification, config))));
 }
 
-// The notification of a decision the workflow arbiter took under the user's delegation
-// (src/execution/workflow-arbiter.ts): low (nothing to do; sf settle reopens a waived finding), its
-// ticket, category, action and waived findings in full (by their ledger IDs); ntfy of a brief workspace sends the
-// workspace's name alone.
 export function arbitrationNotification(notice: Pick<WorkflowArbitrationNoticeV1, 'workspace' | 'ticket' | 'category' | 'action' | 'waived_ids' | 'ledger_ids'>): Notification {
-  // Each waived finding by the ledger entry sf settle names, when the ledger records it.
+  // Prefer ledger IDs because sf settle accepts those.
   const named = notice.waived_ids.map((id) => notice.ledger_ids?.[id] ?? id);
   const waived = named.length === 0 ? [] : [`Waived: ${named.join(', ')}`];
   return { title: 'Workflow arbitration', body: [`${notice.ticket}: ${notice.action} at ${notice.category}`, ...waived, notice.workspace].join('\n'), priority: 'low', tags: 'eyes' };
 }
 
-// The arbiter's notice sent on its channels still pending or failed, as the workspace's notify setting
-// has it (off: every such channel off; brief: ntfy gets the workspace's name), and each channel's
-// status after it: sent, failed, or off (the setting, or the channel not configured here). A channel
-// sent before is not sent again; one interrupted mid-send may be. Never rejects.
+// Resume pending and failed channels without resending channels marked sent. A crash
+// mid-send can duplicate a notice. Send failures return channel statuses.
 export async function sendArbitrationNotice(notice: WorkflowArbitrationNoticeV1, config: NotifyConfig, notifyModeOf: NotifyModeOf, send: typeof sendNotification = sendNotification): Promise<WorkflowArbitrationNoticeV1['channels']> {
   const channels = { ...notice.channels };
   const due = (['desktop', 'ntfy'] as const).filter((channel) => channels[channel] === 'pending' || channels[channel] === 'failed');
@@ -388,8 +331,6 @@ export async function sendArbitrationNotice(notice: WorkflowArbitrationNoticeV1,
   return channels;
 }
 
-// The notification's note of a last review (iterations/NNN/last-review.json): its count of
-// comments, or that it failed; undefined without a record.
 export function lastReviewNote(record: LastReviewRecord | undefined): string | undefined {
   if (record === undefined) {
     return undefined;
@@ -397,12 +338,9 @@ export function lastReviewNote(record: LastReviewRecord | undefined): string | u
   return 'error' in record ? 'last review failed' : `last review: ${record.comments.length} comment${record.comments.length === 1 ? '' : 's'}`;
 }
 
-// The automatic landing's actions whose notification is high: the user must act.
 const LANDING_ACT: readonly AutoLandAction[] = ['refused', 'held'];
 
-// The notification of an action of the automatic landing (src/execution/auto-land.ts): its title
-// (AUTO_LAND_TITLES) after the ticket, the detail (scrubbed, one line) and the workspace; high for a
-// refusal and a held update, low otherwise.
+// The caller supplies detail scrubbed and on one line.
 export function landingNotification(workspace: string, ticket: string, action: AutoLandAction, detail: string): Notification {
   const high = LANDING_ACT.includes(action);
   return {
@@ -411,9 +349,7 @@ export function landingNotification(workspace: string, ticket: string, action: A
   };
 }
 
-// The automatic landing's notifier, beside stateNotifier: each action as the workspace's notify
-// setting has it (off sends nothing; brief, ntfy gets the workspace and the action only); each failed
-// channel is logged, nothing is stored. The promise never rejects.
+// Send failures are logged and the promise resolves.
 export function landingNotifier(config: NotifyConfig, notifyModeOf: NotifyModeOf, send: typeof sendNotification = sendNotification): (workspace: string, ticket: string, action: AutoLandAction, detail: string) => Promise<void> {
   return async (workspace, ticket, action, detail) => {
     try {
@@ -432,21 +368,13 @@ export function landingNotifier(config: NotifyConfig, notifyModeOf: NotifyModeOf
   };
 }
 
-// The lines of a state change that sends no notification, told apart by identity: the step to
-// pushed of a job sf serve's pass of merged jobs found merged by hand (src/execution/archive.ts),
-// whose only trace is the merged_on_target event in its stream.
+// Pass this exact array to suppress an otherwise eligible notification.
 export const SILENT_LINES: string[] = Object.freeze([]) as unknown as string[];
 
-// The states whose notification carries the last review's note.
 const LAST_REVIEW_STATES: readonly JobState[] = ['handed_over', 'ready_for_human_review'];
 
-// The listener behind Execution's onStateChange: notifies for the user's states and records each
-// failed channel in the job's events.jsonl. Iterations (awaiting_review) are silent unless
-// SF_NOTIFY_ITERATIONS=on; a state change with SILENT_LINES sends nothing. A job reaching handed_over or ready_for_human_review has its iteration's
-// last review counted on the body's first line (lastReviewNote; a record that cannot be read counts
-// as none, as the notification is best-effort). The workspace's notify setting is asked for each
-// notification: off sends nothing, brief sends ntfy one line (briefJobBody). The promise settles
-// when every channel is done (a job's runner waits for it before it exits); it never rejects.
+// The runner can await this before exit. Failed channels are recorded in events.jsonl,
+// and failures in the listener are logged without rejecting.
 export function stateNotifier(
   config: NotifyConfig, jobs: Pick<JobStore, 'appendEvent' | 'readLastReview'>, notifyModeOf: NotifyModeOf, send: typeof sendNotification = sendNotification,
 ): (job: Job, from: JobState | null, lines?: string[]) => Promise<void> {
@@ -457,11 +385,10 @@ export function stateNotifier(
     }
     return (async () => {
       const mode = await notifyModeOf(job.workspace);
-      // Off sends nothing: the record is not read.
       const record = mode !== 'off' && LAST_REVIEW_STATES.includes(job.state)
         ? await jobs.readLastReview(job.workspace, job.ticket, job.iteration).catch(() => undefined) : undefined;
       const full = jobNotification(job, lines, lastReviewNote(record));
-      // A branch the automatic landing recovered is ready for its next landing: nothing to do.
+      // A recovered branch can land automatically, so give it low priority.
       const recovered = job.state === 'ready_for_human_review' && job.landing_recovery !== undefined ? { ...full, priority: 'low' as const } : full;
       const notification = withNotifyMode(recovered, mode, briefJobBody(job));
       if (notification === undefined) {

@@ -1,4 +1,4 @@
-// Atomic file replacement: a complete temp file (fsynced) renamed over the target.
+// Replace a file atomically with a synced temporary file in the same directory.
 import { randomUUID } from 'node:crypto';
 import { type FileHandle, open, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -7,8 +7,7 @@ export function writeFileAtomic(target: string, data: Buffer, mode = 0o600): Pro
   return writeFileAtomicWith(target, (handle) => handle.writeFile(data), mode);
 }
 
-// The same, with the content written by write into the temp file's handle (a stream, a child
-// process's stdout, ...); a write that throws leaves the target alone.
+// If the write callback fails, the target remains untouched.
 export async function writeFileAtomicWith(target: string, write: (handle: FileHandle) => Promise<void>, mode = 0o600): Promise<void> {
   const dir = dirname(target);
   const tempPath = join(dir, `.${basename(target)}.${randomUUID()}.tmp`);
@@ -24,7 +23,7 @@ export async function writeFileAtomicWith(target: string, write: (handle: FileHa
   } finally {
     await rm(tempPath, { force: true });
   }
-  // Persist the rename itself; a failure here leaves a complete file in place.
+  // Sync the directory to make the rename durable.
   try {
     const dirHandle = await open(dir, 'r');
     try {
@@ -32,6 +31,6 @@ export async function writeFileAtomicWith(target: string, write: (handle: FileHa
     } finally {
       await dirHandle.close();
     }
-  } catch { // fsync of a directory is not supported on every filesystem
+  } catch { // Some filesystems reject directory sync. The renamed file is complete.
   }
 }

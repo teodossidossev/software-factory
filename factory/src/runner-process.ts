@@ -1,4 +1,4 @@
-// How sf serve launches a detached job runner and signals it and its process group when it stops.
+// Launch and signal job runners. A runner has its own session so it can outlive sf serve.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { closeSync, openSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -8,11 +8,9 @@ const CLI = fileURLToPath(new URL('./cli.js', import.meta.url));
 
 export const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Starts `sf run <workspace> <ticket>` detached from sf serve (its own session, so neither a
-// Ctrl+C nor the end of sf serve reaches it), its output appended to log.
+// Append both output streams to the log.
 export type Launch = (workspace: string, ticket: string, log: string) => ChildProcess;
 
-// The runner gets env (sf serve's environment by default, with the settings files loaded).
 export function runnerLauncher(env: NodeJS.ProcessEnv = process.env): Launch {
   return (workspace, ticket, log) => launch(workspace, ticket, log, env);
 }
@@ -29,20 +27,20 @@ function launch(workspace: string, ticket: string, log: string, env: NodeJS.Proc
   }
 }
 
-// Whether a child this process started is still running (a failed spawn has no pid).
+// A failed spawn may never emit exit, so check for a PID before trusting the exit fields.
 export const childRunning = (child: ChildProcess | undefined): boolean => child?.pid !== undefined && child.exitCode === null && child.signalCode === null;
 
-// Sends the signal to each pid (a negative one: its process group); one already gone is skipped.
+// A negative PID signals the process group. Signal errors do not stop the remaining signals.
 export function signalAll(pids: number[], signal: NodeJS.Signals): void {
   for (const pid of pids) {
     try {
       process.kill(pid, signal);
-    } catch { // the process is already gone
+    } catch { // A missing process or signal error cannot block the other signals.
     }
   }
 }
 
-// Whether any process of the group led by pid is left.
+// EPERM means the group exists even if we cannot signal it.
 function groupAlive(pid: number): boolean {
   try {
     process.kill(-pid, 0);
@@ -52,7 +50,7 @@ function groupAlive(pid: number): boolean {
   }
 }
 
-// Ends what is left of the process groups (SIGTERM, SIGKILL after 2 s).
+// Return after sending SIGKILL if groups survive SIGTERM for two seconds.
 export async function endGroups(pids: number[]): Promise<void> {
   const groups = (): number[] => pids.filter(groupAlive).map((pid) => -pid);
   signalAll(groups(), 'SIGTERM');

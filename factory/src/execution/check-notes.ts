@@ -1,7 +1,4 @@
-// The open notes of the Task check, as a job gets them: the <task_check_notes> block of the findings
-// the check of exactly the job's Task text left open, made once at the launch (src/execution/start.ts)
-// and stored in the job's directory. The Implementer's first prompt carries the block, and both
-// reviewers read the stored copy in every round. It only helps: no error here stops or delays a job.
+// Freeze the Task check notes at launch so the run has a stable copy.
 import { constants } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -16,25 +13,20 @@ import { type CheckFinding, CheckStore, currentCheckSha256 } from '../task-check
 import { revisionFindings } from '../task-check-codex.js';
 import { recordVerdict } from '../task-check-output.js';
 
-// The most characters the note lines of a block take, joined with their line breaks.
+// Only note lines and their separators count toward this limit.
 export const MAX_CHECK_NOTES_CHARS = 12_000;
 
-// The first line of the block.
 export const CHECK_NOTES_INSTRUCTION = "The check of this Task file left these notes open, and the Task file was not changed for them before this job started. Follow a note when it is right for the files you see; a decision of the Task file wins over a note. In the Report's `## Done`, name by its number every note you did not follow, each with one reason.";
 
-// The job's copy of its block, in its directory.
 const CHECK_NOTES_COPY = 'check-notes.md';
 
-// A finding as the block's note n, on one line. Every "</task_check_notes" in it, in any case, is
-// written "<\/task_check_notes", so a note cannot close the block early.
+// Escape closing tags in findings so they cannot end the block early.
 function noteLine(finding: CheckFinding, n: number): string {
   const expected = finding.expected.trim() === '' ? '' : ` Expected: ${finding.expected}`;
   return oneLine(`[N-${n}, ${finding.severity}] ${finding.where}: ${finding.problem}${expected}`).replace(/<\/(task_check_notes)/giu, '<\\/$1');
 }
 
-// The <task_check_notes> block of the findings: the blockers, then the majors, then the nits, each
-// group in the order given, numbered on. The first note that does not fit in MAX_CHECK_NOTES_CHARS
-// ends the list, and a last line counts it and those after it by severity. '' without findings.
+// Stop at the first note that does not fit so a shorter note cannot displace an earlier one.
 export function checkNotesBlock(findings: readonly CheckFinding[]): string {
   if (findings.length === 0) {
     return '';
@@ -57,15 +49,13 @@ export function checkNotesBlock(findings: readonly CheckFinding[]): string {
   ].join('\n');
 }
 
-// The block of a job that starts on the Task text task, stored as the job's check-notes.md: the
-// findings of the check that counts for exactly this text (the record the run queue goes by),
-// redacted as a reviewer's output. '' with nothing stored without such a check, with a failed one
-// and with one that found nothing. Never throws: an error is one line on stderr and gives ''.
+// Match the check to the Task text, its attachments and its builds_on chain.
+// No usable findings or any lookup or write error yields an empty string and no new copy.
 export async function storeCheckNotes(jobs: JobStore, stateDir: string, workspace: Workspace, job: Job, task: string): Promise<string> {
   try {
     const checks = new CheckStore(stateDir);
     const sha256 = await currentCheckSha256(workspace, job.ticket, task);
-    // The store's read of a pipe would wait for a writer, and the launch with it.
+    // Reading a pipe through CheckStore would block the launch until a writer opens it.
     const file = await stat(checks.path(workspace.name, job.ticket, sha256)).catch(() => undefined);
     if (file !== undefined && !file.isFile()) {
       throw new Error("the check's record is not a regular file.");
@@ -86,13 +76,12 @@ export async function storeCheckNotes(jobs: JobStore, stateDir: string, workspac
   }
 }
 
-// The job's block as stored at its launch; '' in a job directory without check-notes.md, or when it
-// is not a regular file or cannot be read. Opened without waiting: a pipe's open would wait for a writer.
+// Open without blocking so a pipe at this path cannot hold up the reader.
 export async function readCheckNotes(jobDir: string): Promise<string> {
   const handle = await open(join(jobDir, CHECK_NOTES_COPY), constants.O_RDONLY | constants.O_NONBLOCK).catch(() => undefined);
   try {
     return (await handle?.stat())?.isFile() === true ? await handle!.readFile('utf8') : '';
-  } catch { // a read that failed: no notes
+  } catch { // An unreadable copy gives no notes.
     return '';
   } finally {
     await handle?.close();

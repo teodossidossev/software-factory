@@ -1,22 +1,7 @@
-// The settings of one launch of a workspace's test or e2e command: its step's in the workflow frozen
-// at the claim, read once as the launch starts. The
-// step is the one the guarded launch selected (src/execution/workflow-command-launch.ts), never looked
-// up again. Everywhere else the existing settings: a launch without a guard (a Move's test) and a run
-// that cannot be read.
-//
-// Timeout: the step's timeout_ms when it is a whole number the factory setting would accept; else the
-// factory setting the action's settings.timeout_ms names (SF_TEST_TIMEOUT_MS, SF_E2E_TIMEOUT_MS).
-// Lane and merged tree, of a test run: the literals on and off of settings.lane, true and false of
-// settings.merged. Any other string is a binding's name: SF_TEST_LANE, the factory setting, and
-// test_merged, which the test step reads from the registry when it chooses the tree. The quality
-// floor's Retry comes before both: its preparation runs the tests on the job's worktree.
-// GitHub's machines, of a test run: settings.run_on, github or here (without it, here). No setting of
-// the factory stands behind it, so any other value is only logged and means here.
-// The e2e ports are never taken from here: they are the registry's e2e_ports, and the guard compares
-// them with what the step declares. A settings.ports that names anything else is only logged.
-//
-// The selection never throws and decides no admission. What it cannot use is logged with the job, the
-// step and the field, never with the value, and leaves the existing setting.
+// Read settings from the frozen step selected by the command guard.
+// Use the usual defaults without a guard or a readable step.
+// Log unusable fields by name because their values may be sensitive.
+// This lookup only chooses settings. The command guard decides whether the launch is allowed.
 import { DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, MAX_E2E_TIMEOUT_MS, MAX_TEST_TIMEOUT_MS } from '../config.js';
 import type { Job } from '../jobs.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -25,24 +10,18 @@ import { FLOOR_UNMET } from './workflow-command-adapters.js';
 import type { CommandHandler, GuardedCommand } from './workflow-command-launch.js';
 import { frozenRun, type StepModelPorts, stepOf } from './workflow-step-model.js';
 
-// A test run's settings; merged: undefined leaves it to the registry's test_merged; github: the run
-// goes to GitHub's machines first (src/execution/github-tests.ts).
 export interface TestLaunchSettings {
   timeoutMs: number;
   lane: boolean;
-  merged: boolean | undefined;
-  github: boolean;
+  merged: boolean | undefined; // Undefined uses the registry's test_merged.
+  github: boolean; // Try GitHub first and use its result if available.
 }
 
-// An e2e run's settings; boundedProbes: the limit is the step's own, so the port probes after a
-// failed run end by it too (E2eRun.boundedProbes); the factory setting's leaves them their full time.
 export interface E2eLaunchSettings {
   timeoutMs: number;
-  boundedProbes: boolean;
+  boundedProbes: boolean; // Count port probes against the step deadline.
 }
 
-// The frozen step a launch runs, its action's settings, the run's checkpoint, and the log of a field
-// that is not usable.
 interface FrozenCommand {
   step: Step;
   settings: Readonly<Record<string, string>>;
@@ -50,13 +29,12 @@ interface FrozenCommand {
   unusable: (field: string) => void;
 }
 
-// An error's code, or its kind without one: its message may quote the file it could not read.
+// Use the error code or kind to avoid exposing the error message.
 function errorKind(error: unknown): string {
   const code = (error as { code?: unknown } | undefined)?.code;
   return typeof code === 'string' ? code : error instanceof Error ? error.name : 'unknown error';
 }
 
-// The guard's step in the job's frozen run; undefined where the existing settings apply.
 async function frozenCommand(ports: StepModelPorts, job: Job, handler: CommandHandler, guard: GuardedCommand | undefined): Promise<FrozenCommand | undefined> {
   if (guard === undefined) {
     return undefined;
@@ -78,8 +56,6 @@ async function frozenCommand(ports: StepModelPorts, job: Job, handler: CommandHa
   };
 }
 
-// The step's own limit (the file's header), at most max as the configuration takes it; undefined
-// leaves the factory setting, whose name is the one binding its action may give.
 function ownTimeout(command: FrozenCommand | undefined, name: string, max: number): number | undefined {
   if (command === undefined) {
     return undefined;
@@ -97,8 +73,7 @@ function ownTimeout(command: FrozenCommand | undefined, name: string, max: numbe
   return undefined;
 }
 
-// A two-valued setting: its literal, or undefined for its binding (name; undefined when no setting of
-// the factory stands behind it), an absent or an unknown one.
+// Undefined leaves the default in effect. The recognized binding name needs no warning.
 function literalOf(command: FrozenCommand | undefined, field: string, name: string | undefined, yes: string, no: string): boolean | undefined {
   const value = command?.settings[field];
   if (value === yes || value === no) {
@@ -110,16 +85,13 @@ function literalOf(command: FrozenCommand | undefined, field: string, name: stri
   return undefined;
 }
 
-// Whether the cursor's MR preparation is the one a Retry at the quality floor's stop began. Read from
-// the checkpoint's continuation, as the Retry's own gate reads it (GateAnswer.onWorktree), so a
-// preparation replayed after its runner ended still knows it.
+// Read the saved quality-floor Retry so replay tests the job's worktree even after restart.
 function floorRetried(checkpoint: WorkflowCheckpointV1 | undefined): boolean {
   const attempt = checkpoint?.position.attempt ?? null;
   return attempt !== null && Object.values(checkpoint?.continuations ?? {})
     .some((each) => each.action === 'retry' && each.route === 'workflow' && each.destination_attempt === attempt && each.original_stop.code === FLOOR_UNMET);
 }
 
-// The settings of a test run's launch; guard: its guarded launch, undefined for a launch without one.
 export async function testLaunchSettings(ports: StepModelPorts, job: Job, guard: GuardedCommand | undefined): Promise<TestLaunchSettings> {
   const { config } = ports.settings;
   const command = await frozenCommand(ports, job, 'tests', guard);
@@ -134,10 +106,10 @@ export async function testLaunchSettings(ports: StepModelPorts, job: Job, guard:
   };
 }
 
-// The limit of an e2e run's launch, and of its comparison's run at the target; guard: as above.
 export async function e2eLaunchSettings(ports: StepModelPorts, job: Job, guard: GuardedCommand | undefined): Promise<E2eLaunchSettings> {
   const command = await frozenCommand(ports, job, 'e2e', guard);
   const own = ownTimeout(command, 'SF_E2E_TIMEOUT_MS', MAX_E2E_TIMEOUT_MS);
+  // This setting only names the binding. The registry supplies the e2e ports.
   const declared = command?.settings.ports;
   if (declared !== undefined && declared !== 'e2e_ports') {
     command!.unusable('settings.ports');

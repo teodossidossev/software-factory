@@ -1,15 +1,9 @@
-// sf wait <condition>... [--timeout <minutes>]: waits until a job, a Task check, the run queue or
-// sf serve reaches a state the coordinator waits for. The whole command is checked first (a bad
-// form, an unregistered workspace, or for checked a Task file that does not exist is a usage error,
-// exit 2); then every condition is looked at at once, and again at every poll (one every five
-// seconds by default, counted from the start of the one before) on the records as they are then:
-// the local records first, in argument order, then the pings of sf serve, so a slow ping never
-// delays a local look. A look that ends once the deadline has passed counts as open. The first poll
-// with a match prints every match in argument order and exits 0; the deadline prints every
-// condition open and exits 3. A line is <condition>\t<workspace/ticket or ->\t<state>\t<UTC time>.
-// The wait writes nothing: it reads job records, events logs, Task check records, queue.json and the
-// updating marker, and pings sf serve. A record that cannot be read or parsed leaves its condition
-// open and is named on stderr by its path in the state directory, once per record and error.
+// sf wait checks local records before pinging sf serve so a slow ping cannot delay them.
+// Checks that finish at or after the deadline leave their conditions open.
+// The first poll with a match prints every match from that poll.
+// A timeout prints every condition as open.
+// Output is <condition>\t<workspace/ticket or ->\t<state>\t<UTC time>, in argument order.
+// Read errors go to stderr once per record and error. The wait writes nothing.
 import { constants } from 'node:fs';
 import { lstat, open, readdir, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
@@ -32,23 +26,20 @@ import { readTask, TASK_DIR, TICKET_PATTERN } from './task-file.js';
 import { updateMarked } from './update.js';
 
 export const POLL_MS = 5_000;
-// The longest a ping of sf serve may take before the look counts it as unanswered.
 export const PING_MS = 1_000;
 export const WAIT_TIMEOUT_EXIT = 3;
 
-// The verbs that name one ticket (stopped also takes any), and those that take no operand.
 const TICKET_VERBS = ['stopped', 'ready', 'landed', 'checked', 'idle'] as const;
 const BARE_VERBS = ['held', 'updated'] as const;
 type TicketVerb = (typeof TICKET_VERBS)[number];
 type BareVerb = (typeof BARE_VERBS)[number];
 
-// One condition as given: its text (the verb and operand joined by one space) and what it names.
 export type Condition =
   | { text: string; verb: TicketVerb; workspace: string; ticket: string }
   | { text: string; verb: 'stopped'; any: true }
   | { text: string; verb: BareVerb };
 
-// The clock of the wait: the time now in milliseconds and a sleep; tests pass a fake one.
+// The clock returns milliseconds since the Unix epoch.
 export interface WaitClock {
   now(): number;
   sleep(ms: number): Promise<void>;
@@ -64,12 +55,12 @@ export interface WaitOptions {
   configDir?: string;
   pollMs?: number;
   clock?: WaitClock;
-  // stdout's text (whole lines) and one stderr line.
+  // out receives whole lines. err receives one line without its newline.
   out?: (text: string) => void;
   err?: (line: string) => void;
 }
 
-// What one look found of a condition: a match with its ticket (or -), state and time, or open.
+// Undefined means the condition is open.
 type Look = { ticket: string; state: string; time: string } | undefined;
 
 const isTicketVerb = (verb: string): verb is TicketVerb => (TICKET_VERBS as readonly string[]).includes(verb);
@@ -79,14 +70,11 @@ const utc = (value: string | number): string => new Date(value).toISOString();
 const STOPPED = statesWith('stopped');
 const READY = statesWith('ready');
 const IDLE = statesWith('idle');
-// An archived job directory: <ticket>.<YYYYMMDDTHHMMSSZ> (JobStore.archive).
+// JobStore.archive uses <ticket>.<YYYYMMDDTHHMMSSZ>.
 const ARCHIVED_NAME = /\.\d{8}T\d{6}Z$/;
 const ARCHIVE_STAMP = /^\d{8}T\d{6}Z$/;
-// The registry's file in the settings folder (src/registry.ts).
 const REGISTRY_FILE = 'workspaces.json';
 
-// The conditions and the timeout in minutes (undefined: none) of the command line; UsageError for
-// any form the command does not take.
 export function parseWait(args: readonly string[]): { conditions: Condition[]; timeoutMin: number | undefined } {
   let parsed: { values: { timeout?: string }; positionals: string[]; tokens: Array<{ kind: string }> };
   try {
@@ -138,8 +126,7 @@ export function parseWait(args: readonly string[]): { conditions: Condition[]; t
   return { conditions, timeoutMin };
 }
 
-// What a failed read says on stderr: a factory error's message, an operating system error's code
-// (its message would hold a local path), else the message.
+// Use OS error codes because their messages can expose absolute paths.
 function errorText(error: unknown): string {
   if (error instanceof FactoryError) {
     return error.message;
@@ -150,14 +137,13 @@ function errorText(error: unknown): string {
 
 const invalid = (message: string): FactoryError => new FactoryError('record_invalid', message);
 
-// The checks before the first look that need the registry and the Task files: every named workspace
-// is registered, and every Task file checked names exists.
+// Before polling, reject unregistered workspaces and missing Task files for `checked`.
 async function checkNamed(conditions: readonly Condition[], config: string): Promise<void> {
   const named = conditions.filter((condition): condition is Extract<Condition, { workspace: string }> => 'workspace' in condition);
   if (named.length === 0) {
     return;
   }
-  // A registry loadRegistry would wait on is refused here (exit 1), before any look.
+  // Reject a FIFO before loadRegistry can block on it.
   await regularOrMissing(join(config, REGISTRY_FILE)).catch((error: unknown) => {
     throw error instanceof FactoryError ? new FactoryError('registry_invalid', `${REGISTRY_FILE} is not a regular file.`) : error;
   });
@@ -174,14 +160,13 @@ async function checkNamed(conditions: readonly Condition[], config: string): Pro
       if (error instanceof FactoryError && error.code === 'task_not_found') {
         throw new UsageError(`wait: ${TASK_DIR}/${condition.ticket}.md does not exist in workspace "${condition.workspace}".`);
       }
-      // Any other failure is the looks' to report: the Task file may become readable.
+      // Let the poll report other failures. The Task file may become readable.
     }
   }
 }
 
-// The records of an events log, each line a JSON object (blank lines skipped); none when the log
-// is missing. A log that is a link or no regular file, is over the Stats page's size limit, cannot
-// be read or has a line that is not a JSON object is an error.
+// Missing logs have no events. Each nonblank line must be a JSON object.
+// Use the Stats page's size limit. Open without following links or waiting on a FIFO.
 async function readEvents(path: string): Promise<Array<Record<string, unknown>>> {
   let handle;
   try {
@@ -224,8 +209,7 @@ async function readEvents(path: string): Promise<Array<Record<string, unknown>>>
 
 const notRegular = (): FactoryError => invalid('it is not a regular file.');
 
-// A record's text, undefined when it is missing: opened without blocking and read only when it is a
-// regular file, so a FIFO or a device in its place is an error, never a wait.
+// Returns undefined for a missing file. Open without blocking so a FIFO can be rejected.
 async function readRegular(path: string): Promise<string | undefined> {
   let handle;
   try {
@@ -246,8 +230,7 @@ async function readRegular(path: string): Promise<string | undefined> {
   }
 }
 
-// Before a store's own read of path (JobStore, QueueStore, the registry), which would wait on a
-// FIFO: the path is missing or a regular file. (A file swapped in between the two is the read's.)
+// Stores can block on a FIFO. This stat check cannot catch a swap before the open.
 async function regularOrMissing(path: string): Promise<void> {
   let regular: boolean;
   try {
@@ -263,14 +246,11 @@ async function regularOrMissing(path: string): Promise<void> {
   }
 }
 
-// A check record's JSON as the wait reads it: the check of this workspace and ticket, finished
-// (checked or failed) with a readable end time, its outputs (primary and Codex's) null or a verdict
-// with findings, and its builds_on entries well formed; anything else cannot be read.
 function checkRecord(text: string, workspace: string, ticket: string): CheckRecord {
   let data: unknown;
   try {
     data = JSON.parse(text);
-  } catch { // not JSON: a check record that cannot be read
+  } catch { // invalid JSON: refuse the check record
     throw invalid('the check record is not valid JSON.');
   }
   const fail = (what: string): never => {
@@ -285,8 +265,6 @@ function checkRecord(text: string, workspace: string, ticket: string): CheckReco
   if ((data.status !== 'checked' && data.status !== 'failed') || typeof data.ended_at !== 'string' || !Number.isFinite(Date.parse(data.ended_at))) {
     fail('is not a finished check with its end time');
   }
-  // A check's status and output together, as the writers store them: checked with a verdict and its
-  // findings, failed with a null output.
   const output = (value: unknown): boolean => isObject(value) && (value.verdict === 'ready' || value.verdict === 'not_ready') && Array.isArray(value.findings)
     && value.findings.every((item) => isObject(item) && (item.severity === 'blocker' || item.severity === 'major' || item.severity === 'nit')
       && typeof item.kind === 'string' && typeof item.where === 'string' && typeof item.problem === 'string');
@@ -305,7 +283,6 @@ function checkRecord(text: string, workspace: string, ticket: string): CheckReco
   return data as unknown as CheckRecord;
 }
 
-// The reads of one look, with the failure reporter.
 class Looker {
   readonly #state: string;
   readonly #config: string;
@@ -319,7 +296,6 @@ class Looker {
     this.#report = report;
   }
 
-  // A record's name on stderr: its path under the state directory.
   #name(path: string): string {
     return relative(this.#state, path);
   }
@@ -328,7 +304,7 @@ class Looker {
     return this.#name(join(this.#jobs.root, workspace, name, 'job.json'));
   }
 
-  // The current job, undefined when it has none, or 'unread' when its record failed (reported).
+  // Undefined means no job. Unreadable records are reported and return "unread".
   async #job(workspace: string, ticket: string): Promise<Job | undefined | 'unread'> {
     try {
       await regularOrMissing(join(this.#jobs.dir(workspace, ticket), 'job.json'));
@@ -339,7 +315,7 @@ class Looker {
     }
   }
 
-  // The directory names under dir, sorted; undefined when it cannot be listed (reported).
+  // A missing directory is empty. Other listing failures return undefined and are reported.
   async #dirs(dir: string): Promise<string[] | undefined> {
     try {
       return (await readdir(dir, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
@@ -352,9 +328,8 @@ class Looker {
     }
   }
 
-  // The current jobs in sf status's order (JobStore.list's rule: archived names and a job.json
-  // naming another ticket are skipped), each read as a named one is, so a record that cannot be
-  // read is 'unread' and reported under the same name; undefined when a directory cannot be listed.
+  // Keep sf status order, including unreadable jobs. Skip archives and records
+  // whose ticket does not match the directory name. A failed listing returns undefined.
   async #current(): Promise<Array<{ ref: string; job: Job | 'unread' }> | undefined> {
     const workspaces = await this.#dirs(this.#jobs.root);
     if (workspaces === undefined) {
@@ -381,7 +356,7 @@ class Looker {
         let named: unknown = name;
         try {
           named = (JSON.parse(text) as { ticket?: unknown }).ticket;
-        } catch { // not JSON (or null): read below, which reports it
+        } catch { // invalid JSON or null: let the job read report it
         }
         if (named !== name) {
           continue;
@@ -395,7 +370,7 @@ class Looker {
     return entries.sort((a, b) => a.ref.localeCompare(b.ref));
   }
 
-  // A named job in one of states: its state and last change; gone: the time a missing job matches at.
+  // A missing job matches as gone only when given a timestamp.
   async #inStates(workspace: string, ticket: string, states: readonly JobState[], gone: string | undefined): Promise<Look> {
     const job = await this.#job(workspace, ticket);
     if (job === 'unread') {
@@ -407,8 +382,7 @@ class Looker {
     return states.includes(job.state) ? { ticket: `${workspace}/${ticket}`, state: job.state, time: utc(job.updated_at) } : undefined;
   }
 
-  // The first current job in sf status's order when it is stopped; open when a record before it
-  // cannot be read (it may be the first).
+  // An unreadable job before the first match may itself be the first stopped job.
   async #anyStopped(): Promise<Look> {
     for (const { ref, job } of (await this.#current()) ?? []) {
       if (job === 'unread') {
@@ -421,9 +395,7 @@ class Looker {
     return undefined;
   }
 
-  // The newest archived run of the ticket whose job.json can be read (setup-dependencies'
-  // lastArchivedJob's rule); each newer one that cannot is reported. 'unread' when the
-  // workspace's directory cannot be listed.
+  // Report and skip unreadable archives. Return "unread" if the directory cannot be listed.
   async #archived(workspace: string, ticket: string): Promise<{ mr: { state: unknown; merged_at?: string | undefined } | null; eventsPath: string } | undefined | 'unread'> {
     const names = await this.#dirs(join(this.#jobs.root, workspace));
     if (names === undefined) {
@@ -454,8 +426,7 @@ class Looker {
     return undefined;
   }
 
-  // The dated landing marks of an events log in its order; undefined when it cannot be read or
-  // parsed (reported).
+  // Undefined means a read error was reported. An empty list has no dated landing marks.
   async #landings(path: string): Promise<Landing[] | undefined> {
     try {
       return (await readEvents(path)).map((record) => readLanding(record)).filter((landing): landing is Landing => landing !== undefined && landing !== 'undated');
@@ -465,8 +436,9 @@ class Looker {
     }
   }
 
-  // The current run, else the newest readable archived one: landed by its earliest dated landing
-  // mark (its merge time, else its time), else by its merged merge request (its merge time, else now).
+  // The current run takes precedence over archives. An unreadable log prevents the MR fallback.
+  // Use the earliest mark by event time, preferring its merge time for output.
+  // A merged MR without a timestamp uses the poll time.
   async #landed(workspace: string, ticket: string, at: string): Promise<Look> {
     const current = await this.#job(workspace, ticket);
     if (current === 'unread') {
@@ -491,9 +463,7 @@ class Looker {
     return undefined;
   }
 
-  // Whether the records CheckStore.holds reads of the ticket a check builds on can be read: the
-  // job of its first entry, and for a prepared entry of a pushed job its events log. holds() takes a
-  // failed read for an absent record; here it is reported and the check waits.
+  // CheckStore.holds treats failed reads as absent records. Report them here and keep checked open.
   async #holdsReadable(workspace: string, entry: BuildsOnRecord | undefined): Promise<boolean> {
     if (entry === undefined || entry.how === 'merged') {
       return true;
@@ -508,15 +478,14 @@ class Looker {
     return true;
   }
 
-  // The finished check of the current Task file (its images and builds_on chain folded in) while it
-  // counts: the combined verdict, its blocker and major counts, its end.
+  // Changes to referenced images or the builds_on chain can invalidate a saved check.
   async #checked(name: string, ticket: string): Promise<Look> {
     let sha256: string;
     try {
       await regularOrMissing(join(this.#config, REGISTRY_FILE));
       const workspace = await resolveWorkspace(name, this.#config);
       const task = await readTask(workspace, ticket);
-      // The digest opens each referenced image (it waits on a FIFO): such an image is refused here.
+      // Reject FIFOs and devices before the digest opens referenced images.
       for (const { name: image } of attachmentReferences(ticket, task)) {
         const info = await lstat(join(workspace.workCheckout, TASK_DIR, ticket, image)).catch(() => undefined);
         if (info !== undefined && (info.isFIFO() || info.isCharacterDevice() || info.isBlockDevice())) {
@@ -547,7 +516,7 @@ class Looker {
     }
   }
 
-  // The saved hold (saved, also when both apply), else the usage-limit hold of a parked job.
+  // A saved hold wins over a usage-limit hold.
   async #held(at: string): Promise<Look> {
     let held: boolean;
     try {
@@ -561,11 +530,11 @@ class Looker {
     if (held) {
       return { ticket: '-', state: 'saved', time: at };
     }
-    // A parked job that can be read holds the queue whatever the records that cannot.
+    // A readable parked job is enough even if another job record is unreadable.
     return ((await this.#current()) ?? []).some(({ job }) => job !== 'unread' && job.state === 'waiting_limit') ? { ticket: '-', state: 'usage_limit', time: at } : undefined;
   }
 
-  // No updating marker, before the ping and after its answer, and sf serve answers within limitMs.
+  // Check the marker again after the ping to catch an update that began during it.
   async updated(at: string, limitMs: number): Promise<Look> {
     if (updateMarked(this.#state) || limitMs <= 0) {
       return undefined;
@@ -573,12 +542,11 @@ class Looker {
     try {
       const response = await callSocket(this.#state, { command: socketName(COMMANDS.ping), args: [] }, { timeoutMs: limitMs });
       return response.ok && !updateMarked(this.#state) ? { ticket: '-', state: 'up', time: at } : undefined;
-    } catch { // not running, refused, unanswered or unreadable: open until a later look
+    } catch { // failed or timed-out ping: keep the condition open
       return undefined;
     }
   }
 
-  // A local condition (all but updated).
   look(condition: Condition, at: string): Promise<Look> {
     if ('any' in condition) {
       return this.#anyStopped();
@@ -605,7 +573,7 @@ class Looker {
 const line = (condition: Condition, look: { ticket: string; state: string; time: string }): string => `${condition.text}\t${look.ticket}\t${look.state}\t${look.time}\n`;
 const named = (condition: Condition): string => ('workspace' in condition ? `${condition.workspace}/${condition.ticket}` : '-');
 
-// sf wait: the exit code, 0 on a match and 3 on the timeout; UsageError for a bad command line.
+// Returns 0 on a match or 3 at timeout. UsageError exits 2 before polling.
 export async function waitCommand(args: readonly string[], options: WaitOptions = {}): Promise<number> {
   const { conditions, timeoutMin } = parseWait(args);
   const state = options.stateDir ?? stateDir();
@@ -643,7 +611,7 @@ export async function waitCommand(args: readonly string[], options: WaitOptions 
     }
     if (pings.length > 0 && !expired()) {
       const limitMs = deadline === undefined ? PING_MS : Math.min(PING_MS, deadline - clock.now());
-      // Each ping counts by when it ends: a late one never takes a timely one's answer with it.
+      // A late ping cannot discard another ping that finished in time.
       const answers = await Promise.all(pings.map(() => looker.updated(at, limitMs).then((look) => (expired() ? undefined : look))));
       pings.forEach((index, n) => (looks[index] = answers[n]));
     }

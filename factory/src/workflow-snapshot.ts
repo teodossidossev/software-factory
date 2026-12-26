@@ -1,59 +1,8 @@
-// The workflow a job runs, frozen at its claim (ADR 0006): workflow.snapshot.json in the job's
-// folder. The effective workflow (template, shared settings file, workspace overlay, the Task's
-// overrides) is checked at each layer, the classic reviewers' availability written into it, the e2e
-// steps pruned when the workspace has no e2e command, and the quality floor
-// (src/workflow-quality.ts) validated at each layer. Later edits of the Task, the shared file, the
-// overlay or the registry never touch the file; a Restart freezes the inputs of its time, and the
-// old file goes to the archive with the old job.
-//
-// The classic reviewers, by step ID: claude_review is on when the review is on (Config.review), its
-// step is enabled in the layer's merged workflow and claudeReviewDecision says so for the Task's
-// review key, from what that workflow turns off (reviewsOff) and from its reviews.claude_review;
-// codex_gate when the review is on, its step enabled and the gate on (Config.gate). Both flags are
-// written into a classic workflow as explicit enabled booleans, but for the gate with the review on:
-// once the floor is calculated its step holds the merged workflow's word alone, never Config.gate,
-// which every round reads, so a gate that is on again after the claim joins the next one. The floor's
-// facts follow the flags: review_enabled from Config.review, claude_review_eligible from Claude's flag,
-// gate_eligible false with the gate's step off or the gate off, true when the gate reviews alone and left
-// open in a joint round (where the gate's level and the round decide, ReviewsPart.startReview and
-// roundGateDecision); last_review_configured from the layer's skills list at last_review, else from
-// the registry (floorFacts); e2e_configured from the registry.
-//
-// With SF_REVIEW=off a classic workflow has no review on any route. That gap is allowed, and
-// recorded in floor_gaps, only when every other category holds with the review off and the same
-// inputs with the review on (the gate, the Task's review key and every patch kept) close it at
-// every layer; otherwise it is cited at the first layer the review on does not close.
-//
-// With the review on, two merged workflows are refused before the floor (checkReviewers): one that turns
-// off the review the Task asks for by name, and one whose review round has no reviewer, which a last
-// review does not replace. Then, whatever the review, a workflow whose steps stand in an order that no
-// job goes through (checkOrder, by src/workflow-order.ts), so that none stops there with its work done.
-//
-// The file: {"digest", "payload"} as UTF-8 JSON, two-space indents and one final LF. The payload's
-// keys are schema_version, template_id, workflow, required_check_ids, floor_gaps and
-// command_fingerprints, in that order; a workflow claim of an earlier factory may hold skill_pins
-// after them (src/workflow-skills.ts: by source ID its commit, content_sha256 and registered skills
-// map). A claim's skills are the lists of its steps, recorded in the job's skills event (src/skills.ts);
-// a list of the template at a step whose launch takes no skills is not among them (src/workflow.ts
-// leaves it out of every layer). A claim also resolves the limits of LIMIT_POLICIES (resolveLimits), writes their
-// numbers into workflow.limits and names them in resolved_limits: a launch trusts only the fields
-// named there, never another number of workflow.limits, which may be the template's alone. A snapshot
-// prepared without a claim resolves none. An opted-in claim (limits.calibrated_budget) adds budget_fuse
-// last (src/workflow-budget.ts's FrozenBudgetFuse); an opted-out one has none. A claim whose Task makes a
-// design claim adds design_principles (src/workflow-principles.ts's DesignPrinciples), checked on read for
-// its shape and consistency; any other has none. The recorded snapshot of a classic job has none of the
-// three, and is refused with one. The digest is the lowercase SHA-256 of the payload as
-// compact JSON with every object's keys sorted by code unit (arrays keep their order). The
-// workflow keeps setting names and credential mappings (destination name to {env} source), never
-// an environment value; a registry command is kept as its fingerprint only.
-//
-// Read back (readWorkflowSnapshot), the file is verified before anything trusts it: opened as a
-// regular file with one link, never through a symbolic link, its digest recomputed and its
-// payload checked field by field, the workflow by the loader's own checks, skill_pins (when there)
-// by its schema and against the workflow's selection (skillPinsProblem), resolved_limits against the
-// registered limits, the workflow's own and the job's frozen engine, budget_fuse by its schema and
-// against the budget switch and that engine (parseSnapshot). A process keeps what it verified and
-// checks the same bytes again only once they are no longer kept (readVerifiedSnapshot).
+// Freeze a job's effective workflow at claim time (ADR 0006, "Snapshot and restart").
+// Settings and Task edits leave the saved snapshot intact. Restart takes a new snapshot.
+// workflow.snapshot.json is UTF-8 JSON with two-space indentation and a final LF.
+// The digest covers the canonical payload. Registry commands are stored only as fingerprints,
+// and credential bindings keep environment names without their values.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
@@ -83,42 +32,28 @@ export type WorkflowSnapshotV1 = {
   schema_version: 1;
   template_id: string;
   workflow: Template;
-  // The tests, e2e and evidence steps that can run on a delivery route, and one group of the
-  // reviewers that can, any one of which meets the review; sorted by ID (a group by its first).
+  // Eligible reviewers share one any_of check. Sort by ID, using the first ID for the group.
   required_check_ids: RequiredCheck[];
-  // ['review'] for the gap SF_REVIEW=off allows; [] otherwise.
+  // ['review'] for an allowed gap. [] means no gap.
   floor_gaps: 'review'[];
-  // Each registry command a step names, by binding ID: the SHA-256 of its exact UTF-8 bytes, null
-  // when the registry has none.
+  // SHA-256 of exact UTF-8 bytes by binding ID. Null means the registry supplies no command.
   command_fingerprints: Record<string, string | null>;
-  // The skill pins of a workflow claim an earlier factory made (the file's header); no claim writes them.
   skill_pins?: SkillPins;
-  // The fields of workflow.limits the claim resolved, in LIMIT_NAMES' order; absent on a classic
-  // job's snapshot and one that resolved none.
+  // Trust only the listed workflow.limits fields as frozen values. Order follows LIMIT_NAMES.
   resolved_limits?: LimitName[];
-  // An opted-in claim's budget fuse (src/workflow-budget.ts); absent on a classic job's snapshot and
-  // an opted-out one.
   budget_fuse?: FrozenBudgetFuse;
-  // A claim's frozen design policy (src/workflow-principles.ts); absent without a design claim.
   design_principles?: DesignPrinciples;
 };
 
-// A job's claim: the installed skills' names the settings files' and the Task's skills lists are checked
-// against (src/skills.ts's skillMembers).
 export interface SnapshotClaim {
   members: SkillMembers;
 }
 
-// Where a resolved limit comes from: the workspace's overlay, the shared settings file, a setting the
-// environment sets, the template, or the factory's default.
 export type LimitSource = 'overlay' | 'shared' | 'environment' | 'template' | 'default';
 export type ResolvedLimit<F extends LimitName = LimitName> = { [N in F]: { field: N; value: LimitValue<N>; source: LimitSource } }[F];
 
-// Each limit of LIMIT_POLICIES resolved on its own, in their order: the overlay's value (overlaid:
-// the fields it sets, LoadedWorkflow.overlayLimits; limits: the merged workflow's), else the shared
-// settings file's (shared: the fields whose merged value it set), else the setting's when
-// Config.sources says the environment sets it (an explicit 0 too; a source not known counts as not
-// set), else the template's, else the factory's default.
+// Prefer workspace overrides, then shared overrides, then explicit environment settings, including
+// zero. Fall back to the template or factory default if none set the limit.
 export function resolveLimits(limits: Limits, overlaid: readonly string[], config: LimitConfig & Pick<Config, 'sources'>, shared: readonly string[] = []): ResolvedLimit[] {
   const resolve = <N extends LimitName>(field: N): ResolvedLimit<N> => {
     const declared = declaredLimit(field, limits);
@@ -133,22 +68,16 @@ export function resolveLimits(limits: Limits, overlaid: readonly string[], confi
   return LIMIT_NAMES.map((field) => resolve(field));
 }
 
-// The limits a claim freezes for a loaded workflow, each with its source (resolveLimits):
-// limits are the effective workflow's (at a claim, as it settled them), the fields the shared settings
-// file set are those setIn names it for (none without setIn). The Workflow page shows the next job's by
-// this same function.
+// Use the last setter of each limit to distinguish shared overrides from template defaults.
 export function claimLimits(loaded: Pick<LoadedWorkflow, 'shared' | 'setIn' | 'overlayLimits'>, limits: Limits, config: LimitConfig & Pick<Config, 'sources'>): ResolvedLimit[] {
   const shared = LIMIT_NAMES.filter((field) => loaded.shared !== undefined && loaded.setIn?.(['limits', field]) === loaded.shared);
   return resolveLimits(limits, loaded.overlayLimits ?? [], config, shared);
 }
 
-// Whether a payload's resolved_limits has the claim's shape: at least one registered limit, each once
-// in LIMIT_NAMES' order, each with its value in the workflow's limits.
 const resolvedLimitsValid = (value: unknown, limits: Limits): value is LimitName[] => Array.isArray(value) && value.length > 0
   && canonical(value) === canonical(LIMIT_NAMES.filter((name) => value.includes(name))) && (value as LimitName[]).every((name) => limits[name] !== undefined);
 
 const CLASSIC = 'classic';
-// The refusal of a route that misses a category; the workspace's own commands with their setting and what to change.
 const commandMissed = (check: string, step: string, setting: CommandSetting): string => `Every route to a delivery step must run the workspace's ${check}, and one does not: the step ${step} must run ${setting} of workspaces.json, not a command of a workflow file, and no condition may skip it.`;
 const FLOOR_TEXT: Record<Floor, string> = {
   tests: commandMissed('check', 'tests', 'test_command'), e2e: commandMissed('end-to-end check', 'e2e', 'e2e_command'),
@@ -158,7 +87,7 @@ const FLOOR_TEXT: Record<Floor, string> = {
 const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
-// Compact JSON with every object's keys sorted by code unit; undefined fields left out.
+// Compact JSON sorts object keys by code unit, omits undefined fields and preserves array order.
 export function canonical(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(canonical).join(',')}]`;
@@ -170,18 +99,15 @@ export function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-// The lowercase SHA-256 hex of a value's canonical JSON (UTF-8, no trailing newline).
+// Hash canonical UTF-8 JSON without a trailing newline.
 export function canonicalSha256(value: unknown): string {
   return sha256(canonical(value));
 }
 
-// The payload's digest: lowercase SHA-256 hex of its canonical JSON.
 export function workflowSnapshotDigest(payload: WorkflowSnapshotV1): string {
   return canonicalSha256(payload);
 }
 
-// The job's workflow files read back (the snapshot, src/workflow-checkpoint.ts's checkpoint): each
-// refusal a FactoryError coded <kind>_<problem> with its fixed message, never a supplied value.
 export type StateKind = 'snapshot' | 'checkpoint';
 const STATE_MESSAGES = {
   malformed: 'Workflow state is malformed.',
@@ -192,12 +118,11 @@ const STATE_MESSAGES = {
 } as const;
 export type StateProblem = keyof typeof STATE_MESSAGES;
 
+// Use fixed errors so state contents never leak through diagnostics.
 export const stateError = (kind: StateKind, problem: StateProblem): FactoryError => new FactoryError(`${kind}_${problem}`, STATE_MESSAGES[problem]);
 
-// A workflow file's bytes: its folder a directory that is not a symbolic link, the file opened
-// without following a link (nor blocking on a FIFO) and read only as an opened regular file with
-// one link. undefined when the folder or the file is absent; linked for a symbolic link (the
-// folder's or the file's) or a hard-linked file; unreadable for anything else that fails.
+// Undefined means the file or its parent is missing. Reject a symlink at either path or a file
+// with extra hard links as linked. The nonblocking open lets us reject FIFOs safely.
 export async function readStateBytes(path: string, kind: StateKind): Promise<Buffer | undefined> {
   const code = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
   let folder;
@@ -240,39 +165,27 @@ export async function readStateBytes(path: string, kind: StateKind): Promise<Buf
   }
 }
 
-// A workflow file's JSON: strict UTF-8, else malformed.
 export function parseStateJson(bytes: Buffer, kind: StateKind): unknown {
   try {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  } catch { // invalid UTF-8 or JSON: the fixed refusal, without the bytes
+  } catch { // Report invalid UTF-8 or JSON without exposing the bytes.
     throw stateError(kind, 'malformed');
   }
 }
 
 export const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-// A lowercase SHA-256 hex digest.
 export const SHA256 = /^[0-9a-f]{64}$/;
 const PAYLOAD_KEYS = ['schema_version', 'template_id', 'workflow', 'required_check_ids', 'floor_gaps', 'command_fingerprints'] as const;
 
-// A verified snapshot: its digest as written and its payload.
 export interface VerifiedSnapshot {
   digest: string;
   payload: WorkflowSnapshotV1;
 }
 
-// The snapshot's file checked: {digest, payload} and nothing else; a payload of schema version 1
-// (another version: unsupported) whose digest is the one written (else mismatch), the six fields
-// only, or those and skill_pins (by its schema, fitting the workflow's selection), the workflow valid on its own (validateEffectiveWorkflow) with the template's ID, each
-// required check a step of it (or a group of its steps), floor_gaps at most ['review'], and each
-// fingerprint lowercase SHA-256 or null; the fingerprints' bindings exactly those the writer
-// fingerprints (fingerprintedCommands), one missing or extra being a mismatch.
-// budget_fuse (src/workflow-budget.ts), after the raw digest is verified and the workflow's defaults
-// applied: on a workflow whose limits.calibrated_budget is on, by its schema; a fuse on one that is off,
-// or on a job claimed on the classic engine, is malformed, and so is a missing one where engine (the
-// job's frozen engine) is workflow and the budget on. Without engine, either is accepted.
-// resolved_limits (resolvedLimitsValid): another shape, or one on a job claimed on the classic engine,
-// is malformed; a missing one is accepted on every engine.
+// Check the digest on the saved payload before validation applies defaults.
+// A calibrated budget requires a fuse when the run records engine: workflow. With no engine
+// argument the fuse is optional. A present fuse requires the budget to be enabled.
 export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedSnapshot {
   const malformed = (): FactoryError => stateError('snapshot', 'malformed');
   const value = parseStateJson(bytes, 'snapshot');
@@ -299,8 +212,9 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
   }
   let workflow: Template;
   try {
-    workflow = validateEffectiveWorkflow(payload.workflow, !pinned); // pinless: under the skill rules it was written with
-  } catch { // the fixed refusal; the workflow's diagnostics stay out of the state's
+    // Accept pinless snapshots under the schema that allows skills on non-agent steps.
+    workflow = validateEffectiveWorkflow(payload.workflow, !pinned);
+  } catch { // Invalid workflow. Keep its diagnostics out of the state error.
     throw malformed();
   }
   const steps = new Set(stepsOf(workflow.flow).map((step) => step.id));
@@ -340,16 +254,12 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
   };
 }
 
-// The engine a job was claimed on (job.json's engine, src/execution/workflow-dispatch.ts's jobEngine);
-// undefined where the reader does not know it.
+// Undefined means the reader has no engine information to enforce.
 export type SnapshotEngine = 'classic' | 'workflow' | undefined;
 
-// The snapshots this process has verified, by the engine asked for (one valid for one engine can be
-// malformed for another) and the SHA-256 of the file's bytes; the oldest entry goes first.
 const VERIFIED_KEPT = 32;
 const verified = new Map<string, VerifiedSnapshot>();
 
-// A JSON value frozen with every object and array in it.
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === 'object') {
     Object.values(value).forEach(deepFreeze);
@@ -358,10 +268,8 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-// The job's snapshot verified (parseSnapshot, with the job's frozen engine when known); undefined
-// when there is none. A FactoryError coded snapshot_<problem> otherwise. The file is read each time;
-// bytes still kept for the engine are not verified again, and their readers share one frozen value.
-// A refusal is not kept.
+// Reread the file each time. Share a frozen value for verified bytes and the same engine argument,
+// since engine-specific checks may reject identical bytes. Undefined means the snapshot is absent.
 export async function readVerifiedSnapshot(jobDir: string, engine?: SnapshotEngine): Promise<VerifiedSnapshot | undefined> {
   const bytes = await readStateBytes(join(jobDir, SNAPSHOT_FILE), 'snapshot');
   if (bytes === undefined) {
@@ -380,36 +288,29 @@ export async function readVerifiedSnapshot(jobDir: string, engine?: SnapshotEngi
   return snapshot;
 }
 
-// The job's frozen workflow, verified; undefined when the job has no snapshot.
 export async function readWorkflowSnapshot(jobDir: string): Promise<WorkflowSnapshotV1 | undefined> {
   return (await readVerifiedSnapshot(jobDir))?.payload;
 }
 
-// Prepared snapshot bytes (workflowSnapshotBytes) with a claim's budget fuse added to the payload and
-// the digest computed again over it.
 export function fuseSnapshotBytes(bytes: Buffer, fuse: FrozenBudgetFuse): Buffer {
   const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
   const fused: WorkflowSnapshotV1 = { ...payload, budget_fuse: fuse };
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(fused), payload: fused }, null, 2)}\n`, 'utf8');
 }
 
-// Prepared snapshot bytes with a design claim's frozen policy added to the payload and the digest
-// computed again over it.
 export function designSnapshotBytes(bytes: Buffer, policy: DesignPrinciples): Buffer {
   const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
   const designed: WorkflowSnapshotV1 = { ...payload, design_principles: policy };
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(designed), payload: designed }, null, 2)}\n`, 'utf8');
 }
 
-// Every step of the flow, depth first.
 function stepsOf(group: Group): Step[] {
   return group.children.flatMap((child) => (isGroup(child) ? stepsOf(child) : [child]));
 }
 
 const stepById = (workflow: Template, id: string): Step | undefined => stepsOf(workflow.flow).find((step) => step.id === id);
 
-// The e2e steps (marked e2e or bound to the e2e command) removed from every group, with the
-// transitions that leave them; references to them that remain are the check's to refuse.
+// Leave references into pruned steps for validation to reject.
 function pruneE2e(workflow: Template): void {
   const commands = workflow.bindings.commands ?? {};
   const isE2e = (step: Step): boolean => {
@@ -437,15 +338,11 @@ function pruneE2e(workflow: Template): void {
   }
 }
 
-// Which of the two classic reviews a workflow turns off, by its steps' IDs.
 export function reviewsOff(workflow: Template): ReviewsOff {
   return { claude: stepById(workflow, 'claude_review')?.enabled === false, codex: stepById(workflow, 'codex_gate')?.enabled === false };
 }
 
-// The merged workflow's reviewers refused, with the review on: a review that the Task asks for by
-// name (review) and the workflow turns off, else a review round without a reviewer, its Claude review off
-// and its gate off by the workflow or by a setting. Each is cited, without coordinates, where the field
-// was set last: a file and the field, or the Task and its entry.
+// Cite the file or Task override that last set the rejected reviewer flag.
 function checkReviewers(loaded: BuiltWorkflow, task: TaskWorkflow, config: Config, review: TaskReview | undefined): void {
   const off = reviewsOff(loaded.workflow);
   const setAt = (id: 'claude_review' | 'codex_gate'): Pick<Diagnostic, 'file' | 'path'> => {
@@ -463,18 +360,15 @@ function checkReviewers(loaded: BuiltWorkflow, task: TaskWorkflow, config: Confi
   }
 }
 
-// The classic reviewers' availability in one layer's merged workflow.
 type Reviewers = { claude: boolean; codex: boolean };
 
-// The floor's facts for a layer, from its merged workflow, its reviewers' flags, the config and the
-// registry. The last review: as the job's will be (lastReviewSkills), by the layer's list at
-// last_review where it has one, else by the workspace's last_review_skill.
 function floorFacts(workflow: Template, { claude, codex }: Reviewers, config: Config, workspace: Workspace): Map<string, boolean> {
   const listed = stepLists(workflow).last_review;
   const facts = new Map<string, boolean>([
     ['review_enabled', config.review], ['claude_review_eligible', claude],
     ['last_review_configured', listed === undefined ? workspace.lastReviewSkill !== undefined : listed.length > 0], ['e2e_configured', workspace.e2eCommand !== undefined],
   ]);
+  // In a joint round, the iteration's gate decision can skip Codex.
   if (!codex || !claude) {
     facts.set('gate_eligible', codex);
   }
@@ -482,14 +376,8 @@ function floorFacts(workflow: Template, { claude, codex }: Reviewers, config: Co
 }
 
 type Layers = (hook: LayerHook) => CheckedLayer[];
-// Each layer as settled, its floor's facts and its floor's report, in layer order.
 export type Settled = { layers: CheckedLayer[]; facts: ReadonlyMap<string, boolean>[]; reports: FloorReport[] };
 
-// Every layer settled under config: the classic reviewers' flags (written into a classic
-// workflow), the e2e steps pruned without an e2e command, each layer checked again and its floor
-// validated. The Claude review is decided with what the layer turns off and its reviews.claude_review;
-// with the review on the gate ends up, once the floor is validated, with the layer's word alone (the
-// file's header).
 function settle(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined): Settled {
   const flags = new Map<Layer, Reviewers>();
   const gateOff = new Map<Layer, boolean>();
@@ -515,6 +403,8 @@ function settle(layers: Layers, workspace: Workspace, config: Config, review: Ta
   });
   const facts = settledLayers.map(({ workflow, layer }) => floorFacts(workflow, flags.get(layer)!, config, workspace));
   const reports = settledLayers.map(({ workflow }, index) => validateQualityFloor(workflow, facts[index]!, workspace.e2eCommand !== undefined));
+  // With review on, restore each layer's gate flag after checking the floor with current config.
+  // Each round reads live gate settings, so turning the gate back on can affect the next round.
   for (const { workflow, layer } of config.review ? settledLayers : []) {
     const codex = workflow.id === CLASSIC ? stepById(workflow, 'codex_gate') : undefined;
     if (codex !== undefined) {
@@ -524,8 +414,6 @@ function settle(layers: Layers, workspace: Workspace, config: Config, review: Ta
   return { layers: settledLayers, facts, reports };
 }
 
-// The settled workflow's order (src/workflow-order.ts) refused: the last layer's problems, each cited
-// where a file sets the value at fault.
 function checkOrder({ layers, facts }: Settled): void {
   const last = layers.at(-1)!;
   const problems = orderProblems(layers.map(({ workflow }) => workflow), facts.at(-1)!);
@@ -534,8 +422,7 @@ function checkOrder({ layers, facts }: Settled): void {
   }
 }
 
-// The first layer at which the same inputs with the review on still miss a check (0 when the
-// review's flags make a layer invalid); -1 when they hold the whole floor at every layer.
+// With review on, -1 means every layer meets the floor. Invalid layers are reported as index 0.
 function missedWithReview(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined): number {
   try {
     return settle(layers, workspace, { ...config, review: true }, review).reports.findIndex((report) => report.gaps.length > 0);
@@ -547,7 +434,6 @@ function missedWithReview(layers: Layers, workspace: Workspace, config: Config, 
   }
 }
 
-// The checks a delivery route can run, as required_check_ids orders them.
 function requiredChecks(report: FloorReport): RequiredCheck[] {
   const reviewers = [...report.eligible.review].sort(byCodeUnit);
   const checks: RequiredCheck[] = [...report.eligible.tests, ...report.eligible.e2e, ...report.eligible.evidence, ...(reviewers.length > 0 ? [{ any_of: reviewers }] : [])];
@@ -557,8 +443,6 @@ function requiredChecks(report: FloorReport): RequiredCheck[] {
 
 type CommandSetting = 'test_command' | 'e2e_command';
 
-// The command bindings a snapshot fingerprints: each one a step of the workflow names that is a
-// registry command (a setting), with its setting, by binding ID in code-unit order.
 function fingerprintedCommands(workflow: Template): Array<[string, CommandSetting]> {
   const commands = workflow.bindings.commands ?? {};
   return [...new Set(stepsOf(workflow.flow).flatMap((step) => (step.command === undefined ? [] : [step.command])))].sort(byCodeUnit).flatMap((id) => {
@@ -567,7 +451,6 @@ function fingerprintedCommands(workflow: Template): Array<[string, CommandSettin
   });
 }
 
-// The registry commands the workflow's steps name, fingerprinted, by binding ID in code-unit order.
 function fingerprints(workflow: Template, workspace: Workspace): Record<string, string | null> {
   const found: Record<string, string | null> = {};
   for (const [id, setting] of fingerprintedCommands(workflow)) {
@@ -577,22 +460,13 @@ function fingerprints(workflow: Template, workspace: Workspace): Record<string, 
   return found;
 }
 
-// The Task file's label in a claim's diagnostics, by the ticket its text names.
 export function taskLabel(content: string): string {
   const ticket = parseFrontMatter(content)?.get('ticket');
   return ticket === undefined ? 'Task file' : `${TASK_DIR}/${ticket}.md`;
 }
 
-// The workspace's effective workflow from the Task's text (content) and its review key, checked: with
-// the review on the merged workflow's reviewers (checkReviewers), then every layer settled with its
-// quality floor validated, the order of the steps (checkOrder), and last each layer's missed floor
-// refused. Answers the loaded workflow, the settled
-// layers with their floor reports, and the floor gaps allowed. source: the settings folder
-// (configDir() by default), the text of the overlay and that of the shared settings file to check
-// instead of their files' (loadWorkflow's supplied), the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
-// passes none), the installed skills' names (loadWorkflow's members: a claim's, the editor's), and what
-// the Task asks, to take instead of its text's (a claim's, validateClaim). A WorkflowError carries the
-// diagnostics (the file, the field or the Task's entry, the reason), never a supplied value.
+// Reviewer and order errors take precedence over floor gaps.
+// Supplied overlay text and parsed Task settings take precedence over loading and parsing them.
 export async function validateWorkflowLayers(
   workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text?: string; shared?: string }; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow },
 ): Promise<{ loaded: BuiltWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
@@ -605,13 +479,12 @@ export async function validateWorkflowLayers(
   checkOrder(settled);
   const reviewGap = settled.reports.some((report) => report.gaps.some((gap) => gap.floor === 'review'));
   const othersHold = settled.reports.every((report) => report.gaps.every((gap) => gap.floor === 'review'));
-  // With SF_REVIEW=off every classic layer misses the review; the gap is allowed when the review on
-  // closes it, and otherwise cited at the first layer the review on does not close.
+  // For classic.yaml, allow a review-off gap only if other checks hold and turning review back on
+  // closes every gap.
   const missed = reviewGap && othersHold && !config.review && loaded.workflow.id === CLASSIC ? missedWithReview(loaded.layers, workspace, config, review) : 0;
   const allowed = reviewGap && missed < 0;
   const reviewFrom = allowed ? settled.layers.length : settled.reports.slice(missed).some((report) => report.gaps.some((gap) => gap.floor === 'review')) ? missed : 0;
-  // Each category missed and not allowed is cited at the first layer that misses it: the
-  // template's at the delivery step reached, the shared file's, an overlay's or the Task's as a whole.
+  // Use the review-on check to locate review gaps that the global switch alone cannot explain.
   const cited = new Set<Floor>();
   const diagnostics: Diagnostic[] = [];
   settled.reports.forEach((report, index) => {
@@ -630,13 +503,8 @@ export async function validateWorkflowLayers(
   return { loaded, settled, floorGaps: allowed ? ['review'] : [] };
 }
 
-// A claim's layers validated (validateWorkflowLayers, the files' and the Task's skills checked against the installed
-// ones), then the Task's overrides judged (checkTaskOverrides). The claim checks the Task's overrides
-// against the same validated layers that the snapshot freezes. A Task
-// refused with overrides of the last review is read once more without them, never to be frozen: a fault
-// found then is the refusal, since theirs comes after every other fault; else they are refused, though
-// they alone brought a fault (a skill not installed, the files' only review turned off). Where that read
-// refuses nothing, the first refusal stands.
+// Retry layer validation without last-review overrides so unrelated layer errors surface first.
+// Routing checks still use the original Task. If the retry succeeds, keep the first refusal.
 async function validateClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim: SnapshotClaim): ReturnType<typeof validateWorkflowLayers> {
   const task = taskWorkflow(content, taskLabel(content));
   const judged = async (overrides: TaskWorkflow['overrides']): ReturnType<typeof validateWorkflowLayers> => {
@@ -654,12 +522,7 @@ async function validateClaim(workspace: Workspace, config: Config, content: stri
   });
 }
 
-// The bytes of workflow.snapshot.json for a job of the workspace from the Task's text (content)
-// and its review key: the effective workflow checked at every layer, settled and validated
-// (validateWorkflowLayers). claim: also each layer's skills and the Task's overrides (validateClaim),
-// and the limits resolved and frozen (claimLimits, resolved_limits); without one they stay as merged. A
-// WorkflowError carries the diagnostics; an override the claim may not have is a FactoryError
-// (workflow_routing_variant).
+// A claim also freezes resolved limits and checks routing overrides and skill membership.
 export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir(), claim?: SnapshotClaim): Promise<Buffer> {
   const { loaded, settled, floorGaps } = claim === undefined
     ? await validateWorkflowLayers(workspace, config, content, review, { configRoot })
@@ -669,10 +532,7 @@ export async function prepareWorkflowSnapshot(workspace: Workspace, config: Conf
   return workflowSnapshotBytes(workflow, report, floorGaps, workspace, claim === undefined ? undefined : claimLimits(loaded, workflow.limits, config));
 }
 
-// The file's bytes from the settled workflow, its floor report and gaps, and a claim's
-// resolved limits, whose values replace the workflow's. The template's planning (the stages before the job) and landing (those
-// after it, with the workspace's messages) are left out before the payload is serialized and hashed: the
-// job never runs them, and a difference in them alone gives the same bytes and digest.
+// Exclude planning and landing so edits to either cannot change the run's snapshot digest.
 export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace, limits?: readonly ResolvedLimit[]): Buffer {
   const { planning: _planning, landing: _landing, ...merged } = settled;
   const workflow: Template = limits === undefined ? merged : { ...merged, limits: { ...merged.limits, ...Object.fromEntries(limits.map(({ field, value }) => [field, value])) } };
@@ -683,8 +543,7 @@ export function workflowSnapshotBytes(settled: Template, report: FloorReport, fl
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`, 'utf8');
 }
 
-// Publishes the prepared bytes in the job's folder, made (mode 0o700) when missing: written whole
-// to a temporary file (0o600) and renamed over workflow.snapshot.json.
+// Publish by atomic rename so readers see a complete snapshot.
 export async function writeWorkflowSnapshot(jobDir: string, bytes: Buffer): Promise<void> {
   await mkdir(jobDir, { recursive: true, mode: 0o700 });
   await writeFileAtomic(join(jobDir, SNAPSHOT_FILE), bytes, 0o600);

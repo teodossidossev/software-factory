@@ -135,7 +135,7 @@ async function frozen(jobs: JobStore, ticket: string): Promise<void> {
   await writeWorkflowSnapshot(jobs.dir('app', ticket), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
 }
 
-// The three records that make an old run (workflow-dispatch.ts's refuseOldRun), each from a record of a run on the workflow engine.
+// The three old-run record variants used by refuseOldRun.
 const OLD_RUNS: Array<[kind: string, old: (current: Job) => Job]> = [
   ['no engine', ({ engine: _engine, ...rest }) => rest],
   ['engine: classic', (current) => ({ ...current, engine: 'classic' })],
@@ -201,7 +201,7 @@ test('the dispatch refuses a command its workflow\'s side has no route for, what
       }
     }
   }
-  // The turn or the landing that ended while the command waited for the lock: the advice is for the state it left; a run it pinned is an old run.
+  // The advice reflects the state after the lock is acquired, including any old-run marker.
   const { classic, side, calls } = routed();
   const meanwhile = (left: Partial<Job>): WorkflowDispatch => {
     let current = job('R-1', { state: 'needs_human' });
@@ -231,7 +231,7 @@ test('the dispatch asks the workflow\'s side before the classic handler runs; an
   const flow = new WorkflowDispatch(classic, side, async () => job('R-1'));
   await flow.apply({ kind: 'turn', prompt: 'p', images: [] });
   await flow.apply({ kind: 'resume', message: '' });
-  // A command its workflow side has no route for is refused, never handed to the classic engine.
+  // A command without a route is refused before its handler runs.
   await assert.rejects(flow.apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a message here. Nothing was changed.' });
   await assert.rejects(flow.apply({ kind: 'quick_fix', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a quick fix here. Nothing was changed. Send a message instead: sf say app R-1 <message>. The agent reads it while it works.' });
   await flow.apply({ kind: 'move' });
@@ -730,8 +730,7 @@ test('a declared command: the owner rechecks the classic guards first; the curso
     await assert.rejects(side.command(proved.current, { kind: 'accept' }, 'accept'), { code: 'invalid_state', message: /^An Accept counts only over a proved failure/u });
     assert.deepEqual(await store.load(), before);
     assert.equal((await jobs.read('app', 'D-1'))!.workflow_decision, undefined);
-    // An undeclared command its guard lets through has no route on the workflow's side: nothing is pinned
-    // (the dispatch refuses it).
+    // The guard admits Review, but no declared edge handles it.
     assert.deepEqual(await side.command((await jobs.read('app', 'D-1'))!, { kind: 'review' }, 'review'), { kind: 'fallback' });
     assert.equal((await jobs.read('app', 'D-1'))!.workflow_superseded, undefined);
     assert.deepEqual(guarded, ['D-1:accept', 'D-1:review', 'D-1:accept', 'D-1:accept', 'D-1:review']);
@@ -832,7 +831,7 @@ test('a commit that does not succeed: the gate completes its attempt with that s
     await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
     const attempt = (await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', [])).position.attempt!;
     const answer = await new WorkflowSteps(ports).gate(preparing, 'commit', { status: 'needs_human' });
-    // The classic continuation runs (go), the run still the workflow's.
+    // The Go on continuation runs.
     assert.deepEqual([answer.go, answer.job.workflow_superseded], [true, undefined]);
     assert.equal((await jobs.read('app', 'K-9'))!.workflow_superseded, undefined);
     const ended = (await store.load())!;
@@ -1359,12 +1358,6 @@ async function heldReviewRetry(ticket: string, after: readonly string[], how: 's
   });
   const repo = await newRepo(env, `held-review-${ticket}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
-  // The workspace on the workflow engine, as its switch leaves it: the job's claim freezes it (job.engine).
-  const at = new Date().toISOString();
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
-    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history: [{ mode: 'workflow', revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }],
-  }));
   // The registered hook (it answers with nothing to add) and the workspace's overlay giving the reviewers their after hooks.
   const hook = Buffer.from('#!/bin/sh\n# sf-test-held-hook\necho \'{"schema_version":1}\'\n');
   await mkdir(join(env.config, 'hooks'), { recursive: true });
@@ -1762,7 +1755,7 @@ test('sf serve refuses an old run of each kind say, retry, accept, settle, resum
   }
 });
 
-test('Pause works on an old run at work, and its Resume is refused, the record, the log and the queue as they were; Abort, then Restart with --keep-files, works on one of each kind that needs you, and so does the Restart alone at a pending decision or a failed hook: a new run on the workflow engine with the files', { timeout: 120_000 }, async () => {
+test('Pause works on an old run at work, and its Resume is refused, the record, the log and the queue as they were; Abort, then Restart with --keep-files, works on one of each kind that needs you, and so does the Restart alone at a pending decision or a failed hook: a new run with the files', { timeout: 120_000 }, async () => {
   const env = await newEnv('old-run-paused');
   const repo = await newRepo(env, 'old-run-paused-repo', false);
   const RESTARTS = OLD_RUNS.flatMap(([kind, old]) => [[old, kind, 'escalated', true], [old, kind, 'decision_requested', false], [old, kind, 'hook_failed', false]] as const);
@@ -1805,7 +1798,7 @@ test('Pause works on an old run at work, and its Resume is refused, the record, 
   }
 });
 
-// A stopped run on the workflow engine whose journal holds a Retry applied and not carried out: its runner reconciles it first.
+// Pickup reconciles a Retry applied in the journal and never carried out.
 async function openEntry(ports: WorkflowPorts, jobs: JobStore, current: Job): Promise<void> {
   await jobs.write(current);
   await frozen(jobs, current.ticket);
@@ -1881,7 +1874,7 @@ test('a restart of sf serve starts no runner for an old run: one that needs you,
     assert.equal(ran.code, 0, ran.stdout + ran.stderr);
     await nothing();
     assert.equal(await exists(join(env.home, 'fake-claude.log')), false);
-    // The catch-up after an update starts none either; the same record on the workflow engine gets one, for its open entry.
+    // The update starts no call for an old run. The open entry on a workflow record gets one.
     const launched: string[] = [];
     const launch: Launch = (_workspace, ticket) => (launched.push(ticket), spawn(process.execPath, ['-e', '']));
     const control = job('W-1', { engine: 'workflow', iteration: 1, state: 'needs_human', error: { code: 'escalated', message: 'm' } });
@@ -1900,7 +1893,7 @@ test('a restart of sf serve starts no runner for an old run: one that needs you,
   }
 });
 
-// A run on the workflow engine stopped at the implementation's failed before hook, the hook's request (it offers Stop) staged and unanswered.
+// A failed before hook with an unanswered request offering Stop.
 async function atHookRequest(ports: WorkflowPorts, jobs: JobStore, ticket: string): Promise<Job> {
   const current = job(ticket, { engine: 'workflow', state: 'needs_human', iteration: 1, error: { code: 'hook_failed', message: 'A workflow hook failed.' } });
   await jobs.write(current);
@@ -1932,7 +1925,7 @@ async function atHookRequest(ports: WorkflowPorts, jobs: JobStore, ticket: strin
   return current;
 }
 
-test('Abort of an old run of each kind at a failed hook succeeds and leaves the hook\'s outstanding request as it is, neither resolved nor consumed; on the workflow engine the same Abort answers it with Stop', async () => {
+test('Abort leaves a failed hook’s request pending on old runs and answers it with Stop during workflow execution', async () => {
   const { root, jobs, ports } = await workflowPorts();
   const workCheckout = join(root, 'checkout');
   execFileSync('git', ['init', '--quiet', workCheckout]);
@@ -1960,7 +1953,7 @@ test('Abort of an old run of each kind at a failed hook succeeds and leaves the 
   assert.deepEqual([answered.resolutions.map((resolution) => resolution.action), answered.consumed !== null, answered.continued], [['stop'], true, true]);
 });
 
-test('the dismissal of a last review\'s comment is recorded for an old run of each kind at a failed hook\'s stop, which refuses it for a run on the workflow engine', async () => {
+test('A failed hook allows last-review dismissal on an old run but blocks it during workflow execution', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sf-execution-dismiss-'));
   roots.push(root);
   const jobs = new JobStore(root);
@@ -1990,7 +1983,7 @@ test('the start\'s recovery of an old run: one its runner still owns is left alo
     handover: { repairHandover: async (current: Job) => void repaired.push(current.ticket), cleanSavedRefs: async () => undefined, worktreePath: no('a worktree') },
   } as unknown as StartPeers);
   const handover = { branch: 'H-1-x', saved: 'a'.repeat(40), base: 'b'.repeat(40), previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: '2026-11-08T10:00:00.000Z', checked_at: null };
-  // Two records without an engine, and a classic one.
+  // Three old records for earlier parts.
   const records = [job('H-1', { engine: undefined, state: 'ready_for_human_review', handover: { ...handover, step: 'handing_over' } }), job('H-2', { engine: undefined, state: 'working', handover: { ...handover, step: 'asking' } }), job('H-3', { state: 'working', engine: 'classic' })];
   for (const record of records) {
     await jobs.write(record);
@@ -2004,7 +1997,7 @@ test('the start\'s recovery of an old run: one its runner still owns is left alo
   assert.deepEqual([repaired, changes], [['H-1', 'H-2'], [['working', 'needs_human', 'recover', 'serve_restarted']]]);
 });
 
-test('a part whose earlier ticket is merged: an old run of each kind is neither moved nor taken back from the checkout, and nothing more of it is read; the same part on the workflow engine is', async () => {
+test('After an earlier ticket merges, the pass reclaims an eligible part’s checkout and skips old runs without reading further', async () => {
   const { jobs, ports } = await workflowPorts();
   const merged = '2026-11-08T12:00:00.000Z';
   await jobs.write(job('P-1', { engine: 'workflow', state: 'pushed', prepared_commit: 'a'.repeat(40), mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', merged_at: merged } }));

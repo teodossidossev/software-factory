@@ -1,15 +1,10 @@
-// The Task check's findings of the factory on a Task's slice (Handbook: Slicing a solution): a
-// slice key that is not valid is a nit, and a change or switch slice whose expected files are more
-// than the norm's change_max_files (src/norms.ts) is a major, a nit when the Task says under
-// "## Why whole" why it is only safe whole. Added by settleCheck (src/task-check.ts).
+// Check a Task's slice against the handbook's Slicing a solution rules.
 import type { CheckFinding, CheckOutput } from './task-check.js';
 import { MAX_SLICES, parseFrontMatter, SLICE_KINDS, taskSlice } from './task-file.js';
 
 const WHY_WHOLE_HEADING = '## Why whole';
 const KEYS_EXPECTED = `part_of is a ticket name, slice is N/M with 1 <= N <= M <= ${MAX_SLICES}, kind is one of ${SLICE_KINDS.join(', ')}.`;
 
-// Whether the Task has the line "## Why whole" and a non-blank line under it, before the next
-// "## " heading or the end.
 export function saysWhyWhole(task: string): boolean {
   const lines = task.split(/\r?\n/);
   const start = lines.findIndex((line) => line.trimEnd() === WHY_WHOLE_HEADING);
@@ -27,8 +22,7 @@ export function saysWhyWhole(task: string): boolean {
   return false;
 }
 
-// The factory's findings on the Task's slice keys and its size against the norm (maxFiles: the
-// workspace's slice.change_max_files; without it, no size finding).
+// Omit maxFiles to skip the size check.
 export function sliceFindings(task: string, files: CheckOutput['files'], maxFiles?: number): CheckFinding[] {
   const slice = taskSlice(parseFrontMatter(task) ?? new Map<string, string>());
   const findings: CheckFinding[] = slice.problems.map((problem) => ({

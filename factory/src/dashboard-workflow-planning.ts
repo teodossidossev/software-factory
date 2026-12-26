@@ -1,10 +1,5 @@
-// The planning part of the Workflow page's answer (src/dashboard-workflow.ts projectWorkflowView,
-// which has its types): the template's planning stages with, for the workspace, the plan check's
-// policy, the plan revision's, the plan approval's mode and the plan source, each value with where it
-// comes from, and each agent's skills (stageSkillsOf); and the values the settings files declare, as the page's YAML shows them. A value a
-// settings file states names that file: the shared settings file (shared) when LoadedWorkflow.setIn
-// says it set the stage's field, else the workspace's own (overlay). Also the part after the job, whose
-// stages are described as the planning's are (landingOf).
+// Project planning and landing for the Workflow page. Declared policy fields go in YAML.
+// Effective policy values carry their source.
 import {
   modelOrNull, plainOrNull, type WorkflowCheckSettings, type WorkflowViewCheckPolicy, type WorkflowViewFile, type WorkflowViewLanding, type WorkflowViewPlanning, type WorkflowViewPlanningStage,
   type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy,
@@ -21,13 +16,9 @@ import {
 } from './workflow-schema.js';
 
 type Definition = Record<string, unknown>;
-// The settings file that set a field a stage states, by the field's path in the stage.
 type StatedIn = (...field: string[]) => WorkflowViewFile;
 
-// The plan check's policy of the task_check stage for the workspace: each field a settings file states
-// (from that file; a model through modelOrNull, an effort through plainOrNull), else inherited from its
-// setting when the environment sets it, or its default. budget: the budget of rule files that the
-// planning states, with its file; undefined when it states none.
+// An omitted rule-file budget inherits SF_RULES_MAX_BYTES.
 function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings, statedIn: StatedIn, budget: { bytes: number; from: WorkflowViewFile } | undefined): WorkflowViewCheckPolicy {
   const stated = (value: string, ...field: string[]): WorkflowViewPolicyValue => ({ value, from: statedIn(...field), setting: null });
   const inherited = (setting: string, value: string | null | undefined, set: boolean): WorkflowViewPolicyValue => ({ value: value ?? null, from: set ? 'setting' : 'default', setting });
@@ -59,9 +50,6 @@ function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings
   };
 }
 
-// The policy fields the task_check stage declares (the settings files merged them), as the Definition
-// pane shows them under planning.task_check: a model through modelOrNull, an effort through
-// plainOrNull; undefined when it declares none.
 export function declaredPolicy(planning: Planning | undefined): Definition | undefined {
   const stage = planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
   if (stage === undefined) {
@@ -76,9 +64,6 @@ export function declaredPolicy(planning: Planning | undefined): Definition | und
   return declared.length === 0 ? undefined : Object.fromEntries(declared);
 }
 
-// The plan check's policy fields a workspace overlay may set (planning.task_check), each provider's
-// model, effort and skills and Claude's turns apart, and the budget of rule files, which stands on the
-// planning itself.
 const TASK_CHECK_PATHS: readonly string[] = [
   ...TASK_CHECK_POLICY_FIELDS.flatMap((field) => (field === 'claude' ? ['claude.model', 'claude.effort', 'claude.max_turns', 'claude.skills'] : field === 'codex' ? ['codex.model', 'codex.effort', 'codex.skills'] : [field]))
     .map((field) => `planning.${TASK_CHECK_STAGE}.${field}`),
@@ -95,11 +80,8 @@ const OVERLAY_PATHS: Readonly<Record<string, readonly string[]>> = {
 type StageSkills = WorkflowViewPlanningStage['skills'];
 type SkillsRow = StageSkills[number];
 
-// The skills of a stage's agents: the list a settings file or the template gives each, and none
-// without one. The planner's are the planning copy's; ChatGPT has an entry of its own only where its
-// names or their order differ from those: it has the shared settings file's list, else the template's
-// (chatGpt), since it reads no workspace's file. chatGpt null: it has the stage's own. fileOf: the
-// settings file that set a field of the stage.
+// ChatGPT reads the shared or template list. Add its row only if the names or order differ.
+// In the shared view, null shows the same list for both planners, even for an unsaved draft.
 function stageSkillsOf(stage: EffectivePlanningStage, chatGpt: SkillList | undefined | null, fileOf: (...field: string[]) => WorkflowViewFile | null): StageSkills {
   const row = (agent: SkillsRow['agent'], list: readonly string[] | undefined, file: WorkflowViewFile | null): SkillsRow => (
     { agent, skills: [...(list ?? [])], ...(list === undefined ? { skills_from: null, skills_in: null } : { skills_from: 'step', skills_in: file }) });
@@ -116,16 +98,11 @@ function stageSkillsOf(stage: EffectivePlanningStage, chatGpt: SkillList | undef
   return chatGpt === null || JSON.stringify(copy.skills) === JSON.stringify(chatGpt?.names ?? []) ? [copy] : [copy, row('chatgpt', chatGpt?.names, chatGpt?.file == null ? null : 'shared')];
 }
 
-// The planner's skills the planner_session stage declares, a settings file's or the template's, as the
-// Definition pane shows them under planning.planner_session; undefined when it declares none.
 export function declaredPlanner(planning: Planning | undefined): Definition | undefined {
   const skills = planning?.stages.find((item) => item.id === PLANNER_SESSION_STAGE)?.skills;
   return skills === undefined ? undefined : { skills: [...skills] };
 }
 
-// The plan revision's patch the plan_revision stage declares (the settings files merged it), as the
-// Definition pane shows it under planning.plan_revision: a model through modelOrNull, an effort
-// through plainOrNull; undefined when it declares none.
 export function declaredRevision(planning: Planning | undefined): Definition | undefined {
   const stage = planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
   const fields: Array<[string, unknown]> = [['enabled', stage?.enabled], ['executor', stage?.executor], ['model', modelOrNull(stage?.model)], ['effort', plainOrNull(stage?.effort)], ['rounds', stage?.rounds],
@@ -134,11 +111,7 @@ export function declaredRevision(planning: Planning | undefined): Definition | u
   return declared.length === 0 ? undefined : Object.fromEntries(declared);
 }
 
-// The plan revision's policy of the plan_revision stage for the workspace (sourcedRevisionPolicy:
-// the settings files' patch over the entry's plan_revision, model and effort over sf serve's settings;
-// without them, the default), a model through modelOrNull and an effort through plainOrNull. Without an
-// entry (the shared settings file alone) what an entry decides is each workspace's own: null, from
-// workspaces.json.
+// In the shared view, a null revision policy value is left to each workspace.
 function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings, statedIn: StatedIn): WorkflowViewRevisionPolicy {
   const registered = entry?.plan_revision;
   const eachOwn = { value: null, source: 'workspaces.json' } as const;
@@ -153,8 +126,6 @@ function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry |
   };
 }
 
-// A stage of the template, before the job or after it, copied field by field. own: what only a stage of
-// the planning has, null or empty without it.
 type OwnFields = Pick<WorkflowViewPlanningStage, 'loop' | 'policy' | 'overlay_paths' | 'revision_policy' | 'approval_mode' | 'planning_source' | 'skills'>;
 const stageOf = (
   stage: PlanningStage, own: OwnFields = { loop: null, policy: null, overlay_paths: [], revision_policy: null, approval_mode: null, planning_source: null, skills: [] },
@@ -167,18 +138,7 @@ const stageOf = (
   ...own,
 });
 
-// The template's planning copied field by field (stageOf), each loop's cap resolved for the workspace:
-// plan_revision.rounds is the only cap known, the plan revision's rounds (a settings file's, else the
-// registry entry's), kept when the revision is off, its loop enabled as the revision is; any other
-// cap, or no value, gives null and a loop that is off. The task_check stage carries the plan check's
-// policy for the workspace (policyOf), the plan_revision stage the revision's (revisionPolicyOf), the
-// approval stage the plan approval's mode and the request stage the plan source (each a settings
-// file's, else the default), each with its overlay paths, and each stage its agents' skills (stageSkillsOf,
-// chatGpt: ChatGPT's list for the planner). fileOf: the settings file that set
-// the value at a path of the effective workflow. Without an entry (the shared settings file alone) the
-// revision's loop is off only where that file turns the revision off, and its rounds are null (each
-// workspace's own) where that file sets none. ChatGPT's list is then the planner's of the planning given,
-// so that of an unsaved draft too. The planning is described only: nothing here runs it.
+// Keep the revision round limit visible even when revision is off.
 export function planningOf(
   planning: Planning, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null, chatGpt?: SkillList,
 ): WorkflowViewPlanning {
@@ -188,12 +148,13 @@ export function planningOf(
   const budget = bytes === undefined ? undefined : { bytes, from: statingFile('rules_max_bytes') };
   const revisionAt = planning.stages.findIndex((stage) => stage.id === PLAN_REVISION_STAGE);
   const revision = revisionAt < 0 ? undefined : revisionPolicyOf(planning.stages[revisionAt]!, entry, settings, statedAt(revisionAt));
+  // In the shared view, a plan_revision.rounds loop with a revision stage stays on
+  // unless explicitly disabled. Each workspace decides its own round limit when it is null.
   const loopOf = (loop: NonNullable<EffectivePlanningStage['loop']>): NonNullable<WorkflowViewPlanningStage['loop']> => {
     const rounds = loop.cap === 'plan_revision.rounds' ? revision?.rounds.value ?? entry?.plan_revision?.rounds ?? null : null;
     const enabled = loop.cap !== 'plan_revision.rounds' || revision === undefined ? rounds !== null : entry === undefined ? revision.enabled.value !== false : revision.enabled.value === true && rounds !== null;
     return { to: loop.to, cap: loop.cap, rounds, enabled };
   };
-  // A stage's one policy value: the settings files', else the default.
   const choice = (index: number, field: 'mode' | 'planning_source', otherwise: string): WorkflowViewPolicyValue => {
     const value = planning.stages[index]![field];
     return { value: value ?? otherwise, from: value !== undefined ? statedAt(index)(field) : 'default', setting: null };
@@ -212,14 +173,9 @@ export function planningOf(
   };
 }
 
-// The values of a message's words in its sample.
 const SAMPLE = { ticket: 'APP-12', title: 'Greet the whole world', link: 'https://git.example/app/12' };
 
-// The part after the job: the template's stages, described only, and the messages of the workspace's own
-// file in its order, each with its text and a sample of it as the sender fills it (finishedText). to is
-// the name of the address's line in the environment file; what that line says is not read here. The
-// factory itself is an actor of the merge only where the workspace's entry has it merge (auto_land), and
-// without an entry (the shared settings file alone). undefined for a template without this part.
+// Send the address setting name only. The sample substitutes ticket, title and link.
 export function landingOf(landing: EffectiveWorkflow['landing'], entry: WorkspaceEntry | undefined, fileOf: (path: Path) => WorkflowViewFile | null): WorkflowViewLanding | undefined {
   if (landing === undefined) {
     return undefined;
@@ -228,7 +184,7 @@ export function landingOf(landing: EffectiveWorkflow['landing'], entry: Workspac
   return {
     note: landing.note,
     stages: landing.stages.map((stage) => stageOf(merges || stage.id !== MERGE_STAGE ? stage : { ...stage, executors: stage.executors.filter(({ kind }) => kind !== 'builtin') })),
-    // The loader has checked that to and text are texts (messageProblems).
+    // messageProblems requires strings for to and text before projection.
     messages: (landing.steps ?? []).map(({ id, to, text }, index) => ({
       id, to: to as string, text: text as string, sample: finishedText(text as string, SAMPLE), added_in: fileOf(['landing', 'steps', index]) ?? 'overlay',
     })),

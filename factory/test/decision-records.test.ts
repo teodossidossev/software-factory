@@ -1,4 +1,4 @@
-// Unit tests of the decision records beside the classic engine (src/decision-records.ts) and their
+// Unit tests of the transition decision records (src/decision-records.ts) and their
 // settings snapshots (src/decision-settings.ts): snapshot reuse, rollover and immutability, the
 // allowlist, a legacy job folder, recovery after an interruption before the classic write, after it,
 // during the append and after a complete append (each settled twice), the commit order, a live

@@ -1,25 +1,10 @@
-// The budget fuse of a workflow job (ADR 0006, "Budget fuse"): the thresholds a claim freezes in its
-// snapshot (FrozenBudgetFuse, payload.budget_fuse of src/workflow-snapshot.ts), the caps a dispatch
-// applies (EffectiveCaps), the warning a settlement commits (BudgetWarning, the checkpoint's
-// budget_warning) and the Stream's two notes.
-//
-// The fuse: the calibration window (ISO, both ends included), the calibration's coverage (null when
-// no calibration was read) and, by provider, the cohort's median, the warning (2×) and stop (3×)
-// thresholds, the reason they are missing and the measured runs behind them, as the workspace's
-// calibration (src/budget-calibration.ts) gave them for the claim's frozen points. Codex usage only
-// warns: its stop is null, except in a snapshot frozen before that, whose 3× stop still holds. An
-// unpointed claim freezes missing_points and a calibration that failed or gave no report
-// calibration_failed: zero samples, every amount null, coverage null.
-//
-// The effective cap of a provider: the lower of the absolute cap (limits.cost_usd, limits.codex_tokens)
-// and the frozen stop, the absolute one on a tie; either alone when the other is off; none without
-// both. The warning is the frozen warning alone.
+// Workflow budget thresholds freeze at claim (ADR 0006, "Budget fuse").
+// Codex calibration proposes warnings only. Honor any Codex stop frozen in the snapshot.
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { BudgetCalibration, BudgetProvider } from './budget-calibration.js';
 
-// The measured runs a cohort needs for a median (src/budget-calibration.ts's calibration and this
-// module's fuse validation share it; defined here, which imports no runtime module of the factory).
+// Calibration and fuse validation share this minimum without a runtime import cycle.
 export const BUDGET_MIN_SAMPLES = 5;
 import type { TaskPoints } from './jobs.js';
 import type { Limits } from './workflow-schema.js';
@@ -27,7 +12,6 @@ import type { Limits } from './workflow-schema.js';
 export const BUDGET_PROVIDERS = ['claude', 'codex'] as const satisfies readonly BudgetProvider[];
 export const FUSE_REASONS = ['insufficient_samples', 'unusable_median', 'missing_points', 'calibration_failed'] as const;
 export type FuseReason = (typeof FUSE_REASONS)[number];
-// The provider's usage key in a job's totals (src/workflow-evaluator.ts's UsageKey) and its unit.
 export const USAGE_OF = { claude: 'claude_usd', codex: 'codex_tokens' } as const satisfies Record<BudgetProvider, string>;
 export type BudgetUsageKey = (typeof USAGE_OF)[BudgetProvider];
 export const UNIT_OF = { claude: 'usd', codex: 'tokens' } as const satisfies Record<BudgetProvider, string>;
@@ -54,14 +38,13 @@ export interface EffectiveCap {
   source: CapSource;
 }
 
-// The caps and warnings a dispatch and a settlement apply, by usage key.
+// Null disables that cap or warning.
 export interface EffectiveCaps {
   caps: Record<BudgetUsageKey, EffectiveCap | null>;
   warnings: Record<BudgetUsageKey, number | null>;
 }
 
-// The warning a settlement committed: the first one that reached a frozen warning, its provider, the
-// measured total it reached (amount) and the warning, in the provider's unit. event_id: its event's.
+// Amount is the measured total at the first warning, in the provider's unit.
 export interface BudgetWarning {
   event_id: string;
   ts: string;
@@ -79,12 +62,6 @@ const entrySchema = z.strictObject({ median: amount, warning: amount, stop: amou
 const coverageSchema = z.strictObject({
   unpointed_runs: count, undated_landings: count, truncated: count, unreadable: count, events_skipped: count, scan_incomplete: z.boolean(),
 });
-// An entry as the calibration makes it (src/budget-calibration.ts): unavailable (missing_points,
-// calibration_failed) with no sample and no amount; sparse (insufficient_samples) under
-// BUDGET_MIN_SAMPLES measured runs, without a median or thresholds; unusable (unusable_median) with
-// enough runs and a median of zero, without thresholds; supported (no reason) with enough runs, a
-// positive median, its 2× warning and its 3× stop, or for Codex no stop (the 3× one is of a snapshot
-// frozen when Codex still stopped).
 const entryValid = (provider: BudgetProvider, entry: BudgetFuseEntry): boolean => {
   const none = entry.warning === null && entry.stop === null;
   switch (entry.reason) {
@@ -106,7 +83,7 @@ export const budgetFuseSchema = z.strictObject({
 }).refine((fuse) => {
   const entries = BUDGET_PROVIDERS.map((provider) => fuse.providers[provider]);
   const unavailable = entries.filter((entry) => entry.reason === 'missing_points' || entry.reason === 'calibration_failed');
-  // Unavailable for both providers alike, with no coverage; otherwise a coverage read.
+  // Null coverage means both providers lack points or both lack calibration.
   const alike = unavailable.length === 0 ? fuse.coverage !== null : unavailable.length === entries.length && fuse.coverage === null && entries.every((entry) => entry.reason === entries[0]!.reason);
   return alike && BUDGET_PROVIDERS.every((provider) => entryValid(provider, fuse.providers[provider])) && Date.parse(fuse.window_start) <= Date.parse(fuse.window_end);
 });
@@ -115,13 +92,12 @@ export const budgetWarningSchema = z.strictObject({
   warning: z.number().positive(),
 }).refine((warning) => warning.unit === UNIT_OF[warning.provider] && warning.amount >= warning.warning);
 
-// The report's calibration window, both ends included (src/budget-calibration.ts).
+// Both ends of the calibration window are inclusive.
 function windowOf(report: Pick<BudgetCalibration, 'window_start' | 'window_end'>): Pick<FrozenBudgetFuse, 'window_start' | 'window_end'> {
   return { window_start: report.window_start, window_end: report.window_end };
 }
 
-// The fuse of a pointed claim from the workspace's calibration: the report's values and reasons for
-// the claim's points; undefined when the report has no row of the points for a provider (no report).
+// Returns undefined if either provider has no calibration row for these points.
 export function freezeBudgetFuse(report: BudgetCalibration, points: TaskPoints): FrozenBudgetFuse | undefined {
   const entry = (provider: BudgetProvider): BudgetFuseEntry | undefined => {
     const row = report.rows.find((each) => each.points === points && each.provider === provider);
@@ -133,8 +109,6 @@ export function freezeBudgetFuse(report: BudgetCalibration, points: TaskPoints):
 
 const unavailableEntry = (reason: 'missing_points' | 'calibration_failed'): BudgetFuseEntry => ({ median: null, warning: null, stop: null, reason, measured: 0 });
 
-// The fuse of a claim without a usable calibration: unpointed (missing_points), or a calibration
-// that failed or gave no report (calibration_failed); the window ends at the claim's time.
 export function unavailableFuse(reason: 'missing_points' | 'calibration_failed', at: string, windowMs: number): FrozenBudgetFuse {
   const end = Date.parse(at);
   return {
@@ -143,10 +117,9 @@ export function unavailableFuse(reason: 'missing_points' | 'calibration_failed',
   };
 }
 
-// Whether the fuse's calibration failed: the claim's Stream note (budget_calibration_off).
 export const calibrationOff = (fuse: FrozenBudgetFuse | undefined): boolean => fuse !== undefined && BUDGET_PROVIDERS.every((provider) => fuse.providers[provider].reason === 'calibration_failed');
 
-// The caps and warnings of a workflow's limits with its frozen fuse (the file's header).
+// The absolute cap wins a tie with the calibrated stop (ADR 0006, "Budget fuse").
 export function effectiveCaps(limits: Pick<Limits, 'cost_usd' | 'codex_tokens'>, fuse: FrozenBudgetFuse | undefined): EffectiveCaps {
   const absolute: Record<BudgetUsageKey, number | null> = { claude_usd: limits.cost_usd, codex_tokens: limits.codex_tokens };
   const caps = {} as EffectiveCaps['caps'];
@@ -161,13 +134,13 @@ export function effectiveCaps(limits: Pick<Limits, 'cost_usd' | 'codex_tokens'>,
   return { caps, warnings };
 }
 
-// A note's event ID: the SHA-256 of the run (workspace, ticket, created_at) and the note's type.
+// The ID is stable across retries so Stream can deduplicate each note per run.
 export function budgetEventId(workspace: string, ticket: string, createdAt: string, type: 'budget_warning' | 'budget_calibration_off'): string {
   return createHash('sha256').update(JSON.stringify([workspace, ticket, createdAt, type]), 'utf8').digest('hex');
 }
 
-// The warning the totals reach: the first provider in order whose total reached its frozen warning
-// (an overshoot too); undefined when none does. The caller commits it once per run.
+// If both providers reached their warnings, Claude wins.
+// The caller commits the warning once per run.
 export function reachedWarning(
   warnings: EffectiveCaps['warnings'], totals: Readonly<Record<BudgetUsageKey, { total: number }>>, run: { workspace: string; ticket: string; created_at: string; iteration: number; ts: string },
 ): BudgetWarning | undefined {
@@ -183,8 +156,7 @@ export function reachedWarning(
   return undefined;
 }
 
-// A decimal number's text rounded half up to the digits, without grouping: from its shortest form
-// (what the number reads as), so 1.005 is 1.01; an exponent form falls back to Math.round.
+// Round the shortest decimal text so 1.005 becomes 1.01. Exponents use Math.round.
 function halfUp(value: number, digits: number): string {
   const text = String(Math.abs(value));
   if (/e/i.test(text)) {
@@ -198,21 +170,17 @@ function halfUp(value: number, digits: number): string {
   return `${value < 0 && /[1-9]/.test(result) ? '-' : ''}${result}`;
 }
 
-// An amount as the Stream shows it: USD to two decimals, tokens whole, halves up, ungrouped.
 export const budgetAmount = (value: number, unit: BudgetUnit): string => halfUp(value, unit === 'usd' ? 2 : 0);
 
 const PROVIDER_NAME: Record<BudgetProvider, string> = { claude: 'Claude', codex: 'Codex' };
 const UNIT_NAME: Record<BudgetUnit, string> = { usd: 'USD', tokens: 'tokens' };
 
-// The warning's note, as the Stream and the notification show it.
 export function budgetWarningText(warning: Pick<BudgetWarning, 'provider' | 'amount' | 'unit' | 'warning'>): string {
   return `Budget warning: ${PROVIDER_NAME[warning.provider]} reached 2× typical cost (${budgetAmount(warning.amount, warning.unit)} ${UNIT_NAME[warning.unit]} of ${budgetAmount(warning.warning, warning.unit)})`;
 }
 
 export const CALIBRATION_OFF_TEXT = 'Calibrated budget off';
 
-// A cost stop's message (src/execution/workflow-dispatch.ts's workflowStop): the usage it reached,
-// and for an enriched stop the measured total, the effective cap and its source.
 export function costStopMessage(reason: { usage: string; provider?: BudgetProvider; measured_total?: number; effective_cap?: number; source?: CapSource }): string {
   const { provider, measured_total: total, effective_cap: cap, source } = reason;
   if (provider === undefined || total === undefined || cap === undefined || source === undefined) {
@@ -222,8 +190,7 @@ export function costStopMessage(reason: { usage: string; provider?: BudgetProvid
   return `Workflow cost limit reached for ${reason.usage}: ${budgetAmount(total, unit)} ${UNIT_NAME[unit]} of the ${source} cap ${budgetAmount(cap, unit)}.`;
 }
 
-// The Stream's text of a budget_warning or budget_calibration_off line (src/job-stream.ts); undefined
-// for one whose fields do not hold.
+// Pass only budget warning or calibration-off events. Undefined means unusable display fields.
 export function budgetStreamText(record: Record<string, unknown>): string | undefined {
   if (typeof record.event_id !== 'string') {
     return undefined;

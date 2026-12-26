@@ -1,6 +1,5 @@
-// The Patch of an iteration: the work checkout against the base commit, tracked changes plus
-// untracked files, without touching the index. .software-factory/, ignored and credential-like
-// paths and sandbox placeholders (src/placeholders.ts) are left out; the result is valid UTF-8 and at most MAX_PATCH_BYTES.
+// Build the iteration Patch without writing to the index.
+// Exclude .software-factory/ and forbidden paths even when tracked.
 import { createHash } from 'node:crypto';
 import { runGit, runGitToHash } from './git.js';
 import type { ChangedFile, FileChange, IterationMeta } from './jobs.js';
@@ -18,12 +17,10 @@ export interface Patch {
   patch: Buffer;
   truncated: boolean;
   files: ChangedFile[];
-  // Paths of submodules whose recorded commit changed.
+  // Submodule paths detected by Git's mode 160000.
   submodules: string[];
 }
 
-// Whether a change can hold the path: every other one is left out of it, tracked or not. Exported so that
-// whoever must know before what a change will leave out (execution/onto-target.ts) asks the same rule.
 export function included(path: string): boolean {
   return path !== '' && !path.startsWith(`${TASK_DIR}/`) && !path.endsWith('/') && !isForbidden(path);
 }
@@ -43,7 +40,7 @@ async function git(cwd: string, args: string[], okCodes = [0]): Promise<Buffer> 
   return result.stdout;
 }
 
-// Concatenates diff parts into valid UTF-8 of at most maxBytes, cut after the last whole line.
+// Cut at a complete line so the result remains valid UTF-8.
 export function assemblePatch(parts: Buffer[], maxBytes = MAX_PATCH_BYTES): { patch: Buffer; truncated: boolean } {
   const whole = Buffer.from(Buffer.concat(parts).toString('utf8'), 'utf8');
   if (whole.length <= maxBytes) {
@@ -53,7 +50,7 @@ export function assemblePatch(parts: Buffer[], maxBytes = MAX_PATCH_BYTES): { pa
   return { patch: whole.subarray(0, cut + 1), truncated: true };
 }
 
-// Git's quoted path form: "a/caf\303\251 \"x\"" (C escapes, octal bytes).
+// Git quotes paths with C escapes and octal bytes, as in "a/caf\303\251 \"x\"".
 function unquote(path: string): string {
   if (!path.startsWith('"')) {
     return path;
@@ -81,11 +78,10 @@ function headerPath(header: string): string {
     const end = rest.indexOf('" ');
     return unquote(rest.slice(0, end + 1)).replace(/^a\//, '');
   }
-  // Without renames both sides name the same path: "a/<p> b/<p>".
+  // Both sides name the same path with renames disabled. Split by length to allow spaces.
   return rest.slice(2, 2 + (rest.length - 5) / 2);
 }
 
-// The changed-file table and the changed submodules, read from the Patch text.
 export function changedFiles(patch: string): { files: ChangedFile[]; submodules: string[] } {
   const files: ChangedFile[] = [];
   const submodules: string[] = [];
@@ -119,8 +115,6 @@ export function changedFiles(patch: string): { files: ChangedFile[]; submodules:
   return { files, submodules };
 }
 
-// The Patch text per file, by the path changedFiles reads (which files an iteration changed,
-// by comparing two iterations' Patches file by file).
 export function fileSections(patch: string): Map<string, string> {
   const sections = new Map<string, string>();
   for (const part of patch.split(/^(?=diff --git )/mu)) {
@@ -132,10 +126,7 @@ export function fileSections(patch: string): Map<string, string> {
   return sections;
 }
 
-// Appended to the Implementer's report by the factory. With the structured file list the
-// sensitive paths (declared or undeclared by may_touch), the paths outside the Task's scope and
-// the deleted paths come first, each under its own heading, so a reviewer never folds them into
-// the rest.
+// List sensitive, out-of-scope and deleted paths first so reviewers see them in long reports.
 export function changedFilesSection(files: ChangedFile[], truncated: boolean, changes: FileChange[] = []): string {
   const lines = ['## Changed files', ''];
   const sensitive = changes.filter((change) => change.sensitive !== 'no');
@@ -167,8 +158,6 @@ export function changedFilesSection(files: ChangedFile[], truncated: boolean, ch
   return lines.join('\n');
 }
 
-// The sensitive, the out-of-scope (only when the Task declares a scope) and the deleted paths of
-// an iteration as sf status prints them.
 export function fileSummaryLines(changes: FileChange[]): string[] {
   const list = (paths: string[]): string => (paths.length === 0 ? 'none' : paths.join(', '));
   const sensitive = changes.filter((change) => change.sensitive !== 'no').map((change) => `${change.path}${change.sensitive === 'undeclared' ? ' (undeclared)' : ''}`);
@@ -178,18 +167,14 @@ export function fileSummaryLines(changes: FileChange[]): string[] {
   return [`sensitive: ${list(sensitive)}`, ...(scoped ? [`out of scope: ${list(outside)}`] : []), `deleted: ${list(deleted)}`];
 }
 
-// The same summaries on one line, as the notifications carry them: a body holds three lines, so
-// with the branch and the MR title before it none of the marked paths is cut.
+// Keep the path summaries on one line because notifications can show only three body lines.
 export function notificationLine(changes: FileChange[]): string {
   return fileSummaryLines(changes).join('; ');
 }
 
 const STATUS_LETTERS: Record<string, FileChange['status']> = { A: 'added', M: 'modified', D: 'deleted', T: 'modified' };
 
-// The structured file list of an iteration: the status of every changed tracked file
-// (`git diff --name-status`) and every untracked file as added, the line counts from the Patch
-// table (0 for a file the Patch omits), and the marks of each path (marksOf): the sensitivity from
-// the rules and may_touch, and the scope from the Task's scope and may_touch.
+// A path omitted from the Patch gets zero line counts.
 export async function fileChanges(
   cwd: string, baseCommit: string, counted: ChangedFile[], marks: (path: string) => Marks,
 ): Promise<FileChange[]> {
@@ -215,9 +200,8 @@ export async function fileChanges(
 
 export { sensitivityOf };
 
-// The paths a Patch against baseCommit covers: changed tracked files and untracked files,
-// filtered as the Patch is, never cut by its size limit. An untracked sandbox placeholder is
-// skipped, in case the sandbox recreated it after the factory's cleanup.
+// List paths separately so files beyond the Patch's size limit still appear in the file list.
+// Skip untracked placeholders in case the sandbox recreated them after cleanup.
 export async function changedPaths(cwd: string, baseCommit: string): Promise<{ tracked: string[]; untracked: string[] }> {
   const tracked = nulList(await git(cwd, ['diff', '--name-only', '-z', '--no-renames', baseCommit])).filter(included);
   const untracked: string[] = [];
@@ -242,7 +226,7 @@ export async function buildPatch(cwd: string, baseCommit: string): Promise<Patch
     if (size > MAX_PATCH_BYTES) {
       break;
     }
-    // Exit code 1 means "differences found", which is always the case here.
+    // Git diff --no-index returns 1 for differences.
     const part = await git(cwd, ['diff', ...DIFF_FLAGS, '--no-index', '--', '/dev/null', path], [0, 1]);
     parts.push(part);
     size += part.length;
@@ -251,9 +235,7 @@ export async function buildPatch(cwd: string, baseCommit: string): Promise<Patch
   return { patch, truncated, ...changedFiles(patch.toString('utf8')) };
 }
 
-// The whole Patch against baseCommit as a sha256, never cut at MAX_PATCH_BYTES, with the paths it
-// covers, sorted (the turn limit's progress test): the paths and filters of buildPatch,
-// binary content included, streamed through the hash. buildPatch stays the bounded one for display.
+// Hash the full diff, including binaries, so the turn limit sees progress beyond the Patch cut.
 export async function patchDigest(cwd: string, baseCommit: string): Promise<{ paths: string[]; hash: string }> {
   const { tracked, untracked } = await changedPaths(cwd, baseCommit);
   const hash = createHash('sha256');
@@ -267,13 +249,13 @@ export async function patchDigest(cwd: string, baseCommit: string): Promise<{ pa
     await diff([baseCommit, '--', ...tracked.map((path) => `:(literal)${path}`)], [0]);
   }
   for (const path of untracked) {
-    // Exit code 1 means "differences found", which is always the case here.
+    // Git diff --no-index returns 1 for differences.
     await diff(['--no-index', '--', '/dev/null', path], [0, 1]);
   }
   return { paths: [...tracked, ...untracked].sort(), hash: hash.digest('hex') };
 }
 
-// One path of the change between two trees: its status and line counts (0 for a binary file).
+// Binary files have zero line counts.
 export interface TreeChange {
   path: string;
   status: FileChange['status'];
@@ -283,8 +265,7 @@ export interface TreeChange {
 
 const literal = (paths: readonly string[]): string[] => paths.map((path) => `:(literal)${path}`);
 
-// Git's whole output, never cut: refused when Git fails or its output does not fit. The message
-// names no path.
+// Reject incomplete Git output. Keep paths out of the error.
 async function wholeOutput(cwd: string, args: string[], input?: string): Promise<Buffer> {
   const result = await runGit(cwd, args, MAX_PATCH_BYTES, undefined, {}, input);
   if (result.code !== 0 || result.truncated) {
@@ -293,15 +274,14 @@ async function wholeOutput(cwd: string, args: string[], input?: string): Promise
   return result.stdout;
 }
 
-// The change from the tree from to the tree to in cwd's repository, limited to paths (literal
-// pathspecs, git diff --no-renames): each changed path's status and line counts. No paths: none.
+// An empty path list means no paths. Git would compare the whole tree.
 export async function treeChanges(cwd: string, from: string, to: string, paths: readonly string[]): Promise<TreeChange[]> {
   if (paths.length === 0) {
     return [];
   }
   const args = ['--no-renames', '--no-ext-diff', '--no-textconv', '-z', from, to, '--', ...literal(paths)];
   const statuses = nulList(await wholeOutput(cwd, ['diff', '--name-status', ...args]));
-  // --numstat -z: "<added>\t<deleted>\t<path>" for each path, "-\t-\t<path>" for a binary one.
+  // Git writes "added\tdeleted\tpath" with NUL separators and uses "-" for binary counts.
   const counts = new Map<string, [number, number]>();
   for (const record of nulList(await wholeOutput(cwd, ['diff', '--numstat', ...args]))) {
     const [added = '', removed = '', ...rest] = record.split('\t');
@@ -316,9 +296,7 @@ export async function treeChanges(cwd: string, from: string, to: string, paths: 
   return changes;
 }
 
-// The text of the change from the tree from to the tree to, limited to paths, as the Patch shows
-// a change (valid UTF-8, at most MAX_PATCH_BYTES), and whether it was cut at that limit: git()
-// reads one byte more than the limit, so a longer text is always seen as cut. No paths: empty.
+// Read one extra byte to detect a diff beyond the Patch limit.
 export async function treeDiff(cwd: string, from: string, to: string, paths: readonly string[]): Promise<{ patch: Buffer; truncated: boolean }> {
   if (paths.length === 0) {
     return { patch: Buffer.alloc(0), truncated: false };
@@ -326,9 +304,7 @@ export async function treeDiff(cwd: string, from: string, to: string, paths: rea
   return assemblePatch([await git(cwd, ['diff', ...DIFF_FLAGS, from, to, '--', ...literal(paths)])]);
 }
 
-// Which of paths are files (blobs) of tree in cwd's repository (git cat-file --batch-check of
-// <tree>:<path>): a directory, a submodule or a path that is not there is not. An empty path, or one
-// with a line break, never is. Throws when Git fails or answers with another number of lines.
+// Skip paths with line breaks because Git reads one query per line. Require one reply per query.
 export async function filesOfTree(cwd: string, tree: string, paths: readonly string[]): Promise<Set<string>> {
   const asked = [...new Set(paths)].filter((path) => path !== '' && !/[\r\n]/.test(path));
   if (asked.length === 0) {
@@ -345,13 +321,7 @@ export async function filesOfTree(cwd: string, tree: string, paths: readonly str
   return new Set(asked.filter((_path, index) => lines[index] === 'blob'));
 }
 
-// The delta of an iteration published after the clean round of iteration from (meta.json's delta,
-// src/review-delta.ts): the change from base's commit_tree (base: that iteration's meta.json,
-// undefined when it cannot be read) to tree, the new iteration's, limited to the paths of either
-// file list. Skipped, with why, when the baseline has no commit_tree or file list, a Patch was cut
-// at either end, the new iteration's base (to.base_commit) is not the baseline's base_commit (a
-// rebase moved it: a file resolved back to the job's side would look unchanged between the trees),
-// or Git cannot compare the trees (a tree object gone).
+// Skip deltas across a rebase. A conflict resolved to the job's side can look unchanged.
 export async function iterationDelta(cwd: string, from: number, base: IterationMeta | undefined, to: { tree: string; truncated: boolean; files: FileChange[]; base_commit: string }): Promise<IterationDelta> {
   const skipped = (why: string): IterationDelta => ({ from, skipped: why });
   if (base === undefined) {

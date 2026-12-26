@@ -37,11 +37,6 @@ type Kind = 'tests' | 'e2e';
 
 // ---- through sf serve -------------------------------------------------------------------------
 
-// The workspace switched to the workflow engine, as sf workflow engine writes it (src/workspace-engine.ts).
-const SWITCHED = {
-  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
-  history: [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }],
-};
 const CLEAN = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
 const MR_TURN = { write: { [`.software-factory/${T}.mr.md`]: mrText('feat(T-1): Change the README') }, text: 'prepared' };
 const turn = (text: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ write: { 'README.md': `${text}\n` }, text: `iteration ${text}`, ...extra });
@@ -62,12 +57,10 @@ async function saveOverlay(env: Env, text: string): Promise<void> {
   await writeFile(join(env.config, 'workflows', 'app.yaml'), text);
 }
 
-// Workspace app on the workflow engine with an origin, the overlay and the registry entry given, its
+// Workspace app with an origin, the given overlay and registry entry, and its
 // Task, the Implementer's turns and a clean review for each iteration.
 async function world(name: string, text: string, entry: Registry, turns: unknown[], extra: Record<string, string> = {}): Promise<World> {
   const env = await newEnv(name, { SF_REVIEW: 'on', ...extra });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(SWITCHED), { mode: 0o600 });
   const repo = await newRepo(env, `${name}-repo`, true);
   // What the E2E comparison needs of the repository: its lockfile, and its dependencies ignored.
   await writeFile(join(repo, '.gitignore'), '*.log\nnode_modules/\n');

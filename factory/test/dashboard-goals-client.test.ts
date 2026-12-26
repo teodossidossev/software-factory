@@ -57,7 +57,7 @@ function overviewWeek(day: string, extra: Record<string, unknown> = {}) {
 // The 12 weeks, the given ones replaced.
 const overview = (weeks: Record<string, Record<string, unknown>>, first: string | null = null) => ({ first_pointed_week: first, weeks: MONDAYS.map((day) => overviewWeek(day, weeks[day] ?? {})) });
 
-// A-2 first landed on the workflow engine.
+// A-2 has a recorded workflow landing.
 const A2 = ticket('A-2', {
   engine: 'workflow', points: null, landing: 'merged_on_target', merged_at: null, first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1,
   question_responses: { implementer: { answered: 0, duration: measure(null, 0, 0) }, coordinator: { answered: 0, duration: measure(null, 0, 0) } }, plan_approval_count: 0, plan_approval_times: [],

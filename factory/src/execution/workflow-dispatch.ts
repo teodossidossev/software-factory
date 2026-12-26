@@ -1,25 +1,6 @@
-// The routing of the runner's work on a job (ADR 0006): Execution's apply, resume, recover, idle and
-// stop come here, and go to the frozen workflow's side and to the classic handlers that carry its
-// steps out. For an old run (jobs.ts's oldRun) every request is refused in the same words
-// (refuseOldRun), and recover, reconcile, finalize and resume do nothing; idle and stop ask no job.
-//
-// Every other run (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's side): the
-// runner's pickup recovers the workflow after each lock it takes (recover), before it
-// takes a request; the first turn initializes the checkpoint at the frozen workflow's root and
-// begins its first step's attempt before the classic turn is sent with its prompt and images; a
-// user's command is evaluated (src/workflow-evaluator.ts's evaluateCommand): a stock command edge
-// (classic.yaml's) stages a continuation and the classic handler runs as its adapter, the decision
-// applied just before the handler's first change (continueOnFirstChange: a handler that refuses
-// before any change drops it); any other declared decision is staged, applied and published; every
-// miss, once its classic guards pass, is refused and nothing changes (noRoute). The factory's move of a
-// part onto its base is staged and carried out as a stock command is (WorkflowSide.move). A message to a job in
-// working is no command: it goes into the turn that runs (#tellWorking). An answer to a
-// decision request has its own rule (#carryOut). Send refuses while the recovery data is invalid. The
-// limit_reset request is the workflow's own reset of a parked job.
-//
-// The stop table (workflowStop) and the phase moves (phaseMove, stopAction) are what a workflow
-// decision publishes: a stop's job.error and the stop row whose actions (src/stops.ts) the user is
-// offered, or a hold that keeps the job's state without an error.
+// Route runner requests on the job's frozen workflow. Old runs cannot advance.
+// The runner recovers under its lock before taking requests.
+// See ADR 0006, Commands and answers.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
@@ -42,26 +23,25 @@ import { cancelAfterHooks } from './workflow-dispatch-hooks.js';
 import { costStopMessage } from '../workflow-budget.js';
 import { type BatchRequest, classicDecision, type Confirmed } from './workflow-confirmation.js';
 
-// Runs work (the classic handler) as a staged continuation's adapter: its decision applied just
-// before work's first change, the continuation carried out once work ends (Core's).
+// Apply the staged decision just before the handler's first change.
+// Discard the staged decision if the handler makes no change.
+// Once applied, the continuation stays open until its effects are proved.
 export type ContinueOnFirstChange = <T>(job: Job, key: string, work: () => Promise<T>) => Promise<T>;
-// What a user's command comes to on the workflow's side (WorkflowSide.command); fallback: it has no route there.
+// Fallback means the frozen workflow has no route for this command.
 export type CommandRoute = { kind: 'decided'; result: unknown } | { kind: 'continue'; key: string } | { kind: 'fallback' };
 
-// How a refusal names a command, by its kind.
 const COMMAND_NAMES: Readonly<Record<CommandKind | 'quick_fix', string>> = {
   say: 'a message', quick_fix: 'a quick fix', fix: 'a requested Fix', clean: 'the clean verdict', review: 'Retry review', accept: 'Accept', settle: 'Settle', simplify: 'Simplify', retry: 'Retry',
 };
 
 const BY_HAND = 'Make the change by hand in the job\'s files, or start a new ticket for it.';
 
-// What the user of a refused command can do instead, in the job's state; undefined: nothing to advise.
 function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): string | undefined {
-  const message = kind === 'say' || kind === 'quick_fix'; // a quick fix takes a message's route
+  const message = kind === 'say' || kind === 'quick_fix';
   switch (state) {
     case 'needs_human':
       return `${message ? 'Use Retry if the stop offers it' : 'Send a message that says what to do next'}, or start again with the files: sf restart ${workspace} ${ticket} --keep-files.`;
-    case 'working': // a message goes into the turn that runs (tellWorking): refused there only where nothing takes it
+    case 'working':
       return kind === 'say' ? undefined : `Send a message instead: sf say ${workspace} ${ticket} <message>. The agent reads it while it works.`;
     case 'awaiting_review':
       return 'Wait until the reviews end, then send a message.';
@@ -73,72 +53,56 @@ function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket
   }
 }
 
-// The refusal of a command that the run's frozen workflow has no route for.
 export function noRoute(job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): FactoryError {
   const advice = adviceFor(job, kind);
   return new FactoryError('invalid_state', `The workflow engine has no route for ${COMMAND_NAMES[kind]} here. Nothing was changed.${advice === undefined ? '' : ` ${advice}`}`);
 }
 
-// The refusal of a command on an old run: the saved record of a run on the classic engine or pinned to it. Nothing goes
-// on with it, and the ticket starts again with its files. Both steps are named, for a state sf restart refuses too.
+// Name Abort as well as Restart because Restart can refuse the saved state.
 export function classicRunGone(job: Pick<Job, 'workspace' | 'ticket'>): FactoryError {
   const { workspace, ticket } = job;
   return new FactoryError('invalid_state', `This run was made on the classic engine, which is gone. Start again with the files: sf abort ${workspace} ${ticket}, then sf restart ${workspace} ${ticket} --keep-files.`);
 }
 
-// Refuses an old run (classicRunGone), by job.json alone: a pin that stands only in the checkpoint does not count.
+// Use job.json to identify old runs. A pin in the checkpoint alone does not count.
 export function refuseOldRun(job: Job): void {
   if (oldRun(job)) {
     throw classicRunGone(job);
   }
 }
 
-// The continuation a classic handler runs as the adapter of (Core.continueOnFirstChange sets it for
-// the handler's whole run): the effects it writes (a waiver, a Skip, a Fix section and their events)
-// are recorded against its key and written once (src/execution/review-result-hooks.ts, TurnsPart.fix).
+// Use the continuation key to deduplicate the handler's writes and events on replay.
 export const continuationScope = new AsyncLocalStorage<string>();
 
-// A classic stop's code and message, as the classic step would have written it.
 export interface ClassicPair {
   code: string;
   message: string;
 }
 
-// What a stop the gate publishes carries of the classic step it replaces: its code and message, its
-// notification lines, its decision note; its state change's action (a check's stop is tests's).
 export interface ClassicStop {
   classic?: ClassicPair;
   lines?: string[];
   note?: DecisionNote;
-  // handover_due, for the commit's gate: readyStep's decision.
   handoverDue?: boolean;
-  // MR preparation's: the target commit Clean selected (StepOutcome.target), which its carried checks are proved for.
+  // Clean's selected target may not be saved yet. Verify carried checks against it.
   target?: string;
-  // Whether that preparation takes a part off the commit of the ticket it builds on (StepOutcome.offPart).
+  // True when the part moves off the commit of the ticket it builds on.
   offPart?: boolean;
-  // What the classic step writes before its own stop (a Fix round's ledger): run before a stop's
-  // state change, never when the classic continuation runs. It gives what that write counts for in the
-  // job (the round's judgeRound counts), which the stop is classified on and written with.
+  // Write the ledger before publishing a stop and include the returned counts with the job.
+  // The handler does its own writes when it can continue.
   beforeStop?: () => Promise<Pick<Job, 'stalled_fixes' | 'least_open'>>;
-  // The message of the step's own limit, for the stop at its Fix edge's cap: a failed check's (the test
-  // or e2e step's failedMessage, with tests_failed or e2e_failed), a review round's at the limit of
-  // rounds without progress (iterationLimitMessage).
+  // Use the step's message when its Fix edge reaches its cap.
   failedMessage?: string;
-  // The action handlers the classic continuation runs next (a Fix turn, the review round's reviewers,
-  // Clean, MR preparation's children, the commit, the hand-over): a step the evaluator selects that is
-  // not one of them stops the job (workflow_route_unsupported), so classic never runs a step the
-  // workflow did not choose. Absent: no check (a step completed in passing, the end of the flow).
+  // Only these handlers can run next at this boundary. A different choice stops the job.
+  // Omit expect to skip the check.
   expect?: readonly string[];
 }
 
-// What a workflow stop publishes: a stop with its error and its row's actions, or a hold of the job's
-// state (waiting_limit for a manual reset, awaiting_review at the review stop) with its own actions.
 export type WorkflowStop =
   | { kind: 'stop'; error: ClassicPair; row: StopCode; actions: readonly StopAction[] }
   | { kind: 'hold'; state: 'waiting_limit' | 'awaiting_review'; actions: readonly HoldAction[] };
 
-// The actions of the holds: a manual reset's Resume now and Abort; the review stop's classic Clean
-// (mark_clean, which has no stop row: the review is off).
+// review_stop has a Clean action without a stop row.
 export interface HoldAction {
   id: 'resume' | 'abort' | 'clean';
   label: string;
@@ -147,21 +111,15 @@ const RESUME_NOW: HoldAction = { id: 'resume', label: 'Resume now' };
 const ABORT: HoldAction = { id: 'abort', label: 'Abort…' };
 const CLEAN: HoldAction = { id: 'clean', label: 'Clean' };
 
-// The stop row of a code and its actions as they are offered (canonicalStop: an
-// unknown code is other, Send and Abort; an unavailable check without Accept, engineActions).
 function stopOf(error: ClassicPair, row: StopCode = canonicalStop(error.code, error.message, new Date())): WorkflowStop {
   return { kind: 'stop', error, row, actions: engineActions(row, STOPS[row].actions) };
 }
 
 const rounds = (count: number): string => (count === 1 ? 'round' : 'rounds');
-// The second line of a stop at the limit of Fix rounds (review_fix): what the user can do there.
 const REVIEW_LIMIT_GOES_ON = 'The findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.';
 
-// What a decision's stop publishes, by its reason (the Task's table): classic: the classic pair the
-// step that ended would have stopped with (TurnsPart's idle, the review round, the Simplify offer,
-// the check's and the delivery's settlement); failedMessage: the step's own message for the cap of its
-// Fix edge (ClassicStop). review_fix's cap without one: a number the workflow gives it, which counts
-// every Fix round, or a stop recovery publishes with nothing but the checkpoint.
+// Prefer the step's error for needs_human or unhandled results.
+// Use its limit message for capped review, test or E2E Fix edges.
 export function workflowStop(reason: StopReason, at: string, classic?: ClassicPair, failedMessage?: string): WorkflowStop {
   switch (reason.code) {
     case 'result_mismatch':
@@ -188,7 +146,7 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
       return stopOf({ code: 'workflow_edge_cap', message: limit }, 'other');
     }
     case 'iteration_cap': {
-      // The limit of the whole job counts every edge that goes back, so the text names no kind of round.
+      // The job-wide limit counts all automatic loop iterations, so name no kind of round.
       const limit = `This job reached its limit of ${reason.cap} ${rounds(reason.cap)}.`;
       return stopOf({ code: 'iteration_limit', message: reason.edgeId === 'review_fix' ? `${limit}\n${REVIEW_LIMIT_GOES_ON}` : limit }, 'iteration_limit');
     }
@@ -198,8 +156,7 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
       return stopOf({ code: 'workflow_cost_cap', message: costStopMessage(reason) }, 'other');
     case 'usage_incomplete':
       return stopOf({ code: 'workflow_usage_incomplete', message: `Workflow usage is incomplete for ${reason.usage}.` }, 'other');
-    // The E2E comparison's stops (src/workflow-e2e-baseline.ts): its e2e_failed rows keep Accept over
-    // the proved failure; an inconclusive comparison is the unavailable check's, Retry without Accept.
+    // Only a proved E2E failure offers Accept. An inconclusive comparison offers Retry.
     case 'e2e_baseline_reproduced':
       return stopOf({ code: 'e2e_failed', message: E2E_BASELINE_REPRODUCED }, 'e2e_failed');
     case 'e2e_baseline_no_fix':
@@ -209,14 +166,10 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
   }
 }
 
-// The messages of the E2E comparison's stops.
 export const E2E_BASELINE_REPRODUCED = 'All failed E2E specs also failed on the pinned target.';
 export const E2E_BASELINE_NO_FIX = 'The workflow offers no further E2E Fix.';
 export const E2E_BASELINE_INCONCLUSIVE = 'The comparison of the failed E2E specs with the pinned target proved nothing, so no E2E Fix is due; run sf retry to run the e2e specs again on the same target.';
 
-// The phase a step runs in, by its action's handler: the Implementer's turns are working, an own step
-// (skill), the review round, its stop, Clean and Simplify awaiting_review, and MR preparation's steps
-// preparing_mr; undefined for a group or a handler none of those (it stays in the phase it is in).
 export type Phase = 'working' | 'awaiting_review' | 'preparing_mr';
 const PHASES: Readonly<Record<string, Phase>> = {
   implement: 'working', fix: 'working', skill: 'awaiting_review',
@@ -225,7 +178,7 @@ const PHASES: Readonly<Record<string, Phase>> = {
   design_review: 'preparing_mr', last_review_triage: 'preparing_mr', commit: 'preparing_mr', handover: 'preparing_mr', visual: 'preparing_mr',
 };
 
-// The phase of a node: a step's by its action's handler; a group's by its first descendant step's.
+// A group takes its first descendant step's phase. Undefined leaves the phase unchanged.
 export function phaseOf(workflow: EffectiveWorkflow, nodeId: string): Phase | undefined {
   const node = place(workflow.flow).find((placed) => placed.node.id === nodeId)?.node;
   let step = node;
@@ -240,9 +193,6 @@ export function phaseOf(workflow: EffectiveWorkflow, nodeId: string): Phase | un
   return handler !== undefined && Object.hasOwn(PHASES, handler) ? PHASES[handler] : undefined;
 }
 
-// The state change a routing between phases publishes: the published iteration to awaiting_review
-// (publish), a review Fix to working (fix), MR preparation to preparing_mr (prepare_mr), a check's
-// Fix to working (tests). Same-phase routing, and a move none of those, publishes none.
 export function phaseMove(from: JobState, to: Phase | undefined): { to: JobState; action: JobAction } | undefined {
   if (to === undefined || to === from) {
     return undefined;
@@ -262,70 +212,50 @@ export function phaseMove(from: JobState, to: Phase | undefined): { to: JobState
   return undefined;
 }
 
-// The action a phase's stop publishes to needs_human with: publish from working, verdict from
-// awaiting_review, mr_turn_end from preparing_mr; undefined from any other state.
 export function stopAction(from: JobState): JobAction | undefined {
   return ({ working: 'publish', awaiting_review: 'verdict', preparing_mr: 'mr_turn_end' } as Partial<Record<JobState, JobAction>>)[from];
 }
 
-// The command a runner request is, when it is one a workflow may route.
 export function commandOf(request: RunnerRequest): CommandKind | undefined {
   return (COMMAND_KINDS as readonly string[]).includes(request.kind) ? request.kind as CommandKind : undefined;
 }
 
-// What the routing calls of the workflow's side (src/execution/workflow-dispatch-recovery.ts).
 export interface WorkflowSide {
-  // The pickup after each lock the runner takes: the recovery of a workflow job, else nothing.
   recover(): Promise<void>;
-  // Its first step alone: the stock command continuations a cut left, reconciled (before a request: request).
+  // Reconcile interrupted continuations before taking the request.
   reconcile?(request?: RunnerRequest): Promise<void>;
-  // The first turn of a workflow job: the checkpoint initialized, its first attempt begun.
+  // Initialize the checkpoint and begin the first attempt before launching the turn.
   firstTurn(job: Job): Promise<void>;
-  // A user's command: decided by the workflow (its reply), a staged continuation the classic handler
-  // carries out as its adapter, or no route. requestId: the request's queue ID.
+  // requestId is the request's queue ID.
   command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind, requestId?: string): Promise<CommandRoute>;
-  // The move of a finished part onto its base (workflow-command.ts's movePart): the key of the staged continuation that the
-  // classic handler carries out as its adapter. A refusal changes nothing.
+  // Return the staged continuation key. A refusal changes nothing.
   move(job: Job): Promise<string>;
-  // Send while the recovery data is invalid: refused (workflow_recovery_invalid).
+  // Refuse Send when the recovery data cannot be verified.
   checkSend(job: Job): Promise<void>;
-  // The validation on Resume of a paused or parked job; the workflow's own reset request.
   checkResume(job: Job): Promise<void>;
   limitReset(job: Job, request: Extract<RunnerRequest, { kind: 'limit_reset' }>): Promise<unknown>;
-  // An answer to a decision request (src/execution/workflow-decisions.ts's resolveDecision): the
-  // user's, or the arbiter's with the grant only the runner's arbitration holds.
+  // Only the runner's arbiter can supply a grant.
   resolveDecision(job: Job, request: DecisionAnswer, grant?: ArbiterGrant): Promise<Resolved>;
-  // The user's answer to a decision batch (src/execution/workflow-confirmation.ts's confirmBatch); absent: no batch is answered.
   confirmDecisionBatch?(job: Job, request: BatchRequest): Promise<Confirmed>;
-  // A classic-route continuation whose command ran: it and its request carried out (once).
   classicContinued(job: Job, requestId: string, key: string): Promise<void>;
-  // A classic-route continuation whose command was refused: the job, still at the saved stop,
-  // back at decision_requested (no state event).
+  // At the saved stop or its restored cause, restore decision_requested without a state event
+  // so the consumed answer can be retried.
   classicRefused(job: Job, requestId: string): Promise<void>;
-  // RunnerWork.finalize's: the journaled continuations whose effects all have their proof, finalized; absent: nothing.
+  // Finalize journaled continuations only after their effects are proved.
   finalize?(): Promise<void>;
-  // Whether a Say is Go on at a reviewer's after hook's guarded stop (agent-holds.ts's heldRoundGoOn),
-  // which reruns the review round on the workflow; absent: never.
   heldRoundGoOn?(job: Job, message: string): Promise<boolean>;
-  // Whether the job is held before its Design review started (workflow-design-proof.ts's atHeldReview); absent: never.
   heldReview?(job: Job): Promise<boolean>;
-  // Go on or a Retry at an agent's sign-in or sandbox hold (agent-holds.ts's atHeldStep), asked once heldReview said no: the held
-  // step runs again on the frozen workflow, the job's state then; undefined at any other stop, where the caller goes on by its
-  // own route; absent: never. A Retry at a failed step of MR preparation likewise (workflow-dispatch-pickup.ts's
-  // atPreparationStop): that step runs again; native: Clean runs again, by the classic handler as at a guarded stop.
+  // Undefined lets the caller take its usual route. The native result means rerun Clean.
+  // Check for a held Design review first.
   heldStep?(job: Job, command: HeldCommand): Promise<{ state: JobState } | 'native' | undefined>;
-  // A held Say's journal binding (RunnerWork.sayBinding); absent: none.
   sayBinding?(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined>;
 }
 
-// The classic part's work, and what it does with a message to a job in working
-// (working-messages.ts's tellWorking); undefined: the job is not in working. Absent: no such message is taken.
+// tellWorking returns undefined if the job left working before taking the message.
 export interface ClassicWork extends RunnerWork {
   tellWorking?(say: { id: string; message: string }): Promise<{ state: JobState; queued: boolean } | undefined>;
 }
 
-// The runner's work, from the classic part's (ControlPart's apply, resume and stop; Execution's idle)
-// and the workflow's side (the file's header).
 export class WorkflowDispatch implements RunnerWork {
   readonly #classic: ClassicWork;
   readonly #workflow: WorkflowSide;
@@ -333,10 +263,7 @@ export class WorkflowDispatch implements RunnerWork {
   readonly #continueOnFirstChange: ContinueOnFirstChange;
   readonly #arbiter: WorkflowArbiter | undefined;
 
-  // job: runner mode's job as job.json holds it now (undefined when it is gone); continueOnFirstChange:
-  // Core's, which applies a staged continuation's decision just before the first change work makes;
-  // arbiter: the runner's (src/execution/workflow-arbiter.ts), kicked once a decision request is staged
-  // in this process and after each recovery of a workflow job; none outside a runner.
+  // The arbiter is available only in the runner.
   constructor(classic: ClassicWork, workflow: WorkflowSide, job: () => Promise<Job | undefined>,
     continueOnFirstChange: ContinueOnFirstChange = (_job, _key, work) => work(), arbiter?: WorkflowArbiter) {
     this.#classic = classic;
@@ -349,18 +276,16 @@ export class WorkflowDispatch implements RunnerWork {
     }
   }
 
-  // Nothing runs, the arbiter's work included.
   get idle(): boolean {
     return this.#classic.idle && this.#arbiter?.busy !== true;
   }
 
-  // Nothing runs but advisory work (the classic part's: a screenshot judgement), the arbiter's included.
+  // The runner treats arbitration as work that keeps the job busy.
   get advisory(): boolean {
     return this.#classic.advisory === true && this.#arbiter?.busy !== true;
   }
 
-  // The arbiter kicked for the runner's job (its own checks find whether anything is to decide),
-  // outside the scopes of whatever kicked it: its continuation records no other command's key or Say.
+  // Clear both scopes so arbitration cannot inherit another command's key or message.
   #arbitrate(): void {
     continuationScope.exit(() => sayScope.exit(() => this.#kick()));
   }
@@ -375,30 +300,22 @@ export class WorkflowDispatch implements RunnerWork {
     });
   }
 
-  // A resolution carried out: its reply, or for a classic-route continuation (Accept, Skip, Simplify,
-  // Retry) its command, then carried out. Whoever answered, it takes the frozen workflow's own route
-  // (workflow-decision-continue.ts's answerRoute): the command's stock edge (WorkflowRecovery.command)
-  // carries it, its native handler the edge's adapter (continueOnFirstChange), or its declared decision
-  // is the outcome, so the workflow's gates and quality floor hold delivery. Refused (before any
-  // change; a command no edge takes among them), the job goes back to its decision stop and the refusal
-  // is the reply.
+  // Run a decision answer's command on the frozen workflow for either actor.
   async #carryOut(job: Job, answeredId: string, resolved: Resolved): Promise<unknown> {
     if (resolved.classic === undefined) {
       return resolved.result;
     }
-    // The request whose command runs: a leading sibling's (carrySiblings), else the answered one.
+    // A leading sibling's command can carry out the answer.
     const { key, kind, requestId = answeredId } = resolved.classic;
     const current = (await this.#job()) ?? job;
     let answered: unknown;
     carryingDecisions.add(key);
     try {
       const review = kind === 'retry' && (await this.#workflow.heldReview?.(current)) === true;
-      // A Retry at an agent's hold or at a failed step of MR preparation: that step again, on the workflow (heldStep).
       const held = kind === 'retry' && !review ? await this.#workflow.heldStep?.(current, { kind }) : undefined;
       if (held !== undefined && held !== 'native') {
         answered = held;
       } else if (guardedRetryAt(current, { kind }) || review || held === 'native') {
-        // A guarded stop's Retry (workflow-guarded-retry.ts), a held Design review's, or one that runs Clean again (heldStep's native): on the workflow, the user's or the arbiter's.
         answered = await this.#classic.apply({ kind });
       } else {
         const route = answerRoute((at, request, command) => this.#workflow.command(at, request, command),
@@ -415,13 +332,11 @@ export class WorkflowDispatch implements RunnerWork {
     return { ...resolved.result, ...(typeof answered === 'object' && answered !== null && 'state' in answered ? { state: (answered as { state: unknown }).state } : {}) };
   }
 
-  // The runner's job; undefined for an old run and for a job that is gone.
   async #workflowJob(): Promise<Job | undefined> {
     const job = await this.#job();
     return job === undefined || oldRun(job) ? undefined : job;
   }
 
-  // A request for a job that is gone: the classic part refuses it, but for the reset and the answers, which are a workflow job's.
   #gone(request: RunnerRequest): Promise<unknown> {
     if (request.kind === 'limit_reset') {
       throw new FactoryError('invalid_state', 'There is no job to reset the usage limit of.');
@@ -437,13 +352,11 @@ export class WorkflowDispatch implements RunnerWork {
     if (job === undefined) {
       return this.#gone(request);
     }
-    // An old run takes no request at all, whatever holds it.
     refuseOldRun(job);
-    // A pinned skill missing or corrupt (agent-holds.ts's skillHeld): no command goes on; Restart and Abort are no runner requests.
+    // A missing or corrupt pinned skill requires Restart or Abort.
     if (skillHeld(job)) {
       throw skillHeldRefusal();
     }
-    // Nor at the hold of a delivery without its design proof.
     refuseDesignHold(job);
     if (request.kind === 'limit_reset') {
       return this.#workflow.limitReset(job, request);
@@ -452,11 +365,9 @@ export class WorkflowDispatch implements RunnerWork {
       if (request.kind === 'confirm_decision_batch' && this.#workflow.confirmDecisionBatch === undefined) {
         throw classicDecision(request);
       }
-      // The user's answer recorded, consumed and carried out by the workflow's side (#carryOut): a
-      // queued request never carries the arbiter's grant. A batch's Yes carries its last member out so.
-      // The arbiter's notices finished after it, whatever its outcome (a held arbiter answer it carried
-      // out, an Accept's risks written before a failure); a failing pass is logged, retried by the next
-      // kick or recovery, and never replaces the answer's own result or error.
+      // Queued answers carry no arbiter grant.
+      // After a single answer, try to finish notices even if it failed. Log notice failures
+      // without replacing the answer's result. The next arbiter pass can retry them.
       if (request.kind === 'resolve_decision') {
         try {
           return await this.#carryOut(job, request.request, await this.#workflow.resolveDecision(job, request));
@@ -468,13 +379,10 @@ export class WorkflowDispatch implements RunnerWork {
       await (carried === undefined ? undefined : this.#carryOut(job, carried.requestId, carried.resolved));
       return receipt;
     }
-    // A failed hook's stop takes no continuation (Say, Go on, Retry, Accept, …): only Restart and Abort, which are no runner request.
     refuseAtHookStop(job);
     if (request.kind === 'move') {
       return this.#continueOnFirstChange(job, await this.#workflow.move(job), () => this.#classic.apply(request));
     }
-    // Go on or Retry at the hold of a Design review that never started runs that review again on the workflow, by its own route below;
-    // at any other agent's hold, or for Retry a failed step of MR preparation, that step runs again there (heldStep).
     const command = heldCommand(request, id);
     const review = command !== undefined && (await this.#workflow.heldReview?.(job)) === true;
     const held = command === undefined || review ? undefined : await this.#workflow.heldStep?.(job, command);
@@ -496,10 +404,9 @@ export class WorkflowDispatch implements RunnerWork {
     if (request.kind === 'say' && job.state === 'working') {
       return this.#tellWorking(job, request, id);
     }
-    // A quick fix takes a message's route: its change is judged at the end of its turn (quick-fix-step.ts).
+    // A quick fix takes the message route and is judged at the end of its turn.
     const kind = request.kind === 'quick_fix' ? 'say' : commandOf(request);
-    // A guarded stop's Retry (workflow-guarded-retry.ts), one that runs Clean again (heldStep's native), and Go on at a
-    // reviewer's after hook's guarded stop (rerunHeldRound: the round runs again), stay on the workflow: no command evaluated.
+    // Guarded Retry and Go on for a held review round use their own routes, with no command edge.
     const rerun = request.kind === 'say' && atGuardedStop(job) && (await this.#workflow.heldRoundGoOn?.(job, request.message)) === true;
     if (kind === undefined || guardedRetryAt(job, request) || rerun || review || held === 'native') {
       return this.#classic.apply(request);
@@ -509,24 +416,20 @@ export class WorkflowDispatch implements RunnerWork {
       return routed.result;
     }
     if (routed.kind === 'continue') {
-      // A stock command edge: the classic handler is the continuation's adapter.
       return this.#continueOnFirstChange(job, routed.key, () => this.#classic.apply(request, id));
     }
-    // No route: refused by the job as it is now, since a turn or a landing may have ended while the command waited for the
-    // lock.
+    // Read the job again because a turn or landing can finish while the command waits for the lock.
     const now = (await this.#job()) ?? job;
     refuseOldRun(now);
-    // A message whose job went to working meanwhile goes into its turn.
+    // If the job moved to working, deliver the message to its turn.
     if (request.kind === 'say' && now.state === 'working') {
       return this.#tellWorking(now, request, id);
     }
     throw noRoute(now, request.kind === 'quick_fix' ? request.kind : kind);
   }
 
-  // A message to a job in working: no command, but the user's words into the turn that runs. A job that left
-  // working before the message was taken gets the request applied from the start, by the state it is in then.
-  // "Go on." is refused: the agent goes on anyway, and the factory's own retry sends it too. So is a message that
-  // reopens a risk the arbiter accepted, in checkSettle's words: the risk stays accepted, and the next stop takes the command.
+  // If the job leaves working before taking the message, apply it again in the new state.
+  // Go on has no effect on a running turn. Reopening an accepted risk requires needs_human.
   async #tellWorking(job: Job, request: Extract<RunnerRequest, { kind: 'say' }>, id: string | undefined): Promise<unknown> {
     if (request.reopens !== undefined) {
       throw new FactoryError('invalid_state', `sf settle needs needs_human; the job is ${job.state}.`);
@@ -545,18 +448,14 @@ export class WorkflowDispatch implements RunnerWork {
     return this.apply(request, id);
   }
 
-  // The Resume of a paused or parked MR preparation, once the classic handler put the job back in preparing_mr
-  // and let the operation lock go (recover takes it itself; it is not reentrant): the pickup's recovery
-  // replays the preparation from its cursor, as for a runner that died. It starts the step without
-  // waiting for its end, and may stop the job: the reply is the job's state and iteration after it.
+  // Recover after the Resume handler releases the operation lock. Recovery takes the lock itself.
+  // It can launch a step or stop the job, so report the state it left.
   async #replayPaused(resumed: Resumed): Promise<Resumed> {
     await this.recover();
     const job = await this.#job();
     return job === undefined ? resumed : { ...resumed, state: job.state, iteration: job.iteration };
   }
 
-  // The classic pickup (the runner recovered the workflow when it took the lock). Like the three below it does nothing for
-  // an old run, so a runner started for one by hand launches nothing and ends.
   async resume(): Promise<void> {
     if ((await this.#workflowJob()) !== undefined) {
       await this.#classic.resume();
@@ -566,7 +465,6 @@ export class WorkflowDispatch implements RunnerWork {
   async recover(): Promise<void> {
     if ((await this.#workflowJob()) !== undefined) {
       await this.#workflow.recover();
-      // A request held at the stop, a saved candidate or a notice left: the arbiter looks again.
       this.#arbitrate();
     }
   }
@@ -577,17 +475,14 @@ export class WorkflowDispatch implements RunnerWork {
     }
   }
 
-  // The journaled continuations finalized before the runner lets go.
   async finalize(): Promise<void> {
     if ((await this.#workflowJob()) !== undefined) {
       await this.#workflow.finalize?.();
     }
   }
 
-  // The arbiter's session cancelled (its attempt ends interrupted), then the classic stop.
   async stop(): Promise<void> {
-    // The runner's job's after hooks running with the operation lock given up are cancelled first
-    // (nothing of them is recorded); outside a runner (no arbiter) none run.
+    // After hooks can run with the operation lock released. Cancel them first so they save nothing.
     if (this.#arbiter?.jobDir !== undefined) {
       cancelAfterHooks(this.#arbiter.jobDir);
       stagedHooks.delete(this.#arbiter.jobDir);
@@ -597,7 +492,6 @@ export class WorkflowDispatch implements RunnerWork {
     await this.#arbiter?.settled();
   }
 
-  // A held Say's journal binding: the workflow side's, none for an old run.
   async sayBinding(id: string): Promise<{ sha256: string; continuation: string } | undefined> {
     const job = await this.#workflowJob();
     return job === undefined ? undefined : this.#workflow.sayBinding?.(job, id);

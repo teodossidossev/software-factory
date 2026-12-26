@@ -1,12 +1,7 @@
-// job-page.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after workflow-confirmation.js,
-// built from web/job-page.ts into dist/web/: the job page's header and the job's detail and actions (availability,
-// the outcome line, the requests, the confirmations and the ticket dialog); the composer is composer.js's. A classic
-// script, loaded in order with defer, sharing the page's globals with the others. This file has no import or export
-// on purpose: the compiler keeps it a script, so its top-level names stay the page's globals.
+// job-page.js, the job header, detail, action requests, and confirmations.
 'use strict';
 
-// The element with the id, where the page requires it as that tag (dashboard.html has it so, or
-// the page made it): a missing one or one of another tag is a broken page and throws.
+// A missing element or a mismatched tag throws because the page requires that element.
 function byIdAs<K extends keyof HTMLElementTagNameMap>(id: string, tag: K): HTMLElementTagNameMap[K] {
   const node = byId(id);
   if (!isTag(node, tag)) {
@@ -15,14 +10,9 @@ function byIdAs<K extends keyof HTMLElementTagNameMap>(id: string, tag: K): HTML
   return node;
 }
 
-// An element read as an HTML element, which has a dataset (an Element's type has none). No
-// instanceof: the tests' fake page has no element classes.
+// Check for dataset by property because tests do not provide the browser's element classes.
 const hasDataset = (node: Element): node is HTMLElement => 'dataset' in node;
 
-// ---------- The header (the prototype's renderHead) ----------
-
-// Draws a part of the job page again (the header, the composer's actions: on every jobs event,
-// every 15 s while the job runs) and keeps the focus on the button it was on.
 function keepFocus(container: HTMLElement, work: () => void): void {
   const active = document.activeElement;
   const data: Readonly<DOMStringMap> = active !== null && active !== undefined && container.contains(active) && hasDataset(active) ? active.dataset ?? {} : {};
@@ -34,33 +24,24 @@ function keepFocus(container: HTMLElement, work: () => void): void {
   }
 }
 
-// The state in one or two words, beside the header's dot (its title has the whole sentence).
 const STATE_HEAD: Readonly<Record<JobState, string>> = {
   starting: 'Starting', working: 'Working', awaiting_review: 'In review', needs_human: 'Waiting for you', paused: 'Paused', waiting_limit: 'Waiting for limits',
   ready_for_human_review: 'Ready for you', handed_over: 'In your checkout', preparing_mr: 'Writing the MR', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
 };
 
-// The header's round and since when the job is in its state (its latest change to it, else its update).
 function roundLine(job: JobRow): string {
   const change = [...(shownDetail()?.history ?? [])].reverse().find((entry) => 'to' in entry && entry.to === job.state);
   const since = clock(change?.ts ?? job.updated_at);
   return `Round ${shownIteration(job)}${since === '' ? '' : `, since ${since}`}`;
 }
 
-// Home › key or Board › key (back to the main view that opened the job, Esc too); the key and the
-// title with the code of a stop, and Job ▾ (Resume beside it while paused); the state's dot and word,
-// the round and since when, Ready around (while the job runs with an estimate), the cost, the time
-// since the start and the workspace, then what the ticket waits for; the progress strip; the switch
-// Stream (s), Changes N (c) and Merge request (m).
 function renderHead(): void {
-  // The Review results section follows the shown job too: hidden at once for another job.
   renderReviewResults();
   const job = shownJob();
   if (job === null) {
     return;
   }
   byId('job').className = `st-${job.state}`;
-  // Back goes to the main view that opened the job (home.js back).
   const crumbs = el('nav', 'crumbs');
   crumbs.setAttribute('aria-label', 'Breadcrumb');
   const backButton = button('linkish back', ui.main === 'home' ? 'Home' : 'Board', { back: '' });
@@ -81,7 +62,6 @@ function renderHead(): void {
     tab.setAttribute('role', 'tab');
     tab.setAttribute('aria-selected', String(ui.screen === screen));
     tab.append(el('span', 'kbd', key));
-    // Before Clean the screen says when the factory writes the text.
     if (screen === 'mr') {
       tab.setAttribute('title', mrAvailable() ? 'The merge request text' : 'No merge request yet: the text is written at Clean');
     }
@@ -92,7 +72,7 @@ function renderHead(): void {
   const running = RUNNING.includes(job.state);
   const t2 = el('div', 't2');
   const line = el('span', 'sentence');
-  // In MR preparation, what it does now: the followed detail's label first (newer than the board's).
+  // During MR preparation, prefer the detail's label because it can be newer than the board's.
   const followed = shownDetail()?.job;
   const label = job.state === 'preparing_mr' ? (followed?.state === 'preparing_mr' ? followed.preparation_label : undefined) ?? job.preparation_label : undefined;
   line.setAttribute('title', headSentence(label === undefined ? job : { ...job, preparation_label: label }, reviewersNow(job, shownDetail())));
@@ -107,21 +87,16 @@ function renderHead(): void {
   }
   const end = running ? Date.now() : Date.parse(job.updated_at);
   t2.append(el('span', '', `${dur(end - Date.parse(job.created_at))} since the start`), wsChip(job.workspace));
-  // What the ticket waits for, who waits for it, and a cycle it is part of.
   t2.append(...dependencyLines(keyOf(job), dependencyGraph(), 'span').lines);
   keepFocus(byId('jhead'), () => byId('jhead').replaceChildren(crumbs, t1, tools, t2, progressStrip(job, shownDetail()), switcher));
 }
 
-// The job has its MR text (written at Clean): the Merge request screen applies.
 const mrAvailable = (): boolean => shownDetail()?.mr === true;
-
-// ---------- The job's detail and its actions ----------
 
 function renderDetail(detail: JobDetail): void {
   state.detail = detail;
   renderHead();
-  // Changes reads its index again when the job's iteration or state moved; the screen stays as it
-  // is until the new index arrives.
+  // Keep the displayed Changes index until its replacement arrives.
   if (ui.screen === 'changes') {
     if (byId('scrChanges').children.length === 0) {
       renderChanges();
@@ -135,48 +110,37 @@ function renderDetail(detail: JobDetail): void {
   refreshStop();
   renderLastReview();
   renderWorkflowConfirmation(detail);
-  // Approve… on a Your turn card opens its confirmation once the job is shown, and a card's button
-  // its stop or its message box.
   openWantedConfirm();
   applyWantedFocus();
 }
 
-// The job waits for the user after a failed Claude review: Retry review runs it again.
 const reviewFailed = (job: JobRow): boolean => job.stop_code === 'review_failed';
-// Retry applies to the job's stop, as the server says: the job's own availability,
-// without the page's pending and unresolved layer.
+// The server's flag says which stops can be tried again, also while the page blocks actions.
 const retryOn = (job: JobRow): boolean => job.availability?.retry === '';
 
 const preparationKnown = (job: JobRow): boolean => job.state === 'preparing_mr' || state.pending.has(pendingId('approve', keyOf(job)));
 
-// Why an action is unavailable for the job, or '' when the page lets it through. Guidance only:
-// the factory's own guards decide, and their refusal is shown as it comes.
+// The page’s availability is guidance. The server checks the action again.
 function availability(action: string, job: JobRow | null): string {
   if (job === null) return 'the job is loading.';
-  // Review the MR and push only opens the Merge request screen.
   if (action === 'review-mr') return mrAvailable() ? '' : 'no MR text yet: written at Clean.';
   if (state.pending.has(pendingId(action, keyOf(job)))) {
-    // An action without a PENDING_REASONS entry gets the fallback, so it stays off too.
     return PENDING_REASONS[action] ?? 'its request is out; waiting for its outcome.';
   }
   const unresolved = state.unresolved.get(keyOf(job));
-  // Abort stays for a preparation known to run: it is the only way to stop it.
+  // Let Abort through the unknown-outcome hold so the user can stop known MR preparation.
   if (unresolved !== undefined && !(action === 'abort' && preparationKnown(job))) {
     return unresolved.failed
       ? "the last action's outcome is unknown and the current state could not be loaded."
       : "the last action's outcome is unknown; waiting for the current state.";
   }
-  // The job's own rules are the server's (factory/src/stops.ts).
   const given = job.availability?.[action];
   return typeof given === 'string' ? given : "the job's actions are not known yet.";
 }
 
-// A job paused or parked on a usage limit during the Implementer's turn: its
-// Resume takes the message.
 const pausedTurn = (job: JobRow): boolean => job.availability?.resume === '' && job.paused?.from === 'working';
 
-// The outcome line. On a handed-over job's panel it has a × to dismiss it, and an outcome
-// from before the hand-over is a muted note "Earlier, at …" with Dismiss, never a current line.
+// An outcome dated before hand-over is shown as an earlier note.
 function renderOutcome(outcome: Outcome | null): void {
   const node = byId('action-status');
   if (outcome === null) {
@@ -184,7 +148,7 @@ function renderOutcome(outcome: Outcome | null): void {
     node.replaceChildren();
     return;
   }
-  // The link too is inert text, to copy; nothing on this page is clickable data.
+  // Keep returned links as inert text for copying.
   const text = typeof outcome.link === 'string' ? `${outcome.text} ${outcome.link}` : outcome.text;
   const job = state.detail !== null && keyOf(state.detail.job) === state.key ? state.detail.job : null;
   if (job?.state !== 'handed_over') {
@@ -205,8 +169,6 @@ function renderOutcome(outcome: Outcome | null): void {
   node.replaceChildren(el('span', '', text), close);
 }
 
-// Dismissing the outcome of the shown job (the hand-over panel's × or Dismiss): it leaves the
-// page's memory, so it does not come back while the page is open.
 function dismissOutcome(): void {
   if (state.key !== null) {
     state.outcomes.delete(state.key);
@@ -214,7 +176,7 @@ function dismissOutcome(): void {
   renderOutcome(null);
 }
 
-// The outcome of a job, stamped with when it was set (one from before a hand-over is not current).
+// Timestamp outcomes so they can be placed before or after a hand-over.
 function setOutcome(key: string, outcome: Outcome | null): void {
   if (outcome !== null) {
     outcome.at = new Date().toISOString();
@@ -222,15 +184,13 @@ function setOutcome(key: string, outcome: Outcome | null): void {
   state.outcomes.set(key, outcome);
   if (key === state.key) {
     renderOutcome(outcome);
-    // The Merge request screen shows the outcome by its actions (job-delivery.js).
     renderMrChecks();
   }
 }
 
-// The result of an action, as web/types.d.ts declares it; {} for anything but an object.
 const actionResult = (result: unknown): ActionResult => (result !== null && typeof result === 'object' ? (result as ActionResult) : {});
 
-// The outcome of a completed call, as the factory reported it: HTTP 200 is not success.
+// A successful HTTP response can report a failed job action.
 function describeOutcome(action: string, result: unknown): Outcome {
   const data = actionResult(result);
   const detail = data.error ? `${data.error.code}: ${data.error.message}` : '';
@@ -263,7 +223,6 @@ function describeOutcome(action: string, result: unknown): Outcome {
   }
   if (action === 'mr-create') {
     if (data.mr !== null && typeof data.mr === 'object') {
-      // From ready_for_human_review the push came first: the outcome carries the compare link too.
       const pushed = typeof data.link === 'string' ? `Pushed ${data.branch}. ` : '';
       return { level: 'ok', text: `${pushed}Merge request #${data.mr.number} ${data.mr.reused === true ? 'was already open; reused' : 'opened'}:`, link: data.mr.url };
     }
@@ -296,7 +255,7 @@ function describeOutcome(action: string, result: unknown): Outcome {
     return { level: 'ok', text: `Accepted over the gate: the factory prepares the MR of iteration ${data.iteration} (state ${data.state}).` };
   }
   if (action === 'settle' && data.id === undefined) {
-    // A stop card's batch: one Fix of the ticked findings, or an escalation's go-on.
+    // A batch settlement omits the finding ID.
     return { level: 'ok', text: data.state === 'working' ? 'Sent: the Implementer works on the fixes you chose; the findings left are accepted risks.' : `Settled: the findings left are accepted risks (state ${data.state}).` };
   }
   if (action === 'settle') {
@@ -312,7 +271,9 @@ function describeOutcome(action: string, result: unknown): Outcome {
       : { level: 'warn', text: `Not paused: the step had ended as the job stopped; the job is ${data.state}.` };
   }
   if (action === 'resume') {
-    // An MR preparation goes on, on the previous Task copy: a parked one runs its cut step again, a paused one names no step. The reply is the job as that left it.
+    // Paused MR preparation returns no step name. A usage-limit park returns the interrupted step.
+    // Both replay with the saved Task copy and report any edits without applying them.
+    // Recovery can stop the job again before the reply.
     const paused = data.step === null && !['awaiting_review', 'working'].includes(String(data.state));
     const mrStep = paused ? 'MR preparation' : ({ mr_text: 'the MR text turn', mr_rebase: 'the rebase of MR preparation', move_rebase: 'the move onto the base' } as Record<string, string>)[String(data.step)];
     const changed = data.task_changed !== true ? '' : mrStep !== undefined ? ` The Task file changed while the job was ${paused ? 'paused' : 'parked'}; MR preparation uses the previous copy.` : ' The changed Task file went with it.';
@@ -339,7 +300,6 @@ function describeOutcome(action: string, result: unknown): Outcome {
     : { level: 'ok', text: `Sent: the Implementer is working on it (state ${data.state}).` };
 }
 
-// The short words of a success, for the toast of the job page.
 const DONE_TEXT: Readonly<Record<string, string>> = {
   say: 'Message sent', quickfix: 'Quick fix sent', approve: 'Pushed', abort: 'Aborted', review: 'The review runs again', accept: 'The MR is being prepared', settle: 'Settled',
   archive: 'Archived', 'mr-create': 'Merge request opened', 'mr-merge': 'Merged', 'mr-status': 'MR status read',
@@ -348,7 +308,7 @@ const DONE_TEXT: Readonly<Record<string, string>> = {
   'last-review-send': 'Comments sent', 'last-review-dismiss': 'Comments dismissed',
 };
 
-// The jobs of an api/jobs answer or a jobs event; its remote says which port the page uses.
+// The jobs payload's remote flag identifies which dashboard port served the page.
 function jobsOf(text: string): JobRow[] {
   const data = payload<JobsPayload>(text);
   if (typeof data.remote === 'boolean') {
@@ -357,16 +317,12 @@ function jobsOf(text: string): JobRow[] {
   return data.jobs;
 }
 
-// The landings of the last 72 hours of an api/jobs answer or a jobs event (none in an answer
-// without them).
+// The payload carries up to 72 hours of landings. An omitted list is treated as empty.
 function landingsOf(text: string): LandingRow[] {
   const data = payload<JobsPayload>(text);
   return Array.isArray(data.landings) ? data.landings : [];
 }
 
-// What the dialog says of each action that asks for the job's ticket from another device.
-// Which actions ask is the server's (the detail's confirm_actions, the confirm routes of
-// POST_ROUTES in src/dashboard-routes.ts).
 const REMOTE_CONFIRM_TEXT: Readonly<Record<string, string>> = {
   approve: 'it pushes the branch to origin.',
   retry: 'it runs the MR preparation again, and pushes again after a failed push.',
@@ -375,17 +331,15 @@ const REMOTE_CONFIRM_TEXT: Readonly<Record<string, string>> = {
   'screenshots-confirm': 'it lets automatic landing merge this job.',
 };
 
-// The ticket dialog, made on first use: a title, the action's text, the input and two buttons.
 function ticketDialog(): HTMLDialogElement {
   const found = $('remote-confirm');
   if (found !== null) {
-    // Made below, as a dialog.
     if (!isTag(found, 'dialog')) {
       throw new Error("The page's element #remote-confirm is not a <dialog>");
     }
     return found;
   }
-  // A native modal dialog, styled by the browser: app.css's .confirm would display it while closed.
+  // Leave .confirm off so the browser controls when the native dialog is visible.
   const dialog = el('dialog');
   dialog.id = 'remote-confirm';
   dialog.hidden = true;
@@ -426,7 +380,6 @@ function ticketDialog(): HTMLDialogElement {
       settleTicketAsk(false);
     }
   });
-  // The browser's own Escape of a modal dialog.
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault?.();
     settleTicketAsk(false);
@@ -437,8 +390,7 @@ function ticketDialog(): HTMLDialogElement {
   return dialog;
 }
 
-// "Type <ticket> to continue": true once the exact ticket is typed and confirmed, false on Cancel
-// (or while another such dialog is open).
+// Return false on cancellation or when a ticket dialog is already open.
 function askTicket(action: string, ticket: string): Promise<boolean> {
   if (state.ticketAsk !== null) {
     return Promise.resolve(false);
@@ -463,7 +415,6 @@ function askTicket(action: string, ticket: string): Promise<boolean> {
   });
 }
 
-// Closes the ticket dialog: true only when confirmed with the exact ticket typed.
 function settleTicketAsk(confirmed: boolean): void {
   const ask = state.ticketAsk;
   if (ask === null) {
@@ -481,23 +432,20 @@ function settleTicketAsk(confirmed: boolean): void {
   ask.resolve(confirmed && typed === ask.ticket);
 }
 
-// The actions that ask for the job's ticket from another device: the detail's confirm_actions
-// (the same for every job), read from the job's detail when the page has none (a board card's
-// Retry); none when that read fails (the server then refuses with confirm_required).
+// The server’s confirmation policy is shared across jobs. Fetch it on demand for board actions.
 async function confirmActions(key: string): Promise<string[]> {
   let detail = state.detail;
   if (!Array.isArray(detail?.confirm_actions)) {
     try {
       detail = await withinTime(readDetail(key));
-    } catch { // the read failed or timed out: none, and the server then refuses with confirm_required
+    } catch { // policy read failed or timed out. Protected actions return confirm_required.
       return [];
     }
   }
   return Array.isArray(detail?.confirm_actions) ? detail.confirm_actions : [];
 }
 
-// One request for one job; the result goes to that job only, whatever is selected by then. From
-// another device an action of the server's confirm_actions asks for the ticket first.
+// Keep the request and its outcome tied to the job even if the selection changes.
 async function run(action: string, key: string, body: Readonly<Record<string, unknown>>): Promise<void> {
   const id = pendingId(action, key);
   if (state.pending.has(id)) {
@@ -514,7 +462,6 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   if (!state.unresolved.has(key)) {
     clearDoubt(key);
   }
-  // An action without a PENDING_TEXT entry shows an empty line while it is out.
   const waiting: Outcome = { level: 'pending', text: PENDING_TEXT[action] ?? '' };
   setOutcome(key, waiting);
   renderComposer();
@@ -523,7 +470,7 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   renderBoard();
   let outcome: Outcome | undefined;
   let unknownReason: string | undefined;
-  // The run a merge request read is of: its answer, or its failure, is that run's only.
+  // Capture the run before awaiting MR status so a restart cannot inherit the result.
   const runAt = jobByKey(key)?.created_at ?? '';
   try {
     const result = await post(`api/jobs/${jobPath(key)}/${action}`, body);
@@ -531,19 +478,18 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
     if (action === 'mr-status') {
       noteMrRead(key, runAt, actionResult(result));
     }
-    // The sent draft goes; text edited meanwhile stays.
+    // Clear the sent draft only if it matches the message that was sent.
     if ((MESSAGE_ACTIONS.includes(action) || action === 'resume') && typeof body.message === 'string' && state.drafts.get(key) === body.message) {
       state.drafts.delete(key);
       if (key === state.key) {
         byIdAs('msg', 'textarea').value = '';
       }
     }
-    // The stop card's sent text: a message, or a settlement's note.
     if (key === state.key && (action === 'say' || action === 'settle')) {
       cardSent(String(body.message ?? body.note ?? ''));
     }
   } catch (error) {
-    // A failed read of the merge request leaves its run no status that could still let Merge… through.
+    // Clear a failed read’s cached status so it cannot authorize Merge.
     if (action === 'mr-status') {
       state.mrStatus.delete(`${key}@${runAt}`);
     }
@@ -561,7 +507,6 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
     markUnknown(key, unknownReason);
     return;
   }
-  // The try set it, or its catch did: an ActionError's outcome or the unknown reason.
   if (outcome === undefined) {
     throw new Error(`The outcome of ${action} was not set`);
   }
@@ -580,7 +525,7 @@ async function readDetail(key: string): Promise<JobDetail> {
   return wcRead(getText(`api/jobs/${jobPath(key)}`));
 }
 
-// A read that never answers must not hold the controls without a way out.
+// Time out a detail read so it cannot leave action controls waiting indefinitely.
 function withinTime<T>(read: Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('no answer in time')), READ_TIMEOUT_MS);
@@ -592,7 +537,7 @@ async function refreshDetail(key: string): Promise<void> {
   let detail: JobDetail;
   try {
     detail = await readDetail(key);
-  } catch { // the detail cannot be read: the page keeps the one it shows
+  } catch { // detail read failed, so keep the displayed detail
     return;
   }
   if (key === state.key) {
@@ -600,8 +545,7 @@ async function refreshDetail(key: string): Promise<void> {
   }
 }
 
-// The warning of an unknown outcome has its own line: a definite answer never replaces it, and it
-// never replaces one. It outlives the hold, until the next action for the job starts.
+// Show the unknown outcome alongside other results until an action starts after refresh.
 function showDoubt(key: string, text: string): void {
   state.doubts.set(key, text);
   if (key === state.key) {
@@ -616,15 +560,13 @@ function clearDoubt(key: string): void {
   }
 }
 
-// The action may have run: the job's controls wait for a state read after this moment. The
-// entry's identity is that moment; nothing is ever re-sent.
+// The action may have run. Read current state to release the hold without resending it.
 function markUnknown(key: string, reason: string): void {
   state.unresolved.set(key, { reason, refreshing: false, failed: false });
   void settleUnknown(key);
 }
 
-// Reads the job's current state for its unknown outcome: the only thing that lifts the hold. A
-// read that an even later unknown outcome overtook decides nothing; that one has its own.
+// A state read for an older unknown outcome cannot unlock controls for a newer one.
 async function settleUnknown(key: string): Promise<void> {
   const entry = state.unresolved.get(key);
   if (entry === undefined || entry.refreshing) {
@@ -658,7 +600,6 @@ async function settleUnknown(key: string): Promise<void> {
     renderBoard();
     return;
   }
-  // A read that did not fail gave the detail.
   if (detail === undefined) {
     throw new Error(`The detail of ${key} was not read`);
   }
@@ -672,8 +613,6 @@ async function settleUnknown(key: string): Promise<void> {
   renderBoard();
 }
 
-// The confirmations, inline in the composer (the prototype's Abort), each with today's content;
-// the action is posted only from its button.
 function openConfirm(action: string): void {
   const detail = state.detail;
   const job = detail?.job ?? null;
@@ -681,15 +620,13 @@ function openConfirm(action: string): void {
     return;
   }
   const key = keyOf(job);
-  // The stop card's Accept the risk… is bound to the offer it showed: one changed meanwhile posts nothing.
+  // Bind Accept to the offer shown so it cannot accept a replacement offer.
   const offer = action === 'accept' ? cardOffer() : null;
   state.confirm = { action, key, ...(offer === null ? {} : { offer: offer.offer_id }) };
   byId('confirm-title').textContent = offer === null ? `${confirmWord(action, job)} ${key}?` : `Accept the risk on ${key}?`;
   const host = job.mr_host?.host === 'gitlab' ? 'GitLab' : 'GitHub';
   const mrTitle = typeof detail.mr_title === 'string' ? detail.mr_title : '(the MR text\'s first line)';
-  // The branch on origin that Approve pushes and the merge request comes from: a job that continues
-  // an open merge request pushes onto that request's branch, rebased onto it; any other its own,
-  // rebased onto its base. The merge request's target is the base either way.
+  // A continued MR uses its existing source branch and keeps its target base.
   const continues = typeof job.continues === 'string' ? job.continues : null;
   const pushed = continues ?? job.branch;
   const onto = continues ?? job.base;
@@ -735,15 +672,12 @@ function openConfirm(action: string): void {
   byId('confirm').hidden = false;
   renderConfirmButton();
   renderComposer();
-  // The stop card's actions wait while it is open; the Merge request screen's actions too, and it
-  // shows there when asked for there (job-delivery.js placeConfirm).
   refreshStop();
   renderMrChecks();
   placeConfirm();
   byId('confirm-cancel').focus();
 }
 
-// The Codex items Accept and prepare MR goes without, listed in its confirmation (path, problem).
 function renderConfirmItems(leftovers: Leftovers | ReturnType<typeof offeredSuggestions> | null): void {
   byId('confirm-items').hidden = leftovers === null;
   if (leftovers === null) {
@@ -776,7 +710,6 @@ function renderConfirmButton(): void {
     return;
   }
   const discard = confirm.action === 'abort' && byIdAs('discard', 'input').checked;
-  // A push's approval, captured with what the confirmation shows (push-approval.js).
   confirmApproval(confirm, confirm.action === 'approve' && byIdAs('as-is', 'input').checked);
   const ok = byId('confirm-ok');
   const job = state.detail?.job;
@@ -790,8 +723,6 @@ function renderConfirmButton(): void {
   ok.className = confirm.action === 'abort' ? 'btn small danger' : 'btn small primary';
 }
 
-// The verb of a confirmation's title: Abort is Stop outside a stop (where the stop's own words say
-// Abort), every other action its label.
 const confirmWord = (action: string, job: JobRow): string => (action === 'abort' ? (job.state === 'needs_human' ? 'Abort' : 'Stop') : ACTION_LABELS[action] ?? action);
 
 function closeConfirm(): void {
@@ -816,30 +747,28 @@ function submitConfirm(): void {
   const asIs = confirm.action === 'approve' && byIdAs('as-is', 'input').checked;
   const keepFiles = confirm.action === 'restart' && byIdAs('keep-files', 'input').checked;
   closeConfirm();
-  // The target was captured when the confirmation opened; a selection changed since drops it.
+  // The selected job must still match the one the user confirmed.
   if (confirm.key !== state.key) {
     return;
   }
-  // The job may have moved on while the confirmation was open: its availability now decides.
+  // The job may have moved on during confirmation. Check the current offer and availability.
   const job = state.detail?.job ?? null;
   const off = job === null || keyOf(job) !== confirm.key ? 'the job is not loaded.'
     : confirm.offer !== undefined && cardOffer()?.offer_id !== confirm.offer ? 'the stop changed while the confirmation was open; choose again.'
-      // A push or a merge request carries the saved MR text only (job-delivery.js mrDeliver saves first).
+      // Push and MR creation use the saved text.
       : (confirm.action === 'approve' || confirm.action === 'mr-create') && mrUnsaved(confirm.key) ? 'the MR text has unsaved changes: save them first.'
         : availability(confirm.action, job);
   if (off !== '') {
     setOutcome(confirm.key, { level: 'warn', text: `Not sent: ${off}` });
     return;
   }
-  // A push sends the run and the commit its confirmation showed (captured, never read again).
+  // Send the run and commit captured in the confirmation. A newer tip needs new approval.
   void run(confirm.action, confirm.key, confirm.action === 'abort' ? { discard } : confirm.action === 'restart' ? { keep_files: keepFiles } : { ...(confirm.approval ?? {}), ...(asIs ? { as_is: true } : {}) });
 }
 
-// Whether the job offers Tell it to go on (its listed goon): then an empty box sends "Go on.".
 const goOnOffered = (job: JobRow | null): boolean => job !== null && listedActions(job).some((shown) => shown.action === 'goon');
 
-// Send (its button and Ctrl+Enter) and Tell it to go on: the message box's text (the stop card's
-// field while the card owns the stop), once; an empty box sends "Go on." only where the job offers it.
+// Only jobs offering Tell it to go on get the default message from an empty draft.
 function sendSay(): void {
   const key = state.key;
   const job = state.detail?.job ?? null;
@@ -850,7 +779,6 @@ function sendSay(): void {
   void run('say', key, { message: text.trim() === '' ? 'Go on.' : text });
 }
 
-// Quick fix: the message box's text, once, as Send; an empty box sends nothing (never "Go on.").
 function sendQuickFix(): void {
   const key = state.key;
   const text = byIdAs('msg', 'textarea').value;
@@ -860,12 +788,9 @@ function sendQuickFix(): void {
   void run('quickfix', key, { message: text });
 }
 
-// The composer's actions posted without a dialog: Pause, Retry review, Retry, Refresh MR status and the
-// hand-over's at once; Merged — archive on a second click, confirmed in place (armOrRun).
+// Merged — archive uses a second click on the same action and job.
 const POSTED_AT_ONCE: readonly string[] = ['pause', 'review', 'retry', 'mr-status', 'handover', 'takeback', 'handed-done', 'merged-archive'];
 
-// A button of the composer (the prototype's act): the ones that ask first (Archive too) open their
-// confirmation; Send, Tell it to go on, Quick fix, Resume and POSTED_AT_ONCE post without one.
 function act(action: string): void {
   const job = state.detail?.job ?? null;
   if (job === null) {
@@ -877,13 +802,11 @@ function act(action: string): void {
   } else if (action === 'quickfix') {
     sendQuickFix();
   } else if (COMPOSER_ACTS.includes(action)) {
-    // The composer's own buttons go to composerAct (composer.js).
     composerAct(action, job);
   } else if (action === 'review-mr') {
     go(key, 'mr');
   } else if (['abort', 'restart', 'approve', 'accept', 'mr-create', 'mr-merge', 'archive'].includes(action)) {
-    // The confirmation is the Stream's (the composer's): Job ▾ opens it from any screen; the
-    // delivery actions of the Merge request screen open it there.
+    // Open the composer for confirmation unless the Merge request screen has its own slot.
     if (ui.screen !== 'stream' && !(ui.screen === 'mr' && MR_CONFIRMS.includes(action) && $('mrConfirmSlot') !== null)) {
       go(key, 'stream');
     }

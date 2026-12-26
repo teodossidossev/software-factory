@@ -1,22 +1,6 @@
-// The coordinator's state: what the coordinator (the user's Claude Code session in the factory's
-// checkout) does now, the questions it put to the user that wait for an answer, and the link to its
-// chat on claude.ai. sf serve answers it at GET api/coordinator; the dashboard's Home reads it to
-// tell whether the coordinator is connected (a status at most 2 hours old, no request for a status
-// unanswered for STATUS_REQUEST_MS). In <state dir>/coordinator.json
-// ({ version: 1, status: { text, at } | null, questions: [{ id, text, at, workspace?, ticket? }],
-// answered_questions: [{ id, workspace, ticket, asked_at, answered_at }], link, next_question,
-// status_requested_at }), written atomically with mode 0600 by sf serve only (one write at a time):
-// by its sf coordinator commands, and by the dashboard's POST api/coordinator/request, whose only
-// write is status_requested_at, the time of an open request for a status (requestStatus). A missing
-// file reads as empty; one that is not JSON too, with one warning line; a file written before the
-// receipts has none. A question may be about a ticket (its workspace and ticket, given at the ask);
-// answered, it leaves the open questions and its text is gone: a receipt without text stays, with
-// its attribution (null for a general question) and both times, kept without bound for the Goals
-// page. Question ids are q1, q2, ...: next_question is the next one's number, never lower than the
-// highest open or answered one's + 1, so an id is not given twice while the file lives. The waits of sf coordinator wait-request live here too,
-// in sf serve, per state directory (waitRequest): requestStatus wakes them.
-// Below the state, the sf coordinator commands of src/commands.ts's table (spread into its
-// COMMANDS, which has no room for them under the size limit) and how the CLI prints their answers.
+// Stores the coordinator's status, questions and chat link in coordinator.json.
+// sf serve is the writer. It serializes updates and replaces the file atomically.
+// Answered receipts keep ticket and timing data for Goals without retaining question text.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
@@ -27,12 +11,11 @@ import { localTime } from './local-time.js';
 import { loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 
-// The bounds, in characters: a status, a question; and the open questions at most.
 export const MAX_STATUS_CHARS = 2000;
 export const MAX_QUESTION_CHARS = 1000;
 export const MAX_QUESTIONS = 10;
 
-// An open question; workspace and ticket, both or neither: the ticket it is about.
+// A ticket question has both workspace and ticket.
 export interface CoordinatorQuestion {
   id: string;
   text: string;
@@ -41,9 +24,7 @@ export interface CoordinatorQuestion {
   ticket?: string;
 }
 
-// The receipt of an answered question, without its text: workspace and ticket null for a general
-// question; asked_at its ask's time (null when the question's time was not one), answered_at the
-// time sf coordinator answered took it off.
+// General questions have null attribution. An invalid question time becomes a null asked_at.
 export interface AnsweredQuestion {
   id: string;
   workspace: string | null;
@@ -52,7 +33,6 @@ export interface AnsweredQuestion {
   answered_at: string;
 }
 
-// What a question is about: a registered workspace and a ticket key (configDir: the registry's folder).
 export interface QuestionAbout {
   workspace: string;
   ticket: string;
@@ -66,56 +46,42 @@ export interface CoordinatorState {
   answered_questions: AnsweredQuestion[];
   link: string | null;
   next_question: number;
-  // The time (ISO) the dashboard last asked for a status; null when none was asked or a status
-  // answered it. Open while younger than STATUS_REQUEST_MS (requestOpen).
+  // ISO time of the request. Null when absent or answered.
   status_requested_at: string | null;
 }
 
-// How long a request for a status stays open: past it, it is expired (unanswered), and a new one
-// may open.
 export const STATUS_REQUEST_MS = 2 * 60 * 1000;
 
 export const coordinatorFile = (stateDir: string): string => join(stateDir, 'coordinator.json');
 
-// An id's number has at most 15 digits, so it parses back as one and stays a safe integer.
-// next_question is read up to one past that bound: the ids are used up, and that stays so while
-// the file lives (an ask is refused with ids_exhausted, never given an id the read would drop).
+// Keep question numbers safely representable. Allow the counter one past the last ID
+// so it stays exhausted on reload.
 const QUESTION_ID = /^q([1-9]\d{0,14})$/;
 export const MAX_QUESTION_NUMBER = 999_999_999_999_999;
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === 'string';
 
-// The chat's link when it is one: an https URL of the host claude.ai exactly, on the default port,
-// without user or password; its normalized form (URL's href), else undefined.
 export function chatLink(text: string): string | undefined {
   let url: URL;
   try {
     url = new URL(text);
-  } catch { // not a URL at all: not a chat link
+  } catch { // Invalid URLs are ignored.
     return undefined;
   }
   const ok = url.protocol === 'https:' && url.hostname === 'claude.ai' && url.port === '' && url.username === '' && url.password === '';
   return ok ? url.href : undefined;
 }
 
-// The workspace and ticket of an entry when both are a workspace name and a ticket key, else none.
 function aboutOf(entry: Record<string, unknown>): { workspace: string; ticket: string } | undefined {
   const { workspace, ticket } = entry;
   return isString(workspace) && WORKSPACE_NAME_PATTERN.test(workspace) && isString(ticket) && TICKET_PATTERN.test(ticket) ? { workspace, ticket } : undefined;
 }
 const isTime = (value: unknown): value is string => isString(value) && Number.isFinite(Date.parse(value));
 
-// The state of a parsed file (anything): each part the file holds in its form, else empty; a
-// question with an id that is not q<N> or given twice is dropped, and so is its attribution unless
-// it is a workspace name and a ticket key both; a receipt is dropped unless its id is q<N> not
-// given before, its answer's time is a time, its ask's a time or null, and its workspace and ticket both null or a name and a key; a
-// link that is not a chat link is none; a request's time that is not a string Date.parse reads is
-// none.
 export function stateOf(data: unknown): CoordinatorState {
   const file = isRecord(data) ? data : {};
   const status = isRecord(file.status) && isString(file.status.text) && isString(file.status.at) ? { text: file.status.text, at: file.status.at } : null;
-  // One pass per list, with a set of the ids seen and the highest id so far: the receipts have no
-  // bound, so nothing here spreads them into arguments or scans them per entry.
+  // Receipts have no size limit. Avoid spreading them into arguments or scanning them per entry.
   let highest = 0;
   const seen = (ids: Set<string>, id: string): boolean => {
     if (ids.has(id)) {
@@ -141,6 +107,7 @@ export function stateOf(data: unknown): CoordinatorState {
     }
   }
   const link = isString(file.link) ? chatLink(file.link) ?? null : null;
+  // Keep the next ID above every open or answered question so reloading cannot reuse one.
   const after = highest + 1;
   const given = file.next_question;
   const next = typeof given === 'number' && Number.isInteger(given) && given >= after && given <= MAX_QUESTION_NUMBER + 1 ? given : after;
@@ -149,31 +116,26 @@ export function stateOf(data: unknown): CoordinatorState {
   return { version: 1, status, questions, answered_questions: answered, link, next_question: next, status_requested_at: statusRequestedAt };
 }
 
-// Whether a request for a status is open at now: asked, and less than STATUS_REQUEST_MS ago.
 export function requestOpen(state: CoordinatorState, now: Date): boolean {
   return state.status_requested_at !== null && now.getTime() - Date.parse(state.status_requested_at) < STATUS_REQUEST_MS;
 }
 
-// The state now: the file's, empty when it is missing; a file that is not JSON reads as empty,
-// with one warning line.
 export async function readCoordinator(stateDir: string): Promise<CoordinatorState> {
   let text: string;
   try {
     text = await readFile(coordinatorFile(stateDir), 'utf8');
-  } catch { // no file (or one that cannot be read): the coordinator has not reported
+  } catch { // Missing or unreadable state reads as empty.
     return stateOf(undefined);
   }
   try {
     return stateOf(JSON.parse(text));
-  } catch { // not JSON: empty, said once per read
+  } catch { // Invalid JSON reads as empty and logs a warning.
     console.error(`warning: ${coordinatorFile(stateDir)} is not JSON; the coordinator's state reads as empty`);
     return stateOf(undefined);
   }
 }
 
-// The writes one after the other: each reads the state the one before wrote. A refused text is
-// refused before its write is queued (the functions below are async: a refusal is a rejection).
-// A change that returns the very state it was given writes nothing.
+// Queue the read with the write to prevent lost updates. Rejections leave the queue usable.
 let writes: Promise<unknown> = Promise.resolve();
 function update<T>(stateDir: string, change: (state: CoordinatorState) => { state: CoordinatorState; result: T }): Promise<T> {
   const done = writes.then(async () => {
@@ -188,7 +150,7 @@ function update<T>(stateDir: string, change: (state: CoordinatorState) => { stat
   return done;
 }
 
-// A text as given: not empty, at most max characters.
+// The limit counts Unicode code points.
 function checkedText(text: string, max: number, what: string): string {
   const trimmed = text.trim();
   if (trimmed === '') {
@@ -200,9 +162,7 @@ function checkedText(text: string, max: number, what: string): string {
   return trimmed;
 }
 
-// sf coordinator status: what the coordinator does now, or none (null). A status answers the
-// request for one asked at or before its time (status_requested_at back to null); none answers
-// nothing.
+// A status clears requests up to its timestamp. Clearing status leaves requests open.
 export async function setStatus(stateDir: string, text: string | null, now = new Date()): Promise<CoordinatorState> {
   const status = text === null ? null : { text: checkedText(text, MAX_STATUS_CHARS, 'status'), at: now.toISOString() };
   return update(stateDir, (state) => {
@@ -213,17 +173,12 @@ export async function setStatus(stateDir: string, text: string | null, now = new
   });
 }
 
-// The waits of sf coordinator wait-request in sf serve, by state directory: each is woken with the
-// request's time, or ended with a refusal.
 interface RequestWait {
   wake(requestedAt: string): void;
   end(error: FactoryError): void;
 }
 const requestWaits = new Map<string, Set<RequestWait>>();
 
-// The dashboard's request for a status (POST api/coordinator/request): while one is open, nothing
-// is written and its time is answered (opened false); else the time of now is written (opened true)
-// and every wait of the state directory is woken with it.
 export async function requestStatus(stateDir: string, now = new Date()): Promise<{ requested_at: string; opened: boolean }> {
   const result = await update(stateDir, (state) => {
     if (requestOpen(state, now)) {
@@ -232,6 +187,7 @@ export async function requestStatus(stateDir: string, now = new Date()): Promise
     const requestedAt = now.toISOString();
     return { state: { ...state, status_requested_at: requestedAt }, result: { requested_at: requestedAt, opened: true } };
   });
+  // Wake waiters only after saving the request so a woken coordinator can read it back.
   if (result.opened) {
     for (const wait of requestWaits.get(stateDir) ?? []) {
       wait.wake(result.requested_at);
@@ -240,13 +196,11 @@ export async function requestStatus(stateDir: string, now = new Date()): Promise
   return result;
 }
 
-// setTimeout's bound in ms: a longer wait is armed in parts.
+// Split longer waits because Node treats delays above this limit as 1 ms.
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-// sf coordinator wait-request: the time of the open request for a status, at once when one is
-// open (an expired one does not count), else when the next one opens; null when timeoutMs passes
-// first (0 looks once; null waits without end). The wait is registered before the state is read,
-// so a request written between the two wakes it. sf serve's stop ends it (endRequestWaits).
+// Register before reading the file so a request arriving during the read wakes the waiter.
+// Use 0 for an immediate check, null for no timeout.
 export function waitRequest(stateDir: string, timeoutMs: number | null, now: () => Date = () => new Date()): Promise<{ requested_at: string | null }> {
   return new Promise((resolve, reject) => {
     const waits = requestWaits.get(stateDir) ?? new Set<RequestWait>();
@@ -270,7 +224,7 @@ export function waitRequest(stateDir: string, timeoutMs: number | null, now: () 
       end: (error) => void (finish() && reject(error)),
     };
     waits.add(wait);
-    // The timeout counted in the parts armed, not by the clock.
+    // Count timer intervals. Ignore wall-clock changes.
     const arm = (left: number): void => {
       const part = Math.min(left, MAX_TIMER_MS);
       timer = setTimeout(() => (left - part > 0 ? arm(left - part) : void (finish() && resolve({ requested_at: null }))), part);
@@ -287,7 +241,7 @@ export function waitRequest(stateDir: string, timeoutMs: number | null, now: () 
   });
 }
 
-// sf serve stops: every wait ends with serve_stopping, so no open connection holds its socket's close.
+// Reject pending waits so open connections cannot hold server shutdown.
 export function endRequestWaits(): void {
   const error = new FactoryError('serve_stopping', 'sf serve is stopping; run sf coordinator wait-request again when it answers.');
   for (const waits of [...requestWaits.values()]) {
@@ -297,8 +251,7 @@ export function endRequestWaits(): void {
   }
 }
 
-// The ticket a question is about: a workspace name that is registered and a ticket key; the Task
-// file need not exist yet.
+// A question can refer to a ticket before its Task file exists.
 async function checkedAbout({ workspace, ticket, configDir: dir }: QuestionAbout): Promise<{ workspace: string; ticket: string }> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
@@ -312,8 +265,6 @@ async function checkedAbout({ workspace, ticket, configDir: dir }: QuestionAbout
   return { workspace, ticket };
 }
 
-// sf coordinator ask: one more open question, with the next id; about: the ticket it is about,
-// saved with it for its receipt.
 export async function askQuestion(stateDir: string, text: string, now = new Date(), about?: QuestionAbout): Promise<{ id: string; state: CoordinatorState }> {
   const question = checkedText(text, MAX_QUESTION_CHARS, 'question');
   const attribution = about === undefined ? {} : await checkedAbout(about);
@@ -330,9 +281,7 @@ export async function askQuestion(stateDir: string, text: string, now = new Date
   });
 }
 
-// sf coordinator answered: the question is no longer open, and its receipt (the attribution saved
-// at the ask, both times, no text) is kept, in the same write. An id that is not open (answered
-// already, or never asked) is unknown_question.
+// Remove the question and save its receipt in one write so a crash cannot lose the receipt.
 export function answerQuestion(stateDir: string, id: string, now = new Date()): Promise<CoordinatorState> {
   return update(stateDir, (state) => {
     const question = state.questions.find((entry) => entry.id === id);
@@ -348,7 +297,6 @@ export function answerQuestion(stateDir: string, id: string, now = new Date()): 
   });
 }
 
-// sf coordinator link: the chat's link (a claude.ai one only), or none (null).
 export async function setLink(stateDir: string, text: string | null): Promise<CoordinatorState> {
   const link = text === null ? null : chatLink(text);
   if (link === undefined) {
@@ -360,9 +308,6 @@ export async function setLink(stateDir: string, text: string | null): Promise<Co
   });
 }
 
-// ------------------------------------------------------------------ sf coordinator
-
-// The text of sf coordinator status|link, or null with --clear; neither or both is refused.
 function textOrClear(words: readonly string[], flags: Flags, what: string): string | null {
   if ((flags.clear === true) === (words.length > 0)) {
     throw new FactoryError('bad_request', `coordinator ${what} needs the ${what} or --clear, one of them.`);
@@ -370,8 +315,6 @@ function textOrClear(words: readonly string[], flags: Flags, what: string): stri
   return flags.clear === true ? null : words.join(' ');
 }
 
-// The commands of the table in src/commands.ts (spread into its COMMANDS): sf serve runs them, one
-// write at a time; after a write but the read, its socket handler tells the open pages.
 export const COORDINATOR_COMMANDS = {
   coordinator: {
     name: 'coordinator', args: [], openWhileUpdating: true,
@@ -403,7 +346,7 @@ export const COORDINATOR_COMMANDS = {
     description: 'The chat\'s link, kept in the coordinator\'s state: an https://claude.ai/ URL only; --clear removes it',
     run: (_s, words, flags) => setLink(serveStateDir(), textOrClear(words, flags, 'link')),
   },
-  // It writes nothing: no change event follows it (src/ipc-handlers.ts).
+  // This read-only wait stays exempt from coordinator change events in ipc-handlers.ts.
   coordinatorWaitRequest: {
     name: 'coordinator wait-request', args: [], flags: ['--timeout N'],
     description: 'Wait until a status is asked for (POST api/coordinator/request; unanswered for 2 minutes, the dashboard\'s Home counts the coordinator as disconnected) and print the request\'s time; a request open already answers at once; --timeout N gives up after N seconds (exit 3). For a background task of the coordinator\'s session',
@@ -411,9 +354,6 @@ export const COORDINATOR_COMMANDS = {
   },
 } satisfies Record<string, Command>;
 
-// The state as sf coordinator prints it: the status's first line with its time and its further
-// lines indented by the width of "status: " under it, each open question with its id and time (a
-// text of several lines indented under it), the link.
 export function coordinatorLines(state: CoordinatorState): string[] {
   const when = (at: string): string => localTime(at) ?? at;
   const [statusFirst = '', ...statusMore] = state.status === null ? [] : state.status.text.split('\n');
@@ -429,8 +369,6 @@ export function coordinatorLines(state: CoordinatorState): string[] {
   ];
 }
 
-// How the CLI shows the commands' answers (src/commands.ts ANSWERS): sf coordinator ask its id
-// alone, wait-request the request's time or the timeout (exit 3), the others the state after them.
 const stateAnswer = (result: Result): Answer => ({ lines: coordinatorLines(result as unknown as CoordinatorState), failed: false });
 function waitAnswer(result: Result): Answer {
   const at = result.requested_at;

@@ -1,10 +1,6 @@
-// The factory's health checks: a fixed list of checks, each answering ok, down or off (not
-// configured, which counts as green); recovering is set by the recovery only. sf serve runs
-// them every 30 s (logins hourly) in a HealthMonitor, keeps the last result for the dashboard's
-// traffic light (GET api/health, the stream's health event) and notifies a check down for 3 minutes
-// and that is ok again; sf health runs them once in its own process. A check never throws and never
-// hangs its caller: each runs under a timeout, and a check that fails to run is down with its error.
-// No check's detail holds a token or the body of a host's answer.
+// Health checks for sf health and sf serve. The monitor treats off as healthy.
+// The timeout lets a pass finish even if a check is still pending.
+// Keep tokens and raw host response bodies out of health details.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { open, readdir, stat } from 'node:fs/promises';
@@ -14,7 +10,6 @@ import { digestFollowed, dueSlot } from './digest-schedule.js';
 import { type ForgeChoice, withoutHostTokens } from './forge.js';
 import { type Job, type JobStore, runningJobs, statesWith } from './jobs.js';
 import { localTime } from './local-time.js';
-// The free space of a path's file system (freeSpace there), for the disk check.
 import type { FreeSpace } from './machine-resources.js';
 import { healthNotification, type Notification } from './notify.js';
 import type { QueueView } from './queue.js';
@@ -25,7 +20,7 @@ import { durationText } from './test-command.js';
 export const HEALTH_STATUSES = ['ok', 'recovering', 'down', 'off'] as const;
 export type HealthStatus = (typeof HEALTH_STATUSES)[number];
 
-// One check's result: since is when its status last changed (sf health: the run's time).
+// In the monitor, since changes only with status. In sf health it marks the pass start.
 export interface HealthCheck {
   id: HealthId;
   label: string;
@@ -39,7 +34,6 @@ export interface CheckOutcome {
   detail: string;
 }
 
-// The checks, in the order they are shown.
 export const HEALTH_CHECKS = [
   { id: 'mcp', label: 'MCP endpoint' },
   { id: 'tunnel', label: 'ChatGPT tunnel' },
@@ -54,39 +48,27 @@ export const HEALTH_CHECKS = [
 ] as const;
 export type HealthId = (typeof HEALTH_CHECKS)[number]['id'];
 
-// sf serve's rhythm: every check every 30 s, logins hourly; a down check notified after 3 minutes.
 export const CHECK_EVERY_MS = 30_000;
 export const LOGINS_EVERY_MS = 60 * 60_000;
 export const NOTIFY_AFTER_MS = 3 * 60_000;
-// The bound of one check's run; a subprocess or request inside it has a shorter one of its own.
 export const CHECK_TIMEOUT_MS = 20_000;
 export const REQUEST_TIMEOUT_MS = 3_000;
 export const COMMAND_TIMEOUT_MS = 10_000;
-// tunnel: the last successful poll of OpenAI's commands may be at most this old.
 export const TUNNEL_POLL_MAX_AGE_S = 120;
 export const TUNNEL_POLL_METRIC = 'commands_poll_last_successful_timestamp_seconds';
-// jobs: a test run counts as hung this long past SF_TEST_TIMEOUT_MS; a job's runner may be missing
-// this long after its last state change (it is being started).
+// Allow extra time past SF_TEST_TIMEOUT_MS before reporting a hung test run.
 export const TEST_RUN_GRACE_MS = 5 * 60_000;
 export const RUNNER_GRACE_MS = 60_000;
-// The states in which a job's runner runs (src/runner.ts).
 export const RUNNER_STATES = statesWith('sandboxed');
-// starting: sf serve creates the worktree and collects the rules before it starts the runner, so a
-// job may be starting without one for this long.
+// Allow time to create the worktree and collect rules before the runner starts.
 export const STARTING_GRACE_MS = 10 * 60_000;
-// waiting_limit: a parked job has no runner by design (a runner ends once its job is idle,
-// src/runner.ts); the run queue's reset timer resumes it with a new one. It is stuck when its reset
-// passed this long ago, it was not left to the user (reset_seen, the rule wait), and no runner took
-// it on.
+// A parked job needs a runner only after its reset and this grace period.
+// With reset_seen, the job is waiting for the user.
 export const PARKED_GRACE_MS = 10 * 60_000;
-// How much of the end of a job's events.jsonl the jobs check reads for its test run.
 export const EVENTS_TAIL_BYTES = 256 * 1024;
-// queue: nothing started for this long while the queue waits.
 export const QUEUE_STUCK_MS = 10 * 60_000;
-// disk: down below either bound.
 export const DISK_MIN_FREE_RATIO = 0.1;
 export const DISK_MIN_FREE_BYTES = 5 * 1024 ** 3;
-// digest: missed this long after its due slot.
 export const DIGEST_GRACE_MS = 30 * 60_000;
 
 const ok = (detail: string): CheckOutcome => ({ status: 'ok', detail });
@@ -96,8 +78,7 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 
 // ---------- mcp ----------
 
-// The MCP endpoint answers an initialize with the token, as sf mcp-url --probe sends it. The URL is
-// shown with <token>.
+// Show the placeholder URL so the probe token stays out of the result.
 export async function checkMcp(port: number | undefined, token: string | undefined, probe: (port: number, token: string) => Promise<ProbeOutcome>): Promise<CheckOutcome> {
   if (port === undefined) {
     return down('the MCP port is unknown: SF_PORT is 0 and no sf serve answers on the state directory');
@@ -122,13 +103,11 @@ export async function checkMcp(port: number | undefined, token: string | undefin
 
 export type Fetcher = (url: string, timeoutMs: number) => Promise<{ status: number; text: string }>;
 
-// A GET that reads the body as text, bounded by timeoutMs.
 export const fetchText: Fetcher = async (url, timeoutMs) => {
   const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
   return { status: response.status, text: await response.text() };
 };
 
-// The value of a Prometheus metric in a /metrics text (the first sample, labels or not).
 export function metricValue(text: string, name: string): number | undefined {
   for (const line of text.split('\n')) {
     const match = new RegExp(`^${name}(?:\\{[^}]*\\})?\\s+(\\S+)`).exec(line.trim());
@@ -140,9 +119,7 @@ export function metricValue(text: string, name: string): number | undefined {
   return undefined;
 }
 
-// off without the tunnel's profile. Otherwise its admin endpoint answers /readyz with 200 and its
-// /metrics says the last successful poll of OpenAI's commands is at most 120 s old: a client can be
-// ready on its own side while its connection to OpenAI is dead.
+// A ready client can have a dead connection to OpenAI. Check its last successful poll too.
 export async function checkTunnel(profile: string, address: string, fetcher: Fetcher, nowMs: number): Promise<CheckOutcome> {
   if (!existsSync(profile)) {
     return off(`no tunnel profile (${profile})`);
@@ -151,7 +128,7 @@ export async function checkTunnel(profile: string, address: string, fetcher: Fet
   let ready: number;
   try {
     ready = (await fetcher(`${base}/readyz`, REQUEST_TIMEOUT_MS)).status;
-  } catch { // refused or timed out: the tunnel client is down, and the returned failure says so
+  } catch { // If the request fails, report the client down.
     return down(`the tunnel client does not answer at ${base}/readyz, so the age of its last poll of OpenAI is unknown: start it (sf serve starts it with SF_TUNNEL=auto; or npm run tunnel)`);
   }
   let age: number | undefined;
@@ -159,7 +136,7 @@ export async function checkTunnel(profile: string, address: string, fetcher: Fet
     const metrics = await fetcher(`${base}/metrics`, REQUEST_TIMEOUT_MS);
     const last = metrics.status === 200 ? metricValue(metrics.text, TUNNEL_POLL_METRIC) : undefined;
     age = last === undefined || last <= 0 ? undefined : Math.max(0, Math.round(nowMs / 1000 - last));
-  } catch { // no metrics: the age of the last poll is unknown
+  } catch { // If metrics fail, the age of the last poll is unknown.
     age = undefined;
   }
   const poll = age === undefined ? 'no successful poll of OpenAI reported' : `last poll of OpenAI ${durationText(age * 1000)} ago`;
@@ -174,7 +151,6 @@ export async function checkTunnel(profile: string, address: string, fetcher: Fet
 
 // ---------- tunnel-cli ----------
 
-// The newest .ts file under dir, with its modification time; undefined when there is none.
 async function newestSource(dir: string): Promise<{ path: string; mtimeMs: number } | undefined> {
   let newest: { path: string; mtimeMs: number } | undefined;
   for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
@@ -190,8 +166,7 @@ async function newestSource(dir: string): Promise<{ path: string; mtimeMs: numbe
   return newest;
 }
 
-// The sf that scripts/sf-tunnel.sh runs (this package's bin/sf) is built from its sources: no
-// src/**/*.ts is newer than dist/src/cli.js. off without the script.
+// Use dist/src/cli.js as the build marker for the tunnel script's default CLI.
 export async function checkTunnelCli(packageRoot: string, script: string): Promise<CheckOutcome> {
   if (!existsSync(script)) {
     return off(`no tunnel script (${script})`);
@@ -200,7 +175,7 @@ export async function checkTunnelCli(packageRoot: string, script: string): Promi
   let builtAt: number;
   try {
     builtAt = (await stat(built)).mtimeMs;
-  } catch { // no build output: the returned failure says so
+  } catch { // If the build output cannot be read, report it down.
     return down(`${built} is missing: run npm run build in ${packageRoot}`);
   }
   const newest = await newestSource(join(packageRoot, 'src'));
@@ -212,12 +187,11 @@ export async function checkTunnelCli(packageRoot: string, script: string): Promi
 
 // ---------- jobs ----------
 
-// The last lines of a file, at most bytes from its end (the first, cut line dropped); [] without it.
 async function tailLines(path: string, bytes: number): Promise<string[]> {
   let handle;
   try {
     handle = await open(path, 'r');
-  } catch { // missing or unreadable: no lines
+  } catch { // Treat a missing or unreadable file as empty.
     return [];
   }
   try {
@@ -232,16 +206,15 @@ async function tailLines(path: string, bytes: number): Promise<string[]> {
   }
 }
 
-// The start of the job's test run that has not ended, from the end of its events.jsonl: the ts of
-// the last tests_started (the test lane's grant; its run when it has no ts) without a tests event of
-// the same run after it. A wait for the test lane does not count.
+// The test clock starts at tests_started, after any wait for the test lane.
+// Use the run ID as the start time if the event has no timestamp.
 export async function openTestRun(eventsPath: string): Promise<string | undefined> {
   let started: { run: string; at: string } | undefined;
   for (const line of await tailLines(eventsPath, EVENTS_TAIL_BYTES)) {
     let record: { type?: unknown; run?: unknown; ts?: unknown };
     try {
       record = JSON.parse(line) as typeof record;
-    } catch { // not a JSON line (a cut first line or a partial write): skipped
+    } catch { // Skip invalid JSON, including partial writes.
       continue;
     }
     if (record.type === 'tests_started' && typeof record.run === 'string') {
@@ -253,9 +226,7 @@ export async function openTestRun(eventsPath: string): Promise<string | undefine
   return started?.at;
 }
 
-// What a job in a running state (RUNNING_STATES of src/jobs.ts) lacks when no runner runs it by
-// now: undefined while it may be without one (its grace, a parked job before its reset, or one left
-// to the user).
+// Undefined means a missing runner is normal for the job's state or grace period.
 export function runnerDue(job: Job, nowMs: number): string | undefined {
   const since = nowMs - Date.parse(job.updated_at);
   if (RUNNER_STATES.includes(job.state)) {
@@ -274,13 +245,11 @@ export function runnerDue(job: Job, nowMs: number): string | undefined {
 export interface JobsCheckOptions {
   jobs: Pick<JobStore, 'list' | 'eventsPath'>;
   testTimeoutMs: number;
-  // Whether the job's runner (the owner of its runner.pid) is alive.
+  // Check the owner of runner.pid.
   runnerAlive(job: Job): Promise<boolean>;
   nowMs: number;
 }
 
-// down naming each job whose test run has run longer than SF_TEST_TIMEOUT_MS plus 5 minutes, and
-// each job in a running state whose runner is gone past its grace (runnerDue).
 export async function checkJobs(options: JobsCheckOptions): Promise<CheckOutcome> {
   const problems: string[] = [];
   const jobs = await options.jobs.list();
@@ -307,16 +276,12 @@ export async function checkJobs(options: JobsCheckOptions): Promise<CheckOutcome
 
 // ---------- queue ----------
 
-// What the queue check reads: the queue as it shows it (sf serve's run queue, or one built for sf
-// health), when the scheduler last started a ticket (queue.json's last_start) and when the newest
-// job was created (a start by hand).
 export interface QueueFacts {
   view: Pick<QueueView, 'held' | 'limit_hold' | 'running' | 'entries' | 'resource_blocked' | 'next_text'>;
   lastStart: string | undefined;
   newestJob: string | undefined;
 }
 
-// Why a queued ticket waits, as its row says it.
 function waitReason(row: QueueView['entries'][number]): string {
   if (row.retry !== null) {
     return `start failed (${row.retry.code}); next try ${localTime(row.retry.at)?.slice(11, 16) ?? row.retry.at}`;
@@ -330,11 +295,7 @@ function waitReason(row: QueueView['entries'][number]): string {
   return 'nothing holds it, yet it did not start';
 }
 
-// down when the queue is not held, not empty, nothing runs, and nothing started for 10 minutes
-// (since the last start, or since the oldest entry was queued when that is later). An entry whose
-// start could not fetch and whose next try is ahead (its row's retry) waits, it is not stuck: it
-// counts for neither, and a queue of such entries only is ok. While a busy machine holds the next
-// ticket back (the view's resource_blocked), its wait text (next_text) stands for the head's.
+// Skip tickets whose retry is pending. Count starts by hand as queue activity.
 export function checkQueue(facts: QueueFacts, nowMs: number): CheckOutcome {
   const { view } = facts;
   if (view.entries.length === 0) {
@@ -366,13 +327,11 @@ export function checkQueue(facts: QueueFacts, nowMs: number): CheckOutcome {
 export interface CommandResult {
   code: number | null;
   stdout: string;
-  // Set when the command could not start or did not end in time.
   error?: string;
 }
 export type CommandRunner = (command: string, args: readonly string[], timeoutMs: number) => Promise<CommandResult>;
 
-// Runs a command without input and without the Git hosts' tokens in its environment; killed after
-// timeoutMs. Never rejects.
+// Keep Git host tokens out of the child environment. Report timeouts and spawn errors in `error`.
 export const runCheckCommand: CommandRunner = (command, args, timeoutMs) => new Promise((resolve) => {
   let stdout = '';
   let settled = false;
@@ -399,19 +358,17 @@ export const runCheckCommand: CommandRunner = (command, args, timeoutMs) => new 
 
 export type PortProbe = (port: number, timeoutMs: number) => Promise<boolean>;
 
-// Whether something answers HTTP on 127.0.0.1:port (any status).
+// Any HTTP status shows that the port answers.
 export const httpAnswers: PortProbe = async (port, timeoutMs) => {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/`, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
     await response.body?.cancel().catch(() => undefined);
     return true;
-  } catch { // refused or timed out: nothing answers on the port
+  } catch { // Treat request failure as an absent listener.
     return false;
   }
 };
 
-// off without remote origins. Otherwise the remote listener answers on its port, and tailscale
-// serve status proxies to it.
 export async function checkRemote(origins: readonly string[], port: number, answers: PortProbe, run: CommandRunner): Promise<CheckOutcome> {
   if (origins.length === 0) {
     return off('no remote origins (SF_DASHBOARD_REMOTE_ORIGINS)');
@@ -434,20 +391,17 @@ export async function checkRemote(origins: readonly string[], port: number, answ
 export type ForgeTarget = Extract<ForgeChoice, { ok: true }>;
 
 export interface LoginsCheckOptions {
-  // The Claude CLI the factory runs; undefined: not checked.
+  // Undefined skips this login check.
   claudePath: string | undefined;
-  // The Codex CLI of the gate; undefined (gate off): not checked.
+  // Undefined skips this login check.
   codexPath: string | undefined;
   run: CommandRunner;
-  // The forge tokens the registered workspaces use, one per host API and variable.
+  // One token per API URL and variable.
   forgeTargets(): Promise<ForgeTarget[]>;
   checkToken(target: ForgeTarget): Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
-// The Claude CLI and the Codex CLI are logged in (claude auth status, codex login status: exit 0),
-// and each forge token of a registered workspace is accepted by its host.
 export async function checkLogins(options: LoginsCheckOptions): Promise<CheckOutcome> {
-  // One answer per login: undefined when it is fine, else what is wrong; null when not checked.
   const cli = async (name: string, path: string | undefined, args: string[], fix: string): Promise<{ name: string; problem: string | undefined } | null> => {
     if (path === undefined) {
       return null;
@@ -473,8 +427,6 @@ export async function checkLogins(options: LoginsCheckOptions): Promise<CheckOut
   return answers.length === 0 ? off('nothing to log in to') : ok(`logged in: ${answers.map((answer) => answer.name).join(', ')}`);
 }
 
-// The forge tokens of the registered workspaces: each workspace's origin on a host whose token is
-// set, one per host API and variable.
 export async function forgeTargets(registry: Registry, origin: (checkout: string) => Promise<string | undefined>, choose: (origin: string | undefined) => ForgeChoice): Promise<ForgeTarget[]> {
   const targets = new Map<string, ForgeTarget>();
   for (const entry of Object.values(registry.workspaces)) {
@@ -490,8 +442,6 @@ export async function forgeTargets(registry: Registry, origin: (checkout: string
 
 const gigabytes = (bytes: number): string => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 
-// down when the file system of a path (the state directory, a worktree root) has less than 10 %
-// or less than 5 GB free.
 export async function checkDisk(paths: readonly string[], space: FreeSpace): Promise<CheckOutcome> {
   const seen = new Set<number>();
   const low: string[] = [];
@@ -514,8 +464,7 @@ export async function checkDisk(paths: readonly string[], space: FreeSpace): Pro
 
 // ---------- sandboxes ----------
 
-// A fresh orphan scan (OrphanWatch of sandbox-reaper.ts); down when a pid it found was also found
-// by the previous scan, so the reaper did not end it. The first scan is never down.
+// The sandbox check reports down only when two consecutive scans find the same orphan PID.
 export async function checkSandboxes(scan: () => Promise<{ found: number; persisting: number[] }>): Promise<CheckOutcome> {
   const { found, persisting } = await scan();
   if (persisting.length > 0) {
@@ -526,9 +475,7 @@ export async function checkSandboxes(scan: () => Promise<{ found: number; persis
 
 // ---------- digest ----------
 
-// off when no digest is scheduled. down when it was missed (a due slot, dueSlot, with no scheduled
-// digest started at or after it, more than 30 minutes past), or when the last scheduled digest's
-// record has an error. ok names the times.
+// A manual digest run does not count as evidence that the scheduler ran.
 export async function checkDigest(registry: Registry, digests: Pick<DigestStore, 'list'>, now: Date): Promise<CheckOutcome> {
   if (!digestFollowed(registry)) {
     return off('no digest scheduled (no workspace follows)');
@@ -548,7 +495,6 @@ export async function checkDigest(registry: Registry, digests: Pick<DigestStore,
 
 // ---------- the list ----------
 
-// What the checks are run with: sf serve's and sf health's each (src/cli.ts).
 export interface HealthDeps {
   now(): Date;
   mcp(): Promise<{ port: number | undefined; token: string | undefined }>;
@@ -560,8 +506,7 @@ export interface HealthDeps {
   tunnelScript: string;
   jobs: Omit<JobsCheckOptions, 'nowMs'>;
   queue(): Promise<QueueFacts>;
-  // The remote origins and the remote listener's port, read when the check runs (an invalid setting
-  // makes the check down).
+  // Read settings on each check so an invalid setting marks the check down.
   remote(): { origins: readonly string[]; port: number };
   answers: PortProbe;
   run: CommandRunner;
@@ -573,7 +518,6 @@ export interface HealthDeps {
   digests: Pick<DigestStore, 'list'>;
 }
 
-// Each check's run, by id.
 function runners(deps: HealthDeps): Record<HealthId, () => Promise<CheckOutcome>> {
   return {
     mcp: async () => {
@@ -595,8 +539,7 @@ function runners(deps: HealthDeps): Record<HealthId, () => Promise<CheckOutcome>
   };
 }
 
-// One check's run that never throws and never takes longer than timeoutMs: a failure or a timeout
-// is down with its reason.
+// Throws and rejections become down. A timeout returns down without cancelling the check.
 export async function guarded(work: () => Promise<CheckOutcome>, timeoutMs = CHECK_TIMEOUT_MS): Promise<CheckOutcome> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<CheckOutcome>((resolve) => {
@@ -612,24 +555,20 @@ export async function guarded(work: () => Promise<CheckOutcome>, timeoutMs = CHE
 
 const labelOf = (id: HealthId): string => HEALTH_CHECKS.find((check) => check.id === id)!.label;
 
-// Runs the checks of ids (all by default) at once; each since is the run's time.
 export async function runChecks(deps: HealthDeps, ids: readonly HealthId[] = HEALTH_CHECKS.map((check) => check.id), timeoutMs = CHECK_TIMEOUT_MS): Promise<HealthCheck[]> {
   const run = runners(deps);
   const since = deps.now().toISOString();
   return Promise.all(ids.map(async (id) => ({ id, label: labelOf(id), ...(await guarded(run[id], timeoutMs)), since })));
 }
 
-// The light's colour: red when any check is down, else yellow when any recovers, else green.
 export function overall(checks: readonly HealthCheck[]): 'red' | 'yellow' | 'green' {
   return checks.some((check) => check.status === 'down') ? 'red' : checks.some((check) => check.status === 'recovering') ? 'yellow' : 'green';
 }
 
-// sf health's exit code: 0 all ok or off, 3 any recovering and none down, 1 any down.
 export function healthExitCode(checks: readonly HealthCheck[]): number {
   return { red: 1, yellow: 3, green: 0 }[overall(checks)];
 }
 
-// sf health's rows: one per check, its status, label and detail.
 export function healthLines(checks: readonly HealthCheck[]): string[] {
   const width = Math.max(...checks.map((check) => check.label.length));
   return checks.map((check) => `${check.status.toUpperCase().padEnd(10)} ${check.label.padEnd(width)}  ${check.detail}`);
@@ -642,17 +581,15 @@ export interface HealthMonitorOptions {
   loginsEveryMs?: number;
   notifyAfterMs?: number;
   timeoutMs?: number;
-  // Called after a pass in which any status changed (the dashboard's health event; a changed detail
-  // alone is read with GET api/health); never throws.
+  // Called on status changes only. Must not throw.
   onChange?: (checks: HealthCheck[]) => void;
-  // A check down for notifyAfterMs, or ok again after it was notified down; never rejects.
+  // Must not reject.
   notify?: (notification: Notification) => Promise<unknown>;
-  // The recovery (src/recovery.ts): each pass's results as they are shown and notified; never throws.
+  // Adjusts results before display and notifications. Must not throw.
   recover?: (results: HealthCheck[]) => HealthCheck[];
 }
 
-// sf serve's checks: every everyMs, logins every loginsEveryMs; the last result kept, since moved
-// on a status change only. A pass never overlaps the previous one.
+// Reuse the in-flight check promise to prevent overlapping monitor passes.
 export class HealthMonitor {
   readonly #deps: HealthDeps;
   readonly #everyMs: number;
@@ -663,7 +600,7 @@ export class HealthMonitor {
   readonly #notify: (notification: Notification) => Promise<unknown>;
   readonly #recover: (results: HealthCheck[]) => HealthCheck[];
   readonly #checks = new Map<HealthId, HealthCheck>();
-  // Each check out of ok and off: since when (recovering does not break it), or notified once down.
+  // Recovering keeps the outage clock running.
   readonly #outages = new Map<HealthId, number | 'notified'>();
   #loginsAt: number | undefined;
   #timer: NodeJS.Timeout | undefined;
@@ -680,12 +617,10 @@ export class HealthMonitor {
     this.#recover = options.recover ?? ((results) => results);
   }
 
-  // The last result, in the checks' order; [] before the first pass ended.
   list(): HealthCheck[] {
     return HEALTH_CHECKS.map((check) => this.#checks.get(check.id)).filter((check): check is HealthCheck => check !== undefined);
   }
 
-  // One pass (the one running, when one runs).
   check(): Promise<void> {
     this.#pass ??= this.#run().finally(() => (this.#pass = undefined));
     return this.#pass;
@@ -713,7 +648,7 @@ export class HealthMonitor {
     }
   }
 
-  // One notification once a check is down notifyAfterMs after it left ok and off, one when it is back.
+  // Send recovery only for an outage that was reported. Off also ends the outage.
   #notifyChange(result: HealthCheck): void {
     const atMs = Date.parse(result.since);
     const outage = this.#outages.get(result.id) ?? atMs;
@@ -729,7 +664,6 @@ export class HealthMonitor {
     }
   }
 
-  // The first pass now, then every everyMs.
   start(): void {
     void this.check();
     this.#timer = setInterval(() => void this.check(), this.#everyMs).unref();

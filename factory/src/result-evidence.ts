@@ -1,30 +1,5 @@
-// The output evidence of the command steps' results (src/review-results.ts: the workspace's tests,
-// the merge check's rounds, the e2e command): the command's combined stdout and stderr as it comes,
-// bounded to its last MAX_EVIDENCE_BYTES (OutputTail), cut to its first whole line, cleaned as the
-// classic records clean output, redacted as reviewer output is (Redactor.freeText) with each line
-// that shows or names a home file replaced by a fixed line (Redactor.maskedLog) and kept as
-// evidence/<step>/<attempt>/output.log of the job's directory, mode 0600, beside the attempt's
-// result (empty for a test command that printed nothing). Unless the output is withheld whole (Redactor.maskedLog: an environment dump among others), the redaction cannot be built
-// or the file cannot be written: then the result says so in omissions, with a fixed reason. The
-// write, for every attempt, a log or not: the attempt's id first, claimed by an exclusive mkdir of
-// its own folder (a taken id tries a fresh one), the log through a temp file and a rename, then the
-// result under that same id (writeResultAt), which never retries under another; a result that
-// cannot be written takes its folder with it. An attempt whose folder cannot be claimed (a linked
-// or unwritable evidence folder, every try taken) records no result. Nothing here throws to the
-// classic code: any failure is logged as one fixed line.
-// An e2e attempt also keeps its runner's report (src/e2e-artifacts.ts), sanitized with the same
-// redaction (sanitizeArtifacts) after its log, in the same folder and the same way: summary.txt and
-// failed-<N>.png (N: the screenshot's position in the runner's manifest) as evidence, its exclusions
-// on the result, every file not kept as an omission; a file that cannot be written is one too. An
-// e2e attempt of a workflow claim that opts into the E2E comparison keeps that comparison too, as
-// baseline-comparison.txt (keepComparison), before its report; the target run's output is never kept.
-// The dashboard's capture (saveDashboardScreenshots) keeps its screenshots the same way, as
-// dashboard-<N>.png beside its result, but throws on any failure: its caller stops the job. The
-// paired screenshots (recordVisualResult) keep theirs as <role>-<index>.png under the checkpoint's
-// own attempt id, never another, and throw too, taking back what they wrote.
-// The dashboard reads a file back only through evidenceBytes: one its result lists, a regular file
-// of at most MAX_EVIDENCE_BYTES (a screenshot: MAX_SCREENSHOT_BYTES) in the attempt's own folder,
-// no link on the way.
+// Store command logs and screenshots under evidence/<step>/<attempt> in the job directory.
+// Write evidence before publishing its result. Readers serve only evidence listed in that result.
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
@@ -45,32 +20,22 @@ import { cleanOutput } from './test-command.js';
 import type { VisualCollection } from './visual-artifacts.js';
 import { VISUAL_REASONS, VISUAL_ROLES, VISUAL_STEP, type VisualCase, visualEvidence, visualFolder } from './visual-result.js';
 
-// The most of an output a log keeps, and the largest evidence file the dashboard serves, in bytes.
+// Output and non-screenshot evidence use this byte limit.
 export const MAX_EVIDENCE_BYTES = 256 * 1024;
-// The name of an attempt's output log in its folder.
 export const EVIDENCE_LOG = 'output.log';
-// How many fresh ids a claim tries when an attempt's folder is taken already.
 const CLAIM_TRIES = 3;
 
-// The BEGIN and END markers of a private key block: the redaction matches a key from its BEGIN
-// marker on (to its END marker, or the text's end), so the lines of a key whose BEGIN marker was
-// cut off would pass it. They are read on bytes decoded as latin1 (one character per byte; the
-// markers are ASCII) and normalized as cleanOutput normalizes output before the redaction sees it:
-// its escape sequences removed, then its NULs (cleanOutput's patterns, in its order).
+// Track private key markers before cutting the tail. Without BEGIN, the remaining key would
+// escape redaction. Use Latin-1 for byte offsets. Strip ANSI and NULs as cleanOutput does.
 const KEY_MARKER = /-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/gu;
 const KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY-----/u;
 // eslint-disable-next-line no-control-regex
 const NORMALIZED_OUT = [/\u001b\[[0-9;?]*[ -/]*[@-~]/gu, /\0/gu];
-// The raw bytes before each new chunk read again with it: enough for an escape sequence left
-// unfinished at a chunk's end and the longest marker (with sequences inside it) that runs on into
-// the next chunk.
+// Keep some bytes across chunks so split markers and escape sequences can match.
 const MARKER_CARRY = 256;
 
-// Raw text (latin1) as the markers are read: normalized, and where each normalized character stands
-// in the raw text, so a match can be placed among the raw bytes.
 function normalized(raw: string): { text: string; rawEnd: (end: number) => number } {
   let text = raw;
-  // at[i]: the raw index of the i-th character of text.
   let at = Array.from({ length: raw.length }, (_, index) => index);
   for (const pattern of NORMALIZED_OUT) {
     let kept = '';
@@ -90,13 +55,11 @@ function normalized(raw: string): { text: string; rawEnd: (end: number) => numbe
     text = kept;
     at = keptAt;
   }
-  // The raw index just after the normalized character before end.
+  // Map an exclusive offset in normalized text back to the original byte offset.
   return { text, rawEnd: (end) => (end === 0 ? 0 : at[end - 1]! + 1) };
 }
 
-// Whether a private key is open after carry + fresh (raw latin1), starting from open: each marker
-// counts once, in the read where it ends among the fresh bytes (one that ends in the carry was
-// counted with the bytes before), and the last one decides (BEGIN opens, END closes).
+// Count each marker in the chunk where it ends, even when it starts in carry.
 function keyOpenAfter(carry: string, fresh: string, open: boolean): boolean {
   const read = normalized(carry + fresh);
   let state = open;
@@ -108,8 +71,6 @@ function keyOpenAfter(carry: string, fresh: string, open: boolean): boolean {
   return state;
 }
 
-// The bytes of a tail that starts inside an open key, redacted: from its start to the end of the
-// next END marker as [redacted], the rest as it is; all of it when no END marker follows.
 function redactOpenKey(bytes: Buffer): Buffer {
   const read = normalized(bytes.toString('latin1'));
   const end = KEY_END.exec(read.text);
@@ -117,20 +78,15 @@ function redactOpenKey(bytes: Buffer): Buffer {
   return end === null ? redacted : Buffer.concat([redacted, bytes.subarray(read.rawEnd(end.index + end[0].length))]);
 }
 
-// The last bytes of a command's output as they come: at most MAX_EVIDENCE_BYTES (and one chunk)
-// held at a time; received counts every byte. Of the bytes let go it keeps only whether they leave
-// a private key open, and their last MARKER_CARRY bytes.
+// Keep up to the byte limit plus one chunk. Track discarded key markers for tail redaction.
 export class OutputTail {
   readonly #chunks: Buffer[] = [];
   #held = 0;
-  // Whether the bytes held start in the middle of a line: the last byte let go was not an LF.
   #midLine = false;
-  // Whether the bytes let go end inside a private key (keyOpenAfter), and their last bytes (latin1).
   #keyOpen = false;
   #carry = '';
   received = 0;
 
-  // Takes the next chunk; the oldest chunks go once the rest holds MAX_EVIDENCE_BYTES without them.
   push(chunk: Buffer): void {
     if (chunk.length === 0) {
       return;
@@ -148,9 +104,7 @@ export class OutputTail {
     }
   }
 
-  // The bytes kept: lastBytes of what is held, then, when a private key is open where they start
-  // (keyOpenAfter the bytes let go and what lastBytes left out), redacted to the key's END marker
-  // (redactOpenKey). cut: when anything of the output was left out.
+  // Check whether the cut lands inside a key before passing the tail to text redaction.
   bytes(): { bytes: Buffer; cut: boolean } {
     const held = Buffer.concat(this.#chunks);
     const kept = lastBytes(held, this.#midLine);
@@ -159,10 +113,7 @@ export class OutputTail {
   }
 }
 
-// The last MAX_EVIDENCE_BYTES of bytes. When they start in the middle of a line (the bytes before
-// them, or before bytes itself when midLine, do not end with an LF), that partial line goes, up to
-// and with its LF, before any redaction sees it (a secret cut there would no longer match); one
-// without any LF is all partial line, so nothing is kept. cut: whether anything was left out.
+// Drop a partial first line because a secret cut there could escape redaction.
 export function lastBytes(bytes: Buffer, midLine = false): { bytes: Buffer; cut: boolean } {
   const over = bytes.length > MAX_EVIDENCE_BYTES;
   const tail = over ? bytes.subarray(bytes.length - MAX_EVIDENCE_BYTES) : bytes;
@@ -172,12 +123,8 @@ export function lastBytes(bytes: Buffer, midLine = false): { bytes: Buffer; cut:
   return { bytes: tail.subarray(tail.indexOf(0x0a) + 1 || tail.length), cut: true };
 }
 
-// The log of an output as kept: its tail cut first (OutputTail.bytes: lastBytes, and the rest of a
-// private key the cut began in left out), cleaned (cleanOutput), then redacted with each line that
-// shows or names a home file replaced (redactor.maskedLog), and bounded again, since a redaction may
-// lengthen it; withheld whole (undefined) when maskedLog withholds the cut text (an environment dump
-// among others). cut: whether anything of the output was left out; withheld, only when any: how
-// many of the kept lines are replaced ones.
+// Cap the tail again after masking because redaction can expand it.
+// Undefined means the whole log was withheld.
 export function logText(output: OutputTail, redactor: Pick<Redactor, 'maskedLog'>): { text: string; cut: boolean; withheld?: number } | undefined {
   const tail = output.bytes();
   const clean = cleanOutput(tail.bytes.toString('utf8'));
@@ -187,13 +134,10 @@ export function logText(output: OutputTail, redactor: Pick<Redactor, 'maskedLog'
   }
   const whole = Buffer.from(masked.text, 'utf8');
   const bounded = lastBytes(whole);
-  // A bound that left lines out may have left replaced ones out too: only those that start within
-  // the bytes kept count, found by where maskedLog put them (masked.at), never by their text, which
-  // a line of the output may have too.
+  // Count replaced lines by their offsets. The original output could contain the same marker.
   const from = whole.length - bounded.bytes.length;
   let withheld = masked.withheld;
   if (bounded.cut) {
-    // masked.at in order, each one's byte offset added up from the one before.
     let bytes = 0;
     let previous = 0;
     withheld = masked.at.filter((at) => {
@@ -205,9 +149,7 @@ export function logText(output: OutputTail, redactor: Pick<Redactor, 'maskedLog'
   return { text: bounded.bytes.toString('utf8'), cut: tail.cut || bounded.cut, ...(withheld > 0 ? { withheld } : {}) };
 }
 
-// Claims a fresh attempt id (from startedAt) for step in the job's directory: its folder
-// evidence/<step>/<attempt>/, made with an exclusive mkdir (a taken one tries a fresh id) under
-// folders that are each a directory of their own. Returns the id and the folder.
+// Claim the id by making its directory exclusively, so concurrent attempts cannot share files.
 async function claim(jobDir: string, step: CommandStep, startedAt: string): Promise<{ attempt: string; folder: string }> {
   await ownDir(jobDir);
   const stepDir = await ownDir(join(await ownDir(join(jobDir, 'evidence')), step));
@@ -225,8 +167,7 @@ async function claim(jobDir: string, step: CommandStep, startedAt: string): Prom
   }
 }
 
-// Writes one evidence file into its claimed folder: a complete temp file (0600, never an existing
-// one), then renamed to name; the temp file goes however it ends.
+// Rename a complete mode-0600 file into place so readers never see a partial write.
 async function writeEvidence(folder: string, name: string, data: string | Buffer): Promise<void> {
   const temp = join(folder, `.${name}.${randomUUID()}.tmp`);
   try {
@@ -243,13 +184,8 @@ async function writeEvidence(folder: string, name: string, data: string | Buffer
   }
 }
 
-// The note of an e2e attempt's summary.
 export const SUMMARY_NOTE = 'e2e run summary';
 
-// Keeps an e2e attempt's runner report in its claimed folder (folder, attempt): sanitized with the
-// redactor (undefined: none could be built), the summary as SUMMARY_EVIDENCE, each screenshot as
-// screenshotEvidence(its position), each listed in files.evidence; the exclusions on files; every
-// file not kept, or not written, in files.omissions.
 async function keepArtifacts(artifacts: E2eArtifacts, redactor: Redactor | undefined, step: CommandStep, own: { attempt: string; folder: string }, files: CommandFiles): Promise<void> {
   const sanitized = sanitizeArtifacts(artifacts, redactor);
   files.omissions.push(...sanitized.omissions);
@@ -257,7 +193,7 @@ async function keepArtifacts(artifacts: E2eArtifacts, redactor: Redactor | undef
     try {
       await writeEvidence(own.folder, name, data);
       files.evidence.push({ kind, path: `${evidenceFolder(step, own.attempt)}${name}`, note, producer: step, created_at: new Date().toISOString() });
-    } catch { // not kept (its temp file is gone): the result says so
+    } catch { // Artifact write failed. Record the omission.
       files.omissions.push({ kind, reason: 'write failed' });
     }
   };
@@ -272,13 +208,10 @@ async function keepArtifacts(artifacts: E2eArtifacts, redactor: Redactor | undef
   }
 }
 
-// The note of an e2e attempt's comparison.
 export const COMPARISON_NOTE = 'comparison with the frozen delivery target';
 
-// Keeps an e2e attempt's comparison (comparisonText: every label redacted, an ordinal for one
-// withheld, all of them without a redactor) in its claimed folder as COMPARISON_EVIDENCE, listed in
-// files.evidence; a text past MAX_EVIDENCE_BYTES, or one that cannot be written, is not kept (the
-// comparison has no omission: its absence leaves the comparison unproved, which defers any Fix).
+// There is no omission entry for a missing comparison. Without the file the comparison
+// is unproved, so a Fix is deferred.
 async function keepComparison(comparison: E2eBaselineComparison, redactor: Redactor | undefined, own: { attempt: string; folder: string }, files: CommandFiles): Promise<void> {
   const text = comparisonText(comparison, redactor);
   if (Buffer.byteLength(text, 'utf8') > MAX_EVIDENCE_BYTES) {
@@ -287,56 +220,41 @@ async function keepComparison(comparison: E2eBaselineComparison, redactor: Redac
   try {
     await writeEvidence(own.folder, COMPARISON_EVIDENCE, text);
     files.evidence.push({ kind: 'comparison', path: `${evidenceFolder('e2e', own.attempt)}${COMPARISON_EVIDENCE}`, note: COMPARISON_NOTE, producer: 'e2e', created_at: new Date().toISOString() });
-  } catch { // not kept (its temp file is gone): the comparison stays unproved
+  } catch { // Comparison write failed. The comparison remains unproved.
     return;
   }
 }
 
-// What a log note says it holds, and how many of its lines were withheld (logText's withheld).
 const noteOf = (cut: boolean, withheld = 0): string => `${cut
   ? `the last ${MAX_EVIDENCE_BYTES / 1024} KiB of the command's combined stdout and stderr, from its first whole line, redacted`
   : "the command's combined stdout and stderr, redacted"}${withheld === 0 ? '' : `; ${withheld} ${withheld === 1 ? 'line' : 'lines'} withheld: ${withheld === 1 ? 'it names' : 'they name'} a file of the home`}`;
 
-// One attempt of a command step, as its hook knows it once the classic outcome is settled.
 export interface CommandAttempt {
   step: CommandStep;
-  // The job's directory, and the iteration whose <stem>-<N>.json the result goes beside.
   jobDir: string;
   iteration: number;
   startedAt: string;
-  // The command's output as it came; undefined when no command ran (no log, and none is missing).
+  // Undefined when no command ran.
   output: OutputTail | undefined;
-  // An e2e run's report as collected after its sandbox exited (src/e2e-artifacts.ts); undefined when
-  // none was collected (another step, a run that never reached its sandbox).
   artifacts?: E2eArtifacts | undefined;
-  // An e2e run's comparison with the job's frozen delivery target (src/e2e-baseline-report.ts),
-  // kept as COMPARISON_EVIDENCE; undefined for every other run.
+  // Compares the run with the frozen delivery target. Never save the target run's output here.
   comparison?: E2eBaselineComparison | undefined;
 }
 
-// The files of an attempt as kept or why not, and an e2e attempt's exclusions.
 export interface CommandFiles {
   evidence: ResultEvidence[];
   omissions: ResultOmission[];
   exclusions?: string[];
 }
 
-// What a command step's mapping is given: the redaction (undefined when it could not be built), the
-// attempt's id, and its files as kept or why not.
+// Scrub is undefined if redaction could not be built.
 export type CommandMapping = (scrub: Scrub | undefined, attempt: string, files: CommandFiles) => ReviewResult;
 
-// The redaction of a site, as recordResult builds it: the worktree the command ran in, the factory's
-// tokens as literal secrets.
 const siteRedactor = async (site: ResultSite): Promise<Redactor> => new Redactor({ cwd: site.cwd, secrets: await factoryTokens({ stateDir: site.stateDir }) });
 
-// Records one attempt of a command step: the redaction of its site (site.cwd: where the command
-// ran; redactor builds it), the attempt's folder claimed, its log (when the command printed
-// anything: kept, or an omission with its reason; a test command that printed nothing: an empty
-// log), an e2e run's report (keepArtifacts), then its
-// result under the claimed id only.
-// Never throws: a failure anywhere (a claim that cannot be made too) is logged as resultGapLine only
-// (log), and a result that could not be written takes its claimed folder with it. Returns the
-// attempt's id once its result is written; undefined after a logged gap.
+// Publish under the claimed id. On a recording failure, try to remove its folder, log the gap
+// and return undefined. The supplied logger must not throw.
+// This records the command's outcome without changing it.
 export async function recordCommandResult(site: ResultSite, attempt: CommandAttempt, make: CommandMapping, options: { log?: (line: string) => void; redactor?: (site: ResultSite) => Promise<Redactor> } = {}): Promise<string | undefined> {
   const { step, jobDir, iteration, startedAt, output } = attempt;
   const classic = commandClassic(jobDir, step, iteration);
@@ -346,16 +264,13 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
     let redactor: Redactor | undefined;
     try {
       redactor = await (options.redactor ?? siteRedactor)(site);
-    } catch { // no redaction: no reason and no log is kept, the omission says why
+    } catch { // Redaction failed. Record the missing log below.
       redactor = undefined;
     }
-    // The attempt's id first, claimed by its folder, whatever the attempt keeps in it; a claim that
-    // cannot be made (a linked or unwritable evidence folder, every try taken) records nothing.
     const own = await claim(jobDir, step, startedAt);
     claimed = own;
     const files: CommandFiles = { evidence: [], omissions: [] };
-    // A test command that ran and printed nothing keeps an empty log: its run's only evidence, which
-    // the workflow's quality floor cites (an e2e run has its runner's summary; the others keep none).
+    // Keep an empty test log so silent tests can meet the quality floor's evidence requirement.
     const silent = output !== undefined && output.received === 0;
     const kept = redactor === undefined || output === undefined ? undefined
       : silent ? (step === 'tests' ? { text: '', cut: false } : undefined) : logText(output, redactor);
@@ -367,7 +282,7 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
       try {
         await writeEvidence(own.folder, EVIDENCE_LOG, kept.text);
         files.evidence.push({ kind: 'log', path: `${evidenceFolder(step, own.attempt)}${EVIDENCE_LOG}`, note: noteOf(kept.cut, kept.withheld), producer: step, created_at: new Date().toISOString() });
-      } catch { // the log could not be kept (its temp file is gone): the result says so, under the claimed id
+      } catch { // Log write failed. Record the omission under the claimed id.
         files.omissions.push({ kind: 'log', reason: 'write failed' });
       }
     }
@@ -379,7 +294,7 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
     }
     await writeResultAt(classic, make(redactor, own.attempt, files));
     return own.attempt;
-  } catch { // the shadow record only: its folder goes, the gap is logged, the classic outcome is untouched
+  } catch { // Recording failed. Try to clean up and log the gap.
     if (claimed !== undefined) {
       await rm(claimed.folder, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -388,20 +303,13 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
   }
 }
 
-// The most bytes one attempt of the dashboard's capture keeps (each screenshot: MAX_SCREENSHOT_BYTES).
 export const MAX_DASHBOARD_ATTEMPT_BYTES = 8 * 1024 * 1024;
 
-// One screenshot of the dashboard's capture: its label (DASHBOARD_NOTE: "#board [light]") and its PNG.
 export interface DashboardShot {
   label: string;
   png: Buffer;
 }
 
-// Why a set of screenshots cannot be kept as the capture of expected (the labels in their order),
-// or undefined: every expected label once, a page and a theme each (DASHBOARD_NOTE), in pairs of
-// one page light then dark (pairedDashboardLabels), exactly one screenshot of each and none else,
-// each a PNG (PNG_SIGNATURE) of at most MAX_SCREENSHOT_BYTES, all of them together at most
-// MAX_DASHBOARD_ATTEMPT_BYTES.
 function unkeptShots(expected: readonly string[], shots: readonly DashboardShot[]): string | undefined {
   if (!pairedDashboardLabels(expected)) {
     return 'the expected pages and themes are not a set of page and theme labels';
@@ -424,15 +332,8 @@ function unkeptShots(expected: readonly string[], shots: readonly DashboardShot[
   return undefined;
 }
 
-// Keeps the dashboard's capture of the job's iteration (jobDir: the job's directory) as one attempt
-// that started at startedAt, and returns its result: the shots checked against expected first
-// (unkeptShots), the attempt's folder claimed (claim), each shot written as dashboard-<N>.png in the
-// order of expected (writeEvidence, the note its label), every file read back through evidenceBytes
-// and compared byte for byte with the folder holding exactly those files, and only then the result
-// published with expected as its dashboard_expected_labels, in the same file (writeResultAt, linked
-// into place once: nothing replaces it). Throws
-// dashboard_screenshots_missing with the reason when the shots cannot be kept, and whatever the
-// claim, a write or the publication threw otherwise; after the claim, the folder goes with it.
+// Publish only after the folder contains exactly the expected screenshots and they read back
+// byte for byte. On failure, try to remove the claimed folder and rethrow.
 export async function saveDashboardScreenshots(jobDir: string, iteration: number, startedAt: string, expected: readonly string[], shots: readonly DashboardShot[]): Promise<ReviewResult> {
   const reason = unkeptShots(expected, shots);
   if (reason !== undefined) {
@@ -467,15 +368,8 @@ export async function saveDashboardScreenshots(jobDir: string, iteration: number
   }
 }
 
-// Publishes the paired screenshots of the job's iteration as the checkpoint's own attempt (attempt,
-// begun at startedAt; src/visual-result.ts): with PNGs to keep, its folder evidence/visual/<attempt>/
-// claimed exclusively (one mkdir, never another id; every folder on the way one of its own), each
-// PNG written as <role>-<index>.png noted by its role; then the result (pass for a complete
-// collection, else needs_human with its reason, VISUAL_REASONS.incomplete when it gives none),
-// published once under that attempt (writeResultAt), read back through readCommandAttempt as exactly
-// the bytes written, each PNG through evidenceBytes as written, the folder holding those files alone.
-// Returns the result and the SHA-256 of its bytes. Throws whatever failed; after the claim, the
-// folder and a result file this call linked go with it (nothing it does not own is removed).
+// Use the checkpoint's own attempt id. Verify the published result and screenshots by reading
+// them back. On failure, try to remove only the result and folder this call created.
 export async function recordVisualResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, attempt: string, startedAt: string, compared: { target_commit: string | null; change_tree: string | null }, collection: Pick<VisualCollection, 'complete' | 'profile_sha256' | 'cases' | 'reason' | 'omissions'>): Promise<{ result: ReviewResult; sha256: string }> {
   if (!ATTEMPT_ID.test(attempt)) {
     throw new FactoryError('invalid_input', 'A visual result needs its attempt id.');
@@ -533,21 +427,15 @@ export async function recordVisualResult(jobs: JobStore, job: Pick<Job, 'workspa
   }
 }
 
-// Whether path is a directory of its own: not a symbolic link, a directory.
 async function isOwnDirectory(path: string): Promise<boolean> {
   const found = await lstat(path).catch(() => undefined);
   return found !== undefined && !found.isSymbolicLink() && found.isDirectory();
 }
 
-// The largest evidence file of a kind the dashboard serves, in bytes: a screenshot's
-// MAX_SCREENSHOT_BYTES, every other's MAX_EVIDENCE_BYTES.
 export const evidenceLimit = (kind: ResultEvidence['kind']): number => (kind === 'screenshot' ? MAX_SCREENSHOT_BYTES : MAX_EVIDENCE_BYTES);
 
-// The bytes of an evidence file the result lists at path (relative to the job's directory jobDir):
-// the job's directory, evidence, the step's and the attempt's folders each a directory of its own,
-// the file itself a regular file of a single link directly in the attempt's folder, of at most the limit of the kind
-// of the result's first entry at path (evidenceLimit), opened without following a link and measured
-// again once open. Undefined otherwise, or when it cannot be read.
+// Serve only a listed file in the attempt's own folder. Check the opened file still has the
+// same device and inode and only one link. Bound reads even if the file grows.
 export async function evidenceBytes(jobDir: string, result: ReviewResult, path: string): Promise<Buffer | undefined> {
   const folder = evidenceFolder(result.step, result.attempt);
   const name = path.slice(folder.length);
@@ -570,7 +458,7 @@ export async function evidenceBytes(jobDir: string, result: ReviewResult, path: 
   let handle;
   try {
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-  } catch { // gone, or a link since the lstat: nothing to serve
+  } catch { // The file could not be opened safely. Serve nothing.
     return undefined;
   }
   try {
@@ -589,7 +477,7 @@ export async function evidenceBytes(jobDir: string, result: ReviewResult, path: 
       read += bytesRead;
     }
     return read > limit ? undefined : buffer.subarray(0, read);
-  } catch { // a read that failed: nothing to serve
+  } catch { // The file could not be read. Serve nothing.
     return undefined;
   } finally {
     await handle.close();

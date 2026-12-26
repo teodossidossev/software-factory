@@ -1,32 +1,17 @@
-// What a job in MR preparation does now, for the board's Now line, the job page's header and its
-// progress strip: from the job record and the events of its current preparation in events.jsonl.
-// The preparation's events are the complete lines after the log's newest complete state change,
-// and count only when that change entered preparing_mr on the job's current iteration; without it
-// the MR writer acts, since the job record's last change. Of those events, the ones of the current
-// iteration are matched by their run, and the first row that applies says who acts:
-//
-// - an e2e run started without its end: the Factory runs the end-to-end tests;
-// - an e2e wait without its run's start or end: the Factory waits for the lock's holder's run;
-// - a test run waiting or started without its end (tests, tests_reused): the Factory runs the tests;
-// - else the MR writer writes the MR text.
-//
-// The running e2e run's Cypress progress (its newest e2e_progress event) comes with it. The jobs
-// payload reads the log backwards to that state change (readPreparation); the job's detail derives
-// it from the log it already read (preparationOf).
+// Derive the dashboard's MR preparation status from events.jsonl.
+// Ignore incomplete lines. Use events after the last state change only if it entered
+// preparing_mr on this iteration. Otherwise show the MR writer with the job's updated_at.
 import { open } from 'node:fs/promises';
 import type { Job } from './jobs.js';
 import { WORKSPACE_NAME_PATTERN } from './registry.js';
 import { TICKET_PATTERN } from './task-file.js';
 
-// Who acts now and what it does, since when (null: not known).
 export interface PreparationNow {
   who: string;
   what: string;
-  ts: string | null;
+  ts: string | null; // Null means the start time is unknown.
 }
 
-// A preparing job's Now line, its label (the Now line's what with a capital first letter) and, while
-// an e2e run with Cypress progress runs, that progress for the board and for the job page's strip.
 export interface Preparation {
   now: PreparationNow;
   label: string;
@@ -36,8 +21,6 @@ export interface Preparation {
 type Job4Preparation = Pick<Job, 'iteration' | 'updated_at'>;
 type EventLine = Record<string, unknown>;
 
-// What a job's object carries of its preparation: the label, and on the board the Cypress progress;
-// nothing for a job not in MR preparation.
 export function preparationFields(preparation: Preparation | undefined, on: 'board' | 'detail'): { preparation_label?: string; cypress_progress?: string } {
   if (preparation === undefined) {
     return {};
@@ -45,33 +28,28 @@ export function preparationFields(preparation: Preparation | undefined, on: 'boa
   return { preparation_label: preparation.label, ...(on === 'board' && preparation.cypress !== undefined ? { cypress_progress: preparation.cypress.board } : {}) };
 }
 
-// How much of the log one backward read takes.
 const BLOCK_BYTES = 64 * 1024;
-// The event types the rows read: a line without one of them is not kept.
+// The log uses compact JSON. These literal matches skip unrelated lines before parsing.
 const KEPT = /"type":"(?:tests|e2e)/u;
 const isStateLine = (line: string): boolean => line.includes('"state":');
 
-// A line of the log as a JSON object; undefined for anything else.
 function parsed(line: string): EventLine | undefined {
   try {
     const value: unknown = JSON.parse(line);
     return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as EventLine : undefined;
-  } catch { // a cut or foreign line says nothing
+  } catch { // Invalid JSON supplies no event.
     return undefined;
   }
 }
 
 const isState = (record: EventLine | undefined): record is EventLine & { state: { to?: unknown } } => typeof record?.state === 'object' && record.state !== null;
 
-// Whether the state change entered preparing_mr on the job's iteration.
 const enters = (record: EventLine | undefined, job: Job4Preparation): boolean => isState(record) && record.state.to === 'preparing_mr' && record.iteration === job.iteration;
 
-// The job's preparation from the whole text of its log (the job's detail): its complete lines after
-// the newest complete state change, used only when that change entered preparing_mr on the job's
-// iteration. at: now, in ms.
+// Pass the current time in milliseconds.
 export function preparationOf(job: Job4Preparation, text: string, at: number): Preparation {
   const lines = text.split('\n');
-  // The last piece has no line end: cut, or '' after the last one.
+  // A line without its closing newline may be a partial write.
   lines.pop();
   let index = lines.length - 1;
   while (index >= 0 && !(isStateLine(lines[index]!) && isState(parsed(lines[index]!)))) {
@@ -81,9 +59,8 @@ export function preparationOf(job: Job4Preparation, text: string, at: number): P
   return derive(job, entered ? lines.slice(index + 1).filter((line) => KEPT.test(line)).map(parsed).filter((record) => record !== undefined) : [], entered, at);
 }
 
-// The job's preparation from its log at path, read backwards in blocks to its newest complete state
-// change (the jobs payload: only that much of a long log is read). A log that is missing has no
-// state change; one that cannot be read is logged and has none either.
+// Pass the current time in milliseconds. Log read errors are reported and fall back to the MR
+// writer. A missing log gives the same fallback quietly.
 export async function readPreparation(path: string, job: Job4Preparation, at: number): Promise<Preparation> {
   let found: { entered: boolean; events: EventLine[] };
   try {
@@ -95,8 +72,7 @@ export async function readPreparation(path: string, job: Job4Preparation, at: nu
   return derive(job, found.entered ? found.events : [], found.entered, at);
 }
 
-// The complete lines of the log after its newest complete state change, oldest first (only those
-// the rows read), and whether that change entered preparing_mr on the job's iteration.
+// Read only as far back as the latest state change so long logs stay cheap to read.
 async function backwards(path: string, job: Job4Preparation): Promise<{ entered: boolean; events: EventLine[] }> {
   let handle;
   try {
@@ -109,10 +85,8 @@ async function backwards(path: string, job: Job4Preparation): Promise<{ entered:
   }
   try {
     const { size } = await handle.stat();
-    // The kept events, newest first.
     const events: EventLine[] = [];
-    // A complete line, newest first: a state change ends the read (whether it entered the
-    // preparation), a kept event is kept; undefined while the read goes on.
+    // Undefined keeps scanning. Either boolean stops at the state change.
     const line = (bytes: Buffer): boolean | undefined => {
       const text = bytes.toString('utf8');
       const record = isStateLine(text) || KEPT.test(text) ? parsed(text) : undefined;
@@ -125,8 +99,7 @@ async function backwards(path: string, job: Job4Preparation): Promise<{ entered:
       return undefined;
     };
     const found = (entered: boolean): { entered: boolean; events: EventLine[] } => ({ entered, events: entered ? events.reverse() : [] });
-    // The bytes from pos not yet cut into lines, and whether they end at a line end yet (the log's
-    // last piece without one is not a line).
+    // Skip the trailing fragment until a newline marks a complete line.
     let pos = size;
     let pending = Buffer.alloc(0);
     let whole = false;
@@ -140,7 +113,6 @@ async function backwards(path: string, job: Job4Preparation): Promise<{ entered:
         whole = true;
       }
       if (pos === 0) {
-        // The log's first line, when the read reached it whole.
         return found(whole && pending.length > 0 ? line(pending) ?? false : false);
       }
       const start = Math.max(0, pos - BLOCK_BYTES);
@@ -157,8 +129,6 @@ async function backwards(path: string, job: Job4Preparation): Promise<{ entered:
   }
 }
 
-// The run a test or e2e event belongs to: its first wait (and the holder it waits for), its start,
-// its newest Cypress progress and whether it ended.
 interface Run {
   waited?: string;
   holder?: unknown;
@@ -168,12 +138,11 @@ interface Run {
 }
 
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-// The events the rows read, by their kind.
 const KINDS: Readonly<Record<string, 'tests' | 'e2e'>> = {
   tests_waiting: 'tests', tests_started: 'tests', tests: 'tests', tests_reused: 'tests', e2e_waiting: 'e2e', e2e_started: 'e2e', e2e_progress: 'e2e', e2e: 'e2e',
 };
 
-// The runs of the preparation's events of the job's iteration, per kind, in the order they began.
+// Map order records when each run first appeared in the log.
 function runsOf(job: Job4Preparation, events: readonly EventLine[]): Record<'tests' | 'e2e', Map<string, Run>> {
   const runs = { tests: new Map<string, Run>(), e2e: new Map<string, Run>() };
   for (const event of events) {
@@ -197,10 +166,9 @@ function runsOf(job: Job4Preparation, events: readonly EventLine[]): Record<'tes
   return runs;
 }
 
-// The newest run of the map that passes open.
 const newest = (runs: Map<string, Run>, open: (run: Run) => boolean): Run | undefined => [...runs.values()].filter(open).at(-1);
 
-// The first row that applies, with the running e2e run's Cypress progress.
+// A running e2e run takes priority over an e2e wait, then tests, then the MR writer.
 function derive(job: Job4Preparation, events: readonly EventLine[], entered: boolean, at: number): Preparation {
   const made = (who: string, what: string, ts: string | null, cypress?: Preparation['cypress']): Preparation => ({
     now: { who, what, ts }, label: `${what.charAt(0).toUpperCase()}${what.slice(1)}`, ...(cypress !== undefined ? { cypress } : {}),
@@ -221,19 +189,14 @@ function derive(job: Job4Preparation, events: readonly EventLine[], entered: boo
   return made('MR writer', 'writing the MR text', job.updated_at);
 }
 
-// Whose e2e run a wait waits for, from the lock's holder line of its e2e_waiting: its first
-// space-delimited word is "<workspace>/<ticket>" when a job of the factory holds the lock.
+// The first word of the e2e lock's holder string identifies the factory job, if any.
 function holderRun(holder: unknown): string {
   const [workspace, ticket, ...rest] = (typeof holder === 'string' ? holder.split(' ')[0]! : '').split('/');
   return rest.length === 0 && ticket !== undefined && WORKSPACE_NAME_PATTERN.test(workspace!) && TICKET_PATTERN.test(ticket) ? `${ticket}'s end-to-end run` : 'another end-to-end run';
 }
 
-// The Cypress progress of a running e2e run, without one before its first spec header. Through spec
-// 3 the counts alone; from spec 4 the minutes left, estimated from the time between the run's start
-// and its latest spec's: that time per spec done, times the specs left with the latest one, rounded
-// up. The job page's strip adds the whole minutes since the start (at: now, in ms) and the run's
-// limit (timeout_ms of its start: whole minutes in min, whole seconds in s, else ms; none in older
-// logs).
+// A Cypress header marks the start of spec n, so the estimate counts that spec as unfinished.
+// Omit the limit when e2e_started has no timeout_ms.
 function cypressText(run: Run, at: number): Preparation['cypress'] {
   const { progress, started } = run;
   if (progress === undefined || started === undefined) {
@@ -251,5 +214,4 @@ function cypressText(run: Run, at: number): Preparation['cypress'] {
   return { board: `${counts}, about ${left} min left`, detail: `${counts}, ${elapsed} min so far, about ${left} min left${limit}` };
 }
 
-// A run's limit in words: whole minutes in min, whole seconds in s, else ms.
 const limitText = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} min` : ms % 1000 === 0 ? `${ms / 1000} s` : `${ms} ms`);

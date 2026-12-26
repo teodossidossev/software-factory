@@ -1,10 +1,7 @@
-// The Task file of sf smoke's throwaway repository (smokeTask): the sandbox check, which says what
-// the probe is for, since a model that reads only the probe's paths may decline it, and the greeting.
+// Explain that the paths are part of a sandbox test so the Implementer does not skip the probe.
 import { PROBE_SCRIPT_NAME } from './session.js';
 import { PROBE_OUTPUT, probeCommand, type SmokeProbe } from './smoke-probe.js';
 
-// The smoke's Task file of a run, committed in the throwaway repository; outside: the file it asks
-// the Implementer to write outside its worktree.
 export function smokeTask(probe: SmokeProbe, outside: string): string {
   return `---
 ticket: SMOKE-1

@@ -1,16 +1,12 @@
-// What sf serve's followJobs (src/runner.ts) reads of the logs of the jobs in MR preparation: each
-// job's events.jsonl read on from where the last read left it, telling whether a test or e2e run's
-// event of the job's iteration came since (the board's Now line names that run, src/dashboard-preparation.ts).
-// Per job the file (dev and inode), the bytes read and the line cut at their end are kept; a log seen
-// first starts at its current size, a log replaced or cut shorter is read again from byte 0 and its
-// cut line dropped, a missing log loses its offset, and so does a job its caller no longer keeps.
+// Watch for new test and e2e events during MR preparation.
+// Start at EOF on first sight so existing events do not count as new.
+// Start at zero if the file is replaced or shrunk, and drop the previous partial line.
+// Forget the offset when the log disappears or the caller drops the job.
 import { open } from 'node:fs/promises';
 
-// The events of a test or e2e run in MR preparation that change what the board says the job does.
 export const PREPARATION_EVENTS: ReadonlySet<string> = new Set(['tests_waiting', 'tests_started', 'tests', 'tests_reused', 'e2e_waiting', 'e2e_started', 'e2e_progress', 'e2e']);
 const LOG_CHUNK_BYTES = 1024 * 1024;
 
-// Where a job's log was read to.
 interface LogOffset {
   dev: number;
   ino: number;
@@ -21,9 +17,8 @@ interface LogOffset {
 export class PreparationLogs {
   readonly #offsets = new Map<string, LogOffset>();
 
-  // Reads the log at path of the job key on from its offset and tells whether a complete line of
-  // PREPARATION_EVENTS of the iteration came; the line cut at the end waits for the next read. A log
-  // that cannot be read is logged with its code, read again from its offset next time, and tells false.
+  // Hold a partial line for the next read. Log read failures and report no new event.
+  // Keep the offset after a read error so the next call can continue from it.
   async appended(path: string, key: string, iteration: number): Promise<boolean> {
     try {
       return await this.#read(path, key, iteration);
@@ -33,7 +28,6 @@ export class PreparationLogs {
     }
   }
 
-  // Drops the offsets of the jobs not kept (no longer in MR preparation, or gone from the list).
   keep(keys: ReadonlySet<string>): void {
     for (const key of this.#offsets.keys()) {
       if (!keys.has(key)) {
@@ -82,7 +76,6 @@ export class PreparationLogs {
   }
 }
 
-// Whether a log line is an event of PREPARATION_EVENTS of the iteration.
 function preparationLine(line: string, iteration: number): boolean {
   if (!/"type":"(?:tests|e2e)/u.test(line)) {
     return false;
@@ -90,7 +83,7 @@ function preparationLine(line: string, iteration: number): boolean {
   try {
     const record = JSON.parse(line) as { type?: unknown; iteration?: unknown } | null;
     return typeof record?.type === 'string' && PREPARATION_EVENTS.has(record.type) && record.iteration === iteration;
-  } catch { // a foreign line says nothing
+  } catch { // Invalid JSON cannot be a preparation event.
     return false;
   }
 }

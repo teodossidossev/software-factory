@@ -1,7 +1,7 @@
-// What a claim on the workflow engine decides and what holds for its job from then on: what a Task may
+// What a claim freezes: what a Task may
 // not decide about the last review, by the claim (src/workspace-engine.ts's checkRoutingNow) and by the
 // snapshot, and which refusal comes first when the Task has another fault too; the refusal of a Task
-// that changes the routing; the frozen engine of a run, which a later write of the same run keeps;
+// that changes the routing; which claim fields survive a write to the same run;
 // Accept hidden on a workflow job's unavailable check; readyStep when the hand-over's gate does not go,
 // through the real Core.transition; the budget after a Simplify offer and after a Skip; and every cut of
 // a Skip, a Simplify and a Say, in real runs of sf serve.
@@ -46,7 +46,7 @@ async function tempDir(name: string): Promise<string> {
   return root;
 }
 
-// A job record as job.json holds it, a run on the workflow engine unless the fields given say otherwise.
+// A job.json record with engine: workflow by default.
 function record(ticket: string, extra: Partial<Job> = {}): Job {
   const at = '2026-12-12T10:00:00.000Z';
   return {
@@ -273,7 +273,7 @@ test('a Start with a forbidden last-review override and another fault (a skill n
 
 // ------------------------------------------------------------------ the frozen engine of a run
 
-test('the frozen claim: a run whose record has no engine, the classic one or a pin is an old run, one on the workflow engine is not, and a write of the same run without engine or canary_revision keeps them; a new run does not', async () => {
+test('The frozen claim distinguishes workflow records from old runs and preserves engine and canary_revision only within the same run', async () => {
   const root = await tempDir('frozen');
   const jobs = new JobStore(root);
   assert.equal(oldRun(record('F-1', { engine: undefined })), true);
@@ -287,7 +287,7 @@ test('the frozen claim: a run whose record has no engine, the classic one or a p
   assert.deepEqual([(await jobs.read('app', 'F-1'))!.engine, (await jobs.read('app', 'F-1'))!.canary_revision], ['workflow', 3]);
   await jobs.write({ ...without, created_at: '2026-12-12T12:00:00.000Z' });
   assert.deepEqual([(await jobs.read('app', 'F-1'))!.engine, (await jobs.read('app', 'F-1'))!.canary_revision], [undefined, undefined]);
-  // A strict job schema refuses another engine or a negative revision.
+  // The schema refuses an unknown engine value or a negative revision.
   await assert.rejects(jobs.write({ ...claimed, engine: 'other' as never }));
   await assert.rejects(jobs.write({ ...claimed, canary_revision: -1 }));
 });
@@ -454,7 +454,7 @@ async function unreconciledAt(env: Awaited<ReturnType<typeof newEnv>>, jobs: Job
 }
 
 // Waits (polling) until the runner sf serve started has reconciled the continuation (carried out);
-// then the guard is released and the run never pinned. Fails after 60 s.
+// then the guard is released. Fails after 60 s.
 async function reconciled(env: Awaited<ReturnType<typeof newEnv>>, jobs: JobStore, ticket: string, key: string): Promise<WorkflowCheckpointV1> {
   const deadline = Date.now() + 60_000;
   let checkpoint = await checkpointOf(jobs, ticket);
@@ -618,7 +618,7 @@ const delivered = async (jobs: JobStore): Promise<Array<Record<string, unknown>>
 
 // The Say continuation reconciled by the runner sf serve's startup recovery starts: its message in one
 // prompt of the user (delivered by the replay: carried out before the job's next state); its request
-// retired; never pinned.
+// retired.
 async function sayReconciled(env: Awaited<ReturnType<typeof newEnv>>, jobs: JobStore, key: string, replayed: boolean): Promise<void> {
   const restarted = await serve(env);
   try {

@@ -1,27 +1,18 @@
-// The daily worklog's timer in sf serve: a check at start and every 60 s, which rereads
-// workspaces.json. Off (no `worklog` block, or "on": false): it does nothing but mark an existing
-// worklog/meta.json seen_off, so nothing is ever written without the block. On: a tick sets the
-// switch-on date (meta.json on_since, today) when there is no meta.json or it was seen off, turns a
-// `proposing` day without a run into `failed` ("interrupted"), prunes the old closed days and, on a
-// working day (Monday to Friday, whatever the digest's weekdays_only) at or after the earliest of
-// the digest's times, starts the run of the oldest candidate day without a record. The candidate
-// days are the working days from the later of the working day before the switch-on date and the
-// 10th working day before today, up to the previous working day. One run at a time; a tick never
-// throws.
+// Schedules worklog proposals from the current registry at each tick.
+// Runs on weekdays at or after the first digest time, regardless of weekdays_only.
+// When off, record the switch only in existing metadata so enablement can reset the catch-up date.
 import { atTime, TICK_MS } from './digest-schedule.js';
 import { FactoryError } from './errors.js';
 import { configDir as defaultConfigDir, digestSettings, loadRegistry, worklogSettings } from './registry.js';
 import { dateOf, isWorkday, localDate, workdayBefore, type WorklogStore } from './worklog-store.js';
 
-// How many working days back the catch-up reaches.
 export const CATCH_UP_WORKDAYS = 10;
 
-// What the timer needs of the Worklog service (src/worklog.ts).
 export interface ScheduledWorklog {
   readonly store: WorklogStore;
   readonly running: boolean;
   recoverInterrupted(): Promise<string[]>;
-  // Starts the date's run only while it has no record (checked with the write that claims it); null when it has one.
+  // Return null if the day has a record. Check and claim together so a manual run cannot slip in.
   startNew(date: string): Promise<unknown>;
 }
 
@@ -32,8 +23,8 @@ export interface WorklogScheduleOptions {
   intervalMs?: number;
 }
 
-// The candidate days, oldest first (YYYY-MM-DD): the working days from the later of the working
-// day before onSince and the CATCH_UP_WORKDAYS-th working day before now, to the working day before now.
+// Start at the workday before enablement or the catch-up limit, whichever is later.
+// End at the previous workday.
 export function candidateDays(now: Date, onSince: string): string[] {
   const since = dateOf(onSince) ?? now;
   const first = new Date(Math.max(workdayBefore(since).getTime(), workdayBefore(now, CATCH_UP_WORKDAYS).getTime()));
@@ -62,7 +53,7 @@ export class WorklogSchedule {
     this.#intervalMs = options.intervalMs ?? TICK_MS;
   }
 
-  // One check; the date whose run it started, or null. Never throws.
+  // Returns the date started or null. Never throws.
   async tick(): Promise<string | null> {
     if (this.#ticking) {
       return null;
@@ -102,10 +93,9 @@ export class WorklogSchedule {
       if (date === undefined) {
         return null;
       }
-      // A run by hand may have recorded the day since: then nothing starts.
       return (await this.#worklog.startNew(date)) === null ? null : date;
     } catch (error) {
-      // A run started by hand since the check above: the next tick tries again.
+      // A manual run may claim the service after the running check. Retry on the next tick.
       if (error instanceof FactoryError && error.code === 'run_busy') {
         return null;
       }
@@ -116,7 +106,6 @@ export class WorklogSchedule {
     }
   }
 
-  // The check now, then every interval.
   start(): void {
     void this.tick();
     this.#timer = setInterval(() => void this.tick(), this.#intervalMs);

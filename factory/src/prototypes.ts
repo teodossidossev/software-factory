@@ -1,13 +1,5 @@
-// The planners' prototypes: <planning dir>/prototypes/<workspace>/<ticket>/<name>.html, one
-// self-contained HTML file for each question a Claude Code planner settles with the user before it
-// cuts a ticket (the planning-tasks skill, step 3). <planning dir> is planningDir's (src/config.ts),
-// beside the planning copies. sf planner setup makes the prototypes folder and the workspace's
-// (0700, never through a link) and gives the workspace's planning copy Write and Edit there alone
-// (src/planning-copy.ts); the planner's Write tool makes a ticket's folder and its files. The
-// dashboard shows a ticket's prototype read-only, in a sandboxed frame of a page of its own, and
-// lists a ticket's prototypes (src/dashboard-reads.ts). A Task's design claim pins one by name and
-// SHA-256: its claim reads and verifies the source, publishes the bytes in the job's folder, and each
-// Implement or Fix launch reads that copy again (the section at the end).
+// Planners write self-contained HTML to <planning dir>/prototypes/<workspace>/<ticket>/<name>.html.
+// The dashboard serves it in a sandbox. Design claims pin its bytes by SHA-256.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises';
@@ -19,30 +11,22 @@ import { TICKET_PATTERN } from './task-file.js';
 
 export const PROTOTYPES_DIR = 'prototypes';
 
-// A prototype's file name: lower-case letters, digits and "-", starting with a letter or a digit,
-// then .html; at most 64 characters.
 export const PROTOTYPE_FILE = /^[a-z0-9][a-z0-9-]{0,58}\.html$/;
-// The largest prototype the dashboard serves or lists.
 export const MAX_PROTOTYPE_BYTES = 4 * 1024 * 1024;
-// The most prototypes a ticket's list holds, the newest.
 export const MAX_PROTOTYPES = 50;
 
-// A ticket's prototype as its payloads list it: the file's name and when it last changed (ISO).
 export interface PrototypeEntry {
   name: string;
-  modified: string;
+  modified: string; // ISO timestamp.
 }
 
-// The policy of the factory's page that shows one prototype: no script of its own, one frame, from
-// the dashboard's origin only, so the frame's navigations stay there.
 export const PROTOTYPE_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; base-uri 'none'; form-action 'none'";
-// The prototype's own policy: a sandbox with scripts only (an opaque origin, without the dashboard's
-// cookie, storage or API) that loads nothing and runs only in a frame of the dashboard's origin.
+// The sandbox gives prototype scripts an opaque origin, keeping dashboard cookies and storage
+// out of reach. Images can use data URLs.
 export const PROTOTYPE_FRAME_CSP = "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'; webrtc 'block'";
 
-// The factory's page for one prototype: its title, and the file in a sandboxed frame that fills the
-// screen, from the frame's root address (through the dashboard's cookie, never the token). The names
-// are checked ones (jobKey, PROTOTYPE_FILE): none holds a character to escape.
+// Pass names that have passed jobKey and PROTOTYPE_FILE so they can be interpolated safely.
+// The frame request uses the dashboard cookie. Keep the token out of the frame URL.
 export function prototypePage(workspace: string, ticket: string, name: string): string {
   return [
     '<!doctype html>',
@@ -60,16 +44,12 @@ export function prototypePage(workspace: string, ticket: string, name: string): 
 }
 
 const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException).code ?? 'error';
-// The codes of a path that is missing, a link, or not what its open asks for.
 const ABSENT = ['ENOENT', 'ENOTDIR', 'ELOOP'];
 
-// Every folder on the way to a prototype is opened without following a link, and what is in it is
-// reached only through that handle (Linux's /proc/self/fd/<fd>): a folder swapped for a link
-// meanwhile sends no read anywhere else.
+// Open children through Linux's /proc/self/fd so a symlink swap cannot redirect a read.
 const FOLDER_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-// Runs work with the folder at path open, given its handle's path; undefined when the folder is
-// missing, a link or no folder. Any other failure is thrown.
+// Work receives undefined for a missing folder, a symlink or a non-directory.
 async function inFolder<T>(path: string, work: (dir: string | undefined) => Promise<T>): Promise<T> {
   let handle: FileHandle;
   try {
@@ -87,9 +67,7 @@ async function inFolder<T>(path: string, work: (dir: string | undefined) => Prom
   }
 }
 
-// A ticket's folder, open through the root's and the workspace's handles (undefined as inFolder's).
 function inTicket<T>(root: string, workspace: string, ticket: string, work: (dir: string | undefined) => Promise<T>): Promise<T> {
-  // The folder name, opened in parent's handle, or undefined when parent is.
   const inChild = (parent: string | undefined, name: string, next: (dir: string | undefined) => Promise<T>): Promise<T> =>
     parent === undefined ? next(undefined) : inFolder(join(parent, name), next);
   return inFolder(root, (rootDir) => inChild(rootDir, workspace, (workspaceDir) => inChild(workspaceDir, ticket, work)));
@@ -97,11 +75,8 @@ function inTicket<T>(root: string, workspace: string, ticket: string, work: (dir
 
 const validNames = (workspace: string, ticket: string): boolean => WORKSPACE_NAME_PATTERN.test(workspace) && TICKET_PATTERN.test(ticket);
 
-// A prototype's bytes, read through each folder's handle (the root, the workspace's, the ticket's),
-// none followed through a link, the file opened without following one or waiting on a pipe;
-// undefined when a name fails its pattern (WORKSPACE_NAME_PATTERN, TICKET_PATTERN, PROTOTYPE_FILE),
-// a folder or the file is missing or a link, the file is no regular file or holds more than
-// MAX_PROTOTYPE_BYTES. Any other failure is thrown.
+// Return undefined for invalid names, missing paths, symlinks and oversized files.
+// Non-regular files also return undefined if opened. Unexpected open or read errors propagate.
 export async function readPrototype(root: string, workspace: string, ticket: string, name: string): Promise<Buffer | undefined> {
   if (!validNames(workspace, ticket) || !PROTOTYPE_FILE.test(name)) {
     return undefined;
@@ -109,8 +84,7 @@ export async function readPrototype(root: string, workspace: string, ticket: str
   return inTicket(root, workspace, ticket, async (dir) => (dir === undefined ? undefined : fileBytes(join(dir, name))));
 }
 
-// The file's bytes, opened without following a link or waiting on a pipe; undefined when it is
-// missing, a link, no regular file or more than MAX_PROTOTYPE_BYTES. Any other failure is thrown.
+// Open without blocking so a FIFO cannot stall the read before the file type check.
 async function fileBytes(path: string): Promise<Buffer | undefined> {
   let handle: FileHandle;
   try {
@@ -126,7 +100,7 @@ async function fileBytes(path: string): Promise<Buffer | undefined> {
     if (!stats.isFile() || stats.size > MAX_PROTOTYPE_BYTES) {
       return undefined;
     }
-    // One byte more than the bound tells a file that grew since its size was read.
+    // Read one extra byte to catch a file that grows past the limit after stat.
     const buffer = Buffer.alloc(MAX_PROTOTYPE_BYTES + 1);
     let length = 0;
     for (;;) {
@@ -142,9 +116,7 @@ async function fileBytes(path: string): Promise<Buffer | undefined> {
   }
 }
 
-// A ticket's prototypes: each regular file of its folder with a PROTOTYPE_FILE name and at most
-// MAX_PROTOTYPE_BYTES, newest first (then by name), at most MAX_PROTOTYPES. Never throws: names that
-// fail their patterns, or a folder that is missing, a link or unreadable, give [].
+// Never throws. Invalid names or an inaccessible folder produce an empty list.
 export async function listPrototypes(root: string, workspace: string, ticket: string): Promise<PrototypeEntry[]> {
   if (!validNames(workspace, ticket)) {
     return [];
@@ -159,7 +131,7 @@ export async function listPrototypes(root: string, workspace: string, ticket: st
         if (!entry.isFile() || !PROTOTYPE_FILE.test(entry.name)) {
           continue;
         }
-        // A file gone or unreadable since the listing is left out.
+        // Skip entries that disappear or become unreadable after readdir.
         const stats = await lstat(join(dir, entry.name)).catch(() => undefined);
         if (stats !== undefined && stats.isFile() && stats.size <= MAX_PROTOTYPE_BYTES) {
           found.push({ name: entry.name, mtime: stats.mtime, mtimeMs: stats.mtimeMs });
@@ -168,18 +140,14 @@ export async function listPrototypes(root: string, workspace: string, ticket: st
       found.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       return found.slice(0, MAX_PROTOTYPES).map(({ name, mtime }) => ({ name, modified: mtime.toISOString() }));
     });
-  } catch { // unreadable: no prototypes listed
+  } catch { // Directory access failed. Return an empty list.
     return [];
   }
 }
 
-// <planning dir>/prototypes.
 export const prototypesRoot = (planningDir: string): string => join(planningDir, PROTOTYPES_DIR);
 
-// ---------- A design claim's prototype (src/workflow-principles.ts) ----------
-
-// Why a pinned prototype read failed: the folder or file could not be checked, a part is missing,
-// a link, of the wrong type or hard-linked, over MAX_PROTOTYPE_BYTES, or not the declared digest.
+// 'linked' includes wrong file types and files with more than one hard link.
 export type PinnedProblem = 'unchecked' | 'missing' | 'linked' | 'large' | 'mismatch';
 export class PinnedPrototypeError extends Error {
   constructor(readonly problem: PinnedProblem) {
@@ -187,7 +155,6 @@ export class PinnedPrototypeError extends Error {
   }
 }
 
-// The claim's refusals of its source (invalid_content), by problem.
 const CLAIM_MESSAGES: Record<PinnedProblem, string> = {
   unchecked: 'The planning folder or source for prototype could not be checked.',
   missing: 'The declared prototype was not found.',
@@ -196,8 +163,6 @@ const CLAIM_MESSAGES: Record<PinnedProblem, string> = {
   mismatch: 'prototype does not match the declared SHA-256.',
 };
 
-// The folder at path, opened without following a link, through which work reads; the open's
-// failure as a problem (missing, linked) for below, unchecked for the root itself.
 async function inPinned<T>(path: string, root: boolean, work: (dir: string) => Promise<T>): Promise<T> {
   let handle: FileHandle;
   try {
@@ -213,16 +178,12 @@ async function inPinned<T>(path: string, root: boolean, work: (dir: string) => P
   }
 }
 
-// The bytes of root/<folders...>/<name>: every folder below root a real one opened through its
-// parent's handle, the file a regular one of one link opened without following a link or waiting
-// on a pipe, at most MAX_PROTOTYPE_BYTES as read, whose SHA-256 is sha256. A PinnedPrototypeError
-// otherwise.
+// A pin requires a single-link file. O_NONBLOCK keeps a FIFO from stalling the type check.
 async function readPinned(root: string, folders: readonly string[], name: string, sha256: string): Promise<Buffer> {
   const below = (dir: string, rest: readonly string[]): Promise<Buffer> => (rest.length === 0 ? pinnedFile(join(dir, name), sha256) : inPinned(join(dir, rest[0]!), false, (next) => below(next, rest.slice(1))));
   return inPinned(root, true, (dir) => below(dir, folders));
 }
 
-// The file of readPinned at path (in its folder's handle), checked and hashed as it says.
 async function pinnedFile(path: string, sha256: string): Promise<Buffer> {
   let handle: FileHandle;
   try {
@@ -232,7 +193,7 @@ async function pinnedFile(path: string, sha256: string): Promise<Buffer> {
     if (code === 'ENOENT' || code === 'ELOOP') {
       throw new PinnedPrototypeError(code === 'ENOENT' ? 'missing' : 'linked');
     }
-    // An entry that cannot be opened for reading (a socket's ENXIO, say): of the wrong type when it is no regular file of one link.
+    // A socket may fail open with ENXIO. Check its type to distinguish it from an I/O failure.
     const found = await lstat(path).catch(() => undefined);
     throw new PinnedPrototypeError(found !== undefined && (!found.isFile() || found.nlink !== 1) ? 'linked' : 'unchecked');
   }
@@ -241,7 +202,7 @@ async function pinnedFile(path: string, sha256: string): Promise<Buffer> {
     if (!stats.isFile() || stats.nlink !== 1) {
       throw new PinnedPrototypeError('linked');
     }
-    // One byte more than the bound tells a file larger than it, whatever its size said.
+    // Read one byte past the limit so the size check catches files that exceed it.
     const buffer = Buffer.alloc(MAX_PROTOTYPE_BYTES + 1);
     let length = 0;
     for (;;) {
@@ -264,9 +225,7 @@ async function pinnedFile(path: string, sha256: string): Promise<Buffer> {
   }
 }
 
-// A design claim's prototype source: prototypes/<workspace>/<ticket>/<name> beneath the planning
-// folder (planningDir, resolved here, then opened without following a link), read as readPinned
-// does; invalid_content with the problem's message otherwise.
+// Resolve the planning directory first. Symlinks below it are refused as invalid_content.
 export async function readClaimPrototype(planningDir: () => string, workspace: string, ticket: string, name: string, sha256: string): Promise<Buffer> {
   try {
     if (!validNames(workspace, ticket) || !PROTOTYPE_FILE.test(name)) {
@@ -275,7 +234,7 @@ export async function readClaimPrototype(planningDir: () => string, workspace: s
     let root: string;
     try {
       root = await realpath(planningDir());
-    } catch { // not configured or not resolvable: the source cannot be checked
+    } catch { // The planning directory is unset or unresolved. Refuse the claim.
       throw new PinnedPrototypeError('unchecked');
     }
     return await readPinned(root, [PROTOTYPES_DIR, workspace, ticket], name, sha256);
@@ -284,13 +243,9 @@ export async function readClaimPrototype(planningDir: () => string, workspace: s
   }
 }
 
-// The job's copy of its prototype: <jobDir>/prototype/<name>.
 export const JOB_PROTOTYPE_DIR = 'prototype';
 
-// Publishes a claim's verified prototype bytes as <jobDir>/prototype/<name>: the folders made with
-// mode 0700 when missing; the prototype folder must be a real one of this user, made 0700 through its
-// own handle when it was left broader; the file written whole to a temporary file (0600) and renamed
-// over it. Throws when the folder is not, or cannot be made, private.
+// Publish under <jobDir>/prototype/<name> after making the owned directory private.
 export async function publishJobPrototype(jobDir: string, name: string, bytes: Buffer): Promise<void> {
   const dir = join(jobDir, JOB_PROTOTYPE_DIR);
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -312,24 +267,19 @@ export async function publishJobPrototype(jobDir: string, name: string, bytes: B
   await writeFileAtomic(join(dir, name), bytes, 0o600);
 }
 
-// The job's copy read back for a launch (readPinned beneath the job's folder, opened without
-// following a link); a PinnedPrototypeError when it is not the pinned file.
 export function readJobPrototype(jobDir: string, name: string, sha256: string): Promise<Buffer> {
   return PROTOTYPE_FILE.test(name) ? readPinned(jobDir, [JOB_PROTOTYPE_DIR], name, sha256) : Promise.reject(new PinnedPrototypeError('unchecked'));
 }
 
-// A launch's private copy of the job's prototype: the job's copy read again as its claim pinned it
-// (readJobPrototype), its verified bytes written (0600, never over an entry) into a folder of its own
-// (0700, mkdtemp) in the state's tmp folder, which must be a real folder of this user (no link), and
-// removed with the launch. Its real path is what the launch's wrapper binds, once it found it outside
-// every writable bind (src/execution/workflow-agent-launch.ts's privateCopy). null when the job's copy
-// is not the pinned file or the copy cannot be made.
 export interface LaunchCopy {
   name: string;
-  path: string; // the copy's real path
-  dir: string; // the real path of its own folder
+  path: string; // Real path for the read-only bind.
+  dir: string; // Real path of the private directory.
   dispose(): Promise<void>;
 }
+// Returns null if the pin cannot be verified or the private copy cannot be made.
+// Verify the job's copy so edits to the planning prototype cannot change what the launch sees.
+// The wrapper verifies that the copy is outside writable binds before mounting it.
 export async function launchPrototype(jobDir: string, stateDir: string, name: string, sha256: string): Promise<LaunchCopy | null> {
   let dir: string | undefined;
   try {
@@ -338,7 +288,7 @@ export async function launchPrototype(jobDir: string, stateDir: string, name: st
     await mkdir(parent, { recursive: true, mode: 0o700 });
     const found = await lstat(parent);
     if (!found.isDirectory() || (process.getuid !== undefined && found.uid !== process.getuid())) {
-      throw new PinnedPrototypeError('unchecked'); // the state's tmp folder is not a real folder of this user
+      throw new PinnedPrototypeError('unchecked');
     }
     dir = await mkdtemp(join(parent, 'prototype-'));
     await writeFile(join(dir, name), bytes, { mode: 0o600, flag: 'wx' });
@@ -354,18 +304,12 @@ export async function launchPrototype(jobDir: string, stateDir: string, name: st
   }
 }
 
-// The code of a prototypes folder whose path cannot be checked (lstat or realpath failed).
 export const PROTOTYPES_UNCHECKED = 'prototypes_folder_unchecked';
 
-// The refusal of shown, a path relative to the planning folder, that error kept from being checked.
 const unchecked = (shown: string, error: unknown): FactoryError =>
   new FactoryError(PROTOTYPES_UNCHECKED, `${shown} in the planning folder cannot be checked (${(error as NodeJS.ErrnoException).code ?? 'unknown error'}): fix its permissions and run sf planner setup again.`);
 
-// Checks <planning dir>/prototypes, then its folder of workspace, without writing anything: each
-// one that exists must be a folder, not a link (lstat, never followed), else planning_copy_unsafe;
-// a path lstat fails on other than by its absence, or the workspace's folder realpath fails on, is
-// prototypes_folder_unchecked. The missing ones, in that order (the workspace's is missing when the
-// first is).
+// Return missing directories in parent-first order. Existing entries must be real directories.
 export async function checkPrototypes(planningDir: string, workspace: string): Promise<string[]> {
   const missing: string[] = [];
   const workspaceShown = `${PROTOTYPES_DIR}/${workspace}`;
@@ -384,9 +328,7 @@ export async function checkPrototypes(planningDir: string, workspace: string): P
   return missing;
 }
 
-// Makes <planning dir>/prototypes, then its folder of workspace, each with mode 0700 when missing,
-// after checkPrototypes. Nothing in them changes. The workspace folder's real path (a failure is
-// prototypes_folder_unchecked).
+// Return the real path for the planner's write permissions.
 export async function preparePrototypes(planningDir: string, workspace: string): Promise<string> {
   for (const path of await checkPrototypes(planningDir, workspace)) {
     await mkdir(path, { mode: 0o700 });

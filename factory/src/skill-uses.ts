@@ -1,9 +1,6 @@
-// Where the installed skills are used: what sf skills and Settings → Skills (GET api/skills) show. Each
-// registered workspace's lists come from the Workflow page's own read (selection in
-// src/dashboard-workflow.ts), so the two pages say the same: the saved files, never a draft, and of them
-// the lists in force (placesOf). last_review_skill, SF_PLAN_SKILL and SF_REVIEW_SKILL are not counted:
-// they hold a path, not an installed skill's name. A workspace whose workflow cannot be loaded is named
-// (unread) and the others still count; a registry that cannot be read is loadRegistry's FactoryError.
+// Skill usage for sf skills and Settings. Read the same saved workflows as the Workflow page
+// so the views agree on which lists are active.
+// Settings that name a skill by file path do not count as installed skill selections.
 import { isAbsolute } from 'node:path';
 import { loadConfig } from './config.js';
 import { COORDINATOR, type CoordinatorColumn, coordinatorForClients, type CoordinatorSkills, coordinatorSkills } from './coordinator-skills.js';
@@ -13,27 +10,22 @@ import { configDir, loadRegistry } from './registry.js';
 import { type InstalledSkill, installedSkills } from './skills.js';
 import { TASK_CHECK_STAGE } from './workflow-schema.js';
 
-// A step that uses a skill. step: its key on the Workflow page, plan:<id> for a place of the planning,
-// else the step's ID; label: a planning stage's label, null at a job's step and at one that reads the
-// plan, whose names the page knows.
-// agent: whose list it is, always at the plan check, at the planner session only where ChatGPT's list
-// differs from the planning copy's (claude), else null.
+// Planning stages use plan:<id> and a label. Job steps and steps that read the plan use their IDs.
+// The agent distinguishes plan check lists and stages with separate lists per agent.
 export interface SkillPlace {
   step: string;
   label: string | null;
   agent: 'claude' | 'codex' | 'chatgpt' | null;
 }
 
-// The places that the same workspaces have, and those workspaces by name; all: they are every registered
-// one, and there is more than one.
+// The all flag requires at least two workspaces and a match in every registered workspace.
+// An unreadable workflow still counts toward the number of registered workspaces.
 export interface SkillUse {
   places: SkillPlace[];
   workspaces: string[];
   all: boolean;
 }
 
-// skills: the installed ones; missing: those in a list in force that are not installed; unread: the
-// workspaces whose workflow cannot be loaded; coordinator: src/coordinator-skills.ts, read each time.
 export interface SkillsView {
   skills: Array<InstalledSkill & { used_by: SkillUse[] }>;
   missing: Array<{ name: string; used_by: SkillUse[] }>;
@@ -41,8 +33,7 @@ export interface SkillsView {
   coordinator: CoordinatorSkills;
 }
 
-// Who checks a plan by its policy, in the order in which the page names them: the rule of the page's
-// wpPolicyAgents (web/workflow-planning.ts).
+// Match the Workflow page's wpPolicyAgents rule.
 function checkersOf({ executor, codex_beside: beside }: WorkflowViewCheckPolicy): ReadonlyArray<SkillPlace['agent']> {
   if (executor.value === 'claude' || executor.value === 'codex') {
     return [executor.value];
@@ -50,16 +41,13 @@ function checkersOf({ executor, codex_beside: beside }: WorkflowViewCheckPolicy)
   return executor.value === 'both' || beside?.value !== 'off' ? ['claude', 'codex'] : ['claude'];
 }
 
-// Whether a plan revision runs: the acts of revisionStance (src/plan-revision-settings.ts), from the
-// projection's values. The automatic checks are on, on this machine and in the workspace, and the
-// revision is on and has rounds.
+// Match revisionStance using the projected policy values.
 const revisionActs = (check: WorkflowViewCheckPolicy | undefined, { revision_policy: revision }: WorkflowViewPlanningStage): boolean =>
   check?.automatic.value === 'on' && check.enabled.value === 'on' && revision?.enabled.value === true && revision.rounds.value !== null;
 
 type Listed = { place: SkillPlace; skills: readonly string[] };
 
-// The lists in force of a planning stage. The plan check's count while the automatic checks are off
-// too, because a person can ask for one.
+// Count plan check skills with automatic checks off because a user can request a check.
 function stageLists(stage: WorkflowViewPlanningStage, check: WorkflowViewCheckPolicy | undefined): Listed[] {
   const at = (agent: SkillPlace['agent'], skills: readonly string[]): Listed => ({ place: { step: `plan:${stage.id}`, label: stage.label, agent }, skills });
   if (stage.policy !== null) {
@@ -72,12 +60,9 @@ function stageLists(stage: WorkflowViewPlanningStage, check: WorkflowViewCheckPo
   return stage.skills.map(({ agent, skills }) => at(stage.skills.length > 1 ? agent : null, skills));
 }
 
-// A step's list, but none of one that is off.
 const stepList = (node: WorkflowViewNode): Listed[] => (node.type === 'step' && node.enabled ? [{ place: { step: node.id, label: null, agent: null }, skills: node.skills }] : []);
 
-// A workspace's lists in force, in the order in which the Workflow page draws their steps: the planning,
-// each stage with the steps that read the plan beside it and its sub-stages under it, then the job's
-// steps.
+// Follow the Workflow page's ordering for skill locations.
 function placesOf({ planning, nodes }: WorkflowViewProjection): Listed[] {
   const stages = planning?.stages ?? [];
   const check = stages.find(({ policy }) => policy !== null)?.policy ?? undefined;
@@ -88,9 +73,7 @@ function placesOf({ planning, nodes }: WorkflowViewProjection): Listed[] {
   ];
 }
 
-// The uses of each skill by its name, from the workspaces' lists in the order of their names: the
-// places with the same workspaces in one entry, places and entries in the order in which a place first
-// came up. registered: how many workspaces there are, the unread ones too.
+// Group places used in the same workspaces and keep their first-seen order.
 function usesOf(read: readonly WorkflowViewProjection[], registered: number): Map<string, SkillUse[]> {
   const found = new Map<string, Map<string, { place: SkillPlace; workspaces: Set<string> }>>();
   for (const view of read) {
@@ -116,8 +99,6 @@ function usesOf(read: readonly WorkflowViewProjection[], registered: number): Ma
   }));
 }
 
-// The view, with the settings of the Workflow page's read: configRoot and config are the editor's;
-// without them the settings folder and loadConfig() of the environment.
 export async function skillsView(configRoot: string = configDir(), config?: WorkflowViewConfig): Promise<SkillsView> {
   const { workspaces } = await loadRegistry(configRoot);
   const names = workspaceNames(workspaces);
@@ -134,17 +115,13 @@ export async function skillsView(configRoot: string = configDir(), config?: Work
   };
 }
 
-// A skill's source for the dashboard: a repository as it is, null for a skill installed from a folder of
-// this machine, whose lock file entry holds the folder's absolute path (or a file: URL with it).
+// Hide local paths and file URLs from dashboard clients.
 const sourceForClients = (source: string | null): string | null => (source !== null && (isAbsolute(source) || /^file:/i.test(source)) ? null : source);
 
-// The view for the dashboard, without absolute paths: those of the skills' sources and the coordinator's.
 export const skillsForClients = (view: SkillsView): Omit<SkillsView, 'coordinator'> & { coordinator: CoordinatorColumn } => ({
   ...view, skills: view.skills.map((skill) => ({ ...skill, source: sourceForClients(skill.source) })), coordinator: coordinatorForClients(view.coordinator),
 });
 
-// A place as a person writes it: a job's step and one that reads the plan by its ID, a place of the planning by its key in the
-// settings file.
 function writtenPlace({ step, agent }: SkillPlace): string {
   if (!step.startsWith('plan:')) {
     return step;
@@ -155,10 +132,6 @@ function writtenPlace({ step, agent }: SkillPlace): string {
 
 const writtenUses = (uses: readonly SkillUse[]): string => uses.map(({ places, workspaces, all }) => `${places.map(writtenPlace).join(', ')} (${all ? 'all workspaces' : workspaces.join(', ')})`).join('; ');
 
-// sf skills: one row per installed skill (its name, source, the date it was updated, the coordinator's
-// state: on, - or the override, its description), a line for each skill in use, each missing skill and
-// each workspace that cannot be read, the coordinator's settings file (or why it has no column), and
-// where a list is changed.
 export function skillsLines(view: SkillsView): string[] {
   const coordinator = 'error' in view.coordinator ? undefined : view.coordinator;
   const state = (name: string): string[] => {

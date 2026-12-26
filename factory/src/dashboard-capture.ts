@@ -1,25 +1,7 @@
-// The dashboard capture's two sandboxed children (src/dashboard-capture-host.ts runs both) and the
-// protocol between them.
-//
-// The fixture worker (runFixtureWorker): the only importer of the fixture module compiled from the
-// reviewed worktree (its src/dashboard-fixtures.ts). It checks the module's exports, writes their
-// metadata (the page mapping and the pages with their readiness checks) as its first line, then
-// answers each request of its stdin, one JSON line each on its stdout.
-//
-// The driver (runWorker): a token-free HTTP server on 127.0.0.1 (a port of its own) that answers GET
-// and HEAD only, with the compiled dashboard scripts (those dashboard.html loads, from --root), the
-// static files (dashboard.html, app.css, favicon.svg, from --static) and the fixture worker's replies
-// (asked through the host: requests on fd 3, answers on fd 4), and Chrome in the same network
-// namespace, driven over the DevTools protocol on its own pipe (--remote-debugging-pipe). It reads
-// the changed paths on its stdin, waits for the fixture's metadata, selects the pages before Chrome
-// starts (an empty selection fails), then draws each page at 1280×900, scale 1, in the light and
-// then the dark colour scheme (emulated media, no data-theme), a fresh tab each, screenshotted once
-// the fixture's readiness check of the page holds and its fonts are loaded. A page whose whole
-// capture (its tab made and closed included) does not end within PAGE_TIMEOUT_MS, or that logs an
-// uncaught error or a console error, fails the capture; so does any failure of the fixture worker,
-// which aborts every pending HTTP answer. The answer is one JSON line on stdout: the pages in order
-// and their screenshots in base64, or the reason there are none; nothing else is written there.
-// Chrome is killed and its profile removed however the driver ends.
+// The two sandboxed children of dashboard-capture-host and their protocol.
+// Only the fixture worker imports the reviewed worktree's fixture module.
+// The driver serves its replies to Chrome over loopback. The host relays requests on fd 3
+// and answers on fd 4. Each child reserves stdout for JSON lines.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { lstat, mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -32,15 +14,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PAGE_TIMEOUT_MS, type PageReadiness, type Readiness, THEMES } from './dashboard-fixtures.js';
 import { dashboardHashes, LEGACY_MAPPING } from './dashboard-screenshots.js';
 
-// ---------- The protocol ----------
-
-// The most bytes of one line (its newline included), and of all lines one way, and how long the
-// fixture worker may take for its metadata or for each reply.
+// Byte limits include newlines. The host fails the capture if metadata or a reply is late.
 export const MAX_LINE_BYTES = 1024 * 1024;
 export const MAX_DIRECTION_BYTES = 12 * 1024 * 1024;
 export const FIXTURE_TIMEOUT_MS = 5_000;
 
-// A page's URL hash: # and one or more fragments split by /, each nonempty and without whitespace.
 const HASH = /^#[^\s/]+(?:\/[^\s/]+)*$/u;
 const READINESS_KEYS = new Set(['selector', 'text', 'min', 'value']);
 
@@ -48,11 +26,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const exactKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 export const isHash = (value: unknown): value is string => typeof value === 'string' && HASH.test(value);
 const isHashList = (value: unknown): value is string[] => Array.isArray(value) && value.every(isHash);
-// A single-line, nonempty name or header value: no control character.
 const isLine = (value: unknown): value is string => typeof value === 'string' && value !== '' && !/[\u0000-\u001f\u007f]/u.test(value);
 
-// A readiness check: a nonempty selector; text a string, min a positive integer and value true, each
-// when given; no other field.
 function isReadiness(value: unknown): value is Readiness {
   return isRecord(value) && Object.keys(value).every((key) => READINESS_KEYS.has(key)) && typeof value.selector === 'string' && value.selector !== ''
     && (value.text === undefined || typeof value.text === 'string') && (value.min === undefined || (Number.isInteger(value.min) && (value.min as number) > 0))
@@ -62,14 +37,12 @@ function isReadiness(value: unknown): value is Readiness {
 const isPageReadiness = (value: unknown): value is PageReadiness => isReadiness(value) || (Array.isArray(value) && value.length > 0 && value.every(isReadiness));
 const isWebPages = (value: unknown): value is Record<string, string[]> => isRecord(value) && Object.values(value).every(isHashList);
 
-// The data side of a capture: which pages a changed file shows, and each page with its readiness.
 export interface FixtureMapping {
   WEB_PAGES: Readonly<Record<string, readonly string[]>>;
   SHARED: readonly string[];
   PAGES: ReadonlyMap<string, PageReadiness>;
 }
 
-// The fixture worker's first message read: its mapping, or why it is not one.
 export function readMetadata(value: unknown): FixtureMapping | string {
   if (!isRecord(value) || value.type !== 'metadata' || value.id !== 0 || !exactKeys(value, ['type', 'id', 'WEB_PAGES', 'SHARED', 'PAGES'])) {
     return 'its first message is not its metadata';
@@ -91,11 +64,9 @@ export function readMetadata(value: unknown): FixtureMapping | string {
   return { WEB_PAGES: value.WEB_PAGES, SHARED: value.SHARED, PAGES: pages };
 }
 
-// A request to the fixture worker: a reply to a GET (the URL's pathname and search string), or the
-// change feed's events on connect for a job (or none).
+// The query includes its leading question mark, if present. A null job requests the general feed.
 export type FixtureRequest = { type: 'reply'; id: number; path: string; query: string } | { type: 'stream'; id: number; job: string | null };
 
-// A request read, its id above last; or why it is not one.
 export function readRequest(value: unknown, last: number): FixtureRequest | string {
   if (!isRecord(value) || !Number.isSafeInteger(value.id) || (value.id as number) <= last) {
     return 'a request without an id above the last one';
@@ -109,19 +80,16 @@ export function readRequest(value: unknown, last: number): FixtureRequest | stri
   return 'a request that is neither a reply nor a stream request';
 }
 
-// What a request names, for a reason: its path and query, or the change feed.
 export const requestLabel = (request: FixtureRequest): string => (request.type === 'reply' ? `${request.path}${request.query}` : 'the change feed');
 
-// A reply as it travels: JSON (body any JSON value) or text with its content type.
 export type WireReply = { kind: 'json'; body: unknown } | { kind: 'text'; body: string; contentType: string };
-// One event of the change feed: a single-line name and JSON data.
 export interface WireEvent {
   event: string;
   data: unknown;
 }
+// A null reply gives HTTP 404. A JSON reply can have a null body.
 export type FixtureResponse = { type: 'reply'; id: number; reply: WireReply | null } | { type: 'stream'; id: number; events: WireEvent[] } | { type: 'error'; id: number; message: string };
 
-// A reply as given: JSON with a body, or text with a single-line content type; or why not.
 function isWireReply(value: unknown): value is WireReply {
   return isRecord(value) && ((value.kind === 'json' && exactKeys(value, ['kind', 'body']))
     || (value.kind === 'text' && exactKeys(value, ['kind', 'body', 'contentType']) && typeof value.body === 'string' && isLine(value.contentType)));
@@ -129,7 +97,6 @@ function isWireReply(value: unknown): value is WireReply {
 
 const isWireEvent = (value: unknown): value is WireEvent => isRecord(value) && exactKeys(value, ['event', 'data']) && isLine(value.event);
 
-// The fixture worker's answer to request read: of its type and id, or an error of its id; or why not.
 export function readResponse(value: unknown, request: FixtureRequest): FixtureResponse | string {
   if (!isRecord(value) || value.id !== request.id) {
     return `an answer that is not to ${requestLabel(request)}`;
@@ -146,9 +113,8 @@ export function readResponse(value: unknown, request: FixtureRequest): FixtureRe
   return `an answer to ${requestLabel(request)} that is not a ${request.type === 'reply' ? 'reply' : 'list of events'}`;
 }
 
-// Reads JSON lines off stream, each to onLine: UTF-8, each line at most MAX_LINE_BYTES and all of
-// them at most MAX_DIRECTION_BYTES (newlines included), checked as the bytes come. The first line
-// that breaks a rule goes to onIssue (what it held), and nothing more is read.
+// Only newline-terminated UTF-8 JSON messages are delivered. The first framing, parse or
+// size error calls onIssue and stops delivery.
 export function jsonLines(stream: Readable, onLine: (value: unknown) => void, onIssue: (issue: string) => void): void {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let parts: Buffer[] = [];
@@ -179,7 +145,7 @@ export function jsonLines(stream: Readable, onLine: (value: unknown) => void, on
       let value: unknown;
       try {
         value = JSON.parse(decoder.decode(line));
-      } catch { // not UTF-8 or not JSON: the issue says so
+      } catch { // Report invalid UTF-8 or JSON as a framing issue.
         fail('a line that is not JSON in UTF-8');
         return;
       }
@@ -196,11 +162,7 @@ export function jsonLines(stream: Readable, onLine: (value: unknown) => void, on
   stream.on('data', onData);
 }
 
-// ---------- The driver's side of the protocol ----------
-
-// The fixture worker as the driver asks it (through the host): its metadata, then one request at a
-// time. Any failure (its answers ended, an invalid or unexpected message, an error answer) fails it
-// for good: every call pending or later rejects with the reason, and so does failed.
+// A fixture failure rejects the failed promise and every outstanding or subsequent request.
 class FixtureClient {
   readonly metadata: Promise<FixtureMapping>;
   readonly failed: Promise<never>;
@@ -263,7 +225,7 @@ class FixtureClient {
     this.#waiting = undefined;
   }
 
-  // One request, after every earlier one is answered: its answer, or the client's failure.
+  // Send one request at a time because the host rejects overlapping requests.
   #call(request: { type: 'reply'; path: string; query: string } | { type: 'stream'; job: string | null }): Promise<FixtureResponse> {
     const run = async (): Promise<FixtureResponse> => {
       if (this.#reason !== undefined) {
@@ -292,9 +254,6 @@ class FixtureClient {
   }
 }
 
-// ---------- The driver ----------
-
-// The static files served, by their path, with their types.
 const STATIC_FILES: Readonly<Record<string, { file: string; type: string }>> = {
   '/': { file: 'dashboard.html', type: 'text/html; charset=utf-8' },
   '/app.css': { file: 'app.css', type: 'text/css; charset=utf-8' },
@@ -302,7 +261,6 @@ const STATIC_FILES: Readonly<Record<string, { file: string; type: string }>> = {
 };
 const VIEWPORT = { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false };
 
-// The driver's options, from its command line.
 interface WorkerOptions {
   root: string;
   static: string;
@@ -324,20 +282,17 @@ function parseOptions(argv: readonly string[]): WorkerOptions {
   return { root: values.get('--root')!, static: values.get('--static')!, chrome: values.get('--chrome')! };
 }
 
-// A regular file's bytes, never through a link; undefined otherwise.
+// Check the final path with lstat so a symlink is skipped. Read errors propagate.
 async function regularFile(path: string): Promise<Buffer | undefined> {
   const found = await lstat(path).catch(() => undefined);
   return found?.isFile() === true ? readFile(path) : undefined;
 }
 
-// The scripts a page loads: each <script src="<name>.js"> of its HTML, a plain name.
 export function pageScripts(html: string): Set<string> {
   return new Set([...html.matchAll(/<script\s+src="([a-z][a-z0-9-]*\.js)"/gu)].map((match) => `/${match[1]!}`));
 }
 
-// The server (the file's header), with the scripts dashboard.html loads; every read of api/ goes to
-// the fixture worker. An answer the fixture cannot give (it failed) is aborted, never a status.
-// Every open event stream is closed with the server.
+// Destroy the HTTP response if the fixture request fails.
 function fixtureServer(options: WorkerOptions, scripts: ReadonlySet<string>, fixtures: FixtureClient): Server {
   const streams = new Set<ServerResponse>();
   const send = (res: ServerResponse, status: number, type: string, body: Buffer | string, head: boolean): void => {
@@ -386,7 +341,7 @@ function fixtureServer(options: WorkerOptions, scripts: ReadonlySet<string>, fix
   return server;
 }
 
-// The DevTools protocol over Chrome's pipe: JSON messages, each ended by a NUL.
+// Chrome's DevTools pipe frames JSON messages with a NUL byte.
 class Cdp {
   #next = 1;
   readonly #pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
@@ -432,9 +387,8 @@ class Cdp {
   }
 }
 
-// The page's check of a readiness (the fixture's PAGES), true once any of its checks holds: an
-// element of its selector that is visible (a box, not hidden) and has content (text, a value, or
-// graphics), at least min of them, holding text when given.
+// Any one readiness check can pass. Ordinary checks look for text or graphics.
+// A check with value: true requires a nonblank input value.
 export function readinessScript(ready: PageReadiness): string {
   const checks: readonly Readiness[] = Array.isArray(ready) ? ready : [ready as Readiness];
   return `((checks) => {
@@ -451,11 +405,9 @@ export function readinessScript(ready: PageReadiness): string {
   })(${JSON.stringify(checks)})`;
 }
 
-// What waits for the fonts and two frames after the page got ready.
+// Give the browser two frames to paint after the fonts finish loading.
 const SETTLED = 'document.fonts.ready.then(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))';
 
-// The text of a protocol event that fails a capture: an uncaught error, a console error or a log
-// entry of level error; undefined for any other event.
 function pageError(method: string, params: Record<string, unknown>): string | undefined {
   if (method === 'Runtime.exceptionThrown') {
     const details = params.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
@@ -474,10 +426,7 @@ function pageError(method: string, params: Record<string, unknown>): string | un
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-// One page in one theme within PAGE_TIMEOUT_MS, all of it (the tab made, the page set up, loaded and
-// ready by its readiness, its fonts, its screenshot and its tab closed): its screenshot (PNG,
-// base64), or the reason it failed (the time limit, naming the protocol command it waited on; the
-// page's first error).
+// The page deadline includes opening and closing its tab.
 async function capturePage(cdp: Cdp, origin: string, shot: number, hash: string, theme: string, ready: PageReadiness): Promise<string> {
   const label = `${hash} [${theme}]`;
   const waiting = { on: 'Target.createTarget' };
@@ -492,7 +441,6 @@ async function capturePage(cdp: Cdp, origin: string, shot: number, hash: string,
   }
 }
 
-// capturePage's work, the protocol command it waits on kept in waiting.on.
 async function pageShot(cdp: Cdp, page: { origin: string; shot: number; hash: string; label: string; theme: string; ready: PageReadiness }, deadline: number, waiting: { on: string }): Promise<string> {
   const { label } = page;
   const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> => {
@@ -533,11 +481,11 @@ async function pageShot(cdp: Cdp, page: { origin: string; shot: number; hash: st
     if (error !== undefined) {
       throw new Error(`the page ${label} logged an error: ${error}`.slice(0, 500));
     }
-    // The tab closed within the page's time too: a close that never answers fails the page (its error does not).
+    // The capture times out if the tab close hangs. An explicit rejection leaves the shot usable.
     await send('Target.closeTarget', { targetId }).catch(() => undefined);
     return data;
   } catch (error) {
-    // The tab closed on the way out (its answer not awaited: the page's own failure is the reason).
+    // Request cleanup without waiting so the original page error can reach the driver.
     void cdp.send('Target.closeTarget', { targetId }).catch(() => undefined);
     throw error;
   } finally {
@@ -545,8 +493,7 @@ async function pageShot(cdp: Cdp, page: { origin: string; shot: number; hash: st
   }
 }
 
-// Chrome, headless, on its own profile, its DevTools on fds 3 and 4: no first run, no background
-// network, no extensions, no proxy. Its own sandbox is off: the capture's bubblewrap is the boundary.
+// Keep Chrome inside bubblewrap because its own sandbox is disabled.
 function launchChrome(chrome: string, profile: string): ChildProcess {
   const args = [
     '--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--no-sandbox',
@@ -556,7 +503,7 @@ function launchChrome(chrome: string, profile: string): ChildProcess {
   return spawn(chrome, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], detached: true });
 }
 
-// The changed paths the driver's stdin names: {"paths": [...]}, each a string.
+// The driver reads {"paths": [...]} from stdin through EOF.
 async function readPaths(input: Readable): Promise<string[]> {
   const chunks: Buffer[] = [];
   for await (const chunk of input) {
@@ -569,7 +516,7 @@ async function readPaths(input: Readable): Promise<string[]> {
   return parsed.paths as string[];
 }
 
-// The driver (the file's header): its exit code; the answer on stdout.
+// The host expects one JSON line on stdout with all the screenshots or a capture error.
 export async function runWorker(argv: readonly string[]): Promise<number> {
   let server: Server | undefined;
   let chrome: ChildProcess | undefined;
@@ -598,6 +545,7 @@ export async function runWorker(argv: readonly string[]): Promise<number> {
     const exited = new Promise<never>((_, reject) => chrome!.once('exit', (code) => reject(new Error(`Chrome exited (${code}): ${stderr.trim().split('\n').at(-1) ?? ''}`.slice(0, 500)))));
     exited.catch(() => undefined);
     const cdp = new Cdp(chrome.stdio[3] as Writable, chrome.stdio[4] as Readable);
+    // Keep page and theme order aligned with the labels the host validates.
     const shots: Array<{ label: string; png: string }> = [];
     for (const hash of hashes) {
       for (const theme of THEMES) {
@@ -613,7 +561,7 @@ export async function runWorker(argv: readonly string[]): Promise<number> {
     if (chrome?.pid !== undefined && chrome.exitCode === null) {
       try {
         process.kill(-chrome.pid, 'SIGKILL');
-      } catch { // Chrome is gone already
+      } catch { // Chrome may have exited before cleanup.
       }
     }
     server?.close();
@@ -626,26 +574,17 @@ export async function runWorker(argv: readonly string[]): Promise<number> {
   }
 }
 
-// ---------- The fixture worker ----------
-
-// The fixture module as its diagnostics name it.
 const FIXTURE_MODULE = 'factory/src/dashboard-fixtures.ts';
 
-// The fixture module's exports as checked: the mapping, the replies and events, and whether it is a
-// legacy one (from before the mapping moved there: neither WEB_PAGES nor SHARED; its replies plain).
 interface LoadedFixtures extends FixtureMapping {
   legacy: boolean;
   fixtureReply: (path: string, query: URLSearchParams) => unknown;
   streamEvents: (job: string | null) => unknown;
 }
 
-// The first line of an error's message, at most 300 characters.
 const firstLine = (error: unknown): string => (error instanceof Error ? error.message : String(error)).split('\n')[0]!.slice(0, 300);
 
-// The compiled fixture module at path, imported and checked: WEB_PAGES a record of file names to
-// lists of page hashes, SHARED a list of page hashes (for a legacy module that has neither, both
-// of the mapping from before Settings, src/dashboard-screenshots.ts LEGACY_MAPPING), PAGES a Map of page hashes to readiness checks in order, fixtureReply and
-// streamEvents functions. Throws naming the module and the export that is missing or invalid.
+// Use LEGACY_MAPPING when both mapping exports are absent.
 async function loadFixtures(path: string): Promise<LoadedFixtures> {
   if (!isAbsolute(path)) {
     throw new Error(`the fixture module ${FIXTURE_MODULE} is not given by its absolute path`);
@@ -679,9 +618,7 @@ async function loadFixtures(path: string): Promise<LoadedFixtures> {
   };
 }
 
-// A reply of the module as it travels: none for undefined; a module of today's gives json or text
-// replies only; a legacy module's string is plain text and any other value JSON. Throws for a reply
-// it cannot send.
+// Undefined means no reply. For a legacy fixture, strings are plain text and other values are JSON.
 function wireReply(fixtures: LoadedFixtures, value: unknown, label: string): WireReply | null {
   if (value === undefined) {
     return null;
@@ -695,7 +632,6 @@ function wireReply(fixtures: LoadedFixtures, value: unknown, label: string): Wir
   return value.kind === 'json' ? { kind: 'json', body: value.body } : { kind: 'text', body: value.body, contentType: value.contentType };
 }
 
-// The answer to one request, from the module.
 async function answerOf(fixtures: LoadedFixtures, request: FixtureRequest): Promise<FixtureResponse> {
   const label = requestLabel(request);
   if (request.type === 'reply') {
@@ -708,11 +644,9 @@ async function answerOf(fixtures: LoadedFixtures, request: FixtureRequest): Prom
   return { type: 'stream', id: request.id, events: events.map((each: { event: string; data: unknown }) => ({ event: each.event, data: each.data })) };
 }
 
-// The fixture worker (the file's header): the module at path checked, its metadata written (or the
-// diagnostic as an error of id 0), then each request of input answered in order, until input ends.
-// A request the module fails on is answered with an error of its id. Its exit code.
+// The first line is metadata or an error with id 0.
 export async function runFixtureWorker(path: string, input: Readable = process.stdin, output: Writable = process.stdout): Promise<number> {
-  // The protocol owns stdout: the module's own console output goes to stderr.
+  // Send console.log, console.info and console.debug to stderr to keep stdout valid JSON.
   console.log = console.error;
   console.info = console.error;
   console.debug = console.error;
@@ -751,9 +685,6 @@ export async function runFixtureWorker(path: string, input: Readable = process.s
   return code;
 }
 
-// Run as `node dashboard-capture.js --fixture-server --root <compiled scripts> --static <static
-// files> --chrome <browser>` (the driver), or `--fixture-worker <compiled fixture module>` (the
-// fixture worker), each inside its sandbox (src/dashboard-capture-host.ts).
 const entry = process.argv[1];
 if ((process.argv[2] === '--fixture-server' || process.argv[2] === '--fixture-worker') && entry !== undefined && realpathSync(entry) === fileURLToPath(import.meta.url)) {
   void (async () => {

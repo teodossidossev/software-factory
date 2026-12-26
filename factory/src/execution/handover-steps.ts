@@ -1,7 +1,5 @@
-// The hand-over of a job's branch to the user's checkout: handover, takeback, the check of the
-// user's own push, the first step of Merged — archive, Ask for changes, the repair of a cut-off step, the saved
-// refs, and the sandbox's leftover config lock around hand-overs and sessions (handOverLocked,
-// afterTaskCheck, afterJobChange).
+// Transfers a job branch to and from the user's checkout.
+// Save the handover step before changing the checkout so a restart can recover it.
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pushedBranch, targetBranch } from '../continues.js';
@@ -28,16 +26,11 @@ import { checkBranchCommit, DESIGN_PROOF_REQUIRED } from './workflow-design-proo
 import { refuseOldRun } from './workflow-dispatch.js';
 import { HANDOVER_UNDONE } from '../review-results.js';
 
-// The states in which a job's sessions may run under Claude Code's sandbox, which binds the
-// workspace checkout's .git/config.lock into each sandboxed command: the Implementer's
-// turns (working, and the MR text turn of preparing_mr) and the reviewers' sessions.
+// Claude Code sandboxes can share the checkout's .git/config.lock in these states.
 const SANDBOXED_STATES = statesWith('sandboxed');
 
-// The refusal of a hand-over or Take it back that met the sandbox's leftover config lock while
-// another job of the workspace ran, whose sandbox may be using it; a hand-over refused so
-// runs by itself once none runs.
+// Another sandbox may be using the stale lock. Handover retries automatically, takeback by hand.
 const CONFIG_LOCKED_CODE = 'config_locked';
-// Who decided a hand-over, for its decision row: the factory's own once the config lock is free (retry), else sf handover.
 const handoverBy = (retry: boolean): Decider => (retry ? 'rule' : { command: 'handover', actor: 'unknown' });
 
 const CONFIG_LOCKED = {
@@ -45,20 +38,13 @@ const CONFIG_LOCKED = {
   takeback: 'Another job of this workspace is running; Take it back when it ends.',
 } as const;
 
-// Whether a job of the workspace, other than the ticket except, is in one of the SANDBOXED_STATES.
 const sandboxesRunning = (jobs: Job[], workspace: string, except?: string): boolean =>
   jobs.some((job) => job.workspace === workspace && job.ticket !== except && SANDBOXED_STATES.includes(job.state));
 
-// A job waiting in ready_for_human_review because its hand-over met the sandbox's leftover config
-// lock while another job of the workspace ran.
 const lockedOut = (job: Job): boolean => job.state === 'ready_for_human_review' && job.handoff_skipped?.code === CONFIG_LOCKED_CODE;
 
-// How long the saved refs of a pushed or aborted job stay.
 const SAVED_REF_DAYS = 7;
 
-// A hand-over operation running in this process (sf serve's serve-busy): the hand-over (by
-// hand, or the factory's own after config_locked), Take it back, I opened the MR myself and Merged
-// another way (handed_done), and the background check of the user's push.
 export type HandoverOperation = 'hand_over' | 'take_back' | 'handed_done' | 'push_check';
 export interface HandoverRunning {
   workspace: string;
@@ -66,7 +52,6 @@ export interface HandoverRunning {
   step: HandoverOperation;
 }
 
-// What HandoverPart calls of the other parts, by just those methods.
 export interface HandoverMr {
   mrContent(job: Job): Promise<MrContent>;
   settled(workspaceName: string, ticket: string): Promise<void>;
@@ -85,9 +70,7 @@ export class HandoverPart {
   readonly #store: JobStorePort;
   readonly #locks: LockPort;
   readonly #settings: SettingsPort;
-  // The parts it calls (src/execution.ts wires them).
   readonly #peers: HandoverPeers;
-  // The hand-over operations running now, each added when it begins and removed when it ends.
   readonly #running = new Set<HandoverRunning>();
 
   constructor(store: JobStorePort, locks: LockPort, settings: SettingsPort, peers: HandoverPeers) {
@@ -97,7 +80,6 @@ export class HandoverPart {
     this.#peers = peers;
   }
 
-  // The hand-over operations running in this process now (a copy).
   running(): HandoverRunning[] {
     return [...this.#running].map((entry) => ({ ...entry }));
   }
@@ -116,12 +98,9 @@ export class HandoverPart {
     return join(this.#settings.config.worktreeRoot, workspace, ticket);
   }
 
-  // A hand-over or an Ask for changes that sf serve's restart cut off. handing_over is
-  // undone when it is safe (the checkout on the branch holding exactly the job's commit, or still on
-  // what it was on): the job waits in ready_for_human_review with its worktree, handoff_skipped
-  // handover_interrupted; otherwise nothing in the checkout changes and the job needs the user.
-  // asking is finished from the snapshot without the turn (needs_human, ask_interrupted). Only under
-  // the lock.
+  // Hold the operation lock. Finish an interrupted Ask for changes from its snapshot.
+  // Undo requires the saved files intact on the job branch or detached at the saved commit.
+  // If the checkout is already on its previous ref, the job branch can only be fast-forwarded.
   async repairHandover(job: Job, handover: Handover): Promise<void> {
     const workspace = await this.#settings.resolve(job.workspace);
     const checkout = workspace.workCheckout;
@@ -129,7 +108,6 @@ export class HandoverPart {
     const { ticket, branch } = job;
     if (handover.step === 'asking') {
       let message = 'sf serve restarted during Ask for changes; your edits are in the job\'s worktree; use sf say to go on.';
-      // The base the worktree was reset to, once finished: the job's base_commit from then on.
       let based: { base_commit?: string } = {};
       try {
         const { kept, base } = await this.#locks.gitLocked(job.workspace, () => finishAsk(checkout, worktree, ticket, handover, targetBranch(job)));
@@ -140,38 +118,34 @@ export class HandoverPart {
       } catch (error) {
         message = `sf serve restarted during Ask for changes and it could not be finished (${(error as Error).message.slice(0, 300)}); your checkout is saved as refs/factory/${ticket}-ask.`;
       }
-      // from: handed_over (asking cut off), or any later state still carrying the step but starting, failed and pushed (JOB_TRANSITIONS)
       await this.#store.transition({ ...(await this.#endHandover(job)), worktree, prepared_commit: null, ...based }, 'needs_human', 'repair_handover', { code: 'ask_interrupted', message });
       return;
     }
-    // The repair is an attempt of its own; the cut-off one stays as it was, with no result.
+    // Record recovery as its own attempt. Leave the interrupted attempt without a result.
     const repair = openAttempt();
     const undone = await this.#locks.gitLocked(job.workspace, () => undoHandover(checkout, worktree, ticket, handover)).catch((error: unknown) => {
       console.error(error);
       return false;
     });
     if (!undone) {
-      // Not the checkout's files: the factory's commit.template, commit.cleanup and
-      // core.commentChar go anyway (restoreConfig, as for every undo and exit).
+      // Try to restore the factory's Git settings even if undo fails.
       await this.#locks.gitLocked(job.workspace, () => restoreConfig(checkout, ticket, handover)).catch((error: unknown) => console.error(error));
     }
     await settleDelivery(this.#store.jobs, job, 'handover', repair, undone ? { status: 'pass', reason: null, details: HANDOVER_UNDONE } : { status: 'fail', reason: 'handover failed' });
     const ended = await this.#endHandover(job);
     if (undone) {
       const skipped = { code: 'handover_interrupted', message: `${ticket}: sf serve restarted during the hand-over, which was undone; hand it over again when you are ready.` };
-      // from: preparing_mr and ready_for_human_review (handing_over cut off), or needs_human and aborted still carrying the cut-off step
       await this.#store.transition({ ...ended, worktree, handoff_skipped: skipped }, 'ready_for_human_review', 'repair_handover');
       return;
     }
-    // from: preparing_mr and ready_for_human_review (handing_over cut off), handed_over (asking), or any later state still carrying the step but starting, failed and pushed (JOB_TRANSITIONS)
     await this.#store.transition(ended, 'needs_human', 'repair_handover', {
       code: 'handover_interrupted',
       message: `sf serve restarted during the hand-over of ${ticket} and your checkout is not as the factory left it, so nothing was changed there: the branch ${branch} may be checked out in your checkout, the job's commit is saved as refs/factory/${ticket}, and the job's worktree may be detached or gone.`,
     });
   }
 
-  // The saved refs of the hand-over (refs/factory/<ticket>, refs/factory/<ticket>-ask) go once
-  // every job they may belong to is pushed or aborted for more than 7 days, or does not exist.
+  // A ref ending in -ask may also name a ticket. Keep it while either possible owner needs it.
+  // Each owner must be gone or have been pushed or aborted for over seven days before deletion.
   async cleanSavedRefs(): Promise<void> {
     const jobs = new Map((await this.#store.jobs.list()).map((job) => [`${job.workspace}/${job.ticket}`, job]));
     const gone = (workspace: string, ticket: string): boolean => {
@@ -182,7 +156,7 @@ export class HandoverPart {
       let workspace: Workspace;
       try {
         workspace = await this.#settings.resolve(name);
-      } catch { // a workspace that does not resolve: skipped
+      } catch { // Skip a workspace whose checkout cannot be resolved.
         continue;
       }
       await this.#locks.gitLocked(name, async () => {
@@ -198,19 +172,14 @@ export class HandoverPart {
     }
   }
 
-  // The hand-over of a prepared job to the workspace's checkout (src/handoff.ts), under the
-  // workspace's Git lock: the record with step handing_over is written before the checkout changes.
-  // ok: the job to move to handed_over (its worktree gone, or kept when it could not be removed);
-  // else the refusal and the job as written (without the record). One hand-over attempt
-  // (src/execution/delivery-effects.ts): attempt, or one opened at entry; its outcome is recorded
-  // before it returns, whoever called it (the automatic hand-over at ready, sf handover, the retry
-  // after config_locked). Only under the lock.
+  // Hold the operation lock. Save the commit ref, then the step, before changing the checkout.
+  // Settle the supplied or new attempt before returning. Recording failure is only logged.
   async handOver(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }> {
     const own = attempt ?? openAttempt();
     let outcome: Awaited<ReturnType<HandoverPart['handOver']>>;
     try {
       outcome = await this.#handOver(job, workspace, content);
-    } catch (error) { // a write of the job that failed: recorded as failed, thrown as it was
+    } catch (error) {
       await settleDelivery(this.#store.jobs, job, 'handover', own, handoverOutcome('handover_failed'));
       throw error;
     }
@@ -218,7 +187,6 @@ export class HandoverPart {
     return outcome;
   }
 
-  // handOver's work, without its attempt.
   async #handOver(job: Job, workspace: Workspace, content: MrContent): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }> {
     let current = job;
     const record = async (handover: Handover): Promise<void> => {
@@ -227,16 +195,16 @@ export class HandoverPart {
     };
     try {
       const done = await this.#locks.gitLocked(job.workspace, async () => {
-        // Nothing of the checkout, the saved ref or the evidence changes for a branch that does not hold the very commit its design proof passed.
+        // Check the design proof before touching the checkout or writing delivery evidence.
         const tip = await checkBranchCommit(this.#store.jobs, job, workspace.workCheckout);
         await this.#freeConfig(job, workspace.workCheckout, 'handover');
         const input = {
           checkout: workspace.workCheckout, worktree: job.worktree, ticket: job.ticket, branch: job.branch, tip,
           saved: job.prepared_commit!, base: job.base_commit!, message: `${content.title}\n\n${content.body}`, at: now(), record,
         };
-        // The delivery evidence of this transfer, for exactly its commit and time (src/ready-to-test.ts); never refuses it.
+        // Tie the delivery evidence and preview receipt to the handover's time and saved commit.
+        // Either record can fail without blocking the handover.
         await recordDeliveryEvidence(this.#store.jobs, job, workspace.e2eCommand !== undefined, input);
-        // The proof of this checkout for the job's managed preview (src/preview-checkout.ts), for the same time and commit; never refuses it.
         await recordPreviewCheckout(this.#store.jobs.dir(job.workspace, job.ticket), job, input);
         return handOver(input);
       });
@@ -250,8 +218,7 @@ export class HandoverPart {
       return { ok: true, job: next };
     } catch (error) {
       const failure = error instanceof FactoryError ? { code: error.code, message: error.message } : mrFailure(error);
-      // An undo that failed keeps the record with its step: recover() repairs it when sf serve
-      // starts, or tells where things are.
+      // Keep the step after a failed undo so startup can recover it.
       if (failure.code === 'handover_interrupted') {
         return { ok: false, job: current, error: failure };
       }
@@ -261,16 +228,12 @@ export class HandoverPart {
     }
   }
 
-  // Where the lock check looks: the Execution's lockProc (tests only), else the real /proc.
   #scan(): LockScan {
     return this.#locks.lockProc === undefined ? {} : { proc: this.#locks.lockProc };
   }
 
-  // The sandbox's leftover config lock in the workspace checkout's Git directory: removed when it
-  // is stale (src/sandbox-lock.ts) and no job of the workspace other than the ticket except is in
-  // working, awaiting_review or preparing_mr (their sandboxes may be using it). removed: gone, with
-  // the event sandbox_lock_removed in log.job's log (in sf serve's output without log); busy: stale
-  // but kept for a running job; none: no stale lock. Only under the workspace's Git lock.
+  // Hold the workspace's Git lock. Another job's sandbox can be using a stale lock,
+  // so return busy and leave it in place. Without a job log, report removal to the console.
   async #sandboxLock(workspace: string, checkout: string, except: string | undefined, log: { job: Job; iteration: number } | undefined): Promise<'removed' | 'busy' | 'none'> {
     const gitDir = await checkoutGitDir(checkout);
     if (!(await staleSandboxLock(gitDir, this.#scan()))) {
@@ -279,7 +242,7 @@ export class HandoverPart {
     if (sandboxesRunning(await this.#store.jobs.list(), workspace, except)) {
       return 'busy';
     }
-    // Checked again right before the removal.
+    // Recheck the lock before removal in case its ownership changed.
     const path = await removeStaleSandboxLock(gitDir, this.#scan());
     if (path === undefined) {
       return 'none';
@@ -292,8 +255,7 @@ export class HandoverPart {
     return 'removed';
   }
 
-  // #sandboxLock after a session ended, under the workspace's Git lock, only when a stale lock is
-  // there (most turns find none and take no lock). A failure is only logged.
+  // Take the Git lock only if the first scan finds a stale lock. Failures are only logged.
   async clearAfter(workspace: string, except: string | undefined, log: { job: Job; iteration: number } | undefined): Promise<void> {
     try {
       const { workCheckout } = await this.#settings.resolve(workspace);
@@ -306,29 +268,21 @@ export class HandoverPart {
     }
   }
 
-  // Right before a hand-over or Take it back, under the workspace's Git lock: a stale sandbox lock
-  // goes; one kept for another running job refuses with config_locked and the action's message
-  // (CONFIG_LOCKED), before anything changes. A lock that is not stale stays: Git's own refusal tells of it.
+  // Hold the workspace's Git lock. Leave an active config lock for Git to handle.
   async #freeConfig(job: Job, checkout: string, action: keyof typeof CONFIG_LOCKED): Promise<void> {
     if ((await this.#sandboxLock(job.workspace, checkout, job.ticket, { job, iteration: job.iteration })) === 'busy') {
       throw new FactoryError(CONFIG_LOCKED_CODE, CONFIG_LOCKED[action]);
     }
   }
 
-  // sf serve, when a Task check of the workspace ended and no other check of it runs: the
-  // check's worktree shares the checkout's Git directory, so its sandbox may have left the lock;
-  // it goes unless a job of the workspace runs. The removal is logged in the ticket's job, if any.
+  // Call after the workspace's last Task check ends. Its worktree shares the Git config lock.
   async afterTaskCheck(workspaceName: string, ticket: string): Promise<void> {
     const job = await this.#store.jobs.read(workspaceName, ticket).catch(() => undefined);
     await this.clearAfter(workspaceName, undefined, job === undefined ? undefined : { job, iteration: job.iteration });
   }
 
-  // sf serve, on each job change it sees: when a job left the SANDBOXED_STATES (working,
-  // awaiting_review, preparing_mr; a move between two of them does not count), or one came to wait
-  // with config_locked, the workspace's jobs waiting with config_locked are handed over once none
-  // of its jobs is in one of those states. The retry changes a job only by
-  // the hand-over itself (handed_over) or by its handoff_skipped in the same state, neither of
-  // which brings it here again.
+  // Retry when a job moves to ready_for_human_review with config_locked or leaves sandboxed states.
+  // A retry's own writes do not trigger another retry.
   async afterJobChange(job: Job, from: JobState | null): Promise<void> {
     const left = from !== null && SANDBOXED_STATES.includes(from) && !SANDBOXED_STATES.includes(job.state);
     const waiting = from !== job.state && lockedOut(job);
@@ -337,11 +291,8 @@ export class HandoverPart {
     }
   }
 
-  // sf serve (at start, and through afterJobChange): hands over the jobs waiting with config_locked
-  // of the workspace (of every workspace without one) in which no job is in the SANDBOXED_STATES. A
-  // refusal becomes the job's handoff_skipped; nothing is thrown. An old run (refuseOldRun) is passed
-  // over, so no refusal is logged for it. While the factory is being updated
-  // (the updating marker) it returns at once; the catch-up after the update calls it again.
+  // Skip old runs. During an update, leave retries to the catch-up after the update.
+  // Per-job retry failures are logged.
   async handOverLocked(workspace?: string): Promise<void> {
     if (updateMarked(this.#settings.config.stateDir)) {
       return;
@@ -367,8 +318,6 @@ export class HandoverPart {
     await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: job.iteration, type: 'handover', action: 'note', note });
   }
 
-  // The hand-over ended (Ask for changes, Take it back, the push, abort): the record goes into the
-  // event log; the job is returned without it.
   async #endHandover(job: Job): Promise<Job> {
     const { handover, ...rest } = job;
     if (handover !== undefined) {
@@ -377,17 +326,12 @@ export class HandoverPart {
     return rest;
   }
 
-  // sf handover: hands a job waiting in ready_for_human_review over to the checkout. A
-  // refusal (checkout_dirty, checkout_busy, handover_refused, handover_mismatch) leaves the job as it
-  // was and is returned as the error; config_locked becomes its handoff_skipped too, so
-  // the factory hands it over by itself once no other job of the workspace runs.
   handover(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string }> {
     return this.#tracked(workspaceName, ticket, 'hand_over', () => this.#handoverLocked(workspaceName, ticket, false)) as Promise<{ state: JobState; branch: string }>;
   }
 
-  // retry: the factory's own hand-over of a job waiting with config_locked (handOverLocked): a job
-  // no longer waiting so is left alone, and a refusal becomes its handoff_skipped instead of an
-  // error; undefined then.
+  // A retry returns undefined if the job stopped waiting or handOver refuses it.
+  // Recheck after the runner settles because it can change the job.
   #handoverLocked(workspaceName: string, ticket: string, retry: boolean): Promise<{ state: JobState; branch: string } | undefined> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const check = (job: Job): boolean => {
@@ -416,7 +360,6 @@ export class HandoverPart {
       const outcome = await this.handOver(job, workspace, content);
       if (!outcome.ok) {
         if (outcome.error.code === 'handover_interrupted' || outcome.error.code === DESIGN_PROOF_REQUIRED) {
-          // from: ready_for_human_review (check above; handOver keeps the state)
           await this.#store.transition(outcome.job, 'needs_human', 'hand_over', outcome.error, undefined, { by: handoverBy(retry) });
         } else if (retry || outcome.error.code === CONFIG_LOCKED_CODE) {
           await this.#store.jobs.write({ ...outcome.job, handoff_skipped: outcome.error });
@@ -427,17 +370,13 @@ export class HandoverPart {
         }
         throw new FactoryError(outcome.error.code, outcome.error.message);
       }
-      // from: ready_for_human_review (check above; handOver keeps the state)
       const next = await this.#store.transition(outcome.job, 'handed_over', 'hand_over', undefined, [content.title, notificationLine((await this.#peers.status.lastFiles(job)) ?? [])], { by: handoverBy(retry) });
       return { state: next.state, branch: next.branch };
     });
   }
 
-  // sf takeback: the job back from the checkout into ready_for_human_review, only while
-  // the checkout is as the factory left it (takeback_changed otherwise). ready_for_human_review is
-  // not running: no limit applies. silent: the change sends no notification (the pass that moves a
-  // part onto its base, SILENT_LINES). still: whether the job read under the lock is still the one the
-  // caller chose; when it is not, invalid_state and nothing changes.
+  // Takeback uses no runner slot. With silent, suppress the state notification.
+  // The still callback checks that the locked job matches the caller's selection.
   takeback(workspaceName: string, ticket: string, silent = false, still?: (job: Job) => boolean): Promise<{ state: JobState; branch: string; worktree: string }> {
     return this.#tracked(workspaceName, ticket, 'take_back', () => lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.checkHandedOverJob(await this.#store.job(workspaceName, ticket), 'sf takeback');
@@ -447,30 +386,24 @@ export class HandoverPart {
         throw new FactoryError('invalid_state', `The job for ${workspaceName}/${ticket} changed since it was chosen; nothing was taken back.`);
       }
       const taken = await this.#takenBack(job, await this.#settings.resolve(workspaceName), 'sf takeback');
-      // from: handed_over (checkHandedOverJob)
       const next = await this.#store.transition(taken, 'ready_for_human_review', 'take_back', undefined, silent ? SILENT_LINES : undefined);
       return { state: next.state, branch: next.branch, worktree: taken.worktree! };
     }));
   }
 
-  // Take it back's work: the job taken back from the checkout, only while the checkout is as the
-  // factory left it (takeBack's refusals: takeback_changed, handover_refused, takeback_switch_failed,
-  // checkout_busy; config_locked first while another job's sandbox may hold the config lock): the
-  // job as takeback transitions it, without its hand-over record (ended in the event log), with its
-  // worktree on the branch and the saved commit as prepared_commit. A refusal changes nothing.
-  // command names the caller in checkHandedOverJob's refusal. Only under the lock.
+  // Hold the operation lock. Takeback checks that the user's checkout is on the job's branch
+  // at its base and matches the saved files, so it cannot discard the user's edits.
   async #takenBack(job: Job, workspace: Workspace, command: string): Promise<Job> {
     const handover = this.checkHandedOverJob(job, command);
     const worktree = job.worktree ?? this.worktreePath(job.workspace, job.ticket);
     await this.#locks.gitLocked(job.workspace, async () => {
-      // The config is restored after the switch back: a lock kept for a running job refuses first.
+      // Check the sandbox lock before switching so restoring Git config can succeed afterward.
       await this.#freeConfig(job, workspace.workCheckout, 'takeback');
       await takeBack(workspace.workCheckout, worktree, job.ticket, handover);
     });
     return { ...(await this.#endHandover(job)), worktree, prepared_commit: handover.saved };
   }
 
-  // A handed-over job with no step of the hand-over in progress, and its record; invalid_state otherwise.
   checkHandedOverJob(job: Job, command: string): Handover {
     if (job.state !== 'handed_over' || job.handover === undefined) {
       throw new FactoryError('invalid_state', `${command} needs handed_over; the job is ${job.state}.`);
@@ -481,18 +414,12 @@ export class HandoverPart {
     return job.handover;
   }
 
-  // sf handed-done: the user opened the merge request from the checkout; origin must have
-  // the branch beyond the base (not_pushed otherwise), and the job goes to pushed.
   handedDone(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string; commit?: string; same_tree?: boolean | null }> {
     return this.#pushCheck(workspaceName, ticket, true);
   }
 
-  // The first step of Merged — archive (sf handed-done --merged) and of the pass of merged jobs on a
-  // handed-over job: its changes are merged (any way). Origin is not asked; the checkout is left as on
-  // a push; prepared_commit stays. ControlPart then marks the job merged and archives it. silent: the
-  // step to pushed sends no notification (the pass's archive of a job merged by hand, SILENT_LINES).
-  // still: whether the job read under the lock is still the one the caller's evidence is of; when it
-  // is not, invalid_state and nothing changes.
+  // Trust the user's merge confirmation or the caller's evidence without querying origin.
+  // The still callback checks that the evidence matches the job read under the lock.
   markHandedDone(workspaceName: string, ticket: string, silent = false, still?: (job: Job) => boolean): Promise<{ state: JobState; branch: string }> {
     return this.#tracked(workspaceName, ticket, 'handed_done', () => lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.checkHandedOverJob(await this.#store.job(workspaceName, ticket), 'sf handed-done --merged');
@@ -504,17 +431,14 @@ export class HandoverPart {
       }
       await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'handover_marked_done' });
       const ended = await this.leaveCheckout(job, await this.#settings.resolve(workspaceName), true);
-      // from: handed_over (checkHandedOverJob)
       const lines = silent ? SILENT_LINES : [mrMessage((await this.#store.jobs.readMrText(job.workspace, job.ticket)) ?? '').title];
       const next = await this.#store.transition(ended, 'pushed', 'marked_done', undefined, lines);
       return { state: next.state, branch: next.branch };
     }));
   }
 
-  // The check for the user's own push of a handed-over branch: origin is asked where the job's
-  // pushed branch is (its continued branch, if any), outside the lock; a branch pushed beyond the
-  // base moves the job to pushed. Errors change nothing and are logged. minIntervalMs: none when
-  // origin was asked as recently (the dashboard's job detail, every 60 s at most).
+  // Query origin outside the operation lock. minIntervalMs limits background requests.
+  // On check failure, log it and return the saved state if the job can be read.
   async checkHandedOver(workspaceName: string, ticket: string, minIntervalMs = 0): Promise<{ state: JobState; branch: string; commit?: string; same_tree?: boolean | null }> {
     try {
       return await this.#pushCheck(workspaceName, ticket, false, minIntervalMs);
@@ -541,7 +465,7 @@ export class HandoverPart {
         return { job };
       }
       await this.#peers.mr.settled(workspaceName, ticket);
-      // Only the background check counts toward its interval; sf handed-done asks on demand.
+      // Only background requests update the timestamp used to throttle origin checks.
       if (done) {
         return { job, handover: job.handover! };
       }
@@ -556,7 +480,7 @@ export class HandoverPart {
     const remote = await remoteBranch(workspace.workCheckout, ticket, asked.handover, pushedBranch(asked.job));
     return this.#locks.locked(async () => {
       const job = await this.#store.job(workspaceName, ticket);
-      // The job moved on (or was handed over again) while origin answered.
+      // Discard the reply if the handover ended, was replaced, or has a step in progress.
       if (job.state !== 'handed_over' || job.handover?.at !== asked.handover.at || job.handover.step !== null) {
         if (done) {
           throw new FactoryError('invalid_state', `The job changed while origin was asked; it is ${job.state}.`);
@@ -569,16 +493,14 @@ export class HandoverPart {
         return { state: job.state, branch: job.branch };
       }
       await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'handover_pushed', commit: pushed.commit, same_tree: pushed.same_tree });
-      // The config and the prefilled commit message go, a worktree left over goes.
       const ended = await this.leaveCheckout(job, workspace, true);
-      // from: handed_over (checkHandedOverJob, checked again under the lock)
       const next = await this.#store.transition({ ...ended, prepared_commit: pushed.commit }, 'pushed', 'pushed_by_user', undefined, [mrMessage((await this.#store.jobs.readMrText(job.workspace, job.ticket)) ?? '').title], { by: done ? { command: 'handed-done', actor: 'unknown' } : 'rule' });
       return { state: next.state, branch: next.branch, commit: pushed.commit, same_tree: pushed.same_tree };
     });
   }
 
-  // The commit origin has that counts as the user's push, or undefined; with done (sf
-  // handed-done), not_pushed instead of undefined, and an unknown commit counts (same_tree null).
+  // The background check ignores a commit unknown locally. Explicit handed-done accepts it
+  // with same_tree set to null.
   #pushedCommit(job: Job, remote: RemoteBranch, done: boolean): { commit: string; same_tree: boolean | null } | undefined {
     if (remote.kind === 'pushed') {
       return { commit: remote.commit, same_tree: remote.same_tree };
@@ -595,10 +517,7 @@ export class HandoverPart {
     throw new FactoryError('not_pushed', `${why} If you merged it another way, use Merged — archive (sf handed-done --merged).`);
   }
 
-  // A handed-over job leaves the checkout (the push, abort): the factory's commit.template,
-  // commit.cleanup and core.commentChar go back (restoreConfig, the one cleanup of every undo and
-  // exit), with pushed the prefilled message file and a worktree left over too.
-  // Returns the job without the hand-over record.
+  // Only restore settings that still hold the factory's values, preserving the user's edits.
   async leaveCheckout(job: Job, workspace: Workspace, pushed: boolean): Promise<Job> {
     const checkout = workspace.workCheckout;
     let worktree = job.worktree;
@@ -622,24 +541,16 @@ export class HandoverPart {
     return { ...(await this.#endHandover(job)), worktree };
   }
 
-  // Ask for changes on a handed-over job, in the runner before the turn, under the
-  // workspace's Git lock: the checkout's state goes into refs/factory/<ticket>-ask and the job's
-  // worktree, and the checkout gives the branch back. A refusal (checkout_moved, checkout_busy,
-  // checkout_changing, handover_refused) comes before the job's first write and leaves everything as
-  // it was; after a failure past it (finishAsk's refusal to remove what is saved nowhere, too) it is
-  // finished from the snapshot once more, else the job needs the user (ask_interrupted) with its record
-  // kept. A job whose step is asking already (the replay of the message that began it, handed over or at
-  // ask_interrupted) is finished from its snapshot in one try, and goes to, or stays at, ask_interrupted
-  // when that fails: the next start or message is the next try. Returns the job without the record, with
-  // its worktree and, as its base_commit, the base the worktree was reset to (src/handoff.ts). Only
-  // under the lock.
+  // Hold the operation lock. Save the checkout snapshot before recording the asking step.
+  // After that write, retry from the snapshot once. A replay gets one try.
+  // On failure, keep the step for recovery and stop with ask_interrupted.
   async askForChanges(job: Job, workspace: Workspace): Promise<Job> {
     const begun = job.handover?.step === 'asking' ? job.handover : undefined;
     const handover = begun ?? this.checkHandedOverJob(job, 'sf say');
     const checkout = workspace.workCheckout;
     const worktree = job.worktree ?? this.worktreePath(job.workspace, job.ticket);
     let current = job;
-    // Known as asking only once written: a write that is refused (the message's entry) changed nothing.
+    // Treat the Ask as started only after its recovery record is durable.
     const record = async (next: Handover): Promise<void> => {
       const asking = { ...current, handover: next };
       await this.#store.jobs.write(asking);
@@ -657,7 +568,7 @@ export class HandoverPart {
         throw error;
       }
       try {
-        if (begun !== undefined) { // a replay had its one try: to the stop below
+        if (begun !== undefined) {
           throw error;
         }
         ({ kept, base } = await finish(recorded));
@@ -667,8 +578,7 @@ export class HandoverPart {
           throw new FactoryError('ask_interrupted', job.error?.message ?? (again as Error).message);
         }
         const message = `Ask for changes failed after your checkout was saved as refs/factory/${job.ticket}-ask (${(error as Error).message.slice(0, 300)}); sf serve finishes it when it starts again.`;
-        // from: handed_over (checkHandedOverJob, or asking there). Outside the message's journal: the
-        // replay that finishes the Ask never makes this change again, so it is no effect to prove.
+        // Keep this stop outside the message journal because a successful replay skips it.
         await journalScope.exit(() => this.#store.transition({ ...current, prepared_commit: null }, 'needs_human', 'ask_for_changes', { code: 'ask_interrupted', message }));
         throw new FactoryError('ask_interrupted', message);
       }

@@ -1,14 +1,6 @@
-// The guard: one scan with two term sources keeps text out of what the factory publishes.
-// The secret terms (the values of the environment files' secret keys, the factory's token files and
-// a few generic key patterns) apply to every workspace; the name terms (the names, Git hosts, ticket
-// key prefixes and email domains of the user's other workspaces, built from the registry and the job
-// store at every check, plus the private list guard-terms.txt in the config directory) only to a
-// workspace with "guard": true in workspaces.json. What is scanned: the commits a push publishes
-// (message, added lines, new file paths; never the author or committer, the user's own identity),
-// the branch name and the MR text; at MR preparation the worktree's change as the factory
-// would commit it. Only `sf guard` (and the pre-push hook, which runs it) prints a matched text
-// (hitReport, never a secret's); every other message names places only (hitPlace, guardMessage),
-// with the terms inside them masked.
+// Scan what the factory may publish for secrets and private workspace terms.
+// Secret checks apply everywhere. Workspace terms apply only when the guard is enabled.
+// Use hitPlace in factory messages. Only sf guard shows non-secret matched text.
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -25,8 +17,8 @@ import { INSTALLED_SF } from './service.js';
 import { ARCHIVE_DIR, TASK_DIR } from './task-file.js';
 
 export const GUARD_TERMS_FILE = 'guard-terms.txt';
-// At MR preparation: the Guard fixes of a job, and the MR text turns after the first one.
 export const GUARD_MAX_FIXES = 2;
+// Count only rewrites prompted by Guard hits, so the first MR draft costs no retry.
 export const GUARD_MAX_MR_TURNS = 2;
 
 export const PUBLIC_HOSTS: readonly string[] = ['github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org'];
@@ -35,18 +27,17 @@ export const PUBLIC_EMAIL_DOMAINS: readonly string[] = [
   'me.com', 'proton.me', 'protonmail.com', 'gmx.de', 'gmx.net', 'web.de', 'users.noreply.github.com',
 ];
 
-// The environment files' keys whose values are secrets (SF_NTFY_URL too: its topic is one).
+// SF_NTFY_URL is checked separately because its topic is secret.
 export const SECRET_ENV_KEY = /(?:TOKEN|SECRET|PASSWORD|API_KEY)$/;
 const SECRET_URL_KEY = 'SF_NTFY_URL';
 const MIN_SECRET_CHARS = 12;
 const NOT_SECRET = [/^(?:true|false|on|off|yes|no)$/i, /^-?\d+(?:\.\d+)?$/];
-// Generic patterns of keys, matched case-sensitively.
 export const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/g,
   /ghp_[A-Za-z0-9]{36}/g,
   /github_pat_[A-Za-z0-9_]{22,}/g,
   /glpat-[A-Za-z0-9_-]{20,}/g,
-  // With a left boundary: a branch slug such as task-check-s-... is no key.
+  // Require a left boundary so branch slugs do not look like keys.
   /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g,
   /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}/g,
   /AKIA[0-9A-Z]{16}/g,
@@ -54,14 +45,12 @@ export const SECRET_PATTERNS: readonly RegExp[] = [
 
 export const GUARD_HOOK_MARKER = '# software-factory guard hook (sf guard install-hook); sf guard install-hook rewrites this file';
 
-// The output of one Git call the guard reads: a diff of a whole commit may be large.
+// Whole-commit diffs can be large.
 const MAX_GIT_BYTES = 16 * 1024 * 1024;
-// Paths per git add of the temporary index.
+// Batch paths to stay within the command-line size limit.
 const ADD_CHUNK = 500;
-// The guard's messages and Fix sections list at most this many places.
 const MAX_MESSAGE_PLACES = 20;
 const MAX_FIX_PLACES = 50;
-// A refusal or a stop message is cut here.
 export const MAX_GUARD_MESSAGE = 2000;
 const EMPTY_TREE: Record<string, string> = {
   sha1: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
@@ -73,15 +62,14 @@ export type GuardTermKind = 'name' | 'host' | 'key' | 'domain' | 'private' | 'se
 
 export interface GuardTerm {
   kind: GuardTermKind;
-  // What the term stands for: a name, a host, a key prefix, a domain, a private line, a secret value.
-  // Never printed.
+  // Keep this out of messages and logs because it can contain a secret or private term.
   text: string;
   label: string;
   pattern: RegExp;
 }
 
 export interface GuardHit {
-  // The place: never the matched text, but a term may occur in it (a path).
+  // A path in this field can contain a matched term.
   where: string;
   match: string;
   label: string;
@@ -98,27 +86,22 @@ const LABELS = {
 
 const AROUND = '[\\p{L}\\p{N}_]';
 
-// The text as a literal inside a pattern; valid with and without the u flag.
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
 
-// A plain term: case-insensitive, with Unicode-aware word boundaries.
 export function plainTerm(kind: GuardTermKind, text: string, label: string): GuardTerm {
   return { kind, text, label, pattern: new RegExp(`(?<!${AROUND})${escapeRegExp(text)}(?!${AROUND})`, 'giu') };
 }
 
-// A ticket key prefix P: P-<digits> between word boundaries.
 export function keyTerm(prefix: string): GuardTerm {
   return { kind: 'key', text: prefix, label: LABELS.key, pattern: new RegExp(`(?<!${AROUND})${escapeRegExp(prefix)}-\\d+(?!${AROUND})`, 'giu') };
 }
 
-// A secret value: a literal, case-sensitive substring.
 function secretValueTerm(value: string): GuardTerm {
   return { kind: 'secret', text: value, label: LABELS.secret, pattern: new RegExp(escapeRegExp(value), 'g') };
 }
 
-// Keeps the first term of each kind and text (case-insensitive; a secret's exactly).
 function unique(terms: GuardTerm[]): GuardTerm[] {
   const seen = new Set<string>();
   return terms.filter((term) => {
@@ -131,9 +114,7 @@ function unique(terms: GuardTerm[]): GuardTerm[] {
   });
 }
 
-// --- The private list --------------------------------------------------------------------------
-
-// The terms of guard-terms.txt and the texts its "!" lines drop from the automatic terms.
+// In guard-terms.txt, ! drops automatic terms only.
 export function parsePrivateTerms(text: string): { terms: GuardTerm[]; drops: string[] } {
   const terms: GuardTerm[] = [];
   const drops: string[] = [];
@@ -153,7 +134,7 @@ export function parsePrivateTerms(text: string): { terms: GuardTerm[]; drops: st
       let pattern: RegExp;
       try {
         pattern = new RegExp(source, 'giu');
-      } catch { // not a valid pattern: refused without the engine's message, which quotes the pattern
+      } catch { // invalid regex: refuse without quoting the pattern
         throw refuse(number, 'is not a valid regular expression.');
       }
       if (new RegExp(source, 'iu').test('')) {
@@ -173,7 +154,7 @@ export function parsePrivateTerms(text: string): { terms: GuardTerm[]; drops: st
   return { terms, drops };
 }
 
-// The private list of the config directory; a missing file gives none.
+// A missing private list is allowed.
 async function readPrivateTerms(configDir: string): Promise<{ terms: GuardTerm[]; drops: string[] }> {
   let text: string;
   try {
@@ -188,9 +169,6 @@ async function readPrivateTerms(configDir: string): Promise<{ terms: GuardTerm[]
   return parsePrivateTerms(text);
 }
 
-// --- The automatic terms -----------------------------------------------------------------------
-
-// The hosts of a checkout's remotes, lower-cased and without a port; throws when Git fails.
 async function remoteHosts(checkout: string): Promise<string[]> {
   const listed = await runGit(checkout, ['remote']);
   if (listed.code !== 0) {
@@ -213,8 +191,7 @@ async function remoteHosts(checkout: string): Promise<string[]> {
   return hosts;
 }
 
-// The ticket names of the Task files of a checkout (.software-factory/ and its archive/); a
-// missing directory gives none.
+// Read ticket names from the Task directory and its archive, including MR text files.
 async function taskTickets(checkout: string): Promise<string[]> {
   const tickets: string[] = [];
   for (const dir of [join(checkout, TASK_DIR), join(checkout, TASK_DIR, ARCHIVE_DIR)]) {
@@ -236,8 +213,6 @@ async function taskTickets(checkout: string): Promise<string[]> {
   return tickets;
 }
 
-// The domain of the checkout's user.email, lower-cased; undefined when unset or without "@".
-// Throws when Git fails otherwise.
 async function emailDomain(checkout: string): Promise<string | undefined> {
   const args = ['config', '--get', 'user.email'];
   const result = await runGit(checkout, args);
@@ -253,13 +228,11 @@ async function emailDomain(checkout: string): Promise<string | undefined> {
   return domain === '' ? undefined : domain;
 }
 
-// The upper-cased prefix of a ticket key (ABC of ABC-123); undefined for another ticket name.
 function keyPrefix(ticket: string): string | undefined {
   return TICKET_KEY.exec(ticket)?.[1]?.toUpperCase();
 }
 
-// The name terms of the guarded workspace G, with the private list's terms
-// and its "!" drops applied; warnings for the CLI (the factory's own checks ignore them).
+// Automatic terms exclude the workspace itself and other guarded workspaces.
 export async function buildTerms(input: { workspace: Workspace; configDir: string; stateDir: string }): Promise<{ terms: GuardTerm[]; warnings: string[] }> {
   const { workspace, configDir, stateDir } = input;
   const own = workspace.name;
@@ -282,7 +255,7 @@ export async function buildTerms(input: { workspace: Workspace; configDir: strin
     }
   }
 
-  // What G itself holds is never a term: its hosts and its own ticket prefixes.
+  // Exclude shared hosts and ticket prefixes from automatic terms.
   const ownHosts = new Set<string>();
   const ownPrefixes = new Set<string>();
   for (const ticket of jobTickets.get(own) ?? []) {
@@ -301,7 +274,7 @@ export async function buildTerms(input: { workspace: Workspace; configDir: strin
         ownPrefixes.add(prefix);
       }
     }
-  } catch { // the checkout's own reads only narrow the terms; the scan of it reports its failure
+  } catch { // Git or Task read failed: keep the exclusions gathered so far
   }
 
   const automatic: GuardTerm[] = [];
@@ -326,7 +299,7 @@ export async function buildTerms(input: { workspace: Workspace; configDir: strin
         if (domain !== undefined && !PUBLIC_EMAIL_DOMAINS.includes(domain)) {
           domains.push(domain);
         }
-      } catch { // an unreadable checkout: the warning says so; its name and job tickets stay terms
+      } catch { // checkout unreadable: warn and keep its name and job tickets
         warnings.push(`workspace "${name}": its checkout could not be read; only its name and job tickets are terms.`);
       }
     }
@@ -345,9 +318,6 @@ export async function buildTerms(input: { workspace: Workspace; configDir: strin
   return { terms: unique([...kept, ...privateTerms]), warnings };
 }
 
-// --- The secret terms --------------------------------------------------------------------------
-
-// A file's text, undefined when it is missing; guard_failed when it cannot be read.
 async function readIfPresent(path: string): Promise<string | undefined> {
   try {
     return await readFile(path, 'utf8');
@@ -359,14 +329,11 @@ async function readIfPresent(path: string): Promise<string | undefined> {
   }
 }
 
-// Whether a value is long enough and not a flag or a number.
 function isSecretValue(value: string): boolean {
   return value.length >= MIN_SECRET_CHARS && !NOT_SECRET.some((pattern) => pattern.test(value));
 }
 
-// The secret terms of every workspace: the values of the secret keys of every environment file, a value
-// that an earlier file covers too, and of the token files, as literal substrings, and the generic key
-// patterns.
+// Scan values from every environment file, even settings overridden by a later file.
 export async function secretTerms(input: { stateDir: string; envFiles: readonly string[] }): Promise<GuardTerm[]> {
   const values: string[] = [];
   for (const path of input.envFiles) {
@@ -377,7 +344,7 @@ export async function secretTerms(input: { stateDir: string; envFiles: readonly 
     let parsed: Record<string, string>;
     try {
       parsed = parseEnvFile(text);
-    } catch { // malformed: guard_failed naming the file, which parseEnvFile's message does not
+    } catch { // malformed settings: report the file without quoting its contents
       throw new FactoryError('guard_failed', `${basename(path)} could not be read for the secret check.`);
     }
     for (const [key, value] of Object.entries(parsed)) {
@@ -397,7 +364,6 @@ export async function secretTerms(input: { stateDir: string; envFiles: readonly 
   return unique([...exact, ...generic]);
 }
 
-// The terms of one check: the secrets always, the name terms of a guarded workspace.
 export async function checkTerms(input: { workspace: Workspace; guarded: boolean; configDir: string; stateDir: string; envFiles: readonly string[] }): Promise<{ terms: GuardTerm[]; warnings: string[] }> {
   const secrets = await secretTerms({ stateDir: input.stateDir, envFiles: input.envFiles });
   if (!input.guarded) {
@@ -407,11 +373,8 @@ export async function checkTerms(input: { workspace: Workspace; guarded: boolean
   return { terms: [...secrets, ...names.terms], warnings: names.warnings };
 }
 
-// --- Matching ----------------------------------------------------------------------------------
-
-// The hits of the terms in one line; place gives the hit's place from its 1-based column.
-// The matched text of every other hit has the characters of a secret match in the same line masked
-// by "*": a private regular expression that also covers a secret never carries it.
+// Mask overlaps so a private regex match cannot expose secret text.
+// The place callback receives a 1-based column.
 function lineHits(line: string, terms: readonly GuardTerm[], place: (column: number) => string): GuardHit[] {
   const secretRanges: Array<[number, number]> = [];
   for (const term of terms) {
@@ -437,7 +400,6 @@ function lineHits(line: string, terms: readonly GuardTerm[], place: (column: num
   return hits;
 }
 
-// Hits of the same place and matched text are kept once, the first term's label.
 function dedupe(hits: GuardHit[]): GuardHit[] {
   const seen = new Set<string>();
   return hits.filter((hit) => {
@@ -454,23 +416,20 @@ function textLines(text: string): string[] {
   return text.split('\n').map((line) => line.replace(/\r$/, ''));
 }
 
-// The hits of the terms in a text, line by line; place gives the place from the 1-based line and column.
+// The place callback receives 1-based line and column numbers.
 export function scanText(text: string, terms: readonly GuardTerm[], place: (line: number, column: number) => string): GuardHit[] {
   return dedupe(textLines(text).flatMap((line, index) => lineHits(line, terms, (column) => place(index + 1, column))));
 }
 
-// The hits of an MR text (places MR text:<line>:<column>).
 export function scanMrText(text: string, terms: readonly GuardTerm[]): GuardHit[] {
   return scanText(text, terms, (line, column) => `MR text:${line}:${column}`);
 }
 
-// The hits of a branch name (places branch name:<column>).
 export function scanBranch(branch: string, terms: readonly GuardTerm[]): GuardHit[] {
   return dedupe(lineHits(branch, terms, (column) => `branch name:${column}`));
 }
 
-// Every match of any term in text replaced by "*" of the same length: also for a message that
-// quotes text the guard has not checked yet (an invalid MR title).
+// Mask full text before extracting quotes that may cut through a match.
 export function maskTerms(text: string, terms: readonly GuardTerm[]): string {
   let masked = text;
   for (const term of terms) {
@@ -479,15 +438,13 @@ export function maskTerms(text: string, terms: readonly GuardTerm[]): string {
   return masked;
 }
 
-// A hit as a journal may keep it: its place masked with the terms, its match only as long as it was;
-// hitPlace with no terms gives what it gave for the hit with them.
+// Store a masked place and preserve the match length for journal messages.
 export function withheldHit(hit: GuardHit, terms: readonly GuardTerm[]): GuardHit {
   return { where: maskTerms(hit.where, terms), match: '*'.repeat(hit.match.length), label: hit.label, secret: hit.secret };
 }
 
-// The MR text's problem (mrTextProblem) quoted from the text with every term masked first: the
-// problem cuts its quotes at 100 characters, which would cut a secret out of its match.
-// Valid or not is the original text's; undefined when it is valid. product and form as mrTextProblem's.
+// Mask before formatting an error so a quote truncated at 100 characters cannot split a match.
+// Check validity on the original text.
 export function maskedMrTextProblem(ticket: string, text: string, terms: readonly GuardTerm[], product = false, form: MrForm = DEFAULT_MR_FORM): string | undefined {
   if (mrTextProblem(ticket, text, product, form) === undefined) {
     return undefined;
@@ -495,9 +452,8 @@ export function maskedMrTextProblem(ticket: string, text: string, terms: readonl
   return mrTextProblem(ticket, maskTerms(text, terms), product, form) ?? 'it does not pass the rules of the MR text';
 }
 
-// readMrText's failure for a message: an invalid text's problem rebuilt from the masked
-// text in the worktree, or without any quote when it cannot be rebuilt; any other failure masked.
-// product and form as the readMrText that failed was given.
+// Use the product flag and form from the original MR text validation.
+// Rebuild the invalid-text error from the full draft because the original quote may cut a match.
 export async function maskedMrTextFailure(cwd: string, ticket: string, failure: { code: string; message: string }, terms: readonly GuardTerm[], product = false, form: MrForm = DEFAULT_MR_FORM): Promise<string> {
   const path = mrTextPath(ticket);
   if (failure.code === 'mr_text_invalid' && failure.message.startsWith(`${path} is invalid: `)) {
@@ -508,25 +464,20 @@ export async function maskedMrTextFailure(cwd: string, ticket: string, failure: 
   return maskTerms(failure.message, terms);
 }
 
-// A hit for every message but sf guard's: its place, masked, its length and its label.
 export function hitPlace(hit: GuardHit, terms: readonly GuardTerm[]): string {
   return `${maskTerms(hit.where, terms)} (${hit.match.length} characters, ${hit.label})`;
 }
 
-// A hit as sf guard prints it: the matched text, except a secret's; a secret inside the place (a
-// path holding one) is masked too.
 export function hitReport(hit: GuardHit, terms: readonly GuardTerm[] = []): string {
   const where = maskTerms(hit.where, terms.filter((term) => term.kind === 'secret'));
   return hit.secret ? `${where}: [secret] (secret)` : `${where}: ${JSON.stringify(maskTerms(hit.match, terms.filter((term) => term.kind === 'secret')))} (${hit.label})`;
 }
 
-// The first places of the hits, joined; the count of the rest.
 export function guardMessage(hits: readonly GuardHit[], terms: readonly GuardTerm[]): string {
   const shown = hits.slice(0, MAX_MESSAGE_PLACES).map((hit) => hitPlace(hit, terms)).join('; ');
   return hits.length > MAX_MESSAGE_PLACES ? `${shown}; and ${hits.length - MAX_MESSAGE_PLACES} more` : shown;
 }
 
-// The Guard fix section of MR preparation: the places of the hits, numbered.
 export function guardFixContent(hits: readonly GuardHit[], terms: readonly GuardTerm[]): string {
   const lines = hits.slice(0, MAX_FIX_PLACES).map((hit, index) => `- G${index + 1}: ${hitPlace(hit, terms)}`);
   if (hits.length > MAX_FIX_PLACES) {
@@ -539,7 +490,6 @@ export function guardFixContent(hits: readonly GuardHit[], terms: readonly Guard
   ].join('\n');
 }
 
-// The number of Fix sections titled Guard in a Task file, outside ``` fences.
 export function guardFixCount(task: string): number {
   let fenced = false;
   let count = 0;
@@ -555,8 +505,7 @@ export function guardFixCount(task: string): number {
   return count;
 }
 
-// The factory text with every match on a line the factory added (a line that is not a line of the
-// Implementer's text) replaced by "[removed by the guard]".
+// Treat any line also found in the Implementer's text as theirs.
 export function redactAdded(factoryText: string, written: string, terms: readonly GuardTerm[]): string {
   const own = new Set(written.split('\n'));
   return factoryText.split('\n').map((line) => {
@@ -590,10 +539,7 @@ export function redactAdded(factoryText: string, written: string, terms: readonl
   }).join('\n');
 }
 
-// --- Git scans ---------------------------------------------------------------------------------
-
-// Git that must succeed: guard_failed with Git's reason otherwise. Output over MAX_GIT_BYTES is
-// guard_failed with tooLarge, checked first: runGit stops such a Git, which then fails too.
+// Check truncation first because runGit stops Git when stdout reaches the limit.
 async function gitOk(cwd: string, args: string[], env: Record<string, string> = {}, tooLarge = 'The output of Git is too large for the guard (over 16 MiB).'): Promise<GitResult> {
   const result = await runGit(cwd, args, MAX_GIT_BYTES, undefined, env);
   if (result.truncated) {
@@ -605,7 +551,7 @@ async function gitOk(cwd: string, args: string[], env: Record<string, string> = 
   return result;
 }
 
-// A path Git printed C-quoted ("..." with backslash escapes, octal bytes), unquoted.
+// Decode Git's octal escapes as bytes before reading the path as UTF-8.
 export function unquotePath(text: string): string {
   if (!(text.length >= 2 && text.startsWith('"') && text.endsWith('"'))) {
     return text;
@@ -634,18 +580,16 @@ export function unquotePath(text: string): string {
   return Buffer.from(bytes).toString('utf8');
 }
 
-// The empty tree of the repository's object format: what a root commit is compared with.
 async function emptyTree(cwd: string): Promise<string> {
   const format = (await gitOk(cwd, ['rev-parse', '--show-object-format'])).stdout.toString('utf8').trim();
   return EMPTY_TREE[format] ?? EMPTY_TREE.sha1!;
 }
 
-// The hits of the change from one tree-ish to another: the added lines and the new paths of
-// added, copied and renamed files. With commit, the places end " in commit <sha12>".
+// Scan new paths separately so moves with no added lines are checked too.
 export async function scanChange(cwd: string, from: string, to: string, terms: readonly GuardTerm[], commit?: string): Promise<GuardHit[]> {
   const suffix = commit === undefined ? '' : ` in commit ${commit.slice(0, 12)}`;
   const hits: GuardHit[] = [];
-  // Explicit prefixes (the user's diff.noprefix or diff.mnemonicPrefix would change them); --text diffs every file as text, whatever its attributes or bytes.
+  // Set prefixes for the parser and scan additions even when Git treats a file as binary.
   const diffArgs = ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--src-prefix=a/', '--dst-prefix=b/', '-M', '-U0', from, to];
   const what = commit === undefined ? 'The change of the worktree' : `The change of commit ${commit.slice(0, 12)}`;
   const tooLarge = `${what} is too large for the guard (over 16 MiB of diff).`;
@@ -701,7 +645,6 @@ export async function scanChange(cwd: string, from: string, to: string, terms: r
   return dedupe(hits);
 }
 
-// The commit a revision names; guard_failed when it does not resolve (or looks like an option).
 async function resolveCommit(cwd: string, rev: string): Promise<string> {
   const missing = new FactoryError('guard_failed', `The revision ${rev} does not exist in the checkout.`);
   if (rev === '' || rev.startsWith('-')) {
@@ -717,8 +660,7 @@ async function resolveCommit(cwd: string, rev: string): Promise<string> {
 
 export type CommitSpec = { rev: string; remote: string; history: false } | { rev: string; history: true } | { range: string };
 
-// The commits to check, oldest first: those a push of rev to remote publishes, every commit
-// reachable from rev, or a range <a>..<b>.
+// Push mode uses local remote-tracking refs to estimate which commits are new.
 export async function commitsToCheck(cwd: string, spec: CommitSpec): Promise<string[]> {
   let args: string[];
   if ('range' in spec) {
@@ -737,8 +679,8 @@ export async function commitsToCheck(cwd: string, spec: CommitSpec): Promise<str
   return result.stdout.toString('utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '');
 }
 
-// The hits of the commits: message and the change against the first parent (a root commit against
-// the empty tree). The author and committer are the user's own identity and never scanned.
+// Compare merge commits with their first parent and omit author and committer fields.
+// This allows the user's configured Git identity in commit metadata.
 export async function scanCommits(cwd: string, commits: readonly string[], terms: readonly GuardTerm[]): Promise<GuardHit[]> {
   const hits: GuardHit[] = [];
   for (const sha of commits) {
@@ -753,7 +695,7 @@ export async function scanCommits(cwd: string, commits: readonly string[], terms
   return dedupe(hits);
 }
 
-// The tree of what commitAndRebase would commit in the worktree, built in a temporary index.
+// Use the same path selection as commitAndRebase, in a temporary index.
 export async function worktreeTree(cwd: string, baseCommit: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'sf-guard-'));
   try {
@@ -769,14 +711,11 @@ export async function worktreeTree(cwd: string, baseCommit: string): Promise<str
   }
 }
 
-// --- The pre-push hook -------------------------------------------------------------------------
-
-// The text single-quoted for sh.
 function shellQuote(text: string): string {
   return `'${text.replace(/'/g, "'\\''")}'`;
 }
 
-// The pre-push hook: sf guard for every pushed ref but a deletion; a hit refuses the push.
+// The hook skips ref deletions.
 export function hookText(sf: string, workspace: string): string {
   const name = shellQuote(workspace);
   return [
@@ -796,10 +735,7 @@ export function hookText(sf: string, workspace: string): string {
   ].join('\n');
 }
 
-// Where Git looks for the checkout's pre-push hook: the repository's own core.hooksPath (every
-// factory Git call sets it to /dev/null on its command line, so the value is read by
-// scope, the command line's left out), resolved against the work tree's root (a leading ~/
-// against the home directory); without one, hooks/ of the common Git dir.
+// Ignore command scope because runGit sets core.hooksPath to /dev/null.
 async function prePushPath(checkout: string): Promise<string> {
   const args = ['config', '--show-scope', '--get-all', 'core.hooksPath'];
   const scoped = await runGit(checkout, args);
@@ -817,8 +753,7 @@ async function prePushPath(checkout: string): Promise<string> {
   return resolve(checkout, common, 'hooks', 'pre-push');
 }
 
-// Writes the pre-push hook of the checkout (core.hooksPath followed); an existing hook is
-// rewritten only when it is the factory's own.
+// Replace an existing hook only if it carries the factory's marker.
 export async function installHook(checkout: string, workspace: string, sf = INSTALLED_SF): Promise<{ path: string; replaced: boolean }> {
   const path = await prePushPath(checkout);
   let existing: string | undefined;

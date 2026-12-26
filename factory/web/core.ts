@@ -1,49 +1,16 @@
-// core.js, the first of the dashboard's scripts (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/core.ts into dist/web/: the constants, the state, the small DOM, format and HTTP
-// helpers. Each of the dashboard's scripts is a classic script, loaded in order with defer, and
-// shares the page's globals with the others. This file has no import or export on purpose: the
-// compiler keeps it a script, so its top-level names stay the page's globals.
+// core.js, shared state and DOM, formatting and HTTP helpers for the dashboard.
+// Keep dashboard files as classic scripts so their top-level names remain shared.
 
-// Software Factory dashboard v3, the port of docs/design/dashboard-v3/prototype.html:
-// the top bar (header.js: what waits for the user, the pages, the workspace filter, the factory
-// pill with the health checks, the run limit and the reset rule, and New ticket), the board's
-// five columns Queue, Implementing, Reviewing, Your turn and Done, whose cards say who acts now, why
-// a job stopped (one table, STOPS) and carry one primary action only where the user acts, and the
-// full pages a card opens: a job's page at #<ws>/<ticket> (/changes, /mr) and a planned ticket's
-// page at #<ws>/<ticket>/ticket (the Task file to preview, edit and save, the plan in plain
-// words, its check, the conversation and the history, read from api/tickets/<ws>/<ticket>/page). The
-// job's page: its
-// header with the screen switch, and the Stream, one chronological list of the job's entries
-// (read page by page from api/jobs/<ws>/<ticket>/stream, then live from the stream's entries
-// events), with its stop block and the composer pinned at the bottom; the Changes screen:
-// the file tree and the side-by-side or unified diff of an iteration's files, read from
-// api/jobs/<ws>/<ticket>/changes and /file; the Merge request screen: the branch, the base,
-// the MR title and text to edit, preview, save (api/jobs/<ws>/<ticket>/mr-view, mr-save and
-// mr-reset) and push. The board's messages go to the toast. The job's actions (approve, abort, say, Retry review, Accept and prepare MR, Skip,
-// settle, Pause, Resume, Restart, archive and the merge request on the Git host) go as POSTs
-// to api/jobs/<ws>/<ticket>/<action>, each one a deliberate click, confirmed inline where it pushes,
-// ends, overrides or merges, never retried or replayed by the page. A Queue card starts its job
-// (POST api/tickets/<ws>/<ticket>/start, confirmed, never retried; its confirmation says when the
-// Task is not checked, the check is stale or not ready) and runs the Task check (Check, POST
-// api/tickets/<ws>/<ticket>/check; it only advises). Every value goes in through textContent; the
-// hrefs are the server's ChatGPT URL, checked against its fixed prefix, and a merge request's https
-// URL from the Git host.
 'use strict';
 
 const RECONNECT_MS = 3000;
 const READ_TIMEOUT_MS = 10000;
-// The payloads the Home and the Board are drawn from: the jobs (with the landings), the workspaces
-// and the tickets; and what Home's title and the Board's hint say while one is missing, or after a
-// build or a read of one failed (the stream's dashboard-load-error, a lost stream with data still
-// missing, a failed first read of api/jobs) until it arrives.
 type LoadKind = 'jobs' | 'workspaces' | 'tickets';
 const LOADING_TEXT = 'Loading…';
 const LOAD_FAILED_TEXT = 'Could not load the factory’s data. Trying again…';
 const TERMINAL_STATES: readonly JobState[] = ['pushed', 'aborted', 'failed'];
-// The rule at a usage limit's reset, as the Rules menu names them.
 const ON_LIMIT_RULES: readonly OnLimitRule[] = ['resume-then-queue', 'resume-only', 'wait'];
-// The labels and pending texts are looked up by the action names the server's payloads carry, so a
-// name without an entry reads as undefined.
+// A server action without an entry yields undefined.
 const ACTION_LABELS: Readonly<Record<string, string>> = {
   approve: 'Approve', abort: 'Abort', say: 'Send', quickfix: 'Quick fix', review: 'Retry review', retry: 'Retry', accept: 'Accept and prepare MR', settle: 'Settle', archive: 'Archive',
   'mr-create': 'Create merge request', 'mr-merge': 'Merge', 'mr-status': 'Refresh MR status', pause: 'Pause', resume: 'Resume', restart: 'Restart',
@@ -95,17 +62,12 @@ const PENDING_TEXT: Readonly<Record<string, string>> = {
   'merged-archive': 'Marking it merged and archiving…',
   'screenshots-confirm': 'Confirming the screenshots…',
 };
-// The actions whose button confirms in place, with its title: the first click arms it (state.armed),
-// a second click runs it; ARM_MS after the first click it is disarmed. No browser confirm().
 const ARM_MS = 4000;
 const ARMED_TITLES: Readonly<Record<string, string>> = {
   'merged-archive': 'Marks the job merged and archives it: the worktree is removed and the Task file archived; no branch is checked or deleted. Click twice.',
 };
 let armTimer: ReturnType<typeof setTimeout> | null = null;
-// The element with the id, or null when the page has none.
 const $ = (id: string): HTMLElement | null => document.getElementById(id);
-// The element with the id, where the page requires it: dashboard.html has it, so a missing one is a
-// broken page and throws.
 function byId(id: string): HTMLElement {
   const node = document.getElementById(id);
   if (node === null) {
@@ -113,25 +75,15 @@ function byId(id: string): HTMLElement {
   }
   return node;
 }
-// The rules of a job's stop and actions are the server's (factory/src/stops.ts). Each job
-// of the payloads carries its stop's canonical row (stop_code, stop_kind, stop_group), the
-// actions the page shows (actions, in order) and every action's availability ('' or why not); the
-// detail carries the ledger entries to settle (settle_ids). The page renders them.
+// The server owns stop and action rules. An empty availability reason means the action is allowed.
 
-// The page's own records in the state, as the scripts that fill them write them.
-// Where a card's button puts the focus on the job page: the message box, the stop block, the
-// hand-over panel or the planner block (routing.js applyWantedFocus).
 type WantedFocus = 'composer' | 'stop' | 'handover' | 'planner';
-// A job's last outcome, shown on its page and in the toast (job-page.js setOutcome stamps at); pending
-// while its action's request is out (job-page.js run).
 interface Outcome {
   level: 'ok' | 'info' | 'warn' | 'error' | 'pending';
   text: string;
   link?: string;
   at?: string;
 }
-// The Changes data of the job shown (see cxData): the sides and diffs are the Changes screen's
-// (job-screens.js), read through their own checks.
 interface CxData {
   index: unknown;
   stamp: string | null;
@@ -141,7 +93,6 @@ interface CxData {
   diffs: Map<string, unknown>;
   focusTree: boolean;
 }
-// The planned ticket page; its payload and check are ticket-page.js's.
 interface TicketPageState {
   key: string | null;
   data: unknown;
@@ -152,8 +103,6 @@ interface TicketPageState {
   copied: string | null;
   imageStatus: string | null;
   uploading: number;
-  // Whether the Ticket ▾ menu is open, the folds opened by the user (Details, the first message, …)
-  // and the screenshot shown whole in its dialog (its name), null without one.
   menu: boolean;
   open: Set<string>;
   viewing: string | null;
@@ -179,9 +128,10 @@ interface PageState {
   drafts: Map<string, string>;
   unresolved: Map<string, { reason: string; refreshing: boolean; failed: boolean }>;
   doubts: Map<string, string>;
-  // offer: the stop card's offer an Accept the risk… was opened on; approval: the run and commit a push's confirmation shows and sends (push-approval.ts).
+  // Confirm risk against the displayed stop offer and push against the displayed run and commit.
   confirm: { action: string; key: string; offer?: string; approval?: { run: string; commit: string } | null } | null;
   armed: { action: string; key: string } | null;
+  // On the remote port, actions in confirm_actions require the user to type the ticket.
   remote: boolean;
   ticketAsk: { ticket: string; resolve: (confirmed: boolean) => void } | null;
   moreMenu: boolean;
@@ -229,58 +179,39 @@ interface PageState {
 
 const state: PageState = {
   jobs: [],
-  key: null, // "<ws>/<ticket>" of the job open on its page
+  key: null, // Open job as "<workspace>/<ticket>".
   detail: null,
-  cache: new Map(), // "<n>/<view>" -> text, for the selected job
-  // The Changes screen's data of the selected job (cxData); the implement prompt's Task
-  // (its stamp and the Task text).
+  cache: new Map(), // Selected job only, keyed by "<iteration>/<view>".
   cx: cxData(),
   taskView: null,
   source: null,
   retry: null,
-  // The Stream: the next line of events.jsonl to read (the last page's next, then each
-  // live entries event's line + 1); the entries shown in order (a tool carries its joined result
-  // as res) and the keys taken; the token of the page load under way; whether its last page came
-  // (StreamPage.end); what the stop block was last drawn from.
+  // Resume at the next events.jsonl line. A live entry can advance the cursor without rewinding it.
   lastLine: 0,
+  // When a tool result arrives, store it on its tool entry as res.
   entries: [],
   seen: new Set(),
   streamLoad: null,
   streamEnd: false,
   stopSig: null,
-  // Actions, per job: "<action>\n<key>" while its request is out; the last outcome shown for the
-  // job; the draft message; the job's unknown outcome until a current state is read after it,
-  // and its warning; and the open confirmation, with the job it was opened for.
+  // An unknown action outcome stays unresolved until the page reads fresh job state.
   pending: new Set(),
   outcomes: new Map(),
   drafts: new Map(),
   unresolved: new Map(),
   doubts: new Map(),
   confirm: null,
-  // The one button armed for its confirmation in place (ARMED_TITLES), with its job; null when none.
   armed: null,
-  // The page came through the remote port (api/jobs's remote), and the open ticket
-  // dialog of an action that pushes or merges ({ ticket, resolve }).
   remote: false,
   ticketAsk: null,
-  // The composer's More ▾ menu is open; the header's Job ▾ menu is.
   moreMenu: false,
   jobMenu: false,
-  // The registry, the tickets without a live job and the archived ones (null until the stream
-  // sends them), the requests out for the setup forms and the ticket actions, and the open
-  // confirmation of a ticket's start or delete.
+  // Workspaces and tickets stay null until loaded. An empty list means the payload arrived.
   workspaces: null,
   tickets: null,
   archived: [],
   setupPending: new Set(),
   ticketConfirm: null,
-  // The board: the workspace filter ('' for every workspace); the search's text ('' for none), the
-  // last answer of api/landings for a workspace and text, and the number of the latest search
-  // read (an older answer is dropped); the landings of the last 72 hours (the jobs payload's); the
-  // card groups opened ("<column>:<group>") and the Waiting rows expanded (by key); what the drawer
-  // shows (null or 'task'), the archived Task shown in it, the confirmation
-  // a card asked the job page to open, and the tickets whose start has an unknown outcome (Start
-  // stays off for them until the board is read again).
   filter: '',
   search: '',
   found: null,
@@ -291,20 +222,14 @@ const state: PageState = {
   drawer: null,
   task: null,
   wantConfirm: null,
+  // Disable Start while its outcome is unknown. A fresh jobs read can clear the hold.
   startHolds: new Map(),
-  // The last merge request status read from the host, per job; and, when that read looked a job
-  // without a record up by its branch, the merge request it found (null: none) and the line saying so.
   mrStatus: new Map(),
   mrFound: new Map(),
-  // The board v3: the timer of the next read of api/jobs while a card runs and the count
-  // of the stream's jobs events (a read they overtook is dropped); the toast's
-  // timer, its message's level and whether the pointer is on it; the new ticket whose card is
-  // highlighted, and whether it was scrolled to.
+  // Count jobs events so a stream update can take precedence over a pending jobs poll.
   refresh: null,
   jobsSeen: 0,
-  // Whether the first jobs and the first landings arrived (an api/jobs answer or a jobs event; the
-  // workspaces and the tickets are null until theirs); the payloads whose build or read failed, each
-  // cleared when it arrives.
+  // Even an empty landings list marks landings loaded. An absent list leaves the flag unchanged.
   jobsLoaded: false,
   landingsLoaded: false,
   loadFailed: new Set(),
@@ -313,41 +238,27 @@ const state: PageState = {
   toastHover: false,
   highlight: null,
   highlightShown: false,
-  // The ticket Create and plan made, whose page opens once the stream lists it; and the number of
-  // the latest New ticket submission, the only one whose Create and plan may still open a page (a
-  // discarded draft counts as a newer one).
+  // If creation should open the ticket page, wait for the ticket to be listed.
+  // A newer submission or draft discard cancels the pending navigation.
   openWhenListed: null,
   ticketSubmits: 0,
-  // Where the job page's focus goes once its detail is shown (a card's button): 'composer', 'stop',
-  // 'handover', 'planner' or null.
   wantFocus: null,
-  // The tickets the live jobs' Task files land after (the tickets payload's
-  // job_lands_after), and the chains of parts (the tickets payload's chains).
   jobLandsAfter: [],
   chains: [],
-  // The run queue as the tickets payload sends it ({max_running, running, held,
-  // hold_reason, next}; null without one) and the queued row being dragged.
   queue: null,
   drag: null,
-  // The planned ticket page: the ticket shown, its page payload, its check as last read,
-  // a read's error, the read under way, the editor (kept across redraws) and the Copy's outcome;
-  // the ticket whose Start answered before its job reached the board (the page moves to the job).
+  // Keep the ticket editor across redraws so unsaved edits survive.
   tk: { key: null, data: null, check: null, error: null, load: null, textarea: null, copied: null, imageStatus: null, uploading: 0, menu: false, open: new Set(), viewing: null },
+  // Open the new job's Stream when listed if the user is still on the ticket they started.
   goAfterStart: null,
-  // New ticket's images, in paste order: each file, the extension of its real type and its
-  // blob: URL for the thumbnail.
+  // Keep images in paste order. The extension comes from the actual file type.
   newImages: [],
-  // The workspaces payload's settings ({handoff_default, digest}), and whether the Morning digest
-  // section of Settings has unsaved times, weekdays or language (settings.js).
   wsSettings: { handoff_default: null, digest: null },
   digestDirty: false,
 };
 
-// Whether a payload of the main views has arrived.
 const loadedKind = (kind: LoadKind): boolean => (kind === 'jobs' ? state.jobsLoaded : kind === 'workspaces' ? state.workspaces !== null : state.tickets !== null);
 
-// What Home's title and the Board's hint say while the main views wait for their data: the failure
-// line while a payload failed, Loading… while one is missing, null once all arrived.
 function loadLine(): string | null {
   if (state.loadFailed.size > 0) {
     return LOAD_FAILED_TEXT;
@@ -355,33 +266,24 @@ function loadLine(): string | null {
   return (['jobs', 'workspaces', 'tickets'] as const).every(loadedKind) ? null : LOADING_TEXT;
 }
 
-// A payload's build or read failed (kinds given), or the stream was lost (none given: the payloads
-// still missing): the failure line shows until each arrives.
+// With no kinds given, only mark missing payloads failed. A lost stream can leave loaded data.
 function noteLoadFailed(kinds?: readonly LoadKind[]): void {
   for (const kind of kinds ?? (['jobs', 'workspaces', 'tickets'] as const).filter((each) => !loadedKind(each))) {
     state.loadFailed.add(kind);
   }
 }
-// The only URL the page links to: the ChatGPT composer prefilled by the server (the prefix of
-// src/conversation.ts).
+// Keep this prefill prefix in sync with src/conversation.ts.
 const CHATGPT_PREFILL_URL = 'https://chatgpt.com/?q=';
-// A ticket's planning chat link: the server keeps a https://chatgpt.com/ link or a whole Claude
-// planner session link https://claude.ai/code/<session> (src/conversation.ts planningChatUrl), and
-// the page links a stored one only when it starts with PLANNING_CHAT_PREFIX or matches
-// PLANNING_CLAUDE_LINK (the pattern of web/planner.ts TK_PLANNER_LINK), else not at all.
+// Check stored links again before using them as hrefs. Match the server's allowed chat URLs.
 const PLANNING_CHAT_PREFIX = 'https://chatgpt.com/';
 const PLANNING_CLAUDE_LINK = /^https:\/\/claude\.ai\/code\/[A-Za-z0-9_-]{1,128}$/;
 const planningChatHref = (value: unknown): string | null =>
   (typeof value === 'string' && (value.startsWith(PLANNING_CHAT_PREFIX) || PLANNING_CLAUDE_LINK.test(value)) ? value : null);
 
-// The "Planning chat link" fields of the job page ('job') and the planned ticket page ('tk'), by
-// "<page>:<ws>/<ticket>": the input, kept across redraws so its text and caret stay, the link it
-// last showed, and the last refusal's message, shown next to it.
+// Keep the same input across draws so unsaved edits survive.
 const chatFields = new Map<string, { input: HTMLInputElement; stored: string | null; error: string | null }>();
 
-// The field of a ticket's planning chat link: the box, Save and, with a stored link, Remove; their
-// data-* attributes are the page's (data('save'), data('remove')). A link saved elsewhere replaces
-// the box's text only while the user has not changed it.
+// A save elsewhere updates the input only if the user has left its text unchanged.
 function chatLinkField(page: 'job' | 'tk', key: string, stored: string | null, data: (what: 'save' | 'remove') => Readonly<Record<string, string>>): HTMLElement {
   const id = `${page}:${key}`;
   let field = chatFields.get(id);
@@ -419,7 +321,6 @@ function chatLinkField(page: 'job' | 'tk', key: string, stored: string | null, d
   return wrap;
 }
 
-// Redraws what holds a planning chat link field; the focused box keeps its focus and caret.
 function withChatFocus(work: () => void): void {
   const active = document.activeElement;
   const input = [...chatFields.values()].find((field) => field.input === active)?.input;
@@ -433,10 +334,7 @@ function withChatFocus(work: () => void): void {
   }
 }
 
-// Save (remove: Remove) of a ticket's planning chat link from the page's field: POST
-// api/tickets/<ws>/<ticket>/chat, once at a time per ticket; a refusal's message goes next to the
-// field. The ticket's rows and the job's planner block take the saved link at once (the server
-// sends every page the tickets and the jobs).
+// Serialize chat saves per ticket across both pages. Use the server's saved link in local rows.
 async function saveChatLink(page: 'job' | 'tk', key: string, remove: boolean): Promise<void> {
   const field = chatFields.get(`${page}:${key}`);
   const id = `chat:${key}`;
@@ -460,7 +358,6 @@ async function saveChatLink(page: 'job' | 'tk', key: string, remove: boolean): P
   redrawChat();
 }
 
-// The ticket's planning chat link in the rows the page holds: the tickets, the jobs and the shown job.
 function noteChat(key: string, url: string | null): void {
   const row = (state.tickets ?? []).find((each) => keyOf(each) === key);
   if (row !== undefined) {
@@ -483,9 +380,10 @@ function redrawChat(): void {
     }
   });
 }
-// The localStorage key of the workspace the last ticket was created in, the New ticket form's default.
+// New ticket defaults to the last workspace used to create a ticket.
 const TICKET_WORKSPACE_KEY = 'sf-ticket-workspace';
 
+// Use textContent so supplied strings cannot become page markup.
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className) {
@@ -497,8 +395,6 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   return node;
 }
 
-// A button with its data-* attributes, for the delegated click listener. Without a text it is
-// empty, for the caller to fill (board.js's dependency chips and workspace filter).
 function button(className: string, text?: string, data: Readonly<Record<string, string>> = {}): HTMLButtonElement {
   const node = el('button', className, text);
   node.type = 'button';
@@ -508,7 +404,6 @@ function button(className: string, text?: string, data: Readonly<Record<string, 
   return node;
 }
 
-// An action's button of the job key as its confirmation in place shows it (ARMED_TITLES): its title when on; armed, the label to click again, primary.
 function armable(node: HTMLButtonElement, action: string, key: string): HTMLButtonElement {
   const title = ARMED_TITLES[action];
   if (title !== undefined && !node.disabled) {
@@ -521,8 +416,7 @@ function armable(node: HTMLButtonElement, action: string, key: string): HTMLButt
   return node;
 }
 
-// A click on an action's button of the job key: one confirmed in place (ARMED_TITLES) is armed by the first click (replacing
-// any other armed one) and runs on a second click while armed; any other runs at once. Every page is drawn again on a change.
+// The confirming click must match both the armed action and its job.
 function armOrRun(action: string, key: string): void {
   const confirmed = ARMED_TITLES[action] === undefined || (state.armed?.action === action && state.armed.key === key);
   setArmed(confirmed ? null : { action, key }, !confirmed || state.armed !== null);
@@ -541,7 +435,6 @@ function setArmed(armed: PageState['armed'], redraw = true): void {
   }
 }
 
-// An SVG element: its attributes (class too) only through setAttribute.
 function svgEl(tag: string, attributes: Readonly<Record<string, string | number>> = {}, text: string | undefined = undefined): SVGElement {
   const node = document.createElementNS(SVG_NS, tag);
   for (const [name, value] of Object.entries(attributes)) {
@@ -556,16 +449,13 @@ function svgEl(tag: string, attributes: Readonly<Record<string, string | number>
 const keyOf = (job: { workspace: string; ticket: string }): string => `${job.workspace}/${job.ticket}`;
 const jobPath = (key: string): string => key.split('/').map(encodeURIComponent).join('/');
 
-// What a Refresh MR status of a job without a record found by its branch: how many open
-// merge requests, or none; '' for a read of a recorded one.
 function mrFoundText(result: ActionResult): string {
   const count = result.found?.count;
   return count === undefined ? '' : count === 0 ? `No open merge request for branch ${String(result.branch)}.`
     : `Found by branch ${String(result.branch)}${count > 1 ? ` (newest of ${count} open)` : ''}.`;
 }
 
-// Keeps what a Refresh MR status answered for the job's run that asked (by "<key>@<created_at>": a
-// later run never reads it): the host's status, and the merge request the branch lookup found (null: none) with its line.
+// Key host status by run to keep a response from being reused after Restart.
 function noteMrRead(key: string, run: string, read: ActionResult): void {
   state.mrFound.set(`${key}@${run}`, { number: read.mr?.number ?? null, line: mrFoundText(read) });
   if (read.status !== null && typeof read.status === 'object') {
@@ -573,9 +463,8 @@ function noteMrRead(key: string, run: string, read: ActionResult): void {
   }
 }
 
-// The job page's MR status lines: the status last read shows only while it is of the merge request
-// the job shows now (the same number and state: after a merge, a close or a new merge request it
-// stays hidden), after the line of the lookup that found it; a lookup that found none, alone.
+// Show host status only while its number and state match the job's merge request.
+// Without a recorded request, show the branch lookup only if it found no request.
 function mrReadLines(job: JobRow): string[] {
   const read = state.mrStatus.get(`${keyOf(job)}@${job.created_at}`);
   const found = state.mrFound.get(`${keyOf(job)}@${job.created_at}`);
@@ -586,8 +475,7 @@ function mrReadLines(job: JobRow): string[] {
   return shown ? [...(found?.number === job.mr.number && found.line !== '' ? [found.line] : []), mrStatusText(read)] : [];
 }
 
-// "2026-11-04 12:14:25" of a stored timestamp (ISO 8601 UTC) in the browser's local time;
-// empty when it is missing or does not parse.
+// Display times in the browser's timezone. Missing or invalid values render empty.
 function localTime(ts: unknown): string {
   const date = typeof ts === 'string' ? new Date(ts) : null;
   if (date === null || Number.isNaN(date.getTime())) {
@@ -596,8 +484,6 @@ function localTime(ts: unknown): string {
   const pad = (value: number): string => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
-// A <time> of a stored timestamp: the local time as text, the exact UTC moment in its datetime
-// and its title, so hovering shows it. The text is empty for anything but a string.
 function timeEl(ts: unknown): HTMLTimeElement {
   const text = localTime(ts);
   const node = el('time', '', text);
@@ -607,8 +493,7 @@ function timeEl(ts: unknown): HTMLTimeElement {
   }
   return node;
 }
-// How long ago a moment was (a stored timestamp, or milliseconds since the epoch): "N s ago" under a
-// minute, "N min ago" under an hour, "N h ago" after; never below 0; empty for a time that does not parse.
+// Numeric timestamps are milliseconds since the epoch.
 function ago(ts: string | number): string {
   const at = typeof ts === 'number' ? ts : Date.parse(ts);
   if (Number.isNaN(at)) {
@@ -617,17 +502,14 @@ function ago(ts: string | number): string {
   const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
   return seconds < 60 ? `${seconds} s ago` : seconds < 3600 ? `${Math.floor(seconds / 60)} min ago` : `${Math.floor(seconds / 3600)} h ago`;
 }
-// A duration as the prototype writes it: "14 min", "1 h 4 min".
+// The duration is in milliseconds.
 const dur = (ms: number): string => {
   const m = Math.max(0, Math.round(ms / 60000));
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
 };
-// An estimated cost (the jobs payload's cost_usd): "$1.23", or "—" without one.
 const money = (value: unknown): string => (typeof value === 'number' ? `$${value.toFixed(2)}` : '—');
-// split always returns at least one part.
 const firstLine = (text: unknown): string => (typeof text === 'string' ? (text.split('\n')[0] ?? '').trim() : '');
 const counted = (n: number, word: string, many = `${word}s`): string => `${n} ${n === 1 ? word : many}`;
-// 1st, 2nd, 3rd, 4th …; 11th, 12th and 13th end in th.
 const ordinal = (n: number): string => {
   const tens = n % 100;
   const unit = n % 10;
@@ -644,12 +526,11 @@ async function getText(path: string): Promise<string> {
   return response.text();
 }
 
-// The parsed body, unchecked: each caller checks the shape it reads.
+// Callers must validate the shape they use.
 async function getJson(path: string): Promise<unknown> {
   return JSON.parse(await getText(path));
 }
 
-// A refusal of an action by the factory: its code and message, shown as they are.
 class ActionError extends Error {
   readonly code: string;
 
@@ -664,31 +545,28 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return value !== null && typeof value === 'object';
 }
 
-// The action's answer. A 4xx, and a 5xx that names a factory refusal, is definite: ActionError.
-// Anything else (no answer, a body cut or unreadable after the headers, a 2xx without a result,
-// an internal failure) throws a plain Error: the action may have run.
+// Require a fresh user action to retry a job command or a manual Start.
 async function post(path: string, body: unknown): Promise<unknown> {
   return answerOf(await fetch(path, {
     method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   }));
 }
 
-// An image upload: the file's raw bytes as the body, with the same answer as post.
 async function postBytes(path: string, file: Blob): Promise<unknown> {
   return answerOf(await fetch(path, {
     method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/octet-stream' }, body: file,
   }));
 }
 
-// The result of an action's answer, or its refusal (see post).
+// ActionError means a 4xx response or a 5xx with a factory refusal code other than internal_error.
+// On other failures the action may have run. Read fresh state before offering another attempt.
 async function answerOf(response: Response): Promise<unknown> {
   const refused = response.status >= 400 && response.status < 500;
   let data: unknown;
   try {
     data = await response.json();
-  } catch { // not JSON: thrown below as a refusal or an unreadable answer
+  } catch { // Invalid or unreadable JSON. The HTTP status still identifies a 4xx refusal.
     if (refused) {
-      // Not the factory's JSON (an empty 404 of a rotated token or a vanished job, a 405).
       throw new ActionError(`http_${response.status}`, `The factory answered HTTP ${response.status} without a result; nothing was done. If sf serve restarted, open the new dashboard URL.`);
     }
     throw new Error(`HTTP ${response.status}, the answer could not be read`);
@@ -703,24 +581,15 @@ async function answerOf(response: Response): Promise<unknown> {
   throw new Error(`HTTP ${response.status}${error.code ? ` ${error.code}` : ''}, no result`);
 }
 
-// The Changes data of the job shown, read from the server: the index of api/jobs/<key>/changes and
-// the stamp (the job's iteration and state) it was read for, the stamp being read; the file lists
-// per view ("<from>|<to>"), the sides of the files per "<side>|<path>" (side "base:<N>" or "<N>"),
-// each 'loading', the answer or { error }; the line diffs per pair of sides; whether the tree takes
-// the focus once its list arrives.
 function cxData(): CxData {
   return { index: null, stamp: null, loading: null, lists: new Map(), sides: new Map(), diffs: new Map(), focusTree: false };
 }
 
-// ---------- A running job's progress (variant C of docs/design/job-progress/prototype.html) ----------
-
 const PROGRESS_PHASES: readonly ProgressPhase[] = ['code', 'claude', 'codex', 'mr_text'];
 const PHASE_CHIPS: Readonly<Record<ProgressPhase, string>> = { code: 'Code', claude: 'Claude', codex: 'Codex', mr_text: 'MR text' };
 const PHASE_NOW: Readonly<Record<ProgressPhase, string>> = { code: 'Now', claude: 'Claude review', codex: 'Codex gate', mr_text: 'MR text' };
-// The cards whose steps the user opened, by key, until the page reloads.
 const openSteps = new Set<string>();
 
-// The ring of the steps done: "5/7" on a circle filled as far; its title the job's tool calls.
 function stepsRing(done: number, total: number, calls: string): SVGElement {
   const length = 2 * Math.PI * 14;
   const ring = svgEl('svg', { class: 'ring', viewBox: '0 0 34 34', role: 'img', 'aria-label': `${done} of ${total} steps` });
@@ -730,11 +599,6 @@ function stepsRing(done: number, total: number, calls: string): SVGElement {
   return ring;
 }
 
-// A running job's progress block, none without progress: the ring of the steps (none without
-// steps), Now (Fix round N · now, or the reviewer) with the current step (the first not done, in
-// every phase) or else fallback, the phase chips, Ready around (the estimate's range) and the steps
-// (done struck through, the current one bold): on a card behind Show the N steps (kept open per card
-// in openSteps), on the job page always open.
 function progressBlock(job: JobRow, fallback: string, onCard: boolean): HTMLElement[] {
   const progress = job.progress;
   if (typeof progress !== 'object' || progress === null) {
@@ -780,7 +644,7 @@ function progressBlock(job: JobRow, fallback: string, onCard: boolean): HTMLElem
     const label = (): string => (openSteps.has(key) ? 'Hide the steps' : `Show the ${steps.length} steps`);
     const more = button('more', label());
     list.hidden = !openSteps.has(key);
-    // The list opens in the card: the click does not open the job's page.
+    // Keep this click from bubbling to the card's job link.
     more.addEventListener('click', (event) => {
       event.stopPropagation();
       if (!openSteps.delete(key)) {

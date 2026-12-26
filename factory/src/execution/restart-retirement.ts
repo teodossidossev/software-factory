@@ -1,11 +1,6 @@
-// Restart's retirement of the old run and its claim of the new one, once the old runner has stopped:
-// the kept files staged (--keep-files), the job and its hold checked again (restartRecheck, its
-// decision lock held to the end), the routing checked and the final claim prepared, the old worktree and
-// branch set aside reversibly under the workspace's Git lock (src/worktree.ts retireWorktree), then the
-// routing checked a last time, right before the archive and the claim. A refusal of that last check puts
-// the old worktree and branch back, so the old run stays as it was; once the archive begins, the hold
-// stays and a failure names its locations. After the claim is recorded, discardRestartHold drops the
-// hold. Restart holds the operation lock around all of this, so no other claim comes between.
+// Restart holds the operation lock while it retires the prior run and records the claim.
+// A final routing refusal triggers restoration of the worktree and branch. Once archiving starts,
+// a failure leaves the hold available for recovery.
 import { randomUUID } from 'node:crypto';
 import { type BigIntStats, lstatSync, readFileSync } from 'node:fs';
 import { link, lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
@@ -24,16 +19,14 @@ export interface RetireAndClaimInput<T> {
   ports: WorkflowPorts;
   old: Job;
   checkout: string;
-  // The old worktree's path (job.worktree, else where it would be).
+  // Use the expected path when the job has no worktree recorded.
   worktree: string;
   keepFiles: boolean;
-  // Whether the Task keeps to the routing of its workspace's files as they are now (src/workspace-engine.ts's checkRoutingNow).
   checkRouting: () => Promise<void>;
-  // The branch check of the Restart, repeated under the retirement's Git lock: true when the old branch exists and may go.
+  // Check under the Git lock. True means the branch exists and can be retired.
   branchCheck: () => Promise<boolean>;
-  // The claim still valid, and its bytes: the snapshot whose hooks were verified, with its budget fuse.
+  // Revalidate the claim and return the snapshot whose hooks were verified, with its budget.
   prepare: () => Promise<Buffer>;
-  // The new claim's record, after the archive.
   claimWith: (snapshot: Buffer) => Promise<T>;
 }
 
@@ -46,16 +39,13 @@ export interface RetiredAndClaimed<T> {
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-// An error's system code (EIO, ...), for a message shown to the caller in place of its text.
 function systemCode(error: unknown): string {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return typeof code === 'string' ? code : 'an unexpected error';
 }
 
-// The error with note appended to its message in place, so its class, code and fields are kept. An
-// error that is not a FactoryError would reach the caller as internal_error, its note lost: it becomes
-// restart_failed, its system code alone in the message (its own text may hold host paths) and the
-// original logged.
+// Use only the system code for an unexpected error. Its text may contain host paths.
+// Wrap it so the recovery note reaches the caller instead of internal_error.
 function noted(error: unknown, note: string, label: string): unknown {
   if (note === '') {
     return error;
@@ -68,12 +58,8 @@ function noted(error: unknown, note: string, label: string): unknown {
   return new FactoryError('restart_failed', `The restart failed (${systemCode(error)}).${note}`);
 }
 
-// work under the workspace's Git lock. A failed release replaces the callback's error (withLock), so
-// that error is captured inside the callback: when work failed, its own error is thrown, carrying its
-// recovery details, and the release's failure is logged. A RetirementError that reports the old run
-// untouched or put back is not trusted once the lock failed after it: it becomes restored false, its
-// failing operation kept and the release's failure named by its system code (its text may hold host
-// paths), so the kept files' staging stays.
+// withLock can mask the work's error if release fails. Preserve its recovery details,
+// but treat a reported restore as unconfirmed so the staged files are kept.
 async function gitLockedOwn<T>(locks: Pick<LockPort, 'gitLocked'>, workspace: string, label: string, work: () => Promise<T>): Promise<T> {
   let own: { error: unknown } | undefined;
   try {
@@ -93,21 +79,15 @@ async function gitLockedOwn<T>(locks: Pick<LockPort, 'gitLocked'>, workspace: st
   }
 }
 
-// Retires the old run and claims the new one (the file's header). Throws the refusal as it came, its
-// code and message kept: with nothing changed, or the old worktree and branch fully put back, the
-// kept files' staging is removed; otherwise the staging stays (named when it holds a file) and the
-// message names the recovery locations left. A failed removal of the staging or release of the
-// decision lock is logged and named, and the outcome is then not reported complete (cleanupFailed). With --keep-files the old
-// worktree's directory and registration are checked (checkRetirable) before anything is staged, and a
-// file that cannot be saved refuses the restart (saveKept) before anything is retired.
+// Call after the runner has drained, with the operation lock held.
+// Stage kept files before retirement. If restoration is unconfirmed, preserve the staging
+// because it may hold the only copy.
 export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<RetiredAndClaimed<T>> {
   const { ports, old, worktree } = input;
   const { workspace, ticket } = old;
   const label = `${workspace}/${ticket}`;
-  // The kept files' staging folder, from its creation on, and what was saved into it.
   let staging: string | undefined;
   let saved: Kept | undefined;
-  // Whether the old worktree is not back where it was: the staged files may be the only copy then.
   let notPutBack = false;
   let release: (() => Promise<void>) | undefined;
   try {
@@ -118,14 +98,12 @@ export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<
       staging = await mkdtemp(join(stateDir, 'tmp', `restart-${ticket}-`));
       saved = await saveKept(worktree, old.base_commit, staging, label);
     }
-    // The runner drained: the job and its hold checked again under the decision lock, held through the archive and the claim (a Stop's settlement is serialized with it).
+    // Hold the decision lock through the claim so a Stop settlement cannot interleave.
     release = await restartRecheck(ports, old);
-    // The final claim checked and prepared now, before anything is retired. A hook's script changed after its bytes were verified is caught at launch.
+    // Validate the claim before retirement. Launch checks the hook bytes again.
     await input.checkRouting();
     const snapshot = await input.prepare();
-    // Recorded inside the Git lock: a lock that fails to release after the retirement is not an untouched
-    // refusal, and one that fails after a failed retirement keeps the retirement's error, never reported
-    // put back (gitLockedOwn).
+    // Record the hold before lock release so a release error can report its locations.
     let held: RetiredWorktree | undefined;
     await gitLockedOwn(ports.locks, workspace, label, async () => {
       held = await retireWorktree(input.checkout, worktree, (await input.branchCheck()) ? old.branch : null, workspace, ticket, old.branch);
@@ -148,12 +126,9 @@ export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<
         notPutBack = true;
         throw noted(error, ` ${await holdLocations(retired)}`, label);
       }
-      // A refusal of the last check: the old worktree and branch put back.
-      // A failed restore's own error names what is left, even when the Git lock's release fails after it.
       const failure = await gitLockedOwn(ports.locks, workspace, label, () => restoreRetiredWorktree(retired)).then(() => undefined, (undo: unknown) => undo);
       if (failure !== undefined) {
         notPutBack = true;
-        // A RetirementError names what is left; a restore that could not start (its Git lock) leaves the whole hold.
         throw noted(error, failure instanceof RetirementError ? ` ${failure.message}` : ` The old run could not be put back: ${message(failure)}. ${await holdLocations(retired)}`, label);
       }
       throw error;
@@ -161,7 +136,6 @@ export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<
   } catch (error) {
     notPutBack ||= error instanceof RetirementError && !error.restored;
     const removing = staging !== undefined && !notPutBack;
-    // The cleanup after a failure (the staging's removal, the decision lock's release): what of it failed, logged and named by its system code.
     const failed: string[] = [];
     if (removing) {
       await rm(staging!, { recursive: true, force: true }).catch((failure: unknown) => {
@@ -181,15 +155,12 @@ export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<
     }
     throw noted(outcome, saved !== undefined && saved.paths.length > 0 ? ` The files kept from the old worktree are in ${saved.dir}.` : '', label);
   } finally {
-    // After a success: a failed release of the decision lock is logged; it never replaces the outcome.
+    // A release failure cannot undo the recorded claim.
     await release?.().catch((failure: unknown) => console.error(`${label}: the restart's decision lock could not be released: ${message(failure)}`));
   }
 }
 
-// A failure whose cleanup (failed: what of it failed) did not finish: never reported as complete. A
-// RetirementError that reports the old run untouched or put back becomes restored false, its failing
-// operation kept and the cleanup named; another FactoryError keeps its code with the cleanup appended;
-// any other error is kept as it is (the cleanup is logged).
+// Mark a restore unconfirmed if cleanup failed.
 function cleanupFailed(error: unknown, failed: string[]): unknown {
   if (failed.length === 0) {
     return error;
@@ -204,17 +175,13 @@ function cleanupFailed(error: unknown, failed: string[]): unknown {
   return error;
 }
 
-// Drops the old run's hold once the new claim is recorded, under the workspace's Git lock (lockFile:
-// its file, Core.gitLocked's); a failure is logged with the locations left and the launch goes on.
-// The discard's own error names them (kept when the lock's release fails after it, gitLockedOwn); a
-// lock not acquired gets them appended. A release that failed, or a taking that failed after making
-// the file, can leave the lock file naming this process, which the launch's own Git lock would wait on
-// for ever (pid-lock.ts withLock): it is freed (freeOwnLock). Returns the launch's failure
-// (start_failed) when it cannot be.
+// Call after recording the claim. A failed discard is logged and launch can proceed.
+// A failed Git lock acquisition or release can leave this process holding the lock. Free it
+// so launch cannot deadlock. Return start_failed if it cannot be freed.
 export async function discardRestartHold(locks: Pick<LockPort, 'gitLocked'>, workspace: string, ticket: string, retired: RetiredWorktree, lockFile: string): Promise<FactoryError | undefined> {
   const label = `${workspace}/${ticket}`;
   let own: unknown;
-  // The lock file as the discard held it; set once the work ran (the lock was acquired).
+  // Undefined if the lock callback never ran. Null if stat failed.
   let held: BigIntStats | null | undefined;
   let discarded = false;
   return gitLockedOwn(locks, workspace, label, async () => {
@@ -225,7 +192,7 @@ export async function discardRestartHold(locks: Pick<LockPort, 'gitLocked'>, wor
     });
     discarded = true;
   }).then(() => undefined, async (error: unknown) => {
-    // Not acquired: first, before any await, the file a failed taking left (leftByThisProcess).
+    // If the lock stat is missing, look for a lock owned by this process before yielding.
     const taking = held === undefined;
     held ??= leftByThisProcess(lockFile, label);
     const where = error === own ? '' : discarded ? ' (the Git lock\'s release after the old run\'s hold was discarded)' : ` The old run's hold was not discarded. ${await holdLocations(retired)}`;
@@ -234,12 +201,8 @@ export async function discardRestartHold(locks: Pick<LockPort, 'gitLocked'>, wor
   });
 }
 
-// The lock file a failed taking of the workspace's Git lock left naming this process (pid-lock.ts
-// tryLock: its temp file's removal failed after the link), or null. Read synchronously as the taking's
-// rejection arrives: no other taking in this process can have made it then, as Core.gitLocked runs them
-// one after another and the next one starts only after that rejection, with file work (an await) before
-// its link; another process never writes this process's pid. A failed read is logged; the launch's own
-// Git lock then meets the file.
+// tryLock can link the lock before failing to remove its temp file. Inspect synchronously
+// before the next queued Git operation can create a lock with this PID.
 function leftByThisProcess(lockFile: string, label: string): BigIntStats | null {
   try {
     const stats = lstatSync(lockFile, { bigint: true });
@@ -252,10 +215,8 @@ function leftByThisProcess(lockFile: string, label: string): BigIntStats | null 
   }
 }
 
-// Frees the workspace's Git lock file a failed release (or taking) left behind: only while the file at lockFile is
-// the one held (same device, inode and change time), so a lock taken since is never touched; moved
-// aside, checked again (put back if another file came) and removed. undefined: the lock is free or
-// not the one held; else start_failed naming the file to remove. taking: left by a failed taking, not a release.
+// Check device, inode and ctime before moving the lock. Recheck the file after the move
+// because another process can replace it between the check and the rename.
 async function freeOwnLock(lockFile: string, held: BigIntStats, label: string, taking: boolean): Promise<FactoryError | undefined> {
   const same = (now: BigIntStats, changed = true): boolean => now.dev === held.dev && now.ino === held.ino && (!changed || now.ctimeNs === held.ctimeNs);
   try {
@@ -265,7 +226,7 @@ async function freeOwnLock(lockFile: string, held: BigIntStats, label: string, t
     }
     const aside = join(dirname(lockFile), `.${basename(lockFile)}.${randomUUID()}.released`);
     await rename(lockFile, aside);
-    // The rename changes the change time; device and inode still name the file moved.
+    // Rename changes ctime, so check only the device and inode here.
     const ours = same(await lstat(aside, { bigint: true }), false);
     if (!ours) {
       await link(aside, lockFile);

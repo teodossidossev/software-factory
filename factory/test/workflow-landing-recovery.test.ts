@@ -1,7 +1,7 @@
 // A pushed workflow job whose automatic landing's merge check failed or timed out on its retry
 // (src/execution/auto-land-recovery.ts, src/execution/workflow-landing-recovery.ts), through the real
 // job runners with the fake Claude and Codex, a bare origin and the fake GitHub (support/landing.ts): the
-// job goes back to its frozen Fix step on the workflow engine, to a fast-forward push of the same pull
+// job goes back to its frozen Fix step, then fast-forwards the branch of the same pull
 // request and its landing; a recovery cut off, failing or refused before the job works; its request
 // retargeted; and the session a push keeps for it. Its push and landing cut
 // off: workflow-landing-kill.test.ts. A merge conflict: workflow-landing-conflict.test.ts.
@@ -24,7 +24,7 @@ import { approve, refreshed, TIMEOUT } from './support/landing-recovery.js';
 // host, and one after the other they would pass the test runner's time per file.
 const cases: Array<[name: string, options: typeof TIMEOUT, run: () => Promise<void>]> = [];
 const test = (...entry: (typeof cases)[number]): void => void cases.push(entry);
-test('a merge check failed on its retry over a current target: the Fix resumes the original session on the workflow engine, its tests run fresh on a tree that passed before, and the same pull request is updated and lands', TIMEOUT, async () => {
+test('a merge check failed on its retry over a current target: the Fix resumes the original session, its tests run fresh on a tree that passed before, and the same pull request is updated and lands', TIMEOUT, async () => {
   // The Fix changes nothing: the recovered tree is the first iteration's, whose pass of the same command is not taken over.
   const w = await world('landing-current', [turn('world'), MR_TURN, held('world'), MR_TURN], { command: PASSES });
   await withWorld(w, async () => {
@@ -392,7 +392,7 @@ for (const [name, title, late] of [
 
 const owned = async (w: World): Promise<string | undefined> => ownedImplementerSession(dirOf(w), await jobOf(w));
 
-test('a branch approved without a pull request keeps its session: the landing opens the request, and the failed retry goes back to the Fix in the same session on the workflow engine', TIMEOUT, async () => {
+test('a branch approved without a pull request keeps its session: the landing opens the request, and the failed retry goes back to the Fix in the same session', TIMEOUT, async () => {
   const w = await world('landing-approved', [turn('world'), MR_TURN, turn('fixed reader'), MR_TURN]);
   await withWorld(w, async () => {
     let main = '';
@@ -464,7 +464,7 @@ for (const answers of [true, false]) test(`a runner killed during the Fix, ${ans
   });
 });
 
-test('a recovery Fix whose turn stopped at needs_human is no push cut off: sf mr create is refused (invalid_state), and the run stays on the workflow engine with no pin', TIMEOUT, async () => {
+test('a recovery Fix whose turn stopped at needs_human is no push cut off: sf mr create is refused (invalid_state), and the run has no old-run marker', TIMEOUT, async () => {
   const w = await world('landing-fix-stopped', [turn('world'), MR_TURN, turn('half', { subtype: 'error_during_execution' })]);
   await withWorld(w, async () => {
     const id = await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
@@ -507,7 +507,7 @@ for (const [name, title, env, interrupted] of [
   ['fresh', 'a frozen Fix that starts a fresh session', { SF_FIX_SESSION: 'fresh' }, false],
   ['interrupted', 'a cursor whose attempt was interrupted (a hand-over cut off and undone)', {}, true],
 ] as const) {
-  test(`${title} recovers on the workflow engine`, TIMEOUT, async () => {
+  test(`${title} recovers`, TIMEOUT, async () => {
     const w = await world(`landing-${name}`, AGAIN, { env });
     await withWorld(w, async () => {
       let main = '';

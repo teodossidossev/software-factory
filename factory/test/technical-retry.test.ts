@@ -222,7 +222,7 @@ test('a workspace without a test command: no row, no attempt, and the notificati
   assert.deepEqual([(await other.rows()).map((row) => [row.command, row.outcome]), other.sent], [[['retry', 'planned']], []]);
 });
 
-test('no attempt, and the notification as given: the old engine, a run moved to it, an unreadable snapshot, checkpoint or log, a row that cannot be written, a stop from another state, and the number 0', async () => {
+test('no attempt, and the notification as given: old-run markers, an unreadable snapshot, checkpoint or log, a row that cannot be written, a stop from another state, and the number 0', async () => {
   const asBefore = async (what: string, w: World): Promise<void> => {
     await w.stops(1, 'session_failed', 'It broke.', ['kept']);
     assert.deepEqual([w.sent, (await readFile(w.jobs.eventsPath('app', 'T-1'), 'utf8')).includes('technical_retry')], [[{ code: 'session_failed', from: w.sent[0]?.from, lines: ['kept'] }], false], what);
@@ -415,7 +415,7 @@ test('the look: none under the updating marker; a new instance makes an overdue 
   assert.deepEqual([beside.commands, await beside.outcomes(), (await beside.job()).state], [['retry'], ['planned', 'started'], 'preparing_mr']);
 });
 
-test('the look: an attempt that is no longer allowed when it is due gives no command, and one notification: the run left the workflow engine or cannot be read, or the stop\'s command is another or none', async () => {
+test('the look: an attempt that is no longer allowed when it is due gives no command, and one notification: the record marks an old run or cannot be read, or the stop\'s command is another or none', async () => {
   const FLOOR = 'workflow_floor_unmet';
   const says = (message: string) => async (w: World): Promise<void> => w.jobs.write({ ...(await w.job()), error: { code: (await w.job()).error!.code, message } });
   for (const [what, change, code] of [
@@ -723,12 +723,9 @@ async function ntfy(drop = 0): Promise<{ url: string; titles: string[]; dropped:
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/t`, titles, dropped, server };
 }
 
-// A job of workspace app claimed on the workflow engine, with the fake Claude Code's turns.
+// A started job in workspace app with fake Claude Code turns.
 async function started(name: string, turns: unknown[], url: string): Promise<{ env: Env; jobs: JobStore; served: Served }> {
   const env = await newEnv(name, { SF_REVIEW: 'on', SF_NTFY_URL: url, TZ: 'UTC' });
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   const repo = await newRepo(env, `${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, T, 'Greet the reader');
@@ -759,7 +756,7 @@ async function longAgo(env: Env, jobs: JobStore, minutes: number): Promise<void>
   await jobs.write({ ...job, updated_at: back(job.updated_at) });
 }
 
-test('a first turn that dies: planned, shown, not notified; sf serve started again after the five minutes sends Go on once by itself, the run stays on the workflow engine and goes on to its review', { timeout: 240_000 }, async () => {
+test('a first turn that dies: planned, shown, not notified; sf serve started again after the five minutes sends Go on once by itself, the run reaches review', { timeout: 240_000 }, async () => {
   const sent = await ntfy();
   const { env, jobs, served } = await started('retry-helps', [DIES, { write: { 'README.md': 'hello reader\n' }, text: 'Report' }, {}], sent.url);
   let now = served;

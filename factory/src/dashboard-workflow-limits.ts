@@ -1,8 +1,5 @@
-// The limits in the Workflow page's answer (src/dashboard-workflow.ts projectWorkflowView): what the
-// files say (limitsOf, for the answer's limits and the YAML pane), what the next job of the workspace
-// gets with who set each (jobLimitsOf), and a transition's cap as that job counts it (resolvedCap). The
-// numbers are those the job's claim would freeze (claimLimits of src/workflow-snapshot.ts, the one rule
-// of both). This file takes only types from src/dashboard-workflow.ts, which calls it.
+// Limits and transition caps for the Workflow page. Use claimLimits so the page agrees
+// with the values a new job would freeze.
 import type { WorkflowViewConfig, WorkflowViewPolicyValue } from './dashboard-workflow.js';
 import type { LoadedWorkflow } from './workflow.js';
 import { type Cap, CAP_LIMITS, type LimitName, type Limits, limitSetting, technicalRetries } from './workflow-schema.js';
@@ -23,13 +20,11 @@ export type WorkflowViewLimits = {
   quick_fix_max_lines: number | null;
   quick_fix_max_files: number | null;
   tool_stall_minutes: number | null;
-  // The effective number, the default where no file names one (technicalRetries).
+  // Includes the default when the workflow omits it.
   technical_failure_retries: number;
 };
 
-// A limit of the next job: its number (the gate's budget: its two), where it comes from, as a value of
-// the plan check's policy says it (setting: the environment sets it; default: the template's number or
-// the factory's), and the limit's name in the environment, whoever set it.
+// The setting name is present even when a file supplies the value.
 export type WorkflowViewJobLimits = Record<LimitName, { value: number | Budget; from: WorkflowViewPolicyValue['from']; setting: string }>;
 
 export function limitsOf(value: Limits): WorkflowViewLimits {
@@ -46,13 +41,10 @@ export function limitsOf(value: Limits): WorkflowViewLimits {
 
 const FROM: Readonly<Record<LimitSource, WorkflowViewPolicyValue['from']>> = { overlay: 'overlay', shared: 'shared', environment: 'setting', template: 'default', default: 'default' };
 
-// The limits of the workspace's next job.
 export const jobLimitsOf = (loaded: LoadedWorkflow, config: WorkflowViewConfig): WorkflowViewJobLimits =>
   Object.fromEntries(claimLimits(loaded, loaded.workflow.limits, config).map(({ field, value, source }) => [field, { value, from: FROM[source], setting: limitSetting(field) }])) as WorkflowViewJobLimits;
 
-// A cap's number: its own, or for one that names a setting the job's limit of the same
-// number (CAP_LIMITS), which the engine's edgeCapSettings counts by
-// (src/execution/workflow-dispatch-recovery.ts); null without a cap (a command edge's cap: null included).
+// Resolve named caps against the job's stalled-round limits, as edgeCapSettings does.
 export function resolvedCap(cap: Cap | null | undefined, limits: WorkflowViewJobLimits): number | null {
   if (cap === undefined || cap === null || typeof cap === 'number') {
     return cap ?? null;

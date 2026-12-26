@@ -1,25 +1,16 @@
-// sf planner waiting <workspace> [permission]: the planning copy's hook (Claude Code's Stop event,
-// and its Notification event for a permission prompt), which tells the user through the factory's
-// notifications that the planner waits for them. A Stop stays silent while the planner's own
-// sub-agents or crons run, and when the user's last message is younger than QUICK_SECONDS (a quick
-// answer in a live exchange); a permission prompt is always notified. A Stop or permission prompt
-// that is not silent first marks the session waiting (markWaiting, so the board shows it), before
-// the workspace's notify setting and the channels decide what is sent. The notification names the
-// workspace, and in its title the ticket of a session sf planner start started (SF_PLANNER_TICKET,
-// when it is a ticket key), with the session's page as its link, as the workspace's notify setting
-// has it. A hook never fails the session: every failure is one line on stderr, never a rejection.
+// Notify the user from Claude Code's Stop and permission hooks. Stay silent on Stop if the user
+// just sent a prompt or a sub-agent or cron is running. Permission prompts bypass that filter.
+// Mark the session waiting before applying notification settings so the board can show it.
 import { open } from 'node:fs/promises';
 import { notifyConfig, plannerNotification, sendNotification, withNotifyMode } from './notify.js';
 import { workspaceNotifyMode } from './registry.js';
 import { TICKET_PATTERN } from './task-file.js';
 
 export const QUICK_SECONDS = 45;
-// The transcript's tail searched for the user's last message.
+// Search only the transcript tail for the user's last message.
 const TAIL_BYTES = 400_000;
-// The most of stdin (the hook's event) read.
 const STDIN_BYTES = 1024 * 1024;
 
-// The last bytes of a file, at most bytes of them.
 async function tail(path: string, bytes: number): Promise<Buffer> {
   const handle = await open(path, 'r');
   try {
@@ -35,8 +26,7 @@ async function tail(path: string, bytes: number): Promise<Buffer> {
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-// A transcript entry that is the user's own message: not meta, not a sub-agent's, its content a
-// string or parts holding text (a tool result has none).
+// Transcript user entries can also hold tool results. Look for actual prompt text.
 function isOwnPrompt(entry: Record<string, unknown>): boolean {
   if (entry.type !== 'user' || entry.isMeta === true || entry.isSidechain === true || !isObject(entry.message)) {
     return false;
@@ -45,13 +35,12 @@ function isOwnPrompt(entry: Record<string, unknown>): boolean {
   return typeof content === 'string' || (Array.isArray(content) && content.some((part) => isObject(part) && part.type === 'text'));
 }
 
-// Seconds since the user's last own message in the transcript's last 400 000 bytes; undefined when
-// the file cannot be read or holds none.
+// Return the latest user prompt's age in seconds, or undefined if its time is unknown.
 export async function lastPromptAge(transcriptPath: string, now: Date): Promise<number | undefined> {
   let text: string;
   try {
     text = (await tail(transcriptPath, TAIL_BYTES)).toString('utf8');
-  } catch { // a missing or unreadable transcript: no age, the Stop is notified
+  } catch { // Missing or unreadable transcript: skip the quick-reply filter.
     return undefined;
   }
   const lines = text.split('\n');
@@ -59,7 +48,7 @@ export async function lastPromptAge(transcriptPath: string, now: Date): Promise<
     let entry: unknown;
     try {
       entry = JSON.parse(lines[index]!);
-    } catch { // an unparsable line (the tail's cut first line among them): the one before
+    } catch { // A partial or invalid JSON line: try the preceding line.
       continue;
     }
     if (isObject(entry) && isOwnPrompt(entry)) {
@@ -72,8 +61,6 @@ export async function lastPromptAge(transcriptPath: string, now: Date): Promise<
 
 const nonEmptyArray = (value: unknown): boolean => Array.isArray(value) && value.length > 0;
 
-// Why a Stop stays silent: 'background' (sub-agents or crons run), 'live' (a quick answer), or
-// undefined (notify).
 export function silence(event: Record<string, unknown>, age: number | undefined): 'background' | 'live' | undefined {
   if (nonEmptyArray(event.background_tasks) || nonEmptyArray(event.session_crons)) {
     return 'background';
@@ -81,7 +68,7 @@ export function silence(event: Record<string, unknown>, age: number | undefined)
   return age !== undefined && age < QUICK_SECONDS ? 'live' : undefined;
 }
 
-// The hook's event: stdin (at most STDIN_BYTES) as a JSON object, else {}.
+// Treat oversized or malformed hook input as an empty event.
 async function readEvent(stdin: AsyncIterable<Buffer>): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -95,18 +82,18 @@ async function readEvent(stdin: AsyncIterable<Buffer>): Promise<Record<string, u
   try {
     const event: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     return isObject(event) ? event : {};
-  } catch { // not JSON: an event with no fields
+  } catch { // Invalid JSON: treat the event as empty.
     return {};
   }
 }
 
 const say = (message: string): void => console.error(`sf planner waiting: ${message}`.replace(/\s+/g, ' ').trim());
 
+// Report hook failures on stderr without rejecting, so the planner session can continue.
 export async function plannerWaiting(
   name: string, permission: boolean,
   deps: {
     env: NodeJS.ProcessEnv; configDir: string; stdin: AsyncIterable<Buffer>; now?: () => Date; send?: typeof sendNotification;
-    // Marks the session waiting; never rejects.
     markWaiting?: () => Promise<void>;
   },
 ): Promise<void> {

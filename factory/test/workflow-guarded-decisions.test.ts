@@ -232,7 +232,7 @@ test('the live builtin dispatch: a workflow claim\'s commit step runs through it
   const calls: string[] = [];
   const done = await runLiveBuiltin(current.ports, current.job, 'commit', { commit: async (_job, input) => (calls.push(input.cwd), { kind: 'ready' } as never) }, inputs);
   assert.deepEqual([done.kind, calls], ['done', ['/wt']]);
-  // A workflow that runs no such builtin step goes the classic way.
+  // A builtin outside the graph returns the classic outcome.
   assert.deepEqual(await runLiveBuiltin(current.ports, current.job, 'handover', {}, {}), { kind: 'classic' });
   const refused = await runLiveBuiltin(current.ports, current.job, 'commit', {}, inputs);
   assert.equal(refused.kind === 'refused' ? refused.refusal.reason : refused.kind, 'capability_missing');

@@ -1,42 +1,6 @@
-// The paired screenshots (ADR 0006, "Paired screenshots"): the workflow's optional visual step, a
-// private overlay's command step after the last review (executor command, action handler visual,
-// a frozen shell binding, its action setting on_unavailable: evidence). MR preparation's gate at the
-// MR text (WorkflowSteps) begins its attempt and returns it; MrPart starts the capture (VisualStep),
-// registered as the job's running review so abort and stop() cancel it, outside the operation lock.
-//
-// The capture (runWorkflowVisual): the frozen step's settings checked first (a positive timeout_ms,
-// no credential, a null lock, no ports, the shell binding and the action setting) and the launch's
-// own refusals (the host, bwrap): an incompatible one is the step's sandbox_unavailable before any
-// lock, probe or spawn. Then, under the workspace's Git lock, its inputs: Clean's stored target
-// commit resolved by its SHA, equal to job.base_commit and to the iteration's meta.json base_commit,
-// and the meta's commit_tree verified with worktreeTree; both trees exported into a private folder
-// (missing, stale, mismatched or unexportable: "Visual inputs are unavailable.", nothing spawned).
-// The run: the guarded command sandbox (runGuardedCommand) from the change export, read-only, with
-// SF_VISUAL_BASE_DIR, SF_VISUAL_CHANGE_DIR and SF_VISUAL_ARTIFACT_DIR; the original worktree hidden;
-// only the worktree's own root node_modules (a folder of its own, no link) bound read-only into
-// both, and the job's denials inside the worktree hidden again in both after every bind; private scratch and
-// artifacts. Local servers run inside the sandbox; with the workspace's e2e_ports, the e2e lock is
-// taken and the runner's loopback bridges and forwarder (src/e2e-command.ts) open, a failure of
-// either "Visual capture is unavailable.". The attempt's before and during hooks run as a command's.
-// After the sandbox and its process group ended, collectVisualArtifacts reads the report.
-//
-// The end (VisualStep), under the operation lock, only for the run that is still the job's (the same
-// running capture, not cancelled; the same run, iteration and preparation; the checkpoint's cursor
-// still at the step with this attempt active): a typed stop of the guard holds the job at its native
-// stop (guardedHold; Retry begins a fresh attempt); otherwise the attempt's evidence folder is
-// claimed and its result published (recordVisualResult). A publication that fails rolls back what
-// it owned and publishes the result with no cases and "Visual evidence could not be saved." instead;
-// when that fails too, the attempt completes as an advisory needs_human with no result, its after
-// hooks skipped. Either failure writes the visual_unsaved notice once. The visual gate then completes
-// the attempt and walks on through the evidence check to the commit, whose attempt MrPart delivers.
-// A cancelled or superseded capture publishes nothing.
-//
-// The advisory verdicts: a capture whose own result was published with differences
-// (an incomplete one's usable pairs too) starts its screenshot judgement (src/execution/screenshot-
-// judgement.ts) in the background, under a handle of its own (never a running review), while the gate
-// goes on at once. Abort, Restart, the runner's stop() and a newer capture cancel it (MrPart exposes
-// the handle for that and for the runner's liveness); a pickup that settles an already published
-// capture never judges it again.
+// The paired screenshot step compares the pinned target and reviewed tree (ADR 0006,
+// Paired screenshots). The command sees read-only exports while the worktree stays hidden.
+// Screenshot judgement is advisory and runs independently of MR preparation.
 import { constants as fsConstants } from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -69,20 +33,14 @@ import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recove
 import type { GateAnswer, StepOutcome } from './workflow-dispatch-steps.js';
 import { guardedHold, guardedStopMessage, type GuardedStop } from './workflow-guarded-decisions.js';
 
-// The step's handler and the environment its command reads.
 export const VISUAL_HANDLER = 'visual';
 export const VISUAL_ENV = { base: 'SF_VISUAL_BASE_DIR', change: 'SF_VISUAL_CHANGE_DIR', artifacts: 'SF_VISUAL_ARTIFACT_DIR' } as const;
 
-// The frozen visual step's command and limit, as the capture runs them.
 export interface VisualSettings {
   command: string;
   timeoutMs: number;
 }
 
-// The frozen step's settings (the file's header), or the refusal an incompatible one is: a
-// credential mapping, a named lock, a port declaration, or anything else that is not the visual
-// step's (an omitted lock or ports, another executor kind, no shell binding, no on_unavailable:
-// evidence, no positive timeout).
 export function visualSettings(workflow: EffectiveWorkflow, stepId: string): VisualSettings | CommandRefusalReason {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
   if (node === undefined || isGroup(node)) {
@@ -96,8 +54,7 @@ export function visualSettings(workflow: EffectiveWorkflow, stepId: string): Vis
   if (binding !== undefined && Object.keys(binding.credentials ?? {}).length > 0) {
     return 'credentials_pending';
   }
-  // The lock explicitly null and the ports explicitly none: a named lock or declared ports are their
-  // own refusals, an omitted declaration an incompatible setting.
+  // The frozen step must explicitly declare no lock and no ports.
   if (node.lock !== null) {
     return node.lock === undefined ? 'preparation_failed' : 'lock_unsupported';
   }
@@ -112,34 +69,30 @@ export function visualSettings(workflow: EffectiveWorkflow, stepId: string): Vis
   return { command: binding.shell, timeoutMs: timeout };
 }
 
-// What the capture compared: the pinned target commit and the change's tree (null until resolved).
+// On input failure these fields can contain recorded IDs that have not been verified.
 export interface Compared {
   target_commit: string | null;
   change_tree: string | null;
 }
 
-// How a capture ended: its report collected (or a fixed reason instead), a typed stop of its guard
-// (its refusal, a post-handshake reason), or cancelled (nothing published).
 export type Captured =
   | { kind: 'collected'; compared: Compared; collection: VisualCollection }
   | { kind: 'reason'; compared: Compared; reason: VisualReason }
   | { kind: 'held'; stop: GuardedStop; refusal?: CommandRefusal; reason?: string }
   | { kind: 'cancelled' };
 
-// The trees a capture compares, resolved under the workspace's Git lock (the file's header).
 interface Inputs {
   targetCommit: string;
   baseTree: string;
   changeTree: string;
 }
 
-// One line of Git's output, trimmed; undefined when Git failed.
 async function gitLine(cwd: string, args: string[], signal?: AbortSignal): Promise<string | undefined> {
   const result = await runGit(cwd, args, 64 * 1024, undefined, {}, undefined, signal);
   return result.code === 0 && !result.truncated ? result.stdout.toString('utf8').trim() : undefined;
 }
 
-// The capture's inputs, or what of them is known when they are missing, stale or mismatched.
+// Verify the reviewed tree under the Git lock before exporting it.
 export async function visualInputs(ports: Pick<WorkflowPorts, 'store' | 'locks'>, job: Job, signal?: AbortSignal): Promise<Inputs | Compared> {
   const worktree = job.worktree;
   const target = job.target_commit;
@@ -156,8 +109,7 @@ export async function visualInputs(ports: Pick<WorkflowPorts, 'store' | 'locks'>
   });
 }
 
-// The tree's files written into dir (an empty folder of its own) through a temporary index, as Git
-// checks them out; throws when Git fails.
+// Supply an empty directory. Use a temporary index to keep the worktree index untouched.
 async function exportTree(worktree: string, tree: string, dir: string, scratch: string, signal: AbortSignal): Promise<void> {
   const env = { GIT_INDEX_FILE: join(scratch, `index-${tree}`) };
   for (const args of [['read-tree', tree], ['checkout-index', '--all', '--force', `--prefix=${dir}/`]]) {
@@ -168,8 +120,6 @@ async function exportTree(worktree: string, tree: string, dir: string, scratch: 
   }
 }
 
-// The worktree's own root node_modules: a folder of its own (no link), inside the worktree; none
-// otherwise.
 async function rootModules(worktree: string): Promise<string | undefined> {
   const path = join(worktree, 'node_modules');
   const found = await lstat(path).catch(() => undefined);
@@ -181,8 +131,7 @@ async function rootModules(worktree: string): Promise<string | undefined> {
   return real !== undefined && root !== undefined && real === join(root, 'node_modules') ? real : undefined;
 }
 
-// The mounts that bind modules read-only into an export as its node_modules, when the export has
-// none or a folder there (any other entry is left: the wrapper reports the setup failure).
+// Keep an export's file or symlink at node_modules and skip the dependency mount there.
 async function modulesMounts(modules: string | undefined, exported: string): Promise<string[]> {
   if (modules === undefined) {
     return [];
@@ -196,9 +145,8 @@ async function modulesMounts(modules: string | undefined, exported: string): Pro
   return ['--ro-bind', modules, target];
 }
 
-// The mounts that hide again, inside an export, what the job's denials hide inside the worktree;
-// they go after every bind. Under node_modules bound into the export (modulesBound), a denied path
-// shows through the bind: it is hidden by what it is in the worktree, present in the export or not.
+// Mask denied paths after the binds so node_modules cannot expose them again.
+// For a path under a node_modules bind, inspect the worktree copy to choose the mask.
 async function exportDenials(worktree: string, hidden: readonly string[], exported: string, modulesBound: boolean): Promise<string[]> {
   const mounts: string[] = [];
   for (const path of hidden.filter((each) => each !== worktree && within(each, worktree))) {
@@ -211,20 +159,17 @@ async function exportDenials(worktree: string, hidden: readonly string[], export
   return mounts;
 }
 
-// What runWorkflowVisual needs beside the workflow's ports.
 export interface VisualRun {
   job: Job;
   workspace: Workspace;
   attempt: string;
   signal: AbortSignal;
-  // Where the capture's private folder is made (default: os.tmpdir()).
+  // Defaults to os.tmpdir().
   tmpRoot?: string;
-  // The launch, when the caller built it (a test's); default: commandLaunchFor's.
   launch?: WorkflowCommandLaunch;
 }
 
-// The capture of one attempt (the file's header). Never throws: a failure it cannot name is the
-// step's preparation_failed.
+// Report unexpected capture errors as preparation_failed unless cancelled.
 export async function runWorkflowVisual(ports: WorkflowPorts, run: VisualRun): Promise<Captured> {
   const { job, workspace, attempt, signal } = run;
   let launch: WorkflowCommandLaunch | undefined;
@@ -234,7 +179,6 @@ export async function runWorkflowVisual(ports: WorkflowPorts, run: VisualRun): P
     console.error(error);
   }
   if (launch === undefined || launch.context.attempt !== attempt) {
-    // Not the job's workflow claim, or the cursor is no longer at this attempt: nothing of it runs.
     return { kind: 'cancelled' };
   }
   const held = (reason: CommandRefusalReason): Captured => ({ kind: 'held', stop: 'sandbox_unavailable', refusal: commandRefusal(launch!, reason) });
@@ -252,7 +196,6 @@ export async function runWorkflowVisual(ports: WorkflowPorts, run: VisualRun): P
   }
 }
 
-// The capture with its settings checked: its inputs, its folder, the run, the collection.
 async function captureWith(ports: WorkflowPorts, run: VisualRun, launch: WorkflowCommandLaunch, settings: VisualSettings): Promise<Captured> {
   const { job, workspace, signal } = run;
   const { config } = ports.settings;
@@ -277,7 +220,7 @@ async function captureWith(ports: WorkflowPorts, run: VisualRun, launch: Workflo
     try {
       await exportTree(worktree, inputs.baseTree, base, scratch, signal);
       await exportTree(worktree, inputs.changeTree, change, scratch, signal);
-    } catch { // an unexportable tree is the inputs' fixed reason (Git's diagnostic may name host paths)
+    } catch { // Export failed. Use a fixed reason because Git may name host paths.
       return signal.aborted ? { kind: 'cancelled' } : { kind: 'reason', compared, reason: VISUAL_REASONS.inputs };
     }
     await rm(scratch, { recursive: true, force: true });
@@ -285,11 +228,11 @@ async function captureWith(ports: WorkflowPorts, run: VisualRun, launch: Workflo
     try {
       const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot });
       hidden = denials.sandbox.denyRead;
-    } catch { // no run without the job's denials: the guard's own prelaunch refusal, as a command's
+    } catch { // Missing path denials make the sandbox unsafe to start.
       return { kind: 'held', stop: 'sandbox_unavailable', refusal: commandRefusal(launch, 'preparation_failed') };
     }
     const modules = await rootModules(worktree);
-    // The runner's resolved e2e_ports: loopback bridges only, under the host-wide e2e lock.
+    // Use the workspace's loopback bridges under the e2e lock, separate from step ports.
     const loopback = [...new Set(workspace.e2ePorts ?? [])];
     let wrapper: string[] | undefined;
     if (loopback.length > 0) {
@@ -310,9 +253,7 @@ async function captureWith(ports: WorkflowPorts, run: VisualRun, launch: Workflo
         return signal.aborted ? { kind: 'cancelled' } : { kind: 'reason', compared, reason: VISUAL_REASONS.unavailable };
       }
     }
-    // The base export and the modules of both; the change export (the folder) gets the denials mapped
-    // into it as hidden paths too. Last, over every bind (a node_modules bind included), the job's
-    // denials inside the worktree hidden again in both exports.
+    // Map worktree denials into both exports. Apply the masks last so no bind can undo them.
     const mapped = hidden.filter((each) => each !== worktree && within(each, worktree)).map((path) => join(change, relative(worktree, path)));
     const [baseModules, changeModules] = [await modulesMounts(modules, base), await modulesMounts(modules, change)];
     const mounts = [
@@ -325,7 +266,7 @@ async function captureWith(ports: WorkflowPorts, run: VisualRun, launch: Workflo
     const result: TestsResult = await runGuardedCommand(launch, {
       command: settings.command, cwd: change, hidden: [...hidden.filter((each) => !within(each, worktree)), worktree, ...mapped], timeoutMs: settings.timeoutMs, signal, mounts,
       ...(wrapper !== undefined ? { wrapper } : {}), extraEnv: { [VISUAL_ENV.base]: base, [VISUAL_ENV.change]: change, [VISUAL_ENV.artifacts]: artifacts },
-      // The output stays private: neither kept nor shown.
+      // Keep capture logs out of the job's stream and evidence.
       onOutput: () => undefined,
     }, (refused) => (refusal = refused), true);
     await bridges.close();
@@ -346,14 +287,11 @@ async function captureWith(ports: WorkflowPorts, run: VisualRun, launch: Workflo
   }
 }
 
-// The published visual result of an attempt of the job's iteration, as the visual gate settles it
-// (its status, bound by its attempt); undefined while none is.
 export async function visualOutcome(jobs: JobStorePort['jobs'], job: Job, attempt: string): Promise<StepOutcome | undefined> {
   const result = await readCommandAttempt(jobs, job, 'visual', job.iteration, attempt);
   return result === undefined ? undefined : { status: result.status, attempt };
 }
 
-// What VisualStep uses: the test step's ports.
 export interface VisualStepPorts {
   store: JobStorePort;
   locks: LockPort;
@@ -363,37 +301,30 @@ export interface VisualStepPorts {
   stop: StopPort;
 }
 
-// What comes after the visual gate let the job go on: the commit's delivery with its attempt, or the Design review it waits for.
 export type AfterVisual = (job: Job, gated: GateAnswer) => Promise<void>;
 
-// The result file of an attempt, for a decision row's note.
 const resultFile = (iteration: number, attempt: string): string => `visual-${iteration}.result-${attempt}.json`;
 
-// What VisualStep takes beside its ports: the session that judges a job's capture (default: the
-// configured Codex's, codexJudgement) and where the judgement's private copies go (default: os.tmpdir()).
 export interface VisualStepOptions {
   judge?: (job: Job) => JudgementSession;
   tmpRoot?: string;
 }
 
-// A publication's summary for the gate and its event, and, for the capture's own result (not the
-// unsaved one), the result, its SHA-256 and the PNGs recordVisualResult verified.
 interface Published {
   status: 'pass' | 'needs_human';
   cases: number;
   different: number;
+  // Only the original result supplies verified screenshots for judgement.
   judged?: { result: Awaited<ReturnType<typeof recordVisualResult>>['result']; sha256: string; cases: readonly CollectedCase[] };
 }
 
 export class VisualStep {
   readonly #ports: VisualStepPorts;
-  // The job store, held apart so every state change of the step is written as this.#store.transition.
   readonly #store: JobStorePort;
   readonly #options: VisualStepOptions;
-  // The running screenshot judgements by job ("<workspace>/<ticket>"): each its own cancellation
-  // handle, never a running review, so later steps, merge checks and landings never wait for it.
+  // Keep judgements out of the running review registry so they cannot delay merge or landing.
   readonly #judgements = new Map<string, AbortController>();
-  // Every judgement not ended yet, a cancelled or replaced one still cleaning up among them.
+  // Keep cancelled judgements here until cleanup finishes.
   readonly #running = new Set<Promise<void>>();
 
   constructor(ports: VisualStepPorts, options: VisualStepOptions = {}) {
@@ -402,20 +333,16 @@ export class VisualStep {
     this.#options = options;
   }
 
-  // Whether a screenshot judgement runs or is still cleaning up after its cancellation (the runner
-  // stays while one does).
   judging(): boolean {
     return this.#running.size > 0;
   }
 
-  // The job's running screenshot judgement cancelled (abort, Restart, a newer capture); it records nothing.
   cancelJudgement(workspace: string, ticket: string): void {
     const key = `${workspace}/${ticket}`;
     this.#judgements.get(key)?.abort();
     this.#judgements.delete(key);
   }
 
-  // Every running screenshot judgement cancelled (the runner's stop()).
   cancelJudgements(): void {
     for (const handle of this.#judgements.values()) {
       handle.abort();
@@ -423,8 +350,7 @@ export class VisualStep {
     this.#judgements.clear();
   }
 
-  // Resolves once every judgement started has ended, its private copies and scratch removed (the
-  // runner's stop() waits for it before the process exits). Never rejects.
+  // Wait for all judgements to finish cleanup before exit. A failed judgement never rejects this.
   async drainJudgements(): Promise<void> {
     while (this.#running.size > 0) {
       await Promise.allSettled([...this.#running]);
@@ -435,9 +361,8 @@ export class VisualStep {
     return { store: this.#store, locks: this.#ports.locks, settings: this.#ports.settings };
   }
 
-  // The capture of the attempt the gate began, registered as the job's running review (one an
-  // earlier step left is cancelled), started outside the lock; its end goes on under it. Only under
-  // the lock, in the runner.
+  // Call under the runner's operation lock. Capture runs asynchronously as a running review
+  // so shutdown can cancel it. Publication takes the lock again and checks ownership.
   start(job: Job, workspace: Workspace, attempt: DeliveryAttempt, next: AfterVisual): void {
     const { runner, stop, sessions } = this.#ports;
     runner.runnerJob();
@@ -446,7 +371,6 @@ export class VisualStep {
     }
     const key = `${job.workspace}/${job.ticket}`;
     sessions.reviews.get(key)?.controller.abort();
-    // A newer capture replaces the judgement of an earlier one.
     this.cancelJudgement(job.workspace, job.ticket);
     const running: RunningReview = { reviewer: VISUAL_RUNNER, iteration: job.iteration, controller: new AbortController() };
     sessions.reviews.set(key, running);
@@ -456,7 +380,6 @@ export class VisualStep {
       .catch((error: unknown) => console.error(error));
   }
 
-  // Whether the capture is still the job's (the file's header).
   async #current(started: Job, attempt: DeliveryAttempt, running: RunningReview): Promise<Job | undefined> {
     const { sessions } = this.#ports;
     const key = `${started.workspace}/${started.ticket}`;
@@ -475,7 +398,6 @@ export class VisualStep {
       && stepHandler(recovery!.snapshot.payload.workflow, cursor.stepId) === VISUAL_HANDLER ? current : undefined;
   }
 
-  // The end of a capture (the file's header). Only under the lock.
   async #ended(started: Job, attempt: DeliveryAttempt, running: RunningReview, startedAt: string, captured: Captured, next: AfterVisual): Promise<void> {
     const current = captured.kind === 'cancelled' ? undefined : await this.#current(started, attempt, running);
     if (current === undefined || captured.kind === 'cancelled') {
@@ -484,10 +406,9 @@ export class VisualStep {
     const { name, ticket, iteration } = { name: current.workspace, ticket: current.ticket, iteration: current.iteration };
     try {
       if (captured.kind === 'held') {
-        // A refusal that proves no request (stale to the checkpoint) still stops the job at its native stop: the step never hangs.
+        // Fall back to the native stop when the refusal cannot prove a request.
         const words = { reason: captured.reason };
         const held = (await guardedHold(this.#workflowPorts(), current, captured.stop, captured.refusal, words)) ?? { code: captured.stop, message: guardedStopMessage(captured.stop, words) };
-        // from: preparing_mr (the paired screenshots)
         await this.#store.transition(current, 'needs_human', 'mr_turn_end', held);
         return;
       }
@@ -497,12 +418,10 @@ export class VisualStep {
       if (published !== undefined) {
         await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'visual_capture', attempt: attempt.id, status: published.status, cases: published.cases, different: published.different });
       }
-      // The advisory verdicts on its differences, in the background: the gate below goes on at once.
       if (published?.judged !== undefined && published.different > 0) {
         this.#judge(current, attempt.id, published.judged);
       }
       const gated = await this.#ports.settings.steps?.gate(current, 'visual', outcome, { expect: ['last_review_triage', 'commit'], ...(published !== undefined ? { note: { results: [resultFile(iteration, attempt.id)] } } : {}) });
-      // A Design review after the capture waits to run: MR preparation starts it (the gate's answer handed on).
       if (gated?.go === true || gated?.wait === 'design_review') {
         await next(gated.job, gated);
       }
@@ -510,14 +429,13 @@ export class VisualStep {
       console.error(error);
       const latest = await this.#store.jobs.read(name, ticket);
       if (latest?.state === 'preparing_mr' && latest.created_at === current.created_at) {
-        // from: preparing_mr (the paired screenshots)
         await this.#store.transition(latest, 'needs_human', 'mr_turn_end', { code: 'mr_failed', message: `MR preparation failed inside the factory: ${(error as Error).message}`.slice(0, 1000) });
       }
     }
   }
 
-  // The attempt's result published (recordVisualResult), else the one with no cases and the unsaved
-  // reason; undefined when neither could be. A failure writes the visual_unsaved notice once.
+  // If evidence cannot be saved, try a result with no cases. With neither result, the gate
+  // receives an unpublished outcome and skips after hooks.
   async #publish(job: Job, attempt: string, startedAt: string, compared: Compared, collection: Pick<VisualCollection, 'complete' | 'profile_sha256' | 'cases' | 'reason' | 'omissions'>): Promise<Published | undefined> {
     const jobs = this.#store.jobs;
     const summary = (result: Awaited<ReturnType<typeof recordVisualResult>>['result']): Published => ({
@@ -538,11 +456,10 @@ export class VisualStep {
     }
   }
 
-  // The advisory verdicts of a just-published capture with differences (src/execution/screenshot-judgement.ts):
-  // started outside the operation and Git locks under the job's own handle, recorded under the operation lock while that handle is still this one's. Its
-  // failures stay its own: the capture's settlement never sees them. Only under the lock (the handle is set at once).
+  // Install the handle under the operation lock. Recheck ownership under that lock before
+  // recording any verdict. Pickup of a published capture does not rejudge it.
   #judge(job: Job, attempt: string, judged: NonNullable<Published['judged']>): void {
-    // A runner that is stopping (its stop() may have cancelled every judgement already) starts none.
+    // Do not start a judgement after shutdown has cancelled the existing ones.
     if (this.#ports.stop.isStopping()) {
       return;
     }
@@ -575,14 +492,13 @@ export class VisualStep {
   }
 }
 
-// Writes the visual_unsaved notice of the attempt unless the job's events hold it already.
 export async function unsavedNoticeOnce(jobs: JobStorePort['jobs'], job: Job, attempt: string): Promise<void> {
   const text = await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch(() => '');
   const written = text.split('\n').some((line) => {
     try {
       const event = JSON.parse(line) as { type?: unknown; attempt?: unknown };
       return event.type === 'visual_unsaved' && event.attempt === attempt;
-    } catch { // a line that is no record (a cut last line): not the notice
+    } catch { // Skip malformed event lines, including a torn last line.
       return false;
     }
   });
@@ -591,7 +507,6 @@ export async function unsavedNoticeOnce(jobs: JobStorePort['jobs'], job: Job, at
   }
 }
 
-// Whether the job's run holds the visual step at its cursor, with an active attempt.
 export async function atVisual(ports: WorkflowPorts, job: Job): Promise<{ attempt: DeliveryAttempt } | undefined> {
   const recovery = await validateRecovery(ports, job).catch(() => undefined);
   const checkpoint = recovery?.checkpoint;

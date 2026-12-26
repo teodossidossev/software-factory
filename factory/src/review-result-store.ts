@@ -1,15 +1,5 @@
-// The sidecar files of the unified review results (src/review-results.ts): one file per attempt,
-// <classic stem>.result-<attempt>.json beside the classic file of its step (review.json, gate.json,
-// last-review.json and simplify.json in the iteration's directory, and there design-review.json, the
-// Design review's, and skill.json, a workspace's own steps', which have no classic file of their own; a Task check's <sha256, first 16
-// hex>.json in the ticket's checks directory; a command step's tests-<N>.json, e2e-<N>.json,
-// merge-check-<N>.json and dashboard-screenshots-<N>.json in the job's directory, N the iteration,
-// the last two with no classic file of their own; their evidence: src/result-evidence.ts). A file is written once, complete (a temp file linked
-// into place, never over another attempt's) and mode 0600, into a directory of its own (not a
-// symbolic link). Writing never reaches the classic code: any failure is caught here and logged as
-// one fixed line with the job's identity. The dashboard reads the files back (jobReviewResults), and
-// a review round reads its reviewers' attempts by reference (readReviewerResult): a missing,
-// unreadable or unsupported file is left out, as a gap.
+// Stores one JSON result per attempt as <stem>.result-<attempt>.json.
+// Publish by linking the complete file into place. A crash can leave the temporary link behind.
 import { randomUUID } from 'node:crypto';
 import { link, lstat, open, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -24,31 +14,22 @@ import {
 import { factoryTokens } from './secrets.js';
 import type { CheckRecord, CheckVerdict } from './task-check.js';
 
-// The classic stems of the steps of a job's iteration.
 const ITERATION_STEMS: Readonly<Record<string, ResultStep>> = { review: 'claude_review', gate: 'codex_gate', 'last-review': 'last_review', 'design-review': 'design_review', simplify: 'simplify', skill: 'skill' };
-// A Task check's stem: the first 16 hex of its sha256 (checkId of src/task-check.ts).
+// Task check stems use the first 16 hex digits of the Task text's SHA-256 (checkId).
 const CHECK_STEM = /^[0-9a-f]{16}$/;
-// The stems of the command steps in the job's directory: <stem>-<N>, N the iteration (the classic
-// tests-<N>.json and e2e-<N>.json; the merge check and the dashboard's capture have no classic file
-// of their own).
-// The paired screenshots' visual-<N> has no classic file of its own either (src/visual-result.ts).
 const COMMAND_STEMS: Readonly<Record<CommandStep, string>> = { tests: 'tests', e2e: 'e2e', merge_check: 'merge-check', dashboard_screenshots: 'dashboard-screenshots', visual: 'visual' };
 const JOB_STEMS: Readonly<Record<string, CommandStep>> = { tests: 'tests', e2e: 'e2e', 'merge-check': 'merge_check', 'dashboard-screenshots': 'dashboard_screenshots', visual: 'visual' };
 const JOB_STEM = /^(tests|e2e|merge-check|dashboard-screenshots|visual)-([1-9][0-9]*)$/;
 const RESULT_NAME = /^(.+)\.result-(\d{8}T\d{9}Z-[0-9a-f]{8})\.json$/;
 
-// The classic path a command step's results go beside, in the job's directory jobDir:
-// <stem>-<iteration>.json.
+// Command results use <stem>-<iteration> in the job directory. The base file need not exist.
 export const commandClassic = (jobDir: string, step: CommandStep, iteration: number): string => join(jobDir, `${COMMAND_STEMS[step]}-${iteration}.json`);
-// How many fresh ids a write tries when an attempt's file name is taken already.
 const NAME_TRIES = 3;
 
-// The path of an attempt's result beside the classic file at classic.
 export function resultPath(classic: string, attempt: string): string {
   return join(dirname(classic), `${basename(classic).replace(/\.json$/, '')}.result-${attempt}.json`);
 }
 
-// The directory, when it is one of its own: not a symbolic link, a directory.
 async function ownDirectory(dir: string): Promise<void> {
   const found = await lstat(dir);
   if (found.isSymbolicLink() || !found.isDirectory()) {
@@ -56,8 +37,7 @@ async function ownDirectory(dir: string): Promise<void> {
   }
 }
 
-// The value written as JSON at target, once: a complete mode-0600 temp file beside it, linked to
-// its name (EEXIST when the name is taken: nothing is replaced), then the temp file goes.
+// Link the complete mode-0600 file into place so an existing result cannot be replaced.
 export async function publishOnce(target: string, value: unknown): Promise<void> {
   const temp = join(dirname(target), `.${basename(target)}.${randomUUID()}.tmp`);
   try {
@@ -74,16 +54,13 @@ export async function publishOnce(target: string, value: unknown): Promise<void>
   }
 }
 
-// The result written beside classic under its own attempt id (publishOnce). Returns the path written.
 async function publish(classic: string, result: ReviewResult | DeliveryResult): Promise<string> {
   const target = resultPath(classic, result.attempt);
   await publishOnce(target, result);
   return target;
 }
 
-// Publishes what make builds for a fresh id (attemptId of startedAt) into dir, a directory of its
-// own, with publishOnce at the path name gives for that id; a name that is taken tries a new id, up
-// to NAME_TRIES. Returns the id that won, and its path.
+// A name collision gets a fresh attempt ID. Treat other write failures as final.
 export async function publishFresh<T>(dir: string, startedAt: string, name: (id: string) => string, make: (id: string) => T): Promise<{ id: string; path: string }> {
   await ownDirectory(dir);
   for (let tries = 1; ; tries += 1) {
@@ -100,76 +77,59 @@ export async function publishFresh<T>(dir: string, startedAt: string, name: (id:
   }
 }
 
-// The file name of an attempt's result beside the classic file at classic.
 const resultName = (classic: string) => (attempt: string): string => basename(resultPath(classic, attempt));
 
-// Writes the result make builds for a fresh attempt id (from startedAt) beside classic (publish; a
-// name that is taken tries a new id). Returns the path written.
 export async function writeResult(classic: string, startedAt: string, make: (attempt: string) => ReviewResult): Promise<string> {
   return (await publishFresh(dirname(classic), startedAt, resultName(classic), make)).path;
 }
 
-// Writes the result beside classic under the attempt it names, chosen and claimed by its caller
-// (src/result-evidence.ts, a delivery attempt's own id): never under another id; a name that is
-// taken throws EEXIST.
+// Keep the supplied attempt ID because evidence can already be filed under it.
+// A name collision throws EEXIST.
 export async function writeResultAt(classic: string, result: ReviewResult | DeliveryResult): Promise<string> {
   await ownDirectory(dirname(classic));
   return publish(classic, result);
 }
 
-// Whose attempt a result is, for the log, and where the redaction reads its secrets.
 export interface ResultSite {
   workspace: string;
   ticket: string;
-  // The factory's state directory: the dashboard and MCP tokens are literal secrets of the redaction.
+  // Redaction reads the dashboard and MCP tokens here.
   stateDir: string;
-  // The worktree the reviewer read ('' for none).
-  cwd: string;
+  cwd: string; // Empty when there is no worktree.
 }
 
-// The one line a failed record logs: the job's identity, the step and a fixed sentence.
 export const resultGapLine = (site: Pick<ResultSite, 'workspace' | 'ticket'>, step: ResultStep | DeliveryStep): string =>
   `review results: ${site.workspace}/${site.ticket}: ${step}: an attempt's result could not be recorded; the classic outcome stands`;
 
-// The shared writer of recordResult and recordPublishedResult: the redaction of the site, then the
-// result make maps with it, then its file beside classic (publishFresh). The id that won; undefined
-// after a failure anywhere, logged as resultGapLine only.
+// On failure, return undefined and log a fixed line because the error can contain secrets.
 async function recordAttempt(site: ResultSite, step: ResultStep, classic: string, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void): Promise<string | undefined> {
   try {
     const redactor = new Redactor({ cwd: site.cwd, secrets: await factoryTokens({ stateDir: site.stateDir }) });
     return (await publishFresh(dirname(classic), startedAt, resultName(classic), (attempt) => make(redactor, attempt))).id;
-  } catch { // the shadow record only: the gap is logged, the classic outcome is untouched
+  } catch { // redaction or publication failed, so log a gap
     log(resultGapLine(site, step));
     return undefined;
   }
 }
 
-// Records one attempt's result: the redaction of its site, then the result make maps with it, then
-// its file beside classic. Never throws: a failure anywhere is logged as resultGapLine only.
+// Recording failures resolve after one log line. Supply a logger that does not throw.
 export async function recordResult(site: ResultSite, step: ResultStep, classic: string, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<void> {
   await recordAttempt(site, step, classic, startedAt, make, log);
 }
 
-// The steps of a review round's reviewers.
 export type ReviewerStep = 'claude_review' | 'codex_gate';
 
-// A reviewer's attempt as a round names it: its id and its result's path relative to the job's
-// directory (iterations/NNN/review.result-<id>.json, or gate.result-<id>.json).
 export interface ResultAttemptRef {
   id: string;
-  path: string;
+  path: string; // Relative to the job directory.
 }
 
 const REVIEWER_CLASSIC: Readonly<Record<ReviewerStep, string>> = { claude_review: 'review.json', codex_gate: 'gate.json' };
 
-// The job-relative path of a reviewer's attempt id of the iteration.
 export const reviewerResultPath = (step: ReviewerStep, iteration: number, id: string): string =>
   iterationPath(iteration, basename(resultPath(REVIEWER_CLASSIC[step], id)));
 
-// Records a reviewer's, the simplification pass's, the last review's or an own step's attempt of the
-// iteration as recordResult does, at the job's site, beside the step's classic file (an own step has
-// none: by the name skill.json). Returns the id that won and its canonical path; undefined after a
-// failure, logged as resultGapLine. Never throws.
+// Returns a job-relative reference, or undefined on failure. The logger must not throw.
 export async function recordPublishedResult(jobs: JobStore, job: Job, step: ReviewerStep | 'simplify' | 'last_review' | 'skill', iteration: number, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
   const site: ResultSite = { workspace: job.workspace, ticket: job.ticket, stateDir: dirname(jobs.root), cwd: job.worktree ?? '' };
   const classic = join(jobs.iterationDir(job.workspace, job.ticket, iteration), step === 'simplify' || step === 'skill' ? `${step}.json` : step === 'last_review' ? 'last-review.json' : REVIEWER_CLASSIC[step]);
@@ -178,8 +138,7 @@ export async function recordPublishedResult(jobs: JobStore, job: Job, step: Revi
   return id === undefined || path === undefined ? undefined : { id, path };
 }
 
-// The directory of the job's iteration once every directory from the job's through it is one of its
-// own (not a symbolic link, a directory); throws otherwise.
+// Reject symbolic links from the job directory through the iteration directory.
 export async function ownIterationDir(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, iteration: number): Promise<string> {
   const dir = jobs.iterationDir(job.workspace, job.ticket, iteration);
   for (const each of [jobs.dir(job.workspace, job.ticket), dirname(dir), dir]) {
@@ -188,12 +147,8 @@ export async function ownIterationDir(jobs: JobStore, job: Pick<Job, 'workspace'
   return dir;
 }
 
-// A reviewer's attempt of the iteration read back by its reference: undefined unless the id has the
-// attempt form, the path is the canonical one for the step, the iteration and the id, every
-// directory from the job's through the iteration's is one of its own, the file is a regular one
-// (readResultBytes: of a single link too with evidence) and its result parses (parseResult) and
-// names the same step, iteration and attempt. With evidence: the result with the bytes read and
-// their SHA-256. Never throws.
+// Never throws. An invalid reference or unreadable result returns undefined.
+// Evidence rejects multiple hard links because another path could change the file.
 export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, step: ReviewerStep, iteration: number, ref: ResultAttemptRef): Promise<ReviewResult | undefined>;
 export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, step: ReviewerStep, iteration: number, ref: ResultAttemptRef, options: { evidence: true }): Promise<Evidenced<ReviewResult> | undefined>;
 export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, step: ReviewerStep, iteration: number, ref: ResultAttemptRef, options?: { evidence: true }): Promise<ReviewResult | Evidenced<ReviewResult> | undefined> {
@@ -204,52 +159,39 @@ export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspa
     const read = await readResultBytes(join(await ownIterationDir(jobs, job, iteration), basename(ref.path)), options?.evidence === true);
     const result = read === undefined ? undefined : parseResult(JSON.parse(read.bytes.toString('utf8')));
     return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.id ? evidenced(result, read!, options) : undefined;
-  } catch { // a linked, missing or malformed attempt: none, the caller logs the gap
+  } catch { // unreadable, linked or malformed result, so the reference has no result
     return undefined;
   }
 }
 
-// A verified result with the exact bytes it was parsed from and their lowercase SHA-256: what a
-// decision request binds as evidence.
+// Evidence binds the lowercase SHA-256 of the exact file bytes used to parse the result.
 export type Evidenced<T> = { result: T; bytes: Buffer; sha256: string };
 
-// The result alone, or with its bytes and digest when the caller asked for evidence.
 function evidenced<T>(result: T, read: { bytes: Buffer; sha256: string }, options: { evidence: true } | undefined): T | Evidenced<T> {
   return options?.evidence === true ? { result, bytes: read.bytes, sha256: read.sha256 } : result;
 }
 
-// The virtual classic files the delivery attempts' results go beside, in the job's directory: the
-// MR text's and the commit's beside mr.json, the hand-over's and the push's beside job.json. Neither
-// stem is a command step's, so no scan of the job's results (readStemmed) reads them.
 const DELIVERY_STEMS: Readonly<Record<DeliveryStep, 'mr' | 'job'>> = { mr_text: 'mr', commit: 'mr', handover: 'job', push: 'job' };
 
-// A delivery attempt as its caller names it: its id and its result's path relative to the job's
-// directory (<stem>.result-<attempt>.json).
 export interface DeliveryResultRef {
   attempt: string;
-  path: string;
+  path: string; // Relative to the job directory.
 }
 
-// The reference of a delivery step's attempt.
 export const deliveryResultRef = (step: DeliveryStep, attempt: string): DeliveryResultRef => ({ attempt, path: `${DELIVERY_STEMS[step]}.result-${attempt}.json` });
 
-// Writes a delivery attempt's result into the job's directory jobDir (a directory of its own), under
-// its own attempt id beside its step's virtual classic file (writeResultAt). Returns its reference;
-// undefined after a failure (the caller logs the gap). Never throws.
+// Never throws. On publication failure, return undefined so the caller can log the gap.
 export async function recordDeliveryResult(jobDir: string, result: DeliveryResult): Promise<DeliveryResultRef | undefined> {
   try {
     await writeResultAt(join(jobDir, `${DELIVERY_STEMS[result.step]}.json`), result);
     return deliveryResultRef(result.step, result.attempt);
-  } catch { // the shadow record only: the caller logs the gap, the classic outcome is untouched
+  } catch { // publication failed, so there is no reference to return
     return undefined;
   }
 }
 
-// A delivery attempt read back by its reference: undefined unless the attempt has the id form, the
-// path is the canonical one for the step and the attempt, the job's directory is one of its own, the
-// file is a regular one (readResultBytes: of a single link too with evidence) and its result parses as a delivery
-// result of the step (parseResult) naming the same step, iteration and attempt. With evidence: the
-// result with its bytes and their SHA-256. Never throws.
+// Never throws. An invalid reference or unreadable result returns undefined.
+// When reading evidence, the file must have exactly one hard link.
 export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef, step: DeliveryStep, iteration: number): Promise<DeliveryResult | undefined>;
 export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef, step: DeliveryStep, iteration: number, options: { evidence: true }): Promise<Evidenced<DeliveryResult> | undefined>;
 export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef, step: DeliveryStep, iteration: number, options?: { evidence: true }): Promise<DeliveryResult | Evidenced<DeliveryResult> | undefined> {
@@ -262,35 +204,29 @@ export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef,
     const read = await readResultBytes(join(jobDir, ref.path), options?.evidence === true);
     const result = read === undefined ? undefined : parseResult(JSON.parse(read.bytes.toString('utf8')), [step]);
     return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.attempt ? evidenced(result as DeliveryResult, read!, options) : undefined;
-  } catch { // a linked, missing or malformed attempt: none
+  } catch { // unreadable, linked or malformed result, so the reference has no result
     return undefined;
   }
 }
 
-// The settings a Task check ran with, as its caller knows them: the review's model and effort.
 export interface CheckRunSettings {
   model?: string | undefined;
   effort?: string | undefined;
 }
 
-// What a Task check's attempt adds to its record: the Claude session's usage (absent when its
-// session was never launched: the record's cost_usd stands), the reason the attempt itself failed
-// (taskCheckResult), and where a gap is logged.
 export interface CheckAttemptShadow {
-  usage?: ClaudeAttemptUsage | null | undefined;
+  // Null means Claude provided no usable measurements.
+  usage?: ClaudeAttemptUsage | null | undefined; // Undefined falls back to record.cost_usd.
   reason?: ReviewFailureReason | undefined;
   log?: (line: string) => void;
 }
 
-// Records the result of a Task check (classic: its record's path, or where it would be) by its
-// effective verdict (verdict: recordVerdict of the record); the primary check's measurements with its
-// executor (metrics.executor): a Claude primary's tokens and USD from its session's usage, a Codex
-// primary's tokens (codex_tokens), model and effort from its record, no USD; the supplemental Codex
-// part's measurements, tokens only, under metrics.codex.
+// Create the checks directory first. Use the record path even if the record was never written.
+// Pass the effective verdict from recordVerdict.
 export function recordCheckResult(stateDir: string, classic: string, record: CheckRecord, verdict: CheckVerdict | 'failed', settings: CheckRunSettings = {}, shadow: CheckAttemptShadow = {}): Promise<void> {
   const site = { workspace: record.workspace, ticket: record.ticket, stateDir, cwd: '' };
   const { usage } = shadow;
-  // A record without an executor (an older one) is Claude's.
+  // Task check records may omit the executor. Treat those as Claude.
   const executor: CheckExecutor = record.executor === 'codex' ? 'codex' : 'claude';
   const measured = executor === 'codex' ? { costUsd: null, tokens: record.codex_tokens ?? null, model: record.model, effort: record.effort ?? null }
     : { ...(usage === undefined ? { costUsd: record.cost_usd } : { costUsd: usage?.costUsd ?? null, tokens: usage?.tokens ?? null }), model: settings.model, reported: record.model, effort: settings.effort };
@@ -304,9 +240,7 @@ export function recordCheckResult(stateDir: string, classic: string, record: Che
   }, shadow.log);
 }
 
-// The step and iteration a result's stem names in its directory: in an iteration's (iteration), a
-// review step's classic stem; in a ticket's checks directory (null), a Task check's; in the job's
-// directory ('job'), a command step's <stem>-<N> with N up to the job's iteration (last).
+// Place is the iteration number, null for a Task check directory, or job for command results.
 function stemOf(stem: string, place: number | null | 'job', last: number): { step: ResultStep; iteration: number | null } | undefined {
   if (place === 'job') {
     const match = JOB_STEM.exec(stem);
@@ -317,39 +251,30 @@ function stemOf(stem: string, place: number | null | 'job', last: number): { ste
   return step === undefined ? undefined : { step, iteration: place };
 }
 
-// A result read back with the classic stem its file name carries (review, gate, a Task check's
-// 16 hex, tests-<N>, ...): what matches it to its classic record.
 export interface StemmedResult {
-  stem: string;
+  stem: string; // Base file name without .json.
   result: ReviewResult;
 }
 
-// What readStemmed read: the results; failed: the stem and attempt id of each file named as a result
-// that could not be read (linked, not a regular file, a failed read), parsed, or agree with its name;
-// unreadable: those files, plus one when the directory is there but cannot be listed or is not one of
-// its own; unlisted: that directory is so, and its results are not known.
 export interface StemmedResults {
   results: StemmedResult[];
+  // Recognized result files that were unreadable, invalid, or inconsistent with their names.
   failed: Array<{ stem: string; attempt: string }>;
-  unreadable: number;
-  unlisted: boolean;
+  unreadable: number; // Failed files plus one for an unlisted directory.
+  unlisted: boolean; // Directory contents unknown.
 }
 
-// The results in dir whose stem names a step (stemOf), each one the name, the step and the
-// iteration it claims agree with; any other file, or one that cannot be read, is left out. last: the
-// job's iteration; only: the one attempt to read, when given.
 async function readResults(dir: string, place: number | null | 'job', last: number, only?: string): Promise<ReviewResult[]> {
   return (await readStemmed(dir, place, last, only)).results.map((entry) => entry.result);
 }
 
-// readResults with each result's stem, and the files it left out (a file gone since the listing is
-// not one).
+// Scans report directory and file errors as gaps without throwing, so other results stay visible.
 async function readStemmed(dir: string, place: number | null | 'job', last: number, only?: string): Promise<StemmedResults> {
   let names: string[];
   try {
     await ownDirectory(dir);
     names = await readdir(dir);
-  } catch (error) { // no directory (yet): no results there; one not of its own or not listed: one left out
+  } catch (error) { // A missing directory is empty. Other failures count as a gap.
     const unlisted = (error as NodeJS.ErrnoException).code !== 'ENOENT';
     return { results: [], failed: [], unreadable: unlisted ? 1 : 0, unlisted };
   }
@@ -363,11 +288,11 @@ async function readStemmed(dir: string, place: number | null | 'job', last: numb
     let result: ReviewResult | undefined;
     try {
       const text = await readOwnFile(join(dir, name));
-      if (text === undefined) { // gone since the listing
+      if (text === undefined) { // A file removed during the scan does not count as a gap.
         continue;
       }
       result = parseResult(JSON.parse(text));
-    } catch { // an unreadable, linked or malformed file: a gap, the other results still show
+    } catch { // an unreadable, linked or malformed file counts as a gap
       result = undefined;
     }
     if (result !== undefined && result.step === named.step && result.attempt === match[2] && result.iteration === named.iteration) {
@@ -380,9 +305,7 @@ async function readStemmed(dir: string, place: number | null | 'job', last: numb
   return read;
 }
 
-// The results of a job, for its page: every iteration's, the command steps' of the job's directory
-// (of an iteration up to the job's), then the ticket's Task checks (of any version of its Task
-// file), in the order the attempts started. Never throws.
+// Includes checks of every version of the ticket's Task file, sorted with job attempts by start.
 export async function jobReviewResults(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>): Promise<ReviewResult[]> {
   const results: ReviewResult[] = [];
   for (let number = 1; number <= job.iteration; number += 1) {
@@ -393,24 +316,17 @@ export async function jobReviewResults(jobs: JobStore, job: Pick<Job, 'workspace
   return results.sort((a, b) => (a.attempt < b.attempt ? -1 : a.attempt > b.attempt ? 1 : 0));
 }
 
-// The results of one iteration of a job directory, current or archived (name: its directory's name,
-// as JobStore.listAll gives it), each with its stem (review, gate, last-review, design-review, simplify, skill),
-// as jobReviewResults reads them, and the files left out. Never throws.
+// Name is the job directory name, including for archived jobs.
 export function iterationResults(jobs: JobStore, workspace: string, name: string, iteration: number): Promise<StemmedResults> {
   return readStemmed(jobs.iterationDir(workspace, name, iteration), iteration, iteration);
 }
 
-// The results of a ticket's Task checks, of every version of its Task file, each with its stem (the
-// first 16 hex of the checked text's sha256: its classic record's name), as jobReviewResults reads
-// them, and the files left out. Never throws.
+// Includes checks of every version of the Task file.
 export function ticketCheckResults(jobs: JobStore, workspace: string, ticket: string): Promise<StemmedResults> {
   return readStemmed(join(dirname(jobs.root), 'checks', workspace, ticket), null, 0);
 }
 
-// The result of the job's command step at attempt that lists the evidence file at path, read back
-// as jobReviewResults reads it: a sidecar named for one of the job's iterations up to its own. Each
-// step claims its ids apart, so two steps may share one: the result is the one whose evidence holds
-// path. Undefined when there is none, or it cannot be read. The evidence GET serves only that file.
+// Command steps claim IDs separately and may share one. Require the exact evidence path.
 export async function jobCommandResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, attempt: string, path: string): Promise<ReviewResult | undefined> {
   if (!ATTEMPT_ID.test(attempt)) {
     return undefined;
@@ -419,12 +335,8 @@ export async function jobCommandResult(jobs: JobStore, job: Pick<Job, 'workspace
   return results.find((result) => result.evidence.some((entry) => entry.path === path));
 }
 
-// The one result of the job's command step at iteration (a safe integer from 1 up to the job's
-// iteration) and attempt (an attempt id): the file <stem>-<iteration>.result-<attempt>.json of the
-// job's directory, a directory of its own, the file a regular one (readResultBytes: of a single link
-// too with evidence), read back by parseResult, its step, iteration and attempt those asked for. With
-// evidence: the result with its bytes and their SHA-256. Undefined otherwise, or when it cannot be
-// read. Never throws.
+// Never throws. An invalid or unreadable result returns undefined.
+// When reading evidence, the file must have exactly one hard link.
 export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, step: CommandStep, iteration: number, attempt: string): Promise<ReviewResult | undefined>;
 export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, step: CommandStep, iteration: number, attempt: string, options: { evidence: true }): Promise<Evidenced<ReviewResult> | undefined>;
 export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, step: CommandStep, iteration: number, attempt: string, options?: { evidence: true }): Promise<ReviewResult | Evidenced<ReviewResult> | undefined> {
@@ -437,17 +349,14 @@ export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspa
     const read = await readResultBytes(resultPath(classic, attempt), options?.evidence === true);
     const result = read === undefined ? undefined : parseResult(JSON.parse(read.bytes.toString('utf8')));
     return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === attempt ? evidenced(result, read!, options) : undefined;
-  } catch { // no directory of its own, a linked or unreadable file, malformed JSON: no such result
+  } catch { // unreadable, linked or malformed result, so the attempt has no result
     return undefined;
   }
 }
 
-// A bound result's reference: its canonical path relative to the job's folder, its attempt, step
-// and iteration, and the lowercase SHA-256 of the bytes it was bound with.
 export type BoundRef = DeliveryResultRef & { step: ResultStep | DeliveryStep; iteration: number; sha256: string };
 
-// The canonical path, relative to the job's folder, of a step's unified result at an iteration and
-// attempt; undefined for a step whose results are not the job's (a Task check).
+// Paths are job-relative. Task checks belong to the ticket and have no such path.
 export function canonicalResultPath(step: BoundRef['step'], iteration: number, attempt: string): string | undefined {
   switch (step) {
     case 'claude_review':
@@ -478,12 +387,9 @@ export function canonicalResultPath(step: BoundRef['step'], iteration: number, a
   }
 }
 
-// The unified result a bound reference names, read back: only at its canonical path, through
-// directories of their own from the job's folder (no symbolic link), from a regular file opened
-// without following a link (readResultBytes: of a single link too with evidence), whose bytes' lowercase SHA-256 is the
-// reference's, and which parses as a result of the reference's step, iteration and attempt (a
-// delivery step's through readDeliveryResult too). With evidence: the result with its bytes and
-// their SHA-256. Undefined otherwise; never throws.
+// Use the canonical path through directories without symlinks. Verify the digest and identity
+// against the bytes parsed. Evidence also requires exactly one hard link.
+// Never throws. An invalid or unreadable binding returns undefined.
 export async function readBoundResult(jobDir: string, ref: BoundRef): Promise<ReviewResult | DeliveryResult | undefined>;
 export async function readBoundResult(jobDir: string, ref: BoundRef, options: { evidence: true }): Promise<Evidenced<ReviewResult | DeliveryResult> | undefined>;
 export async function readBoundResult(jobDir: string, ref: BoundRef, options?: { evidence: true }): Promise<ReviewResult | DeliveryResult | Evidenced<ReviewResult | DeliveryResult> | undefined> {
@@ -505,13 +411,11 @@ export async function readBoundResult(jobDir: string, ref: BoundRef, options?: {
       return undefined;
     }
     return evidenced(result, read, options);
-  } catch { // a missing, linked or malformed sidecar binds nothing: the caller treats it as invalid
+  } catch { // unreadable, linked or malformed result, so the binding is invalid
     return undefined;
   }
 }
 
-// Whether every directory from the job's folder down to the file at the relative path is one of
-// its own (no symbolic link, a directory); throws when one cannot be read.
 async function throughOwnDirectories(jobDir: string, path: string): Promise<boolean> {
   let dir = jobDir;
   for (const part of [undefined, ...path.split('/').slice(0, -1)]) {
@@ -524,12 +428,9 @@ async function throughOwnDirectories(jobDir: string, path: string): Promise<bool
   return true;
 }
 
-// A last review's published attempt of the iteration, read back as proof (the triage's): only at
-// its canonical path iterations/NNN/last-review.result-<attempt>.json (iterationPath), through
-// directories of the job's own (as readBoundResult), from a regular file of a single link opened
-// without following one (readOwnEvidence), its bytes' SHA-256 the one given (when given) and the
-// result parsed from those same bytes a passing last_review of the iteration and attempt. With the
-// bytes and their SHA-256; undefined otherwise. Never throws.
+// Triage requires a passing result from a regular file with a single link.
+// If given, the digest must match the bytes parsed as evidence.
+// Never throws. Missing or invalid proof returns undefined.
 export async function readLastReviewResult(jobDir: string, iteration: number, attempt: string, sha256?: string): Promise<Evidenced<ReviewResult> | undefined> {
   try {
     const path = typeof attempt === 'string' && ATTEMPT_ID.test(attempt) && Number.isSafeInteger(iteration) && iteration >= 1 ? iterationPath(iteration, `last-review.result-${attempt}.json`) : undefined;
@@ -542,7 +443,7 @@ export async function readLastReviewResult(jobDir: string, iteration: number, at
     }
     const result = parseResult(JSON.parse(read.bytes.toString('utf8')));
     return result !== undefined && result.step === 'last_review' && result.status === 'pass' && result.iteration === iteration && result.attempt === attempt ? { result, bytes: read.bytes, sha256: read.sha256 } : undefined;
-  } catch { // a missing, linked, hard-linked or malformed sidecar proves nothing: the triage holds
+  } catch { // unreadable, linked or malformed result, so triage has no proof
     return undefined;
   }
 }

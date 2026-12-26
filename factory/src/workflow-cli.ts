@@ -1,13 +1,6 @@
-// sf workflow validate <workspace>: the registered workspace's effective workflow (src/workflow.ts)
-// checked, its plan revision's cap against its workspaces.json entry too, every layer's skills
-// against the installed ones, then as a claim of an empty Task checks it (claimRefusal: the reviewers,
-// the order of the steps, the quality floor and the hooks' scripts), and
-// printed as YAML on stdout, as merged, exit 0, each warning of the workspace (src/workflow-warnings.ts)
-// on its own stderr line after "warning: "; each diagnostic on its own stderr line, exit 1, without the
-// warnings. The SF_* settings decide with the file, so src/cli-main.ts reads the environment file first.
-// A wrong argument or a name that cannot be a workspace's is a usage error (exit 2, with the help).
-// The registry's own failures name workspaces.json only: unreadable or invalid, or the workspace
-// is not in it. sf workflow skill-sources ... is src/skill-source-cli.ts's, given the same io.
+// Validates the merged workflow against the settings checks for claiming an empty Task.
+// Claim validation uses the process's SF_* settings. The CLI loads the environment file first.
+// Successful validation prints the merged YAML on stdout. Warnings and diagnostics go to stderr.
 import { UsageError } from './commands.js';
 import { loadConfig } from './config.js';
 import { FactoryError } from './errors.js';
@@ -26,7 +19,7 @@ const STDIO: WorkflowIo = {
   stderr: (line) => process.stderr.write(`${line}\n`),
 };
 
-// The command's exit code: 0 valid, 1 invalid or unreadable. Throws UsageError on wrong arguments.
+// Validation returns 0 or 1. The CLI maps UsageError to exit 2 with help.
 export async function workflowCommand(args: readonly string[], io: WorkflowIo = STDIO): Promise<number> {
   const [sub, workspace, ...extra] = args;
   if (sub === 'skill-sources') {
@@ -42,7 +35,7 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
   let registry: Registry;
   try {
     registry = await loadRegistry(configRoot);
-  } catch { // any failure of the registry is the one line below, without its details
+  } catch { // Hide registry failure details behind the fixed diagnostic below.
     io.stderr('workspaces.json: (root): Workspace registry is unreadable or invalid.');
     return 1;
   }
@@ -52,7 +45,6 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
   }
   const entry = registry.workspaces[workspace]!;
   try {
-    // The plan revision's cap from the entry read above; each layer's skills are installed ones.
     const { workflow } = await loadWorkflow(workspace, configRoot, undefined, undefined, { rounds: entry.plan_revision?.rounds }, () => skillMembers());
     const checked = await claimRefusal(workspace, entry, configRoot);
     if ('refused' in checked) {
@@ -75,11 +67,8 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
   }
 }
 
-// What a claim of an empty Task checks: the snapshot prepared (a WorkflowError carries its diagnostics)
-// and each hook's script. The message of a hook that is refused; else a job can start, and the workspace
-// that was checked. The settings are this process's (loadConfig).
 async function claimRefusal(name: string, entry: WorkspaceEntry, configRoot: string): Promise<{ refused: string } | { workspace: Workspace }> {
-  // The checkouts are not looked at: a claim's own check of them is no matter of the file.
+  // Validate settings without resolving or inspecting the workspace checkouts.
   const workspace: Workspace = {
     name, readCheckout: entry.read_checkout, workCheckout: entry.read_checkout, ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
     ...(entry.e2e_command !== undefined ? { e2eCommand: entry.e2e_command } : {}), ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),

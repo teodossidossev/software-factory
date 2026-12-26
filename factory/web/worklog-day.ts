@@ -1,43 +1,21 @@
-// worklog-day.js, the dashboard script after worklog.js (DASHBOARD_SCRIPTS in src/dashboard.ts),
-// built from web/worklog-day.ts into dist/web/: the Worklog page's selected day (worklog.js holds
-// the list, the page around it and a row's rules). The day as GET api/worklog/<date> gives it: its
-// heading, its rows as a table the user edits in place (Delete, Undo, + Add row), each row's action
-// at approval as the server computed it, and the items left out (Add makes a row of one). Edits go,
-// once a field is left and the debounce has passed, as the day's full row list (POST
-// api/worklog/<date>/rows), only when every row is valid; the page then shows the server's answer.
-// While a save waits or is under way, Approve, Dismiss and Generate now are off and the day is not
-// read again; a refused save keeps the edits and shows why, and after a lost answer the day is read
-// before the rows go again (a stored new row is not added twice). Approve and log (on the remote
-// port) and Dismiss day confirm inline (worklog.js), never in a browser dialog. A classic script,
-// loaded in order with defer, sharing the page's globals: no import or export on purpose.
+// worklog-day.js, the Worklog day editor keeps unsaved rows by date when you switch days.
+// Each save sends the full row list together, once every row is valid.
 'use strict';
 
-// The wait after a field is left before the rows are sent (another change restarts it).
 const WD_SAVE_MS = 600;
-// The last lines of a failed run's log the page shows.
 const WD_LOG_LINES = 20;
 
-// A row as the page edits it: key, the page's own name for it; id, the server's (none until a save
-// answered for a new row); the fields as typed (WlTyped); deleted, only for a row in Jira (another
-// row is removed); leftOut, the item left out it was made of and its place then.
 interface WdRow extends WlTyped {
-  key: string;
-  id: string | undefined;
+  key: string; // Keep focus while the server assigns an ID.
+  id: string | undefined; // Undefined until a new row's ID is known.
   deleted: boolean;
   leftOut: WlMade | null;
 }
 type WdConfirm = { kind: 'approve' | 'dismiss'; text: string; reason: WorklogDismissReason };
-// A save whose answer was lost (it may be stored): rows and body sent, the day's ids before, its edits, why.
 type WdUnsure = { sent: WdRow[]; body: Array<Record<string, unknown>>; ids: string[]; edits: number; why: string };
 
-// The day the editor holds and the server's last answer for it, a read's error and the read under
-// way; the rows as edited; edits, the count of the user's changes, and saved, the count the server
-// has; changed, a field was left with a change not sent yet; typed, a field typed in and not left
-// yet (a redraw may have replaced it: wdFlush sends it all the same); the debounce's timer; the
-// save under way (the edits it carries) and the day picked meanwhile (undefined: none), shown once
-// it answered; the last refused save's message; the save whose answer was lost, until the day is
-// read; the open confirmation; the action under way and its refusal; the field to focus after the
-// next draw; the unsent rows of the days switched away from.
+// In next, undefined means no switch is queued and null means clear the day.
+// Track typed edits across redraws because replacing a field can lose its change event.
 const wd = {
   date: null as string | null, day: null as WorklogDay | null, error: null as string | null, load: 0, rows: [] as WdRow[], edits: 0, saved: 0, changed: false, typed: false,
   timer: null as ReturnType<typeof setTimeout> | null, sending: null as number | null, next: undefined as string | null | undefined, saveError: null as string | null, nextKey: 0,
@@ -45,10 +23,7 @@ const wd = {
   drafts: new Map<string, { rows: WdRow[]; error: string | null; unsure: WdUnsure | null }>(),
 };
 
-// ---------- The rows ----------
-
-// The day's rows as the page edits them; a row keeps the key it had (by its id, or by its place in
-// the list sent), so the field being typed in keeps the focus over the redraw.
+// Match a new row by its position in the submitted list so its field keeps focus.
 function wdRowsOf(day: WorklogDay, sent: readonly WdRow[] = []): WdRow[] {
   return day.rows.map((row, index) => ({
     key: wd.rows.find((each) => each.id === row.id)?.key ?? sent[index]?.key ?? `r:${row.id}`,
@@ -59,10 +34,8 @@ const wdServerRow = (row: WdRow): WorklogRow | undefined => (row.id === undefine
 const wdValid = (): boolean => wd.rows.every((row) => Object.keys(wlProblems(row)).length === 0);
 const wdWas = (row: WdRow): Partial<Record<WlField | 'kind', string>> => (wd.day === null ? {} : wlWas(wd.day, row.id, row));
 
-// Each row's left out item's place in the list now (wlLeftOutPlaces); -1 for a row not made of one.
 const wdPlaces = (list: readonly WorklogLeftOut[]): number[] => wlLeftOutPlaces(list, wd.rows.map((row) => (row.id === undefined ? row.leftOut : null)));
 
-// The full row list as POST api/worklog/<date>/rows takes it.
 function wdBody(): { rows: Array<Record<string, unknown>> } {
   const places = wdPlaces(wd.day?.left_out ?? []);
   return {
@@ -73,28 +46,22 @@ function wdBody(): { rows: Array<Record<string, unknown>> } {
   };
 }
 
-// ---------- The day shown, its reads and its saves ----------
-
-// Edits the server does not have yet: typed, waiting for the debounce, or being sent.
 const wdPending = (): boolean => wd.edits !== wd.saved || wd.changed || wd.timer !== null || wd.sending !== null;
 const wdRunning = (): boolean => wd.date !== null && wl.list?.running?.date === wd.date;
-// The day accepts edits and Approve: pending, no run on it, no action under way.
 const wdEditable = (): boolean => (wd.day?.state === 'pending' || wd.day?.state === 'partly_logged') && !wdRunning() && wd.acting === null;
 
-// The day to show (worklog.js): another one sends the pending save first, keeps unsent rows for
-// later, and reads the new day.
 function wdShow(date: string | null): void {
   wd.next = undefined;
   if (date === wd.date) {
     return;
   }
   wdFlush();
-  // A save under way finishes first (with the edits made meanwhile): its answer switches (wdSave).
+  // Let the save finish before switching days because its reply updates the current editor.
   if (wd.sending !== null) {
     wd.next = date;
     return;
   }
-  // Rows the flush could not send (a row invalid, or typed and not left yet) wait for the day's return.
+  // Keep rows the flush could not save, such as a list with an invalid row.
   if (wd.date !== null && wdPending()) {
     wd.drafts.set(wd.date, { rows: wd.rows, error: wd.saveError, unsure: wd.unsure });
   }
@@ -102,7 +69,6 @@ function wdShow(date: string | null): void {
   if (date !== null) {
     wd.drafts.delete(date);
   }
-  // A day's rows kept for its return are sent again once the day is read (wdRead).
   Object.assign(wd, {
     date, day: null, error: null, rows: draft?.rows ?? [], edits: draft === undefined ? 0 : 1, saved: 0, changed: draft !== undefined, typed: false, timer: null, sending: null,
     saveError: draft?.error ?? null, unsure: draft?.unsure ?? null, confirm: null, actionError: null, focus: null,
@@ -110,7 +76,7 @@ function wdShow(date: string | null): void {
   void wdRead();
 }
 
-// GET api/worklog/<date>; its rows replace the page's unless an edit is pending by its answer.
+// Keep unsaved rows even when a fresh read updates the displayed day.
 async function wdRead(): Promise<void> {
   const date = wd.date;
   if (date === null) {
@@ -137,23 +103,18 @@ async function wdRead(): Promise<void> {
     wd.error = `The day could not be read (${errorMessage(error)}).`;
   }
   renderWorklog();
-  // Rows kept for the day's return go now that it is read (only when valid: wdSave).
   if (wd.day !== null && wd.changed && wd.sending === null && wd.timer === null) {
     void wdSave();
   }
 }
 
-// A new list (worklog.js refreshWorklog, on every workspaces event): on the page, the day is read
-// again unless an edit is pending, so a change from elsewhere and the end of a run (running back
-// to null) show; with no edit pending the server's version wins. since: the day's read count when
-// the list's read began; a day read started after it (a day just picked) is as fresh.
+// Skip the refresh if a newer day read already started or local edits are pending.
 function wdListChanged(since: number): void {
   if (ui.screen === 'worklog' && wd.date !== null && !wdPending() && wd.load === since) {
     void wdRead();
   }
 }
 
-// A field was left with a change: the rows go after the debounce.
 function wdChanged(): void {
   Object.assign(wd, { changed: true, typed: false });
   clearTimeout(wd.timer ?? undefined);
@@ -164,8 +125,7 @@ function wdChanged(): void {
   wdRenderActs();
 }
 
-// The pending save now (switching day, leaving the page), also of a field typed in and not left;
-// a save under way sends it once it answered (wdSave).
+// Flush even if a redraw swallowed the field's change event.
 function wdFlush(): void {
   if (wd.timer !== null || wd.typed) {
     clearTimeout(wd.timer ?? undefined);
@@ -174,8 +134,7 @@ function wdFlush(): void {
   }
 }
 
-// The day's rows as the server stored them (the list sent, in order: a removed row is not sent):
-// each new row sent takes its id and keeps the values typed since.
+// The server keeps submitted row order. Adopt new IDs without overwriting newer edits.
 function wdTakeIds(sent: readonly WdRow[], day: WorklogDay): void {
   sent.forEach((row, index) => {
     const answer = day.rows[index];
@@ -185,8 +144,7 @@ function wdTakeIds(sent: readonly WdRow[], day: WorklogDay): void {
   });
 }
 
-// A day read after a save whose answer was lost settles it: when the day holds the rows sent, the
-// new ones take their ids (sent again, they would be added twice); when not, they stay new.
+// If the save landed, adopt the assigned IDs before retrying so new rows are not duplicated.
 function wdSettle(day: WorklogDay): boolean {
   const unsure = wd.unsure;
   wd.unsure = null;
@@ -197,9 +155,8 @@ function wdSettle(day: WorklogDay): boolean {
   return stored;
 }
 
-// Reads the day after a save whose answer was lost. Stored with no edit since, the day is saved;
-// else the edits stay and go with the next save. Unread, the save stays unsure: nothing is sent
-// until the next change reads the day again (false).
+// Reconcile before resending. If the read fails, return false and leave the save uncertain.
+// A matching read marks the edits saved only if the user made no further changes.
 async function wdReconcile(date: string): Promise<boolean> {
   const unsure = wd.unsure!;
   try {
@@ -215,10 +172,6 @@ async function wdReconcile(date: string): Promise<boolean> {
   }
 }
 
-// Sends the full row list once every row is valid; one save at a time (the answer sends again
-// when the user changed more meanwhile). The answer is the day: its rows replace the page's, or,
-// when the user typed on meanwhile, the page's rows keep their values and take the ids. After a
-// save whose answer was lost, the day is read first (wdReconcile).
 async function wdSave(): Promise<void> {
   const date = wd.date;
   if (date === null || wd.day === null || wd.sending !== null || !wd.changed || !wdValid()) {
@@ -228,7 +181,7 @@ async function wdSave(): Promise<void> {
   wd.sending = wd.edits;
   wdRenderActs();
   const checked = wd.unsure === null || (await wdReconcile(date));
-  // Unchecked, the next change checks again (no loop of reads); typed invalid meanwhile, its fix sends.
+  // If the day read fails while checking a save, wait for a new edit before trying again.
   if (!checked || !wdValid()) {
     Object.assign(wd, { sending: null, changed: checked });
     return wdSaveEnd();
@@ -247,9 +200,7 @@ async function wdSave(): Promise<void> {
       wdTakeIds(sent, day);
     }
   } catch (error) {
-    // Any refusal (invalid_row, day_not_open, worklog_off) or a network error: the edits stay
-    // (edits is not saved: still pending), with why; the next change sends them again. A network
-    // error may have lost only the answer: the day is read to know.
+    // A definite refusal keeps the edits. An uncertain result needs a read before retrying.
     if (error instanceof ActionError) {
       wd.saveError = `${error.code}: ${error.message}`;
     } else {
@@ -262,7 +213,7 @@ async function wdSave(): Promise<void> {
   wdSaveEnd();
 }
 
-// After a save: the edits made meanwhile go, or the day picked meanwhile shows.
+// Send ready edits before switching to the queued day.
 function wdSaveEnd(): void {
   if (wd.changed && wd.timer === null && wdValid()) {
     void wdSave();
@@ -274,11 +225,7 @@ function wdSaveEnd(): void {
   renderWorklog();
 }
 
-// ---------- The actions ----------
-
-// Approve (on the remote port with the date typed), Dismiss (with the reason) or Generate now;
-// the answer is the server's, and the list is read again. A closed day leaves the selection for
-// the next open day.
+// Remote approval requires the day's date as confirmation.
 async function wdAction(kind: 'approve' | 'dismiss' | 'run'): Promise<void> {
   const date = wd.date;
   if (wd.acting !== null || wdPending()) {
@@ -317,16 +264,12 @@ async function wdAction(kind: 'approve' | 'dismiss' | 'run'): Promise<void> {
   void refreshWorklog();
 }
 
-// Whether a confirmation is open (Escape closes it first: routing.js onKey), and its close.
 const worklogConfirmShown = (): boolean => ui.screen === 'worklog' && wd.confirm !== null;
 function closeWorklogConfirm(): void {
   wd.confirm = null;
   renderWorklog();
 }
 
-// ---------- Drawing ----------
-
-// A text field of a row: its value, its problem and its "was" under it.
 function wdInput(row: WdRow, field: WlField, label: string, editable: boolean): HTMLElement {
   const cell = el('td', `wl-${field}`);
   const input = field === 'comment' ? el('textarea', 'wl-input') : el('input', 'wl-input');
@@ -368,13 +311,12 @@ function wdInput(row: WdRow, field: WlField, label: string, editable: boolean): 
     wdRenderActs();
   });
   input.addEventListener('change', wdChanged);
-  // A field drawn anew while typed in (a redraw) sends no change event when left: its blur does.
+  // A redrawn field can lose its change event, so use blur to schedule the save too.
   input.addEventListener('blur', () => wd.typed && wdChanged());
   cell.append(input, under);
   return cell;
 }
 
-// One row of the table: the fields, the kind, the "in Jira" tag, On approval and Delete or Undo.
 function wdTableRow(row: WdRow, editable: boolean): HTMLElement {
   const tr = el('tr', row.deleted ? 'wl-deleted' : '');
   tr.dataset.wlRow = row.key;
@@ -398,7 +340,7 @@ function wdTableRow(row: WdRow, editable: boolean): HTMLElement {
   });
   const kindWas = wdWas(row).kind;
   kindCell.append(kind, ...(kindWas !== undefined ? [el('div', 'wl-under muted', kindWas)] : []));
-  // The server's action while the row is as the server has it; "…" until a save answers.
+  // Hide approval actions while edits are pending because they describe the server's saved rows.
   const synced = server !== undefined && !wdPending();
   const action = synced ? WL_ACTIONS.find(([key]) => key === server.action)?.[1] ?? 'no change' : '…';
   const actionCell = el('td', `wl-action${synced && server.action !== null ? ` wl-act-${server.action}` : ''}`, action);
@@ -413,7 +355,7 @@ function wdTableRow(row: WdRow, editable: boolean): HTMLElement {
   return tr;
 }
 
-// Delete: a row in Jira is marked to be deleted (Undo takes it back); any other row goes.
+// Keep Jira rows in the submitted list. The server requires a deletion marker.
 function wdDelete(row: WdRow): void {
   const jira = wdServerRow(row)?.jira;
   if (jira !== null && jira !== undefined) {
@@ -427,7 +369,6 @@ function wdDelete(row: WdRow): void {
   renderWorklog();
 }
 
-// + Add row and Add of a left out item: a new row, the focus on its ticket (or, from an item, its time).
 function wdAdd(made: WlMade | null): void {
   wd.nextKey += 1;
   const item = made?.item;
@@ -442,7 +383,6 @@ function wdAdd(made: WlMade | null): void {
   renderWorklog();
 }
 
-// The bar under the table: the plan line, Approve and log (off until the port is known), Dismiss day.
 function wdActs(): HTMLElement {
   const bar = el('div', 'wl-acts');
   bar.dataset.wl = 'acts';
@@ -485,7 +425,7 @@ function wdActs(): HTMLElement {
   return bar;
 }
 
-// The bar again, in place (a keystroke must not redraw the fields).
+// Redraw the buttons without replacing the field being typed in.
 function wdRenderActs(): void {
   const bar = wlControl('acts');
   if (bar === undefined) {
@@ -495,7 +435,6 @@ function wdRenderActs(): void {
   wlControl('generate')?.replaceWith(wlGenerateButton());
 }
 
-// The boxes under the table: Left out (Add for an item with a ticket) and Calendar.
 function wdBoxes(day: WorklogDay, editable: boolean): HTMLElement {
   const boxes = el('div', 'wl-boxes');
   const used = new Set(wdPlaces(day.left_out));
@@ -522,7 +461,6 @@ function wdBoxes(day: WorklogDay, editable: boolean): HTMLElement {
   return boxes;
 }
 
-// The selected day: its heading, the notices, the table, + Add row, the bar and the boxes.
 function wdPane(): HTMLElement {
   const pane = el('section', 'wl-day');
   pane.setAttribute('aria-label', 'Day');

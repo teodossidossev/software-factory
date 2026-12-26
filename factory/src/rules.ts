@@ -1,13 +1,9 @@
-// The verifiable part of the Git rules and of the MR text's reader rule, the Implementer's tools
-// and the deny lists the factory hands to its session per turn, and the sensitive paths. The
-// Handbook (## Git rules, ## MR template) is the prose source. The form of the title and of the
-// headings, the factory's or a workspace's own, is src/mr-form.ts's.
+// Rules for commit and MR text, Implementer tools, and sensitive paths.
+// See the Handbook's Git rules and MR template.
 
-// Conventional Commits types allowed in the commit header.
 export const COMMIT_TYPES = ['feat', 'fix', 'chore', 'refactor', 'docs', 'test', 'perf', 'build', 'ci', 'style', 'revert'];
 export const MAX_HEADER_CHARS = 72;
-// Headings the MR text must contain (all of the MR template's but Screenshots), where the workspace
-// has no template of its own.
+// Default headings for workspaces without a custom MR template.
 export const MR_REQUIRED_HEADINGS = [
   '## What',
   '## Why',
@@ -23,11 +19,9 @@ export const NITS_HEADING = '### Nits not applied';
 export const SIMPLIFY_HEADING = '### Simplifications not applied';
 export const FINDINGS_HEADING = '### Review findings not fixed';
 export const ACCEPTED_HEADING = '### Accepted over a stop';
-// The headings of the factory's notes for the user (src/mr-notes.ts), which never go into the MR text.
+// These headings mark factory notes that must stay out of MR text.
 export const FACTORY_NOTE_HEADINGS: readonly string[] = [NITS_HEADING, SIMPLIFY_HEADING, FINDINGS_HEADING, ACCEPTED_HEADING];
 
-// The lines of one level-2 section of the MR text, without its heading, up to the next level-1 or
-// level-2 heading outside a code fence; empty when the heading is absent.
 export function sectionLines(lines: string[], heading: string): string[] {
   const start = lines.findIndex((line) => line.trimEnd() === heading);
   if (start < 0) {
@@ -46,15 +40,10 @@ export function sectionLines(lines: string[], heading: string): string[] {
   return section;
 }
 
-// The ## Testing section lists only what was run in this job. The MR prompt states the
-// rule; testingProblem refuses the line that most often breaks it.
 export const MR_TESTING_RULE = '`## Testing` lists only what was run in this job, with its result; anything not run (manual steps, live checks, browsers) goes on a line starting with `Not checked:`, saying who can run it';
-// A line that starts, after any list marker, checkbox or emphasis, with "By hand" or "Manual".
-// Exported for the Merge request screen, which checks the text live with the same rule.
+// The dashboard uses this same pattern for live validation.
 export const MANUAL_CLAIM = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?[*_]*(?:by hand\b|manual)/iu;
 
-// Why the MR text's ## Testing section claims a manual step as run, or undefined: a line there
-// that starts with "By hand" or "Manual" must also contain "not".
 export function testingProblem(lines: string[]): string | undefined {
   const claim = manualClaim(lines);
   if (claim === undefined) {
@@ -63,48 +52,27 @@ export function testingProblem(lines: string[]): string | undefined {
   return `its ## Testing line "${claim.trim().slice(0, 100)}" reads as a check that was run; ${MR_TESTING_RULE}`;
 }
 
-// The first ## Testing line that claims a manual step as run (testingProblem), or undefined.
 export function manualClaim(lines: string[]): string | undefined {
   return sectionLines(lines, '## Testing').find((line) => MANUAL_CLAIM.test(line) && !/not/iu.test(line));
 }
 
-// The MR text is for the colleagues who review the merge request. The MR prompt states the rule;
-// processProblem refuses what can be told without reading the words: the factory's note headings
-// and the ids of decisions and findings; on a product workspace ("product": true in
-// workspaces.json) also ids of two capital letters, the words of how the change was made ("the
-// user decided", "the coordinator", "hand-over", "iteration", "the Task") and a heading about
-// review findings.
 export const MR_READER_RULE = 'The MR text speaks to the colleagues who review the merge request, and to no one else: it says what changed, why, how, how it was tested and what a reviewer should watch. It does not say how the change was made or who decided what: no ids of decisions or findings (such as D-1, T-13 or R7), no "the user accepted" or "the user asked", no "the Task", "the coordinator", "iteration" or "hand-over", and no count of files or lines against a budget or a norm. The factory keeps its own notes (nits, findings not fixed, an accepted stop, skipped simplifications) on the Merge request screen, never in the text';
-// An id of a decision or a finding: one capital letter, a hyphen and digits (D-1, T-13), or R and
-// digits (R7); ticket keys of two letters or more never match. Used only through matchAll.
+// Use matchAll so these global patterns do not carry a match position into the next line.
 export const PROCESS_ID = /(?<![\w-])(?:[A-Z]-\d+|R\d+)(?![\w-])/gu;
-// On a product workspace, also ids of two capital letters (RB-1, RC-2); a real two-letter ticket
-// key goes in backticks. Used only through matchAll.
+// In product workspaces, wrap other ticket keys like RB-1 in backticks to mark them as literals.
 const PRODUCT_ID = /(?<![\w-])(?:[A-Z]{1,2}-\d+|R\d+)(?![\w-])/gu;
-// On a product workspace, the words about how the change was made, as whole words; "the Task"
-// only with a capital T, so "the task runner" passes.
+// Match 'the Task' with a capital T so 'the task runner' is allowed.
 const PROCESS_WORDS: readonly RegExp[] = [/\b(?:the\s+user\s+(?:decided|chose|asked|wants)|the\s+coordinator|hand-overs?|iterations?)\b/iu, /\b[Tt]he\s+Task\b/u];
-// On a product workspace, a heading of any level about review findings: an ATX heading (up to
-// three spaces before its #s), or the text line of a setext heading (SETEXT_UNDERLINE under it).
 const FINDINGS_HEADING_LINE = /^ {0,3}#{1,6}\s.*finding/iu;
 const SETEXT_UNDERLINE = /^ {0,3}(?:=+|-+)[ \t]*$/u;
-// A line that cannot be a setext heading's text: blank, indented code, a list item, a quote or an
-// ATX heading.
 const NOT_SETEXT_TEXT = /^(?:\s*$| {4}|\s{0,3}(?:[-*+]|\d+[.)])(?:\s|$)|\s{0,3}[>#])/u;
-// What an inline code span becomes before the product words are looked for: a character that is
-// neither a word character nor white space, so the text on its two sides never forms a phrase.
+// Keep a boundary in place of inline code so prose on either side cannot form a phrase.
 const CODE_BOUNDARY = '\u0000';
 const NOTE_STOP = /^#{1,3} /u;
 
-// Why the description (the MR text's body, as the Merge request screen holds it, one entry per
-// line) is not for the reviewers, or undefined: the lines of every factory note to delete,
-// numbered from 1, else the first line that carries an id of a decision or a finding other than
-// ticket. Lines in code fences are skipped, and inline code spans are removed before the ids are
-// looked for. On a product workspace (product) a line is refused as well for ids of two capital
-// letters, for words about how the change was made (PROCESS_WORDS, case-insensitive but for "the
-// Task") and for a heading about review findings (ATX or setext); on one line an id first, then
-// the words, then the heading. For the words and the heading an inline code span is a boundary
-// (CODE_BOUNDARY), not removed, so the prose on its two sides never forms a phrase.
+// Report every factory note range before checking individual prose lines.
+// Product workspaces also check process phrases and headings about findings.
+// IDs, phrases and headings are checked in that order on each line.
 export function processProblem(ticket: string, body: string[], product = false): string | undefined {
   let fenced = false;
   const prose = body.map((line) => {
@@ -157,8 +125,6 @@ export function processProblem(ticket: string, body: string[], product = false):
   return undefined;
 }
 
-// Whether the prose line at index is text of a setext heading: it and the lines after it, up to
-// a SETEXT_UNDERLINE, are paragraph lines outside code fences.
 function inSetextHeading(body: string[], prose: boolean[], index: number): boolean {
   let next = index;
   while (next < body.length && prose[next] && !SETEXT_UNDERLINE.test(body[next]!) && !NOT_SETEXT_TEXT.test(body[next]!)) {
@@ -171,23 +137,17 @@ const ALL_GIT_COMMANDS = [
   'add', 'commit', 'push', 'reset', 'clean', 'stash', 'checkout', 'switch', 'restore', 'rebase', 'merge',
   'cherry-pick', 'revert', 'rm', 'mv', 'tag', 'branch', 'config', 'update-ref', 'update-index', 'worktree', 'am', 'pull', 'fetch',
 ];
-// .env files are off limits to every session, the reviewer's included.
+// Keep the .env and .env.* file-tool rules shared by Implementer and reviewer sessions.
 export const ENV_FILE_RULES = ['Read', 'Edit', 'Write'].flatMap((tool) => [`${tool}(**/.env)`, `${tool}(**/.env.*)`]);
-// The only built-in tools of the Implementer's session and its sub-agents (the tools option of its
-// query()); a name the installed Claude Code does not have is simply absent. No MCP server loads.
-// No tool of background tasks (TaskOutput, TaskStop, Monitor): a factory turn runs none.
 export const IMPLEMENTER_TOOLS = [
   'Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Glob', 'Grep', 'Skill', 'Task', 'Agent', 'TodoWrite', 'ToolSearch',
 ];
-// Tools outside IMPLEMENTER_TOOLS a Claude Code release has offered a session, denied by name as
-// well, should a sub-agent be offered more than the session's tools.
+// Deny these by name in case a sub-agent is offered more tools than its parent.
 const OUTSIDE_TOOLS = [
   'RemoteTrigger', 'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup', 'PushNotification', 'SendMessage', 'SendToProject',
   'SendToProjectContext', 'ListAgents', 'Workflow', 'DesignSync', 'ExitWorktree', 'ReportFindings', 'Monitor', 'TaskOutput', 'TaskStop',
 ];
-// Every turn, MR preparation included, on top of IMPLEMENTER_TOOLS: every mutating Git command is
-// the factory's or the user's; .git and .env files are off limits; no web tool, which the sandbox
-// does not hold, no MCP tool and none of OUTSIDE_TOOLS.
+// Reserve Git mutations for the factory and user. This list denies Git commands by name.
 export const DENIED_TOOLS = [
   ...ALL_GIT_COMMANDS.map((command) => `Bash(git ${command}:*)`),
   'Bash(sudo:*)',
@@ -201,10 +161,6 @@ export const DENIED_TOOLS = [
   ...ENV_FILE_RULES,
 ];
 
-// Paths that are unusual for a ticket to touch: dependency manifests and lockfiles, build files at
-// any depth and the build wrappers, environment and tool configuration, CI and containers, IDE,
-// agent and Git hook files, and every dotfile in the root.
-// Globs from the repository root: `*` and `?` never cross "/", `**` does, `{a,b}` alternates.
 export const SENSITIVE_PATHS: readonly string[] = [
   'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lockb',
   '**/pom.xml', '**/build.gradle', '**/build.gradle.kts', '**/settings.gradle*', 'gradle.properties', 'buildSrc/**', 'gradle/**',
@@ -222,14 +178,15 @@ function escapeGlobChar(char: string): string {
   return /[.*+?^${}()|[\]\\]/.test(char) ? `\\${char}` : char;
 }
 
-// A glob as a regular expression over "/"-separated paths from the repository root.
+// Match paths from the repository root. A single * or ? stops at a slash.
+// Brace alternatives are literal strings.
 export function globToRegExp(glob: string): RegExp {
   let source = '';
   let index = 0;
   while (index < glob.length) {
     const char = glob[index]!;
     if (char === '*' && glob[index + 1] === '*') {
-      // "**/" matches zero or more directories; a trailing "**" matches the rest.
+      // **/ can match zero directories so **/pom.xml also matches a root pom.xml.
       if (glob[index + 2] === '/') {
         source += '(?:.*/)?';
         index += 3;
@@ -274,11 +231,8 @@ export function matchesGlob(path: string, glob: string): boolean {
 
 export type Sensitivity = 'declared' | 'undeclared' | 'no';
 
-// Whether one of the paths or globs names path.
 const names = (globs: readonly string[], path: string): boolean => globs.some((glob) => glob === path || matchesGlob(path, glob));
 
-// Whether a path is sensitive (SENSITIVE_PATHS plus extra globs) and, when it is, whether the
-// Task file declared it with may_touch (paths or globs).
 export function sensitivityOf(path: string, mayTouch: readonly string[], extra: readonly string[] = []): Sensitivity {
   if (![...SENSITIVE_PATHS, ...extra].some((glob) => matchesGlob(path, glob))) {
     return 'no';
@@ -288,8 +242,7 @@ export function sensitivityOf(path: string, mayTouch: readonly string[], extra: 
 
 export type Scope = 'in' | 'out' | 'none';
 
-// Whether a path is in the Task's file scope: its scope or its may_touch (paths or globs)
-// names it; none when the Task declares no scope.
+// Without a scope, may_touch alone does not put a file in scope.
 export function scopeOf(path: string, scope: readonly string[] | undefined, mayTouch: readonly string[]): Scope {
   if (scope === undefined) {
     return 'none';
@@ -297,14 +250,11 @@ export function scopeOf(path: string, scope: readonly string[] | undefined, mayT
   return names(scope, path) || names(mayTouch, path) ? 'in' : 'out';
 }
 
-// The marks of a changed path: whether it is sensitive, whether it is in the Task's scope.
 export interface Marks {
   sensitive: Sensitivity;
   scope: Scope;
 }
 
-// The marks rule of a Task: its may_touch and scope (undefined: none declared), and the extra
-// sensitive globs (SF_SENSITIVE_PATHS).
 export function marksOf(mayTouch: readonly string[], scope: readonly string[] | undefined, extra: readonly string[] = []): (path: string) => Marks {
   return (path) => ({ sensitive: sensitivityOf(path, mayTouch, extra), scope: scopeOf(path, scope, mayTouch) });
 }

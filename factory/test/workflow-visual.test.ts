@@ -115,7 +115,7 @@ interface World {
   marker: string;
 }
 
-// A job on the workflow engine whose iteration 1 was published on its pinned target: a Git
+// A job whose iteration 1 was published on its pinned target: a Git
 // worktree with the base commit and the change, meta.json's base_commit and commit_tree, the
 // snapshot of workflow and the checkpoint's cursor at the visual step with an active attempt.
 async function world(workflow = mini(), options: { capture?: string; job?: Partial<Job>; meta?: Record<string, unknown> } = {}): Promise<World> {

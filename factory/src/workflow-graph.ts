@@ -1,44 +1,24 @@
-// The checks of a whole workflow that its schema cannot express (src/workflow-schema.ts), on a
-// document the schema accepted: unique IDs, every reference bound (executors, actions, commands,
-// facts, nodes, resumed steps), each step's fields fit for its executor's kind and handler (a literal
-// model only on an agent step, a person's skills only on a Claude or Codex agent step, each installed
-// when the caller gives the installed names: ByPerson) and the flow's graph. Each problem names the
-// document path of the field at fault. The rules of a settings file's steps outside the job, a message
-// after the merge and a step with the plan check, are src/workflow-places.ts's.
-//
-// The graph: nodes are numbered in depth-first child order, each with an entry and an exit (after
-// its whole subtree). A transition whose destination's entry comes after its source's exit is
-// forward; any other (backward, into its own subtree or onto itself) needs a cap, so every cycle
-// is capped, except through a command edge (its when reads a command fact), which may say cap: null:
-// the user's command is the bound on it. No other edge takes cap: null. A transition between two subtrees of the same parallel group is refused. A step that
-// resumes another's session needs that step earlier on every path into it: control passes the
-// entry and exit numbers in order, each to the next, and each transition goes from its source's
-// exit to its destination's entry, so the resumed step must lie on every path from the flow's
-// entry; it must also have no `when`, not be disabled, use the same agent binding and not sit in
-// a sibling branch of a parallel group.
+// Check workflow bindings and graph constraints after schema validation.
+// Every cycle needs a capped edge or a user's command. Only command edges may say cap: null.
 import { mrFormProblems } from './mr-form.js';
 import { takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, type Node, OWN_STEP_HANDLER, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
-// A problem at path; alternatives: other paths at fault for the same problem (a duplicate ID's
-// earlier occurrences, a field the problem also turns on), which the caller may cite instead.
+// Alternatives let diagnostics cite an overlay field that caused the same problem.
 export type Problem = { path: Path; message: string; alternatives?: Path[] };
 
 export type Placed = { node: Node; path: Path; ancestors: Node[]; entry: number; exit: number };
 
-// Whether a transition from one placed node to another is backward, into the source's own subtree
-// or onto itself: the edges that need a cap, and the only ones the evaluator charges.
+// Edges into the source subtree count as backward, including self edges.
 export const isBackward = (from: Placed, to: Placed): boolean => to.entry <= from.exit;
 
-// The user's commands a workflow may route, each with the template fact its edges read.
 export const COMMAND_KINDS = ['say', 'fix', 'clean', 'review', 'accept', 'settle', 'simplify', 'retry'] as const;
 export type CommandKind = (typeof COMMAND_KINDS)[number];
 export const COMMAND_FACTS: Readonly<Record<CommandKind, string>> = Object.freeze(Object.fromEntries(COMMAND_KINDS.map((kind) => [kind, `command_${kind}`])) as Record<CommandKind, string>);
 export const COMMAND_FACT_SET: ReadonlySet<string> = new Set(Object.values(COMMAND_FACTS));
 
-// Whether a predicate reads one of the facts, at any depth.
 export function readsFact(predicate: Predicate, facts: ReadonlySet<string>): boolean {
   if ('fact' in predicate) {
     return facts.has(predicate.fact);
@@ -55,19 +35,16 @@ export function readsFact(predicate: Predicate, facts: ReadonlySet<string>): boo
   return readsFact(predicate.not, facts);
 }
 
-// Whether a transition is a command edge: its when reads a command fact (any, or the given command's).
 export const isCommandTransition = (transition: { when?: Predicate }, kind?: CommandKind): boolean =>
   transition.when !== undefined && readsFact(transition.when, kind === undefined ? COMMAND_FACT_SET : new Set([COMMAND_FACTS[kind]]));
 
-// The ownership facts, by the handler of the Implementer step whose bound attempt is the newest.
+// The newest bound result from an implement or fix handler tells Say where to return.
 export const OWNERSHIP_FACTS = { implement: 'owns_implement', fix: 'owns_fix' } as const;
 type Owner = keyof typeof OWNERSHIP_FACTS;
 const OWNERS: readonly Owner[] = ['implement', 'fix'];
 type StockTransition = { id: string; from: { node: string; status: Status }; to: string; when: Predicate; cap: null };
 
-// classic.yaml's command edges, in its order: [id, from node, from status, the facts its when's all
-// reads (each equal to true), to]; each uncapped (cap: null). The user's Accept (Skip at the
-// simplification's offer), Simplify, Retry, and Say back to the Implementer step that owns the change.
+// Rows follow classic.yaml. Each lists the ID, source node, status, required facts and destination.
 const STOCK_ROWS: readonly (readonly [string, string, Status, readonly string[], string])[] = [
   ...(['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed'] as const).map((stop) => [`accept_${stop}`, 'review_round', 'needs_human', ['command_accept', stop], 'mr_prep'] as const),
   ['accept_iteration_limit', 'review_round', 'findings', ['command_accept', 'iteration_limit'], 'mr_prep'],
@@ -83,26 +60,22 @@ const STOCK_ROWS: readonly (readonly [string, string, Status, readonly string[],
   ...OWNERS.map((owner) => [`say_escalated_${owner}`, owner, 'needs_human', ['command_say', 'escalated'], owner] as const),
   ...([['tests_failed', 'fail'], ['e2e_failed', 'fail'], ['tests_unavailable', 'needs_human'], ['e2e_unavailable', 'needs_human']] as const)
     .flatMap(([stop, status]) => OWNERS.map((owner) => [`say_${stop}_${owner}`, 'mr_prep', status, ['command_say', stop, OWNERSHIP_FACTS[owner]], owner] as const)),
-  // A conflict at Commit whose worktree may not move onto the target, so no Fix was sent (src/execution/mr-steps.ts's #conflictFix).
+  // These Say routes cover Commit conflicts where the worktree could not move onto the target.
   ...OWNERS.map((owner) => [`say_mr_conflict_${owner}`, 'commit', 'needs_human', ['command_say', 'mr_conflict', OWNERSHIP_FACTS[owner]], owner] as const),
 ];
 
-// classic.yaml's command edges as its transitions.
 export const STOCK_EDGES: readonly StockTransition[] = STOCK_ROWS.map(([id, node, status, facts, to]) => ({ id, from: { node, status }, to, when: { all: facts.map((fact) => ({ fact, equals: true })) }, cap: null }));
 
-// A value's JSON with its object keys sorted, at every depth.
 const sortedJson = (value: unknown): string => JSON.stringify(value, (_key, inner: unknown) => (inner !== null && typeof inner === 'object' && !Array.isArray(inner)
   ? Object.fromEntries(Object.entries(inner as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : inner));
 
-// Whether a transition is a stock edge: in a workflow of the classic template (its ID), exactly one
-// of STOCK_EDGES, field for field.
+// Only the classic template has stock edges. Each must match its classic.yaml row exactly.
 export function isStockTransition(templateId: string, transition: object & { id?: unknown }): boolean {
   const stock = templateId === 'classic' ? STOCK_EDGES.find((each) => each.id === transition.id) : undefined;
   return stock !== undefined && sortedJson(stock) === sortedJson(transition);
 }
 
-// Every node of the flow in depth-first child order, with its path, its ancestors (itself last)
-// and its entry and exit numbers.
+// The ancestors include the node itself. Each subtree occupies its entry-to-exit interval.
 export function place(flow: Group): Placed[] {
   const placed: Placed[] = [];
   let counter = 0;
@@ -118,7 +91,6 @@ export function place(flow: Group): Placed[] {
   return placed;
 }
 
-// Whether a and b lie in two different child subtrees of one parallel group.
 function siblingBranches(a: Placed, b: Placed): boolean {
   let common: Node | undefined;
   for (let index = 0; index < Math.min(a.ancestors.length, b.ancestors.length) && a.ancestors[index] === b.ancestors[index]; index += 1) {
@@ -127,13 +99,10 @@ function siblingBranches(a: Placed, b: Placed): boolean {
   return common !== undefined && isGroup(common) && common.kind === 'parallel' && common !== a.node && common !== b.node;
 }
 
-// The agent handlers a step's skills are given to: a step of any other executor takes none.
 export const SKILL_HANDLERS: readonly string[] = ['claude', 'codex'];
 
-// Whether a person wrote the list of skills at a path, in a settings file or a Task: its skills must be
-// installed and its step must take them. The template's own list is never at fault for either: a skill
-// that is not installed is passed over at the launch, and a list that no launch uses is left out of the
-// effective workflow (dropUnusedLists).
+// Return true for a skill list supplied in settings or a Task to check its names and executor.
+// Skip uninstalled template skills at launch. Drop template lists that no launch reads.
 export type ByPerson = (path: Path) => boolean;
 const everyList: ByPerson = () => true;
 
@@ -176,9 +145,6 @@ class Checker {
     return this.problems;
   }
 
-  // A command binding that opts into the E2E comparison (baseline) is run only by e2e command steps:
-  // each step naming it has an action (bindings.actions) of the handler e2e whose executor binding is
-  // a command one. The problem names the binding's baseline, the step's action as its alternative.
   #baselines(): void {
     const { executors = {}, actions = {}, commands = {} } = this.#workflow.bindings;
     for (const [name, binding] of Object.entries(commands)) {
@@ -199,8 +165,8 @@ class Checker {
     }
   }
 
-  // The children of a parallel group bound to one action handler carry one skills list (absent and
-  // empty alike): a launch of that handler cannot tell them apart, so none may take a sibling's.
+  // A launch selects skills by handler, so parallel siblings with that handler share one list.
+  // A missing list counts as empty.
   #parallelSkills(): void {
     const actions = this.#workflow.bindings.actions ?? {};
     for (const placed of this.#placed) {
@@ -251,10 +217,6 @@ class Checker {
     }
   }
 
-  // A step's checks. A problem that also turns on another field (the step's executor for what its
-  // kind allows and the kind of the executor binding it names, the action binding's executor, the
-  // resumed step's fields for a resume) names that field as its alternative, so an overlay that
-  // changed it is the one cited.
   #step(placed: Placed): void {
     const step = placed.node as Step;
     const at = (field: string): Path => [...placed.path, field];
@@ -276,7 +238,6 @@ class Checker {
     if (step.enabled === false && step.optional !== true) {
       this.#problem(at('enabled'), 'Only an optional step can be disabled.');
     }
-    // Each skill of a person's list installed (a claim's, Save's or sf workflow validate's check).
     const listed = (step.skills ?? []).length > 0 && this.#byPerson(at('skills')) ? step.skills! : [];
     listed.forEach((skill, index) => {
       if (this.#registered !== undefined && !this.#registered.has(skill)) {
@@ -363,10 +324,9 @@ class Checker {
     }
   }
 
-  // Whether every path from the flow's entry to target's entry passes through via. The points are
-  // the nodes' entry and exit numbers, groups (empty ones too) as well as steps: control moves
-  // from each number to the next, and each transition from its source's exit to its destination's
-  // entry. A step's exit follows only its own entry, so blocking via's entry blocks the step.
+  // Walk entry and exit points in order. Transitions jump from an exit to an entry.
+  // Block the resumed step's entry and check whether the target is reachable without it.
+  // A step's exit is reachable only from its own entry.
   #onEveryPath(via: Placed, target: Placed): boolean {
     const end = this.#placed.length * 2;
     const jumps = new Map<number, number[]>();
@@ -445,21 +405,15 @@ class Checker {
   }
 }
 
-// The problems of a workflow the schema accepted, in document order of the checks; none when it
-// is valid. registered: the installed skills' names the skills of every step's list by a person must be
-// among (a claim's, Save's and sf workflow validate's check); without it, none is checked. skillRules
-// false (a pinless snapshot's workflow, written before skill selection): no skills-only-on-agents
-// or parallel-skills rule. byPerson: ByPerson; without it, every list is a person's.
+// Omit registered to skip checking installed names. By default, every list counts as user-written.
+// With skillRules off, skip executor and parallel-list restrictions for saved pinless snapshots.
 export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true, byPerson: ByPerson = everyList): Problem[] {
   return new Checker(workflow, registered, skillRules, byPerson).check();
 }
 
-// The refusal of a listed skill that is not installed: its one-based place, never its name.
+// Report the skill's one-based position to avoid exposing its name.
 const notInstalled = (index: number): string => `Skill ${index + 1} is not installed (sf skills lists the installed ones).`;
 
-// The problems of the planning stages' skills (each checker's of the plan check, the plan revision's
-// and the planner's) and of the steps with the plan check, as checkWorkflow's of the job's steps': each
-// of a person's list must be among registered, the installed skills' names; without it, none is checked.
 export function planningSkillProblems(workflow: Template, registered?: ReadonlySet<string>, byPerson: ByPerson = everyList): Problem[] {
   const { stages = [], steps = [] } = workflow.planning ?? {};
   const lists: Array<[Path, readonly string[] | undefined]> = [
@@ -472,26 +426,19 @@ export function planningSkillProblems(workflow: Template, registered?: ReadonlyS
     names.length === 0 || !byPerson(path) ? [] : names.flatMap((name, index) => (registered.has(name) ? [] : [{ path, message: notInstalled(index) }]))));
 }
 
-// The handler that a name of a workflow's bindings (its executors or its actions) is bound to, if any.
 export const handlerIn = (bindings: Readonly<Record<string, { handler: string }>> | undefined, name: string): string | undefined => (bindings !== undefined && Object.hasOwn(bindings, name) ? bindings[name]!.handler : undefined);
 
-// Whether a step's launch uses a list of skills: a Claude or Codex agent step whose action's resolved
-// handler is one of SKILL_STEPS.
 export function takesSkills({ bindings: { executors, actions } }: Pick<Template, 'bindings'>, step: Step): boolean {
   return Object.hasOwn(executors ?? {}, step.executor) && executors![step.executor]!.kind === 'agent' && SKILL_HANDLERS.includes(handlerIn(executors, step.executor)!)
     && (SKILL_STEPS as readonly unknown[]).includes(handlerIn(actions, step.action));
 }
 
-// The problems of the steps' skills that no launch would use, in a loaded layer: a person's list that
-// names one on a Claude or Codex agent step (any other step is Checker's to refuse) whose launch takes none.
 export function skillProblems(workflow: Template, byPerson: ByPerson = everyList): Problem[] {
   return place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) || (node.skills ?? []).length === 0
     || !SKILL_HANDLERS.includes(handlerIn(workflow.bindings.executors, node.executor) ?? '') || takesSkills(workflow, node) || !byPerson([...path, 'skills'])
     ? [] : [{ path: [...path, 'skills'], message: 'This step\'s launch takes no skills.' }]));
 }
 
-// The template's own lists taken off the steps whose launch takes no skills, in place: a workspace may
-// give such a step another executor or action, and nothing then says that the list has an effect.
 export function dropUnusedLists(workflow: Template, byPerson: ByPerson): void {
   for (const { node, path } of place(workflow.flow)) {
     if (!isGroup(node) && node.skills !== undefined && !takesSkills(workflow, node) && !byPerson([...path, 'skills'])) {
@@ -500,16 +447,12 @@ export function dropUnusedLists(workflow: Template, byPerson: ByPerson): void {
   }
 }
 
-// The problems of the actions' run_on (where the test command runs, src/execution/workflow-command-settings.ts),
-// for a workflow checkWorkflow accepted (a loaded layer's; in a frozen snapshot any other value means
-// here): only the action with the handler tests takes it, and only here or github.
 export function runOnProblems(workflow: Template): Problem[] {
   return Object.entries(workflow.bindings.actions ?? {}).flatMap(([name, { handler, settings }]) => (
     settings === undefined || !Object.hasOwn(settings, 'run_on') ? [] : runOnProblem(name, handler, settings.run_on) ?? []));
 }
 
-// The problem of the run_on of the action name with this handler, or undefined; both as a file has them,
-// whatever the schema says of them (a handler that is missing is the schema's to refuse).
+// Accept raw YAML fields. The schema handles a missing handler.
 export function runOnProblem(name: string | number, handler: unknown, runOn: unknown): Problem | undefined {
   const action: Path = ['bindings', 'actions', name];
   const path: Path = [...action, 'settings', 'run_on'];
@@ -519,12 +462,8 @@ export function runOnProblem(name: string | number, handler: unknown, runOn: unk
   return runOn === 'here' || runOn === 'github' ? undefined : { path, message: 'Expected "here" or "github".' };
 }
 
-// The problems of the steps' literal models that no launch can apply, for a workflow checkWorkflow
-// accepted (a loaded layer's; in a frozen snapshot the launch uses its setting): a literal on an agent step
-// whose resolved handler and executor are none of the launches that take one (src/workflow-agent.ts),
-// and different models (absent and null alike) on the children of a parallel group bound to one
-// action handler, whose launches cannot tell them apart (one problem per handler of a group). Each
-// names model fields the workflow holds.
+// Parallel siblings with the same handler need one model because launches cannot tell them apart.
+// Absent and null models compare equal.
 export function modelProblems(workflow: Template): Problem[] {
   const { executors = {}, actions = {} } = workflow.bindings;
   const problems: Problem[] = [];
@@ -549,7 +488,7 @@ export function modelProblems(workflow: Template): Problem[] {
       if (!steps.some(differs)) {
         continue;
       }
-      // Only fields that exist are cited: a child without a model has no line to point at.
+      // Cite only model fields with a source location.
       const written = steps.filter((step) => step.model !== undefined);
       const [cited, ...alternatives] = [...written.filter(differs), ...written.filter((step) => !differs(step))].map((step) => step.path);
       problems.push({ path: cited!, message: 'Parallel steps of one handler take the same model.', alternatives });
@@ -558,26 +497,20 @@ export function modelProblems(workflow: Template): Problem[] {
   return problems;
 }
 
-// The action handler of a flow's node by the workflow's bindings; none for a group.
 const handlerOf = ({ bindings: { actions = {} } }: Pick<Template, 'bindings'>, node: Node | undefined): string | undefined => (
   node === undefined || isGroup(node) || !Object.hasOwn(actions, node.action) ? undefined : actions[node.action]!.handler
 );
 
-// The node before a placed one in the job's own sequence (the flow's top group, when it is a sequential
-// one); undefined elsewhere and for its first node.
 function before(flow: Group, { ancestors, path }: Placed): { node: Node; path: Path } | undefined {
   const index = Number(path.at(-1));
   return ancestors.length === 2 && flow.kind === 'sequential' && index > 0 ? { node: flow.children[index - 1]!, path: ['flow', 'children', index - 1] } : undefined;
 }
 
-// The workspace's own step (action handler OWN_STEP_HANDLER): the first that stands where one may, in the
-// job's own sequence right after a step whose handler is implement. Any other is refused (ownStepProblems).
 export function ownStep(workflow: Pick<Template, 'flow' | 'bindings'>): { step: Step; path: Path } | undefined {
   const found = place(workflow.flow).find((placed) => handlerOf(workflow, placed.node) === OWN_STEP_HANDLER && handlerOf(workflow, before(workflow.flow, placed)?.node) === 'implement');
   return found === undefined ? undefined : { step: found.node as Step, path: found.path };
 }
 
-// The fields an own step does not take, each with what to do instead.
 const NOT_ON_OWN_STEP = {
   session: 'it always runs in a session of its own',
   hooks: 'put them on the implement step',
@@ -587,10 +520,6 @@ const NOT_ON_OWN_STEP = {
   floor: 'it does not count as a review of the quality floor',
 } as const satisfies Partial<Record<keyof Step, string>>;
 
-// The problems of a workspace's own steps, each at the field at fault: an own step names a skill, runs
-// on Claude, is the one that ownStep finds, takes none of NOT_ON_OWN_STEP and leads to a Fix that runs
-// (fixProblems); findings belongs to an own step alone, and no other step resumes its session. With them
-// the problems of every step's title and template (src/mr-form.ts's mrFormProblems).
 export function ownStepProblems(workflow: Template): Problem[] {
   const { executors = {} } = workflow.bindings;
   const standing = ownStep(workflow)?.step;
@@ -633,16 +562,8 @@ export function ownStepProblems(workflow: Template): Problem[] {
   });
 }
 
-// The problems of the step fix beside an own step, which leads there in two ways: by its findings (the
-// transition <id>-fix, for findings: fix), and, for both values of findings, by the user's message once
-// the step failed (entryStep, src/execution/workflow-command.ts). Either enters it only when its when is
-// true with a Fix due, and one that asks for more than the fact fix_due could be false or unknown there:
-// the findings would be sent nowhere, and the message would start Implement again and this step after it;
-// and only a step whose handler is fix takes them. After a pass the evaluator meets it on the way to the
-// review round: a when that can be true then (or none at all) would start a Fix of nothing, which stops
-// the job. No Fix is due then and no simplification has run; what else such a when reads can be true.
-// None for a step that is off, and for a workflow without a step fix (the template has one, which no
-// settings file takes away).
+// Fix must be eligible with only fix_due set to true so it can take findings or a message.
+// After Implement and the own step pass, Fix must be ruled out so review can follow.
 function fixProblems(workflow: Template, step: Step, at: (field: string) => Path): Problem[] {
   const nodes = place(workflow.flow);
   const fix = nodes.find(({ node }) => node.id === 'fix');
@@ -666,17 +587,12 @@ function fixProblems(workflow: Template, step: Step, at: (field: string) => Path
   return problems;
 }
 
-// The builtin handlers no hook runs on: the delivery steps (their effects are classic's).
 export const HOOKLESS_BUILTINS: readonly string[] = ['commit', 'handover', 'push'];
 
-// The builtin handler no hook runs on because a decision completes it: the last review's triage, whose
-// answer settles the step with the request's consumption (src/execution/workflow-last-review-triage.ts).
+// Consuming a triage answer completes the step, bypassing hook execution.
 export const DECIDED_BUILTINS: readonly string[] = ['last_review_triage'];
 
-// The problems of the steps' hooks: every reference a registered hook (bindings.hooks); no hooks on a
-// human step, nor on a builtin commit, hand-over or push, nor on the last review's triage (the step's
-// action alias resolved through bindings.actions to its handler, and that action's executor through
-// bindings.executors to a builtin).
+// Check resolved bindings so action aliases cannot bypass hook restrictions.
 export function hookProblems(workflow: Template): Problem[] {
   const hooks = workflow.bindings.hooks ?? {};
   const executors = workflow.bindings.executors ?? {};

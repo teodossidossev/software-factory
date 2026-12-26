@@ -1,5 +1,4 @@
-// What MrPart (src/execution/mr-steps.ts) calls of each other part, by just those methods; MrPeers
-// there groups them.
+// Operations MR preparation needs from the runner's other parts.
 import type { DecisionNote } from '../decision-records.js';
 import type { FileChange, Handover, Job, JobState, PauseStep } from '../jobs.js';
 import type { UsageLimit } from '../usage-limit.js';
@@ -14,8 +13,7 @@ import type { FixOptions, Live } from './shared.js';
 
 export interface MrControl {
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
-  // The park of MR preparation's cut MR text turn on a usage limit (src/execution/mr-limit.ts): ControlPart.park with the
-  // settlement's time (at) and record (result) when it gave them.
+  // at is the settled turn's time. result is its job-relative result path.
   park(job: Job, step: PauseStep, limit: UsageLimit, options?: { at?: string; result?: string }): Promise<void>;
 }
 
@@ -45,6 +43,5 @@ export interface MrTurns {
   publish(job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, built: Patch, extraSections: string[]): Promise<{ job: Job; changes: FileChange[] }>;
   session(job: Job, workspace: Workspace): ImplementerSession;
   resumeFix?(job: Job): Promise<boolean>;
-  // The user's message in the runner (Go on runs a guarded launch's held step again: agent-holds.ts).
   sayInRunner?(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }>;
 }

@@ -897,8 +897,7 @@ async function proposeAt(state: string, repo: string, points: TaskPoints | null,
 test('dashboard Approve plan and N points (SF-379) through the real Setup: points written before the closing --- (CRLF, at EOF), edited then approved; stale text, images, chain and estimates, explicit points, paused jobs, a failed save and a lost receipt; Setup and page at once (the real CLI: commands.test.ts)', async () => {
   const env = await newEnv('dash-plan-points');
   const repo = await newRepo(env, 'dash-plan-points-repo', true);
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'classic', revision: 0, history: [] }));
+  await mkdir(env.state, { recursive: true });
   const jobs = new JobStore(env.state);
   // A history whose plan_approved append can be made to fail (the receipt).
   let failReceipt = false;

@@ -1,5 +1,5 @@
-// `sf watch`: reads a job's events.jsonl directly (no server needed) and prints readable lines.
-// The dashboard's event stream uses the same reading loop (followLines) and formatting (describeEvent).
+// Format job events for sf watch and the dashboard stream.
+// Read events.jsonl directly, so sf watch works without a server.
 import { open } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -13,7 +13,6 @@ import { TEST_LANE_NAMES } from './test-lane.js';
 const INPUT_CHARS = 120;
 const LINE_CHARS = 200;
 const POLL_MS = 300;
-// The first lines of a Codex command's output shown when it completes.
 const OUTPUT_LINES = 3;
 
 function oneLine(text: string, max = LINE_CHARS): string {
@@ -39,18 +38,16 @@ function resultText(content: unknown): string {
 export interface DescribedEvent {
   ts: string | null;
   iteration: number | null;
-  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "sandbox_restarted", "mr_edited", "start_warning" (a warning of the job's start), "auto_land" (the automatic landing's action), "workflow_arbitration" (the arbiter's resolution), "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
   type: string;
   lines: string[];
 }
 
-// One events.jsonl record as its time, iteration, kind and printable lines; undefined for a line
-// that is not a JSON object.
+// Return undefined for invalid JSON, null or a primitive.
 export function describeEvent(raw: string): DescribedEvent | undefined {
   let record: Record<string, unknown>;
   try {
     record = JSON.parse(raw) as Record<string, unknown>;
-  } catch { // not JSON: not an event
+  } catch { // Invalid JSON yields no event.
     return undefined;
   }
   if (typeof record !== 'object' || record === null) {
@@ -70,21 +67,17 @@ export function describeEvent(raw: string): DescribedEvent | undefined {
   };
 }
 
-// The printable lines of one events.jsonl record (none for messages without visible content).
 export function formatEvent(raw: string): string[] {
   return describeEvent(raw)?.lines ?? [];
 }
 
-// The interrupted line of each step of MR preparation that a usage limit cut. A usage limit parks the MR text turn
-// (src/execution/mr-limit.ts); the other two lines are for the saved records of a run on the classic engine.
+// The conflict-turn keys are only for saved events from old runs.
 const MR_LIMIT_CUTS: Readonly<Record<string, string>> = {
   mr_text: 'The usage limit cut the MR text turn; it runs again on Resume.',
   mr_rebase: 'The usage limit cut the conflict turn of MR preparation; the rebase was undone.',
   move_rebase: 'The usage limit cut the conflict turn of the move onto the base; the rebase was undone.',
 };
 
-// The line of a state change into or out of waiting_limit: parked on a usage limit, or
-// resumed from it into the turn, the review or MR preparation; undefined for any other change.
 export function limitStateText(from: unknown, to: unknown): string | undefined {
   if (to === 'waiting_limit') {
     return 'Parked: usage limit reached';
@@ -95,15 +88,11 @@ export function limitStateText(from: unknown, to: unknown): string | undefined {
   return undefined;
 }
 
-// One image of an attachments event: its name, type and size.
 function asImage(value: unknown): string {
   const image = (typeof value === 'object' && value !== null ? value : {}) as Record<string, unknown>;
   return `${String(image.name)} (${String(image.type)}, ${String(image.bytes)} bytes)`;
 }
 
-// The line of an e2e step's event after "e2e: ": e2e_waiting (the run waits for the host-wide
-// lock), e2e_started (it holds the lock and starts) and e2e (its end, or the user's Accept);
-// undefined for any other record.
 function e2eText(record: Record<string, unknown>): string | undefined {
   if (record.type === 'e2e_waiting') {
     return `waits for the e2e lock, held by ${oneLine(String(record.holder))}`;
@@ -140,11 +129,7 @@ function e2eText(record: Record<string, unknown>): string | undefined {
   return `ended (${oneLine(String(record.outcome))})`;
 }
 
-// The line of a test step's event about a run on GitHub's machines (src/execution/github-tests.ts), or
-// about a wait that is not for the test lane: it waits for GitHub, for a job that lands first or for one
-// that tests on GitHub first, runs on this machine after all (why), runs there, or ended there. Undefined
-// for any other record, the tests_started and tests of a run on this machine among them. No line is cut:
-// each ends with an address, a reason or a holder the user may need whole.
+// Keep URLs, fallback reasons and the names of blocking jobs whole so users can act on them.
 function githubTestsText(record: Record<string, unknown>): string | undefined {
   const whole = (value: unknown): string => oneLine(String(value), Infinity);
   if (record.type === 'tests_waiting') {
@@ -175,9 +160,6 @@ function githubTestsText(record: Record<string, unknown>): string | undefined {
   }
 }
 
-// The line of a test step's or a merge check's event about a lane (src/test-lane.ts): it waits for the
-// test lane (its holder), or runs without a lane (why): the one whose name the reason begins with, else
-// the test lane; undefined for any other record.
 function laneText(record: Record<string, unknown>): string | undefined {
   const waits = (who: string): string => `${who}: waits for the test lane, held by ${oneLine(String(record.holder))}`;
   const skips = (who: string): string => {
@@ -193,12 +175,8 @@ function laneText(record: Record<string, unknown>): string | undefined {
   }
 }
 
-// How many files in conflict the line of a tests_merge event names.
 const CONFLICT_FILES = 10;
 
-// The line of a test step's tests_merge event (test_merged): where its run goes, given how the
-// merge with the target's ref (its commit cut to 12 characters) ended, or, with the files in
-// conflict, that nothing runs; undefined for any other record.
 function testsMergeText(record: Record<string, unknown>): string | undefined {
   if (record.type !== 'tests_merge') {
     return undefined;
@@ -209,7 +187,7 @@ function testsMergeText(record: Record<string, unknown>): string | undefined {
     return `tests: on the change merged into ${ref} (${commit})`;
   }
   if (record.outcome === 'conflict' && Array.isArray(record.files) && record.files.length > 0) {
-    // The list is cut by itself, so a long one never takes the end of the sentence.
+    // Trim the file list separately so the advice after it stays visible.
     const named = oneLine(record.files.slice(0, CONFLICT_FILES).map(String).join(', '));
     const more = record.files.length > CONFLICT_FILES ? ` and ${record.files.length - CONFLICT_FILES} more` : '';
     return `tests: not run, because the change conflicts with ${ref} (${commit}) in ${named}${more}; a Fix asks the Implementer to resolve it`;
@@ -220,19 +198,15 @@ function testsMergeText(record: Record<string, unknown>): string | undefined {
   return `tests: the merge with ${ref} (${commit}) could not be built (${oneLine(String(record.reason ?? 'unknown reason'))}); on the worktree`;
 }
 
-// What a reuse says: the earlier run it took over, its iteration and duration.
 function reusedText(reused: unknown): string {
   const run = (typeof reused === 'object' && reused !== null ? reused : {}) as Record<string, unknown>;
   return `passed without a run: the same tree and command passed on iteration ${String(run.iteration)} (${durationText(typeof run.duration_ms === 'number' ? run.duration_ms : 0)})`;
 }
 
-// The line of a test step's tests_reused event; undefined for any other record.
 function testsReusedText(record: Record<string, unknown>): string | undefined {
   return record.type === 'tests_reused' ? `tests: ${reusedText(record.reused)}` : undefined;
 }
 
-// The line of a merge check's merge_checked event: its last run reused, or how it ended, with its
-// last base commit cut to 12 characters (left out when it has none); undefined for any other record.
 function mergeCheckedText(record: Record<string, unknown>): string | undefined {
   if (record.type !== 'merge_checked') {
     return undefined;
@@ -253,8 +227,6 @@ function mergeCheckedText(record: Record<string, unknown>): string | undefined {
   }
 }
 
-// The sentence of the factory's own attempt at a stop (a technical_retry record,
-// src/technical-retry.ts), its times local (HH:MM): in the Stream, in sf watch and on the card.
 export function technicalRetryText(record: { outcome?: unknown; at?: unknown; code?: unknown }): string {
   const at = localTime(record.at)?.slice(11, 16) ?? '--:--';
   if (record.outcome === 'planned') {
@@ -267,8 +239,7 @@ export function technicalRetryText(record: { outcome?: unknown; at?: unknown; co
   return `The factory tried again by itself at ${at}, but ${why}.`;
 }
 
-// The counts of an own_step event, in the words of the job page's block (web/review-results.ts's
-// ownStepCounts): "3 comments, 2 go to a fix".
+// Keep these words in sync with ownStepCounts on the job page.
 function ownStepCounts(record: Record<string, unknown>): string {
   const comments = typeof record.comments === 'number' ? record.comments : 0;
   const toFix = typeof record.to_fix === 'number' ? record.to_fix : 0;
@@ -280,13 +251,12 @@ function recordLines(record: Record<string, unknown>): string[] {
   const time = localTime(record.ts)?.slice(11) ?? '--:--:--';
   const prefix = `${time} [${String(record.iteration)}]`;
   if (typeof record.prompt === 'string') {
-    // The factory's fixed rules block after the prompt is the same every time; it is not shown.
+    // Omit the factory's fixed rules so the stream does not repeat them with every prompt.
     const rules = record.prompt.indexOf('\n\nRules from the Software Factory:');
     return [`${prefix} > ${oneLine(rules < 0 ? record.prompt : record.prompt.slice(0, rules))}`];
   }
   const state = record.state as { from: string | null; to: string; error?: { code: string; message: string } } | undefined;
   if (state !== undefined) {
-    // The park on a usage limit and the resume from it.
     const limit = limitStateText(state.from, state.to);
     if (limit !== undefined) {
       return [`${prefix} ${limit}`];
@@ -308,16 +278,14 @@ function recordLines(record: Record<string, unknown>): string[] {
     }
     const count = typeof record.items === 'number' ? record.items : 0;
     const items = record.verdict === 'fix' ? ` (${count} ${count === 1 ? 'item' : 'items'})` : '';
-    // The verdict the factory acted on, when it is not the reviewer's.
     const effective = record.effective === 'clean' || record.effective === 'fix' ? `, acted on as ${record.effective}` : '';
     return [`${prefix} review by ${String(record.reviewer)}: ${String(record.verdict)}${items}${effective}${ignored}`];
   }
-  // A warning of the job's start (src/workflow-warnings.ts), whole: its end says what to do.
+  // Keep the whole warning so the user sees what to do.
   if (record.type === 'start_warning') {
     const text = typeof record.text === 'string' ? oneLine(record.text, Infinity) : '';
     return text === '' ? [] : [`${prefix} ${text}`];
   }
-  // The gate level of the iteration: whether the gate runs, and why.
   if (record.type === 'gate_level') {
     const reasons = Array.isArray(record.reasons) ? record.reasons.map(String).join('; ') : '';
     return [`${prefix} Codex gate: ${String(record.level)}, ${record.ran === true ? 'runs' : 'skipped'} (${oneLine(reasons)})`];
@@ -326,7 +294,6 @@ function recordLines(record: Record<string, unknown>): string[] {
     const count = typeof record.unapplied === 'number' ? record.unapplied : 0;
     return [`${prefix} gate overridden by the user (${String(record.code)}): ${count} Codex ${count === 1 ? 'item' : 'items'} not applied`];
   }
-  // The simplification pass: its outcome, and the user's choice on its offer.
   if (record.type === 'simplify') {
     const ignored = record.ignored === true ? ' (ignored: the job had moved on)' : '';
     if (typeof record.error === 'string') {
@@ -341,19 +308,15 @@ function recordLines(record: Record<string, unknown>): string[] {
     const by = record.by === 'rule' ? 'by the automatic landing\'s rule' : 'by the user';
     return [`${prefix} simplification ${record.choice === 'skip' ? 'skipped' : 'chosen'} ${by}: ${count} ${count === 1 ? 'suggestion' : 'suggestions'}`];
   }
-  // The arbiter's resolution (src/execution/workflow-arbiter.ts): its action, category and every
-  // finding it waived.
   if (record.type === 'workflow_arbitration') {
     const waived = Array.isArray(record.waived_ids) && record.waived_ids.length > 0 ? `, waiving ${record.waived_ids.map(String).join(', ')}` : '';
     return [`${prefix} workflow arbitration: ${String(record.action ?? 'an action')} at ${String(record.category ?? 'a decision')}${waived}`];
   }
-  // The automatic landing's action (src/execution/auto-land.ts): its title and its detail.
   if (record.type === 'auto_land') {
     const action = typeof record.action === 'string' && Object.hasOwn(AUTO_LAND_TITLES, record.action) ? AUTO_LAND_TITLES[record.action as AutoLandAction] : 'Automatic landing';
     return [`${prefix} ${action}${typeof record.detail === 'string' && record.detail !== '' ? `: ${oneLine(record.detail)}` : ''}`];
   }
-  // The last review: its comments, its error or its time limit (LAST_REVIEW_TIMEOUT_MS of
-  // src/last-review.ts, written out so the display does not load the session's module).
+  // Match LAST_REVIEW_TIMEOUT_MS. Hardcode it to avoid loading the last-review module.
   if (record.type === 'last_review') {
     const ignored = record.ignored === true ? ' (ignored: the job had moved on)' : '';
     if (record.timed_out === true) {
@@ -365,7 +328,6 @@ function recordLines(record: Record<string, unknown>): string[] {
     const count = typeof record.comments === 'number' ? record.comments : 0;
     return [`${prefix} last review: ${count} ${count === 1 ? 'comment' : 'comments'}${ignored}`];
   }
-  // A workspace's own step, by its id in the workflow file: its comments, its error or its time limit.
   if (record.type === 'own_step') {
     const ignored = record.ignored === true ? ' (ignored: the job had moved on)' : '';
     const step = `${prefix} own step ${oneLine(String(record.step))}`;
@@ -377,8 +339,6 @@ function recordLines(record: Record<string, unknown>): string[] {
     }
     return [`${step}: ${ownStepCounts(record)}${ignored}`];
   }
-  // The paired screenshots (src/execution/workflow-visual.ts): a capture published, its evidence not
-  // saved (the notice, once per attempt), the user's confirmation of their differences.
   if (record.type === 'visual_capture') {
     const cases = typeof record.cases === 'number' ? record.cases : 0;
     const different = typeof record.different === 'number' && record.different > 0 ? `, ${record.different} differ` : '';
@@ -390,9 +350,7 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (record.type === 'visual_confirmed') {
     return [`${prefix} paired screenshots confirmed ${record.actor === 'cli' ? 'from sf' : 'on the job page'}`];
   }
-  // A step the user's Pause interrupted, and a Task file changed while paused.
   if (record.type === 'interrupted') {
-    // MR preparation's turn the usage limit cut, a saved record's conflict turn among them: in words, never its step ID.
     const cut = typeof record.step === 'string' ? MR_LIMIT_CUTS[record.step] : undefined;
     if (cut !== undefined) {
       return [`${prefix} ${cut}`];
@@ -400,7 +358,6 @@ function recordLines(record: Record<string, unknown>): string[] {
     const who = typeof record.reviewer === 'string' ? ` by ${record.reviewer}` : '';
     return [`${prefix} ${String(record.step)}${who} interrupted by the pause (no verdict; it runs again on Resume)`];
   }
-  // The job's images, resolved and copied.
   if (record.type === 'attachments') {
     const images = Array.isArray(record.images) ? record.images.map((image) => asImage(image)) : [];
     return [`${prefix} attachments: ${images.length === 0 ? 'none' : images.join(', ')}`];
@@ -408,36 +365,29 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (record.type === 'task_changed') {
     return [record.applied === false ? `${prefix} The Task file changed while the job was parked. MR preparation uses the previous copy.` : `${prefix} the Task file changed while the job was paused; the new one is in use`];
   }
-  // An Implementer turn ended at the turn limit while making progress; the factory went on.
   if (record.type === 'turn_limit_continued') {
     const changed = typeof record.changed_paths === 'number' ? `, ${record.changed_paths} changed ${record.changed_paths === 1 ? 'path' : 'paths'}` : '';
     return [`${prefix} turn limit of ${String(record.max_turns)} steps reached while making progress${changed}; the factory went on by itself (${String(record.continued)} of ${String(record.allowed)})`];
   }
-  // A turn's stream stayed open after its result; the factory ended Claude Code and kept the result.
   if (record.type === 'turn_stream_stuck') {
     return [`${prefix} the turn's result came but Claude Code did not end within ${String(record.waited_s)} s (a background task kept it); the factory ended it and kept the result`];
   }
-  // A Bash call hung; the factory ended the turn and sent its instruction again, or stopped the job.
   if (record.type === 'tool_stalled') {
     const open = typeof record.open_s === 'number' ? `${Math.max(1, Math.round(record.open_s / 60))} min` : '?';
     const why = record.reason === 'past_cap' ? "past the Bash tool's 60-minute cap" : 'with no process of it running';
     const then = record.action === 'stopped' ? 'it hung again after the resend, so the job stops' : "the factory ended the turn and sent the turn's instruction again";
     return [`${prefix} a Bash command hung (open ${open} ${why}): ${oneLine(String(record.command ?? ''))}; ${then}`];
   }
-  // The sandbox's leftover config lock, removed by the factory.
   if (record.type === 'sandbox_lock_removed') {
     return [`${prefix} removed the config lock the sandbox left: ${String(record.path)}`];
   }
-  // A sandbox start that failed on a denied entry gone since or on the config's bind, started again with its denials built anew.
   if (record.type === 'sandbox_restarted') {
     const reason = record.reason === 'config_bind' ? { reason: 'config_bind' as const } : {};
     return [`${prefix} ${sandboxRestartLine({ what: String(record.what), entry: String(record.entry), restart: Number(record.restart), of: Number(record.of), ...reason })}`];
   }
-  // The factory's own attempt at a stop of a technical failure.
   if (record.type === 'technical_retry') {
     return [`${prefix} ${technicalRetryText(record)}`];
   }
-  // The MR text: the user's save or reset, or a new Clean that kept the user's text.
   if (record.type === 'mr_edited') {
     const line = { saved: 'You edited the MR text', reset: "You reset the MR text to the factory's", factory_new: "Clean wrote a new MR text; yours is kept. Use the factory's text on the Merge request screen." }[String(record.action)];
     if (line === undefined) {
@@ -446,7 +396,6 @@ function recordLines(record: Record<string, unknown>): string[] {
     const moved = [typeof record.branch === 'string' ? `branch ${record.branch}` : '', typeof record.base === 'string' ? `base ${record.base}` : ''].filter((part) => part !== '');
     return [`${prefix} ${line}${moved.length > 0 ? ` (${moved.join(', ')})` : ''}`];
   }
-  // A quick fix (sf quickfix): asked, then quick (no review) or full (the review round), with why.
   if (record.type === 'quick_fix') {
     if (record.action === 'asked') {
       return [`${prefix} quick fix asked (from ${String(record.from)})`];
@@ -458,13 +407,11 @@ function recordLines(record: Record<string, unknown>): string[] {
     const reasons = Array.isArray(record.reasons) ? record.reasons.map(String).join('; ') : '';
     return [`${prefix} quick fix goes through the full loop: ${oneLine(reasons)}`];
   }
-  // MR preparation committed nothing: the worktree changed since the reviewed iteration.
   if (record.type === 'unreviewed_change') {
     const more = typeof record.more === 'number' && record.more > 0 ? ` and ${record.more} more` : '';
     const what = Array.isArray(record.paths) ? `${record.paths.map(String).join(', ')}${more}` : 'the worktree';
     return [`${prefix} nothing committed: ${oneLine(what)} changed since iteration ${String(record.iteration)} was reviewed; back to review`];
   }
-  // sf serve's pass of merged jobs found the user's merge by hand: the base, the commit's short sha and subject.
   if (record.type === 'merged_on_target' && record.how === 'hand') {
     const commit = typeof record.commit === 'string' ? record.commit.slice(0, 7) : '?';
     return [`${prefix} Merged by hand in ${String(record.target)}: ${commit} ${oneLine(typeof record.subject === 'string' ? record.subject : '')}`.trimEnd()];
@@ -477,6 +424,7 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (e2e !== undefined) {
     return [`${prefix} e2e: ${e2e}`];
   }
+  // Match GitHub and landing waits first or the fallback labels them as waits for the test lane.
   const testRun = githubTestsText(record) ?? laneText(record) ?? testsMergeText(record) ?? testsReusedText(record) ?? mergeCheckedText(record);
   if (testRun !== undefined) {
     return [`${prefix} ${testRun}`];
@@ -519,7 +467,6 @@ function recordLines(record: Record<string, unknown>): string[] {
   return [];
 }
 
-// The non-empty lines of a text, trimmed.
 function textLines(text: string): string[] {
   return text.split('\n').map((line) => line.trim()).filter((line) => line !== '');
 }
@@ -527,7 +474,6 @@ function textLines(text: string): string[] {
 const asRecord = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 
-// The lines of one Codex event of the gate, without the "codex | " prefix.
 function codexLines(event: Record<string, unknown>): string[] {
   const item = asRecord(event.item);
   if (event.type === 'error') {
@@ -565,15 +511,13 @@ function codexLines(event: Record<string, unknown>): string[] {
   return [];
 }
 
-// The short input of a review tool use: the file or pattern it is about, else its JSON.
 export function shortInput(input: unknown): string {
   const fields = asRecord(input);
   const named = ['file_path', 'pattern', 'path'].map((key) => fields[key]).find((value) => typeof value === 'string');
   return oneLine(typeof named === 'string' ? named : JSON.stringify(input ?? {}), INPUT_CHARS);
 }
 
-// The lines of one Claude review message, without the "review | " prefix: its text and
-// tool uses. The verdict has its own record.
+// The Claude review verdict comes from its own event, separate from the assistant messages.
 function reviewLines(message: Record<string, unknown>): string[] {
   if (message.type !== 'assistant') {
     return [];
@@ -589,7 +533,6 @@ function reviewLines(message: Record<string, unknown>): string[] {
   });
 }
 
-// A gate_event or review_message record as reviewer-prefixed lines; a cut one is marked.
 function reviewerLines(record: Record<string, unknown>): string[] {
   const codex = record.type === 'gate_event';
   const body = asRecord(codex ? record.event : record.message);
@@ -603,13 +546,12 @@ function reviewerLines(record: Record<string, unknown>): string[] {
   return lines.map((line) => `${codex ? 'codex' : 'review'} | ${line}`);
 }
 
-// Prints every event; with follow, keeps reading new lines until the signal aborts.
 export async function watchEvents(path: string, follow: boolean, print: (line: string) => void, signal?: AbortSignal): Promise<void> {
   await followLines(path, follow, (raw) => formatEvent(raw).forEach(print), signal);
 }
 
-// Calls onLine with every complete line of the file and its 0-based number; with follow, keeps
-// reading new lines until the signal aborts.
+// Report only newline-terminated lines, numbered from zero.
+// Keep partial lines and UTF-8 characters across reads while the writer appends.
 export async function followLines(path: string, follow: boolean, onLine: (raw: string, index: number) => void, signal?: AbortSignal): Promise<void> {
   let handle;
   try {
@@ -647,7 +589,7 @@ export async function followLines(path: string, follow: boolean, onLine: (raw: s
       }
       try {
         await sleep(POLL_MS, undefined, { signal });
-      } catch { // the sleep was aborted: the follow ends
+      } catch { // Aborting the sleep ends the follow.
         return;
       }
     }

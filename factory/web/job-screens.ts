@@ -1,38 +1,28 @@
-// job-screens.js, the dashboard's second script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/job-screens.ts into dist/web/: what the job page reads, the Task check, the Changes
-// screen, the Merge request screen's draft (job-delivery.js draws the screen) and the Stream. A classic script, loaded in order with defer,
-// sharing the page's globals with the others. This file has no import or export on purpose: the
-// compiler keeps it a script, so its top-level names stay the page's globals.
+// job-screens.js, job details, Changes, merge request drafts, and Stream entries.
 'use strict';
 
-// The message of a thrown value, as the page has always read error.message: an Error of whichever realm
-// (no instanceof: a failed fetch of the tests' fake page throws the test's own TypeError).
+// Read .message across realms, including errors from the test harness.
 const errorMessage = (error: unknown): string => String(isRecord(error) ? error.message : undefined);
 
-// A payload of the server, as web/types.d.ts declares it: the page trusts the server's shape (the
-// fields it reads carry their own checks where the server may leave them out).
+// Server payload types are trusted here. Readers check fields the server can omit.
 function payload<T>(text: string): T {
   return JSON.parse(text) as T;
 }
 
-
-// Whether an element is the page's element of a tag (by its tag name, which the tests' fake page
-// gives too).
+// Use tag names so the check works with the test DOM.
 function isTag<K extends keyof HTMLElementTagNameMap>(node: Element | null, tag: K): node is HTMLElementTagNameMap[K] {
   return node !== null && node.tagName === tag.toUpperCase();
 }
 
-// ---------- The job page: what its header, Stream, stop block and composer read ----------
+// Job details
 
 const verdictOf = (record: ReviewRecord | GateRecord | null | undefined): 'failed' | 'clean' | 'fix' | null | undefined => (record === null || record === undefined ? null : typeof record.error === 'string' ? 'failed' : record.verdict);
 const iterationOf = (detail: JobDetail, number: unknown): IterationRow | null => detail.iterations.find((iteration) => iteration.number === number) ?? null;
-// "10:05" of a timestamp, local time.
+// HH:MM in local time.
 const clock = (ts: unknown): string => localTime(ts).slice(11, 16);
 
-// Whether the Claude review runs on the job: its claude_review, true when absent.
 const claudeOn = (job: { claude_review?: boolean } | null | undefined): boolean => job?.claude_review !== false;
 
-// The leftovers' items: the ledger's entries, the gate's items.
 interface Leftovers {
   items: Array<LedgerEntry | ReviewItem>;
   error: string | null;
@@ -40,8 +30,8 @@ interface Leftovers {
   ledger?: true;
   limit?: true;
 }
-// The Codex items the gate asked for on the job's last iteration, or its error: what Accept and
-// prepare MR goes without. ran is false when no gate ran on it (the budget was used up first).
+// At a limit or ledger stop, the ledger supplies the leftovers. Otherwise ran is false
+// when the current iteration has no gate record.
 function gateLeftovers(detail: JobDetail): Leftovers {
   if (detail.job.stop_group === 'limit') {
     return limitLeftovers(detail);
@@ -56,28 +46,21 @@ function gateLeftovers(detail: JobDetail): Leftovers {
   return typeof gate.error === 'string' ? { items: [], error: gate.error, ran: true } : { items: gate.items ?? [], error: null, ran: true };
 }
 
-// The ledger's findings an Accept over a ledger stop goes without: open entries, the
-// fixes the user decided and the disputed contests.
 function ledgerOpen(detail: JobDetail): LedgerEntry[] {
   return (detail.ledger ?? []).filter((entry) => entry.status === 'open' || entry.status === 'user_fix' || (entry.status === 'contested' && entry.dispute !== null));
 }
 
-// What an Accept at the Fix round limit goes without, as the factory's #ledgerUnapplied
-// decides it: the ledger's open entries alone (the refused Fix wrote its items there), no
-// fix the user decided and no disputed contest.
+// Match src/stop-findings.ts acceptUnapplied for the Fix round limit.
 function limitLeftovers(detail: JobDetail): Leftovers {
   return { items: (detail.ledger ?? []).filter((entry) => entry.status === 'open'), error: null, ran: true, limit: true };
 }
 
-// The suggestions the simplification pass offers on the job's last iteration, for the
-// stop block and the confirmations of Simplify and of Skip (accept).
 function offeredSuggestions(detail: JobDetail): { items: Suggestion[]; suggestions: true } {
   const record = iterationOf(detail, detail?.job?.iteration)?.simplify ?? null;
   return { items: Array.isArray(record?.suggestions) ? record.suggestions : [], suggestions: true };
 }
 
-// The user's override of the gate that still stands: the newest gate-override.json, unless
-// a later iteration was reviewed by the gate again; null when there is none.
+// A gate record supersedes overrides from earlier iterations.
 function standingOverride(detail: JobDetail): GateOverride | null {
   for (const iteration of [...detail.iterations].reverse()) {
     if (iteration.gate_override !== null && iteration.gate_override !== undefined) {
@@ -90,11 +73,9 @@ function standingOverride(detail: JobDetail): GateOverride | null {
   return null;
 }
 
-// The notice of a paused job whose Task file changed since the Implementer was last given it; a paused
-// MR preparation keeps the copy it had.
+// Resuming MR preparation keeps the Task copy that preparation began with.
 const TASK_CHANGED = (job: JobRow): string => `Task file changed since the job started: ${job.paused?.from === 'preparing_mr' ? 'MR preparation goes on with the previous copy' : 'Resume hands the change to the Implementer and the reviewers'}.`;
 
-// What moves a paused job on, after "Paused by you during iteration N".
 function pausedNext(job: JobRow): string {
   const step = job.paused?.step;
   const again = step === 'turn' ? 'Resume continues the same session (with your message, if you write one below)'
@@ -102,7 +83,6 @@ function pausedNext(job: JobRow): string {
   return `${again}; Restart starts the ticket again from its current Task file`;
 }
 
-// What moves a job parked on a usage limit or an expired Claude login (its retry time is in its sentence) on.
 function parkedNext(job: JobRow): string {
   const turn = job.paused?.from === 'working';
   if (job.limit?.reset_seen === true || job.limit?.kind === 'login') {
@@ -111,16 +91,13 @@ function parkedNext(job: JobRow): string {
   return `The factory resumes it then; Resume now goes on before the reset${turn ? ' (with your message, if you write one below)' : ''}`;
 }
 
-// The sentence of the job page's header and composer: sentence(), and for a paused or parked job
-// what moves it on. reviewers: who reviews a job awaiting its reviews (job-rounds.ts reviewersNow).
 const headSentence = (job: JobRow, reviewers?: ReviewersNow): string => (job.state === 'paused' ? `${sentence(job)}. ${pausedNext(job)}`
   : job.state === 'waiting_limit' ? `${sentence(job)}. ${parkedNext(job)}` : sentence(job, reviewers));
 
-// A parked job's reset time, HH:MM in local time, or null.
 const limitClock = (job: JobRow): string | null => (typeof job.limit?.resets_at === 'string' ? clock(job.limit.resets_at) : null);
 const LIMIT_PROVIDERS: Readonly<Record<string, string>> = { claude: 'Claude', codex: 'Codex' };
 
-// A merge request's URL as a link when it is https, else as text.
+// Only HTTPS URLs become clickable.
 function mrLink(mr: { url: string }): HTMLElement {
   if (typeof mr.url === 'string' && /^https:\/\/[^\s]+$/.test(mr.url)) {
     const link = el('a', 'mono', mr.url);
@@ -132,7 +109,6 @@ function mrLink(mr: { url: string }): HTMLElement {
   return el('span', 'mono', String(mr.url));
 }
 
-// What the host said of the merge request: "open, mergeable, checks 2 passed" or why not.
 function mrStatusText(status: MergeRequestStatus): string {
   const parts = [`#${status.number} ${status.state}${status.draft ? ' (draft)' : ''}`];
   if (status.state === 'open') {
@@ -144,34 +120,31 @@ function mrStatusText(status: MergeRequestStatus): string {
   return `On the host: ${parts.join(', ')}.`;
 }
 
-// ---------- Task check ----------
+// Task check
 
-// A ticket's last check as the factory has it; null when it has none to show (no Task checks, no
-// Task file).
+// A failed read returns null. A view with check: null has no record, but may show a running check.
 async function readCheck(key: string): Promise<CheckView | null> {
   try {
     return payload<CheckView>(await getText(`api/tickets/${jobPath(key)}/check`));
-  } catch { // the check cannot be read: none to show
+  } catch { // Failed or invalid response: there is no check view to show.
     return null;
   }
 }
 
-// Check: one request per ticket at a time; the card shows the check running, then its verdict.
 async function checkTicket(row: { workspace: string; ticket: string }): Promise<void> {
   const key = `${row.workspace}/${row.ticket}`;
   await setupRequest(`check:${key}`, `api/tickets/${jobPath(key)}/check`, {}, 'toast', () =>
     ({ level: 'ok', text: `Checking ${key}: a read-only Claude session reads the Task file and the repository; the card shows the verdict when it ends. It only advises: Start stays yours.` }));
 }
 
-// ---------- The Changes screen: the prototype's file tree, diff pane and iteration selector ----------
+// Changes
 
-// Report: preformatted, Markdown headings bold (the Stream's changes entries and the MR text).
 function renderReport(text: string): HTMLSpanElement[] {
   return text.split('\n').map((line) => el('span', /^#{1,6}\s/.test(line) ? 'heading' : '', `${line}\n`));
 }
 
-// The Report or the Patch of an iteration, loaded once per job; undefined when the selection
-// changed while it loaded.
+// Cache the result, including read errors, for the current selection.
+// Return undefined if the job key differs when the read finishes.
 async function iterationText(key: string, number: number, view: 'report' | 'patch'): Promise<string | undefined> {
   const cacheKey = `${number}/${view}`;
   let text = state.cache.get(cacheKey);
@@ -189,8 +162,7 @@ async function iterationText(key: string, number: number, view: 'report' | 'patc
   return text;
 }
 
-// localStorage as the prototype's store: a browser that refuses it keeps the default, and keeps
-// nothing set or removes nothing.
+// Blocked storage reads return the default and writes do nothing.
 const store = {
   get: (name: string): string | null => storageCall(() => localStorage.getItem(name), null),
   set: (name: string, value: string): void => storageCall(() => localStorage.setItem(name, value), undefined),
@@ -199,41 +171,33 @@ const store = {
 function storageCall<T>(run: () => T, refused: T): T {
   try {
     return run();
-  } catch { // storage refused (private mode, full or blocked)
+  } catch { // Storage may be blocked or full, so use the fallback.
     return refused;
   }
 }
 const DIFF_MODE_KEY = 'sf-diff-mode';
-// A narrow window (below 768 px; app.css has the same query). Without matchMedia (the test
-// stand-in) it does not apply.
+// Keep this breakpoint in sync with app.css.
 const NARROW_QUERY = '(max-width: 767px)';
 const media = (query: string): boolean => typeof matchMedia === 'function' && matchMedia(query).matches === true;
-// Below 768 px the diff is unified, whatever was chosen; the choice stays stored for a
-// wider window.
+// Force unified on narrow screens while preserving the choice for wider screens.
 const diffLayout = (): 'side' | 'uni' => (media(NARROW_QUERY) ? 'uni' : ui.cx.mode);
 
-// What the Changes screen read: 'loading', the server's answer, or { error } when it failed.
 interface CxError {
   error: string;
 }
 type CxRead<T> = 'loading' | CxError | T;
-// The index of the job's iterations as read, or its error.
 type CxIndex = ChangesIndex | CxError;
 const isCxError = (value: unknown): value is CxError => isRecord(value) && typeof value.error === 'string';
-// A view of the Changes screen: All changes, or an iteration's.
 type CxView = 'all' | number;
 
-// core.ts's PageState keeps the Changes data and the Stream's entries untyped (unknown: its
-// types change only for a shared helper). This file alone writes them, so these read them back as
-// the types it writes: the index (cxIndex), the reads (cxGet), the line diffs (getDiff) and the
-// entries (takeEntries).
+// Only this module writes the Changes caches and Stream entries, so these casts match its writes.
 const cxIndexOf = (data: CxData): CxIndex | null => data.index as CxIndex | null;
 const cxLists = (): Map<string, CxRead<ChangesList>> => state.cx.lists as Map<string, CxRead<ChangesList>>;
 const cxSides = (): Map<string, CxRead<FileVersion>> => state.cx.sides as Map<string, CxRead<FileVersion>>;
 const cxDiffs = (): Map<string, LineDiff> => state.cx.diffs as Map<string, LineDiff>;
 const shownEntries = (): ShownEntry[] => state.entries as ShownEntry[];
 
-// Reads path into map at id once; done runs when it arrives for the same job's data.
+// Apply the response only to the same Changes state and an entry that is waiting for it.
 function cxGet<T>(map: Map<string, CxRead<T>>, id: string, path: string, done: () => void): CxRead<T> {
   const known = map.get(id);
   if (known !== undefined) {
@@ -250,9 +214,7 @@ function cxGet<T>(map: Map<string, CxRead<T>>, id: string, path: string, done: (
   return 'loading';
 }
 
-// The index of the job's iterations, read again when the job's iteration or state changes (a new
-// iteration, a rebase); the one read before stays shown until the new one arrives. A new index
-// whose bases differ from the old one's drops the lists and sides read against them.
+// Keep the old index visible during refresh. A changed base invalidates file and diff caches.
 function cxIndex(): CxIndex | null {
   const job = shownJob();
   if (job === null) {
@@ -285,8 +247,6 @@ function cxIndex(): CxIndex | null {
   return cxIndexOf(data);
 }
 
-// The key of the job open on its page. The Changes screen reads only while one is open; without one
-// it throws, as reading the missing key always did.
 function openKey(): string {
   if (state.key === null) {
     throw new Error('No job is open');
@@ -299,8 +259,7 @@ function itersOf(): ChangesIndex['iterations'] {
   return index !== null && !isCxError(index) && Array.isArray(index.iterations) ? index.iterations : [];
 }
 
-// The last iteration of the index. Its callers run only once the index has one; without one it
-// throws, as reading .n of the missing last one always did.
+// Call only after the index has an iteration.
 function cxLastIteration(its: ChangesIndex['iterations']): ChangesIndex['iterations'][number] {
   const last = its.at(-1);
   if (last === undefined) {
@@ -309,15 +268,13 @@ function cxLastIteration(its: ChangesIndex['iterations']): ChangesIndex['iterati
   return last;
 }
 
-// The pair of a view: All changes is the last iteration's base against it, Iteration 1 its base
-// against it, Iteration N iteration N - 1 against N.
+// All changes compares the latest iteration with its own base, which may have moved.
 function viewPair(view: CxView): ['base' | number, number] {
   const its = itersOf();
   const to = view === 'all' ? cxLastIteration(its).n : view;
   return [view === 'all' || to === 1 ? 'base' : to - 1, to];
 }
 
-// The file list of a view: 'loading', { error } or { files, more }.
 function listOf(view: CxView): CxRead<ChangesList> {
   const [from, to] = viewPair(view);
   return cxGet(cxLists(), `${from}|${to}`, `api/jobs/${jobPath(openKey())}/changes?from=${from}&to=${to}`, () => {
@@ -332,7 +289,7 @@ function changeSet(view: CxView | undefined): ListedFile[] {
   return list !== null && list !== 'loading' && !isCxError(list) && Array.isArray(list.files) ? list.files : [];
 }
 
-// The two sides of a view, as the file route names them: "base:<N>" (the base of iteration N) or "<N>".
+// base:<N> is the page's key for the file route's at=base&of=<N>.
 function sidesOf(view: CxView): [string, string] {
   const [from, to] = viewPair(view);
   return [from === 'base' ? `base:${to}` : String(from), String(to)];
@@ -347,7 +304,6 @@ function sideOf(side: string, path: string): CxRead<FileVersion> {
   });
 }
 
-// The lines of one side ("<side>|<path>"): none when the file is absent there.
 const linesOf = (id: string): string[] => {
   const version = cxSides().get(id);
   if (version === undefined || version === 'loading' || isCxError(version) || version.kind !== 'text') {
@@ -360,10 +316,8 @@ const linesOf = (id: string): string[] => {
   return ls;
 };
 
-// An edit: '=' keeps line i of A as line j of B, '-' removes line i of A, '+' adds line j of B (-1:
-// no line on that side).
+// Diff line indexes are zero-based. -1 means the side has no line.
 type DiffOp = ['=' | '-' | '+', number, number];
-// A file's line diff: the edits, the two sides' lines and the counts of added and removed lines.
 interface LineDiff {
   ops: DiffOp[];
   A: string[];
@@ -371,14 +325,10 @@ interface LineDiff {
   add: number;
   del: number;
 }
-// The value at an index of V or of a trace row. Every index the algorithm reads is in range
-// (V has 2 * max + 3 slots, a trace row 2 * d + 3), so the 0 never applies: it only gives the
-// typed array's read a number type. Likewise trace has a row for every dd up to d, so the walk back
-// never takes V's place for one.
+// Myers reads only in-range slots and saves every trace row before walking back.
+// The typed-array and trace fallbacks satisfy TypeScript's indexed access checks.
 const vAt = (row: Int32Array, index: number): number => row[index] ?? 0;
-// ---- line diff (Myers, with common prefix and suffix trimmed first), the prototype's. One change:
-// off is max + 1 (the prototype's max), so the trace's slice at d = max starts at 0, not at -1 (a
-// one-line replacement read the wrong trace).
+// The extra slot in off keeps the trace slice from starting below zero at maximum distance.
 function myers(A: readonly string[], B: readonly string[]): DiffOp[] {
   const N = A.length, M = B.length;
   if (!N) return B.map((_, j): DiffOp => ['+', -1, j]);
@@ -409,7 +359,6 @@ function myers(A: readonly string[], B: readonly string[]): DiffOp[] {
   }
   return [];
 }
-// A file of the diff pane: its path and its two sides ("<side>|<path>").
 interface DiffFile {
   path: string;
   a: string;
@@ -431,23 +380,16 @@ function getDiff(f: DiffFile): LineDiff {
   cxDiffs().set(key, d);
   return d;
 }
-// A diff cell's content: text, and the changed words as spans.
 type CellParts = Array<string | HTMLElement>;
-// The changed words of a line pair: the part between the common prefix and suffix, as nodes.
 function wordHl(a: string, b: string): [CellParts, CellParts] {
   let p = 0; while (p < a.length && p < b.length && a[p] === b[p]) p++;
   let s = 0; while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
   const wrap = (t: string, cls: string): CellParts => { const m = t.slice(p, t.length - s); return [t.slice(0, p), ...(m ? [el('span', cls, m)] : []), t.slice(t.length - s)].filter((part) => part !== ''); };
   return [wrap(a, 'w-del'), wrap(b, 'w-add')];
 }
-// A run of the diff: unchanged lines, or the removed and added lines of a change.
 type DiffSeg = { t: 'eq'; rows: DiffOp[] } | { t: 'chg'; dels: number[]; adds: number[] };
-// The diff of a file as rows (the prototype's diffHtml, built as nodes): side-by-side or unified,
-// unchanged runs folded to "⋯ N unchanged lines" with 3 lines of context, none at the file's edges.
-// The line a last review comment's link opened (ui.cx.line, of this file): the row with that
-// new-side number is marked (class target, id cx-line) and its unchanged run is not folded in this
-// draw (ui.cx.unfolded stays as it is). The indexes into ops, A, B and a change's lines are in
-// range: the ?? fallbacks never apply and only give the reads their types.
+// Keep an unchanged run open if it contains the linked line, without changing its saved fold state.
+// The ?? fallbacks for line text and word highlights only satisfy TypeScript's index checks.
 function diffHtml(f: DiffFile): HTMLElement {
   const d = getDiff(f); const { A, B, ops } = d;
   const side = diffLayout() === 'side', C = 3;
@@ -455,14 +397,12 @@ function diffHtml(f: DiffFile): HTMLElement {
   for (let i = 0; i < ops.length;) {
     const first = ops[i];
     if (first === undefined) break;
-    // ops[i] is undefined exactly when i reached ops.length.
     if (first[0] === '=') { const s: DiffSeg = { t: 'eq', rows: [] }; for (let o = ops[i]; o !== undefined && o[0] === '='; o = ops[++i]) s.rows.push(o); segs.push(s); }
     else { const s: DiffSeg = { t: 'chg', dels: [], adds: [] }; for (let o = ops[i]; o !== undefined && o[0] !== '='; o = ops[++i]) { if (o[0] === '-') s.dels.push(o[1]); else s.adds.push(o[2]); } segs.push(s); }
   }
   const ln = (n: number | null): HTMLElement => el('span', 'ln', n === null ? '' : String(n));
   const cell = (cls: string, parts: CellParts): HTMLElement => { const c = el('span', cls); c.append(...parts); return c; };
   const target = ui.cx.line !== null && ui.cx.line.path === f.path ? ui.cx.line.line : null;
-  // Whether the new-side index bi is the target line; a row whose new-side index is bi, marked when it is.
   const isTarget = (bi: number | null | undefined): boolean => target !== null && bi != null && bi + 1 === target;
   const mark = (r: HTMLElement, bi: number | null | undefined): HTMLElement => { if (isTarget(bi)) { r.classList.add('target'); r.id = 'cx-line'; } return r; };
   const rowOf = (cls: string, ...cells: HTMLElement[]): HTMLElement => { const r = el('div', cls); r.append(...cells); return r; };
@@ -495,14 +435,11 @@ function diffHtml(f: DiffFile): HTMLElement {
   return node;
 }
 
-// ---- the tree
+// File tree
 function visibleFiles(): { all: ListedFile[]; files: ListedFile[] } { const all = changeSet(ui.cx.view); const q = ui.cx.q.toLowerCase(); return { all, files: q ? all.filter((f) => f.path.toLowerCase().includes(q)) : all }; }
-// A row of the tree: a folder (its path, its name compacted, its depth, its file count, its parent
-// row and whether it is open) or a file (the flat list's have no parent).
 type TreeRow =
   | { id: string; type: 'dir'; path: string; name: string; depth: number; count: number; parent: string | null; open: boolean }
   | { id: string; type: 'file'; f: ListedFile; depth: number; parent?: string | null };
-// A folder of the tree as it is built: its folders by name and its files.
 interface TreeDir {
   dirs: Map<string, TreeDir>;
   files: ListedFile[];
@@ -516,7 +453,7 @@ function treeRows(files: ListedFile[]): TreeRow[] {
   const walk = (node: TreeDir, prefix: string, depth: number, parent: string | null): void => {
     for (const [name, child] of [...node.dirs].sort((a, b) => a[0].localeCompare(b[0]))) {
       let nm = name, c = child, full = prefix + name;
-      // A folder with no file and one folder takes that folder's name (its one entry is there).
+      // Compact chains of folders that have no files of their own.
       for (let only = [...c.dirs][0]; c.files.length === 0 && c.dirs.size === 1 && only !== undefined; only = [...c.dirs][0]) { const [n2, c2] = only; nm += '/' + n2; full += '/' + n2; c = c2; }
       const id = 'd:' + full;
       out.push({ id, type: 'dir', path: full, name: nm, depth, count: count(c), parent, open: !ui.cx.collapsed.has(full) });
@@ -528,8 +465,6 @@ function treeRows(files: ListedFile[]): TreeRow[] {
   return out;
 }
 const LETTER: Readonly<Record<string, string>> = { modified: 'M', added: 'A', deleted: 'D' };
-// One row of the tree: a folder (▾/▸, its name compacted, its file count) or a file (M/A/D, its
-// name, its folder in the flat list, a binary or unavailable tag, +a −d), its depth as --d.
 function rowHtml(r: TreeRow): HTMLElement {
   const cur = ui.cx.cursor === r.id;
   const li = el('li');
@@ -568,18 +503,14 @@ function renderTree(focus?: boolean): void {
   const more = list !== 'loading' && !isCxError(list) && list.more === true;
   byId('cxsum').replaceChildren(el('b', '', `${all.length} files`), `: ${n('modified')} modified, ${n('added')} added, ${n('deleted')} deleted · `, el('span', 'a', `+${add}`), ' ', el('span', 'r', `−${del}`),
     ...(files.length !== all.length ? [` · ${files.length} match`] : []), ...(more ? [' · the first 3000 files only'] : []));
-  // The focus stays in the tree when it was there: on the cursor's row.
+  // Restore focus to the cursor after replacing the tree rows.
   const inTree = byId('tlist').contains(document.activeElement);
   byId('tlist').replaceChildren(...(rows.length ? rows.map(rowHtml) : [el('li', 'dempty', 'No file matches the filter.')]));
   const node = [...byId('tlist').querySelectorAll<HTMLElement>('.trow')].find((row) => row.dataset.trow === ui.cx.cursor);
   if (node) { node.scrollIntoView({ block: 'nearest' }); if (focus || inTree) node.focus(); }
 }
 function iterLabel(v: CxView): string { const last = itersOf().at(-1); return v === 'all' ? `All changes (final${last ? ', after iteration ' + last.n : ''})` : `Iteration ${v}${v > 1 ? ` (Fix ${v - 1})` : ''}`; }
-// A commit in a note, short (12 characters, as elsewhere on the page).
 const shortCommit = (commit: string): string => commit.slice(0, 12);
-// The diff pane's toolbar (◀ ⇧F7, F7 ▶, the path, i/n · status, the iteration selector, the
-// layout, Collapse unchanged) and its body: the notes and the diff of the selected file, its two
-// sides read from the file route when it is selected.
 function renderDiffPane(): void {
   if ($('dtool') === null) return;
   const { files } = visibleFiles();
@@ -625,7 +556,7 @@ function renderDiffPane(): void {
   const notes: HTMLElement[] = [];
   if (f.status === 'deleted') notes.push(el('div', 'dnote', 'Deleted file: the old content, all removed.'));
   else if (f.status === 'added') notes.push(el('div', 'dnote', 'New file: all added.'));
-  // A conflict-resolved rebase between iteration N - 1 and N: this view also shows the upstream changes.
+  // A changed base puts upstream changes in the iteration diff too.
   if (ui.cx.view !== 'all' && ui.cx.view > 1) {
     const view = ui.cx.view;
     const before = its.find((x) => x.n === view - 1)?.base_commit, after = its.find((x) => x.n === view)?.base_commit;
@@ -634,13 +565,11 @@ function renderDiffPane(): void {
   const [a, b] = sidesOf(ui.cx.view);
   const versions = [sideOf(a, f.path), sideOf(b, f.path)];
   const message = (text: string): void => { body.replaceChildren(...notes, el('div', 'dempty', text)); body.scrollTop = 0; };
-  // The line a comment's link opened (ui.cx.line) waits while the file loads; any other draw of a
-  // file uses it up, so a later draw is at the top without a mark.
+  // Keep a linked line until both file reads settle, then use it once.
   if (versions.includes('loading')) return message('Loading…');
   const messageUsingLine = (text: string): void => { ui.cx.line = null; message(text); };
   const failed = versions.find(isCxError);
   if (failed) return messageUsingLine(`Could not load the file: ${failed.error}`);
-  // Neither side is loading or failed: both are the file's versions.
   const read = versions.filter((v): v is FileVersion => v !== 'loading' && !isCxError(v));
   const unavailable = read.find((v): v is Extract<FileVersion, { kind: 'unavailable' }> => v.kind === 'unavailable');
   if (unavailable) return messageUsingLine(unavailable.reason);
@@ -648,7 +577,6 @@ function renderDiffPane(): void {
   if (read.some((v) => v.kind === 'too_large')) return messageUsingLine('Larger than 1 MiB: not shown.');
   if (f.unavailable) return messageUsingLine('This file is not available.');
   if (f.status === 'modified' && diffLayout() === 'side') {
-    // A file is shown only once the index has an iteration.
     const index = cxIndexOf(state.cx);
     const baseRef = index === null || isCxError(index) ? '' : index.base?.ref ?? '';
     const split = el('div', 'dnote split');
@@ -662,8 +590,6 @@ function renderDiffPane(): void {
   if (marked) marked.scrollIntoView({ block: 'center' });
   else body.scrollTop = 0;
 }
-// The Changes screen: the empty states, else the tree, the divider and the diff pane, built once
-// and redrawn in place.
 function renderChanges(focusTree?: boolean): void {
   const job = shownJob(); const node = byId('scrChanges');
   if (job === null) return;
@@ -721,7 +647,7 @@ function renderChanges(focusTree?: boolean): void {
     renderDiffPane();
     return;
   }
-  // A path link's file that did not change in its iteration: All changes.
+  // Fall back to All changes once the iteration list confirms the linked file is absent.
   if (ui.cx.check !== null) {
     const path = ui.cx.check;
     ui.cx.check = null;
@@ -741,8 +667,6 @@ function selectRow(id: string | null, focus: boolean): void {
   if (id && id.startsWith('f:')) { const p = id.slice(2); if (p !== ui.cx.sel) { ui.cx.sel = p; renderDiffPane(); } }
   renderTree(focus);
 }
-// The tree's keys: Up and Down move, Left closes a folder or goes to the parent, Right opens a
-// folder or goes into it, Enter opens or closes a folder, or shows the file's diff.
 function treeKey(ev: KeyboardEvent): boolean {
   const rows = ui.cx.rows || []; const i = rows.findIndex((r) => r.id === ui.cx.cursor); const r = rows[i];
   if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); const n = rows[Math.max(0, Math.min(rows.length - 1, i + (ev.key === 'ArrowDown' ? 1 : -1)))]; if (n) selectRow(n.id, true); return true; }
@@ -752,7 +676,7 @@ function treeKey(ev: KeyboardEvent): boolean {
   if (ev.key === 'Enter') { ev.preventDefault(); if (r.type === 'dir') { if (r.open) ui.cx.collapsed.add(r.path); else ui.cx.collapsed.delete(r.path); renderTree(true); } else { selectRow(r.id, false); byId('dbody').focus(); } return true; }
   return false;
 }
-// F7 / Shift+F7 and n / p: the next or previous file of the list, the folders on the way opened.
+// Open the destination's visible parent rows before moving the cursor.
 function fileStep(d: number): void {
   const { files } = visibleFiles();
   const i = files.findIndex((f) => f.path === ui.cx.sel); const n = files[i + d];
@@ -760,9 +684,7 @@ function fileStep(d: number): void {
   for (const r of (ui.cx.rows || [])) if (r.type === 'dir' && n.path.startsWith(r.path + '/')) ui.cx.collapsed.delete(r.path);
   selectRow('f:' + n.path, false);
 }
-// Open the Changes screen on a file, at an iteration when that file changed in it (All changes
-// otherwise, decided once that iteration's list is read), the folders on the way opened; with a
-// line (a last review comment's, of the new side), that file's next draw marks it and shows it.
+// A linked line is a one-based line number on the new side of the diff.
 function openChanges(path: string | null | undefined, it: string | null | undefined, line: number | null = null): void {
   if (ui.job === null) return;
   ui.cx.q = '';
@@ -775,15 +697,13 @@ function openChanges(path: string | null | undefined, it: string | null | undefi
   if (path) { ui.cx.sel = path; for (const p of [...ui.cx.collapsed]) if (path.startsWith(p + '/')) ui.cx.collapsed.delete(p); }
   go(ui.job, 'changes');
 }
-// The divider between the tree and the diff: dragged with the pointer, Arrow Left and Right with
-// the keyboard; the width (--tree-w on the page) is kept for the page's life.
+// The tree width is kept for the life of the page.
 let treeW = 320;
 function treeWidth(width: number): void {
   treeW = Math.round(width);
   document.documentElement.style.setProperty('--tree-w', `${treeW}px`);
 }
-// An event's target that is an element (it has closest). No instanceof: the tests' fake page has no
-// element classes.
+// Check for closest because the test DOM has no element classes.
 const isElement = (target: EventTarget | null): target is Element => target !== null && 'closest' in target && typeof target.closest === 'function';
 function onDividerDown(ev: PointerEvent): void {
   const d = isElement(ev.target) ? ev.target.closest<HTMLElement>('#vdiv') : null; if (!d) return;
@@ -798,7 +718,6 @@ function dividerKey(ev: KeyboardEvent): void {
   treeWidth(Math.max(200, w + (ev.key === 'ArrowLeft' ? -32 : 32)));
 }
 
-// One review item as a list entry: the path as code, the problem, and what is expected.
 function itemEntry(item: { id?: string | null; path: string; problem: string; expected: string }, expected = true): HTMLElement {
   const entry = el('li');
   if (typeof item.id === 'string') {
@@ -808,13 +727,9 @@ function itemEntry(item: { id?: string | null; path: string; problem: string; ex
   return entry;
 }
 
-// ---------- The Merge request screen's draft (job-delivery.js draws the screen) ----------
+// Merge request drafts
 
-// Per job ("<ws>/<ticket>"): the mr-view last read (the server's) and its signature, the draft
-// (title, body, branch, base; kept across screens), the saved values the draft is compared with,
-// the factory's text, the tab (Edit or Preview), whether the diff against the factory's text is
-// shown, the save's outcome, the action under way, the read under way and its error.
-// The fields of the draft the factory saves.
+// Keep drafts per job across screen changes.
 type MrField = 'title' | 'body' | 'branch' | 'base';
 interface MrDraft {
   view: MrView | null;
@@ -832,7 +747,6 @@ interface MrDraft {
   load: object | null;
   error: string | null;
 }
-// A job's MR state once its mr-view was read.
 type LoadedMr = MrDraft & { view: MrView };
 const mrLoaded = (m: MrDraft): m is LoadedMr => m.view !== null;
 const MR = new Map<string, MrDraft>();
@@ -850,11 +764,9 @@ function mrState(key: string): MrDraft {
 const MR_FIELDS: readonly MrField[] = ['title', 'body', 'branch', 'base'];
 const mrEdited = (m: MrDraft): boolean => m.view !== null && m.view.edited === true;
 const mrDirty = (m: MrDraft): boolean => m.view !== null && MR_FIELDS.some((k) => m[k] !== m.saved[k]);
-// Whether the text has the section ## Testing, with the rule on manual checks: a template of the
-// workspace's own may leave it out (src/mr-form.ts hasTesting).
+// A workspace template can omit Testing and disable manual-check validation.
 const hasTesting = (rules: MrView['rules']): boolean => !rules.exact_headings || rules.required_headings.includes('## Testing');
-// The lines of the ## Testing section of a text, as the factory reads them (src/rules.ts sectionLines):
-// by a template of the workspace's own, its heading is not one in a code fence (src/mr-form.ts testingLines).
+// Exact-heading templates ignore Testing headings inside code fences.
 function testingSection(rules: MrView['rules'], text: string): string[] {
   const lines = text.replace(/\r/g, '').split('\n');
   let fenced = false;
@@ -876,11 +788,10 @@ function testingSection(rules: MrView['rules'], text: string): string[] {
   }
   return out;
 }
-// The rules come with mr-view (src/rules.ts, and the form of the job's merge request, src/mr-form.ts);
-// the page keeps no copy of them, only the reading of the headings (mrHeadings).
+// Read the pattern and flags from mr-view so the draft uses the server's manual-claim rule.
 const manualClaim = (rules: MrView['rules']): RegExp => new RegExp(rules.manual_claim.source, rules.manual_claim.flags);
 const NOT_CHECKED = /^\s*(?:[-*+]\s+)?not checked:/i;
-// The headings of the second level of a text, as the factory reads them (src/mr-form.ts mrHeadings).
+// Match the heading parser in src/mr-form.ts.
 function mrHeadings(text: string): string[] {
   let fenced = false;
   return text.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => {
@@ -891,8 +802,6 @@ function mrHeadings(text: string): string[] {
     return !fenced && line.startsWith('## ');
   });
 }
-// The problems of the draft's headings: one for each that is missing, or, with a template of the
-// workspace's own, one when they are not exactly its headings.
 function headingProblems(rules: MrView['rules'], body: string): string[] {
   const required = rules.required_headings;
   if (!rules.exact_headings) {
@@ -903,7 +812,7 @@ function headingProblems(rules: MrView['rules'], body: string): string[] {
   return found.length === required.length && found.every((heading, index) => heading === required[index]) ? []
     : [`It must have exactly these ## headings, in this order: ${required.map((heading) => heading.slice('## '.length)).join(', ')}.`];
 }
-// Every problem of the draft, each with its field, in the server's words (src/mr.ts mrProblems).
+// Check the draft locally. The saved view carries the server's full list.
 function mrProblems(m: LoadedMr): MrProblem[] {
   const rules = m.view.rules;
   const p: MrProblem[] = [];
@@ -931,11 +840,11 @@ function mrProblems(m: LoadedMr): MrProblem[] {
   }
   return p;
 }
-// The problems shown: the draft's while it has unsaved changes, else the server's list of the saved text.
+// Keep the server's validation for saved text.
 const mrShownProblems = (_j: JobRow, m: LoadedMr): MrProblem[] => (mrDirty(m) ? mrProblems(m) : m.view.problems);
 
-// The mark of a Preview list line (md's mark): a "Not checked:" line, a manual check claimed as run
-// (none where the text has no ## Testing: the steps of another section are no claim).
+// With Testing enabled, Preview can flag claims of manual checks in any list item.
+// Validation looks for those claims only in ## Testing.
 function mdMark(raw: string): string {
   const m = state.key === null ? undefined : MR.get(state.key);
   if (NOT_CHECKED.test(raw)) {
@@ -947,8 +856,6 @@ function mdMark(raw: string): string {
   return '';
 }
 
-// The line diff of two texts (myers), unified, drawn as the Changes screen draws one; "No
-// difference." when they are the same.
 function textDiffHtml(a: string, b: string): HTMLElement {
   const A = a.split('\n');
   const B = b.split('\n');
@@ -969,13 +876,11 @@ function textDiffHtml(a: string, b: string): HTMLElement {
       : row('r add', ln(null), ln(k + 1), el('span', 'sg', '+'), el('span', 'c', B[k])))));
   return node;
 }
-// A title and body as the commit message: the title, a blank line and the body.
 const messageOf = (message: { title: string; body: string }): string => (message.body === '' ? message.title : `${message.title}\n\n${message.body}`);
 
-// Reads the job's mr-view. adopt: 'all' puts the saved values in the draft (after a save), 'text'
-// the title and the text only (after a reset); without it the draft follows the view only while it
-// has no unsaved change. An answer that an even later read overtook is dropped.
-// sent: with 'all', the draft a save sent; a field typed into since then keeps the typing.
+// Discard responses overtaken by a newer read. A clean draft takes all saved fields.
+// For a dirty draft, 'all' updates fields that still match sent, or all fields if sent is absent.
+// 'text' updates only the title and body. A null adopt keeps all draft edits.
 async function loadMr(key: string, adopt: 'all' | 'text' | null = null, sent?: Record<MrField, string>): Promise<void> {
   const m = mrState(key);
   const token = {};
@@ -1023,11 +928,10 @@ async function loadMr(key: string, adopt: 'all' | 'text' | null = null, sent?: R
   }
 }
 
-// The field that had the focus keeps it (and its selection) across a redraw.
+// Restore focus and selection to the replacement field after a redraw.
 function keepField(work: () => void): void {
   const active = document.activeElement;
   const id = active?.id;
-  // A text field's selection; undefined for every other element.
   const start = active !== null && 'selectionStart' in active ? active.selectionStart : undefined;
   const end = active !== null && 'selectionEnd' in active ? active.selectionEnd : undefined;
   work();
@@ -1040,7 +944,6 @@ function keepField(work: () => void): void {
   }
 }
 
-// A field of the form: its label, the control, the hint and its .bad line.
 function mrField(label: string, control: HTMLElement, hint: string, err: MrField): HTMLElement {
   const field = el('div', 'fld');
   const name = el('label', '', label);
@@ -1050,7 +953,6 @@ function mrField(label: string, control: HTMLElement, hint: string, err: MrField
   field.append(name, control, el('span', 'hint', hint), bad);
   return field;
 }
-// A one-line field of the form, monospaced, without spell checking.
 function mrTextInput(id: string, value: string, disabled: boolean): HTMLInputElement {
   const input = el('input', 'mono');
   input.id = id;
@@ -1061,9 +963,6 @@ function mrTextInput(id: string, value: string, disabled: boolean): HTMLInputEle
   return input;
 }
 
-// The form of the Merge request screen (job-delivery.js renderMr): the branch and the base, the
-// title, the tall description with Edit | Preview and the diff against the factory's text, and the
-// row of Save (saveRowNodes, drawn by renderMrChecks).
 function textCard(_j: JobRow, m: LoadedMr): HTMLElement {
   const v = m.view;
   const ro = !v.editable;
@@ -1085,7 +984,6 @@ function textCard(_j: JobRow, m: LoadedMr): HTMLElement {
   }
   const row = el('div', 'row2');
   row.append(
-    // branch_editable and base_editable come from the job only; a read-only screen disables them too.
     mrField('Branch', mrTextInput('mrBranch', m.branch, ro || !v.branch_editable), v.branch_editable ? 'Editable until the first push.' : v.branch_reason ?? 'Fixed after the first push.', 'branch'),
     mrField('Base branch', mrTextInput('mrBase', m.base, ro || !v.base_editable), `The MR targets this branch, e.g. main or master.${v.base_editable || v.base_reason === null ? '' : ` ${v.base_reason}`}`, 'base'),
   );
@@ -1130,7 +1028,6 @@ function textCard(_j: JobRow, m: LoadedMr): HTMLElement {
   return card;
 }
 
-// Why a managed preview is unavailable, in words.
 type PreviewShown = NonNullable<JobDetail['preview']>;
 const PREVIEW_REASON_TEXT: Record<Extract<PreviewShown, { status: 'unavailable' }>['reason'], string> = {
   snapshot_unavailable: 'The saved workflow is unavailable.',
@@ -1142,9 +1039,7 @@ const PREVIEW_REASON_TEXT: Record<Extract<PreviewShown, { status: 'unavailable' 
   process_exited: 'The preview process exited.',
 };
 
-// The Preview card after the ready-to-test one, whatever its checklist says: none without a preview
-// or for another run or hand-over of the job; starting; ready with the local link in a new tab (or,
-// from another device, where it runs); unavailable with its reason.
+// Match the run and hand-over times so the page can't reuse a stale preview link.
 function previewCards(job: { created_at: string; state: string; handover: { at: string } | null }, preview: PreviewShown | undefined): HTMLElement[] {
   if (preview === undefined || preview.created_at !== job.created_at || preview.at !== job.handover?.at || job.state !== 'handed_over') {
     return [];
@@ -1167,9 +1062,7 @@ function previewCards(job: { created_at: string; state: string; handover: { at: 
   return [card];
 }
 
-// The Preview card on the open Merge request screen, drawn again at each refresh of the job
-// (renderMrChecks) while the form stays: the old card out, the new one after the ready-to-test card
-// (after the text without one); none on an automatic landing's screen.
+// Refresh the preview without replacing the draft form.
 function placePreview(detail: JobDetail, shown: boolean): void {
   document.querySelector('#mrMain > [data-preview]')?.remove();
   const anchor = document.querySelector('#mrMain > [data-ready-to-test]') ?? $('mrText');
@@ -1178,8 +1071,6 @@ function placePreview(detail: JobDetail, shown: boolean): void {
   }
 }
 
-// The row under the description: Save, Use the factory's text, and beside them the save's outcome,
-// the problems to fix, a prepared commit whose message is not this text, and why it is read-only.
 function saveRowNodes(m: LoadedMr, probs: readonly MrProblem[]): HTMLElement[] {
   const v = m.view;
   const nodes: HTMLElement[] = [];
@@ -1216,22 +1107,18 @@ function saveRowNodes(m: LoadedMr, probs: readonly MrProblem[]): HTMLElement[] {
   return nodes;
 }
 
-// A card of the Merge request screen: its title and content.
 function mrCard(title: string, ...content: HTMLElement[]): HTMLElement {
   const card = el('div', 'card2');
   card.append(el('h3', '', title), ...content);
   return card;
 }
 
-// "Branch <branch> into <base>": the line under the read-only text's title.
 function branchLine(branch: string, base: string): HTMLElement {
   const line = el('div', 'mr-branch');
   line.append(document.createTextNode('Branch '), el('code', '', branch), document.createTextNode(` into ${base}`));
   return line;
 }
 
-// What the host said of a merge request in words (the Merge request screen): its state, its checks
-// and whether it merges.
 function hostWords(status: MergeRequestStatus | undefined, mr: JobMr): string[] {
   const words = [`Merge request #${mr.number} is ${mr.state === 'open' ? 'Open' : mr.state === 'closed' ? 'Closed' : mr.state === 'merged' ? 'Merged' : mr.state}.`];
   if (status !== undefined && status.number === mr.number) {
@@ -1246,14 +1133,13 @@ function hostWords(status: MergeRequestStatus | undefined, mr: JobMr): string[] 
   return words;
 }
 
-// What a check's proof means for the user ("Before you push"); '' when nothing is to say.
+// An empty string means the check needs no warning before push.
 const PROOF_WORDS: Readonly<Record<'tests' | 'e2e', Readonly<Record<CheckProof, string>>>> = {
   tests: { passed: '', not_required: '', missing: 'No passing test run proves the change as it is now.', accepted_failure: 'Tests failed; you accepted the failure.' },
   e2e: { passed: '', not_required: '', missing: 'No passing e2e run proves the change as it is now.', accepted_failure: 'E2E specs failed; you accepted the failure.' },
 };
 
-// The accepted findings of the job, once each (by trimmed path and problem): the ledger's accepted
-// risks (simplifications aside) and the Codex items an Accept over the gate left unapplied.
+// Deduplicate by trimmed path and problem. Accepted simplification suggestions aren't risks.
 function acceptedFindings(detail: JobDetail): Array<{ id: string | null; path: string; problem: string }> {
   const found: Array<{ id: string | null; path: string; problem: string }> = [];
   const seen = new Set<string>();
@@ -1277,8 +1163,7 @@ function acceptedFindings(detail: JobDetail): Array<{ id: string | null; path: s
   return found;
 }
 
-// Save: the draft (with the branch and the base when they changed); true when the factory saved
-// it. A refusal is the save row's text; the view is read again either way.
+// A failed response can follow a successful write, so re-read the saved state either way.
 async function mrSave(key: string): Promise<boolean> {
   const m = mrState(key);
   if (m.view === null || !m.view.editable || m.busy !== null || !mrDirty(m)) {
@@ -1287,7 +1172,7 @@ async function mrSave(key: string): Promise<boolean> {
   m.busy = 'save';
   m.outcome = { level: 'pending', text: 'Saving…' };
   renderMrChecks();
-  // What is sent: the fields stay editable meanwhile, and typing in them then is kept (loadMr's sent).
+  // Compare with this snapshot so edits made during the save stay in the draft.
   const sent: Record<MrField, string> = { title: m.title, body: m.body, branch: m.branch, base: m.base };
   const body = {
     title: m.title, body: m.body,
@@ -1308,7 +1193,7 @@ async function mrSave(key: string): Promise<boolean> {
     toast({ level: 'ok', text: 'MR text saved' });
   }
   await loadMr(key, saved ? 'all' : null, sent);
-  // Typed into while it was saved: that typing is not saved yet, and nothing is pushed with it (mrDeliver).
+  // Edits made during the save leave the draft dirty, so mrDeliver stops before confirmation.
   if (saved && mrDirty(m)) {
     m.outcome = { level: 'warn', text: 'You changed the text while it was saved: save again before you push.' };
   }
@@ -1316,8 +1201,7 @@ async function mrSave(key: string): Promise<boolean> {
   return saved;
 }
 
-// Use the factory's text: the factory's title and text back (branch and base stay as saved); a draft
-// that only differs from the saved text goes back to it without a request.
+// Reset only the title and description. With no saved text edits, reset the draft locally.
 async function mrReset(key: string): Promise<void> {
   const m = mrState(key);
   if (m.view === null || !m.view.editable || m.busy !== null) {
@@ -1350,9 +1234,6 @@ async function mrReset(key: string): Promise<void> {
   renderMrChecks();
 }
 
-// Leaving the page with an unsaved MR text, with a draft on the New ticket page (planning-source.js
-// ntDirty), or with unsaved changes in a workflow file (workflow-editor.js) asks first (the browser's
-// "leave the page?").
 function onBeforeUnload(event: BeforeUnloadEvent): void {
   if ([...MR.values()].some((m) => mrDirty(m)) || ntDirty() || workflowUnsaved()) {
     event.preventDefault?.();
@@ -1360,8 +1241,7 @@ function onBeforeUnload(event: BeforeUnloadEvent): void {
   }
 }
 
-// Copies text; without the clipboard it shows the text in box, selected for Ctrl+C. say tells the
-// user which.
+// If clipboard access fails, leave the text selected for a manual copy.
 function copyValue(text: string, box: HTMLTextAreaElement | HTMLInputElement, say: (text: string) => void): void {
   const select = (): void => {
     box.value = text;
@@ -1377,11 +1257,9 @@ function copyValue(text: string, box: HTMLTextAreaElement | HTMLInputElement, sa
   navigator.clipboard.writeText(text).then(() => say('Copied.'), select);
 }
 
-// ---------- The Stream: the server's entries, as the prototype's renderStream and entryHtml ----------
+// Stream entries
 
-// The entries of the Stream as the page keeps them (state.entries): the server's, a tool with its
-// tool_result joined as res, a test run with its tests_result joined as res; a tool_result is never
-// kept.
+// Tool results attach to their tool or are dropped. Unmatched test results can stand alone.
 type ToolEntry = Extract<StreamEntry, { t: 'tool' }> & { res?: { out: string; result: string; err: boolean } };
 type TestsResultEntry = Extract<StreamEntry, { t: 'tests_result' }>;
 type TestsEntry = Extract<StreamEntry, { t: 'tests' }> & { res?: TestsResultEntry };
@@ -1389,14 +1267,12 @@ type ShownEntry = Exclude<StreamEntry, { t: 'tool' | 'tool_result' | 'tests' }> 
 type StateEntry = Extract<ShownEntry, { t: 'state' }>;
 type PromptEntry = Extract<ShownEntry, { t: 'prompt' }>;
 
-// Who an entry is of, as the prototype names them.
 const WHO: Readonly<Record<StreamWho, string>> = { implementer: 'Implementer', claude: 'Claude review', codex: 'Codex check', mr: 'MR writer', factory: 'Factory', you: 'You' };
 const STATE_WORD: Readonly<Record<string, string>> = {
   starting: 'Starting', working: 'Implementing', awaiting_review: 'In review', preparing_mr: 'Writing the MR', needs_human: 'Waiting for you',
   ready_for_human_review: 'Ready for you', handed_over: 'Handed over to your checkout', paused: 'Paused by you', waiting_limit: 'Waiting for limits', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
 };
-// The line of a state change that is not a stop; the factory's own line when it gives one (the
-// park on a usage limit and the resume from it).
+// When present, the factory's state text takes precedence over the generic label.
 const STATE_TEXT = (entry: StateEntry): string => {
   if (typeof entry.text === 'string' && entry.text !== '') {
     return entry.text;
@@ -1421,19 +1297,14 @@ const STATE_TEXT = (entry: StateEntry): string => {
   }
   return STATE_WORD[entry.to] ?? entry.to;
 };
-// A text entry longer than this many lines is clamped, with "Show all N lines".
 const CLAMP_LINES = 8;
-// A changes entry links this many files, then "and N more".
 const SHOWN_FILES = 14;
 
-// A path as its folder and its file name ('' without a folder).
 const splitPath = (path: string): [string, string] => {
   const at = path.lastIndexOf('/');
   return at < 0 ? ['', path] : [path.slice(0, at), path.slice(at + 1)];
 };
 
-// A path that opens the Changes screen at that file and iteration (the prototype's pathLink), and
-// with a line (a last review comment's) at that line.
 function pathLink(path: unknown, it: unknown, line?: number): HTMLElement {
   const text = String(path ?? '');
   const [dir, name] = splitPath(text);
@@ -1446,7 +1317,6 @@ function pathLink(path: unknown, it: unknown, line?: number): HTMLElement {
   return node;
 }
 
-// Text with `code`, **bold** and Markdown headings (the prototype's prose), as nodes.
 function prose(text: unknown): Node[] {
   const nodes: Node[] = [];
   String(text ?? '').split('\n').forEach((line, index) => {
@@ -1470,7 +1340,6 @@ function prose(text: unknown): Node[] {
   return nodes;
 }
 
-// The tool's line: its verb, the rest, and once its result came, "→ <out>" (.bad on a failure).
 function toolLine(entry: ToolEntry): Node[] {
   const line = String(entry.line ?? '');
   const at = line.indexOf(' ');
@@ -1481,14 +1350,12 @@ function toolLine(entry: ToolEntry): Node[] {
   return nodes;
 }
 
-// A finding's severity as its pill (.sev-<severity>); an item without one reads as major.
+// Missing severity displays as major.
 function severityTag(value: unknown): HTMLElement {
   const severity = String(value ?? 'major');
   return el('span', `sev sev-${/^[a-z]+$/.test(severity) ? severity : 'major'}`, severity);
 }
 
-// A finding as findingHtml reads it: a ledger entry, a review or Stream item, a Fix section's item or
-// a stop's item; each field is read through its own check.
 interface FindingLike {
   id?: unknown;
   severity?: unknown;
@@ -1496,8 +1363,6 @@ interface FindingLike {
   problem?: unknown;
   expected?: unknown;
 }
-// A finding of a verdict or a Fix section: its ledger id (or #n), severity, path, problem and what
-// is expected; compact (under a stop's explanation): the problem's first line only.
 function findingHtml(item: FindingLike, index: number, it: unknown, compact = false): HTMLElement {
   const node = el('li', compact ? 'finding compact' : 'finding');
   node.append(el('span', 'fid', typeof item.id === 'string' && item.id !== '' ? item.id : `#${index + 1}`), severityTag(item.severity), pathLink(item.path, it));
@@ -1512,14 +1377,12 @@ function findingHtml(item: FindingLike, index: number, it: unknown, compact = fa
   return node;
 }
 
-// The items of a Fix section as the factory writes them (fixItemLine, src/ledger.ts): one line each,
-// "1. [R1, major] `path`: problem Expected: expected".
+// Match the numbered Fix item format from src/review.ts and src/ledger.ts.
 function fixItems(text: unknown): FindingLike[] {
   const items: FindingLike[] = [];
   for (const line of String(text ?? '').split('\n')) {
     const match = /^\d+\. \[(R\d+), (\w+)\] `([^`]*)`: (.*)$/.exec(line);
     if (match !== null) {
-      // The four groups always take part in a match: match[4] is a string.
       const [problem, ...expected] = (match[4] ?? '').split(' Expected: ');
       items.push({ id: match[1], severity: match[2], path: match[3], problem, expected: expected.join(' Expected: ') });
     }
@@ -1527,10 +1390,8 @@ function fixItems(text: unknown): FindingLike[] {
   return items;
 }
 
-// A toggle of an entry (data-toggle: the entry's key, or "<key>/task", "<key>/report").
 const toggleButton = (key: string, text: string): HTMLButtonElement => button('linkish', text, { toggle: key });
 
-// The changes entry: the iteration's files as path links, Open these changes (c) and its Report.
 function changesEntry(entry: Extract<ShownEntry, { t: 'changes' }>): HTMLElement {
   const block = el('div', 'block');
   const paths = Array.isArray(entry.paths) ? entry.paths : [];
@@ -1557,8 +1418,7 @@ function changesEntry(entry: Extract<ShownEntry, { t: 'changes' }>): HTMLElement
   return block;
 }
 
-// The implement prompt's Task: the Task file (api/tickets/<ws>/<ticket>/task, the archived one as a
-// fallback), once per job and Fix section.
+// Cache the Task view by job, Fix count and iteration. Try the archive if the live read fails.
 async function loadTaskView(): Promise<void> {
   const key = state.key;
   const job = state.detail?.job ?? jobByKey(key);
@@ -1572,12 +1432,11 @@ async function loadTaskView(): Promise<void> {
   try {
     text = await getText(`api/tickets/${jobPath(key)}/task`);
   } catch (error) {
-    // The ticket may have been archived since the job started.
     try {
       text = await getText(`api/tickets/${jobPath(key)}/task?archived=1`);
-    } catch { // not archived either: the first read's error is shown
+    } catch { // The archive read failed too, so show the original error.
       text = `Could not load the Task file: ${errorMessage(error)}`;
-      // The next toggle tries again.
+      // Clear the stamp so the next toggle retries.
       view.stamp = null;
     }
   }
@@ -1587,20 +1446,15 @@ async function loadTaskView(): Promise<void> {
   }
 }
 
-// The images sent with a prompt, as one muted line; none without.
 function imagesLine(entry: { images?: string[] }): HTMLElement[] {
   return Array.isArray(entry.images) && entry.images.length > 0 ? [el('div', 'muted fs12', `Images: ${entry.images.join(', ')}`)] : [];
 }
 
-// A prompt: the Fix section with its items, or a line with the prompt behind a toggle (and the Task
-// behind another for the implement prompt); "Continue where you stopped." as a factory line; the
-// images sent with it under it.
 function promptBody(entry: PromptEntry, open: boolean): HTMLElement[] {
   return [...promptNodes(entry, open), ...imagesLine(entry)];
 }
 
-// The prompt itself, without the images line; raw: with the toggle of the whole prompt's text
-// (Show everything), else without it.
+// Set raw to false to hide the full prompt toggle and text.
 function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement[] {
   const changed = entry.task_changed === true ? [document.createTextNode(' '), el('span', 'muted fs12', "with the Task file's change")] : [];
   if (entry.kind === 'continue') {
@@ -1614,7 +1468,6 @@ function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement
     const head = el('div', 'bh', `Fix ${entry.fix_n} sent to the Implementer `);
     head.append(el('span', 'muted light', counted(items.length, 'item')), ...changed);
     const intro = el('div', 'summary');
-    // split always returns at least one part.
     intro.append(...prose((String(entry.fix ?? '').split(/\n\d+\. \[R/)[0] ?? '').trim()));
     const list = el('ul', 'findings');
     list.append(...items.map((item, index) => findingHtml(item, index, entry.it)));
@@ -1630,7 +1483,7 @@ function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement
   const what = { implement: 'The Implementer got the Task file', mr: 'MR preparation started', conflict: 'The Implementer is asked to resolve the merge conflict' }[entry.kind] ?? 'Prompt';
   const line = el('div');
   line.append(el('b', '', what));
-  // The preparation's first line is written for the Implementer: its name says it all.
+  // Hide the MR prompt's first line because it addresses the Implementer.
   if (entry.kind !== 'mr') {
     line.append(' ', el('span', 'mono muted fs12', entry.first ?? ''));
   }
@@ -1659,8 +1512,6 @@ function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement
   return nodes;
 }
 
-// A verdict of the Claude review or the Codex gate: the pill, the count, the summary (clamped) and
-// the findings.
 function verdictBody(entry: Extract<ShownEntry, { t: 'verdict' }>, open: boolean): HTMLElement {
   const items = Array.isArray(entry.items) ? entry.items : [];
   const effective = entry.effective ?? entry.verdict;
@@ -1682,15 +1533,12 @@ function verdictBody(entry: Extract<ShownEntry, { t: 'verdict' }>, open: boolean
   return block;
 }
 
-// A suggestion as suggestionItems reads it: the detail's or a stop's item, each field read through
-// its own check.
 interface SuggestionLike {
   path?: unknown;
   what?: unknown;
   why?: unknown;
   saves_lines?: unknown;
 }
-// The suggestions of a simplification pass, as findings: the path, what, why and the lines it saves.
 function suggestionItems(suggestions: readonly SuggestionLike[], it: unknown): HTMLElement {
   const list = el('ul', 'findings');
   list.append(...suggestions.map((item, index) => {
@@ -1706,8 +1554,7 @@ function suggestionItems(suggestions: readonly SuggestionLike[], it: unknown): H
   return list;
 }
 
-// What became of an earlier stop (entry): the state the job went on to, and the findings the user
-// fixed or accepted there (the ledger's settlements between the stop and the next state change).
+// Attribute settlements to a stop by time, through the next state entry if one is loaded.
 function stopOutcome(entry: StateEntry, detail: JobDetail | null): string {
   const entries = shownEntries();
   const next = entries.slice(entries.indexOf(entry) + 1).find((later): later is StateEntry => later.t === 'state');
@@ -1720,9 +1567,7 @@ function stopOutcome(entry: StateEntry, detail: JobDetail | null): string {
 
 const REVIEWER_NAMES: Readonly<Record<string, string>> = { claude: 'Claude', codex: 'Codex', user: 'You' };
 
-// One finding of a stop card (web/composer.ts stopCard): its tick (ticked; null: none), severity,
-// reviewers, path, problem, expected change, the Implementer's question and a reviewer's dispute;
-// with settleOff (null: none) Accept risk and Must fix, off for that reason.
+// A null tick omits the checkbox. Null settleOff omits settlement buttons, and '' enables them.
 function cardFinding(finding: StopFindings['findings'][number], it: number, ticked: boolean | null, settleOff: string | null): HTMLElement {
   const node = el('li', 'sf-finding');
   node.dataset.id = finding.id;
@@ -1746,10 +1591,8 @@ function cardFinding(finding: StopFindings['findings'][number], it: number, tick
   return node;
 }
 
-// A button off with its reason as its title, or on.
 const offButton = (node: HTMLButtonElement, reason: string): HTMLButtonElement => (lastReviewOff(node, reason), node);
 
-// The stop card's field typed in: its draft, and its Send follows it in place.
 function cardInput(text: string): void {
   const offer = cardOffer();
   const job = shownDetail()?.job ?? null;
@@ -1762,7 +1605,7 @@ function cardInput(text: string): void {
   }
 }
 
-// A sent text (a message, a settlement's note) leaves the stop card's field when it still holds it.
+// Clear a sent note only if the user hasn't edited it while the request was pending.
 function cardSent(text: string): void {
   const offer = cardOffer();
   const note = $('sf-note');
@@ -1774,7 +1617,6 @@ function cardSent(text: string): void {
   }
 }
 
-// Accept risk or Must fix of a churn stop's entry: posted at once, with the card's field as its note.
 function settle(id: string, decision: string): void {
   const job = state.detail?.job ?? null;
   if (job === null || availability('settle', job) !== '') {
@@ -1783,10 +1625,7 @@ function settle(id: string, decision: string): void {
   void run('settle', keyOf(job), { id, decision, note: cardText() });
 }
 
-// What the stop block shows for its code (the Task's table): the suggestions, the findings, the
-// gate's tokens, an error or the message (a stop with findings to settle has its card instead).
-// Under an explanation, 'controls' is what holds buttons, kept in sight (the suggestions; the
-// findings, compact), and 'text' the rest, under Details.
+// With a stop explanation, keep actionable content visible and put full details behind the toggle.
 function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'controls' | 'text' = 'all'): HTMLElement[] {
   const code = job.stop_code ?? 'other';
   const buttons = ['simplify_offered', 'gate_rounds', 'iteration_limit'].includes(code);
@@ -1809,14 +1648,14 @@ function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'contr
     case 'escalated':
     case 'review_disputed':
     case 'review_churn':
-      // The stop card holds the findings once the detail came.
+      // The stop card owns these findings.
       return [];
     case 'gate_rounds':
       return findings(Array.isArray(last?.gate?.items) ? last.gate.items : (job.stop?.items ?? []));
     case 'gate_budget':
       return [el('div', '', `The Codex gate used ${typeof job.gate_tokens === 'number' ? job.gate_tokens.toLocaleString('en-US') : 'its'} tokens.`)];
     case 'iteration_limit':
-      // The open blocker and major findings (the ledger's, the stop's items).
+      // Prefer the stop's recorded items over the latest verdicts.
       return findings(Array.isArray(job.stop?.items) ? job.stop.items : [...(last?.review?.items ?? []), ...(last?.gate?.items ?? [])]);
     case 'gate_failed':
       return typeof last?.gate?.error === 'string' ? [el('pre', 'raw', last.gate.error)] : whole();
@@ -1845,17 +1684,12 @@ function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'contr
   }
 }
 
-// A needs_human state entry: the stop block. The live one (the last, while the job waits) also has
-// the sentence and what its code needs, or at a stop with findings to settle its card (web/composer.ts
-// stopCard, "Stopped: needs your call"); an earlier one its reason, its message and what became of
-// it. A decision is labelled "Your decision", never as an error.
+// Use live job data for the current stop and saved Stream entries for earlier stops.
 function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
   const job = live ? shownJob() : null;
   const detail = shownDetail();
   const offer = job === null ? null : cardOffer();
-  // The live stop's row is the job's, an earlier one the Stream entry's.
   const stop = job === null ? stopEntry(entry.stop_code, entry.msg) : stopEntry(job.stop_code, job.error?.message);
-  // Its kind is the server's too (stop_kind): a decision is never labelled as an error.
   const decision = (job === null ? entry.stop_kind : job.stop_kind) === 'decision';
   const block = el('div', offer === null ? 'block stop' : 'block stop sf-card');
   const head = el('div', 'bh');
@@ -1877,17 +1711,15 @@ function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
   const explained = stopExplanation(job, detail);
   block.append(...(explained === null ? [] : [explanationBox(explained)]));
   if (offer !== null && detail !== null) {
-    // The detail's job: its actions and their availability are the ones the composer reads.
+    // Read actions from the same detail row as the composer.
     block.append(...stopCard(detail.job, detail, offer));
     return block;
   }
   if (explained === null || explained.output === null) {
-    // None, or still being written: the content stays as it is.
+    // Keep the stop's original details visible while the explanation is pending.
     block.append(el('div', '', stop.sentence(job)), ...stopInline(job, detail));
     return block;
   }
-  // What the user acts on stays in sight; the technical content (the sentence, the full texts, the
-  // raw message) is under Details, collapsed until opened.
   const key = `${entry.k}/details`;
   block.append(...stopInline(job, detail, 'controls'), toggleButton(key, ui.open.has(key) ? 'Hide details' : 'Details'));
   if (ui.open.has(key)) {
@@ -1900,9 +1732,8 @@ function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
   return block;
 }
 
-// The plain explanation of the job's current stop: the detail's explanation while it is
-// pending or written for this very stop (updated_at and code); null when there is none, it failed,
-// or it is another stop's.
+// An explanation belongs to the stop with the same timestamp and code.
+// Null means none is usable. A null output with no error or end time is pending.
 function stopExplanation(job: JobRow, detail: JobDetail | null): ExplanationRecord | null {
   const explained = detail?.explanation;
   if (explained === null || explained === undefined || typeof explained !== 'object' || job.state !== 'needs_human') {
@@ -1917,8 +1748,6 @@ function stopExplanation(job: JobRow, detail: JobDetail | null): ExplanationReco
   return explained;
 }
 
-// The box above the stop panel: "Explaining…" while pending; else the headline in bold, the
-// explanation, the choices (the recommended one marked), the recommendation and who explained it.
 function explanationBox(explained: ExplanationRecord): HTMLElement {
   const box = el('div', 'explain');
   if (explained.output === null) {
@@ -1945,7 +1774,6 @@ function explanationBox(explained: ExplanationRecord): HTMLElement {
   return box;
 }
 
-// The body of one entry.
 function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
   switch (entry.t) {
     case 'tool': {
@@ -2007,7 +1835,6 @@ function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
       return [block];
     }
     case 'last_review': {
-      // One line leading to the panel at the top of the Stream (web/last-review.ts lastReviewAct).
       const error = typeof entry.error === 'string' ? entry.error.split('\n')[0] : null;
       return [button('line', error !== null ? `Last review failed: ${error}` : `Last review: ${counted(entry.comments ?? 0, 'comment')}`, { lr: `panel:${entry.it}` })];
     }
@@ -2025,22 +1852,17 @@ function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
       return [block];
     }
     default:
-      // note, and any type the page does not know: its text.
       return [String(entry.text ?? '')];
   }
 }
 
-// Whether a value names one of WHO.
 const isWho = (value: unknown): value is StreamWho => typeof value === 'string' && Object.hasOwn(WHO, value);
-// One entry as li.e.e-<t>.who-<who>: the local time, who (hidden when the same author goes on) and
-// the body. Returns the node and its label.
 function entryHtml(entry: ShownEntry, prevWho: string | null): { node: HTMLElement; label: string } {
   const open = ui.open.has(entry.k);
   const who = isWho(entry.who) ? entry.who : 'factory';
   const label = entry.t === 'state' ? 'State' : entry.t === 'prompt' ? 'Factory' : WHO[who];
   const cont = prevWho === label && ['tool', 'text', 'result'].includes(entry.t);
   const lines = entry.t === 'text' ? String(entry.text ?? '').split('\n').length : 0;
-  // Only a tool's result has err.
   const node = el('li', `e e-${/^[a-z_]+$/.test(String(entry.t)) ? entry.t : 'note'} who-${who}${open ? ' open' : ''}${entry.t === 'tool' && entry.res?.err ? ' err' : ''}${!open && lines > CLAMP_LINES ? ' clamp' : ''}`);
   node.dataset.k = entry.k;
   const body = el('div', 'body');
@@ -2049,20 +1871,18 @@ function entryHtml(entry: ShownEntry, prevWho: string | null): { node: HTMLEleme
   return { node, label };
 }
 
-// The whole Stream of the open job, as rounds (job-rounds.js renderRounds).
 function renderStream(): void {
   renderRounds();
 }
 
-// The Stream drawn again when an entry that passes test is shown (a joined result, a toggle, the
-// stop): the rounds are drawn whole, the scroll, the focus and the selection kept.
+// Redraw only if the affected entry is loaded.
 function redrawWhere(test: (entry: ShownEntry) => boolean): void {
   if (shownEntries().some(test)) {
     renderRounds();
   }
 }
 
-// The open job's own job object: the jobs payload's (it has the stop's numbers), else the detail's.
+// Prefer the jobs payload because it carries current stop counts, such as gate token usage.
 function shownJob(): JobRow | null {
   if (ui.job === null) {
     return null;
@@ -2070,12 +1890,10 @@ function shownJob(): JobRow | null {
   return jobByKey(ui.job) ?? shownDetail()?.job ?? null;
 }
 
-// The detail of the job on its page; null while it has not arrived.
 function shownDetail(): JobDetail | null {
   return ui.job !== null && state.detail !== null && keyOf(state.detail.job) === ui.job ? state.detail : null;
 }
 
-// The key of the live stop: the last needs_human state entry while the job waits; else null.
 function stopKey(): string | null {
   if (shownJob()?.state !== 'needs_human') {
     return null;
@@ -2089,21 +1907,17 @@ function stopKey(): string | null {
   return null;
 }
 
-// What the stop block shows depends on; it is drawn again only when this changed, so a note being
-// typed stays.
+// Include explanation and action changes so the stop redraws even if the job row is unchanged.
 function stopSignature(): string {
   const job = shownJob();
   const detail = state.detail;
   const last = detail === null ? null : iterationOf(detail, detail.job.iteration);
-  // The stop's explanation too: its pending and final writes change nothing else.
-  // The stop card's offer and what its buttons follow too (web/composer.ts stopCard).
   return JSON.stringify([stopKey(), job?.state, job?.error, job?.stop, job?.gate_tokens, job?.worktree, job?.iteration, detail?.ledger, last?.simplify, last?.review, last?.gate,
     detail === null ? '' : ['settle', 'accept', 'say'].map((action) => availability(action, detail.job)), detail?.explanation ?? null, detail?.stop_findings ?? null,
     detail?.settle_ids ?? null, state.confirm !== null, detail?.job.actions ?? null]);
 }
 
-// The stop blocks drawn again when what they show changed, and the composer with them: a stop card
-// that comes or goes takes the composer's field and actions, or gives them back.
+// Refresh the composer when the stop card takes over or gives back its message field and actions.
 function refreshStop(): void {
   const signature = stopSignature();
   if (signature !== state.stopSig) {
@@ -2113,7 +1927,6 @@ function refreshStop(): void {
   }
 }
 
-// The tool a result belongs to: the last tool entry with its id; null when the page has not seen it.
 function toolOf(id: string): ToolEntry | null {
   for (let index = state.entries.length - 1; index >= 0; index -= 1) {
     const entry = shownEntries()[index];
@@ -2124,8 +1937,7 @@ function toolOf(id: string): ToolEntry | null {
   return null;
 }
 
-// The run a tests_result belongs to: the last tests entry of its run and check (a test run and an e2e
-// run can start at once, with the same run); null when the page has not seen it.
+// Tests and e2e may share a run ID, so join results by check as well.
 function testsOf(run: string, check: TestsEntry['check']): TestsEntry | null {
   for (let index = state.entries.length - 1; index >= 0; index -= 1) {
     const entry = shownEntries()[index];
@@ -2136,9 +1948,7 @@ function testsOf(run: string, check: TestsEntry['check']): TestsEntry | null {
   return null;
 }
 
-// Takes the entries of a page or of a live event, alike: an entry whose k is shown is ignored; a
-// tool_result joins its tool by id (dropped without it), a tests_result its run by run and check
-// (shown on its own without it). Returns the entries added and the tools and runs that got their result.
+// Paged and live entries share keys. Skip duplicates and track results attached to existing rows.
 function takeEntries(list: unknown): { added: ShownEntry[]; joined: ShownEntry[] } {
   const added: ShownEntry[] = [];
   const joined: ShownEntry[] = [];
@@ -2146,8 +1956,6 @@ function takeEntries(list: unknown): { added: ShownEntry[]; joined: ShownEntry[]
     if (!isRecord(raw) || typeof raw.k !== 'string' || state.seen.has(raw.k)) {
       continue;
     }
-    // The server's entry (web/types.d.ts StreamEntry): only its key is checked, the rest read
-    // through each field's own check where the server may leave it out.
     const entry = raw as StreamEntry;
     state.seen.add(entry.k);
     if (entry.t === 'tool_result') {
@@ -2176,22 +1984,19 @@ function takeEntries(list: unknown): { added: ShownEntry[]; joined: ShownEntry[]
   return { added, joined };
 }
 
-// The Stream after new entries or joined results: the rounds drawn again (renderRounds keeps the
-// view at the bottom only when it was at the bottom).
 function showEntries(list: unknown): void {
   const { added, joined } = takeEntries(list);
   if (added.length === 0 && joined.length === 0) {
     return;
   }
   renderRounds();
-  // The stop's entry may have come: the card takes the composer's field and actions.
+  // A newly loaded stop can take over the composer's message field and actions.
   syncCardOwner();
-  // A card's button that points at the stop waits for its block.
+  // Retry focus after the stop block has rendered.
   applyWantedFocus();
 }
 
-// Reads the job's Stream page by page from line 0, then follows it live from the last next. A page
-// that cannot be read leaves the rest to the live stream, which sends every line from there.
+// If paging fails, start the live stream at the first unread log line.
 async function loadStream(key: string): Promise<void> {
   const token = {};
   state.streamLoad = token;
@@ -2199,7 +2004,7 @@ async function loadStream(key: string): Promise<void> {
     let page: StreamPage | null;
     try {
       page = payload<StreamPage | null>(await getText(`api/jobs/${jobPath(key)}/stream?from=${state.lastLine}`));
-    } catch { // a page that cannot be read: the live stream sends the rest
+    } catch { // Failed or invalid page: resume from this cursor over the live stream.
       page = null;
     }
     if (state.streamLoad !== token || state.key !== key) {
@@ -2208,10 +2013,10 @@ async function loadStream(key: string): Promise<void> {
     if (page === null) {
       break;
     }
-    // The last page: the Stream's counts are no longer "loaded" ones.
     const ended = page.end === true && !state.streamEnd;
     state.streamEnd = page.end === true;
     showEntries(page.entries);
+    // Redraw the counts as final even if the last page added no entries.
     if (ended) {
       renderRounds();
     }
@@ -2232,10 +2037,8 @@ async function loadStream(key: string): Promise<void> {
   }
 }
 
-// The entries of the Stream shown in its open rounds, in order (the prototype's entries()).
 const entries = (): HTMLElement[] => [...byId('stream').querySelectorAll<HTMLElement>('li.e')];
 
-// The selected entry (j, k, G, a click) marked .sel.
 function markSel(scroll: boolean): void {
   const all = entries();
   all.forEach((node) => node.classList.remove('sel'));
@@ -2248,8 +2051,6 @@ function markSel(scroll: boolean): void {
   }
 }
 
-// A toggle of an entry: its Input and Output, all its lines, the whole summary, the full prompt, the
-// Task or the Report.
 function toggle(key: string): void {
   if (ui.open.has(key)) {
     ui.open.delete(key);

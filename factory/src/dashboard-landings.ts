@@ -1,24 +1,6 @@
-// The Board's landings: one row per landed Task (workspace and ticket), from every job directory,
-// current and archived. A run is landed when its events.jsonl holds a landing mark, dated or
-// undated (src/landings.ts readLandings). Its merged_at is the host's merge time of its first dated
-// mark (landingMergeTime), else the merge time of its own merged merge request in job.json, else
-// null. Of a Task's landed runs the row shows the one merged last; a run without merged_at loses to
-// a dated one; on a tie, and among undated runs, the run created last wins.
-//
-// There are two listings of the job directories. The full one, for a search, looks at every log. The
-// one of the recent landings, which the first list of jobs waits for, leaves out unread every log
-// that changed more than CLOCK_MS before its window begins: a mark is written after the merge it
-// tells of, so such a log holds no landing of the window, and of a Task's runs the one merged last
-// is shown, so a run left out could not be the one to show. Each is made at most every
-// LANDINGS_READ_MS per job store (callers in between share the in-flight or the last one). A full
-// listing that is finished and at most that old serves recent too; while one still runs, recent uses
-// or starts its own. A listing of recent never serves a search.
-//
-// What a log told is kept, whichever listing read it, until the log's identity (device, inode, size,
-// modification time) changes or its directory is gone; until then the events.jsonl is not read again
-// (two listings that run at once may each read it; what the later look at it told is kept, whichever
-// ends last). A directory whose log a listing looks at and cannot read is left out with its error on
-// the console; the rows of the others are still answered.
+// The Board's latest landed run per Task, from current and archived job directories.
+// A dated or undated landing mark in events.jsonl counts. Recent listings skip logs last
+// modified before the window, with CLOCK_MS of slack, because a landing mark follows the merge.
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -31,18 +13,12 @@ import { mergeTime } from './merge-time.js';
 import type { ArchivedRow } from './setup.js';
 import { MAX_TASK_BYTES, parseFrontMatter } from './task-file.js';
 
-// How long one listing of the job directories is reused.
 export const LANDINGS_READ_MS = 60_000;
-// How far back the jobs payload's landings reach (merged_at at or after now minus this).
 export const LANDINGS_RECENT_MS = 72 * 60 * 60_000;
-// How far the clock of the host, which gives the merge times, may be ahead of this machine's.
+// Allow this much clock skew when the forge is ahead of this machine.
 const CLOCK_MS = 5 * 60_000;
-// How many logs a listing reads at once.
 const LOGS_AT_ONCE = 16;
 
-// One landed Task: the run shown (its created_at), its title (the Task file's, else that run's own
-// copy of the Task file, else the ticket), its merge time (null when unknown) and the status of the
-// automatic landing that owns that run (src/execution/auto-land.ts), else null.
 export interface LandingRow {
   workspace: string;
   ticket: string;
@@ -50,34 +26,26 @@ export interface LandingRow {
   created_at: string;
   merged_at: string | null;
   landing: string | null;
-  // Whether the run shown is an archived one (its directory <ticket>.<YYYYMMDDTHHMMSSZ>), whose
-  // merge request the page opens by its created_at (GET api/jobs/<ws>/<ticket>/archived-mr).
+  // The Board opens the archived merge request by created_at.
   archived_run: boolean;
 }
 
-// GET api/landings: the landed Tasks outside the jobs payload's window that match the search, and
-// the archived Task files that match and are not landed rows.
 export interface LandingSearch {
   landings: LandingRow[];
   archived: ArchivedRow[];
 }
 
-// A landed run as the listing keeps it: dir is its job directory's name.
 interface LandedRun {
   workspace: string;
   ticket: string;
   dir: string;
-  // Whether dir is the run's archived directory (archivedRunDir).
   archived: boolean;
   created_at: string;
   merged_at: string | null;
-  // The run's revision, as an automatic landing's record keys it: its iteration and prepared commit.
   iteration: number;
   sha: string | null;
 }
 
-// An events.jsonl's identity and what its marks tell: landed (any mark) and the first dated mark;
-// look: which look at a log saw that identity (Landings counts them).
 interface Marks {
   look: number;
   dev: number;
@@ -88,10 +56,8 @@ interface Marks {
   first: Landing | undefined;
 }
 
-// The two listings (see the top of the file).
 type ListingKind = 'full' | 'recent';
 
-// One listing: when it began, its landed runs, and whether it is finished.
 interface Listing {
   at: number;
   runs: Promise<LandedRun[]>;
@@ -102,7 +68,6 @@ type LandingsSetup = Pick<DashboardSetup, 'taskTitle' | 'archivedTickets'>;
 
 const parsed = (time: string | null): number => (time === null ? Number.NaN : Date.parse(time));
 
-// Whether run a is the one to show over run b (see the top of the file).
 function shownOver(a: LandedRun, b: LandedRun): boolean {
   const merged = parsed(a.merged_at) - parsed(b.merged_at);
   if (Number.isFinite(merged) && merged !== 0) {
@@ -121,7 +86,6 @@ function shownOver(a: LandedRun, b: LandedRun): boolean {
   return a.dir > b.dir;
 }
 
-// Newest merge first, undated last; among equals the run created last.
 function newestFirst(a: LandingRow, b: LandingRow): number {
   const at = parsed(a.merged_at), bt = parsed(b.merged_at);
   if (Number.isFinite(at) !== Number.isFinite(bt)) {
@@ -130,7 +94,7 @@ function newestFirst(a: LandingRow, b: LandingRow): number {
   return (Number.isFinite(at) && bt !== at ? bt - at : 0) || parsed(b.created_at) - parsed(a.created_at) || 0;
 }
 
-// The run's merge time: its first mark's (landingMergeTime), else its merged merge request's.
+// Take the forge merge time from the first dated landing mark, then fall back to job.json.
 function mergedAt(first: Landing | undefined, mr: Job['mr']): string | null {
   const marked = first === undefined ? null : landingMergeTime(first, mr ?? null);
   if (marked !== null) {
@@ -145,34 +109,25 @@ export class Landings {
   readonly #jobs: JobStore;
   readonly #stateDir: string;
   readonly #now: () => number;
-  // The last listing of each kind.
   readonly #listings: { [kind in ListingKind]?: Listing | undefined } = {};
   readonly #marks = new Map<string, Marks>();
-  // How many looks at a log began (#marksOf).
   #looks = 0;
 
-  // stateDir: the state directory of the automatic landing's records, by default the job store's
-  // own; now: the clock of the listing's age and of the window.
   constructor(jobs: JobStore, options: { stateDir?: string; now?: () => number } = {}) {
     this.#jobs = jobs;
     this.#stateDir = options.stateDir ?? dirname(jobs.root);
     this.#now = options.now ?? Date.now;
   }
 
-  // The rows merged within LANDINGS_RECENT_MS, newest first; none when the listing fails. current:
-  // the current job records the caller just listed (the jobs payload's), which a new listing takes
-  // instead of reading their job.json again.
+  // Pass the current job records already read to avoid reading their job.json again.
   async recent(setup: LandingsSetup, current?: readonly Job[]): Promise<LandingRow[]> {
     const cut = this.#now() - LANDINGS_RECENT_MS;
     const runs = (await this.#runs('recent', current)).filter((run) => parsed(run.merged_at) >= cut);
     return (await this.#rows(runs, setup)).sort(newestFirst);
   }
 
-  // The search of GET api/landings: q matched case-insensitively against the ticket, the
-  // "<workspace>/<ticket>" key and the title; workspace null for every workspace. Landings: the
-  // rows outside recent's window (older or without merged_at), newest first, undated last.
-  // Archived: the archived Task files that match, minus the Tasks of any landed row (recent ones
-  // included, which the Board shows already). An empty q answers nothing.
+  // Keep Tasks with landed runs out of the archived results, even if their landing is recent.
+  // Search returns only older or undated landings because the Board already shows recent ones.
   async search(setup: LandingsSetup, workspace: string | null, q: string): Promise<LandingSearch> {
     if (q === '') {
       return { landings: [], archived: [] };
@@ -191,9 +146,8 @@ export class Landings {
     return { landings, archived };
   }
 
-  // The landed runs, one per Task, from a listing of the kind at most LANDINGS_READ_MS old, for
-  // recent the finished full one unless its own is finished and newer; a failed listing answers none
-  // and is not kept.
+  // Recent can reuse a fresh, finished full listing. A search always needs a full listing.
+  // Evict failed listings so the next call can retry.
   async #runs(kind: ListingKind, current?: readonly Job[]): Promise<LandedRun[]> {
     const at = this.#now();
     const fresh = (one: Listing | undefined): Listing | undefined => (one !== undefined && at - one.at < LANDINGS_READ_MS ? one : undefined);
@@ -208,7 +162,6 @@ export class Landings {
     }
   }
 
-  // Begins a listing of the kind, which takes the place of the last one.
   #list(kind: ListingKind, at: number, current?: readonly Job[]): Listing {
     const since = kind === 'full' ? -Infinity : at - LANDINGS_RECENT_MS - CLOCK_MS;
     const listing: Listing = { at, runs: this.#collect(since, current), finished: false };
@@ -223,12 +176,11 @@ export class Landings {
     return listing;
   }
 
-  // The landed runs, one per Task, of the job directories whose log changed at or after since (ms).
   async #collect(since: number, current?: readonly Job[]): Promise<LandedRun[]> {
     const shown = new Map<string, LandedRun>();
     const before = [...this.#marks];
     const listed = (await this.#jobs.listAll(current)).map((dir) => ({ ...dir, path: this.#jobs.eventsPath(dir.workspace, dir.name) }));
-    // What the logs of directories that are gone told is forgotten; what the other listing read meanwhile stays.
+    // Keep entries another listing replaced while the directories were being listed.
     const paths = new Set(listed.map((dir) => dir.path));
     for (const [path, marks] of before) {
       if (!paths.has(path) && this.#marks.get(path) === marks) {
@@ -236,7 +188,6 @@ export class Landings {
       }
     }
     const dirs = listed.flatMap((dir) => (dir.job === undefined ? [] : [{ ...dir, job: dir.job }]));
-    // The logs are read LOGS_AT_ONCE at a time; their rows are then taken in the listing's order.
     const read: Array<Pick<Marks, 'landed' | 'first'> | { failed: unknown }> = [];
     for (let start = 0; start < dirs.length; start += LOGS_AT_ONCE) {
       read.push(...(await Promise.all(dirs.slice(start, start + LOGS_AT_ONCE).map((dir) => this.#marksOf(dir.path, since).catch((failed: unknown) => ({ failed }))))));
@@ -263,10 +214,7 @@ export class Landings {
     return [...shown.values()];
   }
 
-  // The marks of one log, kept while its identity holds. A missing log has none, and one that changed
-  // before since (ms) counts as none, whatever it is, unread; a link or any other non-regular file, and
-  // a read that fails, throw; a log over readLandings' size limit counts as none (reported when
-  // it is read).
+  // A missing, oversized or out-of-window log contributes no marks.
   async #marksOf(path: string, since: number): Promise<Pick<Marks, 'landed' | 'first'>> {
     this.#looks += 1;
     const look = this.#looks;
@@ -300,8 +248,7 @@ export class Landings {
     return marks;
   }
 
-  // Keeps what a look at a log told, or forgets the log when it told nothing. What a later look told
-  // stays: the other listing may have read the changed log while this look still read.
+  // A read that started earlier can finish last. Keep the newer read's cached log marks.
   #keep(path: string, look: number, marks: Marks | undefined): void {
     const held = this.#marks.get(path);
     if (held !== undefined && held.look > look) {
@@ -314,9 +261,7 @@ export class Landings {
     }
   }
 
-  // The rows of runs, each with its title (from titles when given) and the status of the owning
-  // automatic landing of that very run and revision: the record's workspace, ticket, created_at,
-  // iteration and prepared commit (sha) all the run's, through archiving, update and smoke.
+  // Match the landing to the exact run and revision so another attempt cannot supply its status.
   async #rows(runs: readonly LandedRun[], setup: LandingsSetup, titles?: ReadonlyMap<LandedRun, string>): Promise<LandingRow[]> {
     if (runs.length === 0) {
       return [];
@@ -334,13 +279,11 @@ export class Landings {
     })));
   }
 
-  // The Task file's title, else the title of the run's own task.md, else the ticket.
   async #title(run: LandedRun, setup: LandingsSetup): Promise<string> {
     return (await setup.taskTitle(run.workspace, run.ticket)) ?? (await this.#copyTitle(run)) ?? run.ticket;
   }
 
-  // The title in the front matter of the run's task.md: read without following a link, a regular
-  // file within MAX_TASK_BYTES only; null without one.
+  // Open the saved Task with O_NOFOLLOW before checking the file type and size.
   async #copyTitle(run: LandedRun): Promise<string | null> {
     const path = join(this.#jobs.dir(run.workspace, run.dir), 'task.md');
     let handle: FileHandle;
@@ -367,7 +310,6 @@ export class Landings {
   }
 }
 
-// The Landings of a job store, one per store.
 const perStore = new WeakMap<JobStore, Landings>();
 export function landingsOf(jobs: JobStore): Landings {
   let landings = perStore.get(jobs);

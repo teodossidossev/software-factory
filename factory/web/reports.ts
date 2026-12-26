@@ -1,19 +1,8 @@
-// reports.js, the dashboard's seventh script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/reports.ts into dist/web/: the morning digest and the Stats page. A classic script,
-// loaded in order with defer, sharing the page's globals with the others. This file has no import
-// or export on purpose: the compiler keeps it a script, so its top-level names stay the page's
-// globals.
+// reports.js, renders the morning digest and Stats. Newly seen landings can trigger a Stats refresh.
 'use strict';
 
-// ---------- The morning digest ----------
-
-// The Digest page (#digest, #digest/<id>): the list as last read ({running, digests}, newest first),
-// the digest shown (its id; null: the newest) and its record, a read's error, the tab ('brief' or
-// 'repos'), the poll's timer while a run goes, the ids known when a run was seen starting (the new
-// one opens when it appears), Generate now's request, the Copy outcome per app and the read under
-// way. The languages, the lines and Copy are in web/digest-brief.ts, the Brief's panels and cards
-// and the footer in web/digest-cards.ts; the schedule is set in Settings → Morning digest
-// (web/settings.ts).
+// A null digest ID follows the newest record.
+// known holds IDs from before a manual run request or from the first sign of a running digest.
 const DIGEST_POLL_MS = 10000;
 const dg: {
   list: DigestList | null;
@@ -56,14 +45,12 @@ function openDigest(id: string | null): void {
   void loadDigests();
 }
 
-// The page closes: no more polling.
 function leaveDigest(): void {
   clearTimeout(dg.poll ?? undefined);
   dg.poll = null;
 }
 
-// Reads the list, then the digest shown; while a run goes, again every 10 s, and a digest that
-// appears meanwhile opens.
+// Open the first digest that was absent when the run was first seen.
 async function loadDigests(): Promise<void> {
   dg.load += 1;
   const load = dg.load;
@@ -110,7 +97,7 @@ async function loadDigests(): Promise<void> {
       if (load === dg.load && ui.screen === 'digest') {
         dg.record = record;
       }
-    } catch { // missing or unreadable: the error below says so
+    } catch { // A missing or unreadable digest is reported below.
       if (load === dg.load && ui.screen === 'digest') {
         dg.record = null;
         dg.error = `The digest ${id} could not be read: it may be gone (digests are kept 60 days).`;
@@ -122,7 +109,7 @@ async function loadDigests(): Promise<void> {
   }
 }
 
-// Generate now: one manual run, never sent twice; the page polls until its digest appears.
+// Record existing digest IDs before posting so a fast run's digest can open on the first read.
 async function generateNow(): Promise<void> {
   if (dg.starting || dg.list?.running === true) {
     return;
@@ -147,10 +134,8 @@ async function generateNow(): Promise<void> {
 
 const dgTime = (ts: unknown): string => localTime(ts).slice(0, 16);
 const dgCost = (cost: unknown): string => (typeof cost === 'number' ? `$${cost.toFixed(2)}` : 'cost unknown');
-// A time of the header: its yearless local date in the locale and HH:MM.
 const dgMoment = (ts: string, locale: 'en-GB' | 'bg'): string => `${dgDate(new Date(ts), locale)} ${dgClock(new Date(ts))}`;
-// The header's line, [English, Bulgarian]: the digest's day, the period it covers and when it was
-// made (local times).
+// The tuple is English then Bulgarian. Times are local.
 const dgPeriodWords = (record: DigestRecord): DgWords => {
   const made = dgClock(new Date(record.ended_at));
   return [
@@ -158,8 +143,6 @@ const dgPeriodWords = (record: DigestRecord): DgWords => {
     `${dgDate(new Date(record.started_at), 'bg')} · обхваща ${dgMoment(record.period.from, 'bg')} до ${dgMoment(record.period.to, 'bg')} · съставен в ${made}`,
   ];
 };
-// The header's line as shown: in the switch's language; for a Bulgarian record in Both, the
-// Bulgarian line, the cost, then the English line in a muted line below.
 function dgPeriodNodes(record: DigestRecord): HTMLElement[] {
   const words = dgPeriodWords(record);
   const lang = dgLang(record);
@@ -179,7 +162,6 @@ function renderDigest(): void {
   }
   const page = byId('digest');
   const list = dg.list;
-  // The record shown: none while the list has no digest.
   const record = list !== null && list.digests.length > 0 ? dg.record : null;
   const running = list?.running === true || dg.starting;
   const backButton = button('btn back', '← Board ', { back: '' });
@@ -217,7 +199,6 @@ function renderDigest(): void {
   const head = el('header', 'jhead');
   head.append(backButton, t1, tools, t2);
   const body = el('div', 'dg-body');
-  // The messages of the page; the Worklog row goes above them, and above the tab's content.
   const messages: HTMLElement[] = [];
   if (running) {
     messages.push(el('p', 'notline', 'Generating a digest… This page opens it when it is ready.'));
@@ -253,7 +234,6 @@ function renderDigest(): void {
       });
       tabs.append(node);
     }
-    // The Brief starts with Waits on you, the Repositories tab with the Worklog row alone.
     body.append(tabs, ...(dg.tab === 'brief' ? [dgWaitsPanel(record, lang)] : dgWorklogBar(record)), ...messages);
     if (record.error !== null && record.error !== undefined) {
       body.append(el('p', 'notline bad', `The model call failed (${record.error}); the Git data is shown without its summary.`));
@@ -290,8 +270,6 @@ function dgSection(title: string, ...content: Node[]): HTMLElement {
   return section;
 }
 
-// The Repositories tab: "One ticket across the app", then a card per followed workspace; the
-// headings and the model's texts as the switch shows them.
 function dgRepos(record: DigestRecord, lang: DgLang): HTMLElement[] {
   const nodes: HTMLElement[] = [];
   const cross = record.output?.cross_repo ?? [];
@@ -310,7 +288,6 @@ function dgRepos(record: DigestRecord, lang: DgLang): HTMLElement[] {
   return nodes;
 }
 
-// A table cell with a model text as the switch shows it; "—" without one.
 function dgCell(value: DigestText | undefined, lang: DgLang, className = ''): HTMLElement {
   const filled = value !== undefined && dgFilled(value);
   const cell = el('td', filled ? className : 'muted');
@@ -381,8 +358,7 @@ function dgRepoCard(workspace: DigestWorkspace, repo: DigestRepo | null, record:
     box.append(el('h4', '', dgHead(record, DG_WORDS.effect, lang)), dgList(impact, lang));
     card.append(box);
   }
-  // Landed: the last 24 hours of the period shown, the earlier ones folded away. Each index of
-  // entries is one of git.landed.
+  // Measure the last 24 hours from the end of the digest period.
   const recent = Date.parse(record.period.to) - 86400000;
   const entries = git.landed.map((entry) => dgLanded(entry, repo, lang));
   const shown = entries.filter((_, index) => Date.parse(git.landed[index]?.date ?? '') >= recent);
@@ -466,13 +442,7 @@ function dgBranches(branches: readonly DigestBranch[], repo: DigestRepo | null, 
   return list;
 }
 
-// ---------- The Stats page ----------
-
-// The Stats page (#stats): the period (7, 30 or 90 days), the payload as last read, a read's error,
-// the read under way, the jobs table's sort and whether it shows every row, and the disclosures
-// open (the warnings about archived jobs, the rules). The workspace is the top bar's filter
-// (state.filter). In page memory only; read on open, on a change of the period or the filter, on
-// Retry and on a new landing (stLanded), never on a timer of its own.
+// Stats use the workspace selected in the top bar.
 type StSortKey = 'ticket' | 'state' | 'started' | 'rounds' | 'cost' | 'ready';
 const st: {
   days: number;
@@ -483,34 +453,25 @@ const st: {
   jobsAll: boolean;
   open: Set<string>;
 } = { days: 30, data: null, error: null, load: 0, sort: { key: 'started', desc: true }, jobsAll: false, open: new Set() };
-// The landings seen (by workspace, ticket and created_at; null until the first list that has
-// landings), those of the last list (the chips' evidence), the timer of the 60 seconds after a
-// read a landing caused (null: none runs), and the workspaces of the landings that arrived in
-// those seconds.
+// A null seen set means no landing list has arrived. An empty list can seed an empty set.
 const ST_LANDING_MS = 60_000;
 const stLand: { seen: Set<string> | null; drawn: Set<string>; window: ReturnType<typeof setTimeout> | null; queued: Set<string> } = {
   seen: null, drawn: new Set(), window: null, queued: new Set(),
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
-// The jobs listed before "Show all N".
 const ST_JOBS_SHOWN = 25;
-// A warning's label by its kind, and what its link opens by the target's kind.
 const ST_KINDS: Readonly<Record<string, string>> = { job_unusual: 'Unusual job', review_churn: 'Review churn', cost_spike: 'Costly day', stage_failing: 'Stage failing' };
 const ST_OPENS: Readonly<Record<StatsTarget['kind'], string>> = { job: 'Open the job', ticket: 'Open the ticket', digest: 'Open the Digest' };
-// A job's state in the jobs table: its label and its tone (app.css .st-chip-*): run (--accent on
-// --selected), you (--warn on --panel), off (--muted on --panel-2), ok (--add on --panel) and bad
-// (--del on --del-bg).
 const ST_STATES: Readonly<Record<string, readonly [string, string]>> = {
   starting: ['Starting', 'run'], working: ['Working', 'run'], awaiting_review: ['In review', 'run'], preparing_mr: ['Preparing merge request', 'run'],
   waiting_limit: ['Waiting for limits', 'you'], paused: ['Paused', 'off'], needs_human: ['Needs you', 'you'], ready_for_human_review: ['Ready for you', 'you'],
   handed_over: ['Handed over', 'you'], pushed: ['Pushed', 'ok'], aborted: ['Aborted', 'bad'], failed: ['Failed', 'bad'],
 };
-// The columns of the jobs table: their sort key, name, and whether they hold numbers (right-aligned).
 const ST_COLUMNS: ReadonlyArray<{ key: StSortKey; name: string; num: boolean }> = [
   { key: 'ticket', name: 'Ticket', num: false }, { key: 'state', name: 'State', num: false }, { key: 'started', name: 'Started', num: false },
   { key: 'rounds', name: 'Rounds', num: true }, { key: 'cost', name: 'Cost', num: true }, { key: 'ready', name: 'Time to ready', num: true },
 ];
-// The rules of the warnings (src/stats.ts), one plain sentence each.
+// Keep this copy aligned with the warning rules in src/stats.ts.
 const ST_RULES = [
   'A job costs more than three times the median of the last 30 finished jobs of its workspace, and at least $5 (with at least 5 such jobs).',
   'A job uses more than three times the median Codex gate tokens of those jobs.',
@@ -522,7 +483,6 @@ const ST_RULES = [
   'A day costs more than twice the median of the days with a cost among the 30 days before (with at least 7 such days), and at least $5.',
 ];
 
-// The formats: $1.23 ($100 on without decimals, — for none), 950 / 1.5k / 340k / 2.1M, 45s / 12m / 3.2h / 1.5d.
 const stMoney = (value: unknown): string => (typeof value !== 'number' ? '—' : value >= 100 ? `$${Math.round(value)}` : `$${value.toFixed(2)}`);
 function stTokens(value: number): string {
   if (value >= 999500) {
@@ -564,7 +524,6 @@ function openStats(): void {
   leavePages();
   const page = byId('stats');
   page.hidden = false;
-  // The main views' top bar, above the content renderStats draws; leavePages puts it back.
   page.prepend(byId('topbar'));
   st.jobsAll = false;
   renderHeader();
@@ -574,8 +533,6 @@ function openStats(): void {
   void loadStats();
 }
 
-// One read of the payload, of the period and the top bar's workspace (none: every workspace); its
-// answer is applied only when it is the last read and the page is shown.
 async function loadStats(): Promise<void> {
   st.load += 1;
   const load = st.load;
@@ -597,16 +554,10 @@ async function loadStats(): Promise<void> {
 }
 
 const stLandingKey = (row: LandingRow): string => JSON.stringify([row.workspace, row.ticket, row.created_at]);
-// Whether the top bar's filter shows the workspace.
 const stShows = (workspace: string): boolean => state.filter === '' || state.filter === workspace;
 
-// The landings of an api/jobs answer or a jobs event (main.js). The first list that has landings
-// only seeds the ones seen; after it, a landing not seen before (a reconnect's replay is) of a
-// workspace the filter shows reads the Stats again while the page is shown: at once, unless a read
-// a landing caused ran in the last 60 seconds; then its workspace waits for the end of those
-// seconds, which reads once if a waiting workspace still matches the filter. Any change of the
-// list (a landing added, replayed differently or gone, the seed too) redraws the jobs' chips at
-// once, without a read.
+// The first landing list seeds deduplication. Replays can redraw chips without fetching Stats.
+// While Stats is open, fetch for new landings in the filter at most once per minute.
 function stLanded(text: string): void {
   const rows = payload<JobsPayload>(text).landings;
   const now = new Set((Array.isArray(rows) ? rows : []).map(stLandingKey));
@@ -634,7 +585,8 @@ function stLanded(text: string): void {
   }
 }
 
-// A read a landing caused, with the current period and filter; the 60 seconds after it start.
+// Read Stats immediately and start a one-minute window. At the end,
+// read again if Stats is open and a queued landing matches the workspace filter.
 function stLandingRead(): void {
   stLand.queued.clear();
   stLand.window = setTimeout(() => {
@@ -654,7 +606,6 @@ function stScroll(table: HTMLElement): HTMLElement {
   return wrap;
 }
 
-// A table of rows of cells (a text or a node).
 function stTable(head: readonly string[], rows: ReadonlyArray<ReadonlyArray<string | Node>>): HTMLElement {
   const table = el('table', 'st-table');
   const thead = el('thead');
@@ -683,7 +634,6 @@ function stSection(title: string, className = ''): HTMLElement {
   return section;
 }
 
-// A tile: its label, its value and the line under it; with an action, a button that runs it.
 function stTile(label: string, value: string, sub: string | undefined = undefined, action: (() => void) | undefined = undefined): HTMLElement {
   const part = action === undefined ? 'div' : 'span';
   const tile = action === undefined ? el('div', 'st-tile') : button('st-tile st-tile-go', undefined, { st: `tile-${label}` });
@@ -703,7 +653,6 @@ function stTiles(...tiles: HTMLElement[]): HTMLElement {
   return grid;
 }
 
-// Where a warning or a case points: a job that is not archived, a planned ticket, a digest; null otherwise.
 function stHref(target: StatsTarget | null | undefined): string | null {
   if (target === null || target === undefined) {
     return null;
@@ -717,8 +666,6 @@ function stHref(target: StatsTarget | null | undefined): string | null {
   return target.kind === 'digest' ? `#digest/${encodeURIComponent(target.id)}` : null;
 }
 
-// A card of the page: its title with a count, the line beside it, and an id on the title (focused by
-// the Warnings tile).
 function stCard(title: string, count: number, lede: string, id: string): HTMLElement {
   const section = el('section', 'st-card');
   const head = el('div', 'st-card-head');
@@ -732,7 +679,6 @@ function stCard(title: string, count: number, lede: string, id: string): HTMLEle
   return section;
 }
 
-// A closed disclosure that stays as the user left it across redraws (st.open).
 function stDisclosure(id: string, summary: string, ...content: Node[]): HTMLElement {
   const details = el('details', 'st-more');
   details.open = st.open.has(id);
@@ -750,9 +696,7 @@ function stDisclosure(id: string, summary: string, ...content: Node[]): HTMLElem
 }
 
 type StWarning = StatsPayload['warnings'][number];
-// A warning about an archived job: folded; every other warning is open.
 const stFolded = (warning: StWarning): boolean => warning.target?.kind === 'job' && warning.target.archived;
-// Newest first; a warning without a readable time last; ties in the payload's order.
 const stNewest = (warnings: readonly StWarning[]): StWarning[] => {
   const at = (warning: StWarning): number => {
     const time = Date.parse(warning.at);
@@ -761,7 +705,6 @@ const stNewest = (warnings: readonly StWarning[]): StWarning[] => {
   return [...warnings].sort((a, b) => (at(a) === at(b) ? 0 : at(b) > at(a) ? 1 : -1));
 };
 
-// A warning: its label, text and local time, and the link to what it is about (text alone without one).
 function stWarningRow(warning: StWarning): HTMLElement {
   const row = el('li');
   row.append(el('span', 'st-wlabel', ST_KINDS[warning.kind] ?? warning.kind), el('span', 'st-warn-text', warning.text), el('span', 'st-when', localTime(warning.at).slice(0, 16)));
@@ -800,9 +743,8 @@ function stWarnings(data: StatsPayload): HTMLElement {
   return section;
 }
 
-// A job's state chip: an archived run that pushed is Landed when a landing of the jobs payload is
-// that very run (workspace, ticket and created_at; merged_at may be null), else Pushed; any other
-// archived run is Archived, whatever its state; a live one shows its state.
+// Match the landing to this run's created_at as well as its workspace and ticket.
+// The landing record counts even if merged_at is null.
 function stChip(row: StatsJobRow): readonly [string, string] {
   if (!row.archived) {
     return ST_STATES[row.state] ?? [row.state.replace(/_/g, ' '), 'off'];
@@ -813,7 +755,6 @@ function stChip(row: StatsJobRow): readonly [string, string] {
   return state.landings.some((one) => one.workspace === row.workspace && one.ticket === row.ticket && one.created_at === row.created_at) ? ['Landed', 'ok'] : ['Pushed', 'ok'];
 }
 
-// A row's value under a column; null (a missing time) sorts last in either direction.
 function stSortValue(row: StatsJobRow, key: StSortKey): string | number | null {
   switch (key) {
     case 'ticket':
@@ -833,8 +774,7 @@ function stSortValue(row: StatsJobRow, key: StSortKey): string | number | null {
   }
 }
 
-// The rows in the sort chosen: texts in natural order (the numbers in them by value: 41 before
-// 385), numbers by value, ties in the payload's order.
+// Missing values sort last in either direction. Ties keep payload order.
 function stSorted(rows: readonly StatsJobRow[]): StatsJobRow[] {
   const { key, desc } = st.sort;
   const keyed = rows.map((row) => ({ row, value: stSortValue(row, key) }));
@@ -848,8 +788,6 @@ function stSorted(rows: readonly StatsJobRow[]): StatsJobRow[] {
   return keyed.map(({ row }) => row);
 }
 
-// A column's head: a button that sorts by it (a new column ascending for Ticket and State,
-// descending for the others; the column sorted reverses), aria-sort on the column sorted.
 function stSortHead(column: (typeof ST_COLUMNS)[number]): HTMLElement {
   const th = el('th', column.num ? 'num' : '');
   const on = st.sort.key === column.key;
@@ -868,14 +806,11 @@ function stSortHead(column: (typeof ST_COLUMNS)[number]): HTMLElement {
   return th;
 }
 
-// The Ticket cell: the key and the title, the workspace beneath while every workspace shows, and the
-// dot of an open warning. A live run's key opens its Stream; an archived run's, the archived Task
-// when the archive has the ticket (the board search's way), else it is plain text.
 function stTicketCell(row: StatsJobRow, warned: boolean): HTMLElement {
   const cell = el('td', 'st-tk');
   const line = el('div', 'st-tk-line');
   const key = `${row.workspace}/${row.ticket}`;
-  // The run's own key for the focus across redraws: the runs of one ticket are different rows.
+  // Use the run key for focus because a ticket can have several rows.
   const focus = `run-${JSON.stringify([row.workspace, row.ticket, row.created_at])}`;
   let name: HTMLElement;
   if (!row.archived) {
@@ -909,7 +844,6 @@ function stJobs(data: StatsPayload): HTMLElement {
     section.append(el('p', 'muted fs13', 'No job in this period.'));
     return section;
   }
-  // The live runs with an open warning about them, by workspace and ticket.
   const warned = new Set(data.warnings.flatMap((warning) => (warning.target?.kind === 'job' && !warning.target.archived ? [`${warning.target.workspace}/${warning.target.ticket}`] : [])));
   const table = el('table', 'st-table st-jobtable');
   const head = el('tr');
@@ -941,9 +875,6 @@ function stJobs(data: StatsPayload): HTMLElement {
   return section;
 }
 
-// The four main numbers: cost (Claude's as its runs report it in USD, the Codex gate in its input
-// and output tokens), jobs finished, the median time to ready and the open warnings, whose tile
-// is amber while one is open and takes the focus to the Warnings title.
 function stTilesOf(data: StatsPayload): HTMLElement {
   const { totals } = data;
   const done = totals.jobs_finished;
@@ -1016,8 +947,6 @@ function renderStats(): void {
   } else {
     body.append(stTilesOf(data), stWarnings(data), stJobs(data), ...stNotes(data));
   }
-  // The focus stays on the control it was on; the page's scroll and the jobs table's sideways
-  // scroll (its .st-scroll, the only one on the page) where they were.
   const active = document.activeElement;
   const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.st : undefined;
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
@@ -1030,7 +959,7 @@ function renderStats(): void {
   if (table !== null) {
     table.scrollLeft = sideways;
   }
-  // After both scrolls, and without scrolling: a control out of the table's view keeps both still.
+  // Restore focus with preventScroll to keep both scroll positions when the control is offscreen.
   if (focused !== undefined) {
     [...page.querySelectorAll<HTMLElement>('[data-st]')].find((node) => node.dataset.st === focused)?.focus({ preventScroll: true });
   }

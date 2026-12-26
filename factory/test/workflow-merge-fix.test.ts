@@ -71,11 +71,6 @@ async function preparedBelow(env: Env, repo: string, files: Record<string, strin
 async function run(name: string, { turns, target, testMerged = true, beforeStart, beforeGo }: Options, work: (w: World) => Promise<void>): Promise<void> {
   const env = await newEnv(name, { SF_REVIEW: 'on', SF_SIMPLIFY: 'on' });
   const repo = await newRepo(env, `${name}-repo`, true);
-  // The workspace's jobs are claimed for the workflow engine.
-  const engines = join(env.state, 'workspace-engines');
-  await mkdir(engines, { recursive: true, mode: 0o700 });
-  const history = [{ mode: 'workflow', revision: 1, at: '2026-12-14T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }];
-  await writeFile(join(engines, 'app.json'), JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1, history }), { mode: 0o600 });
   await saveRegistry({ workspaces: { app: {
     read_checkout: repo, work_checkout: repo, ...(testMerged ? { test_merged: true } : {}), test_command: TEST_COMMAND(env.home), e2e_command: `echo run >> '${join(env.home, 'e2e-runs')}'; echo '1 spec passed'`,
   } } }, env.config);

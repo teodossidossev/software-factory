@@ -1,8 +1,5 @@
-// Where a step that a settings file adds with insert_after stands, and the rules of the two that stand
-// outside the job (src/workflow.ts merges them): a message after the merge (action handler
-// MESSAGE_HANDLER, in landing.steps) and a step that reads the plan with the plan check (action handler
-// OWN_STEP_HANDLER, in planning.steps; src/plan-steps.ts runs it). Every other added step is one of the
-// job, whose rules are src/workflow-graph.ts's. A refusal names the field at fault and quotes no value.
+// Classify inserts into planning, the job, or landing.
+// Diagnostics identify fields without quoting supplied values.
 import { handlerIn, type Path, place, type Problem, runOnProblem } from './workflow-graph.js';
 import { CLAUDE_EFFORTS, isGroup, MERGE_STAGE, MESSAGE_HANDLER, OWN_STEP_HANDLER, type Step, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 
@@ -11,7 +8,7 @@ export type Container = Json[] | { [key: string]: Json };
 
 export const isContainer = (value: unknown): value is Container => typeof value === 'object' && value !== null;
 
-// The value at a path, or undefined.
+// Only own properties count. A missing path gives undefined.
 export function valueAt(value: unknown, path: Path): unknown {
   let current = value;
   for (const key of path) {
@@ -20,8 +17,6 @@ export function valueAt(value: unknown, path: Path): unknown {
   return current;
 }
 
-// The refusals of a workspace's message after the merge (action handler MESSAGE_HANDLER), by its place
-// and by its field; none quotes a value.
 const AFTER_JOB = 'After the job only a message can stand, right after the merge: write after: merge and action: message.';
 const ONLY_AFTER_MERGE = 'A step with the action message stands only after the merge: add it with insert_after and after: merge.';
 const NOT_SHARED = 'Set per workspace: a step after the merge sends something outside, so it stands only in a workspace\'s own file.';
@@ -36,7 +31,6 @@ export const MESSAGE_WORD = /\{([\p{L}\p{N}_-]+)\}/gu;
 const MAX_MESSAGE_CHARS = 2000;
 export const ADDRESS_NAME = /^SF_[A-Z0-9_]+_SECRET$/;
 
-// The refusals of a step before the start: its place, its action and a field it does not take.
 const BEFORE_START = 'Before the start a step of your own stands only with the plan check: write after: task_check.';
 const ONLY_SKILL = 'With the plan check only a step with the action skill can stand: write executor: claude and action: skill.';
 const PLAN_STEP_FIELDS = ['id', 'executor', 'action', 'skills', 'model', 'effort', 'timeout_ms', 'findings', 'optional', 'enabled'];
@@ -46,10 +40,8 @@ type Insert = { after: string; step: Pick<Step, 'id' | 'action'> };
 const isMessage = (bindings: Template['bindings'], { action }: Pick<Step, 'action'>): boolean => handlerIn(bindings.actions, action) === MESSAGE_HANDLER;
 const hasStage = ({ landing }: Pick<Template, 'landing'>, id: string): boolean => landing?.stages.some((stage) => stage.id === id) === true;
 
-// Where an entry of insert_after goes: a message after the stage merge, a step with the plan check, the
-// job (every entry that is looked up among its steps), or nowhere, with the field of the entry at fault.
-// inJob: the job has a node of the name in after, which then decides. A template without landing knows no
-// message, one without planning no step before the start.
+// inJob means after names a job node, so it cannot also refer to a planning or landing stage.
+// A message can go only after the landing merge stage.
 export function insertPlace(workflow: Pick<Template, 'landing' | 'planning' | 'bindings'>, { after, step }: Insert, inJob: boolean): 'landing' | 'planning' | 'job' | Problem {
   const message = isMessage(workflow.bindings, step);
   const stage = !inJob && hasStage(workflow, after);
@@ -62,7 +54,6 @@ export function insertPlace(workflow: Pick<Template, 'landing' | 'planning' | 'b
   return after !== MERGE_STAGE ? { path: ['after'], message: AFTER_JOB } : message ? 'landing' : { path: ['step', 'action'], message: AFTER_JOB };
 }
 
-// insertPlace's answer for an entry that is no message and names no node of the job.
 function planPlace({ planning, bindings }: Pick<Template, 'planning' | 'bindings'>, { after, step }: Insert): 'planning' | 'job' | Problem {
   const before = [...(planning?.stages ?? []), ...(planning?.steps ?? [])].some(({ id }) => id === after);
   if (!before) {
@@ -72,8 +63,8 @@ function planPlace({ planning, bindings }: Pick<Template, 'planning' | 'bindings
     : handlerIn(bindings.actions, step.action) === OWN_STEP_HANDLER ? 'planning' : { path: ['step', 'action'], message: ONLY_SKILL };
 }
 
-// The entries of the shared settings file's insert_after that only a workspace's own file may hold: a
-// message, wherever it is put, and a step after the stage merge. actions: the file's own bindings.
+// Only a workspace's own settings may add a message that sends data outside the factory.
+// Check the shared file's action bindings so a message using an alias is refused too.
 export function sharedInsertProblems(template: Template, inserts: readonly Insert[], actions: Template['bindings']['actions']): Problem[] {
   const bindings = { actions: { ...template.bindings.actions, ...actions } };
   const job = place(template.flow).map(({ node }) => node.id);
@@ -84,25 +75,20 @@ export function sharedInsertProblems(template: Template, inserts: readonly Inser
   });
 }
 
-// The schema's problem at a field of a message (path: the field's, whatever lies under it), in the
-// message's own words; the ID and the action are the schema's.
+// Keep schema diagnostics for id and action. Report other issues at the top-level message field.
 export function messageFieldProblem(problem: Problem, path: Path): Problem {
   const field = String(path.at(-1));
   return field === 'id' || field === 'action' ? problem : { path, message: Object.hasOwn(MESSAGE_FIELDS, field) ? MESSAGE_FIELDS[field]! : OTHER_FIELD };
 }
 
-// The handler of an action as files bind it, the first that does; one that none of them binds counts by its
-// name, which is its handler's in classic.yaml. undefined for an action that is no text.
+// Skip undefined handlers. If the first value is null or there is none, use the action name.
 const handlerOf = (action: unknown, files: readonly unknown[]): unknown => (typeof action !== 'string' ? undefined
   : files.map((file) => valueAt(file, ['bindings', 'actions', action, 'handler'])).find((bound) => bound !== undefined) ?? action);
 
-// Whether an entry of insert_after puts a step with the plan check. files: as handlerOf's.
 const isPlanInsert = (entry: unknown, files: readonly unknown[]): boolean => valueAt(entry, ['after']) === TASK_CHECK_STAGE && handlerOf(valueAt(entry, ['step', 'action']), files) === OWN_STEP_HANDLER;
 
-// The schema's problem in the words of what it is about: an action's run_on (no text, or an empty one:
-// runOnProblem), a field of a message under insert_after (messageFieldProblem), or one that a step with
-// the plan check does not take, in its entry of insert_after or in a workspace's change of a shared one
-// under steps; any other as it is. root: the value checked; shared: the shared file's under it.
+// For insert diagnostics, resolve actions in the input file, then the shared file.
+// For patch errors, use plan step wording if the shared file inserted the step at the plan check.
 export function ownWorded(problem: Problem, root: unknown, shared: unknown): Problem {
   const [bindings, actions, name, settings, field] = problem.path;
   if (bindings === 'insert_after' && name === 'step' && settings !== undefined) {
@@ -125,9 +111,7 @@ export function ownWorded(problem: Problem, root: unknown, shared: unknown): Pro
     ? runOnProblem(name!, valueAt(root, ['bindings', 'actions', name!, 'handler']), valueAt(root, problem.path)) ?? problem : problem;
 }
 
-// The problems of the workspace's messages after the merge (landing.steps), each at the field at fault,
-// and of what belongs to a message alone in a step of the job: the action, also of a step that is off, and
-// the fields to and text.
+// Message fields and actions are invalid in the job even on disabled steps.
 export function messageProblems(workflow: Template): Problem[] {
   const { bindings, landing } = workflow;
   const nodes = place(workflow.flow);
@@ -161,11 +145,7 @@ export function messageProblems(workflow: Template): Problem[] {
   })];
 }
 
-// The problems of the steps with the plan check (planning.steps), each at the field at fault and in the
-// words a step of the job has for the same mistake: an ID that a node of the job, a stage or another added
-// step has, an executor or an action that does not fit, no skill, a switch on a step that is not optional
-// and an effort Claude does not have; then every field that such a step does not take. An installed skill
-// is planningSkillProblems' to ask for.
+// Installed skills are checked separately by planningSkillProblems.
 export function planStepProblems(workflow: Template): Problem[] {
   const { planning, landing, bindings: { executors = {}, actions = {} } } = workflow;
   const ids = new Map<string, Path[]>();

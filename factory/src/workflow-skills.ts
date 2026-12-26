@@ -1,25 +1,6 @@
-// The pinned skills of a job an earlier factory claimed (ADR 0006, Part 4B): its snapshot holds the
-// exact version of each registered skill its steps select (skill_pins), which its launches get
-// (src/execution/workflow-skill-launch.ts); a step whose selection is absent or empty gets none. A
-// claim writes no pins: a step's list names installed skills, which the job's skills event records
-// (src/skills.ts).
-//
-// Registry view (skillRegistryView): skill-sources.json read once through
-// src/skill-source-registry.ts's loadSkillSourceRegistry (its own validation: an owned regular file
-// of mode 0600, the schema, IDs unique). A registry that cannot be read refuses with a diagnostic of
-// its own, never its bytes.
-//
-// Pins (resolveWorkflowSkillPins): the snapshot's optional skill_pins, by source ID, each the
-// registry's commit, content_sha256 and whole skills map, for the sources that serve at least one
-// selected skill ({} for none, and then nothing is read), each pinned bundle checked offline
-// (src/skill-source-store.ts's verifyBundle, no Git) and the front matter of each selected SKILL.md
-// when it has one (a YAML mapping, no duplicate key).
-//
-// Launch (materializeWorkflowStepSkills): a step's selected skills copied, in their order, from
-// their verified bundles (an absent bundle rebuilt from the mirror's exact local Git objects by
-// materializeSkillSource) into a private attempt folder, each SKILL.md with
-// `disable-model-invocation: true` in its front matter (added when it has none), its body and support
-// files as they are. A missing or corrupt pinned content is a SkillUnavailableError.
+// Verify pinned bundles and copy the skills a step selects (ADR 0006, "Skills and pinned sources").
+// Rebuild missing bundles only from the pinned commit in the local mirror.
+// New claims select installed skills and write no pins.
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -32,17 +13,14 @@ import { type Diagnostic, type SkillMembers, WorkflowError } from './workflow.js
 import { type Group, ID_PATTERN, isGroup, type Template } from './workflow-schema.js';
 import { readVerifiedSnapshot } from './workflow-snapshot.js';
 
-// The registry's file in diagnostics.
 export const REGISTRY_LABEL = 'skill-sources.json';
-// The front matter key that keeps a provider from invoking a skill on its own.
+// Disable automatic skill invocation so the step controls which skills are used.
 export const DISABLE_KEY = 'disable-model-invocation';
 
-// One pin of a snapshot: the registry's commit, content digest and skills map of its source.
 export const skillPinSchema = pinSchema.pick({ commit: true, content_sha256: true, skills: true });
 export const skillPinsSchema = z.record(z.string().regex(ID_PATTERN), skillPinSchema);
 export type SkillPins = z.output<typeof skillPinsSchema>;
 
-// A selected skill a launch could not get: its pinned content is missing or corrupt.
 export class SkillUnavailableError extends Error {
   constructor(message: string) {
     super(message);
@@ -50,7 +28,6 @@ export class SkillUnavailableError extends Error {
   }
 }
 
-// Every step's nonempty selection, by step ID, in flow order.
 export function selectedSkills(workflow: Pick<Template, 'flow'>): Map<string, string[]> {
   const found = new Map<string, string[]>();
   const visit = (group: Group): void => {
@@ -66,17 +43,15 @@ export function selectedSkills(workflow: Pick<Template, 'flow'>): Map<string, st
   return found;
 }
 
-// The registry read once (the file's header): registry() its value (undefined without a file),
-// members() its skill IDs; both from the same read.
 export interface SkillRegistryView {
   registry(): Promise<SkillSourceRegistry | undefined>;
   members: SkillMembers;
 }
 
-// A registry that cannot be read, as one diagnostic without its bytes or the reason's details.
+// Keep registry contents and underlying read errors out of diagnostics.
 const registryError = (): WorkflowError => new WorkflowError([{ file: REGISTRY_LABEL, path: '(root)', message: 'The skill source registry is unreadable or invalid.' }]);
 
-// The registry of the settings folder, read at most once, on the first call of either function.
+// Both functions share one lazy read. A missing registry has no members.
 export function skillRegistryView(configRoot: string = configDir()): SkillRegistryView {
   let read: Promise<SkillSourceRegistry | undefined> | undefined;
   const registry = (): Promise<SkillSourceRegistry | undefined> => (read ??= loadSkillSourceRegistry(configRoot).catch(() => Promise.reject(registryError())));
@@ -86,12 +61,11 @@ export function skillRegistryView(configRoot: string = configDir()): SkillRegist
   };
 }
 
-// Where a pin's sealed bundle is (src/skill-source-store.ts's layout).
+// Match the sealed bundle layout in skill-source-store.ts.
 export const bundlePath = (stateRoot: string, id: string, pin: { commit: string; content_sha256: string }): string => join(resolve(stateRoot), 'skill-sources', id, pin.commit, pin.content_sha256);
 
-// The pins of a workflow's selection (the file's header); a WorkflowError at the registry's source
-// (by its one-based place) when a selected skill is not registered, a bundle is not materialized or
-// does not verify, or a selected SKILL.md's front matter is not a mapping.
+// Verify bundles offline and cite registered sources by one-based index. An empty selection
+// returns empty pins without reading the registry.
 export async function resolveWorkflowSkillPins(workflow: Pick<Template, 'flow'>, view: SkillRegistryView, stateRoot: string): Promise<SkillPins> {
   const selected = new Set([...selectedSkills(workflow).values()].flat());
   if (selected.size === 0) {
@@ -114,14 +88,15 @@ export async function resolveWorkflowSkillPins(workflow: Pick<Template, 'flow'>,
     const bundle = bundlePath(stateRoot, id, pin);
     try {
       await verifyBundle(bundle, { id, ...pin });
-    } catch { // a missing or corrupt bundle: one diagnostic, without its path or the reason's details
+    } catch { // Report a missing or invalid bundle without its path or error details.
       problems.push({ file: REGISTRY_LABEL, path: at, message: 'The pinned bundle is not materialized or does not verify.' });
       continue;
     }
     for (const skill of Object.keys(pin.skills).filter((name) => selected.has(name))) {
       try {
-        disabledSkillText((await readFlat(join(bundle, skill, 'SKILL.md'))).toString('utf8')); // the launch's own transform
-      } catch { // its front matter is refused as a whole
+        // Use the launch rewrite so a pin cannot pass with a header the launch would reject.
+        disabledSkillText((await readFlat(join(bundle, skill, 'SKILL.md'))).toString('utf8'));
+      } catch { // An unreadable or invalid SKILL.md gives a fixed front-matter diagnostic.
         problems.push({ file: REGISTRY_LABEL, path: `${at}.skills`, message: 'A selected skill\'s SKILL.md front matter is not a YAML mapping without duplicate keys.' });
       }
     }
@@ -132,8 +107,6 @@ export async function resolveWorkflowSkillPins(workflow: Pick<Template, 'flow'>,
   return pins;
 }
 
-// Why a snapshot's pins do not fit its workflow: a selected skill no pin or more than one pin
-// holds, or a pin that serves no selection; undefined when they fit.
 export function skillPinsProblem(workflow: Pick<Template, 'flow'>, pins: SkillPins): string | undefined {
   const selected = new Set([...selectedSkills(workflow).values()].flat());
   for (const skill of selected) {
@@ -144,24 +117,19 @@ export function skillPinsProblem(workflow: Pick<Template, 'flow'>, pins: SkillPi
   return Object.values(pins).every((pin) => Object.keys(pin.skills).some((skill) => selected.has(skill))) ? undefined : 'A pin serves no selected skill.';
 }
 
-// The job's pins: its verified snapshot's skill_pins; undefined for a pinless job and for a
-// snapshot that does not verify.
+// Never throws. Missing pins or a snapshot that cannot be verified return undefined.
 export async function jobSkillPins(jobDir: string): Promise<SkillPins | undefined> {
   return (await readVerifiedSnapshot(jobDir).catch(() => undefined))?.payload.skill_pins;
 }
 
-// Whether the job is pin-bearing (jobSkillPins): its legacy skills (recorded roles, role blocks,
-// SF_REVIEW_SKILL, the last review's copy) are left out.
+// Even empty pins suppress settings and role-based skill fallbacks.
 export const pinBearing = async (jobDir: string): Promise<boolean> => (await jobSkillPins(jobDir)) !== undefined;
 
-// A SKILL.md's front matter as its resolved fields (undefined when the text does not open one): a
-// mapping (or empty) without duplicate keys or custom tags, every alias resolved, closed by a ---
-// line of its own, else an Error.
+// An opening --- requires a closing --- on its own line. Undefined fields mean no opening line.
+// An empty header yields an empty mapping.
 export function frontMatter(text: string): { fields: Record<string, unknown> | undefined; body: string } {
-  // The closing --- stands on a line of its own (a line that only ends in --- is front matter).
   const match = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(text);
   if (match === null) {
-    // An opening --- line without its closing line is a front matter left open: refused, never read as body.
     if (/^---[ \t]*(?:\r?\n|$)/.test(text)) {
       throw new Error('unterminated front matter');
     }
@@ -174,20 +142,18 @@ export function frontMatter(text: string): { fields: Record<string, unknown> | u
   let fields: Record<string, unknown>;
   try {
     fields = (doc.toJS() ?? {}) as Record<string, unknown>;
-  } catch { // an alias without its anchor parses cleanly and fails only here: refused as malformed
+  } catch { // Unresolved aliases can pass parsing but fail conversion. Reject the header.
     throw new Error('malformed front matter');
   }
   return { fields, body: text.slice(match[0].length) };
 }
 
-// The text with DISABLE_KEY true in its front matter (one added when it has none; its other keys
-// and values kept, written again as YAML), its body as it is.
+// Re-emit the front matter and preserve the body verbatim.
 export function disabledSkillText(text: string): string {
   const { fields, body } = frontMatter(text);
   return `---\n${new Document({ ...fields, [DISABLE_KEY]: true }).toString({ lineWidth: 0 })}---\n${body}`;
 }
 
-// A regular file's bytes, opened without following a link.
 async function readFlat(path: string): Promise<Buffer> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -200,8 +166,7 @@ async function readFlat(path: string): Promise<Buffer> {
   }
 }
 
-// Copies a verified skill folder (real folders and regular files only) to dest, SKILL.md at its
-// root with DISABLE_KEY set; files keep their executable bit, read-only to the owner.
+// Rewrite only the root SKILL.md. Preserve whether each file is executable.
 async function copySkill(from: string, dest: string, root = true): Promise<void> {
   await mkdir(dest, { mode: 0o700 });
   for (const name of await readdir(from)) {
@@ -219,10 +184,8 @@ async function copySkill(from: string, dest: string, root = true): Promise<void>
   }
 }
 
-// A step's selected skills (ids, in order) copied from their pins' bundles into dest (made, mode
-// 0700; each skill at <n>-<id>, n from 1): the copies, in order. An absent bundle is materialized
-// from the mirror's exact local Git objects; a missing pin, a bundle that cannot be made or verified,
-// or a front matter that is not a mapping is a SkillUnavailableError.
+// dest must not exist. Each copy is named <n>-<id>, starting at 1 in selection order.
+// Missing pins, invalid bundles or a failed copy raise SkillUnavailableError.
 export async function materializeWorkflowStepSkills(pins: SkillPins, ids: readonly string[], roots: SkillSourceRoots, dest: string): Promise<Array<{ id: string; dir: string }>> {
   await mkdir(dest, { mode: 0o700 });
   const ready = new Map<string, Record<string, string>>();
@@ -236,9 +199,8 @@ export async function materializeWorkflowStepSkills(pins: SkillPins, ids: readon
     let directories = ready.get(id);
     if (directories === undefined) {
       try {
-        // The store verifies a bundle that is there and publishes one that is missing from the mirror.
         directories = (await materializeSkillSource({ id, ...pin }, roots)).directories;
-      } catch { // missing or corrupt content: the hold's own words, never the store's details
+      } catch { // Missing or invalid bundles give a fixed error without store details.
         throw new SkillUnavailableError('A pinned skill bundle is missing or corrupt.');
       }
       ready.set(id, directories);

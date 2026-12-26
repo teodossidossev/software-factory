@@ -1,26 +1,6 @@
-// The factory's plan revision: with the automatic Task checks on (SF_TASK_CHECK_AUTO and the
-// workspace's plan check gate), in a workspace whose revision policy is on (src/plan-revision-settings.ts:
-// its overlay's planning.plan_revision over its workspaces.json plan_revision, read afresh at every
-// look, the view, the locked start, the force and the write), a queued ticket not forced by hand whose
-// current Task file has a not_ready check (automatic or the dashboard's Check) is revised by Codex
-// from both checks' findings (runRevision, src/task-check-codex.ts: the check's commit, the read-only
-// wrapper only, the gate's Codex settings with the policy's model, effort and skills), up to the policy's
-// rounds, each counted round checked again in full (after_revision) and held until a full check that
-// started after it has a result. A failed or unusable revision is no round: it is tried once more
-// REVISION_RETRY_MS later, then the user is asked; an unchanged text is a round. The queue starts the
-// ticket by its own rules; with force_majors (workspaces.json only), a plan held only by majors after
-// the final fresh check at the cap is forced (bound to that check's start, its majors and its text,
-// all looked at again under the ticket's lock; an edit ends it; the run queue looks at it again under
-// the ticket's lock before the start). Blockers left, majors with force_majors off, two failures, an
-// approved plan with findings and a missing sandbox go to the user: one coordinator question per Task
-// text, closed when the text changes or the entry leaves. A lands_after ticket planned or missing
-// defers the revision, and with blockers a running or pushed one too, as does a builds_on ticket the
-// queue cannot build on yet; those it defers for are watched, and a landing asks for a full check
-// (after_landing). One revision runs at a time over every workspace, outside the queue's chain and its
-// ticket locks; its write and a restart's recovery are src/plan-revision-apply.ts's. While the
-// automatic checks run, watched landings and awaited boundaries are served whether the revision is on
-// or off; it never revises, forces or asks while it is off. Where it does not act it holds the rest:
-// src/plan-revision-admission.ts.
+// Revise queued Tasks with not_ready checks, one at a time across workspaces.
+// Each counted round, even with unchanged text, requires a fresh full check.
+// Keep serving existing watches and recheck boundaries while revisions are off and checks run.
 import { FactoryError } from './errors.js';
 import { type JobStore, TERMINAL_STATES } from './jobs.js';
 import { DEPENDENCY_RECHECK_MS, type QueueEntry, type RunQueue } from './queue.js';
@@ -41,14 +21,11 @@ import {
 import { isDraft, readTask, taskSha256, type TicketRef } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
 
-// The time from a failed revision to its one retry, and the failures that go to the user.
 export const REVISION_RETRY_MS = 10 * 60_000;
 export const MAX_REVISION_FAILURES = 2;
-// How often the watched lands_after tickets are looked at for a landing, whatever the free slots.
+// Poll watched landings even when the queue has no free slots.
 export const REVISION_WATCH_MS = DEPENDENCY_RECHECK_MS;
 
-// What one revision is about: the Task text and its sha256, the not_ready record it starts from, its
-// findings and the rounds counted before it.
 export interface RevisionTarget {
   workspace: Workspace;
   ticket: string;
@@ -59,7 +36,7 @@ export interface RevisionTarget {
   rounds: number;
 }
 
-// A revision's checkout as the check had it: the record's exact commit, the Task's images beside it.
+// Use the exact commit the check read.
 export async function prepareRevision(target: RevisionTarget): Promise<RevisionCheckout> {
   const images = await taskImages(target.workspace, target.ticket, target.task);
   const checkout = await checkoutAtCommit(target.workspace.workCheckout, target.record.commit);
@@ -71,47 +48,36 @@ export async function prepareRevision(target: RevisionTarget): Promise<RevisionC
   }
 }
 
-// The questions (revisionQuestion, coordinatorQuestions) and the combined counts are in src/task-check-codex.ts.
-
-// ------------------------------------------------------------------ the service
-
-// The service's timers: real ones by default (unref'd, setTimeout's bound kept), a fake clock in the tests.
+// Clamp delays to Node's timer limit and let the process exit with a timer pending.
 const REAL_TIMERS: AutoTimers = { setTimeout: (callback, ms) => setTimeout(callback, Math.min(ms, 2 ** 31 - 1)).unref(), clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout) };
 
 export interface PlanRevisionOptions {
   stateDir: string;
-  // SF_TASK_CHECK_AUTO: off, the service acts on no workspace (it still reconciles a write's intent).
+  // SF_TASK_CHECK_AUTO gates new work. Pending writes are reconciled either way.
   enabled: boolean;
-  // A workspace's plan check gate, read afresh: the service acts only on one that is on (none: always),
-  // by the revision's patch it carries (TaskCheckPolicy.revisionPatch).
+  // With no reader, treat the check gate as on.
   gate?: (workspace: string) => Promise<CheckGate>;
-  // A workspace read afresh: its workspaces.json plan_revision (Workspace.planRevision).
   resolve: (name: string) => Promise<Workspace>;
-  // queue.json's entries (QueueStore.read) and the run queue.
   entries: () => Promise<QueueEntry[]>;
   queue: Pick<RunQueue, 'reviseEntry' | 'revisionWaits' | 'dependencyLookup' | 'withTicket'>;
   checks: Pick<TaskChecks, 'view' | 'store' | 'isRunning'>;
-  // The automatic checks, read when used (sf serve makes them after the service).
+  // Look up automatic checks at use time because they may be set up later.
   auto: () => Pick<AutoChecks, 'isPending' | 'trigger'> | undefined;
   jobs: JobStore;
   history: TicketHistory;
-  // The gate's Codex settings (codexSettings), the base of every revision's.
+  // The gate's settings supply defaults for each revision.
   codex: CodexCheckSettings;
-  // Runs one revision with the Codex settings resolved at its start under the ticket's lock
-  // (revisionCodexSettings; sf serve: runRevision with prepareRevision).
   revise: (target: RevisionTarget, settings: CodexCheckSettings, signal: AbortSignal) => Promise<RevisionOutcome>;
-  // Why no revision can run in a sandbox now (SF_SANDBOX off, no bwrap), or undefined.
   sandboxMissing: () => string | undefined;
   questions: RevisionQuestions;
-  // The updating marker: while it is true no revision starts; the catch-up after the update asks for a pass (wake).
+  // Prevent new revisions during an update. Wake after the update to resume.
   updating?: () => boolean;
-  // A question asked or closed, a revision started, ended or saved; never throws.
+  // Observer errors are logged and cannot fail a revision.
   onChange?: () => void;
   clock?: () => number;
   timers?: AutoTimers;
 }
 
-// What a look at a queued entry decided; none with again: not acted on now, looked at again later.
 type Decision =
   | { kind: 'none'; again?: true }
   | { kind: 'reset' | 'recover' }
@@ -126,12 +92,10 @@ type Decision =
 const keyOf = (ref: TicketRef): string => `${ref.workspace}/${ref.ticket}`;
 const refOf = (ref: TicketRef): TicketRef => ({ workspace: ref.workspace, ticket: ref.ticket });
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-// The workspace as revisionHold reads it: that rule skips one without workspaces.json's plan_revision,
-// but an overlay may turn the revision on without it, so its holds are read whatever the entry says
-// (here and in sf health's readOnlyPlanCheck).
+// Apply queue holds even if the overlay enabled revisions without workspaces.json plan_revision.
 export const holdable = (workspace: Workspace): Workspace => (workspace.planRevision !== undefined ? workspace : { ...workspace, planRevision: { rounds: 1, forceMajors: false } });
 
-// The watched tickets that landed: the run queue's merged check with a fetch, confirmed by fresh states.
+// Confirm merged states with a fresh read before triggering the recheck.
 async function landedOf(lookup: DependencyLookup, refs: readonly TicketRef[]): Promise<TicketRef[]> {
   const fetched = new Map<string, boolean>();
   const result: TicketRef[] = [];
@@ -143,11 +107,9 @@ async function landedOf(lookup: DependencyLookup, refs: readonly TicketRef[]): P
   return result;
 }
 
-// Whether the bypass is bound to this text, these majors and the final check that started at at.
 const boundTo = (forced: RevisionState['forced'] | undefined, final: { textSha: string; majors: number; at: string }): boolean =>
   forced != null && forced.text_sha256 === final.textSha && forced.majors === final.majors && forced.at === final.at;
 
-// The plan revisions of sf serve (see the top of this file).
 export class PlanRevisions {
   readonly files: RevisionFiles;
   readonly #o: PlanRevisionOptions;
@@ -157,12 +119,11 @@ export class PlanRevisions {
   #queued: Promise<void> | undefined;
   #running: { key: string; ref: TicketRef; textSha: string; rounds: number; controller: AbortController } | undefined;
   #runDone: Promise<void> = Promise.resolve();
-  // The revisions ended so far: a pass that read queue.json before one ended launches none (its read
-  // may lack what that one wrote); the end's own pass looks again.
+  // If a revision finishes during a pass, skip launches from that pass's possibly stale queue read.
+  // The finishing revision wakes a fresh pass.
   #ended = 0;
-  // An ask the coordinator refused in this pass: a timer brings the pass back.
   #askRefused = false;
-  // Why a run found no sandbox it can hold (a platform bwrap cannot), until sf serve restarts.
+  // Cache sandbox startup failures until the service restarts.
   #sandboxDown: string | undefined;
   #retryTimer: unknown;
   #watchTimer: unknown;
@@ -183,13 +144,11 @@ export class PlanRevisions {
   #changed = (): void => void Promise.resolve().then(() => this.#o.onChange?.()).catch((error: unknown) => console.error(error));
 
   #now = (): string => new Date(this.#clock()).toISOString();
-  // The workspace and what the revision may do in it now (revisionStance), both read afresh: its
-  // workspaces.json entry, then its gate with the overlay's patch.
   async #stance(name: string): Promise<{ workspace: Workspace; stance: RevisionStance }> {
     const workspace = await this.#o.resolve(name);
     return { workspace, stance: revisionStance(this.#o.enabled, await gateOrOn(this.#o.gate, name), workspace) };
   }
-  // Asks for a pass; one waiting to begin covers this one too. Never rejects. It runs whatever the switches say.
+  // Coalesce pending passes. Always resolve, regardless of the policy or pass errors.
   wake(): Promise<void> {
     if (this.#closed) {
       return Promise.resolve();
@@ -205,7 +164,6 @@ export class PlanRevisions {
     return this.#queued;
   }
 
-  // Settles once the passes and the revision asked for so far have ended (tests).
   async idle(): Promise<void> {
     for (;;) {
       const [chain, run] = [this.#chain, this.#runDone];
@@ -217,17 +175,15 @@ export class PlanRevisions {
     }
   }
 
-  // Whether a revision is at work: its run and the write of its outcome.
+  // Includes writing the revision's outcome.
   get running(): boolean {
     return this.#running !== undefined;
   }
 
-  // The ticket of that revision, or none (serve-busy).
   get atWork(): TicketRef[] {
     return this.#running === undefined ? [] : [this.#running.ref];
   }
 
-  // sf serve stops: no pass any more, the running revision is cancelled (nothing counted), no timer.
   close(): void {
     this.#closed = true;
     this.#running?.controller.abort();
@@ -235,7 +191,7 @@ export class PlanRevisions {
     this.#timers.clearTimeout(this.#watchTimer);
   }
 
-  // Whether a boundary of the ticket's current text is awaited: its next check must be full (fullDue).
+  // A matching boundary makes automatic checks run in full.
   async boundaryPending(workspace: string, ticket: string): Promise<boolean> {
     try {
       const boundary = await this.files.boundary({ workspace, ticket });
@@ -245,8 +201,7 @@ export class PlanRevisions {
     }
   }
 
-  // Whether the revision acts on the ticket's not_ready checks: a queued entry not forced by hand in a
-  // workspace whose automatic checks run and whose revision policy is on (managed: no notice of them).
+  // Suppress not_ready notices for tickets the revision service handles.
   async managed(workspace: string, ticket: string): Promise<boolean> {
     try {
       const entry = (await this.#o.entries()).find((other) => other.workspace === workspace && other.ticket === ticket);
@@ -256,9 +211,6 @@ export class PlanRevisions {
     }
   }
 
-  // The run queue's planCheck: planCheck's, with the revision's view where it acts (a boundary awaited after a landing
-  // reads as checking); else planCheck's own, held (revisionHold) unless the workspace's policy cannot be read.
-  // reads: a view's shared reads (src/queue-reads.ts): the check, the workspace's stance and the holds' reads once per look.
   async planCheck(workspace: string, ticket: string, entry?: QueueEntry, reads?: LookReads): Promise<PlanCheck> {
     const base = await planCheck(this.#o.checks, this.#o.auto(), workspace, ticket, this.#o.gate, reads);
     if (entry === undefined || entry.force === true) {
@@ -279,7 +231,6 @@ export class PlanRevisions {
     }
   }
 
-  // The revision's view of an entry of a workspace where it acts, by its policy now (cap: policy.rounds).
   async #view(entry: QueueEntry, base: PlanCheck, workspace: Workspace, policy: RevisionPolicy): Promise<RevisionView | 'checking' | undefined> {
     const settings = { rounds: policy.rounds!, forceMajors: policy.forceMajors };
     if (this.#running?.key === keyOf(entry) || (entry.revision?.apply ?? null) !== null) {
@@ -289,8 +240,7 @@ export class PlanRevisions {
     const textSha = taskSha256(task);
     const state = entry.revision?.text_sha256 === textSha ? entry.revision : null;
     const rounds = state?.rounds ?? 0;
-    // Watched tickets not yet confirmed landed: held, so a landing the queue sees first never starts it
-    // before its landing check.
+    // Keep the ticket queued if dispatch sees the landing before the revision's recheck.
     if (state !== null && state.recheck_after.length > 0) {
       return 'checking';
     }
@@ -327,9 +277,6 @@ export class PlanRevisions {
     return this.#sandboxDown ?? this.#o.sandboxMissing();
   }
 
-  // One pass: the sidecars and questions of tickets that left the queue or were forced by hand go; the
-  // running revision is cancelled when its entry no longer holds; each entry not forced is looked at
-  // in queue order and what it needs is done; one revision starts when none runs.
   async #pass(): Promise<void> {
     this.#timers.clearTimeout(this.#retryTimer);
     this.#timers.clearTimeout(this.#watchTimer);
@@ -368,7 +315,7 @@ export class PlanRevisions {
     if (retryAt !== Number.POSITIVE_INFINITY) {
       this.#retryTimer = this.#timers.setTimeout(() => void this.wake(), Math.max(0, retryAt - this.#clock()));
     }
-    // Watched tickets are looked at again later, and so is an ask the coordinator refused.
+    // Retry refused questions on the watch timer.
     if (watching || this.#askRefused) {
       this.#watchTimer = this.#timers.setTimeout(() => void this.wake(), REVISION_WATCH_MS);
     }
@@ -381,9 +328,7 @@ export class PlanRevisions {
         : kind === 'force' ? this.#force(entry, decision) : undefined;
   }
 
-  // What the entry needs (see the top of this file): a write's intent is reconciled whatever the
-  // switches say; with the automatic checks on, an outside edit resets the state, watched landings and
-  // awaited boundaries are served; only a revision that acts revises, defers, forces or asks.
+  // Recover pending writes before applying the check switches.
   async #look(entry: QueueEntry): Promise<Decision> {
     const state = entry.revision ?? null;
     if (state !== null && state.apply !== null) {
@@ -391,7 +336,7 @@ export class PlanRevisions {
     }
     const { workspace, stance } = await this.#stance(entry.workspace);
     if (stance.checks !== 'on') {
-      // Looked at again later where a revision may have left a re-check to ask for once the checks are on.
+      // Retry the look in case the workspace's checks are enabled again.
       const revisable = state !== null || stance.policy?.enabled === true || workspace.planRevision !== undefined;
       return this.#o.enabled && revisable ? { kind: 'none', again: true } : { kind: 'none' };
     }
@@ -475,8 +420,6 @@ export class PlanRevisions {
     }
   }
 
-  // The running revision is cancelled (nothing counted) when its entry left, was forced by hand or
-  // approved, its job runs, its text changed or the revision no longer acts on its workspace below its cap.
   async #checkRunning(entries: readonly QueueEntry[]): Promise<void> {
     const running = this.#running;
     const entry = running === undefined ? undefined : entries.find((other) => keyOf(other) === running.key);
@@ -494,8 +437,7 @@ export class PlanRevisions {
     }
   }
 
-  // Closes the ticket's question: an intent without its id (a stop between the ask and its id) is
-  // recovered by attribution and time first; then the intent goes.
+  // Recover the question by ticket and time if the service stopped before saving its ID.
   async #closeQuestion(ref: TicketRef): Promise<void> {
     const intent = await this.files.question(ref);
     const id = intent === undefined ? undefined : intent.id ?? (await this.#o.questions.recover(refOf(ref), intent.asked_at));
@@ -506,8 +448,7 @@ export class PlanRevisions {
     await this.files.removeQuestion(ref);
   }
 
-  // An outside edit: the entry's revision state, its question and its sidecars go.
-  // A boundary of the text on disk (a round saved after the old question) stays: its re-check is awaited.
+  // An old question can outlive a saved revision. Keep the recheck required for the saved text.
   async #reset(entry: QueueEntry): Promise<void> {
     await this.#closeQuestion(entry);
     const onDisk = async (): Promise<string> => taskSha256(await readTask(await this.#o.resolve(entry.workspace), entry.ticket));
@@ -523,7 +464,7 @@ export class PlanRevisions {
     }
   }
 
-  // Watched tickets landed: they leave the watch, the boundary is set and a full check asked for.
+  // Write the recheck boundary before clearing the watch so the queue keeps holding the ticket.
   async #landed(entry: QueueEntry, landed: readonly TicketRef[], textSha: string): Promise<void> {
     const changed = await this.#o.queue.reviseEntry(entry.workspace, entry.ticket, async (current) => {
       const state = writable(current, textSha);
@@ -539,7 +480,6 @@ export class PlanRevisions {
     }
   }
 
-  // The tickets the revision waits for are watched for their landing.
   async #watch(entry: QueueEntry, watch: readonly TicketRef[], textSha: string): Promise<void> {
     const known = entry.revision?.recheck_after ?? [];
     if (watch.every((ref) => known.some((other) => keyOf(other) === keyOf(ref)))) {
@@ -553,10 +493,8 @@ export class PlanRevisions {
     });
   }
 
-  // The bypass of a plan held only by majors after the last round, bound to the final check. Under the
-  // ticket's lock, all looked at again: the revision acting with force_majors (workspaces.json) and its
-  // cap spent, the same text, no approval, and that text's check the same final one (its start), not
-  // ready by majors alone and as many.
+  // Bind the majors bypass to the final check so it cannot carry over to another result.
+  // Recheck the policy, Task text and approval under the ticket lock.
   async #force(entry: QueueEntry, decision: Extract<Decision, { kind: 'force' }>): Promise<void> {
     if (boundTo(entry.revision?.forced, decision)) {
       return;
@@ -579,10 +517,8 @@ export class PlanRevisions {
     });
   }
 
-  // Asks once per Task text: the intent with its time first, the id after the ask; an intent without
-  // an id is recovered by attribution and time (an answered receipt too), else asked again. A refused
-  // ask is logged and tried again at a later pass. Right before the ask, the policy is read again
-  // (#stillAsks); a question that no longer stands asks nothing and puts back the intent it replaced.
+  // Save the intent before asking so restart can recover even an answered question.
+  // Restore the prior intent if a fresh policy check rules out the question.
   async #ask(entry: QueueEntry, reason: QuestionReason, textSha: string): Promise<void> {
     const about = refOf(entry);
     const intent = await this.files.question(entry);
@@ -622,9 +558,6 @@ export class PlanRevisions {
     return this.#keepQuestionId(entry, textSha, id);
   }
 
-  // Whether a question #look decided on still stands now: the revision acting (the checks on and it
-  // enabled with a cap); about what the last round left, its cap still spent and, for majors alone,
-  // force_majors still off.
   async #stillAsks(entry: QueueEntry, reason: QuestionReason): Promise<boolean> {
     const { stance } = await this.#stance(entry.workspace);
     if (reason.kind !== 'blockers' && reason.kind !== 'majors') {
@@ -645,13 +578,8 @@ export class PlanRevisions {
     });
   }
 
-  // A revision starts under the ticket's lock (the approvals' and the writers'), after a last look:
-  // still queued and not forced by hand, no revision ended since the pass read the queue, the same
-  // text and rounds (no write under way), not a skeleton, no live job, no approval of it, still acting
-  // below the cap read now (the write looks at the check and the dependencies again), and last no
-  // update: with nothing awaited between that look and the launch, a revision that sf update's drain
-  // does not see in serve-busy never starts. The Codex settings it runs with are resolved here, from
-  // the same policy. An approval after the start is the running revision's cancel.
+  // Recheck approval under the ticket lock. Keep the final update check and launch synchronous
+  // so the update drain sees every revision that starts.
   async #dispatch(target: RevisionTarget, ended: number): Promise<void> {
     const ws = target.workspace.name;
     await this.#o.queue.withTicket(ws, target.ticket, async () => {
@@ -681,7 +609,6 @@ export class PlanRevisions {
     });
   }
 
-  // One revision: the run, its attempt record, then its failure or its write; cancelled, nothing counts.
   async #revise(target: RevisionTarget, settings: CodexCheckSettings, signal: AbortSignal): Promise<void> {
     const ref = { workspace: target.workspace.name, ticket: target.ticket };
     const name = RevisionFiles.attemptName(target.record.sha256, target.rounds + 1);
@@ -714,7 +641,6 @@ export class PlanRevisions {
     }
   }
 
-  // A write under way after a restart (recoverRevision): a round it counted asks for its full re-check.
   async #recover(entry: QueueEntry): Promise<void> {
     if (await recoverRevision(this.#writes, entry)) {
       this.#o.auto()?.trigger(entry.workspace, entry.ticket, 'after_revision');

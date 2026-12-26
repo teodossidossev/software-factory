@@ -1,7 +1,7 @@
 // The push and the landing of a workflow job recovered after its automatic landing's merge check failed
 // (src/execution/auto-land-recovery.ts, src/execution/workflow-landing-recovery.ts), through the real job
 // runners with the fake Claude and Codex, a bare origin and the fake GitHub (support/landing.ts): sf serve's
-// own process killed at each cut of them, never pinned to classic; and the recovered revision's request
+// own process killed at each cut; and the recovered revision's request
 // closed, retargeted or merged by someone else on the way. The recovery itself is
 // workflow-landing-recovery.test.ts's.
 import assert from 'node:assert/strict';
@@ -74,7 +74,7 @@ const holdCheck = (w: World): void => void w.fake.hold.push({ match: /^GET .*\/p
   run: () => register(w, `touch '${join(w.env.home, 'check.started')}'; while [ ! -e '${join(w.env.home, 'check.go')}' ]; do sleep 0.1; done`),
 });
 
-// The job recovered on the workflow engine and ready again, main moved meanwhile; what it was pushed as.
+// The recovered job is ready again after main moves, with the original push details.
 async function recovered(w: World): Promise<{ ready: Job; pushed: string }> {
   await failOnce(w, () => moveMain(w, 'other.txt', 'other\n'));
   const pushed = (await jobOf(w)).prepared_commit!;
@@ -92,7 +92,7 @@ for (const [name, title, cut, retargeted] of [
   ['before-moved', 'before the recovered push, its request retargeted meanwhile', 'sends', true],
   ['saved-moved', 'once the recovered push is saved, its request retargeted as it was pushed', 'saved', true],
 ] as const) {
-  test(`sf serve killed ${title}: the next one ${retargeted ? 'neither merges nor opens another' : 'lands the same request'}, the run on the workflow engine still`, TIMEOUT, async () => {
+  test(`sf serve killed ${title}: the next one ${retargeted ? 'neither merges nor opens another' : 'lands the same request'}`, TIMEOUT, async () => {
     const w = await world(`landing-cut-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready, pushed } = await recovered(w);
@@ -139,7 +139,7 @@ for (const [name, title, byHand, state, again, unrecorded] of [
   ['approve-merged-unrecorded', 'the user\'s approve, not recorded, its request then merged and refreshed on the job', true, 'merged', 'approve', true],
 ] as const) {
   const next = { land: 'the next landing', approve: 'the next approve', create: 'the next sf mr create' }[again];
-  test(`sf serve killed after origin took the recovered commit in ${title}, the job not pushed yet: ${next} ${state === 'open' ? `finds the commit there and ${again === 'land' ? 'lands it' : 'records the push'}` : 'is refused, nothing merged'}, the run on the workflow engine still`, TIMEOUT, async () => {
+  test(`sf serve killed after origin took the recovered commit in ${title}, the job not pushed yet: ${next} ${state === 'open' ? `finds the commit there and ${again === 'land' ? 'lands it' : 'records the push'}` : 'is refused, nothing merged'}`, TIMEOUT, async () => {
     const w = await world(`landing-taken-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready } = await recovered(w);
@@ -187,7 +187,7 @@ for (const [name, title, again] of [
   ['approve', 'the next approve', 'approve'],
   ['create', 'the next sf mr create', 'create'],
 ] as const) {
-  test(`sf serve killed after origin took the recovered commit in the user's approve, origin's branch then reset to the commit before it: ${title} pushes it again, the run on the workflow engine still`, TIMEOUT, async () => {
+  test(`sf serve killed after origin took the recovered commit in the user's approve, origin's branch then reset to the commit before it: ${title} pushes it again`, TIMEOUT, async () => {
     const w = await world(`landing-rewound-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready, pushed } = await recovered(w);
@@ -367,7 +367,7 @@ for (const [name, title, base, held, landed] of [
   });
 }
 
-test('sf serve killed once the recovered push is saved, its request then merged into another base and refreshed on the job: the next one does not take it as landed, the run on the workflow engine still', TIMEOUT, async () => {
+test('sf serve killed once the recovered push is saved, its request then merged into another base and refreshed on the job: the next one does not take it as landed', TIMEOUT, async () => {
   const w = await world('landing-refreshed-cut', AGAIN);
   await withWorld(w, async () => {
     const { ready } = await recovered(w);
@@ -433,7 +433,7 @@ for (const [name, title, cut] of [
   ['merged', 'after the host merged the recovered request, the job still open', 'merged'],
   ['merged-saved', 'once the merged job is saved, its landing still pending', 'merged-saved'],
 ] as const) {
-  test(`sf serve killed ${title}: the next one marks the landing once and archives it, no second merge sent, the run on the workflow engine still`, TIMEOUT, async () => {
+  test(`sf serve killed ${title}: the next one marks the landing once and archives it, no second merge sent`, TIMEOUT, async () => {
     const w = await world(`landing-cut-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready } = await recovered(w);
@@ -457,7 +457,7 @@ for (const [name, title, change] of [
   ['elsewhere', 'merged into another base', (w: World) => (w.fake.mrs[0]!.base = 'release')],
   ['closed', 'closed instead', (w: World) => (w.fake.mrs[0]!.state = 'closed')],
 ] as const) {
-  test(`a recovered request ${title} after sf serve was killed in its merge is not taken as landed: the job stays pushed, on the workflow engine`, TIMEOUT, async () => {
+  test(`a recovered request ${title} after sf serve was killed in its merge is not taken as landed: the job stays pushed`, TIMEOUT, async () => {
     const w = await world(`landing-merged-${name}`, AGAIN);
     await withWorld(w, async () => {
       const { ready } = await recovered(w);
@@ -473,7 +473,7 @@ for (const [name, title, change] of [
 }
 
 for (const cut of ['sends', 'saved'] as const) {
-  test(`auto_land turned off after sf serve was killed ${cut === 'sends' ? 'before the recovered push' : 'once the recovered push is saved'}: the next one leaves the job to the user, on the workflow engine`, TIMEOUT, async () => {
+  test(`auto_land turned off after sf serve was killed ${cut === 'sends' ? 'before the recovered push' : 'once the recovered push is saved'}: the next one leaves the job to the user`, TIMEOUT, async () => {
     const w = await world(`landing-off-${cut}`, AGAIN);
     await withWorld(w, async () => {
       const { ready } = await recovered(w);

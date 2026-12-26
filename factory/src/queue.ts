@@ -1,31 +1,6 @@
-// The run queue: one order of the planned tickets of every workspace, a limit of jobs that
-// run at once (max_running) and the scheduler of sf serve that starts the next queued ticket by
-// itself when a slot is free. QueueStore (src/queue-store.ts) reads and writes <state>/queue.json;
-// RunQueue changes it and runs the passes, all one at a time on one promise chain. A ticket leaves
-// queue.json before its start, and Execution.start refuses a second job of a ticket (job_exists)
-// under its lock: the scheduler never starts a ticket twice, across concurrent events and restarts
-// alike. The limit gates only the starts the queue makes itself (Execution.start with queued); a
-// start by hand always goes, and its job counts as running here too.
-// A job parked on a usage limit (waiting_limit) holds its slot and holds the queue: while any
-// job is parked the scheduler starts nothing (the limit hold, computed, never stored; releasing the
-// hold by hand does not end it). One timer at the earliest reset of the parked jobs applies the rule
-// of queue.json's on_limit to each job whose reset has passed, in park order: resume-then-queue
-// resumes it, resume-only resumes it and holds the queue by hand, wait only marks it (the user
-// resumes) and holds the queue by hand.
-// With planCheck the scheduler starts a queued ticket only when the Task check of its current
-// Task file is ready or not needed, or its entry is forced (Start anyway);
-// otherwise the entry stays in place and its row says why. A pass asks for the check of an entry
-// that nothing else holds and whose plan has none (onUnchecked). With planApproval, an entry whose
-// workspace requires plan approval also waits, forced or not, for the approval of its saved Task file.
-// A queued ticket with builds_on (src/builds-on.ts) also waits for the ticket it builds on: until
-// that ticket's job has a prepared commit to build on, or the ticket is merged.
-// A start that cannot fetch its base (fetch_failed: the network is gone) leaves no job (the start
-// removes the record it made) and puts its entry back in its place with retry_at and retries: the
-// entry is passed over until retry_at (5 minutes after the first failure, then 10, then every 15,
-// without end: removing the entry stops it), and the reset timer also wakes at the earliest
-// retry_at. One notification at the first failure. Every other start error fails as before.
-// With auto_queue, a ticket whose plan is ready joins by itself (addByItself, src/queue-by-itself.ts).
-// With resourceCheck, a busy machine stops every queued start (src/machine-resources.ts).
+// The scheduler for all workspaces. Passes and queue writes share one promise chain.
+// Manual starts count toward the scheduler's limit. The limit gates only queued starts.
+// A job parked on a usage limit holds the queue even after a manual release.
 import { dirname } from 'node:path';
 import { buildsOnCommit } from './builds-on.js';
 import { taskStartBranch } from './continues.js';
@@ -49,116 +24,74 @@ import { taskSha256 } from './task-check.js';
 import { isDraft, landsAfter, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TicketRef } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
 
-// queue.json's format and store live in src/queue-store.ts, the plan check of an entry in
-// src/queue-plan.ts; re-exported for the queue's users.
 export { DEFAULT_ON_LIMIT, MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type OnLimitRule, QUEUE_FILE, type QueueEntry, type QueueError, type QueueFile, QueueStore } from './queue-store.js';
 export type { PlanApprovalCheck, PlanCheck } from './queue-plan.js';
-// How often a pass runs again while a queued ticket waits for a dependency and a slot is free, to
-// see merges done on the Git host.
+// Poll for merges made on the Git host while a dependency holds up a start.
 export const DEPENDENCY_RECHECK_MS = 5 * 60_000;
-// How soon a parked job whose reset passed and whose step failed inside the factory is tried again.
+// Delay before retrying a parked job whose usage-limit reset was due but could not be applied.
 export const LIMIT_RECHECK_MS = 60_000;
 
-// Whether an event of a job asks for a pass now: a state change, or an announce of a job whose
-// recorded merge request is merged (sf mr merge, the dashboard's Merge, a merge sf mr status found),
-// so a ticket that lands after it starts without waiting for the timer. Any other announce (an open
-// or closed merge request, none, a notification) asks for none.
+// A merge announcement can unblock dependent tickets without a job state change.
 export function passWanted(job: Job, from: JobState | null): boolean {
   return from !== job.state || job.mr?.state === 'merged';
 }
 
-// The hold by hand that resume-only and wait leave after a reset.
 export const LIMIT_RESET_HOLD_REASON = 'usage limit reset; release the queue to go on';
 
-// The jobs parked on a usage limit, in park order (paused.at).
 export function parkedJobs(jobs: Job[]): Job[] {
   return jobs.filter((job) => job.state === 'waiting_limit').sort((a, b) => (a.paused?.at ?? '').localeCompare(b.paused?.at ?? ''));
 }
 
-// The parked jobs the reset timer still waits for: those whose reset was not handled under wait.
 function timedJobs(jobs: Job[]): Job[] {
   return parkedJobs(jobs).filter((job) => job.limit !== undefined && job.limit.reset_seen !== true);
 }
 
-// A queued ticket as the queue shows it: its 1-based position, the tickets it lands after that are
-// not merged yet and the ticket it builds on while it cannot build on it yet (with their dependency
-// states, each ticket once), whether it is forced by hand, why its plan holds it (its approval first,
-// forced or not: startHold) or why the plan revision forced it (null when approved or not required, and
-// ready, forced by hand, or no plan check) and, after a start that could not fetch,
-// its next try while it is ahead (passed over until at; null otherwise: once due, the entry waits
-// as any other).
 export interface QueueRow {
   workspace: string;
   ticket: string;
-  position: number;
+  position: number; // One-based.
   queued_at: string;
   waits_for: DependencyRow[];
   force: boolean;
-  plan_reason: string | null;
-  retry: { code: typeof RETRY_CODE; at: string; retries: number } | null;
+  plan_reason: string | null; // Explains a hold or a forced revision.
+  retry: { code: typeof RETRY_CODE; at: string; retries: number } | null; // Null once due or unset.
 }
 
 export interface QueueView {
   max_running: number;
-  // The running jobs of every workspace, whoever started them.
   running: number;
   held: boolean;
   hold_reason: string | null;
-  // The rule at a usage limit's reset.
   on_limit: OnLimitRule;
-  // The limit hold: the parked jobs and the earliest reset the timer waits for (null when
-  // every parked job's reset passed under wait); null when no job is parked.
+  // limit_hold is null when no jobs are parked. resets_at is null when none needs a reset timer.
   limit_hold: { parked: number; resets_at: string | null } | null;
   entries: QueueRow[];
   errors: QueueError[];
-  // The first entry that waits for nothing, whose plan does not hold it and whose next try (if
-  // any) is due, or null.
   next: TicketRef | null;
-  // The next line with the resource gate's words (QueueResourceGate.view); resource_blocked while a
-  // busy machine holds next back.
+  // An unreadable metric can add a message even when the resource gate allows starts.
   next_text?: string;
   resource_blocked?: true;
 }
 
 export interface RunQueueOptions {
-  // Called after a pass that changed the queue, started a job or changed the resource gate's words
-  // (sf serve: the dashboard's refreshSetup); never throws.
+  // Report changes from a pass or auto-queue admission. Must not throw.
   onChange?: () => void;
-  // The workspace of a ticket; resolveWorkspace by default.
   resolve?: (name: string) => Promise<Workspace>;
-  // DEPENDENCY_RECHECK_MS by default (tests).
   recheckMs?: number;
-  // The clock of the reset timer and of the next try of a start that could not fetch; Date.now by
-  // default (tests).
   clock?: () => number;
-  // Sends the one notification of a reset and the one of a start that could not fetch (sf serve:
-  // sendNotification); never throws.
+  // Sends reset and first fetch failure notices.
   notify?: (notification: Notification) => Promise<unknown>;
-  // A workspace's notify setting, for the notification of a start that could not fetch;
-  // workspaceNotifyMode by default.
   notifyMode?: NotifyModeOf;
-  // The Task check of a queued ticket, given its entry (and in a view the look's reads); without it every plan counts as ready.
   planCheck?: PlanCheckOf;
-  // The plan approval of a queued ticket's saved Task file, before its plan check, forced or not
-  // (sf serve, sf health: checkPlanApproval); rejects with plan_approval_required where it is missing.
-  // Without it no entry is held for its approval.
   planApproval?: PlanApprovalCheck;
-  // Called after every change of the queue and its pass (sf serve: the plan revision); never throws.
+  // After a queue change and any scheduled pass. Must not throw.
   onQueueChanged?: () => void;
-  // Called after a ticket was added (the dashboard, the CLI and MCP alike; sf serve: the automatic
-  // check of a ticket without one); never throws.
   onAdded?: (workspace: string, ticket: string) => void;
-  // Called in a pass for a queued ticket whose Task file has no check of its current version and
-  // that nothing else holds (sf serve: the automatic check of a ticket without one); never throws.
-  // Without it a pass asks for nothing and looks at no plan again.
+  // Request missing checks for entries that pass the dependency and retry gates, even when full.
   onUnchecked?: (workspace: string, ticket: string) => void;
-  // The updating marker: while it is true a pass starts no queued ticket and calls no
-  // limitReset; the reset timer is armed again as always, so a parked job stays in waiting_limit.
-  // Checked at the start of a pass and again right before each start and each limitReset.
+  // Can change during a pass. Check again before claiming a job or applying a reset.
   updating?: () => boolean;
-  // The tickets' history, where addByItself records queued_by_itself; none records nothing.
   history?: Pick<TicketHistory, 'append'>;
-  // The machine's resources, sampled right before each queued start (sf serve only); none: no gate.
   resourceCheck?: QueueResourceCheck;
 }
 
@@ -166,14 +99,10 @@ type QueueExecution = Pick<Execution, 'start' | 'fetchBase' | 'limitReset'>;
 type QueueSetup = Pick<Setup, 'dependencyStates' | 'lastJobBase'>;
 type QueueJobs = Pick<JobStore, 'list' | 'read'>;
 
-// What a pass knows of a queued ticket's Task file: the tickets it lands after, the one it builds
-// on (null without builds_on) and the branch its start fetches (continues, else base; '' when
-// unknown), or gone (no Task file, or its workspace is not registered any more: the entry is
-// dropped). A Task file that cannot be read otherwise waits for nothing: its start says why it
-// cannot start.
+// A missing Task or workspace is gone. Other read errors leave no known dependencies and an
+// empty base so the start can report the failure.
 type TaskInfo = { refs: TicketRef[]; buildsOn: TicketRef | null; base: string } | 'gone';
 
-// The scheduler and the changes of the queue (see the top of this file).
 export class RunQueue {
   readonly #store: QueueStore;
   readonly #execution: QueueExecution;
@@ -192,18 +121,12 @@ export class RunQueue {
   readonly #onUnchecked: ((workspace: string, ticket: string) => void) | undefined;
   readonly #updating: () => boolean;
   readonly #history: Pick<TicketHistory, 'append'> | undefined;
-  // The user's removals, beside queue.json.
   readonly #removed: RemovedStore;
   readonly #gate: QueueResourceGate;
-  // Every pass and every change, one at a time.
   #chain: Promise<unknown> = Promise.resolve();
-  // A pass is queued on the chain and has not begun: a new event needs no second one.
   #passQueued: Promise<void> | undefined;
-  // The last work of each ticket under withTicket, by "<workspace>/<ticket>".
   readonly #ticketLocks = new Map<string, Promise<void>>();
   #timer: NodeJS.Timeout | undefined;
-  // The reset timer: at the earliest reset of the parked jobs or the earliest next try of an entry
-  // whose start could not fetch, whichever comes first.
   #resetTimer: NodeJS.Timeout | undefined;
   #closed = false;
 
@@ -229,16 +152,13 @@ export class RunQueue {
     this.#gate = new QueueResourceGate({ check: options.resourceCheck, schedule: () => void this.schedule(), stopped: () => this.#closed || this.#updating(), onChange: this.#onChange });
   }
 
-  // Runs work after every pass and change asked for before it.
   #serial<T>(work: () => Promise<T>): Promise<T> {
     const next = this.#chain.catch(() => undefined).then(work);
     this.#chain = next;
     return next;
   }
 
-  // Asks for a pass (a job's state changed, the queue changed, the timer); one already waiting to
-  // begin covers this one too. Resolves when that pass has ended; never rejects (a failed pass is
-  // logged).
+  // Share a queued pass until it begins. The promise resolves after the pass, even on failure.
   schedule(): Promise<void> {
     if (this.#closed) {
       return Promise.resolve();
@@ -250,10 +170,7 @@ export class RunQueue {
     return this.#passQueued;
   }
 
-  // Runs work for a ticket after the work asked for it before: the scheduler's last look
-  // at a ticket's plan and its start, and the factory's own writes of its Task file (write_task,
-  // the dashboard's Save), so no such write lands between the look and the job's claim. Work for
-  // other tickets runs meanwhile.
+  // Keep factory Task writes out of the gap between the last plan check and the job claim.
   withTicket<T>(workspace: string, ticket: string, work: () => Promise<T>): Promise<T> {
     const key = `${workspace}/${ticket}`;
     const result = (this.#ticketLocks.get(key) ?? Promise.resolve()).then(work);
@@ -267,7 +184,7 @@ export class RunQueue {
     return result;
   }
 
-  // Settles once every pass and change asked for so far has ended (tests).
+  // Wait for the chain to settle, including passes queued while waiting.
   async idle(): Promise<void> {
     let seen: Promise<unknown> | undefined;
     while (seen !== this.#chain) {
@@ -276,7 +193,7 @@ export class RunQueue {
     }
   }
 
-  // No pass runs after this (sf serve stops); the dependency, reset and resource timers go.
+  // Stop future passes from doing work and clear the timers.
   close(): void {
     this.#closed = true;
     this.#gate.close();
@@ -286,7 +203,7 @@ export class RunQueue {
     this.#resetTimer = undefined;
   }
 
-  // A change of the queue, then a pass (pass false: none) and onQueueChanged (it never throws: sf serve's wake of the plan revision); changeHold: a compare-and-change of the hold in one step (src/commands.ts queueHoldFree, src/auto-land-serve.ts releaseOldHold).
+  // Compare and update the manual hold in one serialized operation.
   changeHold<T>(step: (hold: { held: boolean; hold_reason: string | null }) => T, pass = true): Promise<T> { return this.#change(step, pass); }
   #change<T>(work: (queue: QueueFile) => Promise<T> | T, pass = true): Promise<T> {
     const result = this.#serial(async () => {
@@ -299,15 +216,13 @@ export class RunQueue {
     return result;
   }
 
-  // The plan revision's change of an entry (src/plan-revision.ts): work runs on the chain, then under the ticket's lock
-  // (write_task's, Save's, the approvals'), with the entry (undefined: not queued) and save, which writes queue.json now.
+  // Take the queue chain before the ticket lock. An absent queue entry is passed as undefined.
+  // Call save to persist the revision intent before writing the Task so recovery can see it.
   reviseEntry<T>(workspace: string, ticket: string, work: (entry: QueueEntry | undefined, save: () => Promise<void>) => Promise<T>): Promise<T> {
     checkRef(workspace, ticket);
     return this.#change((queue) => this.withTicket(workspace, ticket, () => work(queue.entries.find((other) => sameTicket(other, { workspace, ticket })), () => this.#store.write(queue))));
   }
 
-  // What a queued ticket's revision waits for, as last known: its lands_after rows, and the ticket it
-  // builds on while it can neither build on it (#canBuildOn) nor finds it merged (null otherwise).
   async revisionWaits(ref: TicketRef): Promise<{ landsAfter: DependencyRow[]; buildsOn: DependencyRow | null } | 'gone'> {
     const info = await this.#taskInfo(ref);
     if (info === 'gone') {
@@ -317,15 +232,11 @@ export class RunQueue {
     return { landsAfter: await this.#setup.dependencyStates(info.refs, { fresh: false }), buildsOn: open[0] ?? null };
   }
 
-  // The merged check's lookup: the dependency states and the fetch of a base (the plan revision's landings too).
   get dependencyLookup(): DependencyLookup {
     return { setup: this.#setup, fetchBase: (workspace, base) => this.#execution.fetchBase(workspace, base) };
   }
 
-  // Adds a planned ticket at position at (1-based; default and beyond the end: the end). Refused:
-  // no Task file (task_not_found), a skeleton (task_draft), a ticket with a live job (job_exists),
-  // a ticket already queued (already_queued). Clears the ticket's last start error.
-  // A removal of the ticket the user recorded before goes: adding it by hand takes the "not now" back.
+  // A manual add clears the removal that would suppress auto-queueing.
   async add(workspace: string, ticket: string, at?: number): Promise<{ position: number }> {
     checkRef(workspace, ticket);
     const index = at === undefined ? undefined : checkPosition(at, 'at');
@@ -338,12 +249,8 @@ export class RunQueue {
     return result;
   }
 
-  // In a workspace with auto_queue, a ticket whose plan is ready joins the queue by itself:
-  // checkSha256, the check sha256 of the Task file the ready check read (none: a Task that needs no check, as write_task
-  // found it); gate: the plan check gate, read in the look (none: on). Left out with the reason (ByItself), never thrown.
-  // The look, the entry's write and its history entry hold the queue's chain, then the ticket's lock:
-  // a write_task or a Save lands before the look (task_changed) or after them all, where the
-  // scheduler's plan check holds the new version. So the version queued is the one found ready.
+  // Hold the queue chain and then the ticket lock through admission, the write and its history.
+  // This keeps a Task edit from being recorded before the auto-queue event for the previous text.
   async addByItself(workspace: string, ticket: string, checkSha256?: string, gate?: ByItselfDeps['gate']): Promise<ByItself> {
     checkRef(workspace, ticket);
     const ref = { workspace, ticket };
@@ -355,21 +262,17 @@ export class RunQueue {
       }
       const position = insert(queue, ref, looked.index);
       await this.#store.write(queue);
-      // Still under the lock: a write_task or a Save after it is recorded after it, as the newest version.
       await this.#history?.append(workspace, ticket, { kind: 'queued_by_itself', by: 'factory', sha256: looked.textSha256 }).catch((error: unknown) => console.error(error));
       return { queued: true, position };
     }));
     if (result.queued) {
       this.#tell(this.#onAdded, workspace, ticket);
-      // No caller refreshes the pages after it (add's callers do): the change feed hears of it here.
+      // Automatic admission must publish its own dashboard refresh.
       this.#onChange();
     }
     return result;
   }
 
-  // The refusals add and addByItself share: a ticket already queued (already_queued), no Task file
-  // (task_not_found), a skeleton (task_draft), a ticket with a live job (job_exists). Returns the
-  // workspace and the Task file's text.
   async #admit(queue: QueueFile, workspace: string, ticket: string, resolved?: Workspace): Promise<{ resolved: Workspace; content: string }> {
     if (queue.entries.some((entry) => sameTicket(entry, { workspace, ticket }))) {
       throw new FactoryError('already_queued', `${workspace}/${ticket} is already in the queue.`);
@@ -386,7 +289,6 @@ export class RunQueue {
     return { resolved: target, content };
   }
 
-  // A callback of the options for a ticket (onAdded, onUnchecked); it never throws.
   #tell(callback: (workspace: string, ticket: string) => void, workspace: string, ticket: string): void {
     try {
       callback(workspace, ticket);
@@ -395,11 +297,8 @@ export class RunQueue {
     }
   }
 
-  // Start anyway: the queued ticket starts whatever its plan check says, for any version
-  // of its Task file, until it leaves the queue (not_queued otherwise). It skips only the check: where
-  // the workspace requires plan approval, the saved Task file must be approved (planApproval:
-  // plan_approval_required, nothing written), and an edited one is held again until approved. The
-  // look and the write hold the queue's chain, then the ticket's lock, as an approval and a Save.
+  // Force bypasses plan checks until the entry leaves the queue. Approval applies to each version
+  // of the saved Task text and is checked under the ticket lock.
   async force(workspace: string, ticket: string): Promise<{ force: true }> {
     checkRef(workspace, ticket);
     return this.#change((queue) => this.withTicket(workspace, ticket, async () => {
@@ -410,11 +309,8 @@ export class RunQueue {
     }));
   }
 
-  // Takes a queued ticket out (not_queued otherwise): the user's "not now". The removal is recorded
-  // with the sha256 of the Task file's text (none when it cannot be read), so addByItself leaves the
-  // ticket out until its Task file changes. The read of the text and the record hold the queue's chain,
-  // then the ticket's lock (as addByItself): a write_task or a Save lands before them, or after them
-  // as a changed text.
+  // Record the Task digest under the ticket lock so an edit can re-enable auto-queueing.
+  // An unreadable Task leaves no new removal record.
   async remove(workspace: string, ticket: string): Promise<{ removed: true }> {
     checkRef(workspace, ticket);
     return this.#change((queue) => this.withTicket(workspace, ticket, async () => {
@@ -432,7 +328,7 @@ export class RunQueue {
     }));
   }
 
-  // Moves a queued ticket to position to (1-based; beyond the end: the end).
+  // Positions start at one.
   async move(workspace: string, ticket: string, to: number): Promise<{ position: number }> {
     checkRef(workspace, ticket);
     const index = checkPosition(to, 'to');
@@ -444,7 +340,7 @@ export class RunQueue {
     });
   }
 
-  // The number of jobs that may run at once, 1-20 (invalid_limit). Lowering it stops no job.
+  // Lowering the limit leaves running jobs alone.
   async limit(maxRunning: number): Promise<{ max_running: number }> {
     if (!Number.isInteger(maxRunning) || maxRunning < MIN_RUNNING || maxRunning > MAX_RUNNING) {
       throw new FactoryError('invalid_limit', `The limit must be a whole number from ${MIN_RUNNING} to ${MAX_RUNNING}.`);
@@ -455,7 +351,6 @@ export class RunQueue {
     });
   }
 
-  // Held: the scheduler starts nothing until release; the reason is shown (none: null).
   async hold(reason = ''): Promise<{ held: true; hold_reason: string | null }> {
     if (reason.includes('\0')) {
       throw new FactoryError('invalid_content', 'The reason must be text.');
@@ -468,7 +363,6 @@ export class RunQueue {
     });
   }
 
-  // The rule at a usage limit's reset: resume-then-queue, resume-only or wait (invalid_rule).
   async rule(rule: string): Promise<{ on_limit: OnLimitRule }> {
     if (!(ON_LIMIT_RULES as readonly string[]).includes(rule)) {
       throw new FactoryError('invalid_rule', `The rule must be one of ${ON_LIMIT_RULES.join(', ')}.`);
@@ -480,7 +374,7 @@ export class RunQueue {
     });
   }
 
-  // The scheduler starts again; the reason goes. The limit hold stays while a job is parked.
+  // A parked job continues to hold the queue after manual release.
   release(): Promise<{ held: false }> {
     return this.#change((queue) => {
       queue.held = false;
@@ -489,8 +383,7 @@ export class RunQueue {
     });
   }
 
-  // The queue as it is now: its limit, the running count, the entries with what each waits for (their dependency states as
-  // last known: the merged check's cache applies) and the next one to start; the entries looked at side by side through reads (src/queue-reads.ts: the tickets payload's, else its own).
+  // Display uses cached dependency states. The scheduler checks them separately.
   async view(reads: QueueReads = new QueueReads()): Promise<QueueView> {
     const queue = await this.#store.read();
     const jobs = await reads.jobs(this.#jobs);
@@ -509,7 +402,6 @@ export class RunQueue {
       const retry: QueueRow['retry'] = retryPending(entry, this.#clock()) ? { code: RETRY_CODE, at: entry.retry_at!, retries: entry.retries ?? 1 } : null;
       entries.push({ workspace: entry.workspace, ticket: entry.ticket, position: index + 1, queued_at: entry.queued_at, waits_for: waits, force: entry.force === true, plan_reason: plan.reason, retry });
     }
-    // A breach shows only while it is what holds next back.
     const visible = running < queue.max_running && !queue.held && limitHold === null && !this.#updating() && !this.#closed;
     return { max_running: queue.max_running, running, held: queue.held, hold_reason: queue.hold_reason, on_limit: queue.on_limit, limit_hold: limitHold, entries, errors: queue.errors, next, ...this.#gate.view(next, visible) };
   }
@@ -525,9 +417,6 @@ export class RunQueue {
       .catch((error: unknown): TaskInfo => (error instanceof FactoryError && ['task_not_found', 'workspace_not_found'].includes(error.code) ? 'gone' : { refs: [], buildsOn: null, base: '' }));
   }
 
-  // What a queued ticket waits for, as last known (the merged check's cache applies): the tickets
-  // it lands after that are not merged, then the ticket it builds on unless it can build on it
-  // (#canBuildOn) or it is merged, unless already listed.
   async #waits(info: Exclude<TaskInfo, 'gone'>, reads?: QueueReads): Promise<DependencyRow[]> {
     const waits = (await this.#setup.dependencyStates(info.refs, { fresh: false }, reads)).filter((row) => row.state !== 'merged');
     const ref = info.buildsOn;
@@ -537,31 +426,15 @@ export class RunQueue {
     return [...waits, ...(await this.#setup.dependencyStates([ref], { fresh: false }, reads)).filter((row) => row.state !== 'merged')];
   }
 
-  // Whether the job of the ticket a queued ticket builds on has a prepared commit to build on.
   async #canBuildOn(ref: TicketRef, reads?: QueueReads): Promise<boolean> {
     return buildsOnCommit(await jobOf(this.#jobs, ref.workspace, ref.ticket, reads).catch(() => undefined)) !== null;
   }
 
-  // Whether the tickets a queued ticket waits for are done: those it lands after merged, the one it
-  // builds on merged or with a prepared commit to build on (dependenciesMerged fetches as it says).
   async #dependenciesDone(info: Exclude<TaskInfo, 'gone'>, fetched: Map<string, boolean>): Promise<boolean> {
     const lookup = this.dependencyLookup;
     return (await dependenciesMerged(lookup, info.refs, fetched)) && (info.buildsOn === null || (await this.#canBuildOn(info.buildsOn)) || (await dependenciesMerged(lookup, [info.buildsOn], fetched)));
   }
 
-  // One pass: first the parked jobs whose usage limit reset (#resets) and the reset timer;
-  // then, unless held by hand or by a parked job, the entries whose Task file is gone or whose ticket
-  // has a live job leave the queue (and so do the start errors of those tickets); then, while fewer
-  // jobs run than max_running, the first entry whose plan does not hold it (ready or forced)
-  // and whose dependencies are all merged (the ticket it builds on merged, or with a prepared commit
-  // to build on) leaves queue.json and starts. An entry held by its plan
-  // stays in place; the end of a Task check asks for a pass. An entry whose next try is ahead
-  // (retry_at) is passed over; a start that fails with RETRY_CODE puts its entry back in its place
-  // with the next try, and the reset timer is armed again for it. Last, unless the factory is being
-  // updated, each entry that nothing else holds and whose plan has no check gets it asked for
-  // (onUnchecked), whatever the free slots. The resource gate samples the machine right before each
-  // start; a breach ends the starts of the pass and asks for no check. Returns whether it changed
-  // the queue or started a job.
   async #pass(): Promise<boolean> {
     clearTimeout(this.#timer);
     this.#timer = undefined;
@@ -571,7 +444,7 @@ export class RunQueue {
     let changed = await this.#resets();
     const queue = await this.#store.read();
     const jobs = await this.#jobs.list();
-    // While the factory is being updated nothing starts; the catch-up asks for a pass.
+    // The catch-up pass handles starts after an update.
     if (queue.held || parkedJobs(jobs).length > 0 || this.#closed || this.#updating()) {
       return changed;
     }
@@ -605,13 +478,10 @@ export class RunQueue {
       changed = true;
     }
     let running = runningJobs(jobs).length;
-    // "<workspace> <base>" fetched in this pass (once each), and whether the fetch succeeded.
+    // Reuse each fetch result for the whole pass.
     const fetched = new Map<string, boolean>();
     let waiting = false;
-    // The entries whose plan held them at the last look, under the ticket's lock: not tried again
-    // in this pass.
     const heldNow = new Set<QueueEntry>();
-    // A start in this pass could not fetch: the timer is armed again for its next try.
     let retried = false;
     let blocked = false;
     while (running < queue.max_running && !this.#closed) {
@@ -632,46 +502,42 @@ export class RunQueue {
         break;
       }
       const entry = chosen;
-      // The last look at the plan and the start under the ticket's lock (withTicket): a write_task
-      // or a Save of the Task file lands before the look, which sees it, or after the job's claim,
-      // which refuses it (job_active). So the version started is the one found ready.
+      // Recheck the plan under the same lock as Task edits, and hold it through the claim.
       const outcome = await this.withTicket(entry.workspace, entry.ticket, async (): Promise<'held' | 'limit' | 'next' | 'updating' | 'blocked' | 'stopped'> => {
-        // The merged check may have fetched for seconds: the marker is looked at again.
+        // A dependency fetch can give the update marker time to change.
         if (this.#updating()) {
           return 'updating';
         }
         if (!(await startHold(this.#planApproval, this.#planCheck, entry)).eligible) {
           return 'held';
         }
-        // The machine, last: a breach, a close or the marker during the sample claims nothing.
+        // Check machine resources last so an update or shutdown during the check stops the claim.
         const gate = await this.#gate.check(entry);
         if (gate !== 'allow') {
           return gate;
         }
         const index = queue.entries.indexOf(entry);
         queue.entries.splice(index, 1);
-        // The start's time, for the health check queue, in the same write; the one before, for a start refused for its approval.
         const lastStart = queue.last_start;
         queue.last_start = now();
-        // Out of queue.json before the start: a restart in between never starts it twice.
+        // Persist removal before claiming so a restart cannot try the same queued start again.
         await this.#store.write(queue);
         changed = true;
         try {
           await this.#execution.start(entry.workspace, entry.ticket, { queued: true });
         } catch (error) {
           if (error instanceof FactoryError && error.code === 'job_limit') {
-            // A start by hand took the slot: the entry goes back where it was; the next pass goes on.
+            // A manual start may have filled the slot after the running count was read.
             queue.entries.splice(index, 0, entry);
             await this.#store.write(queue);
             return 'limit';
           }
           if (error instanceof FactoryError && error.code === 'job_exists') {
-            // Started by hand since the pass read the jobs: out of the queue without an error.
+            // A manual start can claim the ticket after the pass reads the job list.
             return 'next';
           }
           if (error instanceof FactoryError && error.code === PLAN_APPROVAL_REQUIRED) {
-            // The Task file changed since the look, unapproved: the entry goes back as it was, with the last start
-            // as it was (absent too), without an error, held for this pass.
+            // An outside edit or an unapproved waiver can fail the claim. Restore last_start too.
             queue.entries.splice(index, 0, entry);
             if (lastStart === undefined) {
               delete queue.last_start;
@@ -682,8 +548,7 @@ export class RunQueue {
             return 'held';
           }
           if (error instanceof FactoryError && error.code === RETRY_CODE) {
-            // The base could not be fetched (the start left no job): the entry goes back where it
-            // was, with its next try; the user is told at the first failure only.
+            // A queued fetch failure removes the job record, so this entry can be retried.
             const retries = (entry.retries ?? 0) + 1;
             queue.entries.splice(index, 0, { ...entry, retry_at: new Date(this.#clock() + retryDelayMs(retries)).toISOString(), retries });
             await this.#store.write(queue);
@@ -717,8 +582,7 @@ export class RunQueue {
       }
       running = runningJobs(await this.#jobs.list()).length;
     }
-    // An entry whose plan has no check of its current Task file and that nothing else holds gets its
-    // check asked for, whatever the free slots, unless a busy machine stopped the starts.
+    // Request missing plan checks even without a free job slot, unless the gate blocked starts.
     const onUnchecked = this.#onUnchecked;
     if (onUnchecked !== undefined && !blocked && !this.#closed && !this.#updating()) {
       for (const entry of queue.entries) {
@@ -728,7 +592,6 @@ export class RunQueue {
         }
       }
     }
-    // A slot is free and an entry waits for a dependency: look again later for a merge on the host.
     if (waiting && running < queue.max_running && !this.#closed) {
       this.#timer = setTimeout(() => void this.schedule(), this.#recheckMs);
       this.#timer.unref();
@@ -739,10 +602,7 @@ export class RunQueue {
     return changed;
   }
 
-  // The parked jobs whose reset has passed, in park order, under queue.json's rule: resumed
-  // (resume-then-queue, resume-only) or marked to wait for the user (wait); after resume-only and
-  // wait the queue is held by hand. One notification for them all. Then the reset timer is armed at
-  // the earliest reset still ahead. Returns whether anything changed.
+  // Process resets before honoring the queue hold so parked jobs can resume.
   async #resets(): Promise<boolean> {
     clearTimeout(this.#resetTimer);
     this.#resetTimer = undefined;
@@ -751,7 +611,6 @@ export class RunQueue {
     let resumed = 0;
     let waiting = 0;
     for (const job of due) {
-      // Under the updating marker no reset is applied; the timer below is armed again.
       if (this.#closed || this.#updating()) {
         break;
       }
@@ -765,7 +624,7 @@ export class RunQueue {
       resumed += outcome === 'resumed' ? 1 : 0;
       waiting += outcome === 'waiting' ? 1 : 0;
     }
-    // A hold by hand already in place keeps its own reason.
+    // Preserve the reason for an existing manual hold.
     if (resumed + waiting > 0 && rule !== 'resume-then-queue') {
       const queue = await this.#store.read();
       if (!queue.held) {
@@ -781,9 +640,7 @@ export class RunQueue {
     return resumed + waiting > 0;
   }
 
-  // Arms the reset timer at the earliest reset still ahead of the parked jobs or the earliest
-  // retry_at still ahead of the queue's entries, whichever comes first; none without either.
-  // A retry_at that passed needs no timer: the entry starts at the next pass with a free slot.
+  // A due retry waits for the next eligible pass. A due reset needs a timer until it is handled.
   async #armResetTimer(): Promise<void> {
     clearTimeout(this.#resetTimer);
     this.#resetTimer = undefined;
@@ -795,8 +652,7 @@ export class RunQueue {
     const retry = (await this.#store.read()).entries.map((entry) => (entry.retry_at === undefined ? Number.NaN : Date.parse(entry.retry_at))).filter((at) => at > nowMs).sort((a, b) => a - b)[0];
     const waits: number[] = [];
     if (reset !== undefined) {
-      // A job still due was not handled (its step failed inside the factory): tried again a minute
-      // later, not at once.
+      // Back off for a due reset the pass could not handle.
       waits.push(reset <= nowMs ? LIMIT_RECHECK_MS : reset - nowMs);
     }
     if (retry !== undefined) {
@@ -805,7 +661,7 @@ export class RunQueue {
     if (waits.length === 0 || this.#closed) {
       return;
     }
-    // setTimeout's bound is about 24.8 days; a later reset is looked at again then.
+    // Node's setTimeout limit is about 24.8 days. Wake then to reconsider later deadlines.
     this.#resetTimer = setTimeout(() => void this.schedule(), Math.min(...waits, 2 ** 31 - 1));
     this.#resetTimer.unref();
   }

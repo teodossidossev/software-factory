@@ -1,7 +1,5 @@
-// The handoff of a settlement that workflow-dispute-settlement.ts admitted and planned: its continuation carried out
-// (carryNative, carrySettlement), the round it goes back to started (resumeSettledRound), and the pickup of one a cut
-// left unfinished (resumeSettlements). The order of its effects, what stops it and what the pickup never does twice
-// are in that module's header.
+// Apply a planned settlement and resume it after an interruption.
+// Replay the journal's saved inputs. Resend a Fix only with proof it was never sent.
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { hasStagedFix } from '../fix-history.js';
@@ -31,14 +29,11 @@ import { type WorkflowRecord, type SettlementHandlers, type SavedRound, atDisput
 
 const SETTLED_BY: DecisionNote = { by: { command: 'settle', actor: 'user' } };
 
-// Whether a decision is the user's own Fix, by the entry rule: it stands on neither the round's
-// evidence nor its tree.
+// A user-directed Fix uses the entry rule and requires no saved review outcome.
 const usersFix = ({ decision }: WorkflowRecord): boolean => decision.kind !== 'needs_human' && decision.kind !== 'wait' && decision.rule.kind === 'entry';
 
-// The reviewed round of a saved outcome, read and judged again, or why the outcome no longer stands on
-// what it was decided on: the settled ledger (keptLedger; the round's own outcome of it too, which the
-// stored round writes before it moves on), the round's evidence, and the tree and meta.json saved with
-// the handoff (Admitted), never the ones there now alone; and that outcome still the decided one.
+// Verify the evidence, worktree and iteration metadata against the saved review before
+// reusing its outcome. After a crash, the current ledger may match that outcome.
 async function standsOn(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, checkpoint: WorkflowCheckpointV1, record: WorkflowRecord, scrub: Scrub): Promise<{ saved: SavedRound; round: PreparedRound; outcome: RoundOutcome } | { reason: string }> {
   const { jobs } = ports.store;
   const { decision } = record;
@@ -67,8 +62,6 @@ async function standsOn(ports: WorkflowPorts, handlers: SettlementHandlers, job:
   return decision.kind === 'needs_human' || outcome.kind === (decision.kind === 'back' ? 'fix' : 'clean') ? { saved, round, outcome } : { reason: 'judged again, it no longer comes to the saved decision' };
 }
 
-// The durable stop of a settlement that cannot go on by itself, from the stop it answers or the
-// state it published; the ledger, the worktree and the run's engine stay.
 async function stopSettlement(ports: WorkflowPorts, given: Job, message: string): Promise<Job> {
   const job = await ports.store.job(given.workspace, given.ticket);
   const error = { code: RECOVERY_INVALID, message: `${RECOVERY_INVALID_MESSAGE} ${message}` };
@@ -76,9 +69,8 @@ async function stopSettlement(ports: WorkflowPorts, given: Job, message: string)
   return ports.store.job(job.workspace, job.ticket);
 }
 
-// The key of a settlement after which the same round disputes another finding: the stopped attempt's
-// own stays the last settlement's, so this one takes that of a reviewer's attempt of the round, or of
-// any attempt no settlement was keyed with (a checkpoint's keys name its attempts).
+// Keep the first settlement under the round attempt's key. If the round disputes another
+// finding, use an unused attempt key so recovery can tell the settlements apart.
 export function againKey(checkpoint: WorkflowCheckpointV1): string | undefined {
   const { attempt } = checkpoint.position;
   const attempts = [...Object.values(checkpoint.joins?.[attempt ?? '']?.childAttempts ?? {}), ...Object.keys(checkpoint.attempts)].filter((each) => each !== attempt);
@@ -88,13 +80,11 @@ export function againKey(checkpoint: WorkflowCheckpointV1): string | undefined {
 export const carryNative = (ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, key: string): Promise<Job> =>
   withJournal(ports.store.jobs, ports.settings.config.stateDir, job, key, () => carrySettlement(ports, handlers, job, key));
 
-// The settlements looked at in this process, by run and key: a launch made or judged here is never
-// judged again from what a cut left.
+// Check a published Fix for an interrupted launch only once per run and key in this process.
 const judged = new Set<string>();
 const judgedKey = (job: Job, key: string): string => `${job.workspace}/${job.ticket}/${job.created_at}/${key}`;
 
-// A handoff carried out from its saved input, or carried on after a cut (the file's header), in its
-// journal; the job as it leaves it. Only in the runner, under the operation lock.
+// Call in the runner, under the operation lock and with the settlement journal open.
 export async function carrySettlement(ports: WorkflowPorts, handlers: SettlementHandlers, given: Job, key: string): Promise<Job> {
   const job = await ports.store.job(given.workspace, given.ticket);
   const { store, checkpoint } = await validateRecovery(ports, job);
@@ -119,7 +109,6 @@ export async function carrySettlement(ports: WorkflowPorts, handlers: Settlement
       await release(store, key);
       return stopped;
     }
-    // The stop the settled round came to, published: the choices before it stay settled.
     if (first && record.decision.kind === 'needs_human' && atDispute(job) && !(await keptLedger(ports.store.jobs, job, record)).kept) {
       const stopped = await stopSettlement(ports, job, staleRound(LEDGER_CHANGED));
       await release(store, key);
@@ -129,7 +118,7 @@ export async function carrySettlement(ports: WorkflowPorts, handlers: Settlement
     return job;
   }
   if (!atDispute(job)) {
-    return job; // held by another stop published over it: left open, its guard kept
+    return job; // Another stop is active. Keep the settlement open.
   }
   try {
     const changed = await handOff(ports, handlers, job, store, record, key);
@@ -142,7 +131,6 @@ export async function carrySettlement(ports: WorkflowPorts, handlers: Settlement
     if (!(error instanceof BudgetRefusal)) {
       throw error;
     }
-    // The destination refused by the frozen budget's final admission: its stop, published at this one.
     await publishBudgetStop(ports, job, error, undefined, { state: 'needs_human' });
     await release(store, key);
     return ports.store.job(job.workspace, job.ticket);
@@ -152,9 +140,7 @@ export async function carrySettlement(ports: WorkflowPorts, handlers: Settlement
   return moved;
 }
 
-// The published state change of a Fix that stops instead of being sent, reconciled before that stop: a
-// cut right after its job.json write left its state event to the journal. The launch and the saved
-// Fix are left as they are (an unreadable launch input keeps no event back).
+// Recover the Fix's state event before stopping, even if its launch input cannot be read.
 async function provePublication(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, key: string): Promise<void> {
   const checkpoint = (await store.load())!;
   const record = checkpoint.continuations![key] as WorkflowRecord;
@@ -162,16 +148,13 @@ async function provePublication(ports: WorkflowPorts, job: Job, store: WorkflowC
   await reconcileJournal(ports.store.jobs, job, store, { ...checkpoint, continuations: { [key]: { ...record, intent: { ...record.intent!, effects } } } }, key);
 }
 
-// Why a settlement stops: its stored round changed, an escalation's settled questions did, or its
-// published Fix cannot be sent.
 const staleRound = (reason: string): string => `The settled review round (step ${REVIEW_ROUND_GROUP}) changed before its outcome was applied: ${reason}. Nothing went on.`;
 const staleQuestions = (reason: string): string => `The settled questions changed before the job went on: ${reason}. Nothing went on.`;
 const uncertainFix = (what: string): string => `The Fix turn of the settlement (step ${FIX_STEP}) ${what}`;
 const isEscalation = (record: WorkflowRecord): boolean => record.original_stop.code === ESCALATED;
 
-// The guard of a handoff released at a durable stop: the continuation and its request carried out, in
-// one write (one without the other would never be picked up again). A decision never applied goes with
-// its continuation, so nothing applies it later.
+// Release the continuation and its request in one write so recovery cannot miss either.
+// Drop a pending decision with its continuation to prevent its replay.
 async function release(store: WorkflowCheckpointStore, key: string): Promise<void> {
   await store.amend((next) => {
     if (next.decisions.pending?.id === key) {
@@ -188,15 +171,13 @@ async function release(store: WorkflowCheckpointStore, key: string): Promise<voi
   });
 }
 
-// The handoff's effects in order (the file's header), each from the journal's saved input. Why its
-// outcome was not applied, when the round it stands on changed since (standsOn) or, judged again, no
-// longer comes to the saved decision.
+// Returns a reason when the evidence or outcome cannot support the saved decision.
 async function handOff(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, store: WorkflowCheckpointStore, record: WorkflowRecord, key: string): Promise<string | undefined> {
   const { jobs } = ports.store;
   const { decision } = record;
   const { settled: ledger, kept } = await keptLedger(jobs, job, record);
   if (!kept && (usersFix(record) || startsRound(decision) || !record.intent!.effects[0]!.done)) {
-    return LEDGER_CHANGED; // a stored round's own outcome of it may be there instead: judged below (standsOn)
+    return LEDGER_CHANGED;
   }
   await journaledLedger(jobs, job, 'settle', () => ({ ledger }));
   const checkpoint = (await store.load())!;
@@ -207,14 +188,13 @@ async function handOff(ports: WorkflowPorts, handlers: SettlementHandlers, job: 
   }
   if (usersFix(record)) {
     await applyContinuation(ports, job, key);
-    // A Fix saved before (a cut one included) goes on as saved, whatever content is given.
+    // The Fix handler reuses a saved prompt even if the supplied content differs.
     const fix = userFix(job, record.original_stop.code, ledger) ?? { content: '', ledger };
     await handlers.settleFix(marked, fix.content, fix.ledger);
     return undefined;
   }
   if (startsRound(decision)) {
     await applyContinuation(ports, job, key);
-    // from: needs_human (atDispute)
     await ports.store.transition(marked, 'awaiting_review', 'go_on', undefined, undefined, SETTLED_BY);
     return undefined;
   }
@@ -231,25 +211,23 @@ async function handOff(ports: WorkflowPorts, handlers: SettlementHandlers, job: 
     await publishStop(ports, store, marked, decision, outcome, fixJudged);
   } else if (outcome.kind === 'fix') {
     const { stored, storedGate } = round;
-    const results = await hasStagedFix(jobs, job) ? [] : await saved.record(round, outcome); // one saved before the cut carries its own row
+    // A staged Fix carries its own decision row.
+    const results = await hasStagedFix(jobs, job) ? [] : await saved.record(round, outcome);
     const note: DecisionNote = { by: 'rule', results, iterationResults: [...(stored === undefined ? [] : ['review.json']), ...(storedGate === undefined ? [] : ['gate.json'])] };
     await handlers.settleFix(marked, outcome.content, outcome.ledger, { counts: fixCounts(job, outcome), note }).catch((error: unknown) => {
       if (!(error instanceof FactoryError) || error.code !== 'iteration_limit') {
         throw error;
       }
-      console.error(error); // refused at SF_MAX_ITERATIONS: the Fix published that stop, as an ordinary round's does
+      console.error(error); // The Fix handler published the iteration limit stop.
     });
   } else {
-    // from: needs_human (atDispute)
     await ports.store.transition(marked, 'awaiting_review', 'go_on', undefined, undefined, SETTLED_BY);
   }
   return undefined;
 }
 
-// The number of a settled round that asks for a Fix (judgeRound's uses) in its edges' counters, before
-// its decision is applied: an ordinary round's gate writes its own before the round completes. The staged
-// decision goes from the position with it, by which a recovery knows a stop that holds. A decision a cut
-// left applied had its number written.
+// Write the stalled count before applying the decision. Copy it into the decision's source
+// so pickup can verify the position that produced the stop.
 async function countRound(store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, key: string, uses: number): Promise<void> {
   await store.amend((next) => {
     const { pending } = next.decisions;
@@ -263,11 +241,7 @@ async function countRound(store: WorkflowCheckpointStore, workflow: EffectiveWor
   });
 }
 
-// The stop the settled round comes to instead, its outcome captured: the ledger it leaves, then the
-// stop written at the job's stop, with the decision request the decision itself gives, as an ordinary
-// round's gate publishes it (WorkflowSteps' stop). judged: a round's that asks for a Fix; the stop then
-// has its counts and its message, and the round's result is its open findings instead of the dispute:
-// the ways on from this stop (an Accept, a message) leave the round on findings.
+// For a Fix stopped at its limit, record findings so Accept or Say can leave on that status.
 async function publishStop(ports: WorkflowPorts, store: WorkflowCheckpointStore, given: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, outcome: RoundOutcome, judged: RoundJudgement | undefined): Promise<void> {
   const job: Job = { ...given, ...judged?.counts };
   if (outcome.kind !== 'park' && outcome.ledger !== undefined) {
@@ -286,11 +260,8 @@ async function publishStop(ports: WorkflowPorts, store: WorkflowCheckpointStore,
   await journaledJobWrite(ports.store.jobs, 'publish', { ...job, error, updated_at: now() });
 }
 
-// A published Fix (the user's or the round's) whose launch has no proof recorded yet, looked at first
-// by the pickup of a cut: proved by what its turn left (fixTurn), its launch is done; provably never
-// sent, its prompt recorded or not, it is sent now by the Fix's own handler replayed in its journal
-// (its saved command and content, the frozen session policy); else the message of its stop. Throws
-// when a record it judges by cannot be read, or the Fix cannot be sent as it was saved.
+// A saved prompt alone cannot prove a launch. Replay a provably unsent Fix through its original
+// handler. An uncertain launch stops for the user to check.
 async function recoverLaunch(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, record: WorkflowRecord, key: string): Promise<string | undefined> {
   const { jobs } = ports.store;
   const launch = record.intent!.effects.find((effect) => effect.kind === 'launch' && effect.selector === 'fix');
@@ -308,23 +279,19 @@ async function recoverLaunch(ports: WorkflowPorts, handlers: SettlementHandlers,
   if ((await fixTurn(jobs, job, checkpoint, key, binding)) !== 'unsent') {
     return uncertainFix('may have run already and left no record of its launch; nothing was sent again.');
   }
-  if (!(await keptLedger(jobs, job, record)).kept) { // no turn of it ran: no Report changed the ledger
+  if (!(await keptLedger(jobs, job, record)).kept) {
     return isEscalation(record) ? staleQuestions(LEDGER_CHANGED) : uncertainFix(`was not sent again: ${LEDGER_CHANGED}.`);
   }
-  // The job as the handler found it: at the stop it answered, the Fix saved and not applied. Its state
-  // change is in the journal, so the replay goes on from job.json as it is.
+  // Pass the original stop to the handler. The journal supplies the saved Fix and state change.
   const { last_applied_fix: _applied, ...rest } = job;
   await handlers.settleFix({ ...rest, state: 'needs_human', error: record.original_stop }, '', await jobs.readLedger(job.workspace, job.ticket));
   handlers.sent?.();
   return undefined;
 }
 
-// The round a settlement went to, applied (a dispute's stored one) or started (an escalation's) through
-// the review's own entry point once the handoff is published: outside its journal, as the round's
-// effects are its own steps'. Checked first: a stored round's evidence, tree and ledger (standsOn), and
-// for a round to start the settled ledger alone (roundUnsettled): changed, the job stops. The runner's
-// recovery has no resumeRound: checked here, the round is its own resume's to start. A failure is
-// logged (a stop it published stands; the runner's pickup starts the round again). Only under the lock.
+// Resume the review under the operation lock, outside the settlement journal. Check the saved
+// round's proof or the new round's settled ledger first. With no handler, pickup can resume
+// the round through its own entry point.
 export async function resumeSettledRound(ports: WorkflowPorts, handlers: SettlementHandlers, given: Job, key: string): Promise<void> {
   const job = await ports.store.job(given.workspace, given.ticket);
   if (job.state !== 'awaiting_review' || job.workflow_decision !== key) {
@@ -335,10 +302,9 @@ export async function resumeSettledRound(ports: WorkflowPorts, handlers: Settlem
   const record = checkpoint?.continuations?.[key];
   const waiting = isSettlement(record, snapshot.payload) && record.intent!.iteration === job.iteration && !usersFix(record) && record.destination_attempt !== null && record.destination_attempt === checkpoint!.position.attempt && checkpoint!.attempts[record.destination_attempt]?.disposition === 'active';
   const starts = waiting && startsRound(record.decision);
-  // A round that cannot be checked is neither applied nor started: it stops as a changed one.
   const stands = waiting ? await (starts ? roundUnsettled(ports.store.jobs, job, checkpoint!, record) : standsOn(ports, handlers, job, checkpoint!, record, store.scrub)).catch((error: unknown) => (console.error(error), { reason: `its records cannot be read (${(error as Error).message})` })) : undefined;
   if (stands !== undefined && 'reason' in stands) {
-    // A cut right after the publication left its state event to its journal: made before the stop.
+    // Recover the publication's state event before writing the stop.
     const closed = record!.continued_at !== null || (await settleJournal(ports, job, store, checkpoint!, key).catch((error: unknown) => (console.error(error), false)));
     await stopSettlement(ports, job, starts ? staleQuestions(stands.reason) : staleRound(stands.reason));
     await (closed ? undefined : release(store, key));
@@ -348,11 +314,8 @@ export async function resumeSettledRound(ports: WorkflowPorts, handlers: Settlem
 }
 const roundKey = (job: Job, key: string): string => `${judgedKey(job, key)}/round`;
 
-// The pickup of the native settlements, before the generic continuations: at every needs_human stop
-// (one entry can be settled at each) the settle events a cut left out (an open continuation's are its journal's own effects), then each
-// open handoff carried on (a failure logged, left open for the next pickup), then the round a finished
-// one, a decision's too, went back to before the cut (resumeSettledRound). In the runner; takes the
-// operation lock. The checkpoint as it is then.
+// Recover native settlements before generic continuations. Repair missing settle events only
+// when no continuation is open, since an open journal owns its own events.
 export async function resumeSettlements(ports: WorkflowPorts, handlers: SettlementHandlers, given: Job, checkpoint: WorkflowCheckpointV1): Promise<WorkflowCheckpointV1> {
   const open = Object.entries(checkpoint.continuations ?? {}).filter(([key, record]) => key.startsWith(SETTLE_KEY) && record.action === 'settle_findings' && record.continued_at === null).map(([key]) => key);
   const back = given.state === 'awaiting_review' && checkpoint.continuations?.[given.workflow_decision ?? '']?.action === 'settle_findings' && !judged.has(roundKey(given, given.workflow_decision!)) ? given.workflow_decision : undefined;

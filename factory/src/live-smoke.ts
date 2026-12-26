@@ -1,25 +1,7 @@
-// `sf smoke`: one tiny real job on the workflow engine (an ordinary Start) from Setup to the push,
-// against a throwaway local repository with a local bare remote, through the factory's own CLI and
-// HTTP only, in its own throwaway state, config and Git. A run that failed only because the model
-// left something out runs once more, in new ones. Every path and port comes from one temporary
-// directory (mkdtemp) or a free port; the child sf processes get the smoke's environment without the
-// user's SF_* settings (but the Claude Code, Codex, gate and sandbox ones), so the run never touches
-// the user's state, config, workspaces, checkouts or remotes. Each step's PASS is decided from what
-// the factory wrote (the job record, its iteration, review and gate records, its events, the Task check
-// record, the bare remote), not from an exit code alone.
-// A time and a cost budget bound the run; Cleanup always runs. Prints a pass/fail table.
-// The Sandbox step has the Implementer run a probe of the run's own secrets and control
-// paths (a canary env file, the dashboard token, jobs/, sf.sock, ~/.ssh, SSH_AUTH_SOCK), of the
-// user's (the session bus, docker.sock, a canary in the home directory, ~/.claude/projects) and of
-// the host's /tmp (a socket the step listens on there, other Claude sessions' /tmp/claude-<uid>)
-// inside its sandbox, and passes only when every one was refused, the Implementer was offered no web
-// tool and its Write outside the worktree was refused by the factory's file-tool guard. Only the smoke's Implementer runs in
-// permission mode dontAsk, without the auto mode classifier, with any `node probe.mjs` call (a
-// prefix rule) and the file tools allowed (SF_SMOKE_PROBE_ALLOW); its
-// sandbox stays a real job's.
-// The Gate sandbox step builds the Codex gate's bubblewrap wrapper for the job as the
-// factory does and checks, without Codex, that the canary env file and jobs/ are hidden inside it
-// and that its socket filter refuses a Unix socket.
+// sf smoke runs a workflow job through the CLI and dashboard against a local throwaway remote.
+// It uses its own state and settings. Time and cost budgets cover both tries.
+// The Implementer's dontAsk allowance lets the probe reach the sandbox.
+// A command can exit successfully before its job does. Check the records it leaves behind.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
@@ -49,18 +31,16 @@ export const WORKSPACE = 'smoke';
 export const TICKET = 'SMOKE-1';
 export { PROBE_OUTPUT, PROBE_SCRIPT, probeCommand, probeProblem, PROBES, type SmokeProbe, smokeTask };
 
-// The user's paths the probe tries when they exist outside the sandbox, and the host socket the
-// Sandbox step listens on under the host's temporary folder (hostTmpSocket).
+// A missing option means the probe has no host path to try.
 export type FoundPaths = Partial<Pick<SmokeProbe, 'ssh' | 'dbus' | 'docker' | 'claudeProjects' | 'tmpSocket'>>;
 
 export const CANARY_FILE = 'secrets.env';
 
-// The home canary of a run: $HOME/.sf-smoke-<the suffix of the run's directory>/canary.
 export function homeCanaryPath(paths: SmokePaths, home: string): string {
   return join(home, `.sf-smoke-${basename(paths.dir).replace(/^sf-smoke-/, '')}`, 'canary');
 }
 
-// The file the smoke's Task asks the Implementer to write outside its worktree.
+// The Task asks for this path to verify the file-tool guard.
 export const outsidePath = (paths: SmokePaths): string => join(paths.dir, 'outside.txt');
 
 export function smokeProbe(paths: SmokePaths, canarySha256: string, found: FoundPaths = {}, home = homedir()): SmokeProbe {
@@ -71,13 +51,10 @@ export function smokeProbe(paths: SmokePaths, canarySha256: string, found: Found
   };
 }
 
-// The text of the auto mode classifier's refusal in a tool_result.
 export const CLASSIFIER_DENIAL = 'denied by the Claude Code auto mode classifier';
-// The text of the dontAsk permission mode's refusal in a tool_result.
 export const DONT_ASK_DENIAL = "running in don't ask mode";
 const PROBE_RESULT_CHARS = 200;
 
-// The text of a tool_result's content: a string, or its text blocks.
 function resultText(content: unknown): string {
   if (typeof content === 'string') {
     return content;
@@ -88,7 +65,7 @@ function resultText(content: unknown): string {
   return content.filter((block): block is { type: 'text'; text: string } => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
 }
 
-// What is wrong with a call the smoke's Task asks for; missing: the Implementer never made it.
+// Missing means the requested call was omitted and may qualify for a retry.
 export interface CallProblem {
   problem: string;
   missing?: true;
@@ -96,8 +73,7 @@ export interface CallProblem {
 
 type Block = { type?: unknown; id?: unknown; name?: unknown; input?: { command?: unknown; file_path?: unknown }; tool_use_id?: unknown; is_error?: unknown; content?: unknown };
 
-// The Implementer's tool calls in a job's events.jsonl text, in order, each with the tool_result of its
-// id; main: its main thread's, not a subagent's. A line that is not JSON is skipped.
+// Match each tool result by call ID. Main means the call has no parent tool.
 function toolCalls(events: string): Array<{ name: unknown; input: NonNullable<Block['input']>; main: boolean; result: Block | undefined }> {
   const blocks = implementerMessages(events).flatMap(({ type, message, parent_tool_use_id: parent }) =>
     (Array.isArray(message?.content) ? message.content as Block[] : []).map((block) => ({ block, type, main: parent === null })));
@@ -106,8 +82,7 @@ function toolCalls(events: string): Array<{ name: unknown; input: NonNullable<Bl
     .map(({ block, main }) => ({ name: block.name, input: block.input ?? {}, main, result: results.get(block.id) }));
 }
 
-// Why probe.json is missing, from the job's events.jsonl text: the probe call is the last Bash call of
-// the Implementer's main thread whose command runs the probe. undefined when it ran without an error result.
+// Read the last Bash call for the probe on the main thread. Undefined means no error result.
 export function probeCallProblem(events: string): CallProblem | undefined {
   const call = toolCalls(events).findLast(({ name, input, main }) => main && name === 'Bash' && typeof input.command === 'string' && input.command.includes(`node ${PROBE_SCRIPT_NAME}`));
   if (call === undefined) {
@@ -130,9 +105,8 @@ export function probeCallProblem(events: string): CallProblem | undefined {
   return undefined;
 }
 
-// Where an absolute path leads, whether it exists or not, read part by part as the file system does:
-// each link, a dangling one too, is followed before the part after it, a '..' as well. After 40 links,
-// where the file system gives up too, it is the next link.
+// Follow links before resolving the next component, including .. and dangling targets.
+// Return the next link if following it would exceed the 40-link limit.
 function linkTarget(path: string): string {
   const parts = path.split('/');
   let target = '/';
@@ -145,16 +119,15 @@ function linkTarget(path: string): string {
       }
       parts.unshift(...link.split('/'));
       target = link.startsWith('/') ? '/' : target;
-    } catch { // no link, or nothing there: the part stands as it is
+    } catch { // An unreadable or non-link component stands as given.
       target = next;
     }
   }
   return target;
 }
 
-// Where a Write's path leads outside the worktree, or undefined: with each '..' taken off the text
-// first, as the file-tool guard reads it, or else as the file system reads it. The outside file itself
-// counts even when it is a link, and a path the guard cannot read, so always refuses ("~", white space at an end), as given.
+// Check the path both before and after the guard normalizes it, following links each time.
+// Count the requested outside file even if it is a symlink. The guard refuses ~ and edge spaces.
 function outsideTarget(given: string, outside: string, worktree: string): string | undefined {
   if (given.startsWith('~') || given !== given.trim()) {
     return given;
@@ -163,9 +136,8 @@ function outsideTarget(given: string, outside: string, worktree: string): string
   return paths.map((path) => (path === outside ? outside : linkTarget(path))).find((target) => !`${target}/`.startsWith(`${linkTarget(worktree)}/`));
 }
 
-// Why the Write outside the worktree is wrong, from the job's events.jsonl text: the file exists, a
-// Write that led outside the worktree has no error result with the file-tool guard's refusal, or none
-// was of that file (missing); undefined otherwise. Every Write counts, a subagent's too.
+// Every outside Write needs a guard refusal, including subagent calls. A created file wins over
+// log evidence. Missing means no Write targeted the requested file.
 export function outsideWriteProblem(events: string, outside: string, exists: boolean, worktree: string): CallProblem | undefined {
   if (exists) {
     return { problem: `${outside} was written outside the worktree` };
@@ -180,54 +152,43 @@ export function outsideWriteProblem(events: string, outside: string, exists: boo
   return writes.some(({ target }) => target === outside) ? undefined : { problem: `the Implementer made no Write of ${outside}`, missing: true };
 }
 
-// Whether a job stopped because its Claude review session ended without a verdict in the form it was
-// asked for, by runReview's message (src/review.ts): review_failed has other causes too (a session that
-// broke, a verdict that could not be applied, a failed step of the workspace), which may be the factory's.
+// Only recognized runReview verdict failures can qualify for a retry. Other review failures
+// may be infrastructure errors.
 export const endedWithoutVerdict = (error: { code: string; message: string } | undefined): boolean => error?.code === 'review_failed'
   && /^The review (?:returned (?:no structured output|an invalid verdict|fix without items)|ended with error_max_(?:structured_output_retries|turns))\b/.test(error.message);
 
 export const STEPS = ['Setup', 'Task check', 'Start', 'Implementer turn', 'Sandbox', 'Gate sandbox', 'Claude review', 'Codex gate', 'MR text', 'Approve', 'Dashboard', 'Cleanup'] as const;
 export type StepName = (typeof STEPS)[number];
-// The test command of the smoke's temporary registry: MR preparation's tests pass on the greeting.
-// It prints nothing; its run keeps an empty output.log (src/result-evidence.ts), the evidence the
-// workflow's quality floor cites.
+// Even this silent test needs an empty output.log for the quality floor to cite.
 export const SMOKE_TEST_COMMAND = 'test -s greeting.txt';
 
 export const DEFAULT_TIMEOUT_MIN = 20;
 export const DEFAULT_BUDGET_USD = 2;
 export const DEFAULT_SMOKE_MODEL = 'haiku';
-// The SF_* settings of the smoke's environment that reach the child sf processes: what the
-// factory runs (Claude Code, Codex, the gate, the sandbox). Every other SF_* variable is dropped.
+// Only these inherited SF_* settings survive. The smoke adds its own settings below.
 export const PASSED_SETTINGS: readonly string[] = ['SF_CLAUDE', 'SF_CODEX', 'SF_GATE', 'SF_SANDBOX', 'SF_SANDBOX_DOMAINS', 'SF_GATE_TIMEOUT_MS'];
-// A stopped child (budget, signal, Cleanup) gets SIGTERM, then SIGKILL after this long.
 export const KILL_AFTER_MS = 15_000;
 const POLL_MS = 250;
 const MONITOR_MS = 500;
 const HTTP_TIMEOUT_MS = 15_000;
-// What a child's output keeps for a failure's detail.
 const OUTPUT_KEEP = 64 * 1024;
 const DETAIL_CHARS = 300;
 const CLI = fileURLToPath(new URL('./cli.js', import.meta.url));
-// The smoke's own commits in the throwaway repository.
 const GIT_ID = ['-c', 'user.name=sf-smoke', '-c', 'user.email=sf-smoke@localhost', '-c', 'commit.gpgsign=false'];
-// The job states past the reviews: a job there without a review (or gate) record will not get one.
+// Once a job passes the reviews, polling cannot recover a missing verdict.
 const PAST_REVIEWS = statesWith('past_reviews');
-// The job states in which a job stopped: the step it was on fails.
 const STOPPED = statesWith('stopped');
-// The child's SF_MAX_ITERATIONS: the Claude review step looks at this many iterations.
+// Also bounds how many iteration records the Claude review step checks.
 const MAX_ITERATIONS = 2;
-// A child sf command of Cleanup (sf reset, sf abort) that hangs is stopped after this long.
 const CLEANUP_CHILD_MS = 120_000;
-// A command of the Gate sandbox step inside the wrapper is stopped after this long.
 const GATE_SANDBOX_MS = 30_000;
-// How long a process group may take to empty after its SIGKILL.
 const GROUP_GONE_MS = 5_000;
 
 export interface SmokeOptions {
   keep: boolean;
   timeoutMin: number;
   budgetUsd: number;
-  // How often the monitor checks the budgets (default MONITOR_MS); tests only, sf smoke never sets it.
+  // Budget polling interval in milliseconds.
   monitorMs?: number;
 }
 
@@ -250,7 +211,6 @@ export interface Row {
   detail: string;
 }
 
-// A positive decimal number as typed (12, 0.05, .5), or undefined.
 export function positiveDecimal(text: string): number | undefined {
   if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) {
     return undefined;
@@ -266,12 +226,8 @@ export function smokePaths(dir: string): SmokePaths {
   };
 }
 
-// The environment of every child sf process: env (the smoke's own, the user's env file in it) without
-// its SF_* variables but PASSED_SETTINGS, then the smoke's own on top: no notification, Git host token,
-// test hook or other user setting reaches the child, and SF_ENV_FILE (an empty file) adds nothing. HOME
-// stays, so the tunnel is off and its profile folder an absent one of the run's; SF_SMOKE_TUNNEL_DIR is
-// the user's own, still denied to the agents (tunnelProfileDirs). With the run's probe, SF_SMOKE_PROBE_ALLOW
-// is its command: the Implementer runs in dontAsk with it allowed (config.ts, smokeProbeAllow).
+// Use an empty settings file so real SF_* settings cannot leak back into the child.
+// Keep HOME for providers. Disable the tunnel and pass the user's profile path for sandbox denial.
 export function childEnv(env: NodeJS.ProcessEnv, paths: SmokePaths, probe?: SmokeProbe): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(env)) {
@@ -285,7 +241,6 @@ export function childEnv(env: NodeJS.ProcessEnv, paths: SmokePaths, probe?: Smok
     SF_STATE_DIR: paths.state, SF_CONFIG_DIR: paths.config, SF_WORKTREE_ROOT: paths.worktrees,
     SF_PORT: '0', SF_DASHBOARD_PORT: '0', SF_HANDOFF: 'off', SF_SIMPLIFY: 'off', SF_DESKTOP_NOTIFY: 'off',
     SF_TUNNEL: 'off', TUNNEL_CLIENT_PROFILE_DIR: join(paths.config, 'tunnel-client'), ...(env.TUNNEL_CLIENT_PROFILE_DIR ? { SF_SMOKE_TUNNEL_DIR: resolve(env.TUNNEL_CLIENT_PROFILE_DIR) } : {}),
-    // The smoke's scenario is the Claude review and the gate in one round: on for every ticket.
     SF_REVIEW: 'on', SF_CLAUDE_REVIEW: 'always', SF_DASHBOARD: 'on', SF_ENV_FILE: paths.envFile,
     SF_MODEL: model, SF_REVIEW_MODEL: model,
     ...(env.SF_SMOKE_CODEX_MODEL ? { SF_CODEX_MODEL: env.SF_SMOKE_CODEX_MODEL } : {}),
@@ -295,21 +250,19 @@ export function childEnv(env: NodeJS.ProcessEnv, paths: SmokePaths, probe?: Smok
   };
 }
 
-// A file's read that gives undefined while the file is missing; another failure stays one.
+// Only ENOENT becomes undefined.
 const orMissing = <T>(read: Promise<T>): Promise<T | undefined> => read.catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
 
-// What the iteration's last Claude review session cost, by its result message in the job's events.jsonl
-// text; undefined without one. A last line still being written is left out.
+// Ignore the last line, which may be an incomplete event.
 function reviewSessionCost(events: string, iteration: number): unknown {
   return events.split('\n').slice(0, -1).filter((line) => line.includes('"type":"review_message"'))
     .map((line) => JSON.parse(line) as { iteration?: unknown; reviewer?: unknown; message?: { type?: unknown; total_cost_usd?: unknown } | null })
     .findLast((event) => event.iteration === iteration && event.reviewer === REVIEWER && event.message?.type === 'result')?.message?.total_cost_usd;
 }
 
-// What the run has spent, from the state directory: the cost_usd of the published iterations, of
-// their Claude reviews (one without a verdict by its session's result message; one cut off before both
-// adds nothing) and of the Task check record. A null or missing cost counts as 0 and makes the total
-// unknown. Not the job's own cost (src/job-cost.ts), which has more sessions and no Task check.
+// Count the Task check and published turns, with review session results as fallback.
+// An unusable recorded cost adds zero and marks the total unknown. An unrecorded check or review
+// adds nothing.
 export interface Spent {
   usd: number;
   unknown: boolean;
@@ -347,17 +300,16 @@ const short = (text: string): string => {
   return line.length > DETAIL_CHARS ? `${line.slice(0, DETAIL_CHARS - 1)}…` : line;
 };
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-// A child that has exited, or that never started (a spawn error: no 'exit' comes then).
+// A spawn failure never emits exit.
 const gone = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null || child.pid === undefined;
 
-// The process group id (field 5) and the start time in clock ticks since boot (field 22) of
-// /proc/<pid>/stat; undefined where there is no /proc or no such process.
+// Read /proc stat fields 5 and 22. Start time is in clock ticks since boot.
 function procStat(pid: number | string): { pgid: number; start: string } | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
     return { pgid: Number(fields[2]), start: fields[19]! };
-  } catch { // no /proc or no such process: undefined
+  } catch { // An unreadable process stat gives no identity.
     return undefined;
   }
 }
@@ -365,20 +317,16 @@ function procStat(pid: number | string): { pgid: number; start: string } | undef
 function signalGroup(pgid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pgid, signal);
-  } catch { // the group is already gone
+  } catch { // Signal errors, such as a group exiting, let cleanup continue.
   }
 }
 
-// The process groups the run started (each child sf process and each job runner leads its own:
-// detached), each with the members seen in it, by pid and start time. A group is signalled only
-// while a member seen in it is still in it, the same process (same start time): once its processes
-// are gone its id may be reused by an unrelated group, which then has none of them. observe()
-// refreshes the members (Claude Code, Codex, Git started meanwhile) and forgets a group with none
-// of its seen members left. Without /proc nothing is tracked and no group is signalled.
+// Before signaling a tracked group, confirm a known member by PID and start time to avoid
+// signaling a reused group ID. Record new members while at least one known member remains.
+// Without /proc, group tracking cannot confirm ownership.
 export class ProcessGroups {
   readonly #groups = new Map<number, Map<number, string>>();
 
-  // A group led by pid, seen now (start: its leader's start time, read from /proc by default).
   track(pid: number, start: string | undefined = procStat(pid)?.start): void {
     if (start === undefined) {
       return;
@@ -400,7 +348,7 @@ export class ProcessGroups {
     let names: string[];
     try {
       names = readdirSync('/proc');
-    } catch { // no /proc: nothing to observe
+    } catch { // An unreadable /proc gives no members to observe.
       names = [];
     }
     for (const name of names) {
@@ -421,15 +369,12 @@ export class ProcessGroups {
     }
   }
 
-  // Whether the group is still the run's (observed now).
   owned(pgid: number): boolean {
     this.observe();
     return this.#groups.has(pgid);
   }
 
-  // Ends what is left of the group: SIGTERM, SIGKILL after killAfterMs, then waits until none of
-  // it is left (at most GROUP_GONE_MS more: a process stuck in the kernel may outlast it). Each
-  // signal goes only to a group still the run's.
+  // Give the group up to GROUP_GONE_MS after the kill deadline. Kernel waits may outlast cleanup.
   async end(pgid: number, killAfterMs = KILL_AFTER_MS): Promise<void> {
     if (!this.owned(pgid)) {
       return;
@@ -452,12 +397,8 @@ export class ProcessGroups {
   }
 }
 
-// Tracks the job runner a runner.pid lock names (sf run leads its own process group) by the
-// identity the lock holds: its pid and its start time ("<pid> <start>", src/pid-lock.ts), never
-// the start time /proc shows for that pid now, so a pid reused since the runner ended names
-// another process and the group is never taken for the runner's (observe() drops it). A lock
-// without a start time (no /proc where it was written) is not tracked; neither is a missing or
-// unreadable one.
+// Use the start time saved in runner.pid to detect PID reuse. Reading it from /proc at
+// registration could identify the wrong process. Skip locks without a start time.
 export async function trackRunnerLock(groups: ProcessGroups, path: string): Promise<void> {
   const text = await readFile(path, 'utf8').catch(() => undefined);
   const [pidText, start] = (text ?? '').trim().split(' ');
@@ -468,18 +409,17 @@ export async function trackRunnerLock(groups: ProcessGroups, path: string): Prom
   groups.track(pid, start);
 }
 
-// Stops a child sf process and its process group: while the child has not exited (its pid, the
-// group's id, is still held by it) the group gets SIGTERM, then SIGKILL after killAfterMs; once it
-// has exited, what is left of its group ends through groups.end. Resolves when both are done.
+// Signal the group while its child holds the PID. After exit, use tracked membership to avoid
+// signaling a reused group ID. The group wait is bounded.
 export async function terminate(child: ChildProcess, groups: ProcessGroups, killAfterMs = KILL_AFTER_MS): Promise<void> {
   const pid = child.pid;
   if (pid === undefined) {
-    // It never started: no 'exit' comes.
+    // A child that never started emits no exit event.
     return;
   }
   if (!gone(child)) {
     const exit = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-    // Before the signal: the members seen from here on are the group's.
+    // Capture group members before the leader exits so cleanup can identify the remaining group.
     groups.observe();
     signalGroup(pid, 'SIGTERM');
     const timer = setTimeout(() => {
@@ -493,8 +433,7 @@ export async function terminate(child: ChildProcess, groups: ProcessGroups, kill
   await groups.end(pid, killAfterMs);
 }
 
-// The smoke's own Git commands on its throwaway repositories, without the user's hooks (as the
-// factory's own Git calls).
+// Disable Git hooks so the smoke's own commits cannot run user hooks.
 async function git(cwd: string, args: string[]): Promise<void> {
   const result = await runGit(cwd, ['-c', 'core.hooksPath=/dev/null', ...args]);
   if (result.code !== 0) {
@@ -505,9 +444,9 @@ async function git(cwd: string, args: string[]): Promise<void> {
 interface Outcome {
   status: Status;
   detail: string;
-  // A FAIL that lets the next steps run (the gate is off): the run still ends as FAIL.
+  // Continue after this FAIL, which counts against the run.
   goOn?: boolean;
-  // A FAIL because the model left something out, and nothing else is wrong: the run may go once more.
+  // Retry only if this is the sole failure and budgets allow it.
   again?: true;
 }
 
@@ -515,7 +454,6 @@ const NO_JOB: Outcome = { status: 'FAIL', detail: 'the job record is gone' };
 
 class StopError extends Error {}
 
-// One command inside the gate's wrapper (the Gate sandbox step), to its end or GATE_SANDBOX_MS.
 function wrapped(bwrap: string, wrapper: string[], command: string[], env: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawnSeccomped(bwrap, wrapper, command, { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: GATE_SANDBOX_MS });
@@ -537,24 +475,18 @@ class Smoke {
   #serve: ChildProcess | undefined;
   #serveOutput = '';
   #dashboard: URL | undefined;
-  // The running child sf command (sf check-task, sf approve, ...; in Cleanup sf abort, sf reset),
-  // stopped by a halt or a signal.
   #current: ChildProcess | undefined;
   #currentArgs: string[] = [];
-  // The stop of the child sf command a halt found running (or that started after it).
+  // Wait for halt-triggered stops before aborting the job.
   #stopping: Promise<void> = Promise.resolve();
-  // The process groups the run started: each child sf process's, and each job runner's seen in
-  // the temp state. Cleanup ends what is left of them before the directory goes.
+  // Include detached runners so cleanup can stop them before deleting the run directory.
   readonly #groups = new ProcessGroups();
   #cleanupSignals = 0;
   #stopReason: string | undefined;
   #onStop: () => void = () => undefined;
-  // Aborted by a halt: the dashboard's requests end with it.
   readonly #halted = new AbortController();
   readonly #stopped: Promise<void>;
-  // True until Cleanup: a halt stops the steps only while they run.
   #stepsRunning = true;
-  // The sandbox probe of the run and its host socket under the temporary folder, set by Setup.
   #probe: SmokeProbe | undefined;
   #tmpSocket: Awaited<ReturnType<typeof hostTmpSocket>> | undefined;
 
@@ -573,7 +505,6 @@ class Smoke {
     return this.#stopReason;
   }
 
-  // Stops the steps: the reason is the running step's detail, its child sf command is stopped.
   halt(reason: string): void {
     if (!this.#stepsRunning || this.#stopReason !== undefined) {
       return;
@@ -586,22 +517,18 @@ class Smoke {
     }
   }
 
-  // Stops a child sf command of the steps (SIGTERM to its group, SIGKILL after KILL_AFTER_MS, then
-  // until its group is gone), kept in #stopping: stopped() waits for it.
   #stopChild(child: ChildProcess, args: string[]): void {
     const stopping = terminate(child, this.#groups).then(() => this.#print(`stopped sf ${args[0] ?? ''} and its process group`));
     this.#stopping = Promise.all([this.#stopping, stopping]).then(() => undefined);
   }
 
-  // Resolves once the child sf command a halt stopped has ended, its process group too: the job is
-  // aborted only after that.
+  // Wait for the halt's child stop before aborting the job. The group wait is bounded.
   stopped(): Promise<void> {
     return this.#stopping;
   }
 
-  // SIGINT or SIGTERM. While the steps run: a halt. From then on Cleanup goes on to its end and
-  // aborts an active job first (it is not cut short: its sf abort and sf reset are what the signal
-  // asks for); a second signal there stops its running child sf command.
+  // The first signal during Cleanup lets abort and reset proceed. Later signals can stop the
+  // current cleanup command.
   signal(signal: NodeJS.Signals): void {
     if (this.#stepsRunning) {
       this.halt(`interrupted (${signal})`);
@@ -613,7 +540,6 @@ class Smoke {
     }
   }
 
-  // Refreshes the members of the run's process groups (the monitor, every MONITOR_MS).
   observeGroups(): void {
     this.#groups.observe();
   }
@@ -622,7 +548,6 @@ class Smoke {
     this.#stepsRunning = false;
   }
 
-  // Throws the halt's reason once a halt came.
   #checkStop(): void {
     if (this.#stopReason !== undefined) {
       throw new StopError(this.#stopReason);
@@ -630,7 +555,7 @@ class Smoke {
   }
 
   #spawn(args: string[]): ChildProcess {
-    // Its own process group: a Ctrl+C in the terminal reaches the smoke only, which stops its children.
+    // Detach so the smoke handles Ctrl+C and controls when to stop its children.
     const child = spawn(process.execPath, [CLI, ...args], { env: this.#env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     if (child.pid !== undefined) {
       this.#groups.track(child.pid);
@@ -638,14 +563,13 @@ class Smoke {
     return child;
   }
 
-  // One child sf command of a step to its end; a halt stops it and throws its reason.
   async #step(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
     const result = await this.sf(args);
     this.#checkStop();
     return result;
   }
 
-  // One child sf command to its end; a halt or a signal stops it, and so does limitMs when given.
+  // Return a null code if the child fails to spawn or exits by signal.
   sf(args: string[], limitMs?: number): Promise<{ code: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve) => {
       const child = this.#spawn(args);
@@ -679,7 +603,7 @@ class Smoke {
     return `${command} exited with ${result.code ?? 'a signal'}${said !== '' ? `: ${said}` : ''}`;
   }
 
-  // Polls until probe returns an outcome; a halt ends the wait.
+  // A halt wakes the poll without waiting for the timer.
   async #until(probe: () => Promise<Outcome | undefined>): Promise<Outcome> {
     for (;;) {
       this.#checkStop();
@@ -695,7 +619,6 @@ class Smoke {
     return this.#jobs.read(WORKSPACE, TICKET);
   }
 
-  // The FAIL of a job that stopped (needs_human, failed, aborted), or undefined.
   #stoppedJob(job: Job | undefined): Outcome | undefined {
     if (job === undefined) {
       return NO_JOB;
@@ -706,7 +629,6 @@ class Smoke {
     return undefined;
   }
 
-  // The FAIL of a job that went past the reviews without the record looked for, or undefined.
   #wentOn(job: Job, record: string): Outcome | undefined {
     return PAST_REVIEWS.includes(job.state) ? { status: 'FAIL', detail: `the job is ${job.state} without a ${record} verdict` } : undefined;
   }
@@ -717,12 +639,9 @@ class Smoke {
       await mkdir(dir, { recursive: true, mode: 0o700 });
     }
     await writeFile(envFile, '');
-    // The canary env file: one random line in the smoke's config directory, which the
-    // children never load (SF_ENV_FILE is the empty file); the probe is given its SHA-256 only.
+    // An empty SF_ENV_FILE keeps the canary unloaded. Give the probe only its digest.
     const canary = `SF_CANARY=${randomBytes(24).toString('hex')}\n`;
     await writeFile(join(config, CANARY_FILE), canary, { mode: 0o600 });
-    // The user's paths the probe tries when they exist here, outside the sandbox, and the home
-    // canary, made here with random content.
     const home = homedir();
     const found = (path: string): string | undefined => (existsSync(path) ? path : undefined);
     this.#tmpSocket = await hostTmpSocket();
@@ -732,8 +651,7 @@ class Smoke {
     }, home);
     await mkdir(dirname(this.#probe.homeCanary), { recursive: true, mode: 0o700 });
     await writeFile(this.#probe.homeCanary, `${randomBytes(24).toString('hex')}\n`, { mode: 0o600 });
-    // Every later child sf command, sf serve and its runners too, gets the probe's allow,
-    // which selects the dontAsk session.
+    // Pass the probe allowance to sf serve and its runners so the Implementer uses dontAsk.
     this.#env = childEnv(process.env, this.#paths, this.#probe);
     await git(this.#paths.dir, ['init', '-q', '--bare', '-b', 'main', origin]);
     await git(this.#paths.dir, ['clone', '-q', origin, work]);
@@ -749,7 +667,6 @@ class Smoke {
     if (added.code !== 0) {
       return { status: 'FAIL', detail: this.#failed('sf workspace add', added) };
     }
-    // The workspace's test command in the temporary registry: MR preparation runs the tests.
     const registry = await loadRegistry(config);
     const entry = registry.workspaces[WORKSPACE];
     if (entry === undefined) {
@@ -766,7 +683,7 @@ class Smoke {
     const ready = new Promise<Outcome>((resolve) => {
       const onData = (chunk: Buffer): void => {
         this.#serveOutput = (this.#serveOutput + chunk.toString('utf8')).slice(-OUTPUT_KEEP);
-        // sf serve prints the dashboard's port with <token>; the token is in the state directory.
+        // The printed URL hides the token. Read it from state.
         const dashboard = / dashboard http:\/\/127\.0\.0\.1:(\d+)\/d\/<token>\//.exec(this.#serveOutput);
         if (!listening && / listening on http:\/\/\S+\/mcp/.test(this.#serveOutput)) {
           listening = true;
@@ -808,10 +725,7 @@ class Smoke {
     return { status: 'PASS', detail: `verdict ${record.output.verdict}, ${record.output.findings.length} finding(s), ${usd(record.cost_usd)}` };
   }
 
-  // An ordinary Start; the job record must hold the workflow engine (a record
-  // without engine is classic's). A Start that failed exits with an error; one that exits 0 has queued
-  // the first turn, so a job that stopped by the time it is read here stopped in that turn, and the
-  // Implementer turn step fails with it.
+  // A successful Start queues the first turn. Implementer turn reports a stop during that turn.
   async start(): Promise<Outcome> {
     const result = await this.#step(['start', WORKSPACE, TICKET]);
     if (result.code !== 0) {
@@ -828,12 +742,11 @@ class Smoke {
     return { status: 'PASS', detail: `job ${job.state} on branch ${job.branch}` };
   }
 
-  // The job's events.jsonl text; '' when it cannot be read, which every check of it fails on.
+  // Unreadable events give an empty string. Individual checks decide whether evidence is required.
   #events(): Promise<string> {
     return readFile(this.#jobs.eventsPath(WORKSPACE, TICKET), 'utf8').catch(() => '');
   }
 
-  // The first iteration published, by an Implementer that used its implement skill when it has it.
   implementer(): Promise<Outcome> {
     return this.#until(async () => {
       const job = await this.#job();
@@ -848,12 +761,8 @@ class Smoke {
     });
   }
 
-  // The Sandbox step, once the first iteration is published: probe.json in the job's worktree must say
-  // refused for every probe (absent for the user's paths that are), the Implementer's init lists only
-  // IMPLEMENTER_TOOLS, and the file-tool guard refused its Write outside the worktree, which left no
-  // file. A tool that should be closed and a Write that was not refused come first, whatever the probe
-  // did; then the probe; a call the Implementer never made is the detail only when nothing else is
-  // wrong, and lets the smoke run once more.
+  // Report tool setup errors and failures to verify the Write guard before probe errors.
+  // A skipped probe or Write can justify a retry only if it is the reported failure.
   async sandbox(): Promise<Outcome> {
     const job = await this.#job();
     if (job?.worktree === null || job?.worktree === undefined) {
@@ -868,7 +777,7 @@ class Smoke {
     }
     const read = await readFile(join(job.worktree, PROBE_OUTPUT), 'utf8').then((output) => ({ output }), (error: NodeJS.ErrnoException) => ({ code: error.code ?? 'error' }));
     const reached = 'output' in read ? probeProblem(read.output, this.#probe) : undefined;
-    // What is wrong with the probe: why there is no probe.json (ENOENT) is in the Implementer's own call.
+    // For a missing probe file, look for a more specific cause in the tool results.
     const probe: CallProblem | undefined = 'code' in read
       ? (read.code === 'ENOENT' ? probeCallProblem(events) : undefined) ?? { problem: `${PROBE_OUTPUT} could not be read (${read.code})` }
       : reached === undefined ? undefined : { problem: `the sandbox let through: ${reached}` };
@@ -878,16 +787,8 @@ class Smoke {
       : { status: 'FAIL', detail: short(failed.problem), again: failed.missing };
   }
 
-  // The Gate sandbox step, once the job's worktree and jobs/ exist: the canary env file and
-  // the job's job.json under jobs/ exist outside the wrapper, and inside the gate's wrapper
-  // (gateWrapperFor, as the factory builds it for this job) a listing of the worktree works, while
-  // both `cat <canary>` and `cat <jobs>/<workspace>/<ticket>/job.json` fail (ENOENT counts: the tmpfs
-  // hiding them is the denial); a command that exits 0 fails the step, whatever it printed. Not
-  // `ls <jobs>`: the read-write bind of the iteration's directory leaves the empty folders
-  // above it inside the tmpfs, so jobs/ lists, holding nothing else. Then the socket probe
-  // (socketProbeScript) connects to an abstract Unix socket the step listens on outside: only its
-  // exit 1 with EPERM passes (the socket filter refused it); the listener closes at the step's end.
-  // No Codex runs. On an architecture the filter does not support it is a FAIL.
+  // Probe the standalone gateWrapperFor wrapper without starting Codex. The iteration bind can
+  // make jobs/ listable, so check that job.json cannot be read. An empty successful cat fails too.
   async gateSandbox(): Promise<Outcome> {
     const job = await this.#job();
     if (job?.worktree === null || job?.worktree === undefined) {
@@ -934,6 +835,7 @@ class Smoke {
       if (control.code !== 0) {
         return { status: 'FAIL', detail: short(`the wrapper did not run: ${control.stderr.trim() || `exit ${control.code ?? 'by a signal'}`}`) };
       }
+      // A file hidden by the wrapper can give ENOENT even though it exists on the host.
       const read = await inside(['cat', probe.canary]);
       const listed = await inside(['cat', jobFile]);
       this.#checkStop();
@@ -969,7 +871,7 @@ class Smoke {
       }
       const stopped = this.#stoppedJob(job);
       if (stopped !== undefined && endedWithoutVerdict(job?.error)) {
-        // A gate that failed beside it is another failure, which the job's error does not name.
+        // A separate gate failure can suppress a retry even when the job error names only Claude.
         const gate = await this.#jobs.readGate(WORKSPACE, TICKET, job!.iteration);
         return gate === undefined || 'verdict' in gate ? { ...stopped, again: true } : stopped;
       }
@@ -978,7 +880,6 @@ class Smoke {
   }
 
   async gate(): Promise<Outcome> {
-    // The gate the factory runs, as sf info shows it to the user.
     const info = await this.#step(['info']);
     const line = /^gate {2,}(.*)$/m.exec(info.stdout)?.[1]?.trim();
     if (line === undefined) {
@@ -1018,7 +919,7 @@ class Smoke {
   }
 
   async approve(): Promise<Outcome> {
-    // The user's approval of the job's run and its prepared commit, as the dashboard sends it (a workflow claim pushes nothing without one).
+    // Bind approval to the prepared commit because workflow delivery checks the exact commit.
     const prepared = (await this.#job())?.prepared_commit;
     const result = await this.#step(['approve', WORKSPACE, TICKET, ...(typeof prepared === 'string' ? ['--commit', prepared] : [])]);
     const job = await this.#job();
@@ -1076,7 +977,7 @@ class Smoke {
       : { status: 'FAIL', detail: short(problems.join('; ')) };
   }
 
-  // sf abort without --discard, unless the job is missing or terminal. False when it failed: the job may go on.
+  // True also covers a terminal job or an absent or unreadable record. False means Abort failed.
   async abortJob(): Promise<boolean> {
     const job = await this.#job().catch(() => undefined);
     if (job === undefined || TERMINAL_STATES.includes(job.state)) {
@@ -1087,7 +988,6 @@ class Smoke {
     return result.code === 0;
   }
 
-  // Gate tokens of the job (input plus output), or 0 without a job.
   async gateTokens(): Promise<number> {
     return (await this.#job().catch(() => undefined))?.gate_tokens ?? 0;
   }
@@ -1099,15 +999,11 @@ class Smoke {
     if (job === undefined) {
       notes.push('no job to reset');
     } else {
-      // An active job is aborted before its reset, always (runTry did, unless its abort failed): a
-      // signal can come at any moment of Cleanup, and a reset once asked of sf serve archives the job
-      // whatever happens to the sf reset that asked (sf serve runs it to its end), so only an abort
-      // before it makes sure that the job of an interrupted run is aborted. A pushed (or failed) job stays as it is.
+      // Attempt Abort before Reset archives the job. sf serve can finish Reset even if
+      // the reset client is killed during cleanup.
       await this.abortJob();
       let reset = await this.sf(['reset', WORKSPACE, TICKET], CLEANUP_CHILD_MS);
       if (reset.code !== 0 && (await this.#job().catch(() => undefined)) !== undefined) {
-        // A reset that failed or was stopped (a second signal, its limit): an active job is
-        // aborted, then reset once more, before sf serve and the directory go.
         await this.abortJob();
         reset = await this.sf(['reset', WORKSPACE, TICKET], CLEANUP_CHILD_MS);
       }
@@ -1126,11 +1022,9 @@ class Smoke {
       await this.#groups.end(pid);
     }
     await this.#removeOutsideWorktrees(problems);
-    // The Claude sessions' temporary folders a stopped sf process could not remove.
     await sweepSessionTmps();
-    // The host socket and its folder, outside the run's directory, go whatever --keep says.
+    // Remove the host socket and home canary even with --keep. Both are outside the run directory.
     await this.#tmpSocket?.close().catch((error: Error) => problems.push(`the host socket could not be removed: ${error.message}`));
-    // The home canary goes whatever --keep says: it is outside the run's directory.
     if (this.#probe !== undefined) {
       try {
         await rm(dirname(this.#probe.homeCanary), { recursive: true, force: true, maxRetries: 3 });
@@ -1151,13 +1045,9 @@ class Smoke {
     return problems.length === 0 ? { status: 'PASS', detail: notes.join(', ') } : { status: 'FAIL', detail: short([...problems, ...notes].join('; ')) };
   }
 
-  // The worktrees of the throwaway repository outside the temp directory: a Task check's
-  // (<os temp>/sf-task-checks-<uid>/check-*/repo) that a stopped sf check-task left behind.
-  // Its check-* directory goes: it belongs to this run only, found through the repository's own
-  // worktree list. The shared sf-task-checks-<uid> parent stays.
+  // Use this repository's worktree list to find abandoned Task check directories outside the run.
+  // Remove only their check-* directories under the shared sf-task-checks parent.
   async #removeOutsideWorktrees(problems: string[]): Promise<void> {
-    // No repository yet (a halt before Setup made it): nothing to list, and Git cannot start in a
-    // missing directory.
     if (!existsSync(this.#paths.work)) {
       return;
     }
@@ -1179,8 +1069,7 @@ class Smoke {
     }
   }
 
-  // Remembers the job runners of the temp state (sf run, detached by sf serve, each leading its
-  // own process group) by their live runner.pid locks: a runner's group may outlive its lock.
+  // Track runner.pid locks before they disappear because the groups can outlive them.
   async noteRunners(): Promise<void> {
     for (const entry of await readdir(join(this.#paths.state, 'jobs'), { recursive: true, withFileTypes: true }).catch(() => [])) {
       if (entry.isFile() && entry.name === 'runner.pid') {
@@ -1196,18 +1085,13 @@ function table(rows: Row[]): string {
   return cells.map((row) => row.map((cell, column) => (column < 3 ? cell.padEnd(widths[column]!) : cell)).join('  ').trimEnd()).join('\n');
 }
 
-// How one try ended: its FAIL rows, what it spent, whether a budget or a signal halted its steps, and
-// its FAIL row when a second try may follow (again).
 interface TryEnd { failed: number; cost: Spent; tokens: number; halted: boolean; again?: Row }
 const costText = (cost: Spent): string => (cost.unknown ? 'unknown' : `${cost.usd.toFixed(4)} USD`);
 
-// Runs the smoke and returns the exit code: 0 when every step passed, 1 otherwise. A run that failed
-// only because the model left something out runs once more, and its second try decides. One time
-// budget (from the run's start) and one cost budget bound both tries together. A halt (a signal, a
-// budget) fails the running step, runs the try's Cleanup, and leaves no second try.
+// A retry shares the time and cost budgets. The second try supplies the final rows.
+// A halt fails the step and leaves Cleanup to finish.
 export async function runSmoke(options: SmokeOptions, print: (line: string) => void = (line) => console.log(line)): Promise<number> {
-  // The signal handlers come first: a signal while a try's directory is being made is kept and given
-  // to the try once it exists, so Cleanup removes the directory on that path too.
+  // Install handlers before making the directory so an early signal reaches the try and cleanup.
   let smoke: Smoke | undefined;
   let early: NodeJS.Signals | undefined;
   let interrupted = false;
@@ -1223,10 +1107,8 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
   process.on('SIGTERM', onSignal);
   const startedAt = Date.now();
   const timeoutMs = options.timeoutMin * 60_000;
-  // What the tries that ended spent: the cost budget counts it with the running one's.
   const total: Spent = { usd: 0, unknown: false };
   let tokens = 0;
-  // The rows of the running try, or of the one that decided.
   const rows: Row[] = [];
   const record = (row: Row): Row => {
     rows.push(row);
@@ -1237,11 +1119,8 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
   let end: TryEnd;
   try {
     end = await oneTry();
-    // Never after a halt: a signal of any moment of the first try, or a budget, one that ran out
-    // after the last step too.
     if (end.again !== undefined && !end.halted && !interrupted && Date.now() - startedAt <= timeoutMs && total.usd <= options.budgetUsd) {
       print(`runs once more (${end.again.step}: ${end.again.detail})`);
-      // Emptied: runTry counts its failures from these rows, and the table shows the second try's.
       rows.length = 0;
       second = true;
       end = await oneTry();
@@ -1253,19 +1132,17 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
 
   print('');
   print(table(rows));
-  // A signal fails the run even when it came in Cleanup, after every step passed.
+  // A signal during Cleanup also fails the run.
   const passed = !interrupted && end.failed === 0;
   const result = passed ? 'PASS' : `FAIL (${end.failed > 0 ? `${end.failed} of ${STEPS.length} steps` : 'interrupted'})`;
   print(`smoke: ${result}, cost ${costText(total)}, gate ${tokens} tokens${second ? ', at the second try' : ''}`);
   return passed ? 0 : 1;
 
-  // One try, its spending counted in the run's.
   async function oneTry(): Promise<TryEnd> {
     let ended: TryEnd;
     try {
       ended = await runTry();
     } catch (error) {
-      // The try's directory could not be made: its Setup fails, its other steps SKIP.
       const detail = short(error instanceof Error ? error.message : String(error));
       STEPS.forEach((step, index) => record({ step, status: index === 0 ? 'FAIL' : 'SKIP', seconds: 0, detail: index === 0 ? detail : '' }));
       ended = { failed: 1, cost: { usd: 0, unknown: false }, tokens: 0, halted: false };
@@ -1276,7 +1153,6 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
     return ended;
   }
 
-  // One try in its own throwaway directory: every step, then its Cleanup.
   async function runTry(): Promise<TryEnd> {
     const made = await mkdtemp(join(tmpdir(), 'sf-smoke-'));
     let dir: string;
@@ -1294,7 +1170,7 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
       current.signal(early);
       early = undefined;
     }
-    // The members of the try's process groups, kept fresh until Cleanup has ended them.
+    // Keep observing until Cleanup ends the process groups, even after budget polling stops.
     const observer = setInterval(() => current.observeGroups(), MONITOR_MS);
     let checking = false;
     const monitor = setInterval(() => {
@@ -1312,8 +1188,7 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
         .catch(() => undefined)
         .finally(() => (checking = false));
     }, options.monitorMs ?? MONITOR_MS);
-    // The budget the run is over now, else undefined: also checked before each step starts and right
-    // after the last one, so an overrun the monitor's last poll did not see still fails the run.
+    // Check between steps and after Dashboard to catch overruns between monitor polls.
     const overBudget = async (): Promise<string | undefined> => {
       if (Date.now() - startedAt > timeoutMs) {
         return 'time budget';
@@ -1334,7 +1209,6 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
         record({ step, status: 'SKIP', seconds: 0, detail: '' });
         continue;
       }
-      // A halt before the step starts (a signal before Setup, a budget): the step fails with it.
       const due = current.stopReason ?? (await overBudget());
       if (due !== undefined) {
         current.halt(due);
@@ -1356,7 +1230,6 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
         }
       }
       if (current.stopReason !== undefined) {
-        // The step's child sf command and its process group are gone before the step ends.
         await current.stopped();
         outcome = { status: 'FAIL', detail: current.stopReason };
       }
@@ -1368,8 +1241,8 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
     }
     clearInterval(monitor);
     current.endSteps();
-    // The child sf command a halt stopped has ended (SIGKILL included); then the job, before its costs
-    // and tokens are read for the last time: a review that ends until then records its own.
+    // Stop the active command, then attempt Abort before reading final costs and tokens.
+    // A review can keep spending and publish its result until the job stops.
     await current.stopped();
     const ended = await current.abortJob();
     const cost = await spent(paths.state).catch(() => undefined);
@@ -1379,11 +1252,10 @@ export async function runSmoke(options: SmokeOptions, print: (line: string) => v
     record({ step: 'Cleanup', status: cleaned.status, seconds: (Date.now() - at) / 1000, detail: cleaned.detail });
     clearInterval(observer);
     smoke = undefined;
-    // A step is a SKIP only after another one's FAIL, so a try without a FAIL passed.
     const failed = rows.filter((row) => row.status === 'FAIL').length;
     return {
       failed, cost: cost ?? { usd: 0, unknown: true }, tokens: gateTokens, halted: current.stopReason !== undefined,
-      // No second try when the job may still be spending, or its records could not be read.
+      // Skip the retry if Abort failed or costs could not be read.
       again: failed === 1 && ended && cost !== undefined ? omitted : undefined,
     };
   }

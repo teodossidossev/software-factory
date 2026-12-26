@@ -31,7 +31,7 @@
 // keeps it as a candidate and publishes it: resolveDecision with the arbiter's grant (its facts,
 // payload, authority and head checked again under the lock; the resolution, the attempt resolved and
 // its WorkflowArbitrationNoticeV1 in one write), carried out by the dispatch, an Accept, Skip or
-// Retry through the workflow's own command edge, never pinned to classic (its gates and quality floor
+// Retry through the workflow's own command edge (its gates and quality floor
 // hold delivery): one it routes by no edge is held at the save, unconsumed. The user's answer always wins.
 //
 // The notice is finished (finishNotice): once the resolution is consumed, the risks an Accept's
@@ -365,7 +365,7 @@ export class WorkflowArbiter {
       return 'none';
     }
     const { snapshot, store, checkpoint: found } = await validateRecovery(ports, job);
-    if (found === undefined || found.superseded !== undefined) {
+    if (found === undefined) {
       return 'none';
     }
     // Attempts a runner that ended left running (abandonedAttempts, a held head's too), interrupted in one write before any replay or admission, their usage unknown.
@@ -698,7 +698,7 @@ export async function recoverArbitrationNotices(ports: WorkflowPorts, job: Job, 
 // none. Only for a job no runner owns (its callers in src/execution/start.ts check that).
 export async function arbitrationOutstanding(ports: WorkflowPorts, job: Job): Promise<boolean> {
   const recovery = job.state !== 'needs_human' || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' ? undefined : await validateRecovery(ports, job).catch(() => undefined);
-  if (recovery?.checkpoint === undefined || recovery.checkpoint.superseded !== undefined) {
+  if (recovery?.checkpoint === undefined) {
     return false;
   }
   if (job.error?.code === DECISION_REQUESTED && abandonedAttempts(recovery.checkpoint).length > 0) {

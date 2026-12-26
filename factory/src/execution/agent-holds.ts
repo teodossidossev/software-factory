@@ -15,7 +15,7 @@
 //   no path and no diagnostic) and its SHA-256 is the evidence of the infrastructure_error request
 //   decisionRequestFor stages (Retry and Stop, as the binding offers them; stop_message
 //   WORKFLOW_SANDBOX_STOP and the reason's words). Without a binding, or on a run whose recovery data
-//   proves nothing (a classic or pinned run, a checkpoint that fails its checks), the native
+//   proves nothing (no checkpoint, or one that fails its checks), the native
 //   sandbox_unavailable stop with the same message. A current mount_unsafe or startup_failed refusal of
 //   an Implement or Fix launch that mounts a design claim's prototype (its hold's prototype) is the native
 //   stop with the hold's own message ("The workflow agent sandbox could not start (<reason>)."): Go on and
@@ -33,7 +33,7 @@
 // the held step again: the phase the stop was published from (the state change's from in events.jsonl,
 // heldFrom) tells which. On a run of the workflow engine the job goes back to that phase (heldPhase) and
 // the runner's own pickup goes on with the step, the run on its frozen workflow
-// (src/execution/workflow-dispatch-recovery.ts's heldStep): no command edge, no continuation, no pin. A
+// (src/execution/workflow-dispatch-recovery.ts's heldStep): no command edge and no continuation. A
 // turn its sandbox refused never reached the agent: the same prompt goes again (refusedPrompt). A user's
 // message whose turn a hold ended waits there for one of these commands (awaitsHeldStep). A held Design
 // review keeps its own route (src/execution/workflow-design-proof.ts). On the classic engine a review
@@ -180,7 +180,7 @@ export async function sandboxHold(ports: WorkflowPorts, job: Job, hold: Extract<
     throw error;
   }
   const { snapshot, checkpoint } = recovery;
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || job.workflow_superseded !== undefined) {
+  if (checkpoint === undefined) {
     return native;
   }
   // The cursor's own attempt, or an active child of its join (a parallel round's refusing reviewer: launchPosition).
@@ -326,11 +326,10 @@ export function awaitsHeldStep(job: Job, checkpoint: WorkflowCheckpointV1, key: 
 // Whether the message of an open continuation is kept held (owed) in a reconcile, since its turn ended at the agent's hold the job
 // stands at (awaitsHeldStep): in the runner's pickup (recovering), because a turn that starts there loses its result, and before Go
 // on or a Retry (request), whose own pickup (WorkflowRecovery.heldStep) sends the message once. False, nothing kept, before any
-// other command and on a pinned run.
+// other command.
 export function keptAtHold(job: Job, checkpoint: WorkflowCheckpointV1, key: string, recovering: boolean, request: RunnerRequest | undefined): boolean {
   const message = checkpoint.continuations?.[key]?.input?.request_id;
-  const pinned = job.workflow_superseded !== undefined || checkpoint.superseded !== undefined;
-  if (pinned || message === undefined || !awaitsHeldStep(job, checkpoint, key) || !(recovering || (request !== undefined && runsHeldStep(request, checkpoint)))) {
+  if (message === undefined || !awaitsHeldStep(job, checkpoint, key) || !(recovering || (request !== undefined && runsHeldStep(request, checkpoint)))) {
     return false;
   }
   owedSays.add(message);
@@ -349,7 +348,7 @@ export async function leaveHold(ports: WorkflowPorts, job: Job | undefined, give
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
-  if (recovery?.checkpoint === undefined || recovery.checkpoint.superseded !== undefined) {
+  if (recovery?.checkpoint === undefined) {
     return undefined;
   }
   if (!held) {

@@ -104,7 +104,7 @@ export async function carrySettlement(ports: WorkflowPorts, handlers: Settlement
   }
   const first = !judged.has(judgedKey(job, key));
   judged.add(judgedKey(job, key));
-  if (checkpoint.superseded !== undefined || TERMINAL_STATES.includes(job.state) || (job.state === 'needs_human' && job.error?.code === RECOVERY_INVALID)) {
+  if (TERMINAL_STATES.includes(job.state) || (job.state === 'needs_human' && job.error?.code === RECOVERY_INVALID)) {
     await release(store, key);
     return job;
   }
@@ -333,7 +333,7 @@ export async function resumeSettledRound(ports: WorkflowPorts, handlers: Settlem
   judged.add(roundKey(job, key));
   const { snapshot, checkpoint, store } = await validateRecovery(ports, job);
   const record = checkpoint?.continuations?.[key];
-  const waiting = isSettlement(record, snapshot.payload) && record.intent!.iteration === job.iteration && !usersFix(record) && checkpoint!.superseded === undefined && record.destination_attempt !== null && record.destination_attempt === checkpoint!.position.attempt && checkpoint!.attempts[record.destination_attempt]?.disposition === 'active';
+  const waiting = isSettlement(record, snapshot.payload) && record.intent!.iteration === job.iteration && !usersFix(record) && record.destination_attempt !== null && record.destination_attempt === checkpoint!.position.attempt && checkpoint!.attempts[record.destination_attempt]?.disposition === 'active';
   const starts = waiting && startsRound(record.decision);
   // A round that cannot be checked is neither applied nor started: it stops as a changed one.
   const stands = waiting ? await (starts ? roundUnsettled(ports.store.jobs, job, checkpoint!, record) : standsOn(ports, handlers, job, checkpoint!, record, store.scrub)).catch((error: unknown) => (console.error(error), { reason: `its records cannot be read (${(error as Error).message})` })) : undefined;
@@ -356,7 +356,7 @@ const roundKey = (job: Job, key: string): string => `${judgedKey(job, key)}/roun
 export async function resumeSettlements(ports: WorkflowPorts, handlers: SettlementHandlers, given: Job, checkpoint: WorkflowCheckpointV1): Promise<WorkflowCheckpointV1> {
   const open = Object.entries(checkpoint.continuations ?? {}).filter(([key, record]) => key.startsWith(SETTLE_KEY) && record.action === 'settle_findings' && record.continued_at === null).map(([key]) => key);
   const back = given.state === 'awaiting_review' && checkpoint.continuations?.[given.workflow_decision ?? '']?.action === 'settle_findings' && !judged.has(roundKey(given, given.workflow_decision!)) ? given.workflow_decision : undefined;
-  if (open.length === 0 && back === undefined && (given.state !== 'needs_human' || given.workflow_superseded !== undefined || checkpoint.superseded !== undefined)) {
+  if (open.length === 0 && back === undefined && given.state !== 'needs_human') {
     return checkpoint;
   }
   return ports.locks.locked(async () => {

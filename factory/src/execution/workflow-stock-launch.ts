@@ -20,7 +20,7 @@
 // (src/execution/workflow-budget.ts's publishBudgetStop): the budget stop applied under
 // budget:<attempt> and published as the Stop-only cap_reached request.
 //
-// A classic run (a classic claim, or one pinned to classic) launches as it always did. A job without
+// A launch of a run that is not on the workflow engine (runEngine) is not refused here. A job without
 // a snapshot or a checkpoint, or whose data cannot be read, is left to the recovery's validation,
 // which stops it (workflow_recovery_invalid): the launch is not refused here for it.
 import { FactoryError } from '../errors.js';

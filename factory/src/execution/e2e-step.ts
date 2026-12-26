@@ -62,7 +62,7 @@ function commandInMessage(command: string): string {
 // The stop of an e2e run that could not happen (e2e_unavailable, or a guarded run's
 // command_unavailable): its reason first, on a line of its own (the dashboard's sentence quotes the
 // first line). engine: the job's run's; only a classic run offers the Accept, and never at a typed
-// stop (record.stop_code), which a run pinned to classic reaches too.
+// stop (record.stop_code).
 export function unavailableMessage(record: E2eRecord, iteration: number, engine: Engine): string {
   const accept = engine === 'classic' && record.stop_code === undefined ? ', or accept the iteration without e2e specs (sf accept)' : '';
   return `${record.reason ?? 'the command could not run'}.\nThe workspace's e2e command ${commandInMessage(record.command)} could not run on iteration ${iteration}. Fix it on this machine (for example start the backend), then run sf retry${accept}.`;

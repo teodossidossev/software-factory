@@ -21,7 +21,6 @@ import { entryStep } from '../src/execution/workflow-command.js';
 import { applyContinuation } from '../src/execution/workflow-continuations.js';
 import { classicRunGone } from '../src/execution/workflow-dispatch.js';
 import { WorkflowRecovery } from '../src/execution/workflow-dispatch-recovery.js';
-import { pinClassic } from '../src/execution/workflow-pin.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
@@ -1247,13 +1246,12 @@ describe('a message that reopens a risk the arbiter accepted', PARALLEL, () => {
     try {
       await w.jobs.writeLedger('app', T, [RISK]);
       const lock = await runnerLock(w);
-      const { core } = side(w);
-      const pinned = await core.locked(async () => pinClassic({ store: core, locks: core, settings: core }, await jobOf(w), 'command'));
+      await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: 'command' });
       await lock.release();
-      assert.equal(pinned.workflow_superseded, 'command');
+      assert.equal((await jobOf(w)).workflow_superseded, 'command');
       const now = async (): Promise<unknown[]> => [await w.jobs.readLedger('app', T), await readFile(join(w.dir, 'events.jsonl'), 'utf8'), await jobOf(w)];
       const before = await now();
-      // As the command queues it when the run was pinned after the command checked it.
+      // Queued as the command queues it, past the command's own check, which refuses an old run.
       const id = await enqueue(w.dir, { kind: 'say', message: 'The user reopened R1, a risk the arbiter accepted, to fix.', reopens: { id: 'R1', note: 'Name them.' } });
       const ran = await runCli(w.env, ['run', 'app', T]);
       assert.equal(ran.code, 0, ran.stdout + ran.stderr);

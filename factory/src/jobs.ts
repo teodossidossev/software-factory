@@ -326,8 +326,8 @@ export const jobSchema = z.strictObject({
   handover: handoverSchema.optional(),
   // Why the automatic hand-over did not happen; absent once the job leaves ready_for_human_review.
   handoff_skipped: z.strictObject({ code: z.string(), message: z.string() }).optional(),
-  // A workflow job's run left the workflow for the classic engine, for good: the checkpoint's superseded, mirrored (a quick
-  // fix, a move, the classic recovery of an interrupted delivery step, an undeclared command's classic handler).
+  // The pin of a saved run that left the workflow for the classic engine, for good, by what it left with (a quick fix, a
+  // move, the classic recovery of an interrupted delivery step, an undeclared command's classic handler). Nothing sets it.
   workflow_superseded: z.enum(['quick_fix', 'move', 'delivery', 'command']).optional(),
   // New claims record the workflow engine for the run. jobEngine reads the recorded engine, and an absent one means classic.
   engine: z.enum(['classic', 'workflow']).optional(),
@@ -359,6 +359,11 @@ export const jobSchema = z.strictObject({
   }).nullable().default(null),
 });
 export type Job = z.output<typeof jobSchema>;
+
+// Whether the job's run is an old one: made on the classic engine, or pinned to it in job.json. A pin that stands
+// only in the checkpoint does not count (ADR 0006, "Pins").
+export const oldRun = (job: Pick<Job, 'engine' | 'workflow_superseded'>): boolean => job.engine !== 'workflow' || job.workflow_superseded !== undefined;
+
 export type JobMr = NonNullable<Job['mr']>;
 
 // Whether two merge requests are the same one: the same host, number and URL.

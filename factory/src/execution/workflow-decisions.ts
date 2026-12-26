@@ -6,7 +6,7 @@
 // could not run, the Implementer's execution_error), each bound to its own proof; and the caps the evaluator counted (edge_cap, iteration_cap,
 // cost_cap: the frozen limit with the counter or the usage that reached it), offering Stop alone. The cap of the review's edge is the review cap
 // iteration_limit where that is proved, and a counted one otherwise. The prelaunch gate_budget hold, a review cap that stopped at the setting's
-// limit (not frozen, or the run unreadable then), a classic run (a rollback, a pin), an unbound category and an unproved stop (a bound result of the
+// limit (not frozen, or the run unreadable then), an old run, an unbound category and an unproved stop (a bound result of the
 // cursor's attempt that does not read back, or none that is the cause's own) keep their native stop. A staged request is in the checkpoint and its
 // decision_requested event appended, both before the job's state changes (a cut in between
 // leaves the request, which the pickup publishes: restoreDecisionHold), and the stop published as
@@ -37,7 +37,7 @@
 // decision is staged with the consumption as decision:<resolution ID>, applied and published once.
 // Until its continuation ran the request stays listed and only the consumed action with its payload
 // carries it out; any other answer after the consumption is history only, its own ID returned.
-// Records of an archived (pinned) run are not listed, answered nor replayed. The last review's
+// Records of an old run are not listed, answered nor replayed. The last review's
 // triage (select_comments, dismiss_comments) is staged with its proved cause by its step, settled with
 // its consumption and carried out in src/execution/workflow-last-review-triage.ts; sf decision list
 // shows its verified comments.
@@ -334,7 +334,7 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
     return undefined;
   }
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
-  if (checkpoint === undefined || checkpoint.superseded !== undefined) {
+  if (checkpoint === undefined) {
     return undefined;
   }
   const workflow = snapshot.payload.workflow;
@@ -428,17 +428,14 @@ export async function requestHold(ports: WorkflowPorts, job: Job, error: Classic
 }
 
 // The current run's unfinished requests (not yet continued: staged holds among them), in the order
-// they were staged; none on a classic run, a finished job (its run ended: nothing is resolved there but
+// they were staged; none on an old run, a finished job (its run ended: nothing is resolved there but
 // receipts and history) or a job without a checkpoint; never a follow-up a later correction retired
-// (unanswerable: offerFollowUp offers its successor). A run claimed on the workflow engine and pinned
-// since keeps only its consumed answers whose journaled continuation is not finalized (nothing carries
-// them out there): their records are archival otherwise. A checkpoint that fails its checks is the error it fails with.
+// (unanswerable: offerFollowUp offers its successor). A checkpoint that fails its checks is the error it fails with.
 export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promise<DecisionRequestEntry[]> {
-  if ((ports.settings.engine ?? jobEngine)(job) !== 'workflow' || TERMINAL_STATES.includes(job.state) || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
+  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' || TERMINAL_STATES.includes(job.state) || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
   }
   const { checkpoint } = await validateRecovery(ports, job);
-  const pinned = job.workflow_superseded !== undefined || checkpoint?.superseded !== undefined;
   const record = (entry: DecisionRequestEntry): ContinuationRecord | undefined => (entry.consumed === null ? undefined : checkpoint?.continuations?.[`decision:${entry.consumed}`]);
   // A consumed answer whose classic-route continuation is staged is being carried out by its native
   // handler: a journaled one's in its journal here (journalOf) or by this process (carryingDecisions),
@@ -447,7 +444,7 @@ export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promi
     ? journalOf(job)?.key === `decision:${entry.consumed}` || carryingDecisions.has(`decision:${entry.consumed}`) : job.error?.code !== DECISION_REQUESTED);
   // A follow-up a later correction of its dispute retired (isPending), and a triage the budget's stop took over (budgetTookOver), are answered by nobody: not unfinished.
   const retired = (entry: DecisionRequestEntry): boolean => entry.consumed === null && (!isPending(entry, checkpoint?.decision_requests) || budgetTookOver(checkpoint!, entry));
-  return checkpoint === undefined ? [] : Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && !carried(entry) && !retired(entry) && (!pinned || record(entry)?.intent !== undefined));
+  return checkpoint === undefined ? [] : Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && !carried(entry) && !retired(entry));
 }
 
 // A job stopped on its recovery data (workflow_recovery_invalid, stopRecovery's; a decision's hold it
@@ -717,11 +714,8 @@ export async function refuseStagedMeanwhile(ports: WorkflowPorts, job: Job): Pro
 // request and the stop), and an unfinished record of a classic-route action, are published now: the
 // event appended when missing (exactly one), the job at decision_requested (from a running state by
 // the stop's transition; at needs_human under another code, by the code alone). True when the job is
-// held. A pinned run's records are archival: never replayed. Only under the operation lock.
+// held. Only under the operation lock.
 export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, owner = true): Promise<boolean> {
-  if (checkpoint.superseded !== undefined) {
-    return false;
-  }
   // A failed hook's Stop the Abort consumed and a cut left undone: carried out from its journal first.
   if (await replayHookAbort(ports, job, checkpoint, owner)) {
     return true;

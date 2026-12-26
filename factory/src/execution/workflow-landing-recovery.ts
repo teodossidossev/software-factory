@@ -2,8 +2,8 @@
 // a pushed job whose merge check conflicted, or failed or timed out on its retry, goes on under its
 // frozen workflow, from the end of the flow back to its Implementer step.
 //
-// The route is chosen before anything changes in Git (landingRoute). A run on the classic engine, or
-// pinned to it earlier, has none and recovers the classic way. A run on the workflow engine never leaves
+// The route is chosen before anything changes in Git (landingRoute). An old run (runEngine) has none
+// and recovers the classic way. A run on the workflow engine never leaves
 // it: its recovery data verifies, nothing is outstanding at its cursor (nothingOutstanding), and its
 // frozen workflow has the Implementer step a message at a stop would enter, with fix_due (guardFixStep);
 // otherwise the recovery is refused (workflow_recovery_invalid) with nothing changed. The budget's final
@@ -35,7 +35,7 @@
 // job was saved as pushed is found by origin's branch, which is the commit already (checkRecoveryPush).
 import { FactoryError } from '../errors.js';
 import type { Forge } from '../forge.js';
-import { type Job, type JobAction, type JobMr, type JobState, now, sameMr } from '../jobs.js';
+import { type Job, type JobAction, type JobMr, type JobState, now, oldRun, sameMr } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import { admitBudget } from '../workflow-checkpoint-budget.js';
 import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
@@ -63,7 +63,7 @@ export const RECOVERED_REVISION = 'recovered_revision';
 // The route as admitted: what the re-entry needs, and the Implementer step it goes back to.
 export interface LandingRoute { store: WorkflowCheckpointStore; workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1; to: string }
 
-// Whether the job's run is on the workflow engine and not pinned to classic.
+// Whether the job's run is on the workflow engine (runEngine: an old run is not).
 export const onWorkflow = (ports: Pick<WorkflowPorts, 'settings'>, job: Job): boolean => runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow';
 
 // Whether the job is a recovered branch whose run is still on the workflow engine: its unsettled
@@ -71,7 +71,7 @@ export const onWorkflow = (ports: Pick<WorkflowPorts, 'settings'>, job: Job): bo
 export const recoversOnWorkflow = (ports: Pick<WorkflowPorts, 'settings'>, job: Job): boolean => job.landing_recovery !== undefined && onWorkflow(ports, job);
 
 // The steps and the merge request a landing is claimed with: RECOVERED_REVISION and the recovery's own
-// request for a revision recovered on the workflow engine, its run not pinned; else the job's request.
+// request for a revision recovered on the workflow engine; else the job's request.
 // Once pushed (by hand too) the job has no landing_recovery; the record of the landing it recovered from,
 // the latest of an earlier iteration of the run, still names both, whatever request the job has by then.
 export function claimFields(job: Job, records: ReadonlyArray<{ record: Pick<LandingRecord, 'key' | 'steps' | 'mr'> }>): Pick<LandingRecord, 'steps' | 'mr'> {
@@ -126,30 +126,30 @@ export async function confirmedMerge(job: Job, sha: string, host: JobMr | undefi
 }
 
 // Whether a workflow run's state change to pushed keeps its agents' scratch (Core.transition), for a
-// recovery to resume its Implementer session: the factory's push of a run not pinned, that the automatic
+// recovery to resume its Implementer session: the factory's push of a run that is not an old one, that the automatic
 // landing may take (its request open, or none yet: the landing opens it) in a workspace that lands by
 // itself now. A push from the IDE checkout and a job that continues another's request never land by
 // themselves (auto-land-eligibility.ts). Every other push releases it; so does a workspace that cannot be
 // read, or that turns auto_land on later: a recovery then starts a new session.
 export async function keepsSession(resolve: (name: string) => Promise<Pick<Workspace, 'autoLand'>>, job: Job, from: JobState, action: JobAction): Promise<boolean> {
-  return job.state === 'pushed' && action === 'push' && from !== 'handed_over' && job.workflow_superseded === undefined && job.continues === null
+  return job.state === 'pushed' && action === 'push' && from !== 'handed_over' && !oldRun(job) && job.continues === null
     && (job.mr === null || job.mr.state === 'open') && (await resolve(job.workspace).catch(() => undefined))?.autoLand === true;
 }
 
 // Refuses (workflow_recovery_invalid) a landing whose take-back began on the workflow route while its job,
-// not pinned, is still pushed (the file's header).
+// on the workflow engine, is still pushed (the file's header).
 export function checkNotStarted(ports: Pick<WorkflowPorts, 'settings'>, job: Job, record: Pick<LandingRecord, 'steps'>): void {
   if (record.steps[RECOVER_STARTED] === 1 && onWorkflow(ports, job)) {
     throw new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
   }
 }
 
-// Whether the run, not pinned, has nothing outstanding: the cursor's attempt has ended (completed, or
+// Whether the run has nothing outstanding: the cursor's attempt has ended (completed, or
 // interrupted: a hand-over that was cut off and undone), no attempt is active, no decision is staged, no
 // request waits or has its answer not carried out, no continuation is open, and no hook failed.
 export function nothingOutstanding(checkpoint: WorkflowCheckpointV1): boolean {
   const { decisions, position, attempts, decision_requests: requests, continuations } = checkpoint;
-  return checkpoint.superseded === undefined && decisions.pending === null
+  return decisions.pending === null
     && position.attempt !== null && attempts[position.attempt] !== undefined
     && !Object.values(attempts).some((attempt) => attempt.disposition === 'active')
     && !Object.values(requests ?? {}).some((entry) => isPending(entry, requests) || (entry.consumed !== null && !entry.continued))

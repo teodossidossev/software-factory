@@ -8,8 +8,8 @@
 // derived here, when a member's request is gone, consumed or answered meanwhile, the arbiter's
 // proposal for it is no longer the frozen one, its evidence no longer reads back with its recorded
 // bytes, a settlement's entries no longer pass the arbiter's settlement rule in the ledger as it is now
-// (settlementVerified: settled since, or no longer a blocker or major finding), the run went to the
-// classic engine, or the job finished (an Abort among them: nothing answers
+// (settlementVerified: settled since, or no longer a blocker or major finding), the run is an old one
+// (oldRun), or the job finished (an Abort among them: nothing answers
 // it any more); else pending. While an urgent request of the run is
 // unresolved (declined or stale included), no ordinary batch is shown, whatever its disposition, and
 // an urgent batch waiting for its answer is shown only for the lowest unresolved urgent request
@@ -23,7 +23,7 @@
 // it was recorded: the job not at a stop, another request pending): its correction ID.
 import { lstat } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
-import { type Job, type JobStore, TERMINAL_STATES } from './jobs.js';
+import { type Job, type JobStore, oldRun, TERMINAL_STATES } from './jobs.js';
 import { type Scrub, safeReason } from './review-results.js';
 import { currentProposal, settlementVerified } from './workflow-arbiter.js';
 import { checkpointRedactor, WorkflowCheckpointStore } from './workflow-checkpoint.js';
@@ -117,7 +117,7 @@ async function dispositionOf(jobs: Pick<JobStore, 'dir' | 'readLedger'>, job: Jo
   }
   const ledger = batch.members.some((member) => handlerOf(member, checkpoint) === 'settle_findings') ? await jobs.readLedger(job.workspace, job.ticket).catch(() => []) : [];
   for (const member of batch.members) {
-    if (checkpoint.superseded !== undefined || TERMINAL_STATES.includes(job.state) || !memberCurrent(member, checkpoint) || !(await evidenceIntact(jobs.dir(job.workspace, job.ticket), member.evidence))
+    if (oldRun(job) || TERMINAL_STATES.includes(job.state) || !memberCurrent(member, checkpoint) || !(await evidenceIntact(jobs.dir(job.workspace, job.ticket), member.evidence))
       || (handlerOf(member, checkpoint) === 'settle_findings' && !settlementVerified(member.payload, ledger))) {
       return 'stale';
     }

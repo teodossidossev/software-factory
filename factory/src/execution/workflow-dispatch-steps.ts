@@ -45,8 +45,8 @@
 //   hand-over effect records, or the end of the flow; handover: its outcome.
 // A change that no reviewer saw, published at Commit, goes back to the review round outside the gate (backToReview).
 // A commit or a hand-over that did not succeed ends its attempt, and nothing is decided on it (ADR 0006's delivery
-// exception): its classic outcome stands, and the run goes on from there (gate). A job not on the workflow engine and
-// a pinned run let the classic continuation run unchanged. A boundary whose decision was applied but whose
+// exception): its classic outcome stands, and the run goes on from there (gate). A job not on the
+// workflow engine (runEngine) lets the classic continuation run unchanged. A boundary whose decision was applied but whose
 // continuation was cut off follows that decision again (never deciding twice), and a step the boundary passes
 // through (Clean, the simplification pass, the last review, the evidence check) left active by a
 // cut-off gate is completed where it stands. Any other cursor that is not at the step that ended
@@ -165,8 +165,7 @@ export class WorkflowSteps {
   // the job as the classic step left it.
   async gate(job: Job, boundary: Boundary, outcome: StepOutcome, stop: ClassicStop = {}): Promise<GateAnswer> {
     const go: GateAnswer = { go: true, job };
-    // A pinned run is the classic engine's: the classic continuation runs.
-    if (job.workflow_superseded !== undefined || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+    if (runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
       return go;
     }
     // A stock command's handler at its first gate with no change made yet (a Retry's preparation): its
@@ -186,7 +185,7 @@ export class WorkflowSteps {
     let checkpoint = recovery.checkpoint;
     const workflow = snapshot.payload.workflow;
     const attempt = checkpoint?.position.attempt ?? null;
-    if (checkpoint === undefined || checkpoint.superseded !== undefined) {
+    if (checkpoint === undefined) {
       return go;
     }
     if (hookStopOf(checkpoint) !== undefined) {
@@ -434,15 +433,15 @@ export class WorkflowSteps {
   }
 
   // The run an agent launch's override reads: its frozen workflow, its checkpoint and the Implementer
-  // session its scratch owns (null: none); undefined for a job not on the workflow engine, a pinned run
-  // or no current checkpoint (the launch uses its own settings).
+  // session its scratch owns (null: none); undefined for a job not on the workflow engine
+  // or without a current checkpoint (the launch uses its own settings).
   async #agentRun(job: Job): Promise<{ workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1; owned: string | null } | undefined> {
-    if (job.workflow_superseded !== undefined || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+    if (runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
       return undefined;
     }
     const recovery = await validateRecovery(this.#ports, job).catch(() => undefined);
     const checkpoint = recovery?.checkpoint;
-    if (recovery === undefined || checkpoint === undefined || checkpoint.superseded !== undefined) {
+    if (recovery === undefined || checkpoint === undefined) {
       return undefined;
     }
     const owned = (await ownedImplementerSession(this.#ports.store.jobs.dir(job.workspace, job.ticket), job).catch(() => undefined)) ?? null;
@@ -451,8 +450,8 @@ export class WorkflowSteps {
 
   // The per-attempt override of an agent step's launch: the one step of this handler whose attempt runs (the cursor's, or a child of its join) as
   // launch (the trusted destination a guarded launch takes its pinned skills and identity from), with its session and effort as the workflow resolves
-  // them (src/execution/workflow-agent-session.ts; none where its launch cannot take them); undefined for a job not on the workflow engine, a pinned
-  // run, no such attempt or two of them (the launch uses its own settings).
+  // them (src/execution/workflow-agent-session.ts; none where its launch cannot take them); undefined for a job not on the workflow engine,
+  // no such attempt or two of them (the launch uses its own settings).
   async override<H extends string>(job: Job, handler: H): Promise<{ effort?: H extends 'codex_gate' ? CodexEffort : ReviewEffort; fresh?: boolean; launch: { stepId: string; attempt: string } } | undefined> {
     const run = await this.#agentRun(job);
     if (run === undefined) {

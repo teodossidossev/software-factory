@@ -25,7 +25,7 @@ import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 import { GIT_KILL_AFTER_MS, type GitResult, runGit } from './git.js';
 import type { IpcResponse } from './ipc.js';
-import { type Job, type JobState, JobStore, now, PAUSABLE_STATES, statesWith, TERMINAL_STATES } from './jobs.js';
+import { type Job, type JobState, JobStore, now, oldRun, PAUSABLE_STATES, statesWith, TERMINAL_STATES } from './jobs.js';
 import { liveOwner, ownerAlive, startTime, tryLock } from './pid-lock.js';
 import { AUTO_LAND_WORKSPACE, loadRegistry } from './registry.js';
 import { descendants } from './run-tests.js';
@@ -201,7 +201,7 @@ export function updateOwner(stateDir: string): Promise<number | undefined> {
 // of the factory's own workspace with a test_command, on the workflow engine, whose test record of the current iteration
 // is neither passed nor accepted_failing. A registry or a record that cannot be read, or does not say its outcome: false.
 export async function testAhead(jobs: Pick<JobStore, 'readTests'>, job: Job): Promise<boolean> {
-  if (job.workspace !== AUTO_LAND_WORKSPACE || job.engine !== 'workflow' || job.workflow_superseded !== undefined) {
+  if (job.workspace !== AUTO_LAND_WORKSPACE || oldRun(job)) {
     return false;
   }
   try {

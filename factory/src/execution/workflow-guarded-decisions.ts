@@ -203,7 +203,7 @@ export async function guardedHold(ports: WorkflowPorts, job: Job, stop: GuardedS
     throw error;
   }
   const { snapshot, checkpoint } = recovery;
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || job.workflow_superseded !== undefined) {
+  if (checkpoint === undefined) {
     return native;
   }
   const current = run.snapshot_digest === snapshot.digest && launchCurrent(checkpoint, run) && (run.attempt !== null || run.iterations === checkpoint.counters.iterations)
@@ -285,8 +285,7 @@ export async function latestBuiltinRefusal(jobDir: string, job: Pick<Job, 'works
 
 // Whether a job waits at a guarded stop whose Retry is the guarded one (workflow-guarded-retry.ts): a
 // workflow claim at a typed stop (a command's sandbox refusal by its message), or at its request's
-// saved stop. A run pinned to classic since counts too: its commands still run guarded (the frozen
-// claim selects the guard), so its guarded stops take the guarded Retry.
+// saved stop. The claim alone is asked: a command of an old run is refused before (refuseOldRun).
 export function atGuardedStop(job: Pick<Job, 'state' | 'error' | 'engine'>): boolean {
   if (job.state !== 'needs_human' || job.engine !== 'workflow') {
     return false;

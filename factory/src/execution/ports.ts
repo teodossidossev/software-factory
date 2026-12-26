@@ -110,8 +110,8 @@ export interface SettingsPort {
   // port made by hand: every classic continuation runs. override: the effort and session a workflow
   // step resolved for the launch the handler names (undefined: the classic settings); freshAt: the
   // session a step not begun yet (none named: a Guard Fix's) resolves for its launch; takesGuardFix: whether a
-  // Guard Fix goes on the run's frozen workflow, asked before it is written (else its run is pinned to
-  // classic); enterGuardFix: the saved one's entry into its step (each of the three absent in a port made by hand).
+  // Guard Fix goes on the run's frozen workflow, asked before it is written (not true: none is); enterGuardFix:
+  // the saved one's entry into its step (each of the three absent in a port made by hand).
   readonly steps?: Pick<WorkflowSteps, 'gate' | 'override'> & Partial<Pick<WorkflowSteps, 'freshAt' | 'takesGuardFix' | 'enterGuardFix'>>;
 }
 

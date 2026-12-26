@@ -38,7 +38,6 @@ import { createImplementerSession, LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE
 import { changeNote, type FixPack, fixSectionBlock, freshFixPrompt, implementCommand, readJobFindings, resumedFixPrompt } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { sessionReleased } from './workflow-pin.js';
 import { requestHold } from './workflow-decisions.js';
 import { reviewLimits, reviewRules } from './workflow-step-model.js';
 import { appendKeyedFix } from './continuation-effects.js';
@@ -569,9 +568,9 @@ export class TurnsPart {
     // No turn while the user's checkout holds the branch; nothing is written before.
     const free = job;
     await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
-    // Fresh: the workflow Fix step's session setting (freshAt before the entry of a Guard's or a Conflict's Fix), else fix_session or a released scratch; its images are checked before any write.
+    // Fresh: the workflow Fix step's session setting (freshAt before the entry of a Guard's or a Conflict's Fix), else fix_session; its images are checked before any write.
     const enters = entersFixStep(staged === undefined ? title : headingTitle(((await this.#store.jobs.readFix(workspaceName, ticket, { kind: 'iteration', n: job.iteration })) ?? '').split('\n')[0]!));
-    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (enters ? await this.#settings.steps?.freshAt?.(job) : undefined) ?? (job.fix_session === 'fresh' || (await sessionReleased(this.#store.jobs, job)));
+    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (enters ? await this.#settings.steps?.freshAt?.(job) : undefined) ?? (job.fix_session === 'fresh');
     const images = fresh ? await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket)) : undefined;
     if (job.state === 'ready_for_human_review') {
       job = await this.#reopen(job, workspace);

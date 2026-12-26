@@ -16,7 +16,7 @@
 // that commit (checkDelivered, checkBranchCommit), and a part moves onto its base only from it; a new
 // message (changedMr) takes the proof along only to the commit it makes of it. A commit the factory
 // left on the branch undelivered is known as its own (branch_tip), so a Restart goes on from the hold
-// and still refuses the user's. A run pinned to classic is held to the same proof. A job without a
+// and still refuses the user's. A job without a
 // principle to judge is asked for nothing and gains no field. Data that cannot be read is no proof,
 // nor that a run needs none (policyOf).
 //
@@ -326,13 +326,13 @@ async function renewReview(job: Job, store: WorkflowCheckpointStore, workflow: E
 // The recovery data of a job held before its Design review started (a sandbox refusal, a login): its
 // review the cursor's attempt, active or left interrupted by a cut-off Retry. Undefined for another stop.
 async function heldReview(ports: WorkflowPorts, job: Job): Promise<(Recovery & { checkpoint: WorkflowCheckpointV1 }) | undefined> {
-  if (!atHeldStep(job) || job.engine !== 'workflow' || job.workflow_superseded !== undefined || job.mr_conflict_turn === true || job.worktree === null || job.prepared_commit !== null) {
+  if (!atHeldStep(job) || job.engine !== 'workflow' || job.mr_conflict_turn === true || job.worktree === null || job.prepared_commit !== null) {
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch(() => undefined);
   const checkpoint = recovery?.checkpoint;
   const attempt = checkpoint?.position.attempt ?? null;
-  const at = checkpoint !== undefined && checkpoint.superseded === undefined && attempt !== null && ['active', 'interrupted'].includes(checkpoint.attempts[attempt]?.disposition ?? '')
+  const at = checkpoint !== undefined && attempt !== null && ['active', 'interrupted'].includes(checkpoint.attempts[attempt]?.disposition ?? '')
     && stepHandler(recovery!.snapshot.payload.workflow, checkpoint.position.stepId) === DESIGN_REVIEW;
   return at ? { ...recovery!, checkpoint } : undefined;
 }
@@ -505,15 +505,14 @@ export async function restartedFrom(jobs: JobStore, job: Job, checkout: string):
 
 // The proved commit kept beside its passing result, before that result is written (its bytes'
 // SHA-256 are known): the result then says pass only of a commit that is bound, and a binding whose
-// result never came is refused at delivery. An attempt the checkpoint does not hold is the classic
-// fallback's, on a pinned run only. The hold when it could not be kept, since no later step could
-// tell what was proved. Only under the operation lock, in the runner.
+// result never came is refused at delivery. The hold when it could not be kept, since no later step
+// could tell what was proved. Only under the operation lock, in the runner.
 export async function bindCommit(jobs: JobStore, job: Job, passed: DeliveryResult, oid: string): Promise<ClassicPair | undefined> {
   try {
     const { attempt, iteration } = passed;
     const result = { attempt, path: canonicalResultPath('commit', iteration, attempt)!, step: 'commit' as const, iteration, sha256: createHash('sha256').update(`${JSON.stringify(passed, null, 2)}\n`).digest('hex') };
     await storeOf(jobs, job).amend((next) => {
-      next.delivered_commit = { result, oid, ...(next.superseded !== undefined && !Object.hasOwn(next.attempts, attempt) ? { classic: true as const } : {}) };
+      next.delivered_commit = { result, oid };
       return true;
     });
     return undefined;
@@ -535,14 +534,15 @@ const standing = (result: WorkflowCheckpointV1['results'][string] | undefined, a
   (result === undefined ? moving : result.attempt === attempt && result.status === 'pass');
 
 // Whether the bound commit's attempt is one a delivery may rest on: the run's own Commit attempt,
-// completed on exactly the bound result with a pass still the step's result (standing); or the classic
-// fallback's, marked so. completing: only at the end of MR preparation, whose gate completes the
-// attempt next: the cursor's, still active.
+// completed on exactly the bound result with a pass still the step's result (standing); or, on no attempt
+// the checkpoint holds, a commit saved with the mark classic, which only a pinned run's had (a Restart
+// with the files knows it as the factory's own). completing: only at the end of MR preparation, whose
+// gate completes the attempt next: the cursor's, still active.
 function ownCommit(snapshot: VerifiedSnapshot, checkpoint: WorkflowCheckpointV1, delivered: DeliveredCommit, completing: boolean, moving: boolean): boolean {
   const { attempt } = delivered.result;
   const record = Object.hasOwn(checkpoint.attempts, attempt) ? checkpoint.attempts[attempt]! : undefined;
   if (record === undefined) {
-    return delivered.classic === true && checkpoint.superseded !== undefined;
+    return delivered.classic === true;
   }
   if (stepHandler(snapshot.payload.workflow, record.stepId) !== 'commit') {
     return false;
@@ -702,7 +702,7 @@ export class DesignReviewStep {
     if (recovery === undefined || checkpoint === undefined) {
       return { job, recovery: undefined };
     }
-    return checkpoint.superseded === undefined && checkpoint.position.attempt === attempt && checkpoint.attempts[attempt]?.disposition === 'active' ? { job, recovery } : undefined;
+    return checkpoint.position.attempt === attempt && checkpoint.attempts[attempt]?.disposition === 'active' ? { job, recovery } : undefined;
   }
 
   // The review's end: a hold from before its session started is the job's native stop. A published

@@ -12,8 +12,8 @@
 // the job's and not a step's: each the value the claim froze when the snapshot's resolved_limits names
 // it (frozenLimit, which the code that holds a verified snapshot asks too), else the factory setting.
 // The rules, the job's too: each as the frozen workflow's reviews section states it, else the setting.
-// Everywhere else the factory settings, and no effort: a classic claim and a run pinned to the classic
-// engine (in job.json or in its checkpoint).
+// For an old run (runEngine: a classic claim, or a pin in the stored job.json) the factory settings, and no
+// effort.
 //
 // The run is read from the job's folder as the launch or the round starts, as a Fix or a quick fix is
 // judged, as a quick fix's turn is written or as a rule or the form is asked for, never from the
@@ -94,7 +94,7 @@ export async function frozenRun(ports: StepModelPorts, given: Job, unreadable?: 
     const dir = ports.store.jobs.dir(workspace, ticket);
     const snapshot = await readVerifiedSnapshot(dir, jobEngine(job));
     const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
-    if (snapshot === undefined || checkpoint?.superseded !== undefined) {
+    if (snapshot === undefined) {
       return undefined;
     }
     // The store checked the checkpoint against its own read of the snapshot, which may be another file's.

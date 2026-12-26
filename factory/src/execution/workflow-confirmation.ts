@@ -107,11 +107,11 @@ export function checkDecisionAuthority(authority: unknown, allowed: readonly Dec
 const refused = (message: string): FactoryError => new FactoryError('invalid_state', message);
 
 // An answer checked against the checkpoint's requests before anything is written: the request
-// (decision_request_unknown, also for a pinned run's archival records), an offered action that is
+// (decision_request_unknown), an offered action that is
 // not a classic route its native handler refuses (decision_action_unknown) and its payload as kept
 // (decision_payload_invalid).
 export function checkAnswer(checkpoint: WorkflowCheckpointV1 | undefined, answer: { request: string; action: string; payload: unknown }): { entry: DecisionRequestEntry; offer: Offer; payload: DecisionPayload } {
-  const requests = checkpoint === undefined || checkpoint.superseded !== undefined ? {} : checkpoint.decision_requests ?? {};
+  const requests = checkpoint?.decision_requests ?? {};
   const entry = Object.hasOwn(requests, answer.request) ? requests[answer.request]! : undefined;
   if (entry === undefined) {
     throw new FactoryError('decision_request_unknown', 'No such decision request.');
@@ -178,7 +178,7 @@ async function atDecisionStop(ports: WorkflowPorts, given: Pick<Job, 'workspace'
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch(() => undefined);
-  return recovery?.checkpoint === undefined || recovery.checkpoint.superseded !== undefined ? undefined : { job, recovery: recovery as Recovered };
+  return recovery?.checkpoint === undefined ? undefined : { job, recovery: recovery as Recovered };
 }
 
 // The batch a freeze makes now (the header), before its preflight: the lowest pending urgent request's
@@ -417,15 +417,15 @@ export async function replayAtStop(ports: WorkflowPorts, continuations: Decision
 }
 
 // A batch's recorded receipt for an exact repeat of its answer, read without the runner, in any state
-// of the run (pinned to classic or finished since included); decision_batch_stale for another answer,
+// of the run (finished since included); decision_batch_stale for another answer,
 // or a selector the job's current run does not hold (a Reset, a Restart, a classic Start); undefined
 // (the answer goes to the runner) for a batch not answered yet that the run can still take (on the
-// workflow engine, not pinned, not finished), else stale. A Yes's receipt whatever became of its
+// workflow engine, not finished), else stale. A Yes's receipt whatever became of its
 // members (one a cut left, or that its own checks refused since, is the pickup's: replayConfirmed).
 export async function recordedReceipt(ports: WorkflowPorts, job: Job, id: string, answer: BatchAnswer): Promise<WorkflowDecisionBatchReceipt | undefined> {
   const checkpoint = await (await checkpointStore(ports, job)).load().catch(() => undefined);
   const batch = checkpoint?.decision_batches?.[id];
-  const open = runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow' && checkpoint?.superseded === undefined && !TERMINAL_STATES.includes(job.state);
+  const open = runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow' && !TERMINAL_STATES.includes(job.state);
   if (batch === undefined || (batch.receipt !== null && batch.receipt.answer !== answer) || (batch.receipt === null && !open)) {
     throw batchStale();
   }
@@ -461,7 +461,7 @@ export async function offerFollowUp(ports: WorkflowPorts, given: Job, entry: Dec
   const requests = checkpoint?.decision_requests;
   const current = requests !== undefined && Object.hasOwn(requests, entry.request.id) ? requests[entry.request.id] : undefined;
   if (entry.request.category !== 'reviewer_dispute' || current === undefined || current.consumed === null || current.resolutions.at(-1)?.id !== correction.id || correction.id === current.consumed
-    || checkpoint === undefined || checkpoint.superseded !== undefined || job.state !== 'needs_human') {
+    || checkpoint === undefined || job.state !== 'needs_human') {
     return;
   }
   const effect = `decision:${current.consumed}`;

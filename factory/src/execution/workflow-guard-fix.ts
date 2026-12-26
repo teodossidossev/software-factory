@@ -5,7 +5,7 @@
 // same decision ID: an iteration has one saved Fix at most.
 //
 // The admission (takesGuardFix), before anything of the Fix is written: the run is on the workflow
-// engine and not pinned to classic; its recovery data is valid, and its frozen workflow has the
+// engine (onWorkflow), its recovery data is valid, and its frozen workflow has the
 // Implementer step a message at a stop would enter (entryStep), on the facts and results the entry
 // leaves (withFixDue).
 //
@@ -51,13 +51,10 @@ export function guardFixStep(workflow: EffectiveWorkflow, checkpoint: WorkflowCh
 // is not valid, or a frozen workflow without such a step.
 async function admitted(ports: WorkflowPorts, job: Job): Promise<Entry | undefined> {
   const current = (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
-  if (current.created_at !== job.created_at || current.workflow_superseded !== undefined || !onWorkflow(ports, current)) {
+  if (current.created_at !== job.created_at || !onWorkflow(ports, current)) {
     return undefined;
   }
   const { checkpoint, ...recovery } = await validateRecovery(ports, current);
-  if (checkpoint?.superseded !== undefined) {
-    return undefined; // pinned, its mirror on job.json cut off
-  }
   const to = checkpoint === undefined ? undefined : guardFixStep(recovery.snapshot.payload.workflow, checkpoint, current);
   if (checkpoint === undefined || to === undefined) {
     throw new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
@@ -113,7 +110,7 @@ const stepsOf = (ports: WorkflowPorts): WorkflowSteps => (ports.settings.steps i
 
 // A change that no reviewer has seen, published at Commit as the next iteration (MrPart's unreviewed change; the job is
 // at awaiting_review already): the run goes from Commit's ended attempt back to the review round (no counter charged, no
-// continuation). True: the round may start, also where nothing is to be entered (a classic or pinned run, or one that
+// continuation). True: the round may start, also where nothing is to be entered (an old run, or one that
 // left the delivery already). False: a stop was published. A cut between the job's change and this entry leaves it to
 // the runner's pickup (WorkflowRecovery.#replay). Only under the operation lock.
 export async function enterReview(ports: WorkflowPorts, job: Job): Promise<boolean> {

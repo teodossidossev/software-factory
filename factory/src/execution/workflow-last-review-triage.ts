@@ -172,9 +172,9 @@ export const budgetTookOver = (checkpoint: WorkflowCheckpointV1, entry: Decision
 // job no runner owns (src/execution/workflow-continuations.ts's unreconciled, its records): a
 // consumed answer not carried out, the job at its stop; and an answer-time budget stop that took over
 // a request, its publication unfinished (heldStopPublished). Their keys (decision:<resolution ID>, the
-// stop's budget:<key>); none on a run pinned to classic.
+// stop's budget:<key>).
 export async function triageOutstanding(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1 | undefined): Promise<string[]> {
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || job.state !== 'needs_human') {
+  if (checkpoint === undefined || job.state !== 'needs_human') {
     return [];
   }
   const keys: string[] = [];
@@ -414,14 +414,14 @@ async function carriedOut(store: Store, key: string, requestId: string): Promise
 // read), which the pickup reconciles the other continuations against.
 export async function replayTriage(ports: WorkflowPorts, continuations: TriageContinuations, job: Job, checkpoint: WorkflowCheckpointV1): Promise<WorkflowCheckpointV1> {
   for (const entry of Object.values(checkpoint.decision_requests ?? {})) {
-    const over = checkpoint.superseded === undefined ? budgetStopOver(checkpoint, entry) : undefined;
+    const over = budgetStopOver(checkpoint, entry);
     if (over !== undefined) {
       await ports.locks.locked(async () => finishHeldBudgetStop(ports, await ports.store.job(job.workspace, job.ticket), over.id, over)).catch((error: unknown) => console.error(error));
       continue;
     }
     const resolution = entry.consumed === null || entry.continued ? undefined : entry.resolutions.find((each) => each.id === entry.consumed);
     const handler = resolution === undefined ? undefined : entry.request.offers.find((offer) => offer.action === resolution.action)?.handler;
-    if (resolution === undefined || handler === undefined || !TRIAGE_HANDLERS.includes(handler) || checkpoint.superseded !== undefined) {
+    if (resolution === undefined || handler === undefined || !TRIAGE_HANDLERS.includes(handler)) {
       continue;
     }
     await ports.locks.locked(async () => {

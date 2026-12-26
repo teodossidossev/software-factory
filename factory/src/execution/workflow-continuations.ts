@@ -140,18 +140,17 @@ const reviewsAgain = (key: string): boolean => key.startsWith('command:review:')
 // of their stop (refusePendingDecision) hold until the runner reconciles them (pickUpContinuations,
 // reconcileAtGate), a Say's only until its delivery is proved (sayDelivered; records: its record
 // too, what a pickup still carries out). None for an old run (runEngine: nothing carries out what its journal left open) or a job without a
-// checkpoint; a run whose pin stands in the checkpoint alone keeps its journaled ones, and records counts each consumed decision's journal not finalized too (an aborted job's among them), and a message's entry or a
+// checkpoint; records counts each consumed decision's journal not finalized too (an aborted job's among them), and a message's entry or a
 // Retry review (reviewsAgain) cut off between its staging and its first change (its job still at its stop): sf serve's pickup starts its runner.
 export async function unreconciled(ports: WorkflowPorts, job: Job, records = false): Promise<string[]> {
   if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
   }
   const { checkpoint, snapshot } = await validateRecovery(ports, job);
-  const pinned = checkpoint?.superseded !== undefined;
   const decisions = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && key.startsWith('decision:') && record.intent !== undefined && record.continued_at === null).map(([key]) => key);
-  const entries = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && !pinned && (messageEntry(record) || reviewsAgain(key)) && record.intent !== undefined && record.continued_at === null
+  const entries = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && (messageEntry(record) || reviewsAgain(key)) && record.intent !== undefined && record.continued_at === null
     && checkpoint!.decisions.pending?.id === key && atOriginalStop(job, checkpoint!, record, key)).map(([key]) => key);
-  const keys = [...(checkpoint === undefined || TERMINAL_STATES.includes(job.state) ? [] : openKeys(checkpoint)).filter((key) => !pinned || checkpoint!.continuations![key]!.intent !== undefined), ...decisions, ...entries];
+  const keys = [...(checkpoint === undefined || TERMINAL_STATES.includes(job.state) ? [] : openKeys(checkpoint)), ...decisions, ...entries];
   // A legacy Say's record alone waits once delivered (for the turn's gate or a pickup): it guards nothing more. A journaled continuation guards until it is finalized,
   // whatever its recorded effects show (a journal staged a moment ago, or a marked prefix, is unfinished); only a Say handed on in this process is free (its turn can run here; a cut leaves it to the pickup).
   const delivered = await Promise.all(keys.map(async (key) => {
@@ -269,13 +268,13 @@ function replayRequest(key: string, record: ContinuationRecord, held: Awaited<Re
 //   Implementer (sayDelivered), else replayed with its held message (never one this process handed on:
 //   handedSays, which runJob honours too); a request missing or changed proves nothing: left open (refuseLostSay).
 // A replay that fails leaves the continuation open (logged): the next pickup, or the same command
-// again (openContinuation), carries it on. journaledOnly (a run pinned since): only journaled ones. Only in the runner, as the lock's owner.
-export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, replay?: ReplayContinuation, journaledOnly = false): Promise<void> {
+// again (openContinuation), carries it on. Only in the runner, as the lock's owner.
+export async function pickUpContinuations(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, replay?: ReplayContinuation): Promise<void> {
   const store = await checkpointStore(ports, job);
   const dir = ports.store.jobs.dir(job.workspace, job.ticket);
   for (const [key, record] of Object.entries(checkpoint.continuations ?? {})) {
     // A confirmed batch member's applied in place (no journal) is left to the batch's replay (confirmedMemberKey), which applies it once; a dispute's settlement to its own pickup (resumeSettlements).
-    if (record.continued_at !== null || record.route !== 'workflow' || key.startsWith(SETTLE_KEY) || (record.intent === undefined && (journaledOnly || confirmedMemberKey(checkpoint, key)))) {
+    if (record.continued_at !== null || record.route !== 'workflow' || key.startsWith(SETTLE_KEY) || (record.intent === undefined && confirmedMemberKey(checkpoint, key))) {
       continue;
     }
     // A Say its journal proves delivered is carried out, never replayed, at a stop of the same code too (workflow-command.ts's settleAnsweredSay).

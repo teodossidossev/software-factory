@@ -258,10 +258,10 @@ export function applyJobWrite(job: Job, input: Pick<JobWriteInput, 'set' | 'remo
   return { ...(next as Job), ...(tag !== undefined ? { continuation_write: tag } : {}) };
 }
 
-// A job.json write outside a transition (job_write restore_stop, pin, publish, restart): in a journal,
+// A job.json write outside a transition (job_write restore_stop, publish, restart): in a journal,
 // its fields frozen against job.json as it is before it, written with continuation_write and proved by
 // it; outside one, next written as it is.
-export async function journaledJobWrite(jobs: JobStore, selector: 'restore_stop' | 'pin' | 'publish' | 'restart', next: Job): Promise<void> {
+export async function journaledJobWrite(jobs: JobStore, selector: 'restore_stop' | 'publish' | 'restart', next: Job): Promise<void> {
   const scope = journalOf(next);
   const tag = scope === undefined ? undefined : { continuation: scope.key, effect: effectId('job_write', selector) };
   const now = async (): Promise<Job> => (await jobs.read(next.workspace, next.ticket)) ?? next;

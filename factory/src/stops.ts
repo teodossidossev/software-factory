@@ -73,6 +73,8 @@ export const STOPS = {
   builds_on_not_ready: row('error', [RETRY, GO_ON, ABORT]),
   max_turns: row('decision', [GO_ON, ABORT]),
   review_failed: row('error', [action('review', 'Retry review'), SEND, ABORT]),
+  // A workflow step before the first published change. Retry runs the step again.
+  own_step_failed: row('error', [RETRY, ABORT]),
   serve_restarted: row('error', [GO_ON, RESTART, ABORT]),
   usage_limit: row('error', [GO_ON, ABORT]),
   session_failed: row('error', [GO_ON, RESTART, ABORT], { aliases: ['turn_failed', 'permission_mode_mismatch'] }),
@@ -191,6 +193,8 @@ export interface JobFacts {
   gate?: GateRecord | undefined;
   mrHost?: MrHost | null;
   handsOver?: boolean;
+  // The job stands at a workflow step before the first published change. Absent means no.
+  earlyStep?: boolean;
   // An unreadable landing record leaves ownership unresolved. Null or absent means free.
   landing?: 'owned' | 'unresolved' | null;
 }
@@ -229,12 +233,28 @@ const HANDOVER_STATES: Readonly<Partial<Record<ActionId, string>>> = {
 };
 const RESUME_STATES: readonly string[] = RESUMABLE_STATES;
 
-function stopRowOf(job: Job, now: Date): { code: StopCode; row: StopRow } | null {
+interface HeldStop {
+  code: StopCode;
+  row: StopRow;
+}
+
+function stopRowOf(job: Job, now: Date): HeldStop | null {
   if (job.state !== 'needs_human') {
     return null;
   }
   const code = canonicalStop(job.error?.code, job.error?.message, now);
   return { code, row: rowOf(code) };
+}
+
+// Before the first published change no Implementer can be told to go on. These stops run the step
+// again and every other one restarts the job. A pending decision keeps its row.
+const EARLY_RETRY_STOPS: readonly StopCode[] = ['own_step_failed', 'workflow_auth_refresh_required', 'sandbox_unavailable'];
+
+function heldActions({ code, row }: HeldStop, facts: JobFacts): readonly StopAction[] {
+  if (facts.earlyStep === true && code !== DECISION_REQUESTED) {
+    return [EARLY_RETRY_STOPS.includes(code) ? RETRY : RESTART, ABORT];
+  }
+  return engineActions(code, row.actions);
 }
 
 // Use the findings left after ledger filtering to determine the effective verdict.
@@ -249,9 +269,9 @@ function acceptable(job: Job, facts: JobFacts, now: Date): boolean {
 }
 
 // A conflict turn may have published unreviewed changes. Require another review before delivery.
-function retryable(job: Job, now: Date): boolean {
+function retryable(job: Job, facts: JobFacts, now: Date): boolean {
   const stop = stopRowOf(job, now);
-  return stop !== null && stop.row.actions.some((candidate) => candidate.id === 'retry') && job.mr_conflict_turn !== true;
+  return stop !== null && heldActions(stop, facts).some((candidate) => candidate.id === 'retry') && job.mr_conflict_turn !== true;
 }
 
 function holds(precondition: Precondition, job: Job, facts: JobFacts, now: Date): boolean {
@@ -261,9 +281,9 @@ function holds(precondition: Precondition, job: Job, facts: JobFacts, now: Date)
     case 'clean_review':
       return acceptable(job, facts, now);
     case 'retryable':
-      return retryable(job, now);
+      return retryable(job, facts, now);
     case 'not_retryable':
-      return !retryable(job, now);
+      return !retryable(job, facts, now);
   }
 }
 
@@ -277,20 +297,23 @@ const canMerge = (job: Job): boolean => job.state === 'pushed' && hasMr(job) && 
 const mrOff = (host: MrHost | null | undefined): string => (host === null || host === undefined || typeof host !== 'object' ? 'the Git host is not known yet.'
   : typeof host.reason === 'string' && host.reason !== '' ? `${host.reason}.` : '');
 const pausedTurn = (job: Job): boolean => RESUME_STATES.includes(job.state) && job.paused?.from === 'working';
+const atEarlyStep = (job: Job, facts: JobFacts): boolean => facts.earlyStep === true || job.state === 'running_step' || job.paused?.from === 'running_step';
 
 const SETTLE_REASON = `only while a stop waits for you to settle findings (${STOP_CODES.filter((code) => rowOf(code).settle !== null || rowOf(code).fix).join(', ')}).`;
 
 // The workflow has no route for messages during review. See ADR 0006, What the pages offer.
 const WORKFLOW_SAY_OFF: Readonly<Partial<Record<JobState, string>>> = {
+  running_step: 'the workflow step is running.',
   awaiting_review: 'the reviewers are at work; send the message when the reviews end.',
 };
+const EARLY_STEP_SAY_OFF = 'use the workflow step’s controls.';
 const WORKING_GOON_REASON = 'the agent is already working.';
-const workflowSayOff = (job: Job): string => WORKFLOW_SAY_OFF[job.state] ?? '';
+const workflowSayOff = (job: Job, facts: JobFacts): string => WORKFLOW_SAY_OFF[job.state] ?? (atEarlyStep(job, facts) ? EARLY_STEP_SAY_OFF : '');
 
 // The server checks the action again when it runs.
 function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): string {
   const terminal = (TERMINAL_STATES as readonly string[]).includes(job.state);
-  const sayOff = id === 'say' || id === 'goon' ? workflowSayOff(job) : '';
+  const sayOff = id === 'say' || id === 'goon' ? workflowSayOff(job, facts) : '';
   if (sayOff !== '') {
     return sayOff;
   }
@@ -348,7 +371,10 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
     case 'review':
       return stopRowOf(job, now)?.code === 'review_failed' ? '' : 'only after a failed review.';
     case 'retry':
-      return retryable(job, now) ? '' : 'only after a transient MR preparation failure.';
+      if (retryable(job, facts, now)) {
+        return '';
+      }
+      return atEarlyStep(job, facts) ? 'only after a workflow step failed, or its sign-in or sandbox stopped it.' : 'only after a transient MR preparation failure.';
     case 'simplify':
       return stopRowOf(job, now)?.row.group === 'simplify' ? '' : 'only when the simplification pass offers suggestions (simplify_offered).';
     case 'accept':
@@ -386,7 +412,7 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
     case 'starting':
     case 'working':
     case 'awaiting_review':
-      return { list: [...(workflowSayOff(job) === '' ? [SEND] : []), listed('pause', 'Pause'), ABORT].map(toListed), primary: true };
+      return { list: [...(workflowSayOff(job, facts) === '' ? [SEND] : []), listed('pause', 'Pause'), ABORT].map(toListed), primary: true };
     case 'paused':
       return { list: [listed('resume', 'Resume'), toListed(RESTART), toListed(ABORT)], primary: true };
     case 'waiting_limit':
@@ -405,13 +431,15 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
       return { list: [toListed(ABORT)], primary: false };
     case 'needs_human': {
       const stop = stopRowOf(job, now)!;
-      return { list: engineActions(stop.code, stop.row.actions).filter((candidate) => holds(candidate.precondition, job, facts, now)).map(toListed), primary: true };
+      return { list: heldActions(stop, facts).filter((candidate) => holds(candidate.precondition, job, facts, now)).map(toListed), primary: true };
     }
     case 'pushed':
       return {
         list: [...mrCreate, ...(canMerge(job) ? [listed('mr-merge', 'Merge…')] : []), MR_STATUS, listed('merged-archive', 'Merged — archive'), listed('archive', 'Archive')],
         primary: false,
       };
+    case 'completed':
+      return { list: [listed('archive', 'Archive')], primary: false };
     case 'aborted':
     case 'failed':
       return { list: [toListed(RESTART), listed('archive', 'Archive')], primary: false };

@@ -9,16 +9,25 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { acceptFindings } from '../src/accepted-findings.js';
+import { jobDetail, jobsPayload, ToolCallCounter } from '../src/dashboard-payloads.js';
 import {
-  capExplainInput, currentExplanation, EXPLAIN_SCHEMA, type ExplainInput, type ExplainModel, type ExplainOutput, Explainer, explanationLines, explanationPath,
+  capExplainInput, currentExplanation, explainInput, EXPLAIN_SCHEMA, type ExplainInput, type ExplainModel, type ExplainOutput, Explainer, explanationLines, explanationPath,
   actionCommand, type ExplanationRecord, ledgerStopEntries, MAX_EXPLANATION_WORDS, outputProblem, readExplanation, stopAnswers, taskGoal,
 } from '../src/explain.js';
 import { type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
+import { tryLock } from '../src/pid-lock.js';
 import { explainPrompt } from '../src/prompts.js';
 import { saveRegistry } from '../src/registry.js';
+import { lockPath } from '../src/runner.js';
 import { jobActions, NO_FACTS, SETTLE_LABELS, STOP_CODES, STOPS } from '../src/stops.js';
 import type { StructuredOutcome } from '../src/review.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { READ_ONLY_SCRUB } from '../src/workflow-checkpoint-budget.js';
+import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { fakeActions, fakeSetup } from './support/dashboard-client.js';
 import { newEnv, runCli } from './support/harness.js';
 
 const OUTPUT: ExplainOutput = {
@@ -516,8 +525,8 @@ test('stopAnswers (SF-131): at iteration_limit Accept whatever the last verdict,
 test('stopAnswers (SF-129): per row, its commands are those of the actions the job page shows, then the settlements, Send a message and Abort; they cannot disagree', () => {
   const ledger = [entry('R1', 'escalated'), entry('R2', 'contested'), entry('R3', 'open')];
   const REVIEWS: Array<ReviewRecord | undefined> = [CLEAN_REVIEW, FIX_REVIEW, undefined];
-  // decision_requested, hook_failed and design_proof_required take no message: their own tests below.
-  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => !['usage_limit', 'other', 'decision_requested', 'hook_failed', 'design_proof_required'].includes(code)).map((code): [string, string] => [code, `The stop of ${code}.`]),
+  // decision_requested, hook_failed, design_proof_required and own_step_failed take no message: their own tests below.
+  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => !['usage_limit', 'other', 'decision_requested', 'hook_failed', 'design_proof_required', 'own_step_failed'].includes(code)).map((code): [string, string] => [code, `The stop of ${code}.`]),
     ['session_failed', "You've hit your limit · resets 3am"], ['odd_code', 'Odd.'],
     ...STOP_CODES.flatMap((code) => STOPS[code].aliases.map((alias): [string, string] => [alias, 'Aliased.']))];
   for (const [code, message] of cases) {
@@ -533,6 +542,81 @@ test('stopAnswers (SF-129): per row, its commands are those of the actions the j
         assert.equal(settle.length > 0, ['escalated', 'review_disputed', 'review_churn'].includes(code), code);
       }
     }
+  }
+});
+
+test('a workflow step that failed before the first change: the answers are exactly Retry and Abort, the actions the job page shows; no Send', () => {
+  const job = stopped('own_step_failed', { iteration: 0 });
+  const facts = { ledger: [], review: undefined, earlyStep: true };
+  assert.deepEqual(jobActions(job, { ...NO_FACTS, ...facts }, new Date()).actions.map((action) => actionCommand(job, action.action)), ['sf retry app T-1', 'sf abort app T-1']);
+  assert.deepEqual(stopAnswers(job, facts), [{ label: 'Retry', command: 'sf retry app T-1' }, { label: 'Abort', command: 'sf abort app T-1' }]);
+});
+
+// Saves a run's frozen workflow with an own step right after implement, and its checkpoint at stepId.
+async function saveCheckpoint(jobs: JobStore, job: Job, stepId: string): Promise<string> {
+  const { workflow } = buildWorkflow('own', JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: {
+      executors: { claude: { kind: 'agent', handler: 'claude' }, command: { kind: 'command', handler: 'command' } },
+      actions: { implement: { executor: 'claude', handler: 'implement' }, skill: { executor: 'claude', handler: 'skill' }, run: { executor: 'command', handler: 'tests' } },
+      commands: { tests: { setting: 'test_command' } },
+    },
+    flow: { id: 'root', kind: 'sequential', children: [
+      { id: 'implement', executor: 'claude', action: 'implement' },
+      { id: 'read_feedback', executor: 'claude', action: 'skill', skills: ['feedback'], findings: 'comments' },
+      { id: 'b', executor: 'command', action: 'run', command: 'tests', lock: null, ports: [] },
+    ] },
+  }));
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'own', workflow, required_check_ids: ['b'], floor_gaps: [], command_fingerprints: { tests: null } };
+  const dir = jobs.dir(job.workspace, job.ticket);
+  await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+  const lock = await tryLock(lockPath(dir));
+  assert.ok('held' in lock);
+  try {
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).initialize({ stepId, attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+  } finally {
+    await lock.held.release();
+  }
+  return join(dir, CHECKPOINT_FILE);
+}
+
+test('the explanation, the dashboard\'s list and its detail read the saved job: Retry and Abort alone and early_step at a stop before the first change; the choices of today at implement, with an unreadable checkpoint and after Implement; a completed workflow gives its note and Archive alone', async () => {
+  const SIGN_IN = 'workflow_auth_refresh_required';
+  const rows = async (jobs: JobStore, job: Job) => {
+    const [actions, setup] = [fakeActions(), fakeSetup()];
+    const { jobs: list } = await jobsPayload(jobs, setup, actions, new ToolCallCounter());
+    assert.equal(list.length, 1);
+    return [list[0]!, (await jobDetail(jobs, job, true, actions, setup)).job];
+  };
+  const early = ['sf retry app T-1', 'sf abort app T-1'];
+  const today = ['sf say app T-1 "Go on."', 'sf say app T-1 "<message>"', 'sf abort app T-1'];
+  const cases: Array<[string, Job, string | undefined, boolean, string[], string[]]> = [
+    ['failed', stopped('own_step_failed', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
+    ['own-step', stopped(SIGN_IN, { iteration: 0 }), 'read_feedback', true, early, ['retry', 'abort']],
+    ['implement', stopped(SIGN_IN, { iteration: 0 }), 'implement', false, today, ['goon', 'abort']],
+    ['unreadable', stopped(SIGN_IN, { iteration: 0 }), 'read_feedback', false, today, ['goon', 'abort']],
+    ['after-implement', stopped(SIGN_IN), 'read_feedback', false, today, ['goon', 'abort']],
+  ];
+  for (const [name, job, stepId, isEarly, answers, actions] of cases) {
+    const { jobs } = await fixture(name, undefined, job);
+    const checkpoint = stepId === undefined ? undefined : await saveCheckpoint(jobs, job, stepId);
+    if (name === 'unreadable') {
+      await writeFile(checkpoint!, '{');
+    }
+    assert.deepEqual((await explainInput(jobs, job)).answers.map((answer) => answer.command), answers, name);
+    for (const row of await rows(jobs, job)) {
+      assert.deepEqual(row.actions.map((shown) => shown.action), actions, name);
+      assert.deepEqual(['early_step' in row, row.early_step, 'completion_note' in row], [isEarly, isEarly ? true : undefined, false], name);
+    }
+  }
+
+  const { error: _none, ...rest } = stopped('own_step_failed', { iteration: 0 });
+  const completed: Job = { ...rest, state: 'completed', completion_note: 'Check the worktree: it has local changes.' };
+  const { jobs } = await fixture('completed', undefined, completed);
+  assert.equal(await currentExplanation(jobs, completed), null);
+  for (const row of await rows(jobs, completed)) {
+    assert.deepEqual([row.completion_note, 'early_step' in row, row.stop_code, row.actions.map((shown) => shown.action)], [completed.completion_note, false, null, ['archive']]);
   }
 });
 

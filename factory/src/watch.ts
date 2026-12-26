@@ -82,7 +82,7 @@ export function limitStateText(from: unknown, to: unknown): string | undefined {
   if (to === 'waiting_limit') {
     return 'Parked: usage limit reached';
   }
-  if (from === 'waiting_limit' && (to === 'working' || to === 'awaiting_review' || to === 'preparing_mr')) {
+  if (from === 'waiting_limit' && (to === 'working' || to === 'running_step' || to === 'awaiting_review' || to === 'preparing_mr')) {
     return 'Resumed after the usage limit reset';
   }
   return undefined;
@@ -351,6 +351,9 @@ function recordLines(record: Record<string, unknown>): string[] {
     return [`${prefix} paired screenshots confirmed ${record.actor === 'cli' ? 'from sf' : 'on the job page'}`];
   }
   if (record.type === 'interrupted') {
+    if (record.step === 'workflow_step') {
+      return [`${prefix} Workflow step interrupted. It runs again on Resume.`];
+    }
     const cut = typeof record.step === 'string' ? MR_LIMIT_CUTS[record.step] : undefined;
     if (cut !== undefined) {
       return [`${prefix} ${cut}`];

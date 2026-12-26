@@ -150,6 +150,8 @@ test('the park on a usage limit and the resume from it (SF-072): their own lines
   // Parking and resuming during MR preparation.
   assert.deepEqual(formatEvent(state('preparing_mr', 'waiting_limit')), ['10:11:12 [1] Parked: usage limit reached']);
   assert.deepEqual(formatEvent(state('waiting_limit', 'preparing_mr')), ['10:11:12 [1] Resumed after the usage limit reset']);
+  // The return to a workflow step.
+  assert.deepEqual(formatEvent(state('waiting_limit', 'running_step')), ['10:11:12 [1] Resumed after the usage limit reset']);
   // Its interrupted step in words, never its ID; a paused turn keeps its line.
   const interrupted = (step: string): string => JSON.stringify({ ts: TS, iteration: 1, type: 'interrupted', step });
   assert.deepEqual(['mr_text', 'mr_rebase', 'move_rebase', 'turn'].map((step) => formatEvent(interrupted(step))), [
@@ -158,6 +160,7 @@ test('the park on a usage limit and the resume from it (SF-072): their own lines
     ['10:11:12 [1] The usage limit cut the conflict turn of the move onto the base; the rebase was undone.'],
     ['10:11:12 [1] turn interrupted by the pause (no verdict; it runs again on Resume)'],
   ]);
+  assert.deepEqual(formatEvent(interrupted('workflow_step')), ['10:11:12 [1] Workflow step interrupted. It runs again on Resume.']);
 });
 
 test('a Task file changed while the job was paused: in use; while an MR preparation was parked (applied: false): not used', () => {

@@ -33,6 +33,7 @@ import { stopFindings } from './stop-findings.js';
 import { visualJudgement } from './execution/screenshot-judgement.js';
 import { visualConfirmation } from './execution/visual-confirm.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
+import { atEarlyOwnStep } from './execution/workflow-step-control.js';
 import { stepsFacts } from './dashboard-strip.js';
 import { type Preparation, preparationFields, preparationOf, readPreparation } from './dashboard-preparation.js';
 import { visionPages } from './vision.js';
@@ -118,6 +119,7 @@ function jobSummary(job: Job, counts: { files: number; undeclared: number; delet
     workspace: job.workspace, ticket: job.ticket, branch: job.branch, base: job.base, continues: job.continues ?? null, state: job.state,
     iteration: job.iteration, mr_attempts: job.mr_attempts, mr_conflict_turn: job.mr_conflict_turn, updated_at: job.updated_at, created_at: job.created_at,
     error: job.error ?? null, worktree: job.worktree, prepared_commit: job.prepared_commit,
+    ...(job.completion_note !== undefined ? { completion_note: job.completion_note } : {}), ...(facts.earlyStep === true ? { early_step: true as const } : {}),
     fixes: job.fixes, gate_fixes: job.gate_fixes, gate_tokens: job.gate_tokens, ...counts,
     mr: job.mr, mr_host: mrHost, paused: job.paused ?? null, limit: job.limit ?? null, task_changed: taskChanged, turn_limit: ownAttempt ?? turnLimitLine(job) ?? null,
     handover: job.handover ?? null, handoff_skipped: job.handoff_skipped ?? null, claude_review: claudeReviews(job), progress,
@@ -162,8 +164,9 @@ async function progressFor(jobs: JobStore, job: Job, build?: HistoryReads): Prom
 async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: boolean, landings: Listed): Promise<JobFacts> {
   const owner = ticketLandingOwner(landings, job.workspace, job.ticket);
   const landing = owner === 'unresolved' ? 'unresolved' : owner === undefined ? null : 'owned';
+  const earlyStep = await atEarlyOwnStep(jobs, job);
   if (job.state !== 'needs_human') {
-    return { ...NO_FACTS, mrHost, handsOver, landing };
+    return { ...NO_FACTS, mrHost, handsOver, landing, earlyStep };
   }
   const last = job.iteration >= 1;
   return {
@@ -173,6 +176,7 @@ async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: bo
     mrHost,
     handsOver,
     landing,
+    earlyStep,
   };
 }
 

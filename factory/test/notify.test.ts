@@ -98,6 +98,27 @@ test('the priority follows who must act: high for the waiting states and failed,
   assert.equal(digestNotification({ landed: 1, impact: 0 }).priority, 'default');
 });
 
+test('a completed workflow: its title, the saved note or where the results are, low priority and the tick of a pushed job; the note goes to the desktop and, only in the mode full, through ntfy; a paused workflow step is named in words', async () => {
+  const completed = job('completed', { iteration: 0 });
+  assert.deepEqual(jobNotification(completed), { title: 'T-1: workflow completed', body: 'The results are on the job page.', priority: 'low', tags: 'white_check_mark' });
+  const note = `Check the worktree at /home/me/app: ${BRANCH} has local changes.`;
+  const noted = { ...completed, completion_note: note };
+  assert.deepEqual(jobNotification(noted, ['another line']), { ...jobNotification(completed), body: note });
+
+  const { sent, send } = recorder();
+  const notify = stateNotifier(CONFIG, NO_EVENTS, async (workspace) => workspace as NotifyMode, send);
+  for (const workspace of ['full', 'brief', 'off']) {
+    await notify({ ...noted, workspace }, 'running_step');
+  }
+  // The desktop shows the body, ntfy the ntfyBody when there is one.
+  assert.deepEqual(sent.map(({ body, ntfyBody }) => [body, ntfyBody]), [[note, undefined], [note, briefJobBody({ ...noted, workspace: 'brief' })]]);
+  assert.equal(sent[1]!.ntfyBody, 'brief');
+
+  for (const step of ['workflow_step', null] as const) {
+    assert.equal(jobNotification(job('paused', { iteration: 0, paused: { from: 'running_step', step, at: CREATED } })).body, `branch: ${BRANCH}\nPaused during the workflow step; Resume goes on from there.`);
+  }
+});
+
 test('briefJobBody: the workspace and, with an error, its code; never the branch, the error message, a path or a link', () => {
   assert.equal(briefJobBody(job('ready_for_human_review')), 'app');
   assert.equal(briefJobBody(job('failed', { error: { code: 'push_failed', message: SECRET } })), 'app · push_failed');

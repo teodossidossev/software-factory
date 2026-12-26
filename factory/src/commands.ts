@@ -148,7 +148,7 @@ export const COMMANDS = {
   },
   retry: {
     name: 'retry', args: ['<workspace>', '<ticket>'],
-    description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again',
+    description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; before the first change: run the workflow step again that failed (own_step_failed) or that its sign-in or sandbox stopped (workflow_auth_refresh_required, sandbox_unavailable)',
     run: (s, [w = '', t = '']) => s.execution.retryMr(w, t),
   },
   accept: {
@@ -217,12 +217,12 @@ export const COMMANDS = {
   },
   pause: {
     name: 'pause', args: ['<workspace>', '<ticket>'], openWhileUpdating: true,
-    description: 'Pause a working job, one awaiting review or one preparing its MR: the turn, review, gate or check stops at once; worktree, branch, session and history stay',
+    description: 'Pause a working job, one running a workflow step, one awaiting review or one preparing its MR: the turn, step, review, gate or check stops at once; worktree, branch, session and history stay',
     run: (s, [w = '', t = '']) => s.execution.pause(w, t),
   },
   resume: {
     name: 'resume', args: ['<workspace>', '<ticket>', '[message...]'],
-    description: 'Go on with a paused job, or one waiting for a usage limit (now, before the reset), where it stopped (the turn with the message, or "Continue where you stopped."; an interrupted review or gate runs again); a Task file changed meanwhile is handed on with its diff',
+    description: 'Go on with a paused job, or one waiting for a usage limit (now, before the reset), where it stopped (the turn with the message, or "Continue where you stopped."; an interrupted workflow step, review or gate runs again); a Task file changed meanwhile is handed on with its diff',
     run: (s, [w = '', t = '', ...words]) => s.execution.resumePaused(w, t, words.join(' ')),
   },
   restart: {
@@ -252,7 +252,7 @@ export const COMMANDS = {
   },
   reset: {
     name: 'reset', args: ['<workspace>', '<ticket>'],
-    description: 'End the session, remove the worktree and archive the job; the branch is untouched',
+    description: 'End the session, remove the worktree and archive the job; the branch is untouched. For a completed workflow: the record is archived and any remaining worktree and branch stay in place',
     run: (s, [w = '', t = '']) => s.execution.reset(w, t),
   },
   bugLink: {
@@ -640,9 +640,9 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
     failed: false,
   })],
   [COMMANDS.reset, (result) => ({
-    lines: [...resultLines(result), result.checkout === 'unavailable'
-      ? 'The workspace is not registered (or its checkout is gone): only the job record was archived; nothing in Git was touched.'
-      : 'The worktree is removed; the branch is untouched.'],
+    lines: [...resultLines(result), result.completed === true ? 'The completed workflow was archived.'
+      : result.checkout === 'unavailable' ? 'The workspace is not registered (or its checkout is gone): only the job record was archived; nothing in Git was touched.'
+        : 'The worktree is removed; the branch is untouched.'],
     failed: false,
   })],
 ]);

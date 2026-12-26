@@ -816,6 +816,24 @@ test('lineEntries: the park on a usage limit and the resume from it (SF-072) car
     { t: 'state', who: 'factory', from: 'waiting_limit', to: 'awaiting_review', code: null, msg: null, text: 'Resumed after the usage limit reset', k: '7', ts: TS, it: 2 },
   ]);
   assert.equal((await one({ state: { from: 'waiting_limit', to: 'aborted' } })).text, undefined);
+  assert.deepEqual(await one({ state: { from: 'waiting_limit', to: 'running_step' }, iteration: 0 }), {
+    t: 'state', who: 'factory', from: 'waiting_limit', to: 'running_step', code: null, msg: null, text: 'Resumed after the usage limit reset', k: '7', ts: TS, it: 0,
+  });
+});
+
+test('lineEntries: a workflow step\'s changes of state and its interruptions keep iteration 0 before the first change; every other entry of iteration 0 counts to iteration 1', async () => {
+  for (const [from, to] of [['starting', 'running_step'], ['running_step', 'paused'], ['paused', 'running_step'], ['running_step', 'waiting_limit'], ['running_step', 'needs_human'], ['running_step', 'completed']]) {
+    const entry = await one({ state: { from, to }, iteration: 0 });
+    assert.deepEqual([entry.t, entry.from, entry.to, entry.it], ['state', from, to, 0]);
+  }
+  assert.deepEqual(await one({ type: 'interrupted', step: 'workflow_step', iteration: 0 }), {
+    t: 'note', who: 'factory', text: 'Workflow step interrupted. It runs again on Resume.', k: '7', ts: TS, it: 0,
+  });
+  // After Implement the step's own iteration stays.
+  assert.equal((await one({ type: 'interrupted', step: 'workflow_step' })).it, 2);
+  for (const other of [{ state: { from: 'starting', to: 'working' } }, { state: { from: 'paused', to: 'aborted' } }, { type: 'interrupted', step: 'turn' }, { prompt: 'Go on.', by: 'user' }]) {
+    assert.equal((await one({ ...other, iteration: 0 })).it, 1, JSON.stringify(other));
+  }
 });
 
 test('lineEntries: the gate\'s failure after a clean Claude review in a delta iteration names the next round only when an unaccepted marked path is among the judged paths', async () => {

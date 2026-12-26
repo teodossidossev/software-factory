@@ -72,7 +72,8 @@ export const runningJobs = (jobs: Job[]): Job[] => jobs.filter((job) => RUNNING_
 export const TERMINAL_STATES = statesWith('terminal');
 // The states sf pause takes on either engine; it equals statesWith('pausable'). PAUSE_STEPS: what was interrupted when the job was paused or parked:
 // the Implementer's turn, a round of the Claude review, the gate or the simplification pass (none when nothing ran, as while awaiting review
-// with the review off, and for a paused MR preparation), or a classic MR preparation's MR text turn, its conflict turn or the move's conflict turn (a usage limit only).
+// with the review off, and for a paused MR preparation), or MR preparation's MR text turn (a usage limit only). mr_rebase and move_rebase (the conflict turn of
+// MR preparation and of the move onto the base) are historical: only the saved records of a run on the classic engine hold them.
 export const PAUSABLE_STATES = ['working', 'awaiting_review'] as const;
 export const PAUSE_STEPS = ['turn', 'review', 'gate', 'simplify', 'mr_text', 'mr_rebase', 'move_rebase'] as const;
 export type PauseStep = (typeof PAUSE_STEPS)[number];
@@ -147,7 +148,7 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   // preparing_mr: paused on the workflow engine, whose next runner goes on with it; needs_human when the pause cut off a step no runner replays.
   ...rows('pause', ['working', 'awaiting_review', 'preparing_mr'], ['paused']),
   ...rows('pause', ['preparing_mr'], ['needs_human']),
-  ...rows('resume', ['paused', 'waiting_limit'], ['working', 'awaiting_review', 'preparing_mr']), // preparing_mr: a paused MR preparation, or a classic one's park
+  ...rows('resume', ['paused', 'waiting_limit'], ['working', 'awaiting_review', 'preparing_mr']), // preparing_mr: a paused MR preparation, or one parked at its MR text turn
   ...rows('park', ['working', 'awaiting_review', 'preparing_mr'], ['waiting_limit']),
   ...rows('limit_reset', ['waiting_limit'], ['needs_human']),
   ...rows('fix', ['awaiting_review', 'needs_human', 'ready_for_human_review'], ['working', 'needs_human']),
@@ -297,8 +298,9 @@ const jobSchema = z.strictObject({
     bytes: z.number().int().min(0),
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
   })).optional(),
-  // While paused or waiting_limit: the state the job was paused in, what was interrupted, and when; a parked MR preparation's replay inputs (mr): the target's ref name, for
-  // the MR text turn the guard's rewrites so far and the previous error its prompt carried, for a conflict turn the commit its aborted rebase left (src/execution/mr-limit.ts).
+  // While paused or waiting_limit: the state the job was paused in, what was interrupted, and when. mr is historical (a saved one is read and kept, no park makes one): the replay inputs of
+  // an MR preparation parked on the classic engine: the target's ref name, for the MR text turn the guard's rewrites so far and the previous error its prompt carried, for a conflict turn the
+  // commit its aborted rebase left.
   paused: z.strictObject({ from: z.enum([...PAUSABLE_STATES, 'preparing_mr']), step: z.enum(PAUSE_STEPS).nullable(), at: timestamp, mr: z.strictObject({ target_ref: z.string().min(1), guard_turns: z.number().int().min(0).optional(), previous_error: z.string().optional(), source_commit: commit.optional() }).optional() }).optional(),
   // While waiting_limit: whose usage limit the session hit and when the run queue goes on (the parsed reset, else paused.at + 30 minutes); reset_seen once
   // that time passed under the rule wait (the user resumes), with when the user was told. kind login: an expired Claude login (paused.at + 2 minutes); absent: a usage limit.

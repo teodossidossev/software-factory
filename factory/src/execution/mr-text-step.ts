@@ -30,15 +30,13 @@ export function editedText(factory: string | undefined, text: string | undefined
   return factory !== undefined && text !== undefined && !sameMessage(mrMessage(factory), mrMessage(text));
 }
 
-// What the MR text turn of a preparation is given (MrPart.prepareMr); guardTurns: the guard's rewrites
-// already spent, for the replay of a turn a usage limit cut (src/execution/mr-limit.ts; absent: 0).
-// targetCommit: named in the prompt only for a job without a target_commit of its own.
+// What the MR text turn of a preparation is given (MrPart.prepareMr). targetCommit: named in the prompt
+// only for a job without a target_commit of its own. previousError: what the prompt says of the attempt before.
 export interface MrTurn {
   targetRef: string;
   targetCommit: string;
   attempt: number;
   previousError: string | undefined;
-  guardTurns?: number;
 }
 
 // What the validation of a draft found: a draft that breaks the rules (invalid, the masked message
@@ -89,21 +87,19 @@ export class MrTextStep {
   }
 
   // The MR text turn, in the job's session; a quick fix's is given the job's MR text, to keep but
-  // where the fix makes it wrong (null: it could not be read, and the turn is told so). Its inputs
-  // stay on the live session (Live.mr), which a park on a usage limit saves for the replay.
+  // where the fix makes it wrong (null: it could not be read, and the turn is told so). The target's
+  // name stays on the live session (Live.mr), where the guard's rewrites are counted from zero.
   async launch(job: Job, workspace: Workspace, turn: MrTurn): Promise<void> {
     const prompt = await this.#prompt(job, turn);
     const session = this.#ports.session(job, workspace);
-    this.#ports.sessions.live.get(keyOf(job))!.mr = {
-      targetRef: turn.targetRef, ...(turn.guardTurns !== undefined ? { guardTurns: turn.guardTurns } : {}), ...(turn.previousError !== undefined ? { previousError: turn.previousError } : {}),
-    };
+    this.#ports.sessions.live.get(keyOf(job))!.mr = { targetRef: turn.targetRef };
     await this.#send(job, session, prompt);
   }
 
-  // The MR text turn's prompt, the same for its launch, a guard rewrite and a replay after a usage
-  // limit: a quick fix's carries the job's MR text (null: it could not be read). The target is the
-  // job's own: the test step may have read a newer one after the caller fixed the turn's. The form of the
-  // text is the one the job's workflow froze (mrForm), which the validation checks it against. The prompt
+  // The MR text turn's prompt, the same for its launch and a guard rewrite: a quick fix's carries the
+  // job's MR text (null: it could not be read). The target is the job's own: the test step may have read
+  // a newer one after the caller fixed the turn's. The form of the text is the one the job's workflow
+  // froze (mrForm), which the validation checks it against. The prompt
   // names the checks that ran, wherever the text lists them; records of the iteration that cannot be read
   // are logged and leave that out.
   async #prompt(job: Job, turn: MrTurn): Promise<string> {
@@ -201,7 +197,7 @@ export class MrTextStep {
         await this.settle(job, { status: 'fail', reason: 'guard refused' });
         const targetRef = live.mr?.targetRef ?? job.base;
         const previousError = `The guard found text that must not be published in this repository in your MR text: ${guardMessage(hits, terms)}. Write the MR text again without it.`;
-        live.mr = { ...live.mr, targetRef, guardTurns: turns + 1, previousError };
+        live.mr = { ...live.mr, targetRef, guardTurns: turns + 1 };
         const current = { ...job, mr_attempts: job.mr_attempts + 1 };
         await jobs.write(current);
         if (this.#ports.admit !== undefined && !(await this.#ports.admit(current))) {

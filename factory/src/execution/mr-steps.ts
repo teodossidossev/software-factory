@@ -102,7 +102,7 @@ export class MrPart {
   // MR preparation's MR text step (src/execution/mr-text-step.ts): its turn, its draft, its attempts.
   readonly #mrText: MrTextStep;
   // The paired screenshots after the last review (src/execution/workflow-visual.ts), and the Design review (workflow-design-proof.ts).
-  readonly #visual: VisualStep; readonly #design: DesignReviewStep; readonly #limit: MrLimit; // the usage limit's park and replay of a classic MR preparation (src/execution/mr-limit.ts)
+  readonly #visual: VisualStep; readonly #design: DesignReviewStep; readonly #limit: MrLimit; // the usage limit's park of the MR text turn (src/execution/mr-limit.ts)
   // The Merge request screen (src/execution/mr-screen.ts).
   readonly #screen: MrScreen;
 
@@ -122,7 +122,7 @@ export class MrPart {
     this.#screens = new DashboardScreenshotsStep({ store, locks, sessions, runner, settings, stop });
     this.#visual = new VisualStep({ store, locks, sessions, runner, settings, stop }, peers.visual);
     this.#design = new DesignReviewStep({ store, locks, sessions, runner, settings, stop });
-    this.#limit = new MrLimit({ store, locks, sessions, settings, stop, mrText: this.#mrText, control: () => this.#peers.control, session: (job, at) => this.#peers.turns.session(job, at), ready: (job, cwd, at, text) => this.#ready(job, cwd, at, text), moved: (job, at, cwd) => this.#moved(job, at, cwd) });
+    this.#limit = new MrLimit({ store, sessions, stop, mrText: this.#mrText, control: () => this.#peers.control });
     this.#screen = new MrScreen(store, locks, settings, { settled: (workspace, ticket) => this.settled(workspace, ticket), commitToSend: (job, checkout, request) => this.#commitToSend(job, checkout, request), mergeRequestHost: (workspace) => this.mergeRequestHost(workspace) });
   }
 
@@ -147,7 +147,7 @@ export class MrPart {
         return;
       }
       // Each stop before the draft's validation settles its send first. A guarded launch's hold settles as a human stop (no failure counted) with its own pair; a stale one publishes nothing.
-      // A usage limit parks the job first, on either engine (mr-limit.ts).
+      // A usage limit parks a run on the workflow engine first (mr-limit.ts).
       if (await this.#limit.writerIdle(job, live, outcome)) return;
       if (!outcome.ok) {
         const held = outcome.hold === undefined ? undefined : await heldError({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, outcome.hold);
@@ -251,7 +251,7 @@ export class MrPart {
       if (prepared.kind === 'conflict') {
         // The classic conflict turn: the job stays preparing_mr while the Implementer resolves the conflicts.
         const targetRef = live.mr?.targetRef ?? job.base;
-        live.mr = { targetRef, conflicts: prepared.files, origin: 'mr' };
+        live.mr = { targetRef, conflicts: prepared.files };
         // From here a stop may leave a resolution no reviewer saw: no Retry.
         current = { ...job, mr_conflict_turn: true };
         await this.#store.jobs.write(current);
@@ -319,10 +319,7 @@ export class MrPart {
     const files = live.mr?.conflicts ?? (await unmergedPaths(cwd));
     const targetRef = live.mr?.targetRef ?? job.base;
     const targetCommit = job.target_commit!;
-    const origin = live.mr?.origin;
     live.mr = { targetRef };
-    // A classic job's usage limit: the rebase aborted, the job parked (mr-limit.ts).
-    if (await this.#limit.conflictIdle(job, live, outcome, origin, targetRef)) return;
     if (!outcome.ok) {
       await this.#locks.gitLocked(job.workspace, () => abortRebase(cwd));
       const message = `The rebase had conflicts in ${files.join(', ')}; the conflict turn failed (${outcome.code}: ${outcome.message}). The rebase was aborted.`;
@@ -580,7 +577,7 @@ export class MrPart {
           current = { ...current, mr_conflict_turn: true };
           await this.#store.jobs.write(current);
           const session = this.#peers.turns.session(current, workspace);
-          this.#sessions.live.get(`${workspaceName}/${ticket}`)!.mr = { targetRef: target.ref, conflicts: moved.files, origin: 'move' };
+          this.#sessions.live.get(`${workspaceName}/${ticket}`)!.mr = { targetRef: target.ref, conflicts: moved.files };
           session.send(conflictPrompt({ ticket, targetRef: target.ref, targetCommit: target.commit, files: moved.files }), DENIED_TOOLS);
         } else {
           current = await this.#moved(current, workspace, cwd);
@@ -605,7 +602,7 @@ export class MrPart {
     });
   }
 
-  // The move's end after its clean rebase (moveInRunner, and a parked move's replay): base_commit is the target; a staged Fix, else the
+  // The move's end after its clean rebase (moveInRunner): base_commit is the target; a staged Fix, else the
   // test step on the moved worktree, then the ready step with the MR text the prepared commit carries (as the job store keeps it). The job then.
   async #moved(job: Job, workspace: Workspace, cwd: string): Promise<Job> {
     const current = { ...job, base_commit: job.target_commit };
@@ -615,11 +612,6 @@ export class MrPart {
     if (workspace.testCommand === undefined) return this.#ready(current, cwd, workspace, mrText).then(() => this.#store.job(job.workspace, job.ticket));
     this.#tests.start(current, workspace, workspace.testCommand, { attempts: current.mr_attempts, passed: (next, at) => this.#ready(next, cwd, at, mrText), classic: true });
     return current;
-  }
-
-  // The Resume of a classic MR preparation parked on a usage limit, back in preparing_mr: its cut step replayed (mr-limit.ts). Only under the lock, in the runner.
-  replayParkedMr(job: Job, pause: NonNullable<Job['paused']>): Promise<Job> {
-    return this.#limit.replay(job, pause);
   }
 
   // The work of mark_clean, also run for a clean verdict of the review. Only under the lock. With beforeGuard (an Accept over a

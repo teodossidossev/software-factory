@@ -63,7 +63,13 @@ export interface ControlMr {
   prepareMr(job: Job, sensitive: string[], options?: import('./mr-guards.js').PrepareMrOptions): Promise<{ state: JobState; iteration: number; branch: string }>;
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
   settled(workspaceName: string, ticket: string): Promise<void>;
-  replayParkedMr(job: Job, pause: NonNullable<Job['paused']>): Promise<Job>; // a parked classic MR preparation's cut step again (mr-limit.ts): the job then
+}
+
+// The refusal of a command on the saved record of a run on the classic engine or pinned to it: nothing goes on with
+// it, and the ticket starts again with its files. Both steps are named, for a state sf restart refuses too.
+export function classicRunGone(job: Pick<Job, 'workspace' | 'ticket'>): FactoryError {
+  const { workspace, ticket } = job;
+  return new FactoryError('invalid_state', `This run was made on the classic engine, which is gone. Start again with the files: sf abort ${workspace} ${ticket}, then sf restart ${workspace} ${ticket} --keep-files.`);
 }
 
 // The reviewer of an interrupted step's event: a review round's; none for an Implementer turn.
@@ -266,22 +272,21 @@ export class ControlPart {
 
   // A session of the job hit the plan's usage limit: the job parks in waiting_limit, as a
   // pause would leave it (paused: from working for the turn, awaiting_review for a round, preparing_mr
-  // for MR preparation's cut turn, a classic one's with its replay inputs options.mr; the interrupted event on
-  // the turn's iteration, else the job's, so the step is due again on Resume; a simplification pass not
-  // used up), with the limit: its provider and when the run queue goes on (the parsed reset, else
-  // paused.at + 30 minutes). Nothing of the round is recorded as a verdict. Only under the lock, in the runner.
+  // for MR preparation's cut MR text turn; the interrupted event on the turn's iteration, else the
+  // job's, so the step is due again on Resume; a simplification pass not used up), with the limit: its
+  // provider and when the run queue goes on (the parsed reset, else paused.at + 30 minutes). Nothing of the round is recorded as a verdict. Only under the lock, in the runner.
   // options.at and options.result: the Implementer turn's settlement already resolved the limit
   // (resolveParkLimit) at its time at, and recorded result (job-relative), named in the decision row.
   // options.evidence: a review round's capture (execution/review-round.ts), given the resolved limit
   // before the interrupted event; the note it returns goes on the park's decision row.
-  async park(job: Job, step: PauseStep, limit: UsageLimit, options: { at?: string; result?: string; evidence?: ParkEvidence; mr?: NonNullable<Job['paused']>['mr'] } = {}): Promise<void> {
+  async park(job: Job, step: PauseStep, limit: UsageLimit, options: { at?: string; result?: string; evidence?: ParkEvidence } = {}): Promise<void> {
     const from = job.state === 'working' || job.state === 'preparing_mr' ? job.state : 'awaiting_review' as const;
     const iteration = from === 'working' ? job.iteration + 1 : job.iteration;
     const at = options.at ?? now();
     const resolved: ResolvedLimit = resolveParkLimit(limit, at);
     // The pass runs again on Resume: its one run per job was not used up.
     const { simplify_iteration: _started, ...withoutPass } = job;
-    const parked: Job = { ...(step === 'simplify' ? withoutPass : job), paused: { from, step, at, ...(options.mr !== undefined ? { mr: options.mr } : {}) }, limit: { ...resolved } };
+    const parked: Job = { ...(step === 'simplify' ? withoutPass : job), paused: { from, step, at }, limit: { ...resolved } };
     const evidence = await options.evidence?.({ ...resolved });
     const results = [...(options.result === undefined ? [] : [options.result]), ...(evidence?.results ?? [])];
     const note = evidence === undefined && results.length === 0 ? undefined : { ...evidence, ...(results.length > 0 ? { results } : {}) };
@@ -377,9 +382,9 @@ export class ControlPart {
   // same iteration (no message: sf say sends one after). When the Task file changed since the
   // Implementer was last given it, the new one is copied into the worktree (the reviewers read it
   // there), its sha256 recorded, and the turn's message carries its diff. An MR preparation goes on at
-  // its cut step, without a message and with the Task file it had; on the workflow engine it is refused, and
-  // nothing changes, while the worktree is not one it may go on in (checkMrWorktree). A start by hand: the run queue's
-  // limit does not apply.
+  // its cut step, without a message and with the Task file it had; it is refused, and nothing changes, for a
+  // run on the classic engine or pinned to it (classicRunGone) and while the worktree is not one it may go on in
+  // (checkMrWorktree). A start by hand: the run queue's limit does not apply.
   async resumePaused(workspaceName: string, ticket: string, message = ''): Promise<Resumed> {
     const id = await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
@@ -409,27 +414,28 @@ export class ControlPart {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.#checkResume(job, message);
+      const preparing = job.paused?.from === 'preparing_mr';
+      if (preparing &&runEngine(this.#settings.engine ?? jobEngine, job) !== 'workflow') {
+        throw classicRunGone(job);
+      }
       if (job.worktree === null || !(await exists(job.worktree))) {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf restart the ticket.`);
       }
       const workspace = await this.#settings.resolve(workspaceName);
       const pause = job.paused ?? { from: 'working' as const, step: 'turn' as const };
       // A paused or parked MR preparation goes on with its Task copies, recorded sha256 and images: a change is only reported (applied: false).
-      const mr = job.paused?.from === 'preparing_mr' ? job.paused : undefined;
-      // On the workflow engine the worktree is checked before anything is written: a refusal is the reply, the job left paused or
-      // parked (a classic park's replay checks it itself, and stops the job).
-      const recovers = mr !== undefined && runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow';
-      await (recovers ? checkMrWorktree(this.#locks, workspace.workCheckout, job) : undefined);
+      // Its worktree is checked before anything is written: a refusal is the reply, the job left paused or parked.
+      await (preparing ? checkMrWorktree(this.#locks, workspace.workCheckout, job) : undefined);
       // The images the Task file refers to now, from the folder: an image changed while
       // paused is found even when the text did not change; one that cannot be used refuses the
       // Resume before anything changes (the job stays paused).
-      const images = mr !== undefined ? [] : await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket));
+      const images = preparing ?[] : await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket));
       const before: JobAttachment[] = job.attachments ?? [];
       const records = images.map(jobAttachment);
-      const imagesChanged = mr !== undefined || sameImages(before, records) ? undefined : changedImages(before, records);
+      const imagesChanged = preparing ||sameImages(before, records) ? undefined : changedImages(before, records);
       const change = await this.taskChange(workspace, job);
       if (change !== undefined) {
-        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'task_changed', from: job.task_sha256 ?? null, to: change.sha256, ...(mr !== undefined ? { applied: false as const } : {}) });
+        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'task_changed', from: job.task_sha256 ?? null, to: change.sha256, ...(preparing ? { applied: false as const } : {}) });
       }
       let current = job;
       if (imagesChanged !== undefined) {
@@ -450,11 +456,10 @@ export class ControlPart {
         const by = message.trim() !== '' ? 'user' : 'factory';
         this.#peers.turns.session(next, workspace).send(factoryPrompt(text, ticket, next.iteration + 1, this.#peers.turns.imagesLine(next), next.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, by, by === 'user' ? message : undefined);
         if (by === 'user') await recordSay(this.#store.jobs, workspaceName, ticket, next.iteration);
-      } else if (mr !== undefined) {
-        // from: paused, waiting_limit (#checkResume; a pause or a park of preparing_mr). One on the workflow engine is
-        // replayed by its recovery once this lock is let go (WorkflowDispatch.apply, WorkflowRecovery.limitReset), and a paused one has no inputs to replay here; a classic park's reply is the job as the replay here left it.
-        const preparing = await this.#store.transition(job, 'preparing_mr', 'resume');
-        next = recovers || job.state === 'paused' ? preparing : await this.#peers.mr.replayParkedMr(preparing, mr);
+      } else if (preparing) {
+        // from: paused, waiting_limit (#checkResume; a pause or a park of preparing_mr). The workflow's recovery replays it from
+        // its cursor once this lock is let go: by hand WorkflowDispatch's #replayPaused, at the reset WorkflowRecovery.limitReset.
+        next = await this.#store.transition(job, 'preparing_mr', 'resume');
       } else {
         // The reviewers read the new Task file (copyTask writes it into the worktree and as their copy,
         // review-task.md) and its sha256 is recorded; task.md keeps what the Implementer was last given,

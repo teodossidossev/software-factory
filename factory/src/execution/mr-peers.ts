@@ -14,9 +14,9 @@ import type { FixOptions, Live } from './shared.js';
 
 export interface MrControl {
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
-  // The park of a classic MR preparation's cut turn on a usage limit (src/execution/mr-limit.ts): ControlPart.park with the
-  // settlement's time (at) and record (result) when it gave them, and the replay inputs (mr).
-  park(job: Job, step: PauseStep, limit: UsageLimit, options?: { at?: string; result?: string; mr?: NonNullable<Job['paused']>['mr'] }): Promise<void>;
+  // The park of MR preparation's cut MR text turn on a usage limit (src/execution/mr-limit.ts): ControlPart.park with the
+  // settlement's time (at) and record (result) when it gave them.
+  park(job: Job, step: PauseStep, limit: UsageLimit, options?: { at?: string; result?: string }): Promise<void>;
 }
 
 export interface MrHandover {

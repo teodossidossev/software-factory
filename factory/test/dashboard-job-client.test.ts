@@ -171,6 +171,150 @@ test('job client: a workflow command\'s sandbox refusal at stored iteration 2 sh
   assert.deepEqual(facts(page).slice(0, 2), ['Waiting for you', 'Round 3, since 12:05']);
 });
 
+// A job at a workflow step before the first change, and where a pause, a limit or a sign-in cut it.
+const EARLY = { iteration: 0, early_step: true };
+const CUT_STEP = { from: 'running_step', step: 'workflow_step', at: '2026-11-01T10:04:00.000Z' };
+const earlyStop = (code: string, message: string): Job => job('needs_human', { ...EARLY, error: { code, message } });
+// The row and its detail as the server's two events bring them.
+async function follow(page: Page, row: Job, extra: Record<string, unknown> = {}): Promise<void> {
+  page.streams.at(-1)!.emit('jobs', { jobs: [row] });
+  await show(page, detail(row, extra as Partial<Omit<Detail, 'job'>>));
+}
+const actLabels = (page: Page): string[] => page.$('acts').querySelectorAll('button').map((node) => node.textContent);
+const menuLabels = (page: Page): string[] => page.$('jhead').querySelectorAll('[role="menuitem"]').map((node) => node.textContent);
+const headTitle = (page: Page): string => page.$('jhead').querySelector('.sentence')!.getAttribute('title')!;
+
+test('job client: at a workflow step before the first change there is no message box, whether it runs, is paused, waits or has stopped; each stop has its sentence and its button; a pending decision keeps its words and its answers; after Implement the stops keep theirs', async () => {
+  const noBox = 'A workflow step takes no messages.';
+  const page = await openJob(detail(earlyStop('own_step_failed', 'The step read failed: no answer.')));
+  const shown = (): [string, boolean, string[], string[]] => [headTitle(page), page.$('msg').hidden, actLabels(page), menuLabels(page)];
+  const sandbox = 'The workflow agent sandbox could not start: bubblewrap (bwrap) is not installed.';
+  const cap = 'Workflow edge repeat reached limit 1.';
+  for (const [code, message, sentence, acts, menu] of [
+    ['own_step_failed', 'The step read failed: no answer.', 'The step read failed: no answer', ['Retry'], ['Abort…']],
+    ['workflow_auth_refresh_required', 'The sign-in expired.', 'Sign in to the agent on this machine, then retry the step', ['Retry'], ['Abort…']],
+    ['sandbox_unavailable', sandbox, `${sandbox} Fix it on this machine, then retry the step`, ['Retry'], ['Abort…']],
+    ['workflow_edge_cap', cap, `The workflow stopped: ${cap} Restart it from the beginning, or abort`, [], ['Restart…', 'Abort…']],
+    ['workflow_edge_cap', '', 'The workflow stopped. Restart it from the beginning, or abort', [], ['Restart…', 'Abort…']],
+    ['sandbox_unavailable', 'The workflow command sandbox could not start.', 'The workflow stopped: The workflow command sandbox could not start. Restart it from the beginning, or abort', [], ['Restart…', 'Abort…']],
+  ] as const) {
+    await follow(page, earlyStop(code, message));
+    assert.deepEqual(shown(), [sentence, true, [...acts], [...menu]], `${code} ${message}`);
+    assert.deepEqual(texts(page.$('composer-sentence')), [`${sentence}.`, noBox], `${code} ${message}`);
+  }
+  // A pending decision: its words, Yes and No, and no way on but Abort.
+  await follow(page, earlyStop('decision_requested', 'Waiting for a decision: sf decision list app T-1'), { workflow_confirmation: { batches: [batchView(`app/T-1@${BATCH}`, 'pending')], manual_follow_up: [] } });
+  assert.deepEqual(shown(), ['Waiting for a decision: sf decision list app T-1. Answer it with sf decision resolve, or abort the job', true, [], ['Abort…']]);
+  assert.deepEqual(page.$('workflow-confirmation').querySelectorAll('[data-wc]').map((node) => node.textContent), ['Yes', 'No']);
+  // Before a stop: no box either, and Abort is the menu's Stop.
+  const limit = { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' };
+  for (const [row, menu] of [
+    [job('running_step', EARLY), ['Pause', 'Stop…']], [job('paused', { ...EARLY, paused: CUT_STEP }), ['Resume', 'Restart…', 'Stop…']], [job('waiting_limit', { ...EARLY, paused: CUT_STEP, limit }), ['Resume now', 'Stop…']],
+  ] as const) {
+    await follow(page, row);
+    assert.deepEqual([page.$('msg').hidden, actLabels(page), menuLabels(page), texts(page.$('composer-sentence')).at(-1)], [true, [], [...menu], noBox], row.state);
+  }
+  // The same stops after Implement: the box, Tell it to go on and the Implementer's words.
+  for (const [code, message, sentence] of [
+    ['workflow_auth_refresh_required', 'The sign-in expired.', 'Sign in to the agent on this machine, then tell it to go on'], ['sandbox_unavailable', sandbox, `${sandbox} Fix it on this machine, then tell it to go on`],
+  ] as const) {
+    await follow(page, job('needs_human', { error: { code, message } }));
+    assert.deepEqual([headTitle(page), page.$('msg').hidden, actLabels(page).includes('Tell it to go on'), page.$('composer-sentence').textContent.includes(noBox)], [sentence, false, true, false], code);
+  }
+});
+
+test('job client: a job at a workflow step before the first change and a completed workflow have no strip of stages and no round, and their empty Changes view names the Stream; a first Implementer turn keeps all three; the Merge request view of a completed one says that it made none', async () => {
+  const limit = { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' };
+  const parked = (extra: Record<string, unknown>): Job => job('waiting_limit', { ...EARLY, paused: CUT_STEP, limit: { ...limit, ...extra } });
+  const inStream = 'There are no published changes. Workflow step results appear in the Stream.';
+  const page = await openJob(detail(job('running_step', EARLY)), (path) => (path === 'api/jobs/app/T-1/changes' ? { base: { ref: 'main', commit: null }, iterations: [] } : undefined), undefined, [], '/changes');
+  for (const [row, word, sentence] of [
+    [job('running_step', EARLY), 'Running a workflow step', 'Running a workflow step'],
+    [job('paused', { ...EARLY, paused: CUT_STEP }), 'Paused', 'Paused by you during a workflow step. Resume goes on; Restart starts the ticket again from its current Task file'],
+    [parked({}), 'Waiting for limits', 'Waiting for limits: the Claude usage limit resets at 03:00 (workflow step). The factory resumes it then; Resume now goes on before the reset'],
+    [parked({ reset_seen: true }), 'Waiting for limits', 'The Claude usage limit reset during a workflow step; the job waits for you. Resume now goes on'],
+    [parked({ kind: 'login' }), 'Waiting for limits', 'Waiting for the Claude login to renew (retry at 03:00, workflow step). Resume now goes on'],
+    [parked({ kind: 'login', reset_seen: true }), 'Waiting for limits', 'The Claude login retry is due (workflow step). Resume now goes on'],
+    [earlyStop('own_step_failed', 'The step read failed.'), 'Waiting for you', 'The step read failed'],
+    [job('completed', { iteration: 0 }), 'Workflow completed', 'Workflow completed'],
+  ] as const) {
+    await follow(page, row);
+    assert.equal(headTitle(page), sentence);
+    assert.deepEqual([facts(page).slice(0, 2), page.$('jhead').querySelectorAll('.strip').length, page.$('scrChanges').textContent], [[word, 'Since 12:05'], 0, inStream], sentence);
+    assert.equal(page.$('job').className, `st-${row.state}`);
+  }
+  await follow(page, job('working', { iteration: 0 }));
+  assert.deepEqual([headTitle(page), facts(page).slice(0, 2), page.$('jhead').querySelectorAll('.strip').length], ['The Implementer is working on iteration 1', ['Working', 'Round 1, since 12:05'], 1]);
+  assert.match(page.$('scrChanges').textContent, /^No iteration has ended yet\. The changes appear here when the Implementer finishes iteration 1;/);
+  // The Merge request view: a step may still lead to a change, a completed workflow has ended.
+  tabOf(page, 'mr').click();
+  await page.flush();
+  const view = (): [string | null, string[]] => [tabOf(page, 'mr').getAttribute('title'), texts(page.$('scrMr').querySelector('.mr-none')!)];
+  await follow(page, job('running_step', EARLY));
+  assert.deepEqual([view()[0], view()[1][0]], ['No merge request yet: the text is written at Clean', 'No merge request yet']);
+  await follow(page, job('completed', { iteration: 0 }));
+  assert.deepEqual(view(), ['This workflow made no merge request', ['No merge request', 'This workflow ended without one. Its results are in the Stream.']]);
+});
+
+test('job client: Retry, Pause and Resume of a workflow step say what they do to it, while the request is out, after it and in the question from another device; Restart and Abort name no Implementer there; Archive of a completed workflow says what stays', async () => {
+  const failed = earlyStop('own_step_failed', 'The step read failed.');
+  const page = await openJob(detail(failed));
+  const status = (): string => page.$('action-status').textContent;
+  const answer = async (action: string, result: Record<string, unknown>): Promise<string> => {
+    page.requests.filter((request) => request.method === 'POST' && request.path === `api/jobs/app/T-1/${action}`).at(-1)!.respond(200, { ok: true, result: { iteration: 0, branch: 'T-1-demo', ...result } });
+    await page.flush();
+    return status();
+  };
+  const press = async (id: string): Promise<void> => {
+    page.$(id).click();
+    await page.flush();
+  };
+  // The confirmation of a menu's action, then Cancel.
+  const asked = (action: string): string => {
+    jobMenuOf(page).click();
+    page.$(`job-${action}`).click();
+    const text = page.$('confirm-text').textContent;
+    page.$('confirm-cancel').click();
+    return text;
+  };
+  await press('retry-button');
+  assert.deepEqual([status(), page.$('retry-button').disabled, page.$('retry-button').getAttribute('title')], ['Starting the workflow step again…', true, 'the workflow step is being started again.']);
+  assert.equal(await answer('retry', { state: 'running_step' }), 'The workflow step runs again.');
+  // The step may have ended by the time of the answer: it was no MR preparation then either.
+  await press('retry-button');
+  assert.equal(await answer('retry', { state: 'completed' }), 'The workflow step runs again.');
+
+  await follow(page, job('running_step', EARLY));
+  assert.equal(asked('abort'), 'Ends the job on branch T-1-demo: its workflow step stops. The branch and its worktree stay as they are.');
+  jobMenuOf(page).click();
+  await press('job-pause');
+  assert.equal(await answer('pause', { state: 'paused', step: 'workflow_step' }), 'Paused during the workflow step: nothing of the job runs; the worktree and the branch T-1-demo stay. Resume goes on from there.');
+
+  await follow(page, job('paused', { ...EARLY, paused: CUT_STEP }));
+  assert.match(asked('restart'), /^Starts T-1 again from its current Task file, as a new job on a fresh worktree and branch from main\. Thrown away: the worktree \/wt\/T-1 with its uncommitted changes \(unless kept below\) and the branch T-1-demo, /);
+  await press('resume-button');
+  assert.equal(await answer('resume', { state: 'running_step', step: 'workflow_step', task_changed: false }), 'Resumed the workflow step.');
+
+  await follow(page, job('completed', { iteration: 0 }));
+  assert.equal(asked('archive'), "Archives the job's record. Any remaining worktree and branch stay in place.");
+
+  // From another device the page asks for the ticket first.
+  page.streams.at(-1)!.emit('jobs', { jobs: [failed], remote: true });
+  await show(page, detail(failed, { confirm_actions: ['retry'] } as Partial<Omit<Detail, 'job'>>));
+  await press('retry-button');
+  assert.deepEqual([page.$('remote-confirm').hidden, page.$('remote-confirm-text').textContent], [false, 'Retry from another device: it runs the workflow step again.']);
+  await press('remote-confirm-cancel');
+
+  // After Implement the same three keep their words.
+  const later = job('needs_human', { error: { code: 'fetch_failed', message: 'git fetch origin main failed.' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [later], remote: false });
+  await show(page, detail(later));
+  assert.match(asked('abort'), /: the Implementer session stops and queued messages are dropped\./);
+  await press('retry-button');
+  assert.deepEqual([status(), page.$('retry-button').getAttribute('title')], ['Preparing the MR again…', 'the MR preparation is being started again.']);
+  assert.equal(await answer('retry', { state: 'preparing_mr' }), 'MR preparation runs again (state preparing_mr).');
+});
+
 // The detail's steps_facts (src/dashboard-payloads.ts stepsFacts), with a test's changes.
 const stepsFacts = (extra: Record<string, unknown> = {}) => ({
   gate_level: 'full', enabled: { claude_review: true, codex_gate: true, tests: true, e2e: false, mr_text: true }, active: [], checks: { tests: null, e2e: null },
@@ -1220,7 +1364,7 @@ test('job client: a paused MR preparation\'s Resume says that it goes on at the 
   }
 });
 
-test('job client: a paused job whose Task file changed says what Resume does with it: a paused MR preparation keeps the previous copy, a paused turn or review is given the change', async () => {
+test('job client: a paused job whose Task file changed says what Resume does with it: a paused MR preparation keeps the previous copy, a paused turn or review is given the change, a paused workflow step reads it', async () => {
   const at = '2026-11-01T10:04:00.000Z';
   const handed = 'Task file changed since the job started: Resume hands the change to the Implementer and the reviewers.';
   const kept = 'Task file changed since the job started: MR preparation goes on with the previous copy.';
@@ -1231,6 +1375,8 @@ test('job client: a paused job whose Task file changed says what Resume does wit
     await show(page, detail(job('paused', { iteration: 1, task_changed: true, paused: { from, step, at } })));
     assert.deepEqual(notices(), [handed], `${from} ${step}`);
   }
+  await show(page, detail(job('paused', { ...EARLY, task_changed: true, paused: CUT_STEP })));
+  assert.deepEqual(notices(), ['Task file changed since the job started: the workflow step reads the new copy on Resume.']);
   await show(page, detail(job('paused', { iteration: 1, task_changed: false, paused: { from: 'preparing_mr', step: null, at } })));
   assert.deepEqual(notices(), []);
 });

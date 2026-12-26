@@ -282,6 +282,80 @@ test('board client: the four columns place every state, one card per ticket; Nee
   assert.deepEqual([page.document.title, page.$('home-count').hidden], ['Software Factory', true]);
 });
 
+test('board client: a job at a workflow step before the first change works or is paused by the step, and its stop opens the job; a completed workflow waits for its archive in a folded group that no count has, and gives way to its ticket while that is queued', async () => {
+  const early = { iteration: 0, early_step: true };
+  const note = 'The worktree /wt/C-1 stays: it has local files or changes.';
+  const jobs = [
+    job('W-1', 'working'), job('W-2', 'running_step', { ...early, cost_usd: 0.5 }),
+    job('P-1', 'paused', { ...early, cost_usd: 0.75, paused: { from: 'running_step', step: 'workflow_step', at: minutesAgo(5) } }),
+    job('X-1', 'aborted'), job('U-1', 'pushed'), job('C-1', 'completed', { iteration: 0, completion_note: note }), job('C-2', 'completed', { iteration: 0 }),
+  ];
+  const page = await openBoard(jobs, [ticket('app/C-1', { job: 'completed' })], { queue: QUEUE });
+  // The running step: among the running jobs, the factory at work, its cost so far.
+  assert.deepEqual(keys(page, 'working').sort(), ['app/W-1', 'app/W-2']);
+  const running = card(page, 'app/W-2');
+  assert.deepEqual(['step', 'now', 'money'].map((name) => part(running, name)!.textContent), ['Running a workflow step', 'Factory running a workflow step', '$0.50 so far']);
+  assert.equal(part(running, 'factory')!.textContent, 'Factory');
+  groupHead(page, 'working:paused').click();
+  assert.equal(part(card(page, 'app/P-1'), 'meta')!.textContent, 'Paused by you during a workflow step');
+  // The completed ones: their group after the stopped jobs, folded, with its number, which no other count has.
+  assert.deepEqual(groups(page, 'you'), ['Stopped, waiting for restart or archive 1 (folded)', 'Completed, waiting for archive 2 (folded)', 'Pushed, waiting for merge 1 (folded)']);
+  assert.deepEqual([page.$('count-you').textContent, page.document.title, keys(page, 'you'), keys(page, 'landed')], ['0', 'Software Factory', [], []]);
+  groupHead(page, 'you:completed').click();
+  assert.deepEqual(keys(page, 'you').sort(), ['app/C-1', 'app/C-2']);
+  assert.deepEqual(['app/C-1', 'app/C-2'].map((key) => [part(card(page, key), 'say')!.textContent, part(card(page, key), 'note')?.textContent, actions(card(page, key))]), [
+    ['Workflow completed.', note, ['Open the results']], ['Workflow completed.', undefined, ['Open the results']],
+  ]);
+  // Its button opens the Stream; the page has no message box, and Archive is the job's only action.
+  button(card(page, 'app/C-1'), 'Open the results')!.click();
+  await page.flush();
+  page.streams.at(-1)!.emit('job', detail(jobs[5]!));
+  await page.flush();
+  assert.deepEqual([onJobPage(page), page.location.hash, page.$('scrStream').hidden, page.$('msg').hidden], [true, '#app/C-1', false, true]);
+  assert.deepEqual([page.$('acts').children.length, page.$('jhead').querySelectorAll('[role="menuitem"]').map((item) => item.textContent)], [0, ['Archive…']]);
+  page.$('jhead').querySelector('[data-back]')!.click();
+  // Queued again: the ticket stands in Waiting with its page, and the card is gone.
+  const tickets = (extra: Record<string, unknown>): void => page.streams.at(-1)!.emit('tickets', ticketsEvent([ticket('app/C-1', { job: 'completed', ...extra })], { queue: QUEUE }));
+  tickets({ queue_position: 1 });
+  assert.deepEqual([keys(page, 'waiting'), keys(page, 'you'), groups(page, 'you')[1]], [['app/C-1'], ['app/C-2'], 'Completed, waiting for archive 1']);
+  card(page, 'app/C-1').click();
+  button(card(page, 'app/C-1'), 'Open the plan')!.click();
+  await page.flush();
+  assert.deepEqual([page.$('ticket').hidden, page.location.hash], [false, '#app/C-1/ticket']);
+  // Its planner waits for an answer: the plan stands in Needs you and counts there.
+  tickets({ queue_position: 1, planner_waiting_since: minutesAgo(8) });
+  assert.deepEqual([keys(page, 'waiting'), keys(page, 'you'), page.$('count-you').textContent], [[], ['app/C-1', 'app/C-2'], '1']);
+  assert.equal(part(card(page, 'app/C-1'), 'say')!.textContent, 'The planner waits for your answer');
+  // Out of the queue the card is back.
+  tickets({});
+  assert.deepEqual([keys(page, 'waiting'), keys(page, 'you').sort(), part(card(page, 'app/C-1'), 'say')!.textContent, page.$('count-you').textContent], [[], ['app/C-1', 'app/C-2'], 'Workflow completed.', '0']);
+
+  // On Home the paused step has its cost and no count of rounds, and the running step is one of the running jobs.
+  const home = await openBoard([...jobs, job('P-2', 'paused', { paused: { from: 'awaiting_review', step: 'gate', at: minutesAgo(5) }, cost_usd: 2 })], [], { hash: '#home' });
+  assert.deepEqual(['app/P-1', 'app/P-2'].map((key) => [part(homeCard(home, key), 'say')!.textContent, part(homeCard(home, key), 'meta')!.textContent]), [
+    ['Paused by you during a workflow step.', '$0.75'], ['Paused by you during iteration 1.', '1 round · $2.00'],
+  ]);
+  assert.match(home.$('home').textContent, /2 jobs running/);
+  assert.equal(homeCard(home, 'app/C-1'), undefined);
+
+  // A stop before the first change: the job's page has its choices. One after Implement and a pending
+  // decision keep their buttons.
+  const cap = { code: 'workflow_edge_cap', message: 'Workflow edge repeat reached limit 1.' };
+  const stopped = [
+    job('E-1', 'needs_human', { ...early, error: { code: 'own_step_failed', message: 'The step read failed.' } }), job('E-2', 'needs_human', { error: { code: 'review_failed', message: 'No verdict.' } }),
+    job('E-3', 'needs_human', { ...early, error: cap }), job('E-4', 'needs_human', { ...early, error: { code: 'decision_requested', message: 'Is that right?' } }), job('E-5', 'needs_human', { error: cap }),
+  ];
+  const [stops, decide] = [await openBoard(stopped, []), await openBoard(stopped, [], { hash: '#home' })];
+  for (const find of [(key: string) => card(stops, key), (key: string) => homeCard(decide, key)]) {
+    assert.deepEqual(stopped.map((row) => [part(find(`app/${row.ticket}`), 'say')!.textContent, ...actions(find(`app/${row.ticket}`))]), [
+      ['Workflow step failed', 'Open the job'], ['Claude review could not run', 'Restart or archive'], ['Workflow stopped', 'Open the job'], ['Waiting for a decision', 'Open the decision'], ['Stopped', 'Restart or archive'],
+    ]);
+  }
+  button(card(stops, 'app/E-3'), 'Open the job')!.click();
+  await stops.flush();
+  assert.deepEqual([onJobPage(stops), stops.location.hash], [true, '#app/E-3']);
+});
+
 test('board client: a Working card says the step, the thin progress, the ready estimate and a positive cost; a parked job its limit; a landing job the factory\'s landing; Paused offers Resume only while the job\'s actions do', async () => {
   const paused = job('P', 'paused', { paused: { from: 'working', step: 'turn', at: minutesAgo(1) }, task_changed: true });
   const jobs = [

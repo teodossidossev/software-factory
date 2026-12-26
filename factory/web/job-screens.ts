@@ -74,7 +74,12 @@ function standingOverride(detail: JobDetail): GateOverride | null {
 }
 
 // Resuming MR preparation keeps the Task copy that preparation began with.
-const TASK_CHANGED = (job: JobRow): string => `Task file changed since the job started: ${job.paused?.from === 'preparing_mr' ? 'MR preparation goes on with the previous copy' : 'Resume hands the change to the Implementer and the reviewers'}.`;
+const TASK_CHANGED = (job: JobRow): string => `Task file changed since the job started: ${job.paused?.from === 'preparing_mr' ? 'MR preparation goes on with the previous copy'
+  : job.early_step === true ? 'the workflow step reads the new copy on Resume' : 'Resume hands the change to the Implementer and the reviewers'}.`;
+
+// A job at a workflow step before the first change, or one whose workflow ended without a delivery,
+// has none of the factory's stages and stands in no round.
+const outsideRounds = (job: JobRow): boolean => job.early_step === true || job.state === 'completed';
 
 function pausedNext(job: JobRow): string {
   const step = job.paused?.step;
@@ -598,6 +603,7 @@ function renderChanges(focusTree?: boolean): void {
   if (index === null) return notice('Loading…');
   if (isCxError(index)) return notice(`Could not load the changes: ${index.error}`);
   const its = itersOf();
+  if (!its.length && outsideRounds(job)) return notice('There are no published changes. Workflow step results appear in the Stream.');
   if (!its.length) return notice(`No iteration has ended yet. The changes appear here when the Implementer finishes iteration ${shownIteration(job) || 1}; until then its edits are in the stream.`);
   if (ui.cx.view !== 'all' && !its.some((x) => x.n === ui.cx.view)) ui.cx.view = 'all';
   if (node.querySelector('#tlist') === null) {
@@ -1269,8 +1275,8 @@ type PromptEntry = Extract<ShownEntry, { t: 'prompt' }>;
 
 const WHO: Readonly<Record<StreamWho, string>> = { implementer: 'Implementer', claude: 'Claude review', codex: 'Codex check', mr: 'MR writer', factory: 'Factory', you: 'You' };
 const STATE_WORD: Readonly<Record<string, string>> = {
-  starting: 'Starting', working: 'Implementing', awaiting_review: 'In review', preparing_mr: 'Writing the MR', needs_human: 'Waiting for you',
-  ready_for_human_review: 'Ready for you', handed_over: 'Handed over to your checkout', paused: 'Paused by you', waiting_limit: 'Waiting for limits', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
+  starting: 'Starting', working: 'Implementing', running_step: 'Running a workflow step', awaiting_review: 'In review', preparing_mr: 'Writing the MR', needs_human: 'Waiting for you',
+  completed: 'Workflow completed', ready_for_human_review: 'Ready for you', handed_over: 'Handed over to your checkout', paused: 'Paused by you', waiting_limit: 'Waiting for limits', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
 };
 // When present, the factory's state text takes precedence over the generic label.
 const STATE_TEXT = (entry: StateEntry): string => {
@@ -1689,7 +1695,7 @@ function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
   const job = live ? shownJob() : null;
   const detail = shownDetail();
   const offer = job === null ? null : cardOffer();
-  const stop = job === null ? stopEntry(entry.stop_code, entry.msg) : stopEntry(job.stop_code, job.error?.message);
+  const stop = job === null ? stopEntry(entry.stop_code, entry.msg) : jobStop(job);
   const decision = (job === null ? entry.stop_kind : job.stop_kind) === 'decision';
   const block = el('div', offer === null ? 'block stop' : 'block stop sf-card');
   const head = el('div', 'bh');
@@ -1857,10 +1863,12 @@ function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
 }
 
 const isWho = (value: unknown): value is StreamWho => typeof value === 'string' && Object.hasOwn(WHO, value);
-function entryHtml(entry: ShownEntry, prevWho: string | null): { node: HTMLElement; label: string } {
+// Among the workflow steps before the first change Claude reads for a step, not as the reviewer. The
+// group tells it, because the entries of a step's session carry iteration 1.
+function entryHtml(entry: ShownEntry, prevWho: string | null, inSteps: boolean): { node: HTMLElement; label: string } {
   const open = ui.open.has(entry.k);
   const who = isWho(entry.who) ? entry.who : 'factory';
-  const label = entry.t === 'state' ? 'State' : entry.t === 'prompt' ? 'Factory' : WHO[who];
+  const label = entry.t === 'state' ? 'State' : entry.t === 'prompt' ? 'Factory' : inSteps && who === 'claude' ? 'Workflow step' : WHO[who];
   const cont = prevWho === label && ['tool', 'text', 'result'].includes(entry.t);
   const lines = entry.t === 'text' ? String(entry.text ?? '').split('\n').length : 0;
   const node = el('li', `e e-${/^[a-z_]+$/.test(String(entry.t)) ? entry.t : 'note'} who-${who}${open ? ' open' : ''}${entry.t === 'tool' && entry.res?.err ? ' err' : ''}${!open && lines > CLAMP_LINES ? ' clamp' : ''}`);

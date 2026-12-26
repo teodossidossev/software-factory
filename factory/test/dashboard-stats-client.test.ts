@@ -486,7 +486,8 @@ test('stats client: the tickets snapshot updates the archived keys; every live s
 
   const states = [['starting', 'Starting', 'run'], ['working', 'Working', 'run'], ['awaiting_review', 'In review', 'run'], ['preparing_mr', 'Preparing merge request', 'run'],
     ['waiting_limit', 'Waiting for limits', 'you'], ['paused', 'Paused', 'off'], ['needs_human', 'Needs you', 'you'], ['ready_for_human_review', 'Ready for you', 'you'],
-    ['handed_over', 'Handed over', 'you'], ['pushed', 'Pushed', 'ok'], ['aborted', 'Aborted', 'bad'], ['failed', 'Failed', 'bad']] as const;
+    ['handed_over', 'Handed over', 'you'], ['pushed', 'Pushed', 'ok'], ['aborted', 'Aborted', 'bad'], ['failed', 'Failed', 'bad'],
+    ['running_step', 'Running a workflow step', 'run'], ['completed', 'Workflow completed', 'ok']] as const;
   const all = await openStats(payload({ jobs: states.map(([state], index) => statsJob(`S-${index}`, { state })) }));
   assert.deepEqual(jobRows(all).map((row) => [row.querySelector('.st-chip')!.textContent, row.querySelector('.st-chip')!.className]),
     states.map(([, label, tone]) => [label, `st-chip st-chip-${tone}`]));

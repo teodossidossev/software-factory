@@ -67,11 +67,15 @@ function renderComposer(): void {
   if (finished) {
     cs.push(el('span', 'muted', 'The message box is hidden on a finished job.'));
   }
+  const earlyStep = job.early_step === true;
+  if (earlyStep) {
+    cs.push(el('span', 'muted', 'A workflow step takes no messages.'));
+  }
   byId('composer-sentence').replaceChildren(...cs);
   renderPlanner(job);
   const card = cardOffer() !== null;
   cardOwned = card;
-  msg.hidden = finished || card;
+  msg.hidden = finished || card || earlyStep;
   msg.disabled = !(job.availability?.say === '' || pausedTurn(job));
   const resumeWord = job.state === 'waiting_limit' ? 'Resume now' : 'Resume';
   msg.placeholder = job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
@@ -80,7 +84,7 @@ function renderComposer(): void {
     && !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''));
   const delivery = shownHere.find((shown) => MR_SCREEN_ACTIONS.includes(shown.action));
   const buttons: HTMLButtonElement[] = shownHere.filter((shown) => !MR_SCREEN_ACTIONS.includes(shown.action))
-    .map((shown) => actionButton(job, shown.action, TRY_AGAIN.includes(shown.action) ? 'Try again' : shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
+    .map((shown) => actionButton(job, shown.action, TRY_AGAIN.includes(shown.action) && !earlyStep ? 'Try again' : shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
   if (delivery !== undefined) {
     buttons.unshift(mrLinkButton(job, `btn${delivery.primary ? ' primary' : ''}`));
   }

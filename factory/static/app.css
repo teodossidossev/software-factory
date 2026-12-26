@@ -138,11 +138,11 @@ code, pre, .mono { font-family: var(--mono); }
 .jhead .t2 { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted); align-items: center; font-variant-numeric: tabular-nums; }
 .jhead .sentence { color: var(--fg); font-weight: 600; display: inline-flex; gap: 6px; align-items: center; }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--s-ended); }
-.st-working .dot, .st-starting .dot { background: var(--s-working); animation: pulse 1.6s infinite; }
+.st-working .dot, .st-starting .dot, .st-running_step .dot { background: var(--s-working); animation: pulse 1.6s infinite; }
 .st-awaiting_review .dot, .st-preparing_mr .dot { background: var(--s-review); }
 .st-needs_human .dot { background: var(--s-human); }
 .st-waiting_limit .dot { background: var(--warn); }
-.st-ready_for_human_review .dot, .st-pushed .dot { background: var(--s-ready); }
+.st-ready_for_human_review .dot, .st-pushed .dot, .st-completed .dot { background: var(--s-ready); }
 .jhead .tools { grid-column: 2; grid-row: 2; display: flex; gap: 8px; align-items: center; }
 .jhead .t2 { grid-column: 1 / -1; }
 .jhead .t1 .title { font-size: 18px; }

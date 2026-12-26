@@ -74,6 +74,9 @@ function rrCounts(findings: readonly ReviewResultFindingRow[]): string {
   return parts.length === 0 ? 'no findings' : parts.join(' · ');
 }
 
+// Only a workflow step before the first change leaves a result in iteration 0.
+const rrIteration = (iteration: number): string => (iteration === 0 ? 'before the first change' : `iteration ${iteration}`);
+
 // Display the recorded path. Strip leading ./ for the Changes lookup so it can find the file.
 // A workspace step's heading gives its name, so omit the step ID from its findings.
 function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, showSource = true): HTMLElement {
@@ -81,8 +84,8 @@ function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, sh
   node.append(el('span', `sev sev-${finding.severity === 'advice' ? 'note' : finding.severity}`, finding.severity));
   if (finding.path === null) {
     node.append(el('span', 'muted', '—'));
-  } else if (iteration === null) {
-    // Task checks are ticket-level, so there is no iteration's Changes view to link to.
+  } else if (iteration === null || iteration === 0) {
+    // A Task check is ticket-level and iteration 0 has no changes, so there is no Changes view to link to.
     node.append(el('span', 'path', finding.line === null ? finding.path : `${finding.path}:${finding.line}`));
   } else {
     const link = pathLink(finding.path, iteration, finding.line ?? undefined);
@@ -295,7 +298,7 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
   const node = el('li', 'finding');
   node.dataset.attempt = result.attempt;
   const [words, chip] = RR_STATUS[result.status] ?? [String(result.status), 'stop'];
-  node.append(el('span', `verdict ${chip}`, words), el('span', 'fid', result.iteration === null ? 'ticket-level' : `iteration ${result.iteration}`));
+  node.append(el('span', `verdict ${chip}`, words), el('span', 'fid', result.iteration === null ? 'ticket-level' : rrIteration(result.iteration)));
   if (RR_COMMAND_STEPS.has(result.step)) {
     rrCommandFacts(node, result);
     return node;
@@ -353,7 +356,7 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElemen
   }
   const block = el('div', 'block');
   block.dataset.ownStep = entry.step;
-  const head = el('div', 'bh', `${name} · iteration ${entry.it} `);
+  const head = el('div', 'bh', `${name} · ${rrIteration(entry.it)} `);
   head.append(el('span', 'muted light', ownStepCounts(entry.comments, entry.to_fix)));
   block.append(head);
   if (entry.summary !== '') {

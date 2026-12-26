@@ -463,8 +463,8 @@ const ST_JOBS_SHOWN = 25;
 const ST_KINDS: Readonly<Record<string, string>> = { job_unusual: 'Unusual job', review_churn: 'Review churn', cost_spike: 'Costly day', stage_failing: 'Stage failing' };
 const ST_OPENS: Readonly<Record<StatsTarget['kind'], string>> = { job: 'Open the job', ticket: 'Open the ticket', digest: 'Open the Digest' };
 const ST_STATES: Readonly<Record<string, readonly [string, string]>> = {
-  starting: ['Starting', 'run'], working: ['Working', 'run'], awaiting_review: ['In review', 'run'], preparing_mr: ['Preparing merge request', 'run'],
-  waiting_limit: ['Waiting for limits', 'you'], paused: ['Paused', 'off'], needs_human: ['Needs you', 'you'], ready_for_human_review: ['Ready for you', 'you'],
+  starting: ['Starting', 'run'], working: ['Working', 'run'], running_step: ['Running a workflow step', 'run'], awaiting_review: ['In review', 'run'], preparing_mr: ['Preparing merge request', 'run'],
+  completed: ['Workflow completed', 'ok'], waiting_limit: ['Waiting for limits', 'you'], paused: ['Paused', 'off'], needs_human: ['Needs you', 'you'], ready_for_human_review: ['Ready for you', 'you'],
   handed_over: ['Handed over', 'you'], pushed: ['Pushed', 'ok'], aborted: ['Aborted', 'bad'], failed: ['Failed', 'bad'],
 };
 const ST_COLUMNS: ReadonlyArray<{ key: StSortKey; name: string; num: boolean }> = [

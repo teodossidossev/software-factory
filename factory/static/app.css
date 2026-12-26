@@ -43,6 +43,7 @@ html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 var(--sans); }
 body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--panel); }
 button { font: inherit; color: inherit; }
+a { color: var(--accent); }
 code, pre, .mono { font-family: var(--mono); }
 /* The commit a push button approves, beside it. */
 .approved-commit { align-self: center; font-size: 12px; color: var(--muted); white-space: nowrap; }

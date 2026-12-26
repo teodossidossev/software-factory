@@ -27,6 +27,9 @@ const RETRY_ORDER: readonly string[] = [
 const retryRank = (code: string): number => (RETRY_ORDER.includes(code) ? RETRY_ORDER.indexOf(code) : RETRY_ORDER.length);
 export const MR_RETRY_CODES: readonly string[] = storedCodesWithAction('retry').filter((code) => !GUARDED_RETRY_STOPS.includes(code)).sort((a, b) => retryRank(a) - retryRank(b));
 
+// The refusal of a Retry after MR preparation published a change that no reviewer saw (mr_conflict_turn).
+export const RETRY_NEEDS_REVIEW = 'The MR preparation published a change that no reviewer saw; tell the Implementer to go on (the iteration is reviewed again).';
+
 const CUT_PREPARATION = {
   mr_interrupted: 'The job was paused while its MR was being prepared; ',
   mr_serve_restarted: 'sf serve restarted and the runner of the job had ended during MR preparation; ',

@@ -154,8 +154,8 @@ test('the park on a usage limit and the resume from it (SF-072): their own lines
   const interrupted = (step: string): string => JSON.stringify({ ts: TS, iteration: 1, type: 'interrupted', step });
   assert.deepEqual(['mr_text', 'mr_rebase', 'move_rebase', 'turn'].map((step) => formatEvent(interrupted(step))), [
     ['10:11:12 [1] The usage limit cut the MR text turn; it runs again on Resume.'],
-    ['10:11:12 [1] The usage limit cut the conflict turn of MR preparation; the rebase was undone and runs again on Resume.'],
-    ['10:11:12 [1] The usage limit cut the conflict turn of the move onto the base; the rebase was undone and runs again on Resume.'],
+    ['10:11:12 [1] The usage limit cut the conflict turn of MR preparation; the rebase was undone.'],
+    ['10:11:12 [1] The usage limit cut the conflict turn of the move onto the base; the rebase was undone.'],
     ['10:11:12 [1] turn interrupted by the pause (no verdict; it runs again on Resume)'],
   ]);
 });

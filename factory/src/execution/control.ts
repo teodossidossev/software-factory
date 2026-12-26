@@ -680,7 +680,7 @@ export class ControlPart {
       case 'resume':
         return this.#resumePaused(workspace, ticket, request.message);
       case 'limit_reset':
-        throw new FactoryError('invalid_state', 'A classic job parked on a usage limit is resumed, not reset by its runner.');
+        throw new FactoryError('invalid_state', 'The workflow resets a usage limit, not this handler.');
       case 'resolve_decision':
       case 'confirm_decision_batch':
         throw classicDecision(request);

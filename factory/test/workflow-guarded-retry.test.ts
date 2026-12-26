@@ -132,14 +132,14 @@ async function refusedBuiltin(current: World, handler: string, stepId: string, a
   });
 }
 
-test('checkGuardedRetry and guardedRetryAt: a workflow run at a guarded stop, no conflict turn, its worktree and no prepared commit', async () => {
+test('checkGuardedRetry and guardedRetryAt: a workflow run at a guarded stop, not after a change that no reviewer saw, its worktree and no prepared commit', async () => {
   const at = (await world(COMMAND_STOP)).job;
   assert.doesNotThrow(() => checkGuardedRetry(at));
   assert.equal(guardedRetryAt(at, { kind: 'retry' }), true);
   assert.equal(guardedRetryAt(at, { kind: 'say' }), false);
   for (const [name, job] of [
     ['agent refusal', { ...at, error: { code: 'sandbox_unavailable', message: 'The workflow agent sandbox could not start: x.' } }],
-    ['conflict turn', { ...at, mr_conflict_turn: true }],
+    ['a change that no reviewer saw', { ...at, mr_conflict_turn: true }],
     ['no worktree', { ...at, worktree: null }], ['prepared commit', { ...at, prepared_commit: 'a'.repeat(40) }], ['running', { ...at, state: 'preparing_mr' }],
   ] as Array<[string, Job]>) {
     assert.throws(() => checkGuardedRetry(job), invalid, name);

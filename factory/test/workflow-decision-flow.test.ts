@@ -2188,7 +2188,7 @@ test('a consumed Retry cut at the stop of a workspace with no test command, befo
   const core = new Core({ stateDir: env.state } as Config, async () => assert.fail('no registry'), () => undefined, '', {});
   const ports = { store: core, locks: core, settings: core };
   const [dir, stopped] = [core.jobs.dir('app', 'T-1'), (await core.jobs.read('app', 'T-1'))!];
-  const message = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry.';
+  const message = 'The workspace has no test command, so the required tests check cannot be met. Add a test_command to the workspace and run sf retry.';
   assert.deepEqual(stopped.error, { code: 'tests_unavailable', message });
   // The stop's request, its Retry consumed, and the runner cut right after it put the job back at the stop the request saved.
   const store = await checkpointStore(ports, stopped);

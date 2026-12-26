@@ -756,7 +756,7 @@ test('Accept over an unavailable check: hidden and refused with invalid_state', 
   const facts = { ledger: [], review: undefined, gate: undefined, mrHost: null };
   const { actions, availability } = jobActions(stopped, facts, new Date());
   assert.deepEqual(actions.map((item) => item.action), ['retry', 'say', 'abort']);
-  assert.match(availability.accept, /^on the workflow engine an Accept counts only over a failed run/u);
+  assert.match(availability.accept, /^an Accept counts only over a failed run/u);
   const e2e = { ...stopped, error: { code: 'e2e_unavailable', message: 'm' } };
   assert.ok(!jobActions(e2e, facts, new Date()).actions.some((item) => item.action === 'accept'));
   // A failed run's stop keeps its Accept.
@@ -1457,7 +1457,7 @@ test('the route check: a step the evaluator selects that the classic continuatio
     assert.equal(answer.go, false);
     const stopped = (await jobs.read('app', 'X-2'))!;
     assert.deepEqual([stopped.state, stopped.error?.code], ['needs_human', 'workflow_route_unsupported']);
-    assert.equal(stopped.error!.message, `The workflow selects the step fix, which the classic continuation here does not run (it runs clean). ${KEEPS_WORKFLOW}`);
+    assert.equal(stopped.error!.message, `The workflow selects the step fix, which the factory does not run at this point (it runs clean). ${KEEPS_WORKFLOW}`);
   } finally {
     await release();
   }

@@ -2,10 +2,9 @@
 // progress strip: from the job record and the events of its current preparation in events.jsonl.
 // The preparation's events are the complete lines after the log's newest complete state change,
 // and count only when that change entered preparing_mr on the job's current iteration; without it
-// only the job record speaks (a conflict turn, else the MR writer). Of those events, the ones of the
-// current iteration are matched by their run, and the first row that applies says who acts:
+// the MR writer acts, since the job record's last change. Of those events, the ones of the current
+// iteration are matched by their run, and the first row that applies says who acts:
 //
-// - a conflict turn (mr_conflict_turn): the Implementer resolves conflicts with the target;
 // - an e2e run started without its end: the Factory runs the end-to-end tests;
 // - an e2e wait without its run's start or end: the Factory waits for the lock's holder's run;
 // - a test run waiting or started without its end (tests, tests_reused): the Factory runs the tests;
@@ -15,8 +14,6 @@
 // payload reads the log backwards to that state change (readPreparation); the job's detail derives
 // it from the log it already read (preparationOf).
 import { open } from 'node:fs/promises';
-import { sitsOnPart } from './builds-on.js';
-import { targetBranch } from './continues.js';
 import type { Job } from './jobs.js';
 import { WORKSPACE_NAME_PATTERN } from './registry.js';
 import { TICKET_PATTERN } from './task-file.js';
@@ -36,7 +33,7 @@ export interface Preparation {
   cypress?: { board: string; detail: string };
 }
 
-type Job4Preparation = Pick<Job, 'iteration' | 'updated_at' | 'mr_conflict_turn' | 'base' | 'continues' | 'builds_on' | 'builds_on_commit'>;
+type Job4Preparation = Pick<Job, 'iteration' | 'updated_at'>;
 type EventLine = Record<string, unknown>;
 
 // What a job's object carries of its preparation: the label, and on the board the Cypress progress;
@@ -208,9 +205,6 @@ function derive(job: Job4Preparation, events: readonly EventLine[], entered: boo
   const made = (who: string, what: string, ts: string | null, cypress?: Preparation['cypress']): Preparation => ({
     now: { who, what, ts }, label: `${what.charAt(0).toUpperCase()}${what.slice(1)}`, ...(cypress !== undefined ? { cypress } : {}),
   });
-  if (job.mr_conflict_turn) {
-    return made('Implementer', `resolving conflicts with ${sitsOnPart(job) ? job.builds_on! : targetBranch(job)}`, job.updated_at);
-  }
   const runs = entered ? runsOf(job, events) : { tests: new Map<string, Run>(), e2e: new Map<string, Run>() };
   const running = newest(runs.e2e, (run) => run.started !== undefined && !run.ended);
   if (running?.started !== undefined) {

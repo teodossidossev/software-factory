@@ -33,6 +33,7 @@ import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { RETRY_NEEDS_REVIEW } from './errors.js';
 import { type CommandHandler, commandPosition } from './workflow-command-launch.js';
 import { stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -60,10 +61,10 @@ export const guardedRetryAt = (job: Job, request: Pick<RunnerRequest, 'kind'>): 
 // whose commit is prepared: prepared). invalid_state otherwise.
 export function checkGuardedRetry(job: Job, prepared = false): void {
   if (!atGuardedStop(job)) {
-    throw new FactoryError('invalid_state', `A guarded Retry needs a workflow job at a guarded stop; the job is ${job.state}${job.error?.code !== undefined ? ` (${job.error.code})` : ''}.`);
+    throw new FactoryError('invalid_state', `A guarded Retry needs a job at a guarded stop; the job is ${job.state}${job.error?.code !== undefined ? ` (${job.error.code})` : ''}.`);
   }
   if (job.mr_conflict_turn === true) {
-    throw new FactoryError('invalid_state', 'The MR preparation ran a conflict turn whose changes no reviewer saw; tell the Implementer to go on (the iteration is reviewed again).');
+    throw new FactoryError('invalid_state', RETRY_NEEDS_REVIEW);
   }
   if (job.worktree === null || (job.prepared_commit !== null) !== prepared) {
     throw new FactoryError('invalid_state', `A guarded Retry needs the job's worktree and no prepared commit; the job is ${job.state} (${job.error?.code ?? 'no code'}).`);

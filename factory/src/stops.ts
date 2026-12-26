@@ -449,7 +449,7 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
       return stopRowOf(job, now)?.row.group === 'simplify' ? '' : 'only when the simplification pass offers suggestions (simplify_offered).';
     case 'accept':
       if (UNAVAILABLE_CHECKS.includes(stopRowOf(job, now)?.code ?? 'other')) {
-        return 'on the workflow engine an Accept counts only over a failed run: Retry runs the check again.';
+        return 'an Accept counts only over a failed run: Retry runs the check again.';
       }
       return acceptable(job, facts, now)
         ? '' : 'only at the Fix round limit, or after the gate or the ledger stopped the job or when the simplification pass offered suggestions, with a clean Claude review (or none on the job).';

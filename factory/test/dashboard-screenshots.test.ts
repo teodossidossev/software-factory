@@ -1025,11 +1025,11 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const skills = jsonOf('/api/skills') as SkillsPayload;
   assert.deepEqual([skills.skills.map(({ name, used_by }) => [name, used_by.length]), skills.missing.map(({ name }) => name), skills.unread], [[['fixture-skill', 1], ['tdd', 1], ['writing-for-agents', 0]], ['prototype'], ['software-factory']]);
   // The preparing jobs on the board: the Factory running the e2e specs with its progress, the
-  // Implementer's conflicts, the MR writer; SF-6's detail with its label and the strip's whole note.
+  // Factory running the tests, the MR writer; SF-6's detail with its label and the strip's whole note.
   const rows = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => row.state === 'preparing_mr');
   assert.deepEqual(rows.map((row) => [row.ticket, row.now?.who, row.preparation_label, row.cypress_progress]), [
     ['SF-6', 'Factory', 'Running the end-to-end tests', 'Cypress: 34 of 81 specs, about 34 min left'],
-    ['SF-7', 'Implementer', 'Resolving conflicts with main', undefined],
+    ['SF-7', 'Factory', 'Running the tests', undefined],
     ['SF-8', 'MR writer', 'Writing the MR text', undefined],
   ]);
   const e2e = jsonOf('/api/jobs/fixture/SF-6') as JobDetail;

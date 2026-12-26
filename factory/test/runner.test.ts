@@ -1391,7 +1391,7 @@ test('the workflow engine over IPC: a workspace without a test command stops at 
     const shown = jobActions(stopped, { ledger: [], review: undefined, gate: undefined, mrHost: null }, new Date());
     assert.equal(stopFields(stopped, new Date()).stop_code, 'tests_unavailable');
     assert.deepEqual(shown.actions.map((action) => action.action), ['retry', 'say', 'abort']);
-    assert.match(shown.availability.accept, /^on the workflow engine an Accept counts only over a failed run/);
+    assert.match(shown.availability.accept, /^an Accept counts only over a failed run/);
   } finally {
     await stop(served);
   }

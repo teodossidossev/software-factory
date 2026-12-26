@@ -311,7 +311,7 @@ export async function movePart(site: CommandSite, scope: { workspace: string; ti
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
   site.guard(job, { kind: 'move' });
   if (job.state !== 'ready_for_human_review') {
-    throw new FactoryError('invalid_state', `The move onto the base needs ready_for_human_review on the workflow engine; ${job.workspace}/${job.ticket} is ${job.state}.`);
+    throw new FactoryError('invalid_state', `The move onto the base needs ready_for_human_review; ${job.workspace}/${job.ticket} is ${job.state}.`);
   }
   if (checkpoint === undefined) {
     throw new FactoryError('invalid_state', NO_MOVE);

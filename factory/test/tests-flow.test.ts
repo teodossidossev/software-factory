@@ -486,7 +486,7 @@ test('a workspace without test_command stops with tests_unavailable before the M
     const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
     assert.deepEqual(stopped.error, {
       code: 'tests_unavailable',
-      message: 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry.',
+      message: 'The workspace has no test command, so the required tests check cannot be met. Add a test_command to the workspace and run sf retry.',
     });
     await assert.rejects(readFile(join(jobDir(env), 'mr.md')), { code: 'ENOENT' });
     assert.equal((await prompts(env)).length, 1, 'no MR text turn');

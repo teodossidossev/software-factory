@@ -178,7 +178,7 @@ test('hook_failed: an ungrouped error row of exactly Restart (primary) then Abor
   assert.notEqual(reason(stopped('hook_failed'), 'accept'), '');
 });
 
-test('a workflow that the engine cannot run: both codes are one ungrouped error row of exactly Restart (primary) then Abort, whatever the review, also after a conflict turn; Retry and Accept unavailable', () => {
+test('a workflow that the engine cannot run: both codes are one ungrouped error row of exactly Restart (primary) then Abort, whatever the review, also after a change that no reviewer saw; Retry and Accept unavailable', () => {
   const reviews: Array<ReviewRecord | undefined> = [CLEAN, FIX, undefined];
   for (const code of ['workflow_route_unsupported', 'workflow_setting_unsupported']) {
     assert.equal(canonicalStop(code, 'The workflow selects the step fix.', NOW), 'workflow_route_unsupported', code);

@@ -503,7 +503,7 @@ export async function floorRetry(
 export function floorRetryAsked(job: Job, kind: string, routable: boolean): boolean {
   const asked = kind === 'retry' && job.state === 'needs_human' && job.error?.code === FLOOR_UNMET;
   if (asked && !routable) {
-    throw new FactoryError('invalid_state', 'sf retry at the quality floor runs the checks again on the workflow, and this run cannot route it; tell the Implementer what to do, or abort the job.');
+    throw new FactoryError('invalid_state', 'sf retry at the quality floor runs the checks again, and this run has no way to them; tell the Implementer what to do, or abort the job.');
   }
   return asked;
 }

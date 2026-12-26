@@ -325,31 +325,25 @@ test('board jobs: a job in MR preparation names its running step from the prepar
       await add({ ts: minutes(start, 9), type: 'e2e', run, outcome: 'passed' });
     }
 
-    // A conflict turn: the Implementer, against the job's target (its base, the branch it continues,
-    // or the ticket it builds on while it sits on that ticket's prepared commit), before any run.
+    // With mr_conflict_turn set, the board's row and the job's page show the run and its progress as without it.
     await add({ ts: minutes(start, 10), type: 'e2e_started', run: 'e5', command: 'npm run e2e', ports: [] });
-    for (const [extra, target] of [
-      [{}, 'main'], [{ continues: 'feature/x' }, 'feature/x'], [{ builds_on: 'T-9', builds_on_commit: 'b'.repeat(40) }, 'T-9'], [{ builds_on: 'T-9', builds_on_commit: null }, 'main'],
-    ] as const) {
-      await jobs.write({ ...preparing, ...extra, mr_conflict_turn: true });
-      assert.deepEqual(await now(), ['Implementer', `resolving conflicts with ${target}`, minutes(start, 0), `Resolving conflicts with ${target}`, undefined], target);
-      assert.equal((await detail()).job.preparation_label, `Resolving conflicts with ${target}`);
+    await add({ ts: minutes(start, 11), type: 'e2e_progress', run: 'e5', n: 2, m: 9, spec: 'b.cy.ts' });
+    for (const mr_conflict_turn of [false, true]) {
+      await jobs.write({ ...preparing, mr_conflict_turn });
+      const label = `mr_conflict_turn ${mr_conflict_turn}`;
+      assert.deepEqual(await now(), ['Factory', 'running the end-to-end tests', minutes(start, 10), 'Running the end-to-end tests', 'Cypress: 2 of 9 specs'], label);
+      const page = await detail();
+      assert.deepEqual([page.job.preparation_label, page.steps_facts.cypress_progress], ['Running the end-to-end tests', 'Cypress: 2 of 9 specs'], label);
     }
-    await jobs.write(preparing);
-    assert.equal((await row()).now.what, 'running the end-to-end tests');
 
     // A stale preparation: the newest state change is not this iteration's entry into preparing_mr
-    // (the job.json moved on before its line, or the line is another iteration's), so only the
-    // conflict turn or the MR writer.
+    // (the job.json moved on before its line, or the line is another iteration's), so the MR writer.
     await jobs.write({ ...preparing, iteration: 2 });
     assert.deepEqual(await now(), ['MR writer', 'writing the MR text', minutes(start, 0), 'Writing the MR text', undefined]);
     await jobs.write(preparing);
     await add({ ts: minutes(start, 11), state: { from: 'preparing_mr', to: 'needs_human' } });
     assert.equal((await row()).now.what, 'writing the MR text');
-    await jobs.write({ ...preparing, mr_conflict_turn: true });
-    assert.equal((await row()).now.what, 'resolving conflicts with main');
     // A cut last line is not the newest state change; a new entry counts from itself on.
-    await jobs.write(preparing);
     await add({ ts: minutes(start, 12), state: { from: 'needs_human', to: 'preparing_mr' } });
     await add({ ts: minutes(start, 13), type: 'e2e_started', run: 'e6', command: 'npm run e2e', ports: [] });
     await appendFile(jobs.eventsPath('app', 'T-1'), JSON.stringify({ ts: minutes(start, 14), iteration: 1, state: { from: 'preparing_mr', to: 'ready_for_human_review' } }));

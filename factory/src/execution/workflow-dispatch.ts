@@ -369,7 +369,7 @@ export class WorkflowDispatch implements RunnerWork {
     this.#arbiter?.kick(() => this.#job(), async (answer, grant) => {
       const job = await this.#job();
       if (job === undefined || oldRun(job)) {
-        throw new FactoryError('invalid_state', 'The job is gone or no longer on the workflow engine.');
+        throw new FactoryError('invalid_state', 'The job is gone or its run is an old one.');
       }
       return this.#carryOut(job, answer.request, await this.#workflow.resolveDecision(job, answer, grant));
     });
@@ -424,7 +424,7 @@ export class WorkflowDispatch implements RunnerWork {
   // A request for a job that is gone: the classic part refuses it, but for the reset and the answers, which are a workflow job's.
   #gone(request: RunnerRequest): Promise<unknown> {
     if (request.kind === 'limit_reset') {
-      throw new FactoryError('invalid_state', 'The workflow\'s limit reset needs a job on the workflow engine; a classic job is resumed.');
+      throw new FactoryError('invalid_state', 'There is no job to reset the usage limit of.');
     }
     if (request.kind === 'resolve_decision' || request.kind === 'confirm_decision_batch') {
       throw classicDecision(request);

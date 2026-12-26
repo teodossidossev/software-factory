@@ -175,10 +175,10 @@ export class UserTurns {
   // message ends a quick fix: its record goes, and the next iteration gets a review round. reopens: the message
   // reopens a risk the arbiter accepted (sf settle fix): it carries the entry, and the ledger is written before it goes.
   // That runs only in its continuation's journal, which makes the ledger's change and the message one piece of work across a cut.
-  // Outside one (a run pinned to the classic engine after the command checked it) it is refused before anything is read or written.
+  // Outside that journal a message with reopens is refused before anything is read or written.
   async sayInRunner(workspaceName: string, ticket: string, message: string, reopens?: Reopens): Promise<{ state: JobState; queued: boolean }> {
     if (reopens !== undefined && journalOf({ workspace: workspaceName, ticket }) === undefined) {
-      throw new FactoryError('invalid_state', 'The run is on the classic engine now. Nothing was changed. Send sf settle again.');
+      throw new FactoryError('invalid_state', 'This risk could not be reopened. Nothing was changed. Send sf settle again.');
     }
     const retry = (await heldPreparation(this.#store.jobs, await this.#store.jobs.read(workspaceName, ticket), message)) ? this.#peers.mr.retryMrInRunner : undefined;
     return retry === undefined ? this.#userTurn(workspaceName, ticket, message, false, reopens) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };

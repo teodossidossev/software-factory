@@ -30,7 +30,7 @@ import type { MrContent, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView } 
 import { MrHostReads } from './mr-host.js';
 import type { MrControl, MrHandover, MrReviews, MrStart, MrStatus, MrTurns } from './mr-peers.js';
 import { landMergeRequest, type MrAction, type RemoteBranch, writeMrEvent } from './mr-landing.js';
-import { cutOffError, MR_RETRY_CODES, mrFailure } from './errors.js';
+import { cutOffError, MR_RETRY_CODES, mrFailure, RETRY_NEEDS_REVIEW } from './errors.js';
 import { lastReviewNotStarted, removeLastReview } from './last-review-step.js';
 import { exists, type Live } from './shared.js';
 import { journaledChoice, journaledLaunch, planLaunch, savedChoice } from './continuation-journal.js';
@@ -411,7 +411,7 @@ export class MrPart {
       throw new FactoryError('invalid_state', `sf retry needs needs_human after a transient MR preparation failure (${MR_RETRY_CODES.join(', ')}) or a failed push (mr_push_failed) or the workflow's quality floor (${FLOOR_UNMET}); ${what}.`);
     }
     if (job.mr_conflict_turn) {
-      throw new FactoryError('invalid_state', 'The MR preparation ran a conflict turn whose changes no reviewer saw; tell the Implementer to go on (the iteration is reviewed again).');
+      throw new FactoryError('invalid_state', RETRY_NEEDS_REVIEW);
     }
     if (job.worktree === null || job.prepared_commit !== null) {
       throw new FactoryError('invalid_state', `sf retry needs the job's worktree and no prepared commit; ${what}${job.worktree === null ? ', without a worktree' : ', with a prepared commit'}.`);

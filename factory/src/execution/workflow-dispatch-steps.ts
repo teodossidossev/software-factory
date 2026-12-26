@@ -424,7 +424,7 @@ export class WorkflowSteps {
     const other = expect === undefined ? undefined : stepIds.find((id) => !expect.includes(handlerOf(workflow, id) ?? ''));
     if (other === undefined || decision.kind === 'needs_human' || decision.kind === 'wait') return undefined;
     const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: other, reason: { code: 'result_needs_human' } };
-    const message = `The workflow selects the step ${other}, which the classic continuation here does not run (it runs ${expect!.join(', ')}). This job keeps the workflow it started with. Change the workflow file, then restart the job (sf restart), or abort it.`;
+    const message = `The workflow selects the step ${other}, which the factory does not run at this point (it runs ${expect!.join(', ')}). This job keeps the workflow it started with. Change the workflow file, then restart the job (sf restart), or abort it.`;
     return this.#stop(job, stopped, boundary, { classic: { code: 'workflow_route_unsupported', message } }).then((stoppedJob) => ({ go: false, job: stoppedJob }));
   }
 
@@ -624,7 +624,7 @@ export class WorkflowSteps {
       const unsupported = [decision.to, ...(plan?.childIds ?? [])].map((id) => resolveAgent(this.#ports.settings.config, current, workflow, checkpoint, id)?.unsupported).find((reason) => reason !== undefined);
       if (unsupported !== undefined) {
         const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: decision.to, reason: { code: 'result_needs_human' } };
-        const message = `The workflow's settings for this step cannot be applied by the classic launch: ${unsupported}. This job keeps the workflow it started with. Change the workflow file, then restart the job (sf restart), or abort it.`;
+        const message = `The workflow's settings for this step cannot be applied: ${unsupported}. This job keeps the workflow it started with. Change the workflow file, then restart the job (sf restart), or abort it.`;
         return { go: false, job: await this.#stop(current, stopped, boundary, { classic: { code: 'workflow_setting_unsupported', message } }) };
       }
       if (plan !== undefined) {

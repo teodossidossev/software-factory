@@ -48,7 +48,7 @@ import {
 import type { ParallelPlan } from './workflow-parallel.js';
 import {
   type AcceptRecord, activeAttempt, activeAttempts, activeJoin, applyAccept, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type DesignProofV1, type E2eBaselineRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, effectRecordOf,
-  existing, freshAttempt, joinFits, markCompleted, nodeIds, parseCheckpoint, parseDecision, planFits, receiptMatches, requireSettled, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation, type WorkflowCheckpointV1,
+  existing, freshAttempt, joinFits, markCompleted, nodeIds, parseCheckpoint, parseDecision, planFits, receiptMatches, requireSettled, safeArtifactPath, type SessionReference, type Usage, type UsageKey, withdrawContinuation, type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
 import { appendEffect, type JournalEffect, type JournalKind, markEffect, stagedForm } from './workflow-continuation-journal.js';
 import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
@@ -606,17 +606,6 @@ export class WorkflowCheckpointStore {
       } else {
         record.proof = { kind: proof.kind };
       }
-      return next;
-    });
-  }
-
-  // The run left the workflow for the classic engine (a quick fix, a move): kept once; a later
-  // supersede of either kind is inert.
-  supersede(kind: Superseded): Promise<WorkflowCheckpointV1> {
-    return this.#change((checkpoint) => {
-      const next = existing(checkpoint);
-      if (next.superseded !== undefined) return undefined;
-      next.superseded = kind;
       return next;
     });
   }

@@ -8,15 +8,14 @@
 // (review_reset review and gate), the going on's restored stop and its publication. It is finalized
 // (continued_at and the request's continued, in one write) once its saved branch reached publication and
 // every effect has its proof. The pickup resumes it from the saved resolution (resumeDecisions), with no
-// answer given again; a second pickup finds it finalized and adds nothing. A run pinned to classic takes
-// no answer, and one left open on it is not carried out.
+// answer given again; a second pickup finds it finalized and adds nothing.
 // One kept without intent goes on as before: replayed when the same answer is given again. The last
 // review's triage (select_comments, dismiss_comments) is carried out by continueTriage
 // (src/execution/workflow-last-review-triage.ts), its pickup replay replayTriage's.
 //
 // Sibling requests (several pending at one stop: an incompatible set frozen manual, a batch answered
 // No): each answer is recorded by itself while another sibling is unanswered, nothing carried out (the
-// job stays at its decision stop, every sibling answerable, nothing advanced or pinned). The answer
+// job stays at its decision stop, every sibling answerable, nothing advanced). The answer
 // that leaves none unanswered carries out the compatible continuation (planSiblings, carrySiblings):
 // the one answer that runs a native command or a triage leads (else the answer just given), as its own
 // resolution's actor (the workflow's edge for either); every other answered
@@ -101,7 +100,7 @@ export async function consumeAnswer(job: Job, store: Store, checkpoint: Workflow
   // Under the frozen fuse's caps (budgetIn: the store's verified snapshot), as the evaluator applies them everywhere.
   const evaluated = going === undefined ? undefined : evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now(), await budgetIn(store)));
   // A rerun that no declared edge takes: the round once more. Never a batch member's applied in place, which has no journal to run in.
-  const again = going === 'review' && evaluated?.kind !== 'decision' && journaled && checkpoint.superseded === undefined;
+  const again = going === 'review' && evaluated?.kind !== 'decision' && journaled;
   const decided = evaluated?.kind === 'decision' ? evaluated.decision : again ? roundAgain((await store.snapshot())!, checkpoint, request) : undefined;
   const original_stop = { code: request.stop_code, message: request.stop_message ?? decisionMessage(job) };
   const kept = { action: handler as ContinuationAction, original_stop, continued_at: null, ...(journaled ? { intent: { iteration: job.iteration, effects: [] } } : {}) };
@@ -296,7 +295,7 @@ async function userSettles(ports: WorkflowPorts, continuations: SettlementContin
     return false;
   }
   const { snapshot, checkpoint } = await validateRecovery(ports, job);
-  return checkpoint !== undefined && checkpoint.superseded === undefined && !confirmedMemberKey(checkpoint, `decision:${answer.resolution.id}`) && takesSettlement(continuations, snapshot.payload);
+  return checkpoint !== undefined && !confirmedMemberKey(checkpoint, `decision:${answer.resolution.id}`) && takesSettlement(continuations, snapshot.payload);
 }
 
 // The ledger the settlements of resolutions leave, in order, nothing written; refused when an entry
@@ -482,7 +481,7 @@ export async function settleMember(ports: WorkflowPorts, job: Job, resolution: W
 // key given: it ran, so it and its request are carried out (a consumption from before continuations
 // were kept has none to mark; a journaled one is finalized once every effect has its proof). key
 // absent: it was refused, or its answer has no route (carryOut); a job still at the stop the request
-// saved, or at the one its going on restored (a follow-up's: causeCode), on a run not pinned, goes back
+// saved, or at the one its going on restored (a follow-up's: causeCode), goes back
 // to decision_requested (no state event), so the consumed answer can be repeated.
 export async function classicRouteEnded(ports: WorkflowPorts, given: Job, requestId: string, key?: string): Promise<void> {
   const job = (await ports.store.jobs.read(given.workspace, given.ticket)) ?? given;
@@ -492,7 +491,7 @@ export async function classicRouteEnded(ports: WorkflowPorts, given: Job, reques
     await finish(ports, job, store, key, checkpoint?.continuations?.[key], requestId);
     return;
   }
-  if (entry !== undefined && checkpoint!.superseded === undefined && job.workflow_superseded === undefined && job.state === 'needs_human' && [entry.request.stop_code, causeCode(entry.request.cause)].includes(job.error?.code ?? '')) {
+  if (entry !== undefined && job.state === 'needs_human' && [entry.request.stop_code, causeCode(entry.request.cause)].includes(job.error?.code ?? '')) {
     await ports.store.jobs.write({ ...job, error: { code: DECISION_REQUESTED, message: decisionMessage(job, entry.request) } });
   }
 }
@@ -561,9 +560,9 @@ function issuedDecision(checkpoint: WorkflowCheckpointV1, request: WorkflowDecis
 // the one they answer in place, so atOriginalStop no longer finds the job there, though neither was
 // carried out. An answer was not while its restored stop is still the job's last journaled write (a
 // state change, or a write of its command's journal, replaces that tag), or was never proved written,
-// and its command's declared decision is not published. None on a run pinned to classic.
+// and its command's declared decision is not published.
 function refusedAtBudget(job: Job, checkpoint: WorkflowCheckpointV1): string[] {
-  if (job.state !== 'needs_human' || !BUDGET_STOPS.includes(job.error?.code ?? '') || job.workflow_superseded !== undefined || checkpoint.superseded !== undefined) {
+  if (job.state !== 'needs_human' || !BUDGET_STOPS.includes(job.error?.code ?? '')) {
     return [];
   }
   return Object.values(checkpoint.decision_requests ?? {}).flatMap((entry) => {
@@ -587,20 +586,10 @@ const issuedCommands = (checkpoint: WorkflowCheckpointV1, answer: ContinuationRe
   .filter(([id, each]) => answer.route === 'classic' && id.startsWith('command:') && each.action === answer.action
     && each.original_stop.code === answer.original_stop.code && each.intent?.iteration === answer.intent?.iteration).map(([id]) => id);
 
-// The open journals of the answers left on a run pinned to classic, each with the stock command it issued: never carried out,
-// wherever the job went since. Not those whose MR preparation launched a Guard Fix: the pickup sends its turn (resumeGuardFix).
-function openWhilePinned(job: Job, checkpoint: WorkflowCheckpointV1): string[] {
-  const launched = (key: string): boolean => ['branch:prepare', 'launch:fix'].every((id) => checkpoint.continuations![key]!.intent?.effects.some((effect) => effectId(effect.kind, effect.selector) === id));
-  return job.workflow_superseded === undefined && checkpoint.superseded === undefined ? [] : Object.entries(checkpoint.continuations ?? {}).flatMap(([key, record]) => {
-    const keys = key.startsWith('decision:') && record.intent !== undefined && record.continued_at === null ? [key, ...issuedCommands(checkpoint, record)] : [];
-    return keys.some(launched) ? [] : keys;
-  });
-}
-
-// The checkpoint without the journals the native budget stop refused (refusedAtBudget) and those open on a pinned run
-// (openWhilePinned), as the pickup of the stock continuations and every finalization read it: none is replayed, dropped or finalized.
+// The checkpoint without the journals the native budget stop refused (refusedAtBudget), as the pickup of the stock
+// continuations and every finalization read it: none is replayed, dropped or finalized.
 export function withoutRefused(job: Job, checkpoint: WorkflowCheckpointV1): WorkflowCheckpointV1 {
-  const refusedKeys = [...refusedAtBudget(job, checkpoint), ...openWhilePinned(job, checkpoint)];
+  const refusedKeys = refusedAtBudget(job, checkpoint);
   return refusedKeys.length === 0 ? checkpoint
     : { ...checkpoint, continuations: Object.fromEntries(Object.entries(checkpoint.continuations ?? {}).filter(([key]) => !refusedKeys.includes(key))) };
 }
@@ -620,7 +609,7 @@ export function restoredReplay(ports: WorkflowPorts, continuations: SettlementCo
       if (checkpoint === undefined || entry === undefined) {
         return { at: job };
       }
-      if (checkpoint.superseded === undefined && (await budgetStopNow(ports.store.jobs, current, snapshot, checkpoint)) !== undefined) {
+      if ((await budgetStopNow(ports.store.jobs, current, snapshot, checkpoint)) !== undefined) {
         await (checkpoint.decisions.applied.includes(key) ? undefined : store.dropContinuation(key));
         return undefined;
       }
@@ -657,7 +646,7 @@ async function refusedPastBudget(ports: WorkflowPorts, job: Job, held: (job: Job
   if (issued !== undefined && job.workflow_decision === issued.id) {
     return false;
   }
-  if (checkpoint !== undefined && checkpoint.superseded === undefined && checkpoint.decisions.pending !== null && [key, issued?.id].includes(checkpoint.decisions.pending.id)) {
+  if (checkpoint !== undefined && checkpoint.decisions.pending !== null && [key, issued?.id].includes(checkpoint.decisions.pending.id)) {
     return refusedStaged(ports, job, snapshot, store);
   }
   return refuseWorkPastBudget(ports, job, snapshot, checkpoint, handler).then(() => false, (error: unknown) => {
@@ -693,7 +682,7 @@ async function refusedStaged(ports: WorkflowPorts, job: Job, snapshot: VerifiedS
 // carries it (a dispute's or an escalation's, the user's own); a confirmed batch's are its own replay's.
 export function answeredSettlement(checkpoint: WorkflowCheckpointV1, payload: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>): { entry: DecisionRequestEntry; resolution: WorkflowDecisionResolution } | undefined {
   const answers: Array<{ entry: DecisionRequestEntry; resolution: WorkflowDecisionResolution }> = [];
-  for (const entry of checkpoint.superseded !== undefined || !disputeRoutes(payload) ? [] : pendingRequests(checkpoint.decision_requests)) {
+  for (const entry of disputeRoutes(payload) ? pendingRequests(checkpoint.decision_requests) : []) {
     const resolution = entry.resolutions.find((each) => each.id === entry.head);
     if (resolution === undefined || handlerOf(entry.request, resolution.action) !== 'settle_findings' || confirmedMemberKey(checkpoint, `decision:${resolution.id}`)) {
       return undefined;
@@ -710,7 +699,7 @@ export function answeredSettlement(checkpoint: WorkflowCheckpointV1, payload: Pi
 // answered again. A refusal is logged and leaves the answers as they are, the user's to give again.
 async function resumeAnswered(ports: WorkflowPorts, continuations: SettlementContinuations, given: Job): Promise<void> {
   const job = (await ports.store.jobs.read(given.workspace, given.ticket)) ?? given;
-  if (job.state !== 'needs_human' || job.error?.code !== DECISION_REQUESTED || job.workflow_superseded !== undefined) {
+  if (job.state !== 'needs_human' || job.error?.code !== DECISION_REQUESTED) {
     return;
   }
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
@@ -730,9 +719,7 @@ async function resumeAnswered(ports: WorkflowPorts, continuations: SettlementCon
 }
 
 // The pickup's resumption of the consumed decisions whose journaled continuation a cut left, nothing
-// answered again (after an answered stop's, resumeAnswered), on an aborted job too; nothing at all on a
-// run pinned to classic, whether job.json or the checkpoint alone has the pin. A stop or workflow route
-// is carried on from its saved resolution (one whose effects all have their proof only finalized); a
+// answered again (after an answered stop's, resumeAnswered), on an aborted job too. A stop or workflow route is carried on from its saved resolution (one whose effects all have their proof only finalized); a
 // settlement or a rerun with no route is refused (carryOut). A classic route held at the stop it
 // restored (or at the hold) has its command carried, outside the lock, as the live dispatch carries it
 // (route: answerRoute with the Retries of guardedReplay and heldReviewReplay, the workflow's gates and
@@ -741,9 +728,6 @@ async function resumeAnswered(ports: WorkflowPorts, continuations: SettlementCon
 // failure is logged and leaves it, guarded, for the next pickup. In the runner; takes the operation lock
 // for each step that changes the job.
 export async function resumeDecisions(ports: WorkflowPorts, continuations: SettlementContinuations, job: Job, checkpoint: WorkflowCheckpointV1, route?: AnswerRoute): Promise<void> {
-  if (job.workflow_superseded !== undefined || checkpoint.superseded !== undefined) {
-    return;
-  }
   await ports.locks.locked(() => resumeAnswered(ports, continuations, job)).catch((error: unknown) => console.error(error));
   for (const entry of Object.values(checkpoint.decision_requests ?? {})) {
     const resolution = entry.consumed === null || entry.continued ? undefined : entry.resolutions.find((each) => each.id === entry.consumed);

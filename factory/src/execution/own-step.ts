@@ -22,7 +22,7 @@
 import { readFile } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
-import { claudeReviews, type Job, type JobStore, now } from '../jobs.js';
+import { claudeReviews, type Job, type JobStore, now, oldRun } from '../jobs.js';
 import { LAST_REVIEW_TIMEOUT_MS, type LastReviewOutput, lastReviewComments, MAX_COMMENTS, ownStepPrompt, runLastReview, skillsMethod } from '../last-review.js';
 import { ownStepEvent, ownStepFailed, type OwnStepOutcome } from '../own-step-result.js';
 import type { Redactor } from '../redact.js';
@@ -109,10 +109,10 @@ const leftOut = (dropped: number): string => (dropped === 0 ? '' : ` (${dropped}
 
 const minutes = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} minutes` : `${ms / 1000} seconds`);
 
-// The recovery data of a job on the workflow engine; undefined on the classic one, and when it proves
+// The recovery data of a job on the workflow engine; undefined for an old run, and when it proves
 // nothing.
 async function recoveryOf(ports: WorkflowPorts, job: Job): Promise<Recovery | undefined> {
-  if (job.engine !== 'workflow' || job.workflow_superseded !== undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  if (oldRun(job) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return undefined;
   }
   return validateRecovery(ports, job).catch((error: unknown) => {
@@ -214,13 +214,13 @@ export async function unsentFix(ports: WorkflowPorts, job: Job): Promise<string 
 
 // The own step's attempt whose answer was not followed to its end: the cursor's, while its decision is
 // not applied, or the one whose decision moved the cursor to a step that was never begun.
-function leftAttempt({ payload: { workflow } }: Recovery['snapshot'], { position, decisions, attempts, superseded }: NonNullable<Recovery['checkpoint']>): { id: string; attempt: AttemptRecord } | undefined {
+function leftAttempt({ payload: { workflow } }: Recovery['snapshot'], { position, decisions, attempts }: NonNullable<Recovery['checkpoint']>): { id: string; attempt: AttemptRecord } | undefined {
   const id = position.attempt ?? decisions.last?.decision.source.attempt ?? '';
   const attempt = attempts[id];
   const decision = `result:${id}`;
   const other = decisions.pending !== null && decisions.pending.id !== decision;
   const followed = position.attempt === null ? decisions.last?.id !== decision : decisions.applied.includes(decision);
-  return superseded !== undefined || attempt === undefined || stepHandler(workflow, attempt.stepId) !== OWN_STEP_HANDLER || other || followed ? undefined : { id, attempt };
+  return attempt === undefined || stepHandler(workflow, attempt.stepId) !== OWN_STEP_HANDLER || other || followed ? undefined : { id, attempt };
 }
 
 // The stop of a runner's pickup that failed (error) while it replayed what such an answer leads to: the
@@ -522,7 +522,7 @@ export class OwnStep {
       return;
     }
     const recovery = await recoveryOf(this.#ports, job);
-    if (recovery?.checkpoint !== undefined && recovery.checkpoint.superseded === undefined) {
+    if (recovery?.checkpoint !== undefined) {
       await settleActive(this.#ports.store.jobs, job, recovery.store, recovery.snapshot.payload.workflow);
     }
   }

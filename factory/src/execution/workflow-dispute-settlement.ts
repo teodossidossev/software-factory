@@ -1,10 +1,10 @@
 // The user's settlement on the workflow engine (ADR 0006, an interrupted step): sf settle, the
-// dashboard's Settle and a user's settle_findings resolution keep an unpinned run on its frozen
+// dashboard's Settle and a user's settle_findings resolution keep the run on its frozen
 // workflow. At a review_disputed or an escalated stop, and for the stop card's batch at a limit
 // (LIMIT_STOPS), the settlement goes on with the job, as below. One entry settled at any other stop, a
-// limit included, starts nothing: its choice is recorded alone (settleNative). Classic runs, pinned
-// runs, a snapshot without the stock review routes (disputeRoutes) and one that declares its own
-// command_settle edge keep their own paths, and so does the user's Fix of a risk the arbiter accepted.
+// limit included, starts nothing: its choice is recorded alone (settleNative). A snapshot
+// without the stock review routes (disputeRoutes) and one that declares its own command_settle edge
+// keep their own paths, and so does the user's Fix of a risk the arbiter accepted.
 // A confirmed batch's member and the arbiter's resolution have a declared settle edge's route alone
 // (workflow-decision-continue.ts's checkAnswerRoute).
 //
@@ -236,7 +236,7 @@ async function provedStop(jobs: JobStore, job: Job, { snapshot, checkpoint }: Si
 // on a workflow that takes no settlement (disputeRoutes). Nothing is written.
 export async function admitResolution(ports: WorkflowPorts, handlers: SettlementHandlers, job: Job, ledger: LedgerEntry[], held: boolean): Promise<boolean> {
   const { snapshot, checkpoint, store } = await validateRecovery(ports, job);
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || !disputeRoutes(snapshot.payload)) {
+  if (checkpoint === undefined || !disputeRoutes(snapshot.payload)) {
     return true;
   }
   const site = { snapshot, checkpoint };
@@ -381,7 +381,7 @@ export async function repairSettles(ports: WorkflowPorts, job: Job, checkpoint: 
 // may lack one), at every stop, since one entry can be settled at each; or a stop answered and not carried out.
 export async function settlementOutstanding(ports: WorkflowPorts, job: Job, site: { snapshot: Pick<VerifiedSnapshot, 'payload'>; checkpoint: WorkflowCheckpointV1 | undefined }): Promise<string[]> {
   const { checkpoint, snapshot } = site;
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || job.workflow_superseded !== undefined || job.state !== 'needs_human') {
+  if (checkpoint === undefined || job.state !== 'needs_human') {
     return [];
   }
   const answered = job.error?.code === DECISION_REQUESTED ? answeredSettlement(checkpoint, snapshot.payload) : undefined;
@@ -445,7 +445,7 @@ export async function settleNative(ports: WorkflowPorts, handlers: SettlementHan
   const { jobs } = ports.store;
   const { checkpoint, store, snapshot } = site;
   const batch = 'offer_id' in request;
-  if (checkpoint.superseded !== undefined || job.state !== 'needs_human' || job.error === undefined || !takesSettlement(handlers, snapshot.payload)) {
+  if (job.state !== 'needs_human' || job.error === undefined || !takesSettlement(handlers, snapshot.payload)) {
     return undefined;
   }
   const { code } = job.error;
@@ -464,7 +464,7 @@ export async function settleNative(ports: WorkflowPorts, handlers: SettlementHan
     kind: 'decided', result: batch ? { state } : { state, id: request.id, status: ledger.find((entry) => entry.id === request.id)!.status, waiting: unsettled(left).map((entry) => entry.id) },
   });
   if (alone) {
-    // As settleInRunner records it: no proof, no continuation, no pin. An event a cut left out is the pickup's to repair (resumeSettlements).
+    // As settleInRunner records it: no proof, no continuation. An event a cut left out is the pickup's to repair (resumeSettlements).
     await jobs.writeLedger(job.workspace, job.ticket, ledger);
     await recordSettle(jobs, job.workspace, job.ticket, job.iteration, ledger, request.id);
     return reply(job.state, ledger);

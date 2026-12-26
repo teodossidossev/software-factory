@@ -1,7 +1,7 @@
 // The workflow engine's side of a job's runner (src/execution/workflow-dispatch.ts routes to it):
 // the validation of a job's recovery data, the pickup after each lock the runner takes, the stop of a
-// job whose recovery data is invalid, the first turn, the user's commands, the pin of a run to the
-// classic engine, and the workflow's own reset of a parked job.
+// job whose recovery data is invalid, the first turn, the user's commands, and the workflow's own reset
+// of a parked job.
 //
 // Validation: the job's frozen workflow (src/workflow-snapshot.ts's readWorkflowSnapshot) and its
 // checkpoint as the store loads it (src/workflow-checkpoint.ts: the snapshot's digest, the job's
@@ -13,8 +13,7 @@
 // with a recover row) with workflow_recovery_invalid, and Send refuses with that error while the data
 // stays invalid.
 //
-// The pickup, under the operation lock as the runner's owner: a missing mirror of the checkpoint's
-// superseded is repaired on job.json first; then src/workflow-recovery.ts's recoverWorkflow replays
+// The pickup, under the operation lock as the runner's owner: src/workflow-recovery.ts's recoverWorkflow replays
 // the checkpoint (an interrupted attempt replaced without a failure, a join's settled children
 // kept, usage settled once per attempt, a decision staged and applied once per ID). An interrupted
 // delivery step is marked interrupted, then left to the classic recovery (mr_serve_restarted, the
@@ -25,15 +24,12 @@
 // A working job whose applied message is lost stops instead of running its turn again without it
 // (workflow-command.ts's refuseLostSay).
 //
-// The pin: the checkpoint's superseded, mirrored on job.json (workflow_superseded). The run is classic
-// from the pin on, whatever the selector says; nothing unpins it. A Guard Fix enters the frozen workflow's
-// Fix step and pins nothing (workflow-guard-fix.ts); on a run pinned in its checkpoint alone it writes the
-// mirror first (pinGuardFix). No command and no decision answer pins: one that no edge takes is refused
-// (workflow-dispatch.ts's noRoute, workflow-decision-continue.ts's noAnswerRoute), and a message at a stop
-// that misses enters an Implementer step of the frozen workflow (workflow-command.ts), but for the stops
-// with a rule of their own. An automatic landing's recovery, its push and its landing pin nothing
-// (workflow-landing-recovery.ts), nor does a part's move onto its base, which goes back to Clean on the
-// workflow (workflow-command.ts's movePart).
+// The run stays on its frozen workflow. A Guard Fix enters its Fix step (workflow-guard-fix.ts). A command or
+// a decision answer that no edge takes is refused (workflow-dispatch.ts's noRoute,
+// workflow-decision-continue.ts's noAnswerRoute), but a message at a stop that misses enters an Implementer
+// step (workflow-command.ts), except at the stops with a rule of their own. An automatic landing's recovery,
+// its push and its landing keep the run there too (workflow-landing-recovery.ts), and a part's move onto its
+// base goes back to Clean (workflow-command.ts's movePart). An old run (runEngine) takes none of these routes.
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
@@ -42,7 +38,6 @@ import { ownedImplementerSession } from '../agent-scratch.js';
 import { handedSays, type RunnerRequest } from '../runner.js';
 import { checkpointRedactor, positionOf, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import { pinClassic, pinGuardFix } from './workflow-pin.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
@@ -67,7 +62,7 @@ import {
 import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { publishHookStop } from './workflow-hook-holds.js';
-import { carriedReplay, guardedReplay, recoveredUntestedStop, repairHeldPin, resumeGuardFix, stoppedUntested } from './workflow-dispatch-pickup.js';
+import { carriedReplay, guardedReplay, recoveredUntestedStop, stoppedUntested } from './workflow-dispatch-pickup.js';
 import { type FrozenLimits, frozenLimit } from './workflow-step-model.js';
 import { visualOutcome } from './workflow-visual.js';
 import { commitDue, dismissedToCommit, replayTriage } from './workflow-last-review-triage.js';
@@ -219,11 +214,10 @@ export class WorkflowRecovery implements WorkflowSide {
   // request. Invalid recovery data is the pickup's stop to report (Send refuses on it); any other
   // failure is logged. Then a confirmed batch's Yes a cut left at its stop (replayAtStop), and the consumed decisions a cut left
   // in their journal, carried on from their saved resolutions (resumeDecisions): also on an aborted run (its Stop), whose other
-  // continuations are archival; none on a run pinned to classic. request: the one the runner is about to judge.
+  // continuations are archival; none for an old run. request: the one the runner is about to judge.
   async reconcile(request?: RunnerRequest): Promise<void> {
-    const { workspace, ticket } = this.#runnerJob();
-    const open = await this.#ports.store.jobs.read(workspace, ticket);
-    const stopped = open === undefined || this.#select(open) !== 'workflow' ? undefined
+    const open = await this.#workflowJob();
+    const stopped = open === undefined ? undefined
       : await validateRecovery(this.#ports, open).catch((error: unknown) => void (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : console.error(error)));
     if (open === undefined || stopped?.checkpoint === undefined) {
       return;
@@ -236,19 +230,17 @@ export class WorkflowRecovery implements WorkflowSide {
       this.#replayed = true;
       return replay(job, key, command);
     };
-    await pickUpContinuations(this.#ports, open, withoutRefused(open, checkpoint), replaying && carriedReplay(checkpoint, restoredReplay(this.#ports, this.#continuations(), replaying)), checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
+    await pickUpContinuations(this.#ports, open, withoutRefused(open, checkpoint), replaying && carriedReplay(checkpoint, restoredReplay(this.#ports, this.#continuations(), replaying)));
     await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
     // An answer's command by the route the live dispatch takes; a Retry that took the job off its stop launched its next step here.
     const { retry, replayVisual } = this.#adapters;
     const retried = retry && (async () => {
       const answered = await retry();
-      this.#replayed ||= (await this.#ports.store.jobs.read(workspace, ticket))?.state !== 'needs_human';
+      this.#replayed ||= (await this.#ports.store.jobs.read(open.workspace, open.ticket))?.state !== 'needs_human';
       return answered;
     });
     const route = guardedReplay(replaying && answerRoute((job, command, kind) => this.command(job, command, kind), replaying), retried, (job) => this.heldStep(job, { kind: 'retry' }));
     await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, heldReviewReplay(this.#ports, route, replayVisual && ((job) => ((this.#replayed = true), replayVisual(job)))));
-    // A run pinned for its Guard Fix whose journal still owes the Fix's turn: sent now, keyed with it.
-    await resumeGuardFix(this.#ports, this.#runnerJob(), this.#adapters.resend);
   }
 
   // The pickup (the file's header). Only in the runner, as the lock's owner.
@@ -266,8 +258,8 @@ export class WorkflowRecovery implements WorkflowSide {
     await this.#ports.locks.locked(async () => {
       const job = await this.#workflowJob();
       if (job === undefined || !PICKUP_STATES.includes(job.state)) {
-        // A held job's lost pin mirror, then its missing budget notes (a decision stop's arbiter settlement), replayed all the same.
-        await (job === undefined ? undefined : repairHeldPin(this.#ports, job).then((held) => replayBudgetNotes(this.#ports, held)));
+        // A held job's missing budget notes (a decision stop's arbiter settlement), replayed all the same.
+        await (job === undefined ? undefined : replayBudgetNotes(this.#ports, job));
         return;
       }
       let recovery: Recovery;
@@ -282,11 +274,6 @@ export class WorkflowRecovery implements WorkflowSide {
       }
       await publishBudgetNotes(this.#ports.store.jobs, job, recovery.snapshot, recovery.checkpoint); // a note the log lacks, replayed
       if (recovery.checkpoint === undefined) {
-        return;
-      }
-      await this.#repairMirror(job, recovery.checkpoint);
-      if (recovery.checkpoint.superseded !== undefined) {
-        // The run is the classic engine's: its checkpoint is not replayed.
         return;
       }
       if (hookStopOf(recovery.checkpoint) !== undefined) {
@@ -434,13 +421,6 @@ export class WorkflowRecovery implements WorkflowSide {
     }
   }
 
-  // job.json's mirror of the checkpoint's superseded, written when missing.
-  async #repairMirror(job: Job, checkpoint: WorkflowCheckpointV1): Promise<void> {
-    if (checkpoint.superseded !== undefined && job.workflow_superseded === undefined) {
-      await this.#ports.store.jobs.write({ ...job, workflow_superseded: checkpoint.superseded });
-    }
-  }
-
   // The first turn: the checkpoint initialized at the frozen workflow's root, its entry decided and
   // its first step's attempt begun. Under the operation lock; a run whose data is invalid stops.
   firstTurn(job: Job): Promise<void> {
@@ -503,7 +483,7 @@ export class WorkflowRecovery implements WorkflowSide {
         throw new FactoryError('invalid_state', published.error.message);
       }
       // The Resume releases a manual reset's hold at the position (at or after the reset).
-      if (recovery.checkpoint !== undefined && recovery.checkpoint.superseded === undefined) {
+      if (recovery.checkpoint !== undefined) {
         await this.#replay(job, recovery, true);
       }
     });
@@ -552,11 +532,10 @@ export class WorkflowRecovery implements WorkflowSide {
     return decisionContinuations(this.#adapters, (current, workflow, id, decision) => this.publish(current, workflow, id, decision), this.#recovering, () => (this.#replayed = true));
   }
 
-  // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing, nor is an answer the native budget stop refused, or one left open on a pinned run (withoutRefused).
+  // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing, nor is an answer the native budget stop refused (withoutRefused).
   async finalize(): Promise<void> {
-    const { workspace, ticket } = this.#runnerJob();
-    const job = await this.#ports.store.jobs.read(workspace, ticket);
-    const recovery = job === undefined || this.#select(job) !== 'workflow' ? undefined : await validateRecovery(this.#ports, job).catch(() => undefined);
+    const job = await this.#workflowJob();
+    const recovery = job === undefined ? undefined : await validateRecovery(this.#ports, job).catch(() => undefined);
     if (job !== undefined && recovery?.checkpoint !== undefined) {
       const { store, checkpoint } = recovery;
       await this.#ports.locks.locked(async () => {
@@ -584,7 +563,7 @@ export class WorkflowRecovery implements WorkflowSide {
   // Go on or a Retry at an agent's hold (agent-holds.ts's atHeldStep): the held step runs again on the frozen workflow. The job goes
   // back to the phase the hold was published from (agent-holds.ts's leaveHold, its refusals first), then the pickup goes on with the unfinished
   // attempt as after a restart, a message that waited at the hold among it, and a review round starts: only its reviewers without a
-  // stored verdict. No command edge, no continuation, no pin, no counter. In the reconcile the pickup itself begins with (a consumed
+  // stored verdict. No command edge, no continuation, no counter. In the reconcile the pickup itself begins with (a consumed
   // Retry), the state change alone: that pickup goes on. Undefined, nothing changed, at any other stop, on a run of the classic
   // engine, and where the recovery data is invalid. Not under the lock, which it takes; only in the runner, whose turns have ended.
   // A Retry at a failed step of MR preparation (atPreparationStop) likewise: that step runs again; native: Clean does, by the
@@ -754,9 +733,6 @@ export function implementerStep(workflow: EffectiveWorkflow, stepId: string): bo
   const actions = workflow.bindings.actions ?? {};
   return node !== undefined && !isGroup(node) && Object.hasOwn(actions, node.action) && ['implement', 'fix'].includes(actions[node.action]!.handler);
 }
-
-// The pins to classic live in src/execution/workflow-pin.ts.
-export { pinClassic, pinGuardFix };
 
 // Whether the cursor's step is replayed by replayVisual: a step after the MR text, which has passed (the
 // last review, its triage, the paired screenshots, a Design review, the evidence check). The saved draft

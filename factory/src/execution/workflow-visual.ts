@@ -472,7 +472,7 @@ export class VisualStep {
     const recovery = await validateRecovery(this.#workflowPorts(), current).catch(() => undefined);
     const checkpoint = recovery?.checkpoint;
     const cursor = checkpoint?.position;
-    return checkpoint !== undefined && checkpoint.superseded === undefined && cursor?.attempt === attempt.id && checkpoint.attempts[attempt.id]?.disposition === 'active'
+    return checkpoint !== undefined && cursor?.attempt === attempt.id && checkpoint.attempts[attempt.id]?.disposition === 'active'
       && stepHandler(recovery!.snapshot.payload.workflow, cursor.stepId) === VISUAL_HANDLER ? current : undefined;
   }
 
@@ -540,7 +540,7 @@ export class VisualStep {
   }
 
   // The advisory verdicts of a just-published capture with differences (src/execution/screenshot-judgement.ts), only
-  // for a run on the workflow engine (the caller checked it is not superseded): started outside the operation and Git
+  // for a run on the workflow engine (runEngine): started outside the operation and Git
   // locks under the job's own handle, recorded under the operation lock while that handle is still this one's. Its
   // failures stay its own: the capture's settlement never sees them. Only under the lock (the handle is set at once).
   #judge(job: Job, attempt: string, judged: NonNullable<Published['judged']>): void {

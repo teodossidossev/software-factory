@@ -2158,7 +2158,7 @@ test('the prompt of the MR text turn names the checks of the iteration in the wo
   await assert.rejects(step.validate(job, live, [], false), SyntaxError);
 });
 
-test('the form of the merge request is the step\'s with the handler mr_text that stands now, else the last one that ran, else the first enabled one; a field it does not state is the factory\'s, and so is every field of a replaced run', async () => {
+test('the form of the merge request is the step\'s with the handler mr_text that stands now, else the last one that ran, else the first enabled one; a field it does not state is the factory\'s, and so is every field of an old run', async () => {
   const world = await mrWorld('mr-form-which', { engine: 'workflow' });
   const { execution, jobs, job } = world;
   const dir = jobs.dir('app', 'T-1');
@@ -2189,8 +2189,8 @@ test('the form of the merge request is the step\'s with the handler mr_text that
     await store.stageDecision('on', { source: positionOf(done), findings: [], iterationDelta: 0, kind: 'advance', to: 'commit', rule: { kind: 'sequential' } });
     assert.equal((await store.applyDecision('on')).position.stepId, 'commit');
     assert.deepEqual(await form(), TWO);
-    // Its run replaced.
-    await store.supersede('move');
+    // An old run: pinned in job.json.
+    await jobs.write({ ...(await jobs.read('app', 'T-1'))!, workflow_superseded: 'move' });
     assert.deepEqual(await form(), FACTORYS);
   } finally {
     await taken.held.release();

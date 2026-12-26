@@ -179,11 +179,10 @@ export class StartPart {
       await (startRunners ? runners.ensure(found.workspace, found.ticket) : undefined);
       return;
     }
-    // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data, pinned before a classic delivery recovery; the agents' scratch of a job no runner holds reconciled for its run (agent-scratch.ts).
+    // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data; the agents' scratch of a job no runner holds reconciled for its run (agent-scratch.ts).
     await (owned ? undefined : pickUpAgentScratch(this.#store.jobs.dir(found.workspace, found.ticket), found));
     const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);
-    // The pickup writes a pin that stood in the checkpoint alone into job.json: an old run from then on.
-    if (job === undefined || (await this.#recoverOldRun(job, owned))) {
+    if (job === undefined) {
       return;
     }
     // A step of the hand-over cut off, before the job's generic handling; left alone

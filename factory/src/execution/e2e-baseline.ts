@@ -42,7 +42,7 @@ import { budgetOf } from '../workflow-checkpoint-budget.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { evaluateCommand, type WorkflowDecision } from '../workflow-evaluator.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import type { Job } from '../jobs.js';
+import { type Job, oldRun } from '../jobs.js';
 import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, removeCheckWorktree, removeLeftovers } from '../merge-check.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { configFingerprint, firstChange } from '../test-command.js';
@@ -104,20 +104,16 @@ function loggedCode(error: unknown): string {
   return typeof code === 'string' ? code : 'an error inside the factory';
 }
 
-// Whether the job's frozen workflow opts its e2e command into the comparison: a workflow claim (its
-// stored engine) not pinned to classic, whose verified snapshot's e2e step (stepId when given, else
-// the one the job's e2e run belongs to: e2eStepOf, the running or stopped one of several) names a
-// command binding of the registry's e2e_command with baseline frozen_target (stepOptsIn). False
-// whenever that cannot be read.
+// Whether the job's frozen workflow opts its e2e command into the comparison: a run that is no old one
+// (oldRun), whose verified snapshot's e2e step (stepId when given, else the one the job's e2e run
+// belongs to: e2eStepOf, the running or stopped one of several) names a command binding of the
+// registry's e2e_command with baseline frozen_target (stepOptsIn). False whenever that cannot be read.
 export async function baselineOptIn(ports: WorkflowPorts, job: Job, stepId?: string): Promise<boolean> {
-  if (job.engine !== 'workflow' || job.workflow_superseded !== undefined) {
+  if (oldRun(job)) {
     return false;
   }
   try {
     const recovery = await validateRecovery(ports, job);
-    if (recovery.checkpoint?.superseded !== undefined) {
-      return false;
-    }
     const workflow = recovery.snapshot.payload.workflow;
     return stepOptsIn(workflow, stepId ?? e2eStepOf(recovery.checkpoint, workflow));
   } catch (error) {
@@ -206,7 +202,7 @@ export const OPTED_RETRY_REFUSAL = 'sf retry of an e2e step that compares agains
 // The classic Retry would resolve a new target, so one the workflow declares no Retry edge for is refused
 // (invalid_state) here.
 export async function optedRetryAt(ports: WorkflowPorts, job: Job, kind: string, checkpoint: WorkflowCheckpointV1 | undefined, declared: boolean): Promise<boolean> {
-  const opted = kind === 'retry' && job.error?.code === E2E_UNAVAILABLE && checkpoint !== undefined && checkpoint.superseded === undefined && (await baselineOptIn(ports, job));
+  const opted = kind === 'retry' && job.error?.code === E2E_UNAVAILABLE && checkpoint !== undefined && (await baselineOptIn(ports, job));
   if (opted && !declared) {
     throw new FactoryError('invalid_state', OPTED_RETRY_REFUSAL);
   }
@@ -305,8 +301,7 @@ export async function workflowRetryRequest(ports: WorkflowPorts, job: Job, reque
 // decisions.applied and decisions.last that disagree, included),
 // or with recovery data that does not validate, the job stops at the
 // guarded recovery stop (stopInvalidRecovery) and neither Fix is sent. Every other
-// replay (a run pinned to classic, superseded, included) is the classic Fix of the failed run: the Tests Fix of a
-// failed tests record first (onto the target where the worktree may go there: failedRunFix), else the E2E Fix of a
+// replay is the classic Fix of the failed run: the Tests Fix of a failed tests record first (onto the target where the worktree may go there: failedRunFix), else the E2E Fix of a
 // failed e2e record, each noting its record's file. A Fix saved already goes on as saved, whatever this one says.
 // With no failed record, resume: the Fix a merge's conflict saved (test-step.ts), whose decision no failed run made.
 export async function replayCheckFix(
@@ -322,7 +317,7 @@ export async function replayCheckFix(
     await stopInvalidRecovery(ports, job);
     return;
   }
-  const checkpoint = recovery.checkpoint?.superseded === undefined ? recovery.checkpoint : undefined;
+  const { checkpoint } = recovery;
   const failure = checkpoint === undefined ? undefined : await appliedFailure(ports.store.jobs.dir(job.workspace, job.ticket), recovery.snapshot.payload.workflow, checkpoint);
   const tests = await ports.store.jobs.readTests(job.workspace, job.ticket, job.iteration, 'tests').catch(() => undefined);
   const e2e = await ports.store.jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e').catch(() => undefined);

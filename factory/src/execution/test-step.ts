@@ -87,8 +87,7 @@ function commandInMessage(command: string): string {
 // The stop of a test run that could not happen (tests_unavailable, or a guarded run's
 // command_unavailable): its reason first, on a line of its own (the dashboard's sentence quotes the
 // first line); a run on the merge says where it ran. engine: the job's run's; only a classic run
-// offers the Accept, and never at a typed stop (record.stop_code), which a run pinned to classic
-// reaches too.
+// offers the Accept, and never at a typed stop (record.stop_code).
 function unavailableMessage(record: TestsRecord, iteration: number, engine: Engine): string {
   const merged = record.merged_into;
   const where = merged === undefined ? '' : ` It ran on the change merged into ${merged.ref} (${merged.commit.slice(0, 12)}), in a new worktree: the command must install or link what it needs there.`;

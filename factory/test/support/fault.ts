@@ -20,7 +20,7 @@
 // (finalizeContinuation), ledger (writeLedger), override (writeGateOverride), simplify
 // (writeSimplify), tests (writeTests, by its kind), fixledger (writeFixLedger), fixbody (writeFix),
 // task (the Task file: killed as its fix_added is about to be appended, the Task written), write
-// (job.json, by its state), supersede (the checkpoint's pin to classic, by its kind), launched (a
+// (job.json, by its state), launched (a
 // prompt record keyed with a continuation's launch), prompt (a Say's marked prompt record: the cut
 // between prompt and response), guard (a Guard Fix's entry into its step, after each part: closed, the
 // first interruption that leaves no attempt active, whoever made it; facts, killed as the entry's decision is about to be
@@ -175,9 +175,6 @@ function install(each: string): void {
       break;
     case 'write':
       patch(jobs, 'write', (args) => args[0]?.state === match);
-      break;
-    case 'supersede':
-      patch(store, 'supersede', (args) => args[0] === match);
       break;
     case 'guard':
     case 'review': {

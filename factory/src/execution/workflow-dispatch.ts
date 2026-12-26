@@ -1,11 +1,9 @@
 // The engine a job runs on and the routing of the runner's work between the two engines (ADR 0006):
 // Execution's apply, resume, recover, idle and stop come here. jobEngine is production's selector
 // and answers the engine frozen in the job's claim; ExecutionOptions.engine injects another (a test). A
-// run pinned to classic (job.workflow_superseded: the classic recovery of an interrupted delivery step
-// or, by an earlier version, a move, a quick fix or a command the workflow misses, mirrored from the
-// checkpoint's superseded) is classic whatever the selector says; nothing unpins it. A run that is not on
-// the workflow engine is an old run: every request for it is refused in the same words (refuseOldRun), and
-// recover, reconcile, finalize and resume do nothing for it.
+// run whose saved job.json carries workflow_superseded, which nothing here writes, is classic whatever the
+// selector says (runEngine). A run that is not on the workflow engine is an old run: every request for it is
+// refused in the same words (refuseOldRun), and recover, reconcile, finalize and resume do nothing for it.
 //
 // On the workflow engine (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's
 // side): the runner's pickup recovers the workflow after each lock it takes (recover), before it
@@ -89,7 +87,7 @@ export type EngineSelector = (job: Job) => Engine;
 // The production selector reads the engine frozen in the job record. An absent engine means classic.
 export const jobEngine: EngineSelector = (job) => job.engine ?? 'classic';
 
-// The engine of the job's run: classic once pinned (workflow_superseded), else the selector's.
+// The engine of the job's run: classic where its record is pinned (workflow_superseded), else the selector's.
 export const runEngine = (select: EngineSelector, job: Job): Engine => (job.workflow_superseded !== undefined ? 'classic' : select(job));
 
 // The refusal of a command on an old run: the saved record of a run on the classic engine or pinned to it. Nothing goes
@@ -99,7 +97,7 @@ export function classicRunGone(job: Pick<Job, 'workspace' | 'ticket'>): FactoryE
   return new FactoryError('invalid_state', `This run was made on the classic engine, which is gone. Start again with the files: sf abort ${workspace} ${ticket}, then sf restart ${workspace} ${ticket} --keep-files.`);
 }
 
-// Refuses an old run (classicRunGone), by job.json alone: a pin that stands only in the checkpoint is its pickup's to mirror.
+// Refuses an old run (classicRunGone), by job.json alone: a pin that stands only in the checkpoint does not count.
 export function refuseOldRun(select: EngineSelector, job: Job): void {
   if (runEngine(select, job) !== 'workflow') {
     throw classicRunGone(job);
@@ -312,8 +310,8 @@ export interface WorkflowSide {
   confirmDecisionBatch?(job: Job, request: BatchRequest): Promise<Confirmed>;
   // A classic-route continuation whose command ran: it and its request carried out (once).
   classicContinued(job: Job, requestId: string, key: string): Promise<void>;
-  // A classic-route continuation whose command was refused: the job, still at the saved stop on
-  // an unpinned run, back at decision_requested (no state event).
+  // A classic-route continuation whose command was refused: the job, still at the saved stop,
+  // back at decision_requested (no state event).
   classicRefused(job: Job, requestId: string): Promise<void>;
   // RunnerWork.finalize's: the journaled continuations whose effects all have their proof, finalized; absent: nothing.
   finalize?(): Promise<void>;
@@ -514,7 +512,7 @@ export class WorkflowDispatch implements RunnerWork {
     // A quick fix takes a message's route: its change is judged at the end of its turn (quick-fix-step.ts).
     const kind = request.kind === 'quick_fix' ? 'say' : commandOf(request);
     // A guarded stop's Retry (workflow-guarded-retry.ts), one that runs Clean again (heldStep's native), and Go on at a
-    // reviewer's after hook's guarded stop (rerunHeldRound: the round runs again), stay on the workflow: no command evaluated, no pin.
+    // reviewer's after hook's guarded stop (rerunHeldRound: the round runs again), stay on the workflow: no command evaluated.
     const rerun = request.kind === 'say' && atGuardedStop(job) && (await this.#workflow.heldRoundGoOn?.(job, request.message)) === true;
     if (kind === undefined || guardedRetryAt(job, request) || rerun || review || held === 'native') {
       return this.#classic.apply(request);
@@ -524,11 +522,11 @@ export class WorkflowDispatch implements RunnerWork {
       return routed.result;
     }
     if (routed.kind === 'continue') {
-      // A stock command edge: the classic handler is the continuation's adapter, never pinned.
+      // A stock command edge: the classic handler is the continuation's adapter.
       return this.#continueOnFirstChange(job, routed.key, () => this.#classic.apply(request, id));
     }
     // No route: refused by the job as it is now, since a turn or a landing may have ended while the command waited for the
-    // lock. One that pinned the run meanwhile left an old run.
+    // lock.
     const now = (await this.#job()) ?? job;
     refuseOldRun(this.#select, now);
     // A message whose job went to working meanwhile goes into its turn.
@@ -612,10 +610,9 @@ export class WorkflowDispatch implements RunnerWork {
     await this.#arbiter?.settled();
   }
 
-  // A held Say's journal binding: the workflow side's for a job claimed on the workflow engine, a run
-  // pinned to classic since included (its open journal still binds the Say), else none.
+  // A held Say's journal binding: the workflow side's for a run on the workflow engine, else none.
   async sayBinding(id: string): Promise<{ sha256: string; continuation: string } | undefined> {
-    const job = await this.#job();
-    return job === undefined || this.#select(job) !== 'workflow' ? undefined : this.#workflow.sayBinding?.(job, id);
+    const job = await this.#workflowJob();
+    return job === undefined ? undefined : this.#workflow.sayBinding?.(job, id);
   }
 }

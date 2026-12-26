@@ -469,15 +469,16 @@ const editCheckpoint = async (dir: string, edit: (value: Record<string, any>) =>
   await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(value));
 };
 
-test('v1 compatibility: a checkpoint without the bound fields, joins or superseded loads; supersede is kept once and mirrors nothing else', async () => {
+test('v1 compatibility: a checkpoint without the bound fields, joins or superseded loads; a saved superseded value loads', async () => {
   const dir = await jobDir();
   const store = new WorkflowCheckpointStore(dir, JOB, plain);
   await asRunner(dir, async () => {
     await store.initialize(at('a'), context());
     const plainFile = JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as Record<string, unknown>;
     assert.equal('joins' in plainFile || 'superseded' in plainFile, false);
-    assert.equal((await store.supersede('quick_fix')).superseded, 'quick_fix');
-    assert.equal((await store.supersede('move')).superseded, 'quick_fix');
+    await editCheckpoint(dir, (value) => {
+      value.superseded = 'quick_fix';
+    });
     assert.equal((await store.load())!.superseded, 'quick_fix');
   });
   await editCheckpoint(dir, (value) => {

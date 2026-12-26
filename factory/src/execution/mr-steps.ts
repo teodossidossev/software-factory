@@ -53,7 +53,7 @@ import { e2eRetryPin } from './e2e-baseline.js';
 import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { checkpointStore, pinGuardFix } from './workflow-dispatch-recovery.js';
+import { checkpointStore, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE } from './workflow-dispatch-recovery.js';
 import { jobEngine, refuseOldRun } from './workflow-dispatch.js';
 import { moveGoesOn } from './workflow-command.js';
 import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
@@ -553,10 +553,12 @@ export class MrPart {
       return { state: next.state, iteration: next.iteration, branch: next.branch };
     }
     if (clean.kind === 'fix') {
-      // Asked before anything of the Fix is written: a workflow run's Guard Fix enters its frozen workflow's step
-      // (takesGuardFix, workflow-guard-fix.ts); one that cannot take it is pinned to classic (delivery, pinGuardFix); a classic claim's changes nothing.
-      const fixing = (await this.#settings.steps?.takesGuardFix?.(job)) === true ? job : await pinGuardFix(this.#workflowPorts(), job);
-      const { iteration } = await this.#peers.turns.fix(fixing, clean.content, { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...clean.workspace, guard: clean.guarded } });
+      // Asked before anything of the Fix is written: a Guard Fix enters its frozen workflow's step (takesGuardFix,
+      // workflow-guard-fix.ts). The question itself throws where the workflow has none; a run it leaves out gets no Fix either.
+      if ((await this.#settings.steps?.takesGuardFix?.(job)) !== true) {
+        throw new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
+      }
+      const { iteration } = await this.#peers.turns.fix(job, clean.content, { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...clean.workspace, guard: clean.guarded } });
       return { state: 'working', iteration, branch: job.branch };
     }
     const { workspace, target, afterTextTurn } = clean;

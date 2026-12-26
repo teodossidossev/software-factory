@@ -36,7 +36,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { FactoryError } from '../errors.js';
 import { findBwrap } from '../gate.js';
-import type { Job } from '../jobs.js';
+import { type Job, oldRun } from '../jobs.js';
 import { configDir } from '../registry.js';
 import { evidenceBytes } from '../result-evidence.js';
 import { RESULT_SEVERITIES, type ResultEvidence, type ReviewResult } from '../review-results.js';
@@ -444,11 +444,11 @@ async function hookDenials(ports: WorkflowPorts, job: Job): Promise<readonly str
 }
 
 // The site of a step's hooks for the job's attempt at a position (the recovery data read now): none
-// for a classic claim, a pinned run, a job without a worktree or recovery data that does not verify
+// for an old run (oldRun), a job without a worktree or recovery data that does not verify
 // (its own checks stop the job), a prelaunch position, or a step without hooks of the triggers given.
 // root: the settings folder (default configDir()).
 export async function hookSiteFor(ports: WorkflowPorts, job: Job, position: { stepId: string; attempt: string | null }, triggers: readonly HookTrigger[], signal: AbortSignal, root: string = configDir()): Promise<HookSite | undefined> {
-  if (job.engine !== 'workflow' || job.workflow_superseded !== undefined || job.worktree === null || position.attempt === null) {
+  if (oldRun(job) || job.worktree === null || position.attempt === null) {
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => {
@@ -460,7 +460,7 @@ export async function hookSiteFor(ports: WorkflowPorts, job: Job, position: { st
   const checkpoint: WorkflowCheckpointV1 | undefined = recovery?.checkpoint;
   const workflow = recovery?.snapshot.payload.workflow;
   const step = workflow === undefined ? undefined : stepOf(workflow, position.stepId);
-  if (recovery === undefined || checkpoint === undefined || checkpoint.superseded !== undefined || step === undefined || triggers.every((trigger) => triggerHooks(step, trigger).length === 0)) {
+  if (recovery === undefined || checkpoint === undefined || step === undefined || triggers.every((trigger) => triggerHooks(step, trigger).length === 0)) {
     return undefined;
   }
   const at = { stepId: position.stepId, attempt: position.attempt };

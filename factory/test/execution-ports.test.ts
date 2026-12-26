@@ -6,6 +6,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { Execution } from '../src/execution.js';
 import type { Workspace } from '../src/registry.js';
+import { writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
@@ -18,6 +19,7 @@ import type { LastReviewComment } from '../src/last-review.js';
 import { REVIEWER } from '../src/review.js';
 import { Core } from '../src/execution/core.js';
 import { moveParts } from '../src/execution/archive.js';
+import { pendingFixLaunch } from '../src/execution/continuation-effects.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort } from '../src/execution/ports.js';
 import type { RunningReview } from '../src/execution/shared.js';
 import { StartPart, type StartPeers } from '../src/execution/start.js';
@@ -25,7 +27,7 @@ import { StatusPart } from '../src/execution/status.js';
 import {
   type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, WorkflowDispatch, type WorkflowSide, type WorkflowStop, workflowStop,
 } from '../src/execution/workflow-dispatch.js';
-import { checkpointStore, pinClassic, servePickup, workflowReplay, validateRecovery, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { checkpointStore, servePickup, workflowReplay, validateRecovery, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { tryLock } from '../src/pid-lock.js';
 import { enqueue, lockPath, type RunnerWork } from '../src/runner.js';
 import { checkPushOids, readyStep } from '../src/execution/workflow-dispatch-adapters.js';
@@ -546,18 +548,17 @@ test('validation and the first turn: no snapshot is invalid; a snapshot without 
   }
 });
 
-test('the pickups: sf serve leaves owned, classic, paused and parked jobs, and stops a running workflow job whose data is invalid; the runner\'s pickup does the same', async () => {
+test('the pickups: sf serve leaves owned, paused and parked jobs, and stops a running workflow job whose data is invalid; the runner\'s pickup does the same', async () => {
   const { jobs, ports, changes } = await workflowPorts(workflowAll);
   for (const [ticket, state] of [['P-1', 'awaiting_review'], ['P-2', 'paused'], ['P-3', 'waiting_limit'], ['P-4', 'preparing_mr']] as const) {
     await jobs.write(job(ticket, { state, iteration: 1 }));
   }
   // Left to the classic handling: the job given back as it is.
-  const left = async (ticket: string, owned: boolean, at: WorkflowPorts = ports): Promise<void> => {
+  const left = async (ticket: string, owned: boolean): Promise<void> => {
     const found = (await jobs.read('app', ticket))!;
-    assert.equal(await servePickup(at, found, owned), found);
+    assert.equal(await servePickup(ports, found, owned), found);
   };
   await left('P-1', true);
-  await left('P-1', false, { ...ports, settings: { config: ports.settings.config } });
   await left('P-2', false);
   await left('P-3', false);
   assert.deepEqual(changes, []);
@@ -571,35 +572,77 @@ test('the pickups: sf serve leaves owned, classic, paused and parked jobs, and s
   assert.deepEqual((await jobs.read('app', 'P-4'))!.error, { code: 'workflow_recovery_invalid', message: 'Workflow recovery data is missing or invalid.' });
 });
 
-test('the pin: a workflow run\'s checkpoint records superseded once and job.json mirrors it; a classic or pinned run is left as it is; pickup repairs a missing mirror', async () => {
+test('sf serve\'s pickup reads the recovery data of a working job up to four times, 100 ms apart, before it stops the job; another error is thrown at once, and other states read once', async (t) => {
+  const { jobs, ports, changes } = await workflowPorts(workflowAll);
+  // A working job on a valid checkpoint, whose bytes are then broken.
+  const working = async (ticket: string): Promise<{ record: Job; file: string; bytes: string }> => {
+    const record = job(ticket, { worktree: '/work/app' });
+    await jobs.write(record);
+    await frozen(jobs, ticket);
+    await enqueue(jobs.dir('app', ticket), { kind: 'turn', prompt: 'p' });
+    const taken = await tryLock(lockPath(jobs.dir('app', ticket)));
+    assert.ok('held' in taken);
+    await new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket }), async () => undefined).firstTurn(record);
+    await taken.held.release();
+    const file = join(jobs.dir('app', ticket), CHECKPOINT_FILE);
+    const bytes = await readFile(file, 'utf8');
+    await writeFile(file, '{');
+    return { record, file, bytes };
+  };
+  const [mended, broken, waiting] = [await working('R-1'), await working('R-2'), await working('R-3')];
+  let pauses: number[] = [];
+  let duringPause = (): void => undefined;
+  t.mock.method(globalThis, 'setTimeout', (resolve: () => void, ms: number) => {
+    pauses.push(ms);
+    duringPause();
+    return setImmediate(resolve);
+  });
+  // Readable again at the fourth read: nothing stops.
+  duringPause = () => (pauses.length === 3 ? writeFileSync(mended.file, mended.bytes) : undefined);
+  assert.equal(await servePickup(ports, mended.record, false), mended.record);
+  assert.deepEqual([pauses, changes], [[100, 100, 100], []]);
+  // Unreadable four times: the job stops.
+  [pauses, duringPause] = [[], () => undefined];
+  assert.equal(await servePickup(ports, broken.record, false), undefined);
+  assert.deepEqual([pauses, changes.splice(0)], [[100, 100, 100], [['working', 'needs_human', 'recover', 'workflow_recovery_invalid']]]);
+  // One read in another state, and none after an error that is not about the recovery data.
+  pauses = [];
+  const reviewed: Job = { ...waiting.record, state: 'awaiting_review', iteration: 1 };
+  await jobs.write(reviewed);
+  assert.equal(await servePickup(ports, reviewed, false), undefined);
+  assert.deepEqual([pauses, changes.splice(0)], [[], [['awaiting_review', 'needs_human', 'recover', 'workflow_recovery_invalid']]]);
+  const failing = Object.assign(Object.create(jobs) as JobStore, { dir: () => { throw new Error('No disk.'); } });
+  await assert.rejects(servePickup({ ...ports, store: { ...ports.store, jobs: failing } }, mended.record, false), { message: 'No disk.' });
+  assert.deepEqual([pauses, changes], [[], []]);
+});
+
+test('the key of a cut-off Fix launch is found over a checkpoint that cannot be read for a moment: up to four reads, 100 ms apart', async (t) => {
   const { jobs, ports } = await workflowPorts(workflowAll);
-  const running = job('Q-1', { worktree: '/work/app' });
-  await jobs.write(running);
-  await frozen(jobs, 'Q-1');
-  await enqueue(jobs.dir('app', 'Q-1'), { kind: 'turn', prompt: 'p' });
-  const held = await tryLock(lockPath(jobs.dir('app', 'Q-1')));
+  const working = job('F-1', { engine: 'workflow', iteration: 1, worktree: '/work/app' });
+  await openEntry(ports, jobs, working);
+  // No launch of a Fix in the journal: no key.
+  assert.equal(await pendingFixLaunch(ports, working), undefined);
+  const store = await checkpointStore(ports, working);
+  const [key] = Object.keys((await store.load())!.continuations!);
+  const held = await tryLock(lockPath(jobs.dir('app', 'F-1')));
   assert.ok('held' in held);
-  try {
-    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'Q-1' }), async () => undefined);
-    await side.firstTurn(running);
-    const pinned = await pinClassic(ports, running, 'quick_fix');
-    assert.equal(pinned.workflow_superseded, 'quick_fix');
-    assert.equal((await jobs.read('app', 'Q-1'))!.workflow_superseded, 'quick_fix');
-    const store = await checkpointStore(ports, running);
-    assert.equal((await store.load())!.superseded, 'quick_fix');
-    assert.equal(await pinClassic(ports, pinned, 'move'), pinned);
-    assert.equal((await store.load())!.superseded, 'quick_fix');
-    // A mirror lost (job.json written without it) is repaired by the runner's pickup.
-    await jobs.write(running);
-    const before = await store.load();
-    await side.recover();
-    assert.equal((await jobs.read('app', 'Q-1'))!.workflow_superseded, 'quick_fix');
-    // The superseded checkpoint is not replayed: its attempt stays as it was.
-    assert.deepEqual(await store.load(), before);
-    const classicJob = job('Q-2');
-    assert.equal(await pinClassic({ ...ports, settings: { config: ports.settings.config } }, classicJob, 'move'), classicJob);
-  } finally {
-    await held.held.release();
+  await store.recordContinuationEffect(key!, { kind: 'launch', selector: 'fix', input_sha256: null });
+  await held.held.release();
+  const file = join(jobs.dir('app', 'F-1'), CHECKPOINT_FILE);
+  const bytes = await readFile(file, 'utf8');
+  // readable: the pause in which the checkpoint can be read again (undefined: never).
+  for (const [readable, expected] of [[1, key], [3, key], [undefined, undefined]] as const) {
+    await writeFile(file, '{');
+    const pauses: number[] = [];
+    const clock = t.mock.method(globalThis, 'setTimeout', (resolve: () => void, ms: number) => {
+      if (pauses.push(ms) === readable) {
+        writeFileSync(file, bytes);
+      }
+      return setImmediate(resolve);
+    });
+    assert.equal(await pendingFixLaunch(ports, working), expected);
+    clock.mock.restore();
+    assert.deepEqual(pauses, Array<number>(readable ?? 3).fill(100));
   }
 });
 
@@ -742,7 +785,7 @@ test('Accept over an unavailable check: hidden on a workflow job\'s row (shown o
   assert.ok(!jobActions(e2e, { ...facts, engine: 'workflow' }, new Date()).actions.some((item) => item.action === 'accept'));
   // A failed run's stop keeps its Accept on both engines.
   assert.ok(jobActions({ ...stopped, error: { code: 'tests_failed', message: 'm' } }, { ...facts, engine: 'workflow' }, new Date()).actions.some((item) => item.action === 'accept'));
-  // The runner refuses the Accept (the classic one an undeclared command would get) before pinning.
+  // The runner refuses the Accept, and the checkpoint stays as it was.
   const { jobs, ports } = await workflowPorts(workflowAll);
   await jobs.write({ ...stopped, worktree: '/work/app' });
   await frozen(jobs, 'U-1');
@@ -941,6 +984,33 @@ async function onMini(ports: WorkflowPorts, jobs: JobStore, ticket: string, step
   }
   return { current, store, release: () => held.held.release() };
 }
+
+test('a pin in the checkpoint alone has no effect: the pickup goes on with the workflow and writes no pin', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { current, store, release } = await onMini(ports, jobs, 'P-5', [], { engine: 'workflow' }, null);
+  try {
+    const file = join(jobs.dir('app', 'P-5'), CHECKPOINT_FILE);
+    await writeFile(file, JSON.stringify({ ...(await store.load())!, superseded: 'quick_fix' }));
+    // sf serve's pickup hands the job to a runner that replays it.
+    assert.deepEqual(await servePickup(ports, current, false), current);
+    assert.equal(await workflowReplay(ports, current), true);
+    // The runner's: the interrupted attempt is replaced and its turn sent again.
+    const before = (await store.load())!.position.attempt;
+    let resent = 0;
+    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'P-5' }), async () => undefined, () => undefined, {
+      resend: async (_job, replace) => {
+        await replace();
+        resent += 1;
+      },
+    });
+    await side.recover();
+    const after = (await store.load())!;
+    assert.deepEqual([resent, after.position.stepId, after.position.attempt === before, after.superseded], [1, 'implement', false, 'quick_fix']);
+    assert.equal((await jobs.read('app', 'P-5'))!.workflow_superseded, undefined);
+  } finally {
+    await release();
+  }
+});
 
 // An Implementer record of iteration 1 that started at the time given, in the job's folder.
 async function turnRecord(dir: string, at: string): Promise<void> {
@@ -1799,20 +1869,6 @@ test('a restart of sf serve starts no runner for an old run: one that needs you,
       await jobs.write(record);
       stopped.push([record.ticket, state]);
     }
-  }
-  // Pinned in the checkpoint alone (a crash lost the pin in job.json): the start writes it there, and the job stops as any old run at work does.
-  for (const state of ['working', 'awaiting_review'] as const) {
-    const record = job(`Y-${state === 'working' ? 1 : 2}`, { engine: 'workflow', iteration: 1, state, worktree: '/work/app' });
-    await jobs.write(record);
-    await frozen(jobs, record.ticket);
-    const held = await tryLock(lockPath(jobs.dir('app', record.ticket)));
-    assert.ok('held' in held);
-    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
-    await (await checkpointStore(own, record)).initialize({ stepId: 'implement', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
-    await pinClassic(own, record, 'command');
-    await held.held.release();
-    await writeRecord(jobs, record);
-    stopped.push([record.ticket, state]);
   }
   await jobs.write(job('Z9-9', { state: 'starting' }));
   const before = new Map(await Promise.all(still.map(async (ticket) => [ticket, await untouched(jobs, ticket)] as const)));

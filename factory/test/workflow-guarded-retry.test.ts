@@ -1,7 +1,7 @@
 // The guarded Retry (src/execution/workflow-guarded-retry.ts) on Core's ports: its state checks, the
 // check whose guarded run stopped the iteration, one fresh redispatch of that check on the workflow
 // (a second Retry finds no stop to retry), MR preparation again for a builtin's stop, and the
-// refusals of a stale or pinned stop, before anything changes.
+// refusals of a stale stop, before anything changes.
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -197,18 +197,6 @@ test('guardedRetry opens a new attempt of the held step in place of the one that
   assert.equal(seen.length, 1, 'a single Retry');
 });
 
-test('guardedRetry of a run pinned to classic since: its guarded stop is retryable, the check runs again fresh, and the archived checkpoint is left as it is', async () => {
-  const current = await world(COMMAND_STOP, { workflow_superseded: 'command' } as unknown as Partial<Job>);
-  await current.core.jobs.writeTests('app', 'T-1', 2, stopped('sandbox_unavailable'));
-  const bytes = await readFile(join(current.dir, 'workflow.checkpoint.json'));
-  const replayed: Array<string | undefined> = [];
-  const ports = { ...current.ports, handover: noHandover, replay: async (_job: Job, check: 'tests' | 'e2e' | undefined) => void replayed.push(check) };
-  await asRunner(current.dir, async () => guardedRetry(ports, await current.core.job('app', 'T-1'), async () => assert.fail('no MR preparation')));
-  assert.deepEqual(replayed, ['tests']);
-  assert.ok(bytes.equals(await readFile(join(current.dir, 'workflow.checkpoint.json'))), 'the checkpoint unchanged');
-  assert.equal((await current.core.job('app', 'T-1')).state, 'preparing_mr');
-});
-
 test('guardedRetry after a cancelled run that changed a protected file (no record left): MR preparation\'s unsettled checks run again', async () => {
   const current = await world({ code: 'sandbox_integrity_changed', message: 'A workflow command changed a protected file.' });
   const replayed: Array<string | undefined> = [];
@@ -275,7 +263,7 @@ test('the native builtin_unavailable stop (no refusal record) is retryable: the 
   assert.deepEqual(handedOver, ['T-1']);
 
   // Refused before any change: no builtin step held (the checkpoint at the tests), a run that is not the
-  // checkpoint's, a snapshot changed since, a run pinned to classic (no position to find it at).
+  // checkpoint's, a snapshot changed since.
   const refusals: Array<[string, World, Job]> = [];
   const notHeld = await world(BUILTIN_STOP, {}, 'run_tests');
   refusals.push(['no builtin held', notHeld, await notHeld.core.job('app', 'T-1')]);
@@ -285,8 +273,6 @@ test('the native builtin_unavailable stop (no refusal record) is retryable: the 
   const snapshotFile = join(changed.dir, 'workflow.snapshot.json');
   await writeFile(snapshotFile, (await readFile(snapshotFile, 'utf8')).replace('"mini"', '"mini2"'));
   refusals.push(['a changed snapshot', changed, await changed.core.job('app', 'T-1')]);
-  const pinned = await world(BUILTIN_STOP, { workflow_superseded: 'command' } as unknown as Partial<Job>, 'commit');
-  refusals.push(['pinned to classic', pinned, await pinned.core.job('app', 'T-1')]);
   for (const [name, current, job] of refusals) {
     const checkpointBytes = await readFile(join(current.dir, 'workflow.checkpoint.json'));
     await assert.rejects(asRunner(current.dir, async () => guardedRetry({ ...current.ports, handover: noHandover, replay: async () => assert.fail('nothing to replay') }, job, async () => assert.fail('nothing runs'))), (error: unknown) => error instanceof FactoryError, name);

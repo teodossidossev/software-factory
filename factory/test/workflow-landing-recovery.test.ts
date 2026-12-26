@@ -429,7 +429,7 @@ for (const [name, title, landing] of [
 }
 
 test('the scratch stays only with a push the automatic landing may take', TIMEOUT, async () => {
-  const job = { workspace: WS, state: 'pushed', mr: null, continues: null } as unknown as Job;
+  const job = { workspace: WS, engine: 'workflow', state: 'pushed', mr: null, continues: null } as unknown as Job;
   const mr = { host: 'github', number: 1, url: 'u', state: 'open' } as const;
   const keeps = (change: Partial<Job> = {}, from: Job['state'] = 'ready_for_human_review', action: JobAction = 'push', resolve = async (): Promise<{ autoLand?: true }> => ({ autoLand: true })): Promise<boolean> => keepsSession(resolve, { ...job, ...change }, from, action);
   assert.deepEqual([await keeps(), await keeps({ mr }), await keeps({}, 'needs_human')], [true, true, true]);

@@ -24,7 +24,7 @@
 // cancelled attempt publishes nothing: neither before the handler nor after it returns.
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import type { Job, JobStore } from '../jobs.js';
+import { type Job, type JobStore, oldRun } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import type { BUILTIN_REFUSAL_REASONS } from '../workflow-decision-records.js';
 import type { EffectiveWorkflow } from '../workflow.js';
@@ -155,13 +155,13 @@ export function resolveBuiltin(workflow: EffectiveWorkflow, action: string): Bui
 // every registered capability, and the invocation read from the job's recovery data (the frozen
 // step that runs the handler, its position in the checkpoint: the cursor, an active child of its
 // join, or the prelaunch position; current while the run, its iteration and that position stay).
-// classic: a classic claim, a run pinned to classic since, or a workflow that runs no such builtin
-// step: the delivery goes the classic way, unguarded. Recovery data that does not verify refuses
+// classic: an old run (oldRun), or a workflow that runs no such builtin step: the delivery goes the
+// classic way, unguarded. Recovery data that does not verify refuses
 // (recovery_unverified).
 export async function runLiveBuiltin(
   ports: WorkflowPorts, job: Job, handler: BuiltinHandler, bindings: Partial<BuiltinBindings>, inputs: unknown, extra: { workspace?: Workspace; signal?: AbortSignal } = {},
 ): Promise<BuiltinOutcome | { kind: 'classic' }> {
-  if (job.engine !== 'workflow' || job.workflow_superseded !== undefined) {
+  if (oldRun(job)) {
     return { kind: 'classic' };
   }
   let recovery: Awaited<ReturnType<typeof validateRecovery>> | undefined;

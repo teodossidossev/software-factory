@@ -391,7 +391,10 @@ async function batchJob(evidence = false): Promise<{ dir: string; store: Workflo
   return { dir, store, first, second, batch: batchOf(checkpoint, [first, second]) };
 }
 
-const confirmation = (dir: string): Promise<WorkflowConfirmationView | null> => readWorkflowConfirmation({ dir: () => dir, root: join(root, 'jobs'), readLedger: async () => [] }, { ...JOB, worktree: null } as unknown as Job);
+// The view of the job's batches; job: its record, by default a run on the workflow engine.
+type BatchJobRecord = Pick<Job, 'workspace' | 'ticket' | 'created_at' | 'engine' | 'workflow_superseded'>;
+const confirmation = (dir: string, job: BatchJobRecord = { ...JOB, engine: 'workflow' }): Promise<WorkflowConfirmationView | null> =>
+  readWorkflowConfirmation({ dir: () => dir, root: join(root, 'jobs'), readLedger: async () => [] }, { ...job, worktree: null } as Job);
 
 test('decision batches: a legacy checkpoint holds none and loads; a batch freezes once, its membership as frozen; a second ordinary batch, a broken or answered one, are refused without a byte changed', async () => {
   const { dir, store, first, second, batch } = await batchJob();
@@ -418,6 +421,31 @@ test('decision batches: a legacy checkpoint holds none and loads; a batch freeze
   const view = await confirmation(dir);
   assert.deepEqual(view?.batches.map((each) => [each.selector, each.kind, each.disposition, each.proposals.map((proposal) => proposal.request_id), each.receipt]),
     [[`app/T-1@${batch.id}`, 'ordinary', 'pending', batch.members.map((member) => member.request_id), null]]);
+});
+
+test('an old run\'s batches, of each kind: an automatic one without an answer reads stale, one by hand and one with a receipt read as before; a pin in the checkpoint alone changes no reading', async () => {
+  // The disposition of the batch on the workflow engine and on an old run.
+  for (const [open, disposition] of [['pending', 'stale'], ['manual', 'manual'], ['no', 'no']] as const) {
+    const { dir, store, batch } = await batchJob();
+    const fields = { ...batch, manual: disposition === 'manual' };
+    const id = batchId(fields);
+    await asRunner(dir, async () => {
+      await store.stageDecisionBatch({ ...fields, id });
+      if (disposition === 'no') {
+        await store.answerDecisionBatch(id, 'no', PROPOSED_AT);
+      }
+    });
+    const receipt = disposition === 'no' ? { batch_id: id, answer: 'no', answered_at: PROPOSED_AT } : null;
+    const read = async (record?: BatchJobRecord): Promise<unknown> => (await confirmation(dir, record))?.batches.map((each) => [each.disposition, each.receipt]);
+    assert.deepEqual(await read(), [[open, receipt]]);
+    for (const old of [{}, { engine: 'classic' }, { engine: 'workflow', workflow_superseded: 'quick_fix' }] as const) {
+      assert.deepEqual(await read({ ...JOB, ...old }), [[disposition, receipt]], JSON.stringify(old));
+    }
+    const file = join(dir, CHECKPOINT_FILE);
+    await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, 'utf8')) as object, superseded: 'quick_fix' }));
+    assert.equal((await store.load())!.superseded, 'quick_fix');
+    assert.deepEqual(await read(), [[open, receipt]]);
+  }
 });
 
 test('decision batches: Yes records every member\'s user resolution and the receipt in one write, nothing consumed; an exact repeat is its receipt; No afterwards is stale; replayed after advancement it is still the receipt', async () => {

@@ -296,8 +296,7 @@ async function ranReviewer(jobs: JobStore, job: Job, childId: string, end: Sessi
 // (the limited one, or a failed one) is replaced, its attempt interrupted with what it measured and
 // a new one, admitted afresh, left for the round's rerun after the reset; one that finished completes
 // as above, its result kept for the join, with the Fix its verdict asks for in the round (parking.round:
-// what the round read; parkedOutcome). A run pinned to classic, and one without a checkpoint, are
-// left as they are. hookFailed: an after hook failed for good (its receipt, the run's durable stop):
+// what the round read; parkedOutcome). A run without a checkpoint is left as it is. hookFailed: an after hook failed for good (its receipt, the run's durable stop):
 // every child still settled with its usage, the caller publishes the hook stop, never a park.
 export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: Partial<Record<string, SessionEnd>> = {}, seams: HookSeams = {}, parking?: { round: RoundInput | undefined }): Promise<{ hookFailed: boolean }> {
   const store = await checkpointStore(ports, job);
@@ -306,7 +305,7 @@ export async function settleRanReviewers(ports: WorkflowPorts, job: Job, ends: P
   const group = checkpoint?.position.attempt ?? null;
   const join = group === null ? undefined : checkpoint?.joins?.[group];
   let hookFailed = false;
-  if (snapshot === undefined || checkpoint === undefined || checkpoint.superseded !== undefined || group === null || join === undefined) {
+  if (snapshot === undefined || checkpoint === undefined || group === null || join === undefined) {
     return { hookFailed };
   }
   for (const childId of join.plan.childIds) {

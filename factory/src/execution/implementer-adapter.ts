@@ -19,7 +19,7 @@ import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { readFile, stat } from 'node:fs/promises';
 import { type ImageRef, withoutImageData } from '../attachments.js';
 import { clearReceipt, recordImplementerResult, type TurnKind, turnResult, writeReceipt } from '../implementer-results.js';
-import { type Job, now } from '../jobs.js';
+import { type Job, now, oldRun } from '../jobs.js';
 import { rebaseInProgress } from '../mr.js';
 import { Redactor, scrubCredentials } from '../redact.js';
 import type { Workspace } from '../registry.js';
@@ -197,10 +197,9 @@ export function loginRecovery(failure: Failure, job: Job | undefined, at: string
 }
 
 // Whether a usage limit that cuts a turn of kind in the job's MR preparation parks it: the MR text turn of
-// a run on the workflow engine alone. No turn of a run on the classic engine or pinned to it (superseded)
-// parks, and no conflict turn.
+// a run on the workflow engine alone. No turn of an old run (oldRun) parks, and no conflict turn.
 export function mrTurnParks(job: Job, kind: TurnKind | undefined): boolean {
-  return kind === 'mr_text' && job.engine === 'workflow' && job.workflow_superseded === undefined;
+  return kind === 'mr_text' && !oldRun(job);
 }
 
 // Whether a usage limit may park a failed turn of MR preparation: its MR text turn where that parks

@@ -109,9 +109,9 @@ engine and returns to review on success. Since the decision of 2026-12-23 it res
 Say routes the workflow has (SF-499-2). Pickup in SF-472-1 stops at `workflow_recovery_invalid` when
 it finds `commit-conflict.json` and leaves the worktree and record in place. In this part, a sandbox
 or sign-in hold of that conflict turn offers Restart and Abort without a Retry decision request. A
-Guard Fix that MR preparation's worktree scan starts falls under the delivery exception: the run is
-pinned to classic (delivery) before the Fix is written, so its turn, review and MR preparation go
-the classic way. The user decided on 2026-12-22 that a workflow job whose automatic landing's merge
+Guard Fix from MR preparation enters the frozen workflow's Fix step, or its Implement step when the
+Fix step cannot take it. Where neither can, MR preparation fails with `workflow_recovery_invalid`
+before a Fix is written, as it did before. The user decided on 2026-12-22 that a workflow job whose automatic landing's merge
 check fails or times out on its scheduled retry stays on the workflow engine: the take-back of the
 branch, the Fix, its reviews and tests, and the Commit, push and landing of the recovered revision on
 the same open merge request. The recovery stays there after a merge conflict too, which is resolved in

@@ -36,7 +36,7 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { BUDGET_WINDOW_MS } from '../budget-calibration.js';
 import { readBudgetCalibration, scanBudgetRecords } from '../budget-calibration-records.js';
 import { GoalsRecords } from '../goals-records.js';
-import type { Job, JobAction, JobStore, TaskPoints } from '../jobs.js';
+import { type Job, type JobAction, type JobStore, oldRun, type TaskPoints } from '../jobs.js';
 import { FactoryError } from '../errors.js';
 import { dispatchBudgetStop } from '../workflow-evaluator.js';
 import { notifyConfig, type NotifyConfig, sendNotification, withNotifyMode } from '../notify.js';
@@ -244,11 +244,10 @@ export async function publishRefusedRound(
 // A user's command handled by its classic handler (a command the workflow does not route), refused
 // while the job's frozen budget stops dispatch: the cost stop stays Stop-only, with or without a
 // decision binding, and its message refuses the command (invalid_state), nothing changed. A run
-// pinned to classic, and one without a checkpoint yet, are left to the classic command. The totals
-// count the active attempts' pending sessions (budgetStopNow): a stop published from them, or a turn
+// without a checkpoint yet is left to the classic command. The totals count the active attempts' pending sessions (budgetStopNow): a stop published from them, or a turn
 // that stopped before its settlement, is not passed by a total that misses them.
 export async function refuseOverBudget(jobs: Pick<JobStore, 'dir' | 'iterationDir'>, job: Job, snapshot: Pick<VerifiedSnapshot, 'payload'>, checkpoint: WorkflowCheckpointV1 | undefined): Promise<void> {
-  if (checkpoint === undefined || checkpoint.superseded !== undefined) {
+  if (checkpoint === undefined) {
     return;
   }
   const stop = await budgetStopNow(jobs, job, snapshot, checkpoint);
@@ -260,19 +259,19 @@ export async function refuseOverBudget(jobs: Pick<JobStore, 'dir' | 'iterationDi
 
 // A stop that goes to needs_human before the workflow gate (a failed Implementer turn, src/execution/
 // turns.ts; an invalid or refused final MR draft, src/execution/mr-steps.ts): the active attempts'
-// finished sessions settled first (settleActive), so an Abort or a classic pin after it cannot drop a
+// finished sessions settled first (settleActive), so an Abort after it cannot drop a
 // measured session. A first warning their charge crosses is committed and published by the store
 // (its receipt, Stream event and notification); past the cap the budget stop is published instead
-// (publishBudgetStop) and true returned: the caller writes no stop of its own. A run pinned to classic,
-// and one without a checkpoint, settle nothing here. Only under the operation lock, in the runner.
+// (publishBudgetStop) and true returned: the caller writes no stop of its own. An old run
+// (oldRun), and one without a checkpoint, settle nothing here. Only under the operation lock, in the runner.
 export async function settledBeforeStop(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  if (job.engine !== 'workflow' || job.workflow_superseded !== undefined) {
+  if (oldRun(job)) {
     return false;
   }
   const store = await checkpointStore(ports, job);
   const snapshot = await store.snapshot().catch(() => undefined); // data the recovery has to judge: its validation stops the job
   const checkpoint = snapshot === undefined ? undefined : await store.load().catch(() => undefined);
-  if (snapshot === undefined || checkpoint === undefined || checkpoint.superseded !== undefined) {
+  if (snapshot === undefined || checkpoint === undefined) {
     return false;
   }
   await settleActive(ports.store.jobs, job, store, snapshot.payload.workflow);
@@ -291,13 +290,13 @@ export async function settledBeforeStop(ports: WorkflowPorts, job: Job): Promise
 // (settled_sessions), so Resume and the reset see it; no verified record of it (none written, or one
 // that does not read): an unmeasured possible launch, Claude's total incomplete. Only in the runner.
 export async function settleDetached(ports: WorkflowPorts, job: Job, handler: string, id: string | undefined, startedAt: string): Promise<void> {
-  if (job.engine !== 'workflow' || job.workflow_superseded !== undefined) {
+  if (oldRun(job)) {
     return;
   }
   const store = await checkpointStore(ports, job);
   const checkpoint = await store.load().catch(() => undefined); // data the recovery has to judge: its validation stops the job
   const cursor = checkpoint?.position.attempt ?? null;
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || cursor === null || checkpoint.attempts[cursor] === undefined) {
+  if (checkpoint === undefined || cursor === null || checkpoint.attempts[cursor] === undefined) {
     return;
   }
   const keys = ['claude' as const];
@@ -321,7 +320,7 @@ export async function settleDetached(ports: WorkflowPorts, job: Job, handler: st
 // published at the job's decision stop (publishBudgetStop, held): the Stop-only cap_reached request
 // when bound (Stop answers it), else the workflow's stop (Abort ends the job). The refusal names which.
 export async function refuseWorkPastBudget(ports: WorkflowPorts, job: Job, snapshot: Pick<VerifiedSnapshot, 'payload'>, checkpoint: WorkflowCheckpointV1 | undefined, handler: string | undefined): Promise<void> {
-  if (handler === undefined || handler === 'stop' || checkpoint === undefined || checkpoint.superseded !== undefined) {
+  if (handler === undefined || handler === 'stop' || checkpoint === undefined) {
     return;
   }
   const stop = await budgetStopNow(ports.store.jobs, job, snapshot, checkpoint);

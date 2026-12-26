@@ -139,7 +139,7 @@ interface CurrentAttempt { stepId: string; attempt: string }
 async function currentAttempt(ports: WorkflowPorts, job: Job, digest: string): Promise<CurrentAttempt | undefined> {
   const { snapshot, checkpoint } = await validateRecovery(ports, job);
   const { stepId = '', attempt = null } = checkpoint?.position ?? {};
-  const active = attempt !== null && checkpoint!.superseded === undefined && checkpoint!.attempts[attempt]?.disposition === 'active';
+  const active = attempt !== null && checkpoint!.attempts[attempt]?.disposition === 'active';
   return active && snapshot.digest === digest && stepHandler(snapshot.payload.workflow, stepId) === DESIGN_REVIEW ? { stepId, attempt } : undefined;
 }
 

@@ -17,14 +17,13 @@ import { E2E_LOCK_FILE } from '../src/e2e-lock.js';
 import { Core } from '../src/execution/core.js';
 import { E2eStep } from '../src/execution/e2e-step.js';
 import { TestStep, type TestStepPorts } from '../src/execution/test-step.js';
-import { checkpointStore, pinClassic, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
 import { tryLock } from '../src/pid-lock.js';
 import { saveRegistry, type Workspace } from '../src/registry.js';
 import { lockPath } from '../src/runner.js';
 import type { TestsRecord } from '../src/test-command.js';
 import { TEST_LANE_FILE } from '../src/test-lane.js';
-import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { eventsOf, exists, mrText, until } from './support/pause.js';
@@ -399,7 +398,8 @@ interface Launch {
   // Its run_on in the frozen snapshot, whatever the file's check says of it.
   runOn?: string | undefined;
   classic?: 'claim';
-  pinned?: 'job and checkpoint' | 'checkpoint alone';
+  // A run pinned to classic in job.json.
+  pinned?: true;
   // The snapshot's bytes replaced before the launch.
   snapshot?: string;
   // The command (default: one that hangs) and the registry's e2e ports (default: none).
@@ -439,9 +439,8 @@ async function launch(given: Launch): Promise<Launched> {
       prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false, state: 'preparing_mr', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
       created_at: '2026-12-15T09:00:00.000Z', updated_at: '2026-12-15T09:00:00.000Z', mr: null, engine: given.classic === 'claim' ? 'classic' : 'workflow',
     } as unknown as Job;
-    await core.jobs.write(job);
+    await core.jobs.write({ ...job, ...(given.pinned === true ? { workflow_superseded: 'command' } : {}) });
     const dir = core.jobs.dir('app', T);
-    const unpinned = await readFile(join(dir, 'job.json'));
     const step = { executor: 'command', command: kind, lock: null, ports: [] };
     const template = {
       schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
@@ -464,20 +463,9 @@ async function launch(given: Launch): Promise<Launched> {
       try {
         const ports = { store: core, locks: core, settings: core } as unknown as WorkflowPorts;
         await (await checkpointStore(ports, job)).initialize({ stepId: 'two', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
-        if (given.pinned !== undefined) {
-          await pinClassic(ports, job, 'command');
-        }
       } finally {
         await taken.held.release();
       }
-    }
-    if (given.pinned === 'checkpoint alone') {
-      // The pin's first write alone (the store's own write would keep the job's pin).
-      await writeFile(join(dir, 'job.json'), unpinned);
-    }
-    if (given.pinned !== undefined) {
-      const { superseded } = JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as { superseded?: string };
-      assert.deepEqual([(await core.jobs.read('app', T))!.workflow_superseded, superseded], [given.pinned === 'checkpoint alone' ? undefined : 'command', 'command']);
     }
     if (given.snapshot !== undefined) {
       await writeFile(join(dir, SNAPSHOT_FILE), given.snapshot);
@@ -544,10 +532,10 @@ test('the launch takes the settings of the step the guard selected, the second o
   assert.deepEqual([off.lane, off.registryReads], [false, 0]);
 });
 
-test('a classic claim and a run pinned to classic, in the job or in its checkpoint alone, keep the existing settings, silently', LANE, async () => {
+test('a classic claim and a run pinned in job.json keep the existing settings, silently', LANE, async () => {
   const literals = { own: LONG, lane: false, settings: { lane: 'on', merged: 'true' } };
   for (const kind of ['tests', 'e2e'] as const) {
-    for (const each of [{ classic: 'claim' }, { pinned: 'job and checkpoint' }, { pinned: 'checkpoint alone' }] as const) {
+    for (const each of [{ classic: 'claim' }, { pinned: true }] as const) {
       const ran = await stopsShort(`${kind} ${JSON.stringify(each)}`, { kind, setting: SHORT, ...literals, ...(kind === 'tests' ? { runOn: 'github' } : {}), ...each });
       assert.deepEqual([ran.lane, ran.registryReads, ran.skipped], [false, kind === 'tests' ? 1 : 0, []], JSON.stringify(each));
     }
@@ -569,7 +557,7 @@ test('a command that cannot run: a run pinned to classic, whose commands still r
   } as const;
   for (const kind of ['tests', 'e2e'] as const) {
     const [text, accept] = sentence[kind];
-    for (const pinned of [{}, { pinned: 'job and checkpoint' }] as const) {
+    for (const pinned of [{}, { pinned: true }] as const) {
       const ran = await launch({ kind, setting: LONG, command: 'exit 127', ...pinned });
       assert.deepEqual([ran.stop, ran.message], ['command_unavailable', `${NOT_FOUND}\n${text}.`], `${kind} ${JSON.stringify(pinned)}`);
     }

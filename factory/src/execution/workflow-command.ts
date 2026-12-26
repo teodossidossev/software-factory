@@ -79,7 +79,7 @@ export async function routeCommand(site: CommandSite, scope: { workspace: string
   const recovery = await validateRecovery(ports, current);
   const { snapshot, store, checkpoint } = recovery;
   const workflow = snapshot.payload.workflow;
-  const declared = checkpoint !== undefined && checkpoint.superseded === undefined && (workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind));
+  const declared = checkpoint !== undefined && (workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind));
   // The owner rechecks the classic command's guards (the stop rows' preconditions with them) on the job as it is now, before a declared command is evaluated and before a missed one
   // enters or has no route: a refused command changes nothing. The Retry at the quality floor's stop is routed by floorRetry below, or refused.
   site.guard(current, request);
@@ -99,7 +99,7 @@ export async function routeCommand(site: CommandSite, scope: { workspace: string
   // A settlement stays on the frozen workflow (settleNative: its reply, or undefined where it has no route).
   const settled = !declared && checkpoint !== undefined && request.kind === 'settle' ? await settleNative(ports, site.continuations(), current, { snapshot, store, checkpoint }, request) : undefined;
   if (settled !== undefined) return settled;
-  if (checkpoint === undefined || checkpoint.superseded !== undefined || (!declared && kind !== 'say' && kind !== 'review')) {
+  if (checkpoint === undefined || (!declared && kind !== 'say' && kind !== 'review')) {
     return fallback(); // the workflow does not declare the command
   }
   const missed = async (): Promise<CommandRoute> => (request.kind === 'say' || request.kind === 'quick_fix' ? await enter(site, current, request.message, { ...recovery, checkpoint }, requestId)
@@ -316,7 +316,7 @@ export async function movePart(site: CommandSite, scope: { workspace: string; ti
   if (job.state !== 'ready_for_human_review') {
     throw new FactoryError('invalid_state', `The move onto the base needs ready_for_human_review on the workflow engine; ${job.workspace}/${job.ticket} is ${job.state}.`);
   }
-  if (checkpoint === undefined || checkpoint.superseded !== undefined) {
+  if (checkpoint === undefined) {
     throw new FactoryError('invalid_state', NO_MOVE);
   }
   const stop = FINISHED.ready_for_human_review!;

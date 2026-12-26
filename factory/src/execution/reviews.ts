@@ -14,7 +14,7 @@ import { FactoryError } from '../errors.js';
 import type { GateDecision } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
-import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type SimplifyRecord } from '../jobs.js';
+import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, oldRun, type PauseStep, type SimplifyRecord } from '../jobs.js';
 import { acceptUnapplied, checkBatch, overrideUnapplied, settleBatch, type StopBatch } from '../stop-findings.js';
 import { isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
@@ -209,7 +209,7 @@ export class ReviewsPart {
     const review = claudeReviews(job) ? await this.#store.jobs.readReview(job.workspace, job.ticket, job.iteration) : undefined;
     const gate = await this.#store.jobs.readGate(job.workspace, job.ticket, job.iteration);
     const stored = { claude: review !== undefined && 'verdict' in review, gate: gate !== undefined && 'verdict' in gate };
-    const kept = stored.gate && job.engine === 'workflow' && job.workflow_superseded === undefined && (await judgedByGate(this.#store.jobs, job, gate)); // the verdict of a gate that judged the saved round on a frozen workflow counts with the gate turned off since
+    const kept = stored.gate && !oldRun(job) && (await judgedByGate(this.#store.jobs, job, gate)); // the verdict of a gate that judged the saved round on a frozen workflow counts with the gate turned off since
     const level = kept || !claudeReviews(job) || this.#settings.config.gate.on ? await this.#gateRuns(job, record) : undefined;
     const limit = await roundBudget(this.#holdPorts, job);
     const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns: level?.ran === true, stored: stored.gate, tokens: countedTokens(job), maxTokens: limit.budget });

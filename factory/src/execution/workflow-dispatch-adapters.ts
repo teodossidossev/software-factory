@@ -461,10 +461,10 @@ export async function roundJoin(jobs: JobStore, job: Job): Promise<{ results: Ma
 // read back verified) and completed at needs_human; the stock edges at simplify (Skip, Simplify, Say)
 // take it. Each completion after its after hooks (completeHooked); a hook that stopped the run (its
 // durable stop, its sandbox's hold, or a run that moved on while the lock was given up) is published
-// here (publishHalted) and true returned: the offer is not. Nothing for a classic or pinned run,
+// here (publishHalted) and true returned: the offer is not. Nothing for an old run,
 // without a published result, or a cursor elsewhere. Only under the operation lock, in the runner.
 export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: { id: string; path: string } | undefined): Promise<boolean> {
-  if (ref === undefined || job.workflow_superseded !== undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  if (ref === undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return false;
   }
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
@@ -472,7 +472,7 @@ export async function settleSimplifyOffer(ports: WorkflowPorts, job: Job, ref: {
   let current = checkpoint;
   const active = (at: WorkflowCheckpointV1 | undefined): string | undefined => (at?.position.attempt != null && at.attempts[at.position.attempt]?.disposition === 'active' ? at.position.attempt : undefined);
   const clean = active(current);
-  if (current === undefined || current.superseded !== undefined || clean === undefined) {
+  if (current === undefined || clean === undefined) {
     return false;
   }
   if (stepHandler(workflow, current.position.stepId) === 'clean') {

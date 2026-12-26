@@ -11,23 +11,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
-import { Core } from '../src/execution/core.js';
-import { pinClassic } from '../src/execution/workflow-dispatch-recovery.js';
 import { launchModel, quickFixLimits, reviewLimits, reviewRules, type StepModelPorts, turnModel } from '../src/execution/workflow-step-model.js';
 import type { ReviewRules } from '../src/gate-level.js';
 import { parseImplementerResult } from '../src/implementer-results.js';
 import { type Job, JobStore } from '../src/jobs.js';
-import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { saveRegistry } from '../src/registry.js';
 import { parseResult } from '../src/review-results.js';
 import type { ReviewLimits } from '../src/round.js';
 import { lockPath } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
 import type { ModelLaunch } from '../src/workflow-agent.js';
-import { CHECKPOINT_FILE, SUPERSEDED, type Superseded, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
+import { CHECKPOINT_FILE, SUPERSEDED, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { place } from '../src/workflow-graph.js';
 import { isGroup, LIMIT_NAMES, type Step } from '../src/workflow-schema.js';
 import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
@@ -385,24 +382,7 @@ test('a Guard Fix, which enters the frozen workflow\'s Fix step, takes that step
   assert.deepEqual([(await turnArgs(w)).slice(0, 3), (await turnResults(w)).slice(0, 3)], [['own-implement', 'own-fix', 'own-fix'], ['own-implement', 'own-fix', 'own-fix']]);
 });
 
-// The run pinned as its command would, with sf serve and the runner gone.
-async function pin(w: World, kind: Superseded): Promise<void> {
-  const core = new Core({ stateDir: dirname(w.jobs.root) } as Config, async () => assert.fail('no workspace'), () => undefined, '', {});
-  // The stopped serve's runner may still be ending: its lock is the sign it is gone.
-  let lock: HeldLock | undefined;
-  await until('the runner to end', async () => {
-    const taken = await tryLock(lockPath(w.jobs.dir('app', T)));
-    lock = 'held' in taken ? taken.held : undefined;
-    return lock !== undefined;
-  });
-  try {
-    await pinClassic({ store: core, locks: core, settings: core }, await jobOf(w), kind);
-  } finally {
-    await lock!.release();
-  }
-}
-
-test('each kind of pin, on the job or in the checkpoint alone, leaves the launches their settings, whatever copy of the job the caller holds', TIMEOUT, async () => {
+test('each kind of pin in job.json leaves the launches their settings, whatever copy of the job the caller holds', TIMEOUT, async () => {
   const w = await world('step-model-pin', overlay(literals('own'), [ALL_LIMITED, RULED], EFFORTS));
   await script(w.env, [turn('world')]);
   await reviewScript(w.env, [FAILED]);
@@ -416,25 +396,17 @@ test('each kind of pin, on the job or in the checkpoint alone, leaves the launch
   assert.deepEqual(await nextReviewLimits(w), reviewLimitsOf(true, 4, 2, 8_000_000, 100));
   assert.deepEqual(await nextRules(w), OWN_RULES);
   assert.deepEqual(await nextWork(w), workOf(60, 4, 25));
-  const files = ['job.json', CHECKPOINT_FILE].map((name) => join(w.jobs.dir('app', T), name));
-  const [job, checkpoint] = await Promise.all(files.map((file) => readFile(file))) as [Buffer, Buffer];
+  // The stopped serve's runner may still be ending.
+  await until('the runner to end', async () => (await runnerPids(w.jobs.dir('app', T))).every((pid) => !alive(pid)));
+  // The caller's copy, read before the pin.
   const unpinned = await jobOf(w);
   for (const kind of SUPERSEDED) {
-    await writeFile(files[0]!, job);
-    await writeFile(files[1]!, checkpoint);
-    await pin(w, kind);
-    assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [kind, kind]);
+    await w.jobs.write({ ...unpinned, workflow_superseded: kind });
+    assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).superseded], [kind, undefined]);
     const selected = async (): Promise<unknown[]> => [await turnModel(ports(w), unpinned), await launchModel(ports(w), unpinned, 'codex_gate'), await launchModel(ports(w), unpinned, 'simplify'), await reviewLimits(ports(w), unpinned), await reviewRules(ports(w), unpinned), await nextWork(w, WORK_SETTINGS, unpinned)];
     // The settings of ports have no minutes: the default's watch.
     const settings = [{ model: 'set-implementer', literal: false, maxTurns: 40, frozenCap: false, turnLimitContinues: 2, toolStall: watch(10) }, { model: 'set-codex', literal: false, maxTurns: 30 }, { model: 'set-review', literal: false, maxTurns: 30 }, FACTORY_REVIEW_LIMITS, FACTORY_RULES, FACTORY_WORK];
     assert.deepEqual(await selected(), settings, kind);
-    // Each record alone: job.json's, then the pin's first write, which job.json does not name yet.
-    const pinned = await readFile(files[1]!);
-    await writeFile(files[1]!, checkpoint);
-    assert.deepEqual(await selected(), settings, `${kind}, job.json alone`);
-    await writeFile(files[1]!, pinned);
-    await writeFile(files[0]!, job);
-    assert.deepEqual(await selected(), settings, `${kind}, checkpoint alone`);
   }
 });
 
@@ -875,9 +847,6 @@ for (const [name, text, model, effort] of [['bound', undefined, null, null], ['l
     assert.equal((await checkpointOf(w)).position.stepId, 'clean');
     const { maxTurns: _maxTurns, ...launch } = await launchModel(ports(w), await jobOf(w), 'simplify');
     assert.deepEqual(launch, model === null ? { model: 'set-review', literal: false } : { model, literal: true, effort });
-    const pinned = await copied(w, `step-model-cut-${name}-pinned`);
-    await pin(pinned, SUPERSEDED[0]!);
-    assert.deepEqual(await launchModel(ports(pinned), await jobOf(pinned), 'simplify'), { model: 'set-review', literal: false, maxTurns: 30 });
     w.env.extra = { ...w.env.extra, SF_REVIEW_MODEL: 'set-later', SF_REVIEW_EFFORT: 'xhigh' };
     await serving(w.env, async (again) => void (await waitFor(again, T, 'ready_for_human_review', 2)));
     // The pass that was cut off left no line in the log, and none ran again; the last review took the new setting.

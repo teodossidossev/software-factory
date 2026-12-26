@@ -285,7 +285,7 @@ else is `401`.
 | `SF_NTFY_TOKEN` | unset | token | Sent as `Authorization: Bearer <token>` to an ntfy server that needs it. |
 
 The factory notifies `ready_for_human_review`, `handed_over`, `needs_human`, `paused`,
-`waiting_limit`, `pushed` and `failed`, and an automatic Task check that is not ready.
+`waiting_limit`, `pushed`, `completed` and `failed`, and an automatic Task check that is not ready.
 `sf notify-test` sends one test notification on every channel.
 
 ### Push and merge request providers
@@ -840,7 +840,7 @@ or on the board, not by editing the file.
 | The rule at a usage limit's reset | `resume-then-queue` | `sf queue on-limit resume-then-queue\|resume-only\|wait`, the board's *Rules ▾* menu | What happens when a usage limit resets (below). |
 | Start anyway | off per entry | `sf queue force <ws> <ticket>`, *Start anyway* on the card | The entry starts whatever its Task check says, until it leaves the queue. |
 
-**Running** means `starting`, `working`, `awaiting_review`, `preparing_mr` or `waiting_limit`. A
+**Running** means `starting`, `working`, `running_step`, `awaiting_review`, `preparing_mr` or `waiting_limit`. A
 paused job and a job that waits for you do not count.
 
 **The usage-limit rule.** When a Claude or Codex session hits your plan's usage limit, the job is

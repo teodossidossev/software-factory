@@ -26,7 +26,7 @@ job. Then it writes the `updating` marker and drains: while the marker exists `s
 every command and dashboard action that changes something (`update_in_progress`; Pause, the merge
 request's status and the reads still answer), and the run queue, the automatic Task checks, the plan
 revisions and the hand-over after `config_locked` wait. The drain asks jobs in `working`,
-`awaiting_review` and `preparing_mr` to pause. It repeats refused requests while it waits.
+`running_step`, `awaiting_review` and `preparing_mr` to pause. It repeats refused requests while it waits.
 A job it could not pause is named with the state it reached. It
 waits until every job is idle and no runner is left, then pulls, runs `npm ci` when the lockfile changed, builds and typechecks, with
 the output in `update.log` in the state directory. A failed step resets the install to the commit
@@ -319,10 +319,13 @@ vision, so the copy says whether there is one. To move it into the workspace's r
 
 ## Cleaning old jobs and worktrees
 
-- **Worktrees** are removed by the factory at the hand-over or the push, by `sf reset`, by
-  `sf abort --discard`, and by Restart. An aborted job keeps its worktree (its path is printed):
-  `sf reset my-app APP-12` removes it. Never delete a worktree directory by hand while its job is
-  live; if one is gone anyway, `git worktree prune` in the checkout clears the registration.
+- **Worktrees** are removed by the factory at the hand-over or the push, at the end of a workflow
+  without a change, by `sf reset`, by `sf abort --discard`, and by Restart. An aborted job keeps its
+  worktree (its path is printed): `sf reset my-app APP-12` removes it. A worktree in which a
+  completed workflow left files, one with submodules after such a workflow, and one that stood there
+  before a start was refused (`worktree_exists`), stay: only you take them away. Never delete a worktree directory by hand
+  while its job is live; if one is gone anyway, `git worktree prune` in the checkout clears the
+  registration.
 - **Jobs**: `sf reset my-app APP-12`, or *Archive* on a Done card or a finished job's page,
   archives the job directory as `jobs/my-app/APP-12.<timestamp>/` (they stay for `sf metrics` and
   the ticket's history); *Archive* also moves the ticket's active Task file to the archive, and so
@@ -459,7 +462,7 @@ Use `tailscale serve`, never `tailscale funnel`: Funnel puts the address on the 
 | the tunnel says `not started` or `exited` | profile or key missing, or the factory not answering | `scripts/sf-tunnel.sh check`; the [connection runbook](../runbooks/chatgpt-connection.md#diagnostics) |
 | ChatGPT shows old tools | the connector caches its tool list | *Refresh* the plugin in ChatGPT and open a new chat |
 | `branch_exists` at Start | a branch of an earlier attempt | delete it (`git branch -D APP-12-…`) or Restart the old job |
-| `worktree_exists` at Start | a leftover worktree | `sf reset my-app APP-12` |
+| `worktree_exists` at Start | a worktree of an earlier attempt or your own, or a completed workflow of the ticket whose end left something | archive a completed job first (`sf reset my-app APP-12`); then look at the files and run `git worktree remove <path>` in your checkout (`--force` when you do not need its changes; a folder that Git does not list, by hand). `sf reset` leaves the worktree and the branch; for a branch see `branch_exists` |
 | the laptop lost its network: a queued ticket says "start failed (fetch_failed); next try HH:MM" and a notification said "APP-12 could not fetch main; the queue tries again" | the run queue's start could not fetch the base from `origin`; it left no job and kept the ticket in its place | nothing: the queue tries again 5 minutes after the first failure, then 10, then every 15, and starts it once the network is back; Remove from queue (`sf queue remove my-app APP-12`) stops it. A start by hand that cannot fetch still fails its job (`fetch_failed`): Start again once online |
 
 ## The tests

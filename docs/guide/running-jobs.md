@@ -42,8 +42,8 @@ A start by hand (Start, Start now, `sf start`) always goes, whatever the limit, 
 dependencies say, and its job counts as running. It is refused when the Task file is a skeleton
 (`task_draft`) or a live job of the ticket exists (`job_exists`); the job ends `failed` at once
 when the branch exists already (`branch_exists`), a worktree of the ticket is left over
-(`worktree_exists`: `sf reset` the ticket) or the base cannot be fetched
-([When a job stops](when-a-job-stops.md#jobs-that-could-not-start-failed)). A previous job of the ticket that ended (`failed`, `aborted`, `pushed`) is archived first.
+(`worktree_exists`: you take it away, `git worktree remove`) or the base cannot be fetched
+([When a job stops](when-a-job-stops.md#jobs-that-could-not-start-failed)). A previous job of the ticket that ended (`failed`, `aborted`, `pushed`, `completed`) is archived first, except a completed workflow whose end left something, which its note names: that start is refused (`worktree_exists`) and makes no job. Put its record away with `sf reset my-app APP-12`, which leaves the Task file in its place, then take away the worktree and the branch that stayed.
 
 ## What happens in a job
 
@@ -205,11 +205,11 @@ sf say my-app APP-12 "Use the date helper in src/util/date.ts instead of a new o
 
 | Action | Button | Command | Takes | What it does |
 | --- | --- | --- | --- | --- |
-| Pause | Pause | `sf pause my-app APP-12` | `working`, `awaiting_review`, `preparing_mr` | Stops the turn, review or gate at once (an interrupted review round is thrown away, never a verdict). Worktree, branch, session, iterations and ledger stay. A paused job does not count as running. In `preparing_mr`, use Job ▾. Pause works only where preparation can resume. |
-| Resume | Resume | `sf resume my-app APP-12 [message…]` | `paused`, `waiting_limit` | Goes on where it stopped: the same session continues the turn (with your message, or "Continue where you stopped."), or the interrupted review round runs again (a message is refused then). A Task file you changed while paused goes to the Implementer as its diff and to the reviewers as the new file. MR preparation goes on at the step that was cut off, without a message and with the Task file it had. |
+| Pause | Pause | `sf pause my-app APP-12` | `working`, `running_step`, `awaiting_review`, `preparing_mr` | Stops the turn, review, gate or workflow step at once (an interrupted review round is thrown away, never a verdict). Worktree, branch, session, iterations and ledger stay. A paused job does not count as running. In `preparing_mr`, use Job ▾. Pause works only where preparation can resume. |
+| Resume | Resume | `sf resume my-app APP-12 [message…]` | `paused`, `waiting_limit` | Goes on where it stopped: the same session continues the turn (with your message, or "Continue where you stopped."), or the interrupted review round runs again (a message is refused then). A Task file you changed while paused goes to the Implementer as its diff and to the reviewers as the new file. MR preparation goes on at the step that was cut off, without a message and with the Task file it had. A workflow step before the first change takes no message either: an answer that was saved is followed, otherwise the step runs again with the Task file as it is then. |
 | Restart | Restart… (with *Keep the files*) | `sf restart my-app APP-12 [--keep-files]` | `paused`, `waiting_limit`, `aborted`, `failed`, `needs_human` | A new job from the current Task file on a fresh worktree and branch; the old job is archived. Its branch is deleted only when it has no commits and was never pushed, else the restart is refused (`restart_refused`). `--keep-files` copies the old worktree's changed files into the new one first. |
 | Abort | Abort… (with *Also discard*) | `sf abort my-app APP-12 [--discard]` | every state that has not ended | Ends the job (`aborted`). The branch and the worktree stay (its path is printed); `--discard` removes both. On a handed-over job only without `--discard`: your checkout stays as it is. |
-| Reset | Archive on a Done card or a finished job's page (asks first; with an active Task file, it archives the Task file too) | `sf reset my-app APP-12` | every state but `handed_over` (Archive: `pushed`, `aborted`, `failed`) | Ends the session, removes the worktree and archives the job directory; the branch and its commits are not touched. Use it to clear a leftover worktree (`worktree_exists`). |
+| Reset | Archive on a Done card or a finished job's page (asks first; with an active Task file, it archives the Task file too) | `sf reset my-app APP-12` | every state but `handed_over` (Archive: `pushed`, `completed`, `aborted`, `failed`) | Ends the session, removes the worktree and archives the job directory; the branch and its commits are not touched. A worktree that a completed workflow left stays, and so does one that stood there before a refused start (`worktree_exists`). |
 
 Pause, Resume, Restart and Ask for changes are your own actions: the queue's limit never holds
 them. Notifications tell you when a job pauses, parks, stops, is ready or pushed.

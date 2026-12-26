@@ -2,10 +2,9 @@
 // the user's standing approval of 2026-12-13 (the push, the merge request's creation and merge, the simplification Skip; that workspace alone; autoLand read live
 // by both engines). Passes run after sf serve's recovery, on every ready or pushed state change and every five seconds, never overlapping: the records are
 // reconciled, then, unless a record owns the slot or cannot be read, sf update runs or the run queue is held, at most one job is claimed.
-// Eligible: an opted-in workspace's job, ready_for_human_review or pushed, that auto-land-eligibility.ts finds eligible: without continues, not a workflow
-// canary (canary_revision) while its workspace is classic (readWorkspaceEngine at each pass and claim; each refusal reported once per revision), in its
-// current iteration, not pushed from handed_over, no cut-off hand-over step; every lands_after ticket merged (Setup.dependencyStates, fresh), a builds_on
-// ticket merged and moved off; its prepared commit's tree the reviewed commit_tree, or its change from the target it was prepared on exactly the reviewed
+// Eligible: an opted-in workspace's job, ready_for_human_review or pushed, that auto-land-eligibility.ts finds eligible: without continues (the
+// refusal reported once per revision), in its current iteration, not pushed from handed_over, no cut-off hand-over step; every lands_after ticket merged
+// (Setup.dependencyStates, fresh), a builds_on ticket merged and moved off; its prepared commit's tree the reviewed commit_tree, or its change from the target it was prepared on exactly the reviewed
 // change (auto-land-evidence.ts); the review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other); the test
 // and e2e commands, when configured, proved passed with the command configured now: on classic by the iteration's record and its embedded output, on the
 // reviewed tree or the prepared commit's (the record and its attachment on one tree), else on the reviewed tree by the unified results (a pass, a reuse on
@@ -38,7 +37,6 @@ import type { MergeCheckObservation } from '../merge-check.js';
 import type { DependencyRow } from '../setup.js';
 import { publishOnce } from '../review-result-store.js';
 import type { TicketRef } from '../task-file.js';
-import { readWorkspaceEngine } from '../workspace-engine.js';
 import { openAttempt, type DeliveryAttempt } from './delivery-effects.js';
 import type { MrOutcome, Retired } from './dto.js';
 import type { JobStorePort, LockPort } from './ports.js';
@@ -54,8 +52,8 @@ export const OWNING_STATUSES: readonly LandingStatus[] = LANDING_STATUSES.filter
 
 // The pass's timer, the retry's waits.
 export const PASS_EVERY_MS = 5_000, CHECK_RETRY_CAP_MS = 30 * 60_000, LOAD_SAMPLE_MS = 30_000;
-// What the reports (once per revision) of a job that continues another ticket's merge request and of a workflow canary of a classic workspace say.
-export const CONTINUES_REFUSAL = "continues another ticket's MR: lands by hand", CANARY_REFUSAL = 'a workflow canary of a classic workspace: waits for the switch to the workflow engine, or lands by hand';
+// What the report (once per revision) of a job that continues another ticket's merge request says.
+export const CONTINUES_REFUSAL = "continues another ticket's MR: lands by hand";
 // The result of a landing that merged and archived its job.
 export const LANDED_CODE = 'landed';
 const LANDED = { code: LANDED_CODE, reason: 'Merged and archived.' };
@@ -384,7 +382,7 @@ export class AutoLand {
 
   // The claim: under the operation lock, with the job read again and still the candidate (state,
   // created_at, iteration, prepared commit), not marked merged (merged_on_target: the pass of merged jobs or Merged — archive,
-  // before its Archive), not a canary whose workspace went back to classic, and no record owning the ticket, the record created exclusively. undefined when it was not claimed.
+  // before its Archive), and no record owning the ticket, the record created exclusively. undefined when it was not claimed.
   // An update that began since the pass looked refuses it too, asked last: the updater is started under the same lock (src/auto-update.ts), so the two never cross.
   async #claim(candidate: Candidate): Promise<{ id: string; record: LandingRecord } | undefined> {
     const { jobs, locks, stateDir } = this.#ports;
@@ -394,7 +392,7 @@ export class AutoLand {
     return locks.locked(async () => {
       const current = await jobs.read(job.workspace, job.ticket).catch(() => undefined);
       if (current === undefined || current.created_at !== job.created_at || current.iteration !== job.iteration || current.state !== job.state || current.prepared_commit !== sha
-        || (await mergedOnTarget(jobs.eventsPath(job.workspace, job.ticket))) || (await this.#waitingCanary(current))) {
+        || (await mergedOnTarget(jobs.eventsPath(job.workspace, job.ticket)))) {
         return undefined;
       }
       const listed = await listLandings(stateDir);
@@ -411,8 +409,6 @@ export class AutoLand {
   }
 
   #write = async (id: string, record: LandingRecord): Promise<LandingRecord> => (await writeLanding(this.#ports.stateDir, id, record), record);
-  // A workflow canary whose workspace's engine is not workflow now: the advisory reader (a file it cannot read is classic) on this state directory, never cached.
-  #waitingCanary = async (job: Job): Promise<boolean> => job.canary_revision !== undefined && (await readWorkspaceEngine(job.workspace, this.#ports.stateDir)) !== 'workflow';
 
   // The record's next step, by its status.
   async #advance(id: string, start: LandingRecord): Promise<void> {

@@ -229,14 +229,12 @@ test('stored: a workflow file that sf workflow validate refuses for the plan rev
   }
 });
 
-test('stored: a message beside a change that sf workflow validate and a start refuse for the workspace\'s check, its end-to-end check, the reviewers, the order of the steps or a hook\'s script sends nothing, with the place alone in the log, and the archive goes on; neither does one whose registry or engine settings cannot be read', TIMEOUT, async () => {
+test('stored: a message beside a change that sf workflow validate and a start refuse for the workspace\'s check, its end-to-end check, the reviewers, the order of the steps or a hook\'s script sends nothing, with the place alone in the log, and the archive goes on; neither does one whose registry cannot be read', TIMEOUT, async () => {
   const w = await folders('messages-floor');
   const reviewers = { SF_REVIEW: 'on', SF_CLAUDE_REVIEW: 'always', SF_GATE: 'codex', SF_CODEX: process.execPath };
   const before = Object.keys(reviewers).map((name) => [name, process.env[name]] as const);
   Object.assign(process.env, reviewers);
   const register = (extra: object): Promise<void> => saveRegistry({ workspaces: { app: { read_checkout: w.config, work_checkout: w.config, test_command: 'npm test', ...extra } } }, w.config);
-  const engines = join(w.jobs.root, '..', 'workspace-engines');
-  await mkdir(engines, { recursive: true, mode: 0o700 });
   const ownCheck = 'bindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n';
   const e2eSkipped = 'steps:\n  e2e: {when: {fact: fix_due, equals: true}}\n';
   const reviewsOff = 'steps:\n  claude_review: {enabled: false}\n  codex_gate: {enabled: false}\n';
@@ -245,7 +243,7 @@ test('stored: a message beside a change that sf workflow validate and a start re
   const hooked = `bindings:\n  hooks:\n    lint: {script: lint, sha256: ${createHash('sha256').update(script).digest('hex')}, timeout_ms: 5000}\nsteps:\n  implement:\n    hooks: {before: [lint]}\n`;
   await mkdir(join(w.config, 'hooks'), { recursive: true });
   const refusedAt = (place: string) => (ticket: string): string[] => [`The message after the merge of ${ticket} is not sent: the workflow file has a mistake at workflows/app.yaml${place}.`];
-  const unread = (code: string) => (ticket: string): string[] => [`The message after the merge of ${ticket} could not be stored (${code}).`];
+  const unread = (ticket: string): string[] => [`The message after the merge of ${ticket} could not be stored (registry_invalid).`];
   const e2e = { e2e_command: 'npm run e2e' };
   try {
     for (const [index, [workflow, registered, expected, spoil]] of ([
@@ -259,14 +257,12 @@ test('stored: a message beside a change that sf workflow validate and a start re
       [EXAMPLE + hooked, {}, refusedAt(':6:3')],
       [EXAMPLE + hooked, {}, refusedAt(':6:3'), () => writeFile(join(w.config, 'hooks', 'lint.sh'), `${script}# changed\n`)],
       [EXAMPLE + hooked, {}, undefined, () => writeFile(join(w.config, 'hooks', 'lint.sh'), script)],
-      [EXAMPLE, {}, unread('engine_settings_invalid'), () => writeFile(join(engines, 'app.json'), '{', { mode: 0o600 })],
-      [EXAMPLE, {}, unread('registry_invalid'), () => writeFile(join(w.config, 'workspaces.json'), '{')],
+      [EXAMPLE, {}, unread, () => writeFile(join(w.config, 'workspaces.json'), '{')],
       // Without a message nothing is due, whatever else the file does.
       [`schema_version: 1\nextends: classic\n${ownCheck}`, {}, () => []],
     ] as Array<[string, object, ((ticket: string) => string[]) | undefined, (() => Promise<void>)?]>).entries()) {
       const ticket = `Q-${index + 1}`;
       await register(registered);
-      await rm(join(engines, 'app.json'), { force: true });
       await settings(w.config, workflow);
       await spoil?.();
       const lines = await output(async () => void await w.archive(await w.put(ticket)));

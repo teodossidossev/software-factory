@@ -374,9 +374,8 @@ next job started on the workflow engine. A running job keeps the ones it started
 page names the file each value comes from. A mistake in the shared file stops
 every workspace that uses it. The page checks each of them before it saves. After a change by hand,
 check them with `sf workflow validate <workspace>`. It checks the file as the start of a job does, with
-the workspace's engine and the settings of your environment file. A file that passes can still give
-warnings, each on a line of stderr that begins `warning: `: a workspace without a `test_command` on
-the workflow engine, for example.
+the settings of your environment file. A file that passes can still give warnings, each on a line of
+stderr that begins `warning: `: a workspace without a `test_command`, for example.
 
 ### Skills for the plan check, the revision and the planner
 

@@ -1,23 +1,17 @@
-// The engine a test file's jobs start on, and the harness's help for the files whose jobs go the whole
-// way: the default of a workspace without an engine file (test/support/harness.ts, the test hook
-// defaultEngine of src/test-hooks.ts) in this process, in sf serve and in a process the test starts
-// itself; and the verdict call() gives through the fake Claude's waiting code review (wholeFlow), in
-// real runs of sf serve.
+// What the harness (test/support/harness.ts) does for the test files whose jobs go the whole way: the
+// name of the test file a process runs, the environment of its sf processes and of one the test starts
+// itself, and the words a log keeps under it; the verdict call() gives through the fake Claude's
+// waiting code review (wholeFlow), in real runs of sf serve; and newRepo's test command.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { loadConfig } from '../src/config.js';
-import { Execution } from '../src/execution.js';
-import { callSocket } from '../src/ipc.js';
 import { type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
-import { resolveWorkspace, saveRegistry } from '../src/registry.js';
-import { runnerLauncher } from '../src/runner.js';
-import { readEngineSettings, readWorkspaceEngine } from '../src/workspace-engine.js';
+import { resolveWorkspace } from '../src/registry.js';
 import { classicFiles } from './support/classic-files.js';
 import { alive, exists, gateEnv, mrText, taskFile, until } from './support/gate.js';
 import {
@@ -31,17 +25,11 @@ const T = 'T-1';
 const JOB = { workspace: 'app', ticket: T };
 const change = (text: string, extra: Record<string, string> = {}): unknown => ({ write: { 'README.md': `hello ${text}\n`, ...extra }, text: `Report of ${text}` });
 const PREPARED = { write: { [`.software-factory/${T}.mr.md`]: mrText(`feat(${T}): Greet the reader`) }, text: 'prepared' };
-const engineFile = (workspace: string, mode: string): string => JSON.stringify({ schema_version: 1, workspace, mode, revision: 0, history: [] });
 
-const jobOf = async (env: Env, ticket = T, workspace = 'app'): Promise<Job> => (await new JobStore(env.state).read(workspace, ticket))!;
+const jobOf = async (env: Env): Promise<Job> => (await new JobStore(env.state).read('app', T))!;
 const reviewOf = async (env: Env, iteration: number, ticket = T): Promise<Extract<ReviewRecord, { verdict: string }> | undefined> =>
   await new JobStore(env.state).readReview('app', ticket, iteration) as Extract<ReviewRecord, { verdict: string }> | undefined;
 const waitsDir = (env: Env): string => join(env.home, 'fake-review-waits');
-
-async function putEngine(env: Env, workspace: string, text: string): Promise<void> {
-  await mkdir(join(env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.state, 'workspace-engines', `${workspace}.json`), text, { mode: 0o600 });
-}
 
 // An environment with a repository, a ticket and the Implementer's turns.
 async function world(name: string, turns: unknown[], extra: Record<string, string> = {}, tickets = [T]): Promise<{ env: Env; repo: string }> {
@@ -96,74 +84,6 @@ test('the name of the test file a process runs', () => {
   }
   assert.equal(testFileName(process.argv[1]), 'engine-default');
   assert.ok(!classicFiles.includes('engine-default'));
-});
-
-test('in the test\'s own process a workspace without an engine file is on the workflow engine, and so is a job claimed there; the given hooks and an engine file decide otherwise, and a broken file is refused', TIMEOUT, async () => {
-  const { env } = await world('own-process', [{ ...change('world') as object, waitFile: 'never' }]);
-  const fresh = { schema_version: 1, workspace: 'app', mode: 'workflow', revision: 0, history: [] };
-  assert.deepEqual(await readEngineSettings('app', env.state), fresh);
-  assert.deepEqual(await readEngineSettings('app', env.state, { defaultEngine: 'workflow' }), fresh);
-  assert.deepEqual(await readEngineSettings('app', env.state, { defaultEngine: undefined }), { ...fresh, mode: 'classic' });
-  assert.equal(await readWorkspaceEngine('app', env.state), 'workflow');
-
-  // The claim reads the settings folder and HOME of this process.
-  const own = processEnv(env);
-  const { HOME, SF_CONFIG_DIR } = process.env;
-  Object.assign(process.env, { HOME: env.home, SF_CONFIG_DIR: env.config });
-  try {
-    const execution = new Execution(loadConfig(own), (name) => resolveWorkspace(name, env.config), () => undefined, '', { launch: runnerLauncher(own) });
-    await execution.start('app', T);
-    assert.equal((await jobOf(env)).engine, 'workflow');
-    await execution.abort('app', T, false);
-  } finally {
-    for (const [name, value] of Object.entries({ HOME, SF_CONFIG_DIR })) {
-      if (value === undefined) {
-        delete process.env[name];
-      } else {
-        process.env[name] = value;
-      }
-    }
-  }
-
-  await putEngine(env, 'app', engineFile('app', 'classic'));
-  assert.equal((await readEngineSettings('app', env.state)).mode, 'classic');
-  await putEngine(env, 'app', '{"mode":"workflow"}');
-  for (const defaultEngine of ['workflow', undefined] as const) {
-    await assert.rejects(readEngineSettings('app', env.state, { defaultEngine }), { code: 'engine_settings_invalid' });
-  }
-});
-
-test('in sf serve with the variables a workspace without an engine file claims on the workflow engine and refuses a canary; an engine file wins and a broken one is refused', TIMEOUT, async () => {
-  const { env, repo } = await world('in-serve', [], {}, ['A-1', 'A-2', 'A-3', 'A-4']);
-  const entry = { read_checkout: repo, work_checkout: repo };
-  await saveRegistry({ workspaces: { app: entry, settled: entry, broken: entry } }, env.config);
-  await putEngine(env, 'settled', engineFile('settled', 'classic'));
-  await putEngine(env, 'broken', '{"mode":"workflow"}');
-  await served(env, async (serving) => {
-    await call(serving, 'start', { workspace: 'app', ticket: 'A-1' });
-    await call(serving, 'start', { workspace: 'settled', ticket: 'A-2' });
-    assert.equal((await jobOf(env, 'A-1')).engine, 'workflow');
-    assert.notEqual((await jobOf(env, 'A-2', 'settled')).engine, 'workflow');
-    assert.equal((await refused(serving, 'start', { workspace: 'broken', ticket: 'A-3' })).code, 'engine_settings_invalid');
-    const canary = await callSocket(env.state, { command: 'start', args: ['app', 'A-4', '--workflow-canary'] });
-    assert.equal(canary.ok ? 'claimed' : canary.error.code, 'workspace_not_classic');
-    assert.equal(await jobOf(env, 'A-4'), undefined);
-    for (const [workspace, ticket] of [['app', 'A-1'], ['settled', 'A-2']] as const) {
-      const aborted = await runCli(env, ['abort', workspace, ticket]);
-      assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
-    }
-  });
-});
-
-test('in sf serve with SF_TEST_HOOKS=off a workspace without an engine file claims on the classic engine', TIMEOUT, async () => {
-  const { env } = await world('hooks-off', [{ ...change('world') as object, waitFile: 'never' }], { SF_TEST_HOOKS: 'off' });
-  assert.equal(processEnv(env).SF_TEST_DEFAULT_ENGINE, 'workflow');
-  await served(env, async () => {
-    const started = await runCli(env, ['start', 'app', T]);
-    assert.equal(started.code, 0, started.stdout + started.stderr);
-    assert.notEqual((await jobOf(env)).engine, 'workflow');
-    assert.equal((await runCli(env, ['abort', 'app', T])).code, 0);
-  });
 });
 
 test('a process that the test starts with its own environment has neither variable; an sf process of the harness has both, and what the test sets wins', async () => {
@@ -478,23 +398,6 @@ test('a job at its Codex gate has no Claude review left: a second verdict fails,
     assert.equal((await reviewOf(env, 1))!.verdict, 'clean');
     await waitFor(serving, T, 'ready_for_human_review', 1);
   });
-});
-
-test('a job on the classic engine gets its verdicts by the socket\'s commands, with no review', TIMEOUT, async () => {
-  const { env } = await world('classic', [change('world'), change('reader'), PREPARED], { SF_REVIEW: 'off' });
-  await putEngine(env, 'app', engineFile('app', 'classic'));
-  await served(env, async (serving) => {
-    await call(serving, 'start', JOB);
-    await waitFor(serving, T, 'awaiting_review', 1);
-    const fix = await call(serving, 'request_fix', { ...JOB, content: 'Greet the reader.' });
-    assert.deepEqual([fix.iteration, typeof fix.check_after_minutes], [2, 'number']);
-    await waitFor(serving, T, 'awaiting_review', 2);
-    assert.equal(typeof (await call(serving, 'mark_clean', JOB)).branch, 'string');
-    await waitFor(serving, T, 'ready_for_human_review', 2);
-  });
-  assert.notEqual((await jobOf(env)).engine, 'workflow');
-  assert.equal(await reviewOf(env, 1), undefined);
-  assert.equal(await exists(join(env.home, 'fake-review.log')), false);
 });
 
 test('newRepo\'s test command: one that passes by default in this file, the given one, or none', async () => {

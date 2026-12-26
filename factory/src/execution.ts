@@ -355,9 +355,8 @@ export class Execution implements RunnerWork {
     return this.#parts.start.ensureResumable();
   }
 
-  // canary: sf start --workflow-canary (src/workspace-engine.ts); every other start takes the workspace's engine.
-  start(workspaceName: string, ticket: string, { queued = false, canary = false }: { queued?: boolean; canary?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
-    return this.#parts.start.start(workspaceName, ticket, { queued, canary });
+  start(workspaceName: string, ticket: string, { queued = false }: { queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
+    return this.#parts.start.start(workspaceName, ticket, { queued });
   }
 
   fetchBase(workspaceName: string, base: string): Promise<void> {

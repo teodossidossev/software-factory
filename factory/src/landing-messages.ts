@@ -17,7 +17,7 @@
 // told once.
 import { constants } from 'node:fs';
 import { open, readdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { writeFileAtomic } from './atomic.js';
 import { envFilePath, loadConfig, parseEnvFile } from './config.js';
@@ -33,7 +33,6 @@ import { parseFrontMatter } from './task-file.js';
 import { type EffectiveWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { ADDRESS_NAME, MESSAGE_WORD } from './workflow-places.js';
 import { validateWorkflowLayers, workflowSnapshotBytes } from './workflow-snapshot.js';
-import { readEngineSettings } from './workspace-engine.js';
 
 export const MESSAGES_FILE = 'landing-messages.json';
 const MINUTE_MS = 60_000;
@@ -116,33 +115,29 @@ const messagesOf = ({ landing }: EffectiveWorkflow): WorkspaceMessage[] => (land
 // file, and to see whether there is a message at all (checkedMessages). Throws what loadWorkflow throws.
 export const workspaceMessages = async (workspace: string, configRoot?: string): Promise<WorkspaceMessage[]> => messagesOf((await loadWorkflow(workspace, configRoot)).workflow);
 
-// The same messages, once the files pass what sf workflow validate checks of them for an empty Task, on the
-// workspace's engine and with its registry entry: also the plan revision's cap, the installed skills, the
-// reviewers, the order of the steps and the quality floor (validateWorkflowLayers) and, on the workflow
-// engine, each hook's script (verifyClaimHooks). A workspace without a message is asked for none of this; one
-// that is not registered is checked as an entry without settings. Throws the WorkflowError of a refused file,
-// and what the reading of the registry, of the engine's settings and of this process's settings throws.
-async function checkedMessages(name: string, stateRoot: string): Promise<WorkspaceMessage[]> {
+// The same messages, once the files pass what sf workflow validate checks of them for an empty Task, with the
+// workspace's registry entry: also the plan revision's cap, the installed skills, the reviewers, the order of
+// the steps and the quality floor (validateWorkflowLayers) and each hook's script (verifyClaimHooks). A
+// workspace without a message is asked for none of this; one that is not registered is checked as an entry
+// without settings. Throws the WorkflowError of a refused file, and what the reading of the registry and of
+// this process's settings throws.
+async function checkedMessages(name: string): Promise<WorkspaceMessage[]> {
   const configRoot = configDir();
   if ((await workspaceMessages(name, configRoot)).length === 0) {
     return [];
   }
   const { workspaces } = await loadRegistry(configRoot);
   const entry: Partial<WorkspaceEntry> = Object.hasOwn(workspaces, name) ? workspaces[name]! : {};
-  const { mode } = await readEngineSettings(name, stateRoot);
-  const onWorkflow = mode === 'workflow';
   // The checkouts are not looked at.
   const workspace: Workspace = {
     name, readCheckout: entry.read_checkout ?? '', workCheckout: entry.read_checkout ?? '', ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
     ...(entry.e2e_command !== undefined ? { e2eCommand: entry.e2e_command } : {}), ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
   };
-  const { loaded, settled, floorGaps } = await validateWorkflowLayers(workspace, loadConfig(), '', undefined, { configRoot, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers(), workflow: onWorkflow });
-  if (onWorkflow) {
-    const last = settled.layers.at(-1)!;
-    await verifyClaimHooks(workflowSnapshotBytes(last.workflow, settled.reports.at(-1)!, floorGaps, workspace), configRoot).catch((error: unknown) => {
-      throw error instanceof FactoryError && error.code === 'invalid_content' ? new WorkflowError([last.cite(['bindings', 'hooks'], error.message)]) : error;
-    });
-  }
+  const { loaded, settled, floorGaps } = await validateWorkflowLayers(workspace, loadConfig(), '', undefined, { configRoot, caps: { rounds: entry.plan_revision?.rounds }, members: () => skillMembers(), workflow: true });
+  const last = settled.layers.at(-1)!;
+  await verifyClaimHooks(workflowSnapshotBytes(last.workflow, settled.reports.at(-1)!, floorGaps, workspace), configRoot).catch((error: unknown) => {
+    throw error instanceof FactoryError && error.code === 'invalid_content' ? new WorkflowError([last.cite(['bindings', 'hooks'], error.message)]) : error;
+  });
   return messagesOf(loaded.workflow);
 }
 
@@ -206,7 +201,7 @@ export async function storeMessages(jobs: JobStore, job: Job, landing: Landing |
     return;
   }
   try {
-    const messages = await checkedMessages(job.workspace, dirname(jobs.root)).catch((error: unknown) => {
+    const messages = await checkedMessages(job.workspace).catch((error: unknown) => {
       if (landing === 'unreadable') { // no merge is known, so nothing is due
         return [];
       }

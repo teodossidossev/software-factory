@@ -58,7 +58,6 @@ import { place, STOCK_EDGES } from '../src/workflow-graph.js';
 import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import type { OverlayPreview } from '../src/workflow-overlay.js';
 import type { Predicate, Step } from '../src/workflow-schema.js';
-import { readWorkspaceEngine } from '../src/workspace-engine.js';
 import { tryLock } from '../src/pid-lock.js';
 import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
@@ -1052,7 +1051,6 @@ test('dashboard: api/workflows answers the same whatever the engine file of the 
         for (const workspace of ['app', 'bad', 'web']) {
           await writeFile(join(engines, `${workspace}.json`), JSON.stringify({ schema_version: 1, workspace, mode, revision: history.length, history }), { mode: 0o600 });
         }
-        assert.equal(await readWorkspaceEngine('app', store.state), mode);
         assert.deepEqual(await answers(), before, mode);
       }
       for (const body of before) {

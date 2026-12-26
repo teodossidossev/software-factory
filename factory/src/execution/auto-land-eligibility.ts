@@ -1,9 +1,8 @@
 // Whether the automatic landing may take a job's current revision, read only (src/execution/auto-land.ts claims with it, the dashboard
 // projects it): an open or no merge request, no landing record of the revision yet (looked up before any other check, so a revision
 // a landing owns or finished never gets an exclusion or a refusal), no cut-off hand-over step, a valid prepared commit, the current
-// iteration's latest state event the job's state (a push not from handed_over), no continues and no workflow canary of a workspace
-// whose engine is not workflow (each refused: reported and notified by the landing), every
-// lands_after ticket merged (dependencyStates, fresh), a builds_on ticket merged and this part moved off it, a workflow run's
+// iteration's latest state event the job's state (a push not from handed_over), no continues (refused: reported
+// and notified by the landing), every lands_after ticket merged (dependencyStates, fresh), a builds_on ticket merged and this part moved off it, a workflow run's
 // current paired screenshots with differences confirmed by the user (visual-confirm.ts; unreadable ones are missing proof), and the evidence
 // (landingEvidence). Each check that fails says why in the user's words (an exclusion); a closed or merged merge request and an
 // existing landing record say nothing. The outer filters (the job ready or pushed, its workspace opted in) are the callers'.
@@ -20,9 +19,8 @@ import type { ReviewResult } from '../review-results.js';
 import type { DependencyRow } from '../setup.js';
 import { ticketMerged } from '../setup-dependencies.js';
 import { landsAfter, parseFrontMatter, readTask, type TicketRef } from '../task-file.js';
-import { readWorkspaceEngine } from '../workspace-engine.js';
 import { changeProof, commandProof } from './auto-land-evidence.js';
-import { CANARY_REFUSAL, CONTINUES_REFUSAL, FULL_OID, landingId, readLanding } from './auto-land.js';
+import { CONTINUES_REFUSAL, FULL_OID, landingId, readLanding } from './auto-land.js';
 import { screenshotsUnconfirmed } from './visual-confirm.js';
 
 // What the eligibility reads: the state folder (the landing records), the job store and the dependency rule's states; evidence:
@@ -108,10 +106,6 @@ export async function landingEligibility(ports: EligibilityPorts, job: Job, work
   }
   if (job.continues !== null) {
     return { kind: 'refused', id, reason: CONTINUES_REFUSAL };
-  }
-  // A workflow canary waits while its workspace's engine is not workflow (the advisory reader: a file it cannot read is classic).
-  if (job.canary_revision !== undefined && (await readWorkspaceEngine(job.workspace, stateDir)) !== 'workflow') {
-    return { kind: 'refused', id, reason: CANARY_REFUSAL };
   }
   // Every ticket it lands after merged, asked now.
   const refs = landsAfter(parseFrontMatter(await readTask(workspace, job.ticket)) ?? new Map<string, string>(), job.workspace);

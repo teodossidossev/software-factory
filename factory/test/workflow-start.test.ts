@@ -31,15 +31,13 @@ import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { lockPath, runnerLauncher } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
-import { prepareWorkflowSnapshot, readVerifiedSnapshot, readWorkflowSnapshot, type SnapshotClaim, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { fuseSnapshotBytes, prepareWorkflowSnapshot, readVerifiedSnapshot, readWorkflowSnapshot, type SnapshotClaim, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { resolveWorkflowSkillPins, skillRegistryView } from '../src/workflow-skills.js';
 import { contentDigest, materializeSkillSource, openMirror, readSkillFiles } from '../src/skill-source-store.js';
 import { ControlPart } from '../src/execution/control.js';
 import { Core } from '../src/execution/core.js';
 import { discardRestartHold } from '../src/execution/restart-retirement.js';
-import { prepareRestartClaim, restartClaimBytes } from '../src/execution/workflow-budget.js';
 import { RetirementError, removeOwnWorktree, restoreRetiredWorktree, retireWorktree } from '../src/worktree.js';
-import { FactoryError } from '../src/errors.js';
 import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
 import { pinnedLaunch } from '../src/execution/workflow-skill-launch.js';
 import { saveWorkflowOverlay } from '../src/workflow-overlay.js';
@@ -168,6 +166,60 @@ test('manual and queued claims publish the snapshot before the first job.json: i
       assert.deepEqual(payload.floor_gaps, ['review']);
     }
   } finally {
+    await shutdown(w);
+  }
+});
+
+test('a Start, a Start of the run queue and a Restart write engine workflow, without canary_revision, with the snapshot there before job.json, whatever stands in workspace-engines/: no file, one that says classic or a broken one; the file stays byte for byte and no lock of it appears', TIMEOUT, async () => {
+  const w = await world('wf-every-engine');
+  const file = join(w.env.state, 'workspace-engines', 'app.json');
+  const CLASSIC = `${JSON.stringify({ schema_version: 1, workspace: 'app', mode: 'classic', revision: 0, history: [] }, null, 2)}\n`;
+  const write = w.execution.jobs.write.bind(w.execution.jobs);
+  // Each run's first job.json: what it holds, and whether its snapshot was there before it.
+  const first = new Map<string, unknown[]>();
+  w.execution.jobs.write = async (job: Job) => {
+    const run = `${job.ticket} ${job.created_at}`;
+    const snapshot = first.has(run) || (await exists(snapshotPath(w, job.ticket)));
+    await write(job);
+    if (!first.has(run)) {
+      const written = JSON.parse(await readFile(join(w.jobs.dir('app', job.ticket), 'job.json'), 'utf8')) as Record<string, unknown>;
+      first.set(run, [written.engine, Object.hasOwn(written, 'canary_revision'), snapshot]);
+    }
+  };
+  const claimed = async (ticket: string): Promise<unknown> => first.get(`${ticket} ${(await w.jobs.read('app', ticket))!.created_at}`);
+  const queue = new RunQueue(new QueueStore(w.env.state, 9), w.execution, new Setup({ configDir: w.env.config, jobs: w.jobs, exclusive: (work) => work({} as ExclusiveScope) }), w.jobs, { resolve: (name) => resolveWorkspace(name, w.env.config) });
+  try {
+    for (const [index, content] of [undefined, CLASSIC, 'not json'].entries()) {
+      if (content !== undefined) {
+        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+        await writeFile(file, content);
+      }
+      const [byHand, queued] = [`E-${index + 1}1`, `E-${index + 1}2`];
+      await putTask(w, byHand);
+      await putTask(w, queued);
+      await w.execution.start('app', byHand);
+      assert.deepEqual(await claimed(byHand), ['workflow', false, true], `Start, ${content}`);
+      await queue.add('app', queued);
+      await queue.schedule();
+      await queue.idle();
+      assert.deepEqual((await queue.view()).entries, []);
+      assert.deepEqual(await claimed(queued), ['workflow', false, true], `the queue, ${content}`);
+      // The old run on the classic engine and once a canary: neither passes on to the new one.
+      await w.execution.abort('app', byHand, false);
+      const old = (await w.jobs.read('app', byHand))!;
+      await write({ ...old, engine: 'classic', canary_revision: 3 });
+      await w.execution.restart('app', byHand);
+      assert.notEqual((await w.jobs.read('app', byHand))!.created_at, old.created_at);
+      assert.deepEqual(await claimed(byHand), ['workflow', false, true], `Restart, ${content}`);
+      assert.equal(await readFile(file, 'utf8').catch(() => undefined), content);
+      assert.deepEqual(await readdir(dirname(file)).catch(() => []), content === undefined ? [] : ['app.json']);
+      assert.equal(await exists(join(w.env.state, 'workspace-engines.lock')), false);
+      // Their slots freed for the next round.
+      await w.execution.abort('app', byHand, false);
+      await w.execution.abort('app', queued, false);
+    }
+  } finally {
+    queue.close();
     await shutdown(w);
   }
 });
@@ -1197,15 +1249,46 @@ test('budget fuse at the claim: opted-in manual and queued claims freeze their f
   }
 });
 
-test('budget fuse at the claim: a Restart\'s claim prepared before the retirement: its bytes are the ones the claim takes, and one that cannot be prepared refuses the Restart', async () => {
-  const prepare = (failing: boolean) => async (engine: 'classic' | 'workflow'): Promise<Buffer> => {
-    if (failing && engine === 'workflow') {
-      throw new FactoryError('invalid_content', `${engine} does not validate`);
-    }
-    return Buffer.from(engine);
+test('a Restart claims exactly the bytes whose hooks were verified at its probe, with the budget fuse of the new run in them, though the files changed while its runner stopped; one whose fresh snapshot is refused then changes nothing', TIMEOUT, async () => {
+  const w = await world('wf-restart-bytes');
+  const original = ControlPart.prototype.endSession;
+  const hooked = (model: string, more = ''): string => `limits: {calibrated_budget: true}\nbindings:\n  hooks:\n    lint: {script: lint, sha256: ${sha(HOOK_SCRIPT)}, timeout_ms: 5000}\n${more}steps:\n  implement:\n    model: ${model}\n    hooks: {before: [lint]}\n`;
+  // The files as they are once the Restart's runner stopped.
+  const drained = (change: () => Promise<void>): void => {
+    ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+      await original.apply(this, args);
+      await change();
+    };
   };
-  assert.equal(restartClaimBytes(await prepareRestartClaim('workflow', prepare(false)), 'workflow').toString(), 'workflow');
-  await assert.rejects(prepareRestartClaim('workflow', prepare(true)), { code: 'invalid_content', message: 'workflow does not validate' });
+  try {
+    await hookScript(w, HOOK_SCRIPT);
+    await settingsFile(w, hooked('sonnet'));
+    const content = await putTask(w, 'F-7', 'points: 3');
+    await w.execution.start('app', 'F-7');
+    await w.execution.abort('app', 'F-7', false);
+    const old = (await w.jobs.read('app', 'F-7'))!;
+    const before = await oldRun(w, 'F-7', old.worktree!);
+    // The tests step on another command: the check of the routing lets it pass, the snapshot does not.
+    drained(() => settingsFile(w, hooked('sonnet', '  commands:\n    own: {shell: make check}\n') + '  tests: {command: own}\n'));
+    const refusal = refusalOf(await settle(w.execution.restart('app', 'F-7')));
+    assert.equal(refusal.code, 'invalid_content');
+    assert.match(refusal.message, /the step tests must run test_command of workspaces\.json/);
+    assert.deepEqual(await oldRun(w, 'F-7', old.worktree!), before);
+    // Another file that is as valid: the claim keeps what its probe froze and verified.
+    await settingsFile(w, hooked('sonnet'));
+    const probed = await prepareWorkflowSnapshot(await resolveWorkspace('app', w.env.config), w.config, content, undefined, w.env.config, CLAIM);
+    drained(() => settingsFile(w, hooked('opus')));
+    await w.execution.restart('app', 'F-7');
+    const job = (await w.jobs.read('app', 'F-7'))!;
+    const { bytes, payload } = await readSnapshot(w, 'F-7');
+    assert.notEqual(job.created_at, old.created_at);
+    assert.equal(payload.budget_fuse?.window_end, job.created_at);
+    assert.deepEqual(bytes, fuseSnapshotBytes(probed, payload.budget_fuse!));
+    assert.equal(stepsOf(payload.workflow.flow).find((step) => step.id === 'implement')?.model, 'sonnet');
+  } finally {
+    ControlPart.prototype.endSession = original;
+    await shutdown(w);
+  }
 });
 
 test('budget fuse at the claim: a Restart whose final claim breaks while its runner stops is refused once it drained, before the old worktree or branch is retired', TIMEOUT, async () => {
@@ -1348,7 +1431,7 @@ async function gitTrap(world: World, { pause, nth = 1, fail, failNth, failAfter,
 
 type Outcome = { result: Awaited<ReturnType<Execution['restart']>> } | { error: unknown };
 
-// A Restart held in Git at call (after its claim was prepared, before the final engine selection)
+// A Restart held in Git at call (after its claim was prepared, before the last check of the routing)
 // while during runs; its outcome once released, with the trap's log of recognized calls. options:
 // the trap's others (nth: which match of call pauses).
 async function pausedRestart(world: World, ticket: string, keepFiles: boolean, call: GitCall, during: () => Promise<void>, options: Omit<TrapOptions, 'pause'> = {}): Promise<Outcome & { calls: string[] }> {
@@ -1425,9 +1508,15 @@ async function abortedJob(world: World, ticket: string): Promise<Job> {
   return (await world.jobs.read('app', ticket))!;
 }
 
-async function breakEngineSettings(world: World): Promise<void> {
-  await mkdir(join(world.env.state, 'workspace-engines'), { recursive: true, mode: 0o700 });
-  await writeFile(join(world.env.state, 'workspace-engines', 'app.json'), 'not json');
+// The workspace's workflow file: app.yaml, extending the template, with the lines given.
+async function settingsFile(world: World, lines = ''): Promise<void> {
+  await mkdir(join(world.env.config, 'workflows'), { recursive: true });
+  await writeFile(join(world.env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\n${lines}`);
+}
+
+// A file that no claim can read: the check of the routing refuses it with invalid_content.
+async function breakSettingsFile(world: World): Promise<void> {
+  await settingsFile(world, 'steps: [\n');
 }
 
 test('retirement: a Restart refused at its last check (the overlay broken while Git sets the branch aside: invalid_content) puts the old run back whole with --keep-files: job, snapshot, registration, HEAD, tip, staged, unstaged, untracked and ignored changes, no archive, no staging', TIMEOUT, async () => {
@@ -1436,11 +1525,7 @@ test('retirement: a Restart refused at its last check (the overlay broken while 
     const old = await abortedJob(w, 'V-1');
     await dirty(w, old.worktree!, { submodule: false });
     const before = await oldRun(w, 'V-1', old.worktree!);
-    const outcome = await pausedRestart(w, 'V-1', true, 'move', async () => {
-      await mkdir(join(w.env.config, 'workflows'), { recursive: true });
-      await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: [\n');
-    });
-    const refusal = refusalOf(outcome);
+    const refusal = refusalOf(await pausedRestart(w, 'V-1', true, 'move', () => breakSettingsFile(w)));
     assert.equal(refusal.code, 'invalid_content', refusal.message);
     assert.doesNotMatch(refusal.message, /Recovery|files kept/);
     assert.deepEqual(await oldRun(w, 'V-1', old.worktree!), before);
@@ -1488,17 +1573,58 @@ test('a workflow file changed between the routing check and the snapshot, agains
   }
 });
 
-test('retirement: engine settings broken while Git sets the branch aside refuse with engine_settings_invalid and the old run is put back whole without --keep-files', TIMEOUT, async () => {
+test('retirement: the workspace\'s file broken while Git sets the branch aside refuses with invalid_content and the old run is put back whole without --keep-files', TIMEOUT, async () => {
   const w = await world('wf-retire-settings');
   try {
     const old = await abortedJob(w, 'V-2');
     await dirty(w, old.worktree!);
     const before = await oldRun(w, 'V-2', old.worktree!);
-    const refusal = refusalOf(await pausedRestart(w, 'V-2', false, 'move', () => breakEngineSettings(w)));
-    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    const refusal = refusalOf(await pausedRestart(w, 'V-2', false, 'move', () => breakSettingsFile(w)));
+    assert.equal(refusal.code, 'invalid_content', refusal.message);
     assert.doesNotMatch(refusal.message, /Recovery/);
     assert.deepEqual(await oldRun(w, 'V-2', old.worktree!), before);
   } finally {
+    await shutdown(w);
+  }
+});
+
+test('a Restart whose workspace\'s file changes the routing against the Task is refused (workflow_routing_variant), the old worktree, branch and record as they were: while its runner stops, before anything is retired; while the old run is retired, before the archive', TIMEOUT, async () => {
+  const w = await world('wf-restart-routing');
+  const original = ControlPart.prototype.endSession;
+  const refusal = { code: 'workflow_routing_variant', message: 'A workflow claim runs the workspace\'s routing; the Task changes simplify:enabled (only model, effort and skills overrides are allowed).' };
+  const turnedOff = (): Promise<void> => settingsFile(w, 'steps:\n  simplify: {enabled: false}\n');
+  try {
+    await putTask(w, 'V-40', 'overrides: simplify:enabled=true');
+    await w.execution.start('app', 'V-40');
+    await w.execution.abort('app', 'V-40', false);
+    const old = (await w.jobs.read('app', 'V-40'))!;
+    await dirty(w, old.worktree!, { submodule: false });
+    const before = await oldRun(w, 'V-40', old.worktree!);
+    for (const keepFiles of [false, true]) {
+      // The probe passes; the runner stops; the file is another one after that.
+      await settingsFile(w);
+      ControlPart.prototype.endSession = async function (this: ControlPart, ...args: Parameters<ControlPart['endSession']>) {
+        await original.apply(this, args);
+        await turnedOff();
+      };
+      const trap = await gitTrap(w, {});
+      try {
+        assert.deepEqual(refusalOf(await settle(w.execution.restart('app', 'V-40', keepFiles))), refusal, `keep files ${keepFiles}`);
+      } finally {
+        ControlPart.prototype.endSession = original;
+        await trap.restore();
+      }
+      assert.deepEqual((await trap.calls()).filter((call) => /^(lock|move|repair) /.test(call)), [], 'nothing was retired');
+      assert.deepEqual(await oldRun(w, 'V-40', old.worktree!), before);
+      // The last check, with the old worktree and branch set aside.
+      await settingsFile(w);
+      const late = await pausedRestart(w, 'V-40', keepFiles, 'move', turnedOff);
+      assert.deepEqual(refusalOf(late), refusal, `keep files ${keepFiles}`);
+      assert.ok(late.calls.some((call) => call.startsWith('move ')) && late.calls.some((call) => call.startsWith('unmove ')), late.calls.join('\n'));
+      assert.deepEqual(await oldRun(w, 'V-40', old.worktree!), before);
+    }
+  } finally {
+    ControlPart.prototype.endSession = original;
     await shutdown(w);
   }
 });
@@ -1551,10 +1677,10 @@ test('retirement: a final refusal that finds the original path taken keeps its c
     const refusal = refusalOf(await pausedRestart(w, 'V-7', true, 'move', async () => {
       await mkdir(old.worktree!, { recursive: true });
       await writeFile(join(old.worktree!, 'other.txt'), 'someone else\n');
-      await breakEngineSettings(w);
+      await breakSettingsFile(w);
     }));
-    assert.equal(refusal.code, 'engine_settings_invalid');
-    const found = new RegExp(`^workspace-engines/app\\.json is not JSON; fix or remove it \\(missing is classic\\)\\. Restoring the old worktree and branch failed while checking that the original names are free: the old worktree's path is taken\\. Recovery: the old worktree is held at (\\S+); the old branch ${old.branch} is kept as (sf-retired/app/V-7-[0-9a-f]{8}) \\(([0-9a-f]{40})\\)\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
+    assert.equal(refusal.code, 'invalid_content');
+    const found = new RegExp(`^workflows/app\\.yaml:\\d+:\\d+: \\(root\\): .+ Restoring the old worktree and branch failed while checking that the original names are free: the old worktree's path is taken\\. Recovery: the old worktree is held at (\\S+); the old branch ${old.branch} is kept as (sf-retired/app/V-7-[0-9a-f]{8}) \\(([0-9a-f]{40})\\)\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
     assert.ok(found !== null, refusal.message);
     const [, held, backup, tip, kept] = found;
     assert.equal(await readFile(join(held!, 'kept.txt'), 'utf8'), 'kept\n');
@@ -1601,9 +1727,9 @@ test('retirement: a detached old worktree whose branch is gone is put back detac
     git(w.repo, 'branch', '-D', old.branch);
     const before = await oldRun(w, 'V-9', old.worktree!);
     // With --keep-files the first worktree list is checkRetirable's, before preparation: the second is retirement's.
-    const outcome = await pausedRestart(w, 'V-9', true, 'list', () => breakEngineSettings(w), { nth: 2 });
+    const outcome = await pausedRestart(w, 'V-9', true, 'list', () => breakSettingsFile(w), { nth: 2 });
     const refusal = refusalOf(outcome);
-    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    assert.equal(refusal.code, 'invalid_content', refusal.message);
     // Retired after the pause (locked, moved aside and repaired to the hold), then put back (repaired at its path, unlocked).
     // Branch lookups left out: the branch check's and retirement's confirmation that the branch is absent.
     assert.deepEqual(outcome.calls.filter((call) => !/^(verify|tip) /.test(call)).slice(0, 3), ['list -z', 'list -z', `lock ${old.worktree}`]);
@@ -1632,8 +1758,8 @@ test('retirement: with the old directory and branch both gone, the stale registr
     git(w.repo, 'update-ref', '-d', `refs/heads/${old.branch}`);
     const before = await oldRun(w, 'V-10', old.worktree!);
     assert.equal((before.worktrees as string).match(/^prunable /gm)?.length, 2);
-    const refusal = refusalOf(await pausedRestart(w, 'V-10', false, 'list', () => breakEngineSettings(w)));
-    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    const refusal = refusalOf(await pausedRestart(w, 'V-10', false, 'list', () => breakSettingsFile(w)));
+    assert.equal(refusal.code, 'invalid_content', refusal.message);
     assert.deepEqual(await oldRun(w, 'V-10', old.worktree!), before);
     assert.equal(await exists(old.worktree!), false);
   } finally {
@@ -1999,8 +2125,8 @@ test('retirement: a move back of the branch cut off after its ref moved leaves i
     const old = await abortedJob(w, 'V-21');
     git(w.repo, 'config', `branch.${old.branch}.description`, 'kept settings');
     await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
-    const refusal = refusalOf(await pausedRestart(w, 'V-21', true, 'move', () => breakEngineSettings(w), { refOnly: 'unmove' }));
-    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    const refusal = refusalOf(await pausedRestart(w, 'V-21', true, 'move', () => breakSettingsFile(w), { refOnly: 'unmove' }));
+    assert.equal(refusal.code, 'invalid_content', refusal.message);
     const found = new RegExp(`moving the branch ${old.branch} back \\(git branch --move (sf-retired/app/V-21-[0-9a-f]{8}) ${old.branch} failed: git trap: unmove cut off after the ref moved\\).* Recovery: the old branch ${old.branch}'s settings are kept under branch\\.\\1 in the checkout's Git config\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
     assert.ok(found !== null, refusal.message);
     const [, backup, kept] = found;
@@ -2019,8 +2145,8 @@ test('retirement: a move back of the branch cut off after its ref moved, its set
     const old = await abortedJob(w, 'V-24');
     git(w.repo, 'config', `branch.${old.branch}.description`, 'lost settings');
     await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
-    const refusal = refusalOf(await pausedRestart(w, 'V-24', true, 'move', () => breakEngineSettings(w), { refOnly: 'unmove', dropSettings: true }));
-    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    const refusal = refusalOf(await pausedRestart(w, 'V-24', true, 'move', () => breakSettingsFile(w), { refOnly: 'unmove', dropSettings: true }));
+    assert.equal(refusal.code, 'invalid_content', refusal.message);
     const found = new RegExp(`moving the branch ${old.branch} back \\(git branch --move (sf-retired/app/V-24-[0-9a-f]{8}) ${old.branch} failed: git trap: unmove cut off after the ref moved\\): .*the old branch ${old.branch}'s settings are not back under branch\\.${old.branch} in the checkout's Git config\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
     assert.ok(found !== null, refusal.message);
     const [, backup, kept] = found;
@@ -2090,10 +2216,10 @@ test('retirement: a restore after a final refusal that fails, then its Git lock 
     // The Restart's Git locks: its branch check, checkRetirable, the retirement's, then the restore's, whose callback rejects and whose release fails.
     const lock = releaseFailsAt(4);
     failing = lock.failing;
-    const refusal = refusalOf(await pausedRestart(w, 'V-26', true, 'move', () => breakEngineSettings(w), { fail: 'unlock' }));
+    const refusal = refusalOf(await pausedRestart(w, 'V-26', true, 'move', () => breakSettingsFile(w), { fail: 'unlock' }));
     failing.mock.restore();
     assert.equal(lock.failed.length, 1);
-    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
+    assert.equal(refusal.code, 'invalid_content', refusal.message);
     const found = new RegExp(` Restoring the old worktree and branch failed while unlocking the original registration \\(.*git trap: unlock refused\\): the old worktree's registration is still locked by the restart; git worktree unlock ${old.worktree} releases it\\. The files kept from the old worktree are in (\\S+)\\.$`).exec(refusal.message);
     assert.ok(found !== null, refusal.message);
     assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
@@ -2160,33 +2286,6 @@ function rmFails(match: (path: string) => boolean): { failed: string[]; undo: ()
 
 // Every release of the lock file named name fails (rmFails).
 const lockReleaseFails = (name: string): ReturnType<typeof rmFails> => rmFails((path) => basename(path) === name);
-
-test('retirement: a final refusal (engine settings broken) whose engine lock then fails to release keeps engine_settings_invalid, the release logged; the old run is put back whole and the staging removed', TIMEOUT, async () => {
-  const w = await world('wf-retire-engine-release');
-  const logged = mock.method(console, 'error', () => undefined);
-  let lock: ReturnType<typeof lockReleaseFails> | undefined;
-  try {
-    const old = await abortedJob(w, 'V-27');
-    await dirty(w, old.worktree!, { submodule: false });
-    const before = await oldRun(w, 'V-27', old.worktree!);
-    const refusal = refusalOf(await pausedRestart(w, 'V-27', true, 'move', async () => {
-      await breakEngineSettings(w);
-      lock = lockReleaseFails('workspace-engines.lock');
-    }));
-    const failed = lock!.failed.length;
-    await lock!.undo();
-    lock = undefined;
-    assert.equal(failed, 1);
-    assert.equal(refusal.code, 'engine_settings_invalid', refusal.message);
-    assert.doesNotMatch(refusal.message, /Recovery|kept from the old worktree/);
-    assert.deepEqual(await oldRun(w, 'V-27', old.worktree!), before);
-    assert.ok(logged.mock.calls.some((each) => /^app: the workspace engines' lock could not be released: EIO: /.test(String(each.arguments[0]))));
-  } finally {
-    await lock?.undo();
-    logged.mock.restore();
-    await shutdown(w);
-  }
-});
 
 test('retirement: a Restart whose recheck refuses (another run recorded while its runner stopped) and whose decision lock then fails to release keeps invalid_state, the release logged; nothing retired, the staging removed', TIMEOUT, async () => {
   const w = await world('wf-recheck-release');

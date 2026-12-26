@@ -4,7 +4,7 @@
 // stop's real answers) and writes, in the user's language, a headline, a short explanation, the
 // choices and a recommendation, stored in <job dir>/explanation.json for the stop it explains. It
 // never acts: it writes no job file but its own, and the user still answers with the stop's own
-// buttons and commands. A usage-limit stop explains itself and gets none.
+// buttons and commands. A usage-limit stop explains itself and gets none, and neither does an old run.
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,6 +76,9 @@ export const sameStop = (a: StopId, b: StopId): boolean => a.at === b.at && a.co
 const stopKey = (stop: StopId): string => `${stop.at}\n${stop.code}`;
 const jobKey = (job: Job): string => `${job.workspace}/${job.ticket}`;
 
+// An old run (workflow-dispatch.ts's refuseOldRun): sf serve starts no session for it, so its stops get no explanation.
+const oldRun = (job: Job): boolean => runEngine(jobEngine, job) !== 'workflow';
+
 // A usage-limit stop: session_failed with a message the usage limit's test recognises (it explains
 // itself: the dashboard shows the reset and Tell it to go on).
 export function usageLimitStop(job: Job, now: Date): boolean {
@@ -110,14 +113,15 @@ export async function readExplanation(jobs: JobStore, workspace: string, ticket:
 }
 
 // The explanation of the job's current stop: the file while the job is in needs_human with the
-// stop's updated_at and code; null otherwise (no file, an older stop's, no stop).
+// stop's updated_at and code; null otherwise (no file, an older stop's, no stop, a pending one of an
+// old run, which nothing finishes).
 export async function currentExplanation(jobs: JobStore, job: Job): Promise<ExplanationRecord | null> {
   const stop = stopId(job);
   if (stop === null) {
     return null;
   }
   const record = await readExplanation(jobs, job.workspace, job.ticket);
-  return record !== undefined && sameStop(record.stop, stop) ? record : null;
+  return record !== undefined && sameStop(record.stop, stop) && !(record.ended_at === null && oldRun(job)) ? record : null;
 }
 
 // ---------- The stop's answers (the stop panel's: src/stops.ts) ----------
@@ -373,8 +377,8 @@ export class Explainer {
     this.#track(this.#consider(job));
   }
 
-  // At sf serve's start: every job in needs_human without a finished explanation of its current stop
-  // gets one (a pending file of that stop is written again; a stored error is not retried).
+  // At sf serve's start: every job in needs_human without a finished explanation of its current stop,
+  // but for an old run, gets one (a pending file of that stop is written again; a stored error is not retried).
   async start(): Promise<void> {
     for (const job of await this.#jobs.list()) {
       if (job.state === 'needs_human') {
@@ -416,7 +420,7 @@ export class Explainer {
 
   async #consider(job: Job): Promise<void> {
     const key = jobKey(job);
-    const stop = stopId(job);
+    const stop = oldRun(job) ? null : stopId(job);
     if (stop === null) {
       if (this.#seen.delete(key)) {
         this.#cancel(key);

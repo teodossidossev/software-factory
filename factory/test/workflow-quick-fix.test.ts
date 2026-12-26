@@ -3,9 +3,9 @@
 // message's way back to the Fix step on the run's frozen workflow, its change is judged as its iteration
 // is published (src/execution/quick-fix-step.ts), and a small one passes its round without a reviewer
 // while any other gets the full one. Its refusals, each before the job's first write; a conflict at its
-// commit, a Tests Fix, a pause and a limit inside it; and a run pinned earlier, which keeps the classic
-// way. An MR preparation that fails inside the factory after its text turn changed the code, and the runner
-// killed at each cut of the delivery, are workflow-quick-fix-kill.test.ts's.
+// commit, a Tests Fix, a pause and a limit inside it. An MR preparation that fails inside the factory
+// after its text turn changed the code, and the runner killed at each cut of the delivery, are
+// workflow-quick-fix-kill.test.ts's.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -437,18 +437,5 @@ describe('a quick fix that is refused', PARALLEL, () => {
       await refreeze(w, (workflow) => { workflow.limits.cost_usd = 0.0001; });
       await refused(w, 'Greet the user.', /cost limit reached/i);
     });
-  });
-});
-
-test('a run pinned to the classic engine earlier takes its quick fix there', TIMEOUT, async () => {
-  const w = await finished('qf-pinned', READY, {});
-  await within(w, async () => {
-    await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: 'command' });
-    const { position } = await checkpointOf(w);
-    await asked(w);
-    await reach(w, READY, 2);
-    const after = await checkpointOf(w);
-    assert.deepEqual([(await jobOf(w)).workflow_superseded, after.position, after.continuations ?? {}], ['command', position, {}]);
-    assert.deepEqual([await quickEvents(w), await reviewed(w)], [small(1), 1]);
   });
 });

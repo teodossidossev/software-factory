@@ -10,7 +10,7 @@ import { readBoundResult } from '../review-result-store.js';
 import { CHECKPOINT_FILE, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { confirmedMemberKey } from '../workflow-decision-records.js';
 import { existsSync } from 'node:fs';
-import { jobEngine } from './workflow-dispatch.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { place } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
 import { applyMove, closeCursor, messageEntry, partMove, retireSource, settleAnsweredSay, withdrawStaged } from './workflow-command.js';
@@ -139,15 +139,15 @@ const reviewsAgain = (key: string): boolean => key.startsWith('command:review:')
 // The job's unreconciled stock continuations (openKeys), wherever the cursor went since: the guards
 // of their stop (refusePendingDecision) hold until the runner reconciles them (pickUpContinuations,
 // reconcileAtGate), a Say's only until its delivery is proved (sayDelivered; records: its record
-// too, what a pickup still carries out). None for a classic run or a job without a checkpoint; a run pinned since keeps its journaled ones,
-// and records counts each consumed decision's journal not finalized too (an aborted job's among them), and a message's entry or a
+// too, what a pickup still carries out). None for an old run (runEngine: nothing carries out what its journal left open) or a job without a
+// checkpoint; a run whose pin stands in the checkpoint alone keeps its journaled ones, and records counts each consumed decision's journal not finalized too (an aborted job's among them), and a message's entry or a
 // Retry review (reviewsAgain) cut off between its staging and its first change (its job still at its stop): sf serve's pickup starts its runner.
 export async function unreconciled(ports: WorkflowPorts, job: Job, records = false): Promise<string[]> {
-  if ((ports.settings.engine ?? jobEngine)(job) !== 'workflow' || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
+  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
   }
   const { checkpoint, snapshot } = await validateRecovery(ports, job);
-  const pinned = job.workflow_superseded !== undefined || checkpoint?.superseded !== undefined;
+  const pinned = checkpoint?.superseded !== undefined;
   const decisions = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && key.startsWith('decision:') && record.intent !== undefined && record.continued_at === null).map(([key]) => key);
   const entries = Object.entries(checkpoint?.continuations ?? {}).filter(([key, record]) => records && !pinned && (messageEntry(record) || reviewsAgain(key)) && record.intent !== undefined && record.continued_at === null
     && checkpoint!.decisions.pending?.id === key && atOriginalStop(job, checkpoint!, record, key)).map(([key]) => key);

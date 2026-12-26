@@ -399,6 +399,21 @@ test('a job that was once a workflow canary (canary_revision) is claimed and lan
   assert.equal(await readFile(file, 'utf8'), text);
 });
 
+test('a ready run that was made on the classic engine or pinned to it is not landed: the pass records why, once, and calls neither the host nor the evidence', async () => {
+  for (const old of [{ engine: undefined }, { engine: 'classic' }, { workflow_superseded: 'delivery' }] as Array<Partial<Job>>) {
+    const r = await rig();
+    await putTask(r.state, 'SF-1');
+    const { engine, ...rest } = jobOf(old);
+    await putJob(r.jobs, engine === undefined ? rest : { ...rest, engine }, READY);
+    const land = new Evidenced(r.ports());
+    await land.pass();
+    await land.pass();
+    assert.deepEqual(r.calls, [], JSON.stringify(old));
+    assert.deepEqual((await events(r.jobs)).filter((event) => event.type === 'landing_exclusion').map((event) => event.detail), ['This run was made on the classic engine, which is gone.'], JSON.stringify(old));
+    assert.equal(await readLanding(r.state, landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA })), undefined);
+  }
+});
+
 test('landingEligibility: each exclusion in the user\'s words (the landing id when the prepared commit is valid), none for a closed MR or an existing record, refused for continues, eligible with its readiness; read only', async () => {
   const r = await rig();
   const ports = { ...r.ports(), evidence: async () => undefined };
@@ -411,6 +426,7 @@ test('landingEligibility: each exclusion in the user\'s words (the landing id wh
     return landingEligibility({ ...ports, ...over }, job, r.workspace);
   };
   assert.deepEqual(await answer(jobOf({ state: 'pushed', mr: { ...MR, state: 'closed' } })), { kind: 'none' });
+  assert.deepEqual(await answer(jobOf({ workflow_superseded: 'delivery' })), { kind: 'excluded', id, reason: EXCLUSIONS.oldRun });
   assert.deepEqual(await answer(jobOf({ handover: { ...handover, step: 'handing_over' } })), { kind: 'excluded', id, reason: 'The IDE hand-over needs attention.' });
   assert.deepEqual(await answer(jobOf({ prepared_commit: null })), { kind: 'excluded', id: null, reason: 'The job has no valid prepared commit.' });
   assert.deepEqual(await answer(jobOf({ prepared_commit: 'a'.repeat(50) })), { kind: 'excluded', id: null, reason: EXCLUSIONS.sha });

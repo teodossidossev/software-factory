@@ -32,7 +32,7 @@ import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
+import { classicRunGone, jobEngine, refuseOldRun, runEngine } from './workflow-dispatch.js';
 import { workflowReplay } from './workflow-dispatch-recovery.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { checkMrWorktree } from './mr-limit.js';
@@ -63,13 +63,6 @@ export interface ControlMr {
   prepareMr(job: Job, sensitive: string[], options?: import('./mr-guards.js').PrepareMrOptions): Promise<{ state: JobState; iteration: number; branch: string }>;
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
   settled(workspaceName: string, ticket: string): Promise<void>;
-}
-
-// The refusal of a command on the saved record of a run on the classic engine or pinned to it: nothing goes on with
-// it, and the ticket starts again with its files. Both steps are named, for a state sf restart refuses too.
-export function classicRunGone(job: Pick<Job, 'workspace' | 'ticket'>): FactoryError {
-  const { workspace, ticket } = job;
-  return new FactoryError('invalid_state', `This run was made on the classic engine, which is gone. Start again with the files: sf abort ${workspace} ${ticket}, then sf restart ${workspace} ${ticket} --keep-files.`);
 }
 
 // The reviewer of an interrupted step's event: a review round's; none for an Implementer turn.
@@ -297,10 +290,10 @@ export class ControlPart {
 
   // The run queue's step for a parked job whose limit reset, in sf serve. The job is read
   // again under the lock: one no longer parked since the queue saw it (parkedAt: its paused.at;
-  // aborted, reset, restarted, resumed by hand, parked again) or already handled is skipped. resume:
-  // the job is resumed as sf resume does it, without a message (its runner's reply awaited outside the
-  // lock; a resume that fails hands the job to the user with that error: failed); otherwise the
-  // reset is only marked (reset_seen, notified_at) and the job waits for the user (waiting).
+  // aborted, reset, restarted, resumed by hand, parked again) or already handled is skipped. The reset is
+  // its runner's (limit_reset: with resume the job goes on, else it is only marked and the job waits for the
+  // user), whose reply, awaited outside the lock, is the outcome; one that fails hands the job to the user
+  // with that error (failed). An old run gets no runner: it goes to the user with refuseOldRun's words.
   async limitReset(workspaceName: string, ticket: string, parkedAt: string, resume: boolean): Promise<'resumed' | 'waiting' | 'failed' | 'skipped'> {
     // A resume that fails, queued or in the runner: the job, still parked as the queue saw it, goes
     // to the user with the error. Only under the lock.
@@ -313,31 +306,17 @@ export class ControlPart {
       }
       return 'failed';
     };
-    let workflow = false;
-    const queued = await this.#locks.locked(async (): Promise<string | 'waiting' | 'skipped' | 'failed'> => {
+    const queued = await this.#locks.locked(async (): Promise<string | 'skipped' | 'failed'> => {
       const job = await this.#store.jobs.read(workspaceName, ticket);
       if (job === undefined || job.state !== 'waiting_limit' || job.limit === undefined || job.limit.reset_seen === true || job.paused?.at !== parkedAt) {
         return 'skipped';
       }
-      // A workflow job's reset is its runner's (limit_reset): the reply is the outcome.
-      workflow = runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow';
-      if (workflow) {
-        return this.#runner.serveRunners().queue(workspaceName, ticket, { kind: 'limit_reset', parkedAt, resume }).catch(fail);
-      }
-      if (!resume) {
-        await this.#store.jobs.write({ ...job, limit: { ...job.limit, reset_seen: true, notified_at: now() } });
-        return 'waiting';
-      }
-      try {
-        return await this.#runner.serveRunners().queue(workspaceName, ticket, { kind: 'resume', message: '' });
-      } catch (error) {
-        return fail(error);
-      }
+      return runEngine(this.#settings.engine ?? jobEngine, job) !== 'workflow' ? fail(classicRunGone(job))
+        : this.#runner.serveRunners().queue(workspaceName, ticket, { kind: 'limit_reset', parkedAt, resume }).catch(fail);
     });
-    if (queued === 'waiting' || queued === 'skipped' || queued === 'failed') return queued;
+    if (queued === 'skipped' || queued === 'failed') return queued;
     try {
-      const reply = await this.#runner.serveRunners().reply(workspaceName, ticket, queued);
-      return workflow ? reply as 'resumed' | 'waiting' | 'failed' | 'skipped' : 'resumed';
+      return await this.#runner.serveRunners().reply(workspaceName, ticket, queued) as 'resumed' | 'waiting' | 'failed' | 'skipped';
     } catch (error) {
       return this.#locks.locked(() => fail(error));
     }
@@ -382,9 +361,8 @@ export class ControlPart {
   // same iteration (no message: sf say sends one after). When the Task file changed since the
   // Implementer was last given it, the new one is copied into the worktree (the reviewers read it
   // there), its sha256 recorded, and the turn's message carries its diff. An MR preparation goes on at
-  // its cut step, without a message and with the Task file it had; it is refused, and nothing changes, for a
-  // run on the classic engine or pinned to it (classicRunGone) and while the worktree is not one it may go on in
-  // (checkMrWorktree). A start by hand: the run queue's limit does not apply.
+  // its cut step, without a message and with the Task file it had; it is refused, and nothing changes, while the
+  // worktree is not one it may go on in (checkMrWorktree). A start by hand: the run queue's limit does not apply.
   async resumePaused(workspaceName: string, ticket: string, message = ''): Promise<Resumed> {
     const id = await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
@@ -415,9 +393,6 @@ export class ControlPart {
       const job = await this.#store.job(workspaceName, ticket);
       this.#checkResume(job, message);
       const preparing = job.paused?.from === 'preparing_mr';
-      if (preparing &&runEngine(this.#settings.engine ?? jobEngine, job) !== 'workflow') {
-        throw classicRunGone(job);
-      }
       if (job.worktree === null || !(await exists(job.worktree))) {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf restart the ticket.`);
       }
@@ -623,6 +598,7 @@ export class ControlPart {
 
   // The state checks of a request, the same in sf serve and in the runner.
   #check(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
+    refuseOldRun(this.#settings.engine ?? jobEngine, job);
     refuseDesignHold(job); // the design proof's hold: only Restart and Abort, no runner requests, go on
     switch (request.kind) {
       case 'say':

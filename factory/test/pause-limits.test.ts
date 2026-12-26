@@ -1102,7 +1102,7 @@ test('Usage limit in the MR text turn of a workflow job, its worktree on another
   }
 });
 
-test('A saved pause or park of a classic run in MR preparation: Resume by hand is refused with invalid_state and the way back, before its worktree is looked at, and job.json stays byte for byte; the reset hands a parked one to you with the same code and message', async () => {
+test('A saved pause or park of a classic run in MR preparation: Resume by hand is refused with invalid_state and the way back, before its worktree is looked at, and job.json stays byte for byte; the reset hands a parked one to you with the same code and message, whether it would resume the job or only wait', async () => {
   const env = await newEnv('limit-mr-classic');
   const repo = await newRepo(env, 'limit-mr-classic-repo', false);
   const tickets = ['L-22', 'L-23', 'L-24'];
@@ -1160,6 +1160,15 @@ test('A saved pause or park of a classic run in MR preparation: Resume by hand i
       assert.equal((await eventsOf(env, ticket)).some((event) => event.type === 'task_changed'), false);
     }
     assert.deepEqual([(await jobs.read('app', 'L-24'))!.state, await count(env, 'fake-claude')], ['paused', 6]);
+
+    // The reset under the rule that only marks it and leaves the job waiting: the pinned one, parked, stops the same way.
+    assert.equal((await runCli(env, ['queue', 'on-limit', 'wait'])).code, 0);
+    await stop(served);
+    await save('L-24', (job) => ({ ...job, state: 'waiting_limit', limit: { provider: 'claude', resets_at: new Date(Date.now() - 1000).toISOString() } }));
+    served = await serve(env);
+    const waiting = await waitFor(served, 'L-24', 'needs_human', 1);
+    assert.deepEqual([waiting.error.code, waiting.error.message], ['invalid_state', message('L-24')]);
+    assert.deepEqual([(await jobs.read('app', 'L-24'))!.limit?.reset_seen, await count(env, 'fake-claude')], [undefined, 6]);
   } finally {
     await stop(served);
   }

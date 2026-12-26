@@ -5,8 +5,8 @@
 // The run stays on its frozen workflow: every question accepted is one review round of the same
 // iteration; one to fix is one Fix at the workflow's Fix step, then a review round. Then the refusals
 // that write nothing (the turn's bound result missing or changed, a spent budget), a ledger changed
-// after the settlement was staged, a runner killed at each write of the handoff and picked up again, a
-// Fix that fails before its provider starts, and a pinned run, which keeps its path. Eight jobs at a time.
+// after the settlement was staged, a runner killed at each write of the handoff and picked up again, and
+// a Fix that fails before its provider starts. Eight jobs at a time.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -385,17 +385,6 @@ describe('an escalation settled on the workflow engine', { concurrency: 8 }, () 
 
       await settled(w, 'R2', 'accept');
       await wentOn(w, before, false);
-    });
-  });
-
-  test('a run pinned to classic before keeps its path: both accepted runs the review, no settlement continuation', TIMEOUT, async () => {
-    const w = await escalated('pinned');
-    await within(w, async () => {
-      await restarted(w, async () => writeFile(fileOf(w, 'job.json'), JSON.stringify({ ...(await jobOf(w)), workflow_superseded: 'command' })));
-      await settled(w, 'R1', 'accept');
-      await settled(w, 'R2', 'accept');
-      await reached(w.jobs, isReady);
-      assert.deepEqual([(await jobOf(w)).workflow_superseded, (await checkpointOf(w)).continuations, (await reviewLog(w.env)).length], ['command', undefined, 2]);
     });
   });
 });

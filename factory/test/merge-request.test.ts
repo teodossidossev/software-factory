@@ -476,7 +476,7 @@ test('the notification of a pushed job names its merge request once opened or me
   const job: Job = {
     workspace: 'app', ticket: 'T-1', branch: 'T-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
     mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'pushed', iteration: 1, session_id: null, created_at: '2026-11-04T10:00:00.000Z',
-    updated_at: '2026-11-04T10:00:00.000Z', mr: { host: 'github', number: 7, url: 'https://github.com/acme/app/pull/7', state: 'open' },
+    updated_at: '2026-11-04T10:00:00.000Z', engine: 'workflow', mr: { host: 'github', number: 7, url: 'https://github.com/acme/app/pull/7', state: 'open' },
   };
   assert.deepEqual(jobNotification(job, [TITLE, 'Merge request #7: https://github.com/acme/app/pull/7']), {
     title: 'T-1: merge request #7 opened', body: `branch: T-1-x\n${TITLE}\nMerge request #7: https://github.com/acme/app/pull/7`, priority: 'low', tags: 'white_check_mark',
@@ -675,6 +675,33 @@ test('SF-080 save: the text passes the factory\'s rules or is refused (mr_text_i
   assert.equal((await execution.saveMr('app', 'T-1', input)).edited, true);
   await jobs.write({ ...(await jobs.read('app', 'T-1'))!, error: { code: 'mr_push_protected', message: 'refusing to push' } });
   assert.equal((await execution.resetMr('app', 'T-1')).edited, false);
+});
+
+test('Save and Reset refuse an old run before the text is looked at, whatever it is: a record without an engine, a classic one, a pinned one; nothing changes, and the screen still shows the text', async () => {
+  const world = await mrWorld('mr-old-run');
+  const { execution, jobs, repo } = world;
+  const refused = { code: 'invalid_state', message: 'This run was made on the classic engine, which is gone. Start again with the files: sf abort app T-1, then sf restart app T-1 --keep-files.' };
+  const record = join(jobs.dir('app', 'T-1'), 'job.json');
+  const events = await readFile(jobs.eventsPath('app', 'T-1'), 'utf8');
+  // Written as the file it is: a write of the store keeps the engine of the same run.
+  const saved = JSON.parse(await readFile(record, 'utf8')) as Record<string, unknown>;
+  const olds: Array<[kind: string, old: Record<string, unknown>]> = [
+    ['no engine', { ...saved, engine: undefined }], ['classic', { ...saved, engine: 'classic' }], ['pinned', { ...saved, workflow_superseded: 'command' }],
+  ];
+  for (const [kind, old] of olds) {
+    const bytes = JSON.stringify(old);
+    await writeFile(record, bytes);
+    // A text Save takes, one it refuses, and one with another branch.
+    for (const input of [{ title: EDIT_TITLE, body: EDIT_BODY }, { title: 'x', body: '' }, { title: EDIT_TITLE, body: EDIT_BODY, branch: `${BRANCH}-2` }]) {
+      assert.deepEqual(await refusal(execution.saveMr('app', 'T-1', input)), refused, `${kind}: Save ${JSON.stringify(input)}`);
+    }
+    // The text is the factory's own, which a Reset of any other run is told.
+    assert.deepEqual(await refusal(execution.resetMr('app', 'T-1')), refused, `${kind}: Reset`);
+    assert.deepEqual([await readFile(record, 'utf8'), await readFile(jobs.eventsPath('app', 'T-1'), 'utf8')], [bytes, events], kind);
+    assert.deepEqual([await filesOf(world), git(repo, 'rev-parse', BRANCH).trim()], [[mrText(TITLE), undefined], world.prepared], kind);
+    assert.equal(git(repo, 'branch', '--list', `${BRANCH}-2`), '', kind);
+    assert.equal((await execution.mergeRequestView('app', 'T-1'))?.title, TITLE, kind);
+  }
 });
 
 test('SF-080 save: a hand-edited branch tip is branch_changed, a removed worktree invalid_state; nothing written either way', async () => {
@@ -898,7 +925,7 @@ test('SF-398 approve while the runner\'s screenshot judgement pends: the runner-
   const path = process.env.PATH;
   process.env.PATH = `${bin}:${path}`;
   const runner = new Execution(config, (name) => resolveWorkspace(name, world.env.config), () => {}, '', {
-    runner: { workspace: 'app', ticket: 'T-1' }, engine: () => 'workflow', visual: { judge, tmpRoot: join(world.env.state, 'judgement-tmp') },
+    runner: { workspace: 'app', ticket: 'T-1' }, visual: { judge, tmpRoot: join(world.env.state, 'judgement-tmp') },
   });
   const loop = runJob(dir, runner, { pollMs: 10 });
   try {
@@ -2158,7 +2185,7 @@ test('the prompt of the MR text turn names the checks of the iteration in the wo
   await assert.rejects(step.validate(job, live, [], false), SyntaxError);
 });
 
-test('the form of the merge request is the step\'s with the handler mr_text that stands now, else the last one that ran, else the first enabled one; a field it does not state is the factory\'s, and so is every field of an old run', async () => {
+test('the form of the merge request is the step\'s with the handler mr_text that stands now, else the last one that ran, else the first enabled one; a field it does not state is the factory\'s, and so is every field of a run with a saved pin', async () => {
   const world = await mrWorld('mr-form-which', { engine: 'workflow' });
   const { execution, jobs, job } = world;
   const dir = jobs.dir('app', 'T-1');

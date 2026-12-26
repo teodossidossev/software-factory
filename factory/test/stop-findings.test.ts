@@ -28,7 +28,7 @@ function jobOf(code: string, extra: Partial<Job> = {}): Job {
   return {
     workspace: 'app', ticket: 'S-1', branch: 'S-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: '/wt/S-1',
     prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, fixes: 2, gate_fixes: 1, gate_tokens: 0, state: 'needs_human', iteration: 3, session_id: null, mr: null,
-    created_at: T0, updated_at: '2026-12-14T09:30:00.000Z', error: { code, message: `The ${code} stop.` }, ...extra,
+    created_at: T0, updated_at: '2026-12-14T09:30:00.000Z', error: { code, message: `The ${code} stop.` }, engine: 'workflow', ...extra,
   };
 }
 
@@ -192,7 +192,6 @@ async function world(job: Job, facts: FindingFacts, staged = false) {
   const deps: BatchDeps = {
     jobs,
     job: async () => state.job,
-    engine: () => 'classic',
     turns: {
       resumeFix: async () => {
         state.calls.push(['resumeFix']);
@@ -226,7 +225,7 @@ const refused = async (work: Promise<unknown>): Promise<string> => {
 };
 
 // The offer the page shows: derived from what the runner reads, Accept's availability as the job's actions say.
-const offerOf = async (deps: BatchDeps, job: Job): Promise<StopFindings> => stopFindings(job, await findingFacts(deps.jobs, job, 'classic', NOW), NOW)!;
+const offerOf = async (deps: BatchDeps, job: Job): Promise<StopFindings> => stopFindings(job, await findingFacts(deps.jobs, job, NOW), NOW)!;
 
 test('settleBatch: a stale offer is invalid_state, an id it does not offer or no tick outside an escalation invalid_content, each before anything is written; a tick makes one Fix of exactly it, the user\'s from the stop, and one Settle event', async () => {
   const job = jobOf('gate_rounds');
@@ -250,7 +249,7 @@ test('settleBatch: no tick on an escalation writes the ledger, records one Settl
   const facts: FindingFacts = { ledger: [entry('R1', 'escalated', { response: 'Which lock?' }), entry('R2', 'user_fix', { asked: 1, settled: { decision: 'fix', note: '', at: T0 } })], review: undefined, gate: undefined, accept: '', saved_fix: false };
   const job = jobOf('escalated');
   const { state, deps } = await world(job, facts);
-  const fullFacts = await findingFacts(deps.jobs, job, 'classic', NOW);
+  const fullFacts = await findingFacts(deps.jobs, job, NOW);
   const offer = await offerOf(deps, job);
   // The earlier fix the user decided still waits: the go-on applies it.
   assert.equal(offer.earlier_fixes, true);

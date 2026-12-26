@@ -410,12 +410,12 @@ async function projected(jobs: JobStore, job: Job, request: SettleRequest, befor
   let ledger = before;
   const proved = provedRecords(jobs, captured, (settled) => void (ledger = settled), LIMIT_STOPS.includes(job.error!.code));
   const at = new Date();
-  const offers = async (records: BatchDeps['jobs']): Promise<boolean> => stopFindings(job, await findingFacts(records, job, 'workflow', at), at)?.offer_id === request.offer_id;
+  const offers = async (records: BatchDeps['jobs']): Promise<boolean> => stopFindings(job, await findingFacts(records, job, at), at)?.offer_id === request.offer_id;
   if (captured !== undefined && (await offers(jobs)) && !(await offers(proved))) {
     throw refused('the offer shows a verdict (review.json or gate.json) of a reviewer that took no part in the stopped round; settle the findings one by one with sf settle');
   }
   await settleBatch({
-    jobs: proved, job: async () => job, engine: () => 'workflow', turns: {
+    jobs: proved, job: async () => job, turns: {
       resumeFix: async () => {
         const staged = await hasStagedFix(jobs, job);
         ledger = staged ? (await stagedFix(jobs, job))?.ledger ?? before : before;

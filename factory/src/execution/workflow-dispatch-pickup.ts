@@ -16,7 +16,6 @@ import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { place } from '../workflow-graph.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
-import { readVerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { MR_RETRY_CODES } from './errors.js';
 import { phaseOf } from './workflow-dispatch.js';
@@ -175,9 +174,9 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
   if (!PICKUP_STATES.includes(job.state)) {
     return job;
   }
-  let checkpoint: WorkflowCheckpointV1 | undefined;
+  let recovery: Recovery;
   try {
-    ({ checkpoint } = await pickupRecovery(ports, job));
+    recovery = await pickupRecovery(ports, job);
   } catch (error) {
     if (!(error instanceof FactoryError) || error.code !== RECOVERY_INVALID) {
       throw error;
@@ -185,6 +184,7 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
     await stopInvalidRecovery(ports, job);
     return undefined;
   }
+  const { checkpoint, snapshot } = recovery;
   if (checkpoint !== undefined && hookStopOf(checkpoint) !== undefined) { // a failed hook holds the run before any hold or classic stop
     return publishHookStop(ports, job);
   }
@@ -194,8 +194,7 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
   // An interrupted delivery step (commit, hand-over, push) is never replayed: its attempt is marked, and the
   // classic stop follows; an interrupted check or MR text turn is its runner's to replay (workflowReplay).
   const cursor = checkpoint?.position.stepId;
-  const workflow = (await readVerifiedSnapshot(ports.store.jobs.dir(job.workspace, job.ticket)))?.payload.workflow;
-  return job.state === 'preparing_mr' && cursor !== undefined && workflow !== undefined && isDeliveryStep(workflow, cursor) ? interruptDelivery(ports, job) : job;
+  return job.state === 'preparing_mr' && cursor !== undefined && isDeliveryStep(snapshot.payload.workflow, cursor) ? interruptDelivery(ports, job) : job;
 }
 
 // Whether sf serve hands a working or preparing_mr job with no runner to a runner that replays it,

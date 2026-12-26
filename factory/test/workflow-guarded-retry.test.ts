@@ -545,7 +545,7 @@ test('a Say through the dispatcher at an after hook\'s hold of a step that canno
       const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined);
       const reached: string[] = [];
       const classic = { idle: true, apply: async () => (reached.push('classic'), 'classic'), resume: async () => undefined, stop: async () => undefined, recover: async () => undefined };
-      const dispatch = new WorkflowDispatch(classic as never, side, () => 'workflow', async () => current.core.job('app', 'T-1'), async (_job, key, work) => (reached.push(`continue ${key}`), work()));
+      const dispatch = new WorkflowDispatch(classic as never, side, async () => current.core.job('app', 'T-1'), async (_job, key, work) => (reached.push(`continue ${key}`), work()));
       const routed = asRunner(current.dir, () => dispatch.apply({ kind: 'say', message: 'Tell me more.' } as never));
       await assert.rejects(routed, refused, name);
       assert.deepEqual(reached, [], `${name}: no classic Say, nothing continued`);

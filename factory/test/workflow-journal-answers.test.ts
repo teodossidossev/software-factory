@@ -139,7 +139,7 @@ async function killedAfter(writer: string): Promise<{ extra: Record<string, stri
 // The workflow's ports over the environment's job store, for a change made here while no process of the job runs.
 function portsOf(env: Env): WorkflowPorts {
   const core = new Core({ stateDir: env.state } as Config, () => Promise.reject(new Error('no workspace is resolved here')), () => undefined, '', {});
-  return { store: core, locks: core, settings: { config: core.config, engine: () => 'workflow' } };
+  return { store: core, locks: core, settings: { config: core.config } };
 }
 
 // The job's runner lock, taken once its runner ended on its own after sf serve did (its journals finalized).

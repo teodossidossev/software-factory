@@ -28,7 +28,6 @@ import { e2eAttemptOf, verifiedBaseline } from '../workflow-e2e-baseline.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { E2eStep } from './e2e-step.js';
-import type { EngineSelector } from './workflow-dispatch.js';
 import type { TestsContext, TestStep } from './test-step.js';
 
 // Whether the cursor's stop is an inconclusive E2E comparison's (src/workflow-e2e-baseline.ts): the
@@ -382,14 +381,14 @@ async function iterationTree(jobs: JobStore, job: Job): Promise<IterationTree> {
 // Whether the iteration's record of check is a pass on another merge than the job's pin (mergeOf
 // stale): it no longer settles the check, so MR preparation runs it again (continueCommandChecks'
 // stale). A record that cannot be read is none: the check's own settled() decides.
-export const staleCheck = (jobs: JobStore, _engine?: EngineSelector) => async (job: Job, check: Check): Promise<boolean> =>
+export const staleCheck = (jobs: JobStore) => async (job: Job, check: Check): Promise<boolean> =>
   mergeOf(await readRecord(jobs, job, check), pinOf(job)) === 'stale';
 
 // The stale of a preparation: staleCheck, and for one that takes a part off the commit of the ticket it builds on (offPart: its
 // move, a Retry after that move stopped at Clean) any pass of the tests too, since that pass says nothing of the change on its
 // new base. The test step then runs them there, or takes the pass over for exactly the same files. The user's Accept over a
 // failure stays, and so does the e2e step's pass.
-export const preparationStale = (jobs: JobStore, _engine?: EngineSelector, offPart = false) => async (job: Job, check: Check): Promise<boolean> =>
+export const preparationStale = (jobs: JobStore, offPart = false) => async (job: Job, check: Check): Promise<boolean> =>
   (await staleCheck(jobs)(job, check)) || (offPart && check === 'tests' && (await readRecord(jobs, job, check))?.outcome === 'passed');
 
 // A required check of the frozen quality floor: its step's ID and its command.
@@ -471,7 +470,7 @@ export function floorRetryTarget(
 // GateAnswer.onWorktree), matched on the last
 // attempt of the edge's node (MR preparation) as if that check could not run there
 // (src/workflow-evaluator.ts's evaluateCommand, from). The decision's source is the cursor's position. Refused (invalid_state) otherwise, before
-// anything is written: the Retry never goes to the classic handler, which would pin the run.
+// anything is written: the Retry never goes to the classic handler.
 // settings: the workspace's commands as the registry holds them now.
 export async function floorRetry(
   jobs: JobStore, job: Job, snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow' | 'required_check_ids'>, checkpoint: WorkflowCheckpointV1,
@@ -500,7 +499,7 @@ export async function floorRetry(
 
 // Whether a command is the Retry at the quality floor's stop (WorkflowRecovery.command routes it with
 // floorRetry); refused (invalid_state) when the run cannot route it (routable false: no checkpoint,
-// a pinned one, no Retry edge declared), since the classic Retry would pin the run.
+// no Retry edge declared).
 export function floorRetryAsked(job: Job, kind: string, routable: boolean): boolean {
   const asked = kind === 'retry' && job.state === 'needs_human' && job.error?.code === FLOOR_UNMET;
   if (asked && !routable) {

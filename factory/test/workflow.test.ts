@@ -2525,7 +2525,7 @@ const FLOOR_MR_TEXT = [
 ].join('\n');
 
 test('the quality floor before the commit is met by a passing run whose output names home files: its log kept with those lines replaced, cited as the tests\' evidence, the run never pinned', async () => {
-  const env = await newEnv('workflow-floor-masked', { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
+  const env = await newEnv('workflow-floor-masked', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'workflow-floor-masked-repo', true);
   // The factory's own test names mention home dotfiles the short way.
   const command = "printf '%s\\n' '✔ refuses ~/.codex/auth.json' 'ok 2 - reads the worktree' '✔ never reads ~/.ssh/id_rsa' 'ℹ pass 3'";

@@ -9,7 +9,7 @@ import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
 import { recoverInterrupted } from '../implementer-results.js';
-import { claudeReviews, type Job, type JobState, now, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
+import { claudeReviews, type Job, type JobState, now, oldRun, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
 import { SIMPLIFIER } from '../ledger.js';
 import { factoryPrompt } from '../prompts.js';
 import { DENIED_TOOLS } from '../rules.js';
@@ -32,7 +32,7 @@ import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
-import { classicRunGone, jobEngine, refuseOldRun, runEngine } from './workflow-dispatch.js';
+import { classicRunGone, refuseOldRun } from './workflow-dispatch.js';
 import { workflowReplay } from './workflow-dispatch-recovery.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { checkMrWorktree } from './mr-limit.js';
@@ -215,10 +215,10 @@ export class ControlPart {
   // goes to paused with its worktree, branch, session, iterations, ledger and events. A review round
   // that ran is thrown away, recorded as interrupted (never as a verdict), and runs again on Resume.
   // A step that ended on its own as the runner stopped leaves the job as it left it. MR preparation is
-  // paused where the job's next runner would go on with it (workflowReplay: on the workflow engine, at
-  // any step but a delivery step); its cut step has no result and runs again on Resume. The runner is
+  // paused where the job's next runner would go on with it (workflowReplay: at any step but a delivery
+  // step, never an old run's); its cut step has no result and runs again on Resume. The runner is
   // another process, so the job is judged again once it stopped: one left in an MR preparation no
-  // runner goes on with (a classic one that had begun, a commit) goes to the user (mr_interrupted).
+  // runner goes on with (a commit) goes to the user (mr_interrupted).
   pause(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string; step: PauseStep | null }> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
@@ -311,7 +311,7 @@ export class ControlPart {
       if (job === undefined || job.state !== 'waiting_limit' || job.limit === undefined || job.limit.reset_seen === true || job.paused?.at !== parkedAt) {
         return 'skipped';
       }
-      return runEngine(this.#settings.engine ?? jobEngine, job) !== 'workflow' ? fail(classicRunGone(job))
+      return oldRun(job) ? fail(classicRunGone(job))
         : this.#runner.serveRunners().queue(workspaceName, ticket, { kind: 'limit_reset', parkedAt, resume }).catch(fail);
     });
     if (queued === 'skipped' || queued === 'failed') return queued;
@@ -598,7 +598,7 @@ export class ControlPart {
 
   // The state checks of a request, the same in sf serve and in the runner.
   #check(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
-    refuseOldRun(this.#settings.engine ?? jobEngine, job);
+    refuseOldRun(job);
     refuseDesignHold(job); // the design proof's hold: only Restart and Abort, no runner requests, go on
     switch (request.kind) {
       case 'say':

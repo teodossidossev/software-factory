@@ -524,7 +524,7 @@ test('stopAnswers (SF-129): per row, its commands are those of the actions the j
     for (const extra of [{}, { mr_conflict_turn: true }, { claude_review: false }]) {
       for (const review of REVIEWS) {
         const job = stopped(code, { ...extra, prepared_commit: code === 'mr_push_failed' ? 'a'.repeat(40) : null }, message);
-        const shown = jobActions(job, { ...NO_FACTS, ledger, review, engine: 'workflow' }, new Date()).actions.map((action) => actionCommand(job, action.action));
+        const shown = jobActions(job, { ...NO_FACTS, ledger, review }, new Date()).actions.map((action) => actionCommand(job, action.action));
         const answers: string[] = stopAnswers(job, { ledger, review }).map((answer) => answer.command);
         const settle = answers.filter((command) => command.startsWith('sf settle '));
         assert.deepEqual(answers.slice(-2), ['sf say app T-1 "<message>"', 'sf abort app T-1'], code);
@@ -591,16 +591,15 @@ test('ledgerStopEntries after an Accept whose MR preflight failed: the stop list
   }
 });
 
-test('stopAnswers (SF-128): tests_failed offers Accept with a clean review; tests_unavailable Retry first, then Accept; both Send a message and Abort', () => {
+test('stopAnswers (SF-128): tests_failed offers Accept with a clean review; tests_unavailable offers Retry; both Send a message and Abort', () => {
   const accept = ['Accept and prepare MR', 'sf accept app T-1'];
   const retry = ['Retry', 'sf retry app T-1'];
   assert.deepEqual(commands(stopped('tests_failed'), { review: CLEAN_REVIEW }), [accept, ...ALWAYS]);
   assert.deepEqual(commands(stopped('tests_failed'), { review: FIX_REVIEW }), ALWAYS);
-  // The Accept over an unavailable check is a classic record's alone: the workflow engine has none.
-  assert.deepEqual(commands(stopped('tests_unavailable', { engine: 'classic' }), { review: CLEAN_REVIEW }), [retry, accept, ...ALWAYS]);
+  // An unavailable check has no Accept, whatever the review.
   assert.deepEqual(commands(stopped('tests_unavailable'), { review: CLEAN_REVIEW }), [retry, ...ALWAYS]);
   assert.deepEqual(commands(stopped('tests_unavailable')), [retry, ...ALWAYS]);
-  assert.deepEqual(commands(stopped('tests_unavailable', { engine: 'classic', mr_conflict_turn: true }), { review: CLEAN_REVIEW }), [accept, ...ALWAYS]);
+  assert.deepEqual(commands(stopped('tests_unavailable', { mr_conflict_turn: true }), { review: CLEAN_REVIEW }), ALWAYS);
   // Without the Claude review (SF-131) Accept needs no review.
   assert.deepEqual(commands(stopped('tests_failed', { claude_review: false })), [accept, ...ALWAYS]);
 });

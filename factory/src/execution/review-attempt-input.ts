@@ -18,7 +18,7 @@ import { reviewRules } from './workflow-step-model.js';
 // Task file (undefined: unreadable) and its reads of a delta round.
 export interface ReviewInputDeps {
   jobs: JobStore;
-  settings: Pick<SettingsPort, 'config' | 'handbook' | 'resolve' | 'engine'>;
+  settings: Pick<SettingsPort, 'config' | 'handbook' | 'resolve'>;
   mayTouch: (job: Job) => Promise<string[] | undefined>;
   deltaReads: (job: Job) => DeltaReads;
 }

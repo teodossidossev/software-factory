@@ -29,7 +29,8 @@
 // workflow-decision-continue.ts's noAnswerRoute), but a message at a stop that misses enters an Implementer
 // step (workflow-command.ts), except at the stops with a rule of their own. An automatic landing's recovery,
 // its push and its landing keep the run there too (workflow-landing-recovery.ts), and a part's move onto its
-// base goes back to Clean (workflow-command.ts's movePart). An old run (runEngine) takes none of these routes.
+// base goes back to Clean (workflow-command.ts's movePart). An old run (oldRun) takes none of these routes: WorkflowDispatch
+// refuses its requests and calls no pickup for it, so the reads of the runner's job here do not ask again.
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
@@ -53,7 +54,7 @@ import { planParallel } from '../workflow-parallel.js';
 import { CAP_LIMITS, type CapSetting, factoryLimit, isGroup } from '../workflow-schema.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { type CommandSite, movePart, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
-import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
+import { type CommandRoute, phaseMove, phaseOf, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
 import { authorizedAccept, isDeliveryStep, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { pickUpContinuations, type ReplayContinuation } from './workflow-continuations.js';
 import {
@@ -80,13 +81,13 @@ const RECOVER_FROM: readonly JobState[] = ['working', 'preparing_mr', 'awaiting_
 // The states the pickup validates: the job runs.
 export const PICKUP_STATES: readonly JobState[] = ['working', 'awaiting_review', 'preparing_mr'];
 
-// What the workflow's side uses: the job store, the operation lock and the settings (the engine).
+// What the workflow's side uses: the job store, the operation lock and the settings.
 export interface WorkflowPorts {
   store: JobStorePort;
   // gitLocked: the workspace's Git lock (a declared Accept's delivered tree, authorizedAccept).
   locks: Pick<LockPort, 'locked' | 'gitLocked' | 'lockedJob' | 'inFlight' | 'applyInFlight' | 'unlocked'>;
   // resolve: the workspace as the registry holds it now (absent in a port made by hand: none known).
-  settings: Pick<SettingsPort, 'config' | 'engine'> & Partial<Pick<SettingsPort, 'resolve' | 'steps'>>; // steps: the dispatch's trusted launch (agentLaunchFor)
+  settings: Pick<SettingsPort, 'config'> & Partial<Pick<SettingsPort, 'resolve' | 'steps'>>; // steps: the dispatch's trusted launch (agentLaunchFor)
 }
 
 // A job's recovery data as validated: its snapshot, its store and its checkpoint (none on the
@@ -122,7 +123,7 @@ export async function validateRecovery(ports: WorkflowPorts, job: Job, firstTurn
   let checkpoint: WorkflowCheckpointV1 | undefined;
   const store = await checkpointStore(ports, job);
   try {
-    snapshot = await readVerifiedSnapshot(dir, jobEngine(job)); // the frozen engine: a fuse it requires or refuses
+    snapshot = await readVerifiedSnapshot(dir, job.engine ?? 'classic'); // the recorded engine: a fuse it requires or refuses
     checkpoint = snapshot === undefined ? undefined : await store.load();
   } catch (error) {
     if (error instanceof FactoryError) {
@@ -172,7 +173,6 @@ export class WorkflowRecovery implements WorkflowSide {
   // The job store, held apart so every state change of this class is written as this.#store.transition.
   readonly #store: JobStorePort;
   readonly #runnerJob: () => { workspace: string; ticket: string };
-  readonly #select: EngineSelector;
   readonly #resume: (job: Job) => Promise<unknown>;
   readonly #guard: (job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>) => void;
   readonly #adapters: SettlementAdapters;
@@ -194,15 +194,13 @@ export class WorkflowRecovery implements WorkflowSide {
     this.#guard = guard;
     this.#adapters = adapters;
     this.#runnerJob = runnerJob;
-    this.#select = ports.settings.engine ?? jobEngine;
     this.#resume = resume;
   }
 
-  // The runner's job as job.json holds it now, when its run is on the workflow engine.
-  async #workflowJob(): Promise<Job | undefined> {
+  // The runner's job as job.json holds it now; undefined when it is gone.
+  #readJob(): Promise<Job | undefined> {
     const { workspace, ticket } = this.#runnerJob();
-    const job = await this.#ports.store.jobs.read(workspace, ticket);
-    return job !== undefined && runEngine(this.#select, job) === 'workflow' ? job : undefined;
+    return this.#store.jobs.read(workspace, ticket);
   }
 
   stopInvalidRecovery(job: Job): Promise<void> {
@@ -214,9 +212,9 @@ export class WorkflowRecovery implements WorkflowSide {
   // request. Invalid recovery data is the pickup's stop to report (Send refuses on it); any other
   // failure is logged. Then a confirmed batch's Yes a cut left at its stop (replayAtStop), and the consumed decisions a cut left
   // in their journal, carried on from their saved resolutions (resumeDecisions): also on an aborted run (its Stop), whose other
-  // continuations are archival; none for an old run. request: the one the runner is about to judge.
+  // continuations are archival. request: the one the runner is about to judge.
   async reconcile(request?: RunnerRequest): Promise<void> {
-    const open = await this.#workflowJob();
+    const open = await this.#readJob();
     const stopped = open === undefined ? undefined
       : await validateRecovery(this.#ports, open).catch((error: unknown) => void (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : console.error(error)));
     if (open === undefined || stopped?.checkpoint === undefined) {
@@ -256,7 +254,7 @@ export class WorkflowRecovery implements WorkflowSide {
       return;
     }
     await this.#ports.locks.locked(async () => {
-      const job = await this.#workflowJob();
+      const job = await this.#readJob();
       if (job === undefined || !PICKUP_STATES.includes(job.state)) {
         // A held job's missing budget notes (a decision stop's arbiter settlement), replayed all the same.
         await (job === undefined ? undefined : replayBudgetNotes(this.#ports, job));
@@ -492,7 +490,7 @@ export class WorkflowRecovery implements WorkflowSide {
   // What workflow-command.ts uses of this side.
   #site(): CommandSite {
     return {
-      ports: this.#ports, select: this.#select, guard: this.#guard, continuations: () => this.#continuations(),
+      ports: this.#ports, guard: this.#guard, continuations: () => this.#continuations(),
       publish: (current, workflow, id, decision) => this.publish(current, workflow, id, decision),
     };
   }
@@ -534,7 +532,7 @@ export class WorkflowRecovery implements WorkflowSide {
 
   // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing, nor is an answer the native budget stop refused (withoutRefused).
   async finalize(): Promise<void> {
-    const job = await this.#workflowJob();
+    const job = await this.#readJob();
     const recovery = job === undefined ? undefined : await validateRecovery(this.#ports, job).catch(() => undefined);
     if (job !== undefined && recovery?.checkpoint !== undefined) {
       const { store, checkpoint } = recovery;
@@ -564,12 +562,12 @@ export class WorkflowRecovery implements WorkflowSide {
   // back to the phase the hold was published from (agent-holds.ts's leaveHold, its refusals first), then the pickup goes on with the unfinished
   // attempt as after a restart, a message that waited at the hold among it, and a review round starts: only its reviewers without a
   // stored verdict. No command edge, no continuation, no counter. In the reconcile the pickup itself begins with (a consumed
-  // Retry), the state change alone: that pickup goes on. Undefined, nothing changed, at any other stop, on a run of the classic
-  // engine, and where the recovery data is invalid. Not under the lock, which it takes; only in the runner, whose turns have ended.
+  // Retry), the state change alone: that pickup goes on. Undefined, nothing changed, at any other stop
+  // and where the recovery data is invalid. Not under the lock, which it takes; only in the runner, whose turns have ended.
   // A Retry at a failed step of MR preparation (atPreparationStop) likewise: that step runs again; native: Clean does, by the
   // classic handler, which the dispatch calls.
   async heldStep(given: Job, command: HeldCommand): Promise<{ state: JobState } | 'native' | undefined> {
-    const next = await this.#ports.locks.locked(async () => (await import('./agent-holds.js')).leaveHold(this.#ports, await this.#workflowJob(), given, command, this.#guard));
+    const next = await this.#ports.locks.locked(async () => (await import('./agent-holds.js')).leaveHold(this.#ports, await this.#readJob(), given, command, this.#guard));
     if (next === undefined || next === 'native') {
       return next;
     }
@@ -587,7 +585,7 @@ export class WorkflowRecovery implements WorkflowSide {
   // job still awaits review.
   #startHeldRound(): Promise<void> {
     return this.#ports.locks.locked(async () => {
-      const job = await this.#workflowJob();
+      const job = await this.#readJob();
       await (job?.state === 'awaiting_review' ? this.#adapters.resumeRound?.(job) : undefined);
     });
   }

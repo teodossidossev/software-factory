@@ -944,7 +944,7 @@ async function atLastReview(when: object): Promise<{ gate: () => Promise<{ go: b
       },
     },
     locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() },
-    settings: { config: { stateDir: state, review: true, gate: { on: false } }, engine: () => 'workflow', resolve: async () => ({ name: 'app', lastReviewSkill: '/skills/last' }) },
+    settings: { config: { stateDir: state, review: true, gate: { on: false } }, resolve: async () => ({ name: 'app', lastReviewSkill: '/skills/last' }) },
   } as never;
   after(() => held.held.release());
   return {
@@ -1124,7 +1124,7 @@ test('the skill hold publishes its native stop (Restart or Abort, ungrouped, no 
   // Every command a runner applies is refused at the hold, before the workflow routes it.
   const applied: string[] = [];
   const work = { apply: async (request: { kind: string }) => applied.push(request.kind), resume: async () => undefined } as never;
-  const dispatch = new WorkflowDispatch(work, { firstTurn: async () => applied.push('firstTurn'), checkResume: async () => undefined, checkSend: async () => undefined, command: async () => ({ kind: 'fallback' }) } as never, () => 'workflow', async () => ({ ...held, workspace: 'app', ticket: 'T-1', engine: 'workflow' }) as Job);
+  const dispatch = new WorkflowDispatch(work, { firstTurn: async () => applied.push('firstTurn'), checkResume: async () => undefined, checkSend: async () => undefined, command: async () => ({ kind: 'fallback' }) } as never, async () => ({ ...held, workspace: 'app', ticket: 'T-1', engine: 'workflow' }) as Job);
   for (const request of [{ kind: 'say', message: 'Go on.' }, { kind: 'retry' }, { kind: 'accept' }, { kind: 'resume', message: '' }, { kind: 'turn', prompt: 'x' }] as const) {
     await assert.rejects(dispatch.apply(request), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /restart the job with the current selection, or abort it/.test(error.message), request.kind);
   }

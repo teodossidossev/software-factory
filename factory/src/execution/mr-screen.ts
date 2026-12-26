@@ -23,6 +23,7 @@ import { branchTip, changedMr, mrChangeDone, type PushRequest, settleMrChange } 
 import { checkLandingFence } from './auto-land.js';
 import { editedText } from './mr-text-step.js';
 import { pushTerms } from './mr-guards.js';
+import { refuseOldRun } from './workflow-dispatch.js';
 import { mrForm } from './workflow-step-model.js';
 
 // The Merge request screen: the needs_human codes of a push that failed or was refused,
@@ -198,9 +199,10 @@ export class MrScreen {
     return job.state === 'ready_for_human_review' || (job.state === 'needs_human' && job.prepared_commit !== null && MR_PUSH_CODES.includes(job.error?.code ?? ''));
   }
 
-  // Refuses (invalid_state) a Save or Reset in a state that does not take it, or while a step of the
-  // hand-over is cut off.
+  // Refuses (invalid_state) a Save or Reset of an old run (refuseOldRun), whose text stays readable, in
+  // a state that does not take it, or while a step of the hand-over is cut off.
   #checkMrEditable(job: Job, command: string): void {
+    refuseOldRun(job);
     if (job.handover !== undefined && job.handover.step !== null) throw cutOffError(job, job.handover.step);
     if (!this.#mrEditable(job)) throw new FactoryError('invalid_state', `${command} needs ready_for_human_review, or needs_human after a failed push; the job is ${job.state}.`);
   }

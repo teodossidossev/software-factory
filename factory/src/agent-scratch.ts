@@ -268,12 +268,10 @@ export async function releaseAgentScratch(jobDir: string, key: string): Promise<
   await deleteUnleased(join(scratchRoot(jobDir), key));
 }
 
-// The pickup of a workflow claim's job no runner holds (src/execution/start.ts): its scratch
-// reconciled for its run; a failure is reported and changes nothing of the pickup.
-export async function pickUpAgentScratch(jobDir: string, job: { workspace: string; ticket: string; created_at: string; engine?: string | undefined }): Promise<void> {
-  if (job.engine === 'workflow') {
-    await reconcileAgentScratch(jobDir, job).catch((error: unknown) => console.error(`${job.workspace}/${job.ticket}: the agents' scratch could not be reconciled: ${error instanceof Error ? error.message : String(error)}`));
-  }
+// The pickup of a job no runner holds (src/execution/start.ts, which passes over an old run): its
+// scratch reconciled for its run; a failure is reported and changes nothing of the pickup.
+export async function pickUpAgentScratch(jobDir: string, job: { workspace: string; ticket: string; created_at: string }): Promise<void> {
+  await reconcileAgentScratch(jobDir, job).catch((error: unknown) => console.error(`${job.workspace}/${job.ticket}: the agents' scratch could not be reconciled: ${error instanceof Error ? error.message : String(error)}`));
 }
 
 // Releases every session of the job (its run's end, Abort, Reset and archive, Restart, the run's supersession).

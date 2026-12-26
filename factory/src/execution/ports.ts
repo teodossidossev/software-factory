@@ -16,7 +16,6 @@ import type { Workspace } from '../registry.js';
 import type { Runners } from '../runner.js';
 import type { Retired } from './dto.js';
 import type { Live, RunningReview } from './shared.js';
-import type { EngineSelector } from './workflow-dispatch.js';
 import type { WorkflowSteps } from './workflow-dispatch-steps.js';
 
 // The jobs on disk, and every state change after the first.
@@ -103,9 +102,6 @@ export interface SettingsPort {
   // ExecutionOptions.archiveTicket; undefined: none (the runner, a test without Setup). landingId: the
   // automatic landing's own Archive of a ticket it owns.
   readonly archiveTicket: ((workspace: string, ticket: string, landingId?: string) => Promise<Retired | undefined>) | undefined;
-  // The engine a job runs on: ExecutionOptions.engine, else jobEngine (the claim's frozen engine). Absent in a port
-  // made by hand (a test's): classic.
-  readonly engine?: EngineSelector;
   // The workflow's gates at the classic boundaries (execution/workflow-dispatch-steps.ts); absent in a
   // port made by hand: every classic continuation runs. override: the effort and session a workflow
   // step resolved for the launch the handler names (undefined: the classic settings); freshAt: the

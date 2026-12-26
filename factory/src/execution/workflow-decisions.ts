@@ -52,7 +52,7 @@ import { FactoryError } from '../errors.js';
 import { SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { refusalProved, WORKFLOW_SANDBOX_STOP } from './agent-holds.js';
 import { guardedPrefix, guardedProof, isGuardedCause } from './workflow-guarded-decisions.js';
-import { type Job, type JobStore, now, TERMINAL_STATES } from '../jobs.js';
+import { type Job, type JobStore, now, oldRun, TERMINAL_STATES } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { type HeldLock, tryLock, withLock } from '../pid-lock.js';
 import { BUILTIN_UNAVAILABLE, checkNoPendingDecision, DECISION_REQUESTED } from '../stops.js';
@@ -68,7 +68,7 @@ import type { StopReason, WorkflowDecision } from '../workflow-evaluator.js';
 import { canonicalSha256 } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { readOwnEvidence } from '../decision-settings.js';
-import { type ClassicPair, jobEngine, runEngine, stopAction } from './workflow-dispatch.js';
+import { type ClassicPair, stopAction } from './workflow-dispatch.js';
 import { costCapCause, refuseWorkPastBudget } from './workflow-budget.js';
 import { comparisonStop } from './workflow-command-adapters.js';
 import { latestRound, postReviewBudget } from './workflow-dispatch-adapters.js';
@@ -432,7 +432,7 @@ export async function requestHold(ports: WorkflowPorts, job: Job, error: Classic
 // receipts and history) or a job without a checkpoint; never a follow-up a later correction retired
 // (unanswerable: offerFollowUp offers its successor). A checkpoint that fails its checks is the error it fails with.
 export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promise<DecisionRequestEntry[]> {
-  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' || TERMINAL_STATES.includes(job.state) || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
+  if (oldRun(job) || TERMINAL_STATES.includes(job.state) || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
   }
   const { checkpoint } = await validateRecovery(ports, job);
@@ -454,7 +454,7 @@ const atRecoveryFailure = (job: Pick<Job, 'state' | 'error'>): boolean => job.st
 // Refuses (stops.ts's checkNoPendingDecision, invalid_state) a mutation of the job while a workflow
 // decision of its current run is pending: an unfinished request (unfinishedDecisions; staged holds
 // among them), or the job published at decision_requested. A finished job holds no decision of a run
-// in progress, and an old run (runEngine) none at all: whatever it stopped at or left open, the own checks
+// in progress, and an old run (oldRun) none at all: whatever it stopped at or left open, the own checks
 // of a command decide (refuseOldRun's, or those of Pause, Restart and the others it takes). Recovery data that fails its checks proves no request: the job's own checks and its
 // runner's pickup report it (workflow_recovery_invalid), so only the published stop refuses then.
 // Also refuses while a stock command edge's continuation is not reconciled (unreconciled: applied, not
@@ -465,7 +465,7 @@ const atRecoveryFailure = (job: Pick<Job, 'state' | 'error'>): boolean => job.st
 // hook's stop (workflow-hook-holds.ts) every mutation but a Restart is refused; a Restart (intent) is
 // not refused by that hold's own unconsumed request.
 export async function refusePendingDecision(ports: WorkflowPorts, job: Job, continuing = false, intent?: 'restart'): Promise<void> {
-  if (TERMINAL_STATES.includes(job.state) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  if (TERMINAL_STATES.includes(job.state) || oldRun(job)) {
     return;
   }
   const invalidAsNone = (error: unknown): never[] => {

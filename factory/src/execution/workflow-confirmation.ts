@@ -47,8 +47,8 @@
 // (its settlement's ledger written first, then its settle events, each missing one recorded again on a
 // replay: settleMember; the pickup of open continuations leaves it to this replay: confirmedMemberKey),
 // the last one carried out as an individual answer would be (resolveDecision). No records the receipt
-// alone, every member left a manual request. An exact repeat of the recorded answer returns its receipt
-// on either engine, whatever became of its members. The pickup replays a Yes a cut left before its
+// alone, every member left a manual request. An exact repeat of the recorded answer returns its receipt,
+// whatever became of its members. The pickup replays a Yes a cut left before its
 // members were consumed (replayConfirmed, before any hold), each member's own checks first, the last
 // one's admission among them.
 import { FactoryError } from '../errors.js';
@@ -73,7 +73,6 @@ import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import {
   appendRequestEvent, classicRefuses, consumeAnswer, consumeTriage, DECISION_REQUESTED, type DecisionContinuations, decisionMessage, recheck, type Resolved, resolveDecision, withDecisionLock,
 } from './workflow-decisions.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { atGuardedStop } from './workflow-guarded-decisions.js';
 import { atHookStop } from './workflow-hook-holds.js';
@@ -266,7 +265,7 @@ export async function confirmBatch(ports: WorkflowPorts, continuations: Decision
     throw batchStale();
   }
   if (batch.receipt !== null) {
-    // An exact repeat is its receipt on either engine, whatever became of its members (a member a cut left is the pickup's: replayConfirmed).
+    // An exact repeat is its receipt, whatever became of its members (a member a cut left is the pickup's: replayConfirmed).
     return { receipt: batchReceipt(batch)! };
   }
   const found = await atDecisionStop(ports, job);
@@ -406,8 +405,12 @@ export async function replayConfirmed(ports: WorkflowPorts, given: Job, checkpoi
 // The reconcile's replay of a confirmed Yes a cut left at the decision stop (no pickup replays a job
 // at needs_human; WorkflowRecovery.reconcile): its members consumed under the lock (replayConfirmed),
 // then a last triage's carried out (replayTriage, as a cut one's); any other last one's journal is
-// resumeDecisions', right after. A failure is logged and leaves it to the next pickup.
+// resumeDecisions', right after. A failure is logged and leaves it to the next pickup. Nothing for an
+// old run (oldRun).
 export async function replayAtStop(ports: WorkflowPorts, continuations: DecisionContinuations, open: Job, stopped: Pick<Recovered, 'store' | 'checkpoint'>, admit?: Admit): Promise<void> {
+  if (oldRun(open)) {
+    return;
+  }
   const read = async (): Promise<Job> => (await ports.store.jobs.read(open.workspace, open.ticket)) ?? open;
   const confirmed = await ports.locks.locked(async () => {
     const checkpoint = await stopped.store.load().catch(() => undefined);
@@ -418,14 +421,14 @@ export async function replayAtStop(ports: WorkflowPorts, continuations: Decision
 
 // A batch's recorded receipt for an exact repeat of its answer, read without the runner, in any state
 // of the run (finished since included); decision_batch_stale for another answer,
-// or a selector the job's current run does not hold (a Reset, a Restart, a classic Start); undefined
-// (the answer goes to the runner) for a batch not answered yet that the run can still take (on the
-// workflow engine, not finished), else stale. A Yes's receipt whatever became of its
+// or a selector the job's current run does not hold (a Reset, a Restart, a new Start); undefined
+// (the answer goes to the runner) for a batch not answered yet that the run can still take (not an
+// old run, not finished), else stale. A Yes's receipt whatever became of its
 // members (one a cut left, or that its own checks refused since, is the pickup's: replayConfirmed).
 export async function recordedReceipt(ports: WorkflowPorts, job: Job, id: string, answer: BatchAnswer): Promise<WorkflowDecisionBatchReceipt | undefined> {
   const checkpoint = await (await checkpointStore(ports, job)).load().catch(() => undefined);
   const batch = checkpoint?.decision_batches?.[id];
-  const open = runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow' && !TERMINAL_STATES.includes(job.state);
+  const open = !oldRun(job) && !TERMINAL_STATES.includes(job.state);
   if (batch === undefined || (batch.receipt !== null && batch.receipt.answer !== answer) || (batch.receipt === null && !open)) {
     throw batchStale();
   }

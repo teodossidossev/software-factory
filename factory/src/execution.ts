@@ -22,10 +22,9 @@
 // - execution/archive.ts: the Archive with the ticket's active Task file, Merged — archive, and the
 //   pass of merged jobs (the host's and the base's signals of a merge, merged_on_target).
 // - execution/status.ts: check and status.
-// - execution/workflow-dispatch.ts: the engine each job runs on (ExecutionOptions.engine, else
-//   the engine its claim froze) and the runner's apply, resume, recover, idle and stop by engine;
-//   execution/workflow-dispatch-recovery.ts the workflow's side (validation, pickup, pins, reset);
-//   execution/working-messages.ts a message to a working job of the workflow engine.
+// - execution/workflow-dispatch.ts: the runner's apply, resume, recover, idle and stop, and the
+//   refusal of an old run; execution/workflow-dispatch-recovery.ts the workflow's side (validation,
+//   pickup, reset); execution/working-messages.ts a message to a working job.
 // - execution/dto.ts: the data shapes Execution's calls return or take.
 // - execution/errors.ts: the codes sf accept and sf retry take on, and the shared refusals.
 // - execution/prompts.ts: the first prompt and the notes the Implementer is given.
@@ -194,8 +193,8 @@ export class Execution implements RunnerWork {
     core.bindClearAfter((workspace, except, log) => handover.clearAfter(workspace, except, log));
     wired = { turns, mr, control };
     this.#parts = { start, turns, reviews, mr, handover, control, status };
-    // The runner's work by engine (execution/workflow-dispatch.ts): the classic part's, and the
-    // workflow's side for a job whose run is on the workflow engine.
+    // The runner's work (execution/workflow-dispatch.ts): the parts' own handlers (classic), and the
+    // workflow's side, which routes to them.
     // Nothing runs but, perhaps, a screenshot judgement (mr.judgements): no state change, review, last review or turn.
     const settledButAdvice = (): boolean => core.pending === 0 && core.reviews.size === 0 && !reviews.lastReviewRuns() && ![...core.live.values()].some((live) => live.session.busy);
     const classic: ClassicWork = {
@@ -290,7 +289,7 @@ export class Execution implements RunnerWork {
     const arbiter = options.runner === undefined ? undefined : new WorkflowArbiter({ store, locks, settings }, {
       jobDir: core.jobs.dir(options.runner.workspace, options.runner.ticket), working: () => !settledButAdvice(), admit, ...options.arbiter,
     });
-    this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, key, work) => core.continueOnFirstChange(job, key, work), arbiter);
+    this.#dispatch = new WorkflowDispatch(classic, side, runnerJob, (job, key, work) => core.continueOnFirstChange(job, key, work), arbiter);
     this.#core = core;
     this.#config = config;
     this.#resolve = resolve;
@@ -430,7 +429,7 @@ export class Execution implements RunnerWork {
     checkDecisionAuthority(authority, ['local_cli']);
     const core = this.#core;
     const job = await core.job(workspaceName, ticket);
-    refuseOldRun(core.engine, job);
+    refuseOldRun(job);
     if (!TERMINAL_STATES.includes(job.state)) {
       return this.#parts.control.request(workspaceName, ticket, { kind: 'resolve_decision', ...answer, actor: 'user' }) as Promise<Resolved['result']>;
     }
@@ -480,7 +479,7 @@ export class Execution implements RunnerWork {
       // A job reset or archived: its run's selectors are retired.
       throw batchStale();
     }
-    refuseOldRun(core.engine, job);
+    refuseOldRun(job);
     const receipt = await recordedReceipt({ store: core, locks: core, settings: core }, job, batchId, answer);
     return receipt ?? (this.#parts.control.request(workspaceName, ticket, { kind: 'confirm_decision_batch', batch: batchId, answer, actor: 'user' }) as Promise<WorkflowDecisionBatchReceipt>);
   }

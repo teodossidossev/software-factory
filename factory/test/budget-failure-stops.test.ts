@@ -26,7 +26,7 @@ import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, newEnv, newR
 
 const DAY = 24 * 3_600_000;
 const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
-const ENV = { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off', SF_TEST_ENGINE: 'workflow' };
+const ENV = { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off' };
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
 
 // A workspace that opts in, five landed 3-point runs of 1 USD each (none without history: no usable

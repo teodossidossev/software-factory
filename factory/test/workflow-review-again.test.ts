@@ -152,7 +152,7 @@ const rounds = (checkpoint: WorkflowCheckpointV1): Array<[string, AttemptRecord]
 const again = (w: World): ReturnType<typeof runCli> => runCli(w.env, ['review', 'app', T]);
 const requestOf = async (w: World): Promise<string> => Object.keys((await checkpointOf(w)).decision_requests!)[0]!;
 const rerun = async (w: World, request?: string): ReturnType<typeof runCli> => runCli(w.env, ['decision', 'resolve', 'app', T, request ?? await requestOf(w), 'none', 'rerun_review', 'null', 'Look again.']);
-const offerOf = async (w: World): Promise<StopFindings> => stopFindings(await jobOf(w), await findingFacts(w.jobs, await jobOf(w), 'workflow', new Date()), new Date())!;
+const offerOf = async (w: World): Promise<StopFindings> => stopFindings(await jobOf(w), await findingFacts(w.jobs, await jobOf(w), new Date()), new Date())!;
 const tick = async (w: World, id: string): ReturnType<typeof act> => act(w.served.dashboard!, `api/jobs/app/${T}/settle`, { offer_id: (await offerOf(w)).offer_id, selected_ids: [id], note: 'Greet in German.' });
 async function done(command: ReturnType<typeof runCli>): Promise<string> {
   const { code, stdout, stderr } = await command;

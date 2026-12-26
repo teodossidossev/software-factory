@@ -46,7 +46,7 @@ import { failedAttempts } from './workflow-agent-session.js';
 // What the selection reads: the job's files and the factory's model settings.
 export interface StepModelPorts {
   store: Pick<JobStorePort, 'jobs'>;
-  settings: Pick<SettingsPort, 'config' | 'engine'>;
+  settings: Pick<SettingsPort, 'config'>;
 }
 
 // A launch's model as requested (undefined: the provider's own default) and whether the frozen step

@@ -36,7 +36,7 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { BUDGET_WINDOW_MS } from '../budget-calibration.js';
 import { readBudgetCalibration, scanBudgetRecords } from '../budget-calibration-records.js';
 import { GoalsRecords } from '../goals-records.js';
-import { type Job, type JobAction, type JobStore, oldRun, type TaskPoints } from '../jobs.js';
+import type { Job, JobAction, JobStore, TaskPoints } from '../jobs.js';
 import { FactoryError } from '../errors.js';
 import { dispatchBudgetStop } from '../workflow-evaluator.js';
 import { notifyConfig, type NotifyConfig, sendNotification, withNotifyMode } from '../notify.js';
@@ -287,9 +287,6 @@ export async function settledBeforeStop(ports: WorkflowPorts, job: Job): Promise
 // (settled_sessions), so Resume and the reset see it; no verified record of it (none written, or one
 // that does not read): an unmeasured possible launch, Claude's total incomplete. Only in the runner.
 export async function settleDetached(ports: WorkflowPorts, job: Job, handler: string, id: string | undefined, startedAt: string): Promise<void> {
-  if (oldRun(job)) {
-    return;
-  }
   const store = await checkpointStore(ports, job);
   const checkpoint = await store.load().catch(() => undefined); // data the recovery has to judge: its validation stops the job
   const cursor = checkpoint?.position.attempt ?? null;
@@ -353,9 +350,6 @@ export async function refuseAtHeldStop(ports: WorkflowPorts, job: Job, id: strin
 // a settled reviewer failed for good: its hook stop is published (publishHookStop) and the round must
 // not park. round: what the round read, for the Fix a finished reviewer's verdict asks for.
 export async function settleParkedRound(ports: WorkflowPorts, job: Job, ends: { claude?: SessionEnd; gate?: SessionEnd }, seams: HookSeams = {}, round?: RoundInput): Promise<boolean> {
-  if (job.engine !== 'workflow') {
-    return false;
-  }
   const settled = await settleRanReviewers(ports, job, { claude_review: ends.claude, codex_gate: ends.gate }, seams, { round }).catch((error: unknown) => {
     if (!(error instanceof FactoryError)) {
       throw error;

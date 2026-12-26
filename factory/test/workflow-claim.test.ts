@@ -18,9 +18,8 @@ import { Execution } from '../src/execution.js';
 import { Core } from '../src/execution/core.js';
 import { readyStep } from '../src/execution/workflow-dispatch-adapters.js';
 import { checkpointStore } from '../src/execution/workflow-dispatch-recovery.js';
-import { type EngineSelector, jobEngine, runEngine } from '../src/execution/workflow-dispatch.js';
 import { stopAnswers } from '../src/explain.js';
-import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
+import { type Job, JobStore, oldRun, TERMINAL_STATES } from '../src/jobs.js';
 import { tryLock } from '../src/pid-lock.js';
 import { resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
 import { recordDeliveryResult } from '../src/review-result-store.js';
@@ -47,13 +46,13 @@ async function tempDir(name: string): Promise<string> {
   return root;
 }
 
-// A job record as job.json holds it, with the fields given.
+// A job record as job.json holds it, a run on the workflow engine unless the fields given say otherwise.
 function record(ticket: string, extra: Partial<Job> = {}): Job {
   const at = '2026-12-12T10:00:00.000Z';
   return {
     workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null,
     prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, state: 'ready_for_human_review', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
-    created_at: at, updated_at: at, mr: null, ...extra,
+    created_at: at, updated_at: at, mr: null, engine: 'workflow', ...extra,
   } as Job;
 }
 
@@ -274,13 +273,13 @@ test('a Start with a forbidden last-review override and another fault (a skill n
 
 // ------------------------------------------------------------------ the frozen engine of a run
 
-test('the frozen claim: the selector reads job.engine with a classic default, a pinned run is classic, and a write of the same run without engine or canary_revision keeps them; a new run does not', async () => {
+test('the frozen claim: a run whose record has no engine, the classic one or a pin is an old run, one on the workflow engine is not, and a write of the same run without engine or canary_revision keeps them; a new run does not', async () => {
   const root = await tempDir('frozen');
   const jobs = new JobStore(root);
-  assert.equal(jobEngine(record('F-1')), 'classic');
-  assert.equal(jobEngine(record('F-1', { engine: 'classic' })), 'classic');
-  assert.equal(jobEngine(record('F-1', { engine: 'workflow' })), 'workflow');
-  assert.equal(runEngine(jobEngine, record('F-1', { engine: 'workflow', workflow_superseded: 'delivery' })), 'classic');
+  assert.equal(oldRun(record('F-1', { engine: undefined })), true);
+  assert.equal(oldRun(record('F-1', { engine: 'classic' })), true);
+  assert.equal(oldRun(record('F-1', { engine: 'workflow' })), false);
+  assert.equal(oldRun(record('F-1', { engine: 'workflow', workflow_superseded: 'delivery' })), true);
   const claimed = record('F-1', { engine: 'workflow', canary_revision: 3 });
   await jobs.write(claimed);
   const { engine: _engine, canary_revision: _revision, ...without } = claimed;
@@ -293,15 +292,12 @@ test('the frozen claim: the selector reads job.engine with a classic default, a 
   await assert.rejects(jobs.write({ ...claimed, canary_revision: -1 }));
 });
 
-test('Accept is hidden on a workflow job\'s tests_unavailable and e2e_unavailable rows (its frozen engine), and stays on a classic one\'s', () => {
+test('Accept is hidden on tests_unavailable and e2e_unavailable rows', () => {
   for (const code of ['tests_unavailable', 'e2e_unavailable']) {
     // Without the Claude review, Accept needs no clean verdict.
     const stopped = record('A-1', { state: 'needs_human', claude_review: false, error: { code, message: 'The command could not run.' } });
-    const labels = (job: Job): string[] => stopAnswers(job, { ledger: [], review: undefined }).map((answer) => answer.label);
-    assert.ok(labels(stopped).some((label) => /^Accept/.test(label)), code);
-    assert.ok(!labels({ ...stopped, engine: 'workflow' }).some((label) => /^Accept/.test(label)), code);
-    // A run pinned to classic offers it again.
-    assert.ok(labels({ ...stopped, engine: 'workflow', workflow_superseded: 'delivery' }).some((label) => /^Accept/.test(label)), code);
+    const labels = stopAnswers(stopped, { ledger: [], review: undefined }).map((answer) => answer.label);
+    assert.ok(!labels.some((label) => /^Accept/.test(label)), code);
   }
 });
 
@@ -329,9 +325,8 @@ test('readyStep: a hand-over whose gate does not go (its recovery data no longer
   git('checkout', '-q', 'main');
   const workspace = { name: 'app', readCheckout: repo, workCheckout: repo, handoff: 'checkout' } as Workspace;
   const config = { stateDir: root, review: true, gate: { on: false }, handoff: 'checkout', sensitivePaths: [] } as unknown as Config;
-  const workflowAll: EngineSelector = () => 'workflow';
   const changes: string[] = [];
-  const core = new Core(config, async () => workspace, (job, from) => void changes.push(`${from}>${job.state}`), '', { runner: { workspace: 'app', ticket: 'H-1' }, engine: workflowAll });
+  const core = new Core(config, async () => workspace, (job, from) => void changes.push(`${from}>${job.state}`), '', { runner: { workspace: 'app', ticket: 'H-1' } });
   const preparing = record('H-1', { state: 'preparing_mr', iteration: 1, branch: 'H-1-x', worktree: repo, base_commit: target, target_commit: target, engine: 'workflow' });
   await core.jobs.write(preparing);
   await frozen(core.jobs, 'H-1');
@@ -436,7 +431,7 @@ const eventsOf = async (jobs: JobStore, ticket: string): Promise<Array<Record<st
 async function guardHeld(env: Awaited<ReturnType<typeof newEnv>>, ticket: string): Promise<boolean> {
   const core = new Core({ stateDir: env.state } as Config, async () => {
     throw new Error('not resolved here');
-  }, () => undefined, '', { engine: () => 'workflow', runner: { workspace: 'app', ticket } });
+  }, () => undefined, '', { runner: { workspace: 'app', ticket } });
   return core.lockedJob({ workspace: 'app', ticket }, async () => false).catch((error: unknown) => {
     assert.ok(error instanceof FactoryError && error.code === 'invalid_state' && error.message.includes('not carried out yet'), String(error));
     return true;

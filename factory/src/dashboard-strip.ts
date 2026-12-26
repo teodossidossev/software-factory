@@ -3,8 +3,7 @@
 // whether it runs and which run now, the current iteration's tests and e2e with the credit each
 // has, the MR text's prompt and the automatic landing of this revision. Read-only; what cannot be
 // read is logged and leaves its fact empty, so the page keeps that step waiting.
-import { claudeReviews, type Job, type JobStore } from './jobs.js';
-import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
+import { claudeReviews, type Job, type JobStore, oldRun } from './jobs.js';
 import { landingId, type listLandings, OWNING_STATUSES } from './execution/auto-land.js';
 import type { Progress } from './progress.js';
 import { loadRegistry } from './registry.js';
@@ -49,8 +48,8 @@ export async function stepsFacts(jobs: JobStore, job: Job, read: { gate: boolean
     tests: await checkFact(jobs, job, 'tests', read.results, preparing && seen.open.tests.size > 0),
     e2e: await checkFact(jobs, job, 'e2e', read.results, preparing && seen.open.e2e.size > 0),
   };
-  const steps: StripSteps = runEngine(jobEngine, job) === 'workflow' ? await workflowSteps(jobs, job, read.gate)
-    : await classicSteps(job, read.gate, read.configRoot, read.progress, checks, seen.mrPrompt);
+  const steps: StripSteps = oldRun(job) ? await classicSteps(job, read.gate, read.configRoot, read.progress, checks, seen.mrPrompt)
+    : await workflowSteps(jobs, job, read.gate);
   // A gate level that cannot be read leaves whether the gate runs unknown.
   steps.enabled = gateLevel === 'failed' ? { ...steps.enabled, codex_gate: null } : steps.enabled;
   const owner: 'owned' | 'free' | 'unresolved' = read.landings.unreadable.length > 0 ? 'unresolved' : read.landings.records.some(({ id: owning, record }) => owning === id && OWNING_STATUSES.includes(record.status)) ? 'owned' : 'free';

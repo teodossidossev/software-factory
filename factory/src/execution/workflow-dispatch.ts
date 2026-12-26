@@ -1,12 +1,10 @@
-// The engine a job runs on and the routing of the runner's work between the two engines (ADR 0006):
-// Execution's apply, resume, recover, idle and stop come here. jobEngine is production's selector
-// and answers the engine frozen in the job's claim; ExecutionOptions.engine injects another (a test). A
-// run whose saved job.json carries workflow_superseded, which nothing here writes, is classic whatever the
-// selector says (runEngine). A run that is not on the workflow engine is an old run: every request for it is
-// refused in the same words (refuseOldRun), and recover, reconcile, finalize and resume do nothing for it.
+// The routing of the runner's work on a job (ADR 0006): Execution's apply, resume, recover, idle and
+// stop come here, and go to the frozen workflow's side and to the classic handlers that carry its
+// steps out. For an old run (jobs.ts's oldRun) every request is refused in the same words
+// (refuseOldRun), and recover, reconcile, finalize and resume do nothing; idle and stop ask no job.
 //
-// On the workflow engine (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's
-// side): the runner's pickup recovers the workflow after each lock it takes (recover), before it
+// Every other run (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's side): the
+// runner's pickup recovers the workflow after each lock it takes (recover), before it
 // takes a request; the first turn initializes the checkpoint at the frozen workflow's root and
 // begins its first step's attempt before the classic turn is sent with its prompt and images; a
 // user's command is evaluated (src/workflow-evaluator.ts's evaluateCommand): a stock command edge
@@ -25,7 +23,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
-import type { Job, JobAction, JobState } from '../jobs.js';
+import { type Job, type JobAction, type JobState, oldRun } from '../jobs.js';
 import { type RunnerRequest, type RunnerWork, sayScope } from '../runner.js';
 import { canonicalStop, engineActions, type StopAction, type StopCode, STOPS } from '../stops.js';
 import { type CommandKind, COMMAND_KINDS, type StopReason } from '../workflow-evaluator.js';
@@ -44,7 +42,6 @@ import { cancelAfterHooks } from './workflow-dispatch-hooks.js';
 import { costStopMessage } from '../workflow-budget.js';
 import { type BatchRequest, classicDecision, type Confirmed } from './workflow-confirmation.js';
 
-export type Engine = 'classic' | 'workflow';
 // Runs work (the classic handler) as a staged continuation's adapter: its decision applied just
 // before work's first change, the continuation carried out once work ends (Core's).
 export type ContinueOnFirstChange = <T>(job: Job, key: string, work: () => Promise<T>) => Promise<T>;
@@ -82,14 +79,6 @@ export function noRoute(job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: 
   return new FactoryError('invalid_state', `The workflow engine has no route for ${COMMAND_NAMES[kind]} here. Nothing was changed.${advice === undefined ? '' : ` ${advice}`}`);
 }
 
-export type EngineSelector = (job: Job) => Engine;
-
-// The production selector reads the engine frozen in the job record. An absent engine means classic.
-export const jobEngine: EngineSelector = (job) => job.engine ?? 'classic';
-
-// The engine of the job's run: classic where its record is pinned (workflow_superseded), else the selector's.
-export const runEngine = (select: EngineSelector, job: Job): Engine => (job.workflow_superseded !== undefined ? 'classic' : select(job));
-
 // The refusal of a command on an old run: the saved record of a run on the classic engine or pinned to it. Nothing goes
 // on with it, and the ticket starts again with its files. Both steps are named, for a state sf restart refuses too.
 export function classicRunGone(job: Pick<Job, 'workspace' | 'ticket'>): FactoryError {
@@ -98,8 +87,8 @@ export function classicRunGone(job: Pick<Job, 'workspace' | 'ticket'>): FactoryE
 }
 
 // Refuses an old run (classicRunGone), by job.json alone: a pin that stands only in the checkpoint does not count.
-export function refuseOldRun(select: EngineSelector, job: Job): void {
-  if (runEngine(select, job) !== 'workflow') {
+export function refuseOldRun(job: Job): void {
+  if (oldRun(job)) {
     throw classicRunGone(job);
   }
 }
@@ -158,10 +147,10 @@ const RESUME_NOW: HoldAction = { id: 'resume', label: 'Resume now' };
 const ABORT: HoldAction = { id: 'abort', label: 'Abort…' };
 const CLEAN: HoldAction = { id: 'clean', label: 'Clean' };
 
-// The stop row of a code and its actions as the workflow engine offers them (canonicalStop: an
+// The stop row of a code and its actions as they are offered (canonicalStop: an
 // unknown code is other, Send and Abort; an unavailable check without Accept, engineActions).
 function stopOf(error: ClassicPair, row: StopCode = canonicalStop(error.code, error.message, new Date())): WorkflowStop {
-  return { kind: 'stop', error, row, actions: engineActions(row, STOPS[row].actions, 'workflow') };
+  return { kind: 'stop', error, row, actions: engineActions(row, STOPS[row].actions) };
 }
 
 const rounds = (count: number): string => (count === 1 ? 'round' : 'rounds');
@@ -329,18 +318,17 @@ export interface WorkflowSide {
   sayBinding?(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined>;
 }
 
-// The classic part's work, and what it does with a message to a job in working on the workflow engine
+// The classic part's work, and what it does with a message to a job in working
 // (working-messages.ts's tellWorking); undefined: the job is not in working. Absent: no such message is taken.
 export interface ClassicWork extends RunnerWork {
   tellWorking?(say: { id: string; message: string }): Promise<{ state: JobState; queued: boolean } | undefined>;
 }
 
-// The runner's work by engine: the classic part's (ControlPart's apply, resume and stop; Execution's
-// idle) and the workflow's side for a job whose run is on the workflow engine.
+// The runner's work, from the classic part's (ControlPart's apply, resume and stop; Execution's idle)
+// and the workflow's side (the file's header).
 export class WorkflowDispatch implements RunnerWork {
   readonly #classic: ClassicWork;
   readonly #workflow: WorkflowSide;
-  readonly #select: EngineSelector;
   readonly #job: () => Promise<Job | undefined>;
   readonly #continueOnFirstChange: ContinueOnFirstChange;
   readonly #arbiter: WorkflowArbiter | undefined;
@@ -349,11 +337,10 @@ export class WorkflowDispatch implements RunnerWork {
   // Core's, which applies a staged continuation's decision just before the first change work makes;
   // arbiter: the runner's (src/execution/workflow-arbiter.ts), kicked once a decision request is staged
   // in this process and after each recovery of a workflow job; none outside a runner.
-  constructor(classic: ClassicWork, workflow: WorkflowSide, select: EngineSelector, job: () => Promise<Job | undefined>,
+  constructor(classic: ClassicWork, workflow: WorkflowSide, job: () => Promise<Job | undefined>,
     continueOnFirstChange: ContinueOnFirstChange = (_job, _key, work) => work(), arbiter?: WorkflowArbiter) {
     this.#classic = classic;
     this.#workflow = workflow;
-    this.#select = select;
     this.#job = job;
     this.#continueOnFirstChange = continueOnFirstChange;
     this.#arbiter = arbiter;
@@ -381,7 +368,7 @@ export class WorkflowDispatch implements RunnerWork {
   #kick(): void {
     this.#arbiter?.kick(() => this.#job(), async (answer, grant) => {
       const job = await this.#job();
-      if (job === undefined || runEngine(this.#select, job) !== 'workflow') {
+      if (job === undefined || oldRun(job)) {
         throw new FactoryError('invalid_state', 'The job is gone or no longer on the workflow engine.');
       }
       return this.#carryOut(job, answer.request, await this.#workflow.resolveDecision(job, answer, grant));
@@ -428,10 +415,10 @@ export class WorkflowDispatch implements RunnerWork {
     return { ...resolved.result, ...(typeof answered === 'object' && answered !== null && 'state' in answered ? { state: (answered as { state: unknown }).state } : {}) };
   }
 
-  // The runner's job while its run is on the workflow engine; undefined for an old run and for a job that is gone.
+  // The runner's job; undefined for an old run and for a job that is gone.
   async #workflowJob(): Promise<Job | undefined> {
     const job = await this.#job();
-    return job === undefined || runEngine(this.#select, job) !== 'workflow' ? undefined : job;
+    return job === undefined || oldRun(job) ? undefined : job;
   }
 
   // A request for a job that is gone: the classic part refuses it, but for the reset and the answers, which are a workflow job's.
@@ -451,7 +438,7 @@ export class WorkflowDispatch implements RunnerWork {
       return this.#gone(request);
     }
     // An old run takes no request at all, whatever holds it.
-    refuseOldRun(this.#select, job);
+    refuseOldRun(job);
     // A pinned skill missing or corrupt (agent-holds.ts's skillHeld): no command goes on; Restart and Abort are no runner requests.
     if (skillHeld(job)) {
       throw skillHeldRefusal();
@@ -528,7 +515,7 @@ export class WorkflowDispatch implements RunnerWork {
     // No route: refused by the job as it is now, since a turn or a landing may have ended while the command waited for the
     // lock.
     const now = (await this.#job()) ?? job;
-    refuseOldRun(this.#select, now);
+    refuseOldRun(now);
     // A message whose job went to working meanwhile goes into its turn.
     if (request.kind === 'say' && now.state === 'working') {
       return this.#tellWorking(now, request, id);
@@ -610,7 +597,7 @@ export class WorkflowDispatch implements RunnerWork {
     await this.#arbiter?.settled();
   }
 
-  // A held Say's journal binding: the workflow side's for a run on the workflow engine, else none.
+  // A held Say's journal binding: the workflow side's, none for an old run.
   async sayBinding(id: string): Promise<{ sha256: string; continuation: string } | undefined> {
     const job = await this.#workflowJob();
     return job === undefined ? undefined : this.#workflow.sayBinding?.(job, id);

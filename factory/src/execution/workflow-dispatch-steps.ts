@@ -502,7 +502,7 @@ export class WorkflowSteps {
     const resumed = record.continued_at !== null;
     const configured: Record<string, boolean> = resumed && workspace !== undefined ? { tests_configured: workspace.testCommand !== undefined, e2e_configured: workspace.e2eCommand !== undefined } : {};
     // A command not carried out yet whose gate was cut off here keeps the children that ended, but for passes on another merge.
-    const renewed = resumed || (await staleCheck(this.#ports.store.jobs, this.#ports.settings.engine)({ ...job, target_commit: stop.target ?? job.target_commit }, 'tests'));
+    const renewed = resumed || (await staleCheck(this.#ports.store.jobs)({ ...job, target_commit: stop.target ?? job.target_commit }, 'tests'));
     const start = renewed ? await this.#reopened(store, workflow, checkpoint, attempt!, configured) : checkpoint;
     if (start.context.facts.tests_configured === false && start.attempts[start.joins![attempt!]!.childAttempts.tests ?? '']?.disposition === 'active') {
       // No test command: the required tests check is unavailable, never met (as #follow settles it).
@@ -529,7 +529,7 @@ export class WorkflowSteps {
     const at = { ...job, target_commit: stop.target ?? job.target_commit };
     const workspace = await settings.resolve?.(job.workspace).catch(() => undefined);
     const active = (childId: string): boolean => start.attempts[start.joins![attempt]!.childAttempts[childId]!]?.disposition === 'active'; // one that ended is not carried again
-    const stale = preparationStale(jobs, settings.engine, stop.offPart);
+    const stale = preparationStale(jobs, stop.offPart);
     const testsStale = await stale(at, 'tests');
     const carried = (childId: string): string | undefined => (active(childId) && !(testsStale && handlerOf(workflow, childId) === 'tests') ? handlerOf(workflow, childId) : undefined);
     const checkpoint = await carryProvedChecks(jobs, job, workspace, store, start, attempt, before, carried, retried, pinOf(at), again);

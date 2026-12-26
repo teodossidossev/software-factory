@@ -37,7 +37,7 @@ import { settleJournal } from './continuation-effects.js';
 import { comparisonAccept, OPTED_RETRY_REFUSAL, optedRetryAt, STANDALONE_RETRY_REFUSAL } from './e2e-baseline.js';
 import { checkAcceptable } from './test-step.js';
 import { refuseOverBudget } from './workflow-budget.js';
-import { type CommandRoute, type EngineSelector } from './workflow-dispatch.js';
+import type { CommandRoute } from './workflow-dispatch.js';
 import { authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, floorRetry, floorRetryAsked, isDeliveryStep, originalStop, stepHandler, stockEdge, verifiedUnavailable } from './workflow-dispatch-adapters.js';
 import { journalPublishes } from './continuation-journal.js';
 import { attemptProved, openContinuation, ownedRequest } from './workflow-continuations.js';
@@ -49,11 +49,10 @@ import { settleActive } from './workflow-sessions.js';
 
 type Command = Exclude<RunnerRequest, { kind: 'turn' }>;
 
-// What the routing uses of WorkflowRecovery: the engine's selector, the classic guards, the
-// publication of a decision and a settlement's continuations.
+// What the routing uses of WorkflowRecovery: the classic guards, the publication of a decision and a
+// settlement's continuations.
 export interface CommandSite {
   ports: WorkflowPorts;
-  select: EngineSelector;
   guard: (job: Job, request: Command) => void;
   publish: (job: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision) => Promise<Job>;
   continuations: () => SettlementContinuations;

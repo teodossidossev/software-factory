@@ -5,12 +5,11 @@
 // by the same command again (openContinuation) and picked up after a cut (pickUpContinuations).
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
-import { type Job, now, TERMINAL_STATES } from '../jobs.js';
+import { type Job, now, oldRun, TERMINAL_STATES } from '../jobs.js';
 import { readBoundResult } from '../review-result-store.js';
 import { CHECKPOINT_FILE, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { confirmedMemberKey } from '../workflow-decision-records.js';
 import { existsSync } from 'node:fs';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { place } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
 import { applyMove, closeCursor, messageEntry, partMove, retireSource, settleAnsweredSay, withdrawStaged } from './workflow-command.js';
@@ -139,11 +138,11 @@ const reviewsAgain = (key: string): boolean => key.startsWith('command:review:')
 // The job's unreconciled stock continuations (openKeys), wherever the cursor went since: the guards
 // of their stop (refusePendingDecision) hold until the runner reconciles them (pickUpContinuations,
 // reconcileAtGate), a Say's only until its delivery is proved (sayDelivered; records: its record
-// too, what a pickup still carries out). None for an old run (runEngine: nothing carries out what its journal left open) or a job without a
+// too, what a pickup still carries out). None for an old run (oldRun: nothing carries out what its journal left open) or a job without a
 // checkpoint; records counts each consumed decision's journal not finalized too (an aborted job's among them), and a message's entry or a
 // Retry review (reviewsAgain) cut off between its staging and its first change (its job still at its stop): sf serve's pickup starts its runner.
 export async function unreconciled(ports: WorkflowPorts, job: Job, records = false): Promise<string[]> {
-  if (runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
+  if (oldRun(job) || !existsSync(join(ports.store.jobs.dir(job.workspace, job.ticket), CHECKPOINT_FILE))) {
     return [];
   }
   const { checkpoint, snapshot } = await validateRecovery(ports, job);

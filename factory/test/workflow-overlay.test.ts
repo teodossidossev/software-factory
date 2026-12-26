@@ -30,7 +30,6 @@ import { tryLock } from '../src/pid-lock.js';
 import { saveRegistry, type WorkspaceEntry } from '../src/registry.js';
 import { loadWorkflow, workflowOverlayPath } from '../src/workflow.js';
 import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, OVERLAY_UNDECODABLE, openWorkflowOverlay, type OverlayPreview, type OverlayService, previewWorkflowOverlay, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
-import { readWorkspaceEngine } from '../src/workspace-engine.js';
 import { newEnv, newRepo } from './support/harness.js';
 
 const CONFIG: Config = {
@@ -725,7 +724,6 @@ test('Preview and Save refuse a draft that no job could follow whatever engine t
       const history = engine === 'workflow' ? [switched] : [];
       for (const workspace of ['app', 'own', 'web']) {
         await writeFile(join(folder, `${workspace}.json`), JSON.stringify({ schema_version: 1, workspace, mode: engine, revision: history.length, history }), { mode: 0o600 });
-        assert.equal(await readWorkspaceEngine(workspace, service.config.stateDir), engine);
       }
     }
     for (const [body, message, place] of [[BOTH_OFF, NO_REVIEW, []], [unknownOrder, noOrder, [8, 7]]] as Array<[string, string, number[]]>) {

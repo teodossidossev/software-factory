@@ -9,7 +9,8 @@
 // absolute caps silently; a calibration that fails, or gives no report for the points, freezes
 // calibration_failed and the claim goes on under the absolute caps, with one Stream note
 // (budget_calibration_off). A classic claim and an opted-out one have no fuse and no note. The caller
-// holds the operation lock and the engines' lock (withClaimEngine) around it.
+// holds the operation lock around it. A Restart's fuse is frozen into its verified bytes once its runner
+// has stopped, before its old worktree or branch is retired, at the new run's created_at.
 //
 // The notes (publishBudgetNotes): the calibration-off note of the claim and the run's warning, each
 // appended to the job's events.jsonl once, by its event ID, after its journal is read under the
@@ -92,36 +93,6 @@ export class ClaimBudgets {
       return unavailableFuse('calibration_failed', createdAt, BUDGET_WINDOW_MS);
     }
   }
-}
-
-// A Restart's final claim, prepared and validated once its runner drained and before its old worktree
-// or branch is retired (src/execution/start.ts): by engine, the claim's snapshot bytes (the fuse frozen)
-// or why they could not be prepared. The engine selected now must prepare (its failure refuses the
-// Restart, nothing retired). A workflow selection prepares the classic claim too, best effort, so a
-// rollback recorded while the old run is retired routes the claim to classic at once with bytes
-// validated before the retirement. A classic selection prepares nothing of the workflow's (no skill
-// registry, bundle or calibration read): a switch to the workflow engine in that window, which needs
-// the user's recorded approval, refuses the claim (restart_failed) and is restarted again.
-export type RestartClaim = Partial<Record<'classic' | 'workflow', { bytes: Buffer } | { error: unknown }>>;
-
-export async function prepareRestartClaim(selected: 'classic' | 'workflow', prepare: (engine: 'classic' | 'workflow') => Promise<Buffer>): Promise<RestartClaim> {
-  const chosen = { bytes: await prepare(selected) };
-  if (selected === 'classic') {
-    return { classic: chosen };
-  }
-  return { workflow: chosen, classic: await prepare('classic').then((bytes) => ({ bytes }), (error: unknown) => ({ error })) };
-}
-
-// The bytes prepared for the final selection's engine; the failure their preparation met otherwise.
-export function restartClaimBytes(claim: RestartClaim, engine: 'classic' | 'workflow'): Buffer {
-  const prepared = claim[engine];
-  if (prepared === undefined) {
-    throw new FactoryError('restart_failed', 'The workspace switched to the workflow engine while the old run was retired; restart the job again.');
-  }
-  if ('error' in prepared) {
-    throw prepared.error;
-  }
-  return prepared.bytes;
 }
 
 // The usage of the turn that published the job's iteration, for a turn step whose handler runs no

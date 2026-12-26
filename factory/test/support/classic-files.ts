@@ -35,7 +35,6 @@ const PARTS: readonly string[] = [
 
 // What is about both engines or the switch between them, and stays until the classic engine is gone.
 const UNTIL_IT_GOES: readonly string[] = [
-  'workflow-cutover',
 ];
 
 // All of them, sorted (test/architecture.test.ts).

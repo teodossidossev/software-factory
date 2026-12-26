@@ -382,6 +382,23 @@ test('a job that continues another ticket\'s merge request is not landed: report
   assert.equal((await r.jobs.read(WS, 'SF-1'))!.state, 'ready_for_human_review');
 });
 
+test('a job that was once a workflow canary (canary_revision) is claimed and landed like any other, though its workspace\'s file in workspace-engines/ says classic', async () => {
+  const r = await rig();
+  const file = join(r.state, 'workspace-engines', `${WS}.json`);
+  const text = JSON.stringify({ schema_version: 1, workspace: WS, mode: 'classic', revision: 0, history: [] });
+  await mkdir(join(r.state, 'workspace-engines'), { mode: 0o700 });
+  await writeFile(file, text, { mode: 0o600 });
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
+  await new Evidenced(r.ports()).pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${SHA.slice(0, 8)}`, 'mark', 'archive']);
+  const record = (await readLanding(r.state, id))!;
+  assert.deepEqual([record.status, record.result?.code], ['finished', 'landed']);
+  assert.ok(!r.notes.some(([action]) => action === 'refused'), JSON.stringify(r.notes));
+  assert.equal(await readFile(file, 'utf8'), text);
+});
+
 test('landingEligibility: each exclusion in the user\'s words (the landing id when the prepared commit is valid), none for a closed MR or an existing record, refused for continues, eligible with its readiness; read only', async () => {
   const r = await rig();
   const ports = { ...r.ports(), evidence: async () => undefined };

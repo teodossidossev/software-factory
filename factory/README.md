@@ -48,10 +48,7 @@ bin/sf check-task <workspace> <ticket>  # the Task check (section Task check): p
 bin/sf rules <workspace> [ticket] # the coding rules the agents would be given (section Coding rules): paths, sources, sizes, the files left out; never their text; works without sf serve
 bin/sf attach <workspace> <ticket> <file> [name]   # attach an image to the ticket (section Ticket images): .software-factory/<ticket>/<name>, name by default the next number; works without sf serve
 bin/sf attach <workspace> <ticket> --remove <name>  # remove one; refused while a job of the ticket runs (paused aside)
-bin/sf start <workspace> <ticket> [--workflow-canary]  # start the job in a worktree of its own (same as the dashboard's Start) on the workspace's engine; --workflow-canary: on the workflow engine as a canary of a classic workspace (section Workflow engine switch); a start by hand is never held by the run limit; needs sf serve
-bin/sf workflow engine <workspace> [--canary <ticket>]...   # the workspace's engine, its revision, each ticket's run as a canary and, for 2 or 3 that can switch, their inspection_sha256 (section Workflow engine switch); read-only, no sf serve needed
-bin/sf workflow engine <workspace> workflow --yes --inspection-sha256 <sha256> --canary <ticket>@<created_at>...   # switch new claims to the workflow engine on the 2 or 3 canaries the preview showed, with the digest it printed; needs sf serve
-bin/sf workflow engine <workspace> classic   # roll back at once; runs without sf serve too
+bin/sf start <workspace> <ticket>  # start the job in a worktree of its own (same as the dashboard's Start); a start by hand is never held by the run limit; needs sf serve
 bin/sf skills                     # the installed skills, the steps of each workspace that use each and which are on for the coordinator (section The agents' skills); an agent's skills are chosen in the workflow files; needs sf serve
 bin/sf coordinator                # the coordinator's state (section Coordinator state; the Home reads it to tell whether the coordinator is connected): status, open questions with their ids, the chat's link; needs sf serve
 bin/sf coordinator status [text...] [--clear]  # what the coordinator does now (at most 2,000 characters, too_long beyond), with the time: several lines in one quoted argument, "- " lines a list; -- before a text that starts with "-"; --clear removes it; needs sf serve
@@ -814,13 +811,13 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_CLAUDE` | bundled binary | Absolute path of the Claude Code executable (`pathToClaudeCodeExecutable`). |
 | `SF_MODEL` | unset | Model of every Implementer turn, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
 | `SF_REVIEW` | on | `off` runs no Claude review (nor the gate): a published iteration stays in `awaiting_review` until the user goes on with `sf say` or aborts. |
-| `SF_CLAUDE_REVIEW` | `ticket` | Which jobs get the Claude review (SF-131): `ticket` only those whose Task file says `review: claude`; `always` every job but those that say `review: codex`; any other value is `invalid_config`. On the workflow engine `reviews.claude_review` in a settings file that takes part in the workspace's workflow comes before it (section Jobs, the review setting). Decided at Start; without it the Codex gate is the job's only review. With the gate off (`SF_GATE=off`, no Codex, or, on the workflow engine, the job's workflow), Claude reviews every job; a Claude review that the job's workflow turns off does not run (section Workflow engine switch). |
+| `SF_CLAUDE_REVIEW` | `ticket` | Which jobs get the Claude review (SF-131): `ticket` only those whose Task file says `review: claude`; `always` every job but those that say `review: codex`; any other value is `invalid_config`. On the workflow engine `reviews.claude_review` in a settings file that takes part in the workspace's workflow comes before it (section Jobs, the review setting). Decided at Start; without it the Codex gate is the job's only review. With the gate off (`SF_GATE=off`, no Codex, or, on the workflow engine, the job's workflow), Claude reviews every job; a Claude review that the job's workflow turns off does not run (section The engine of a job). |
 | `SF_REVIEW_MODEL` | unset | Model of the Claude review, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
 | `SF_REVIEW_EFFORT` | `high` | Reasoning effort of the Claude sessions that judge a job's code: the Claude review, the simplification pass, the last review and the Claude Task check, passed as the `effort` option of `query()`. One of `low`, `medium`, `high`, `xhigh`, `max`; unset or empty gives `high`, any other value stops the factory at start. The Implementer keeps the user's `effortLevel`, unless the workflow file sets an effort for the step (`implement`, `fix`, `mr_text`). |
 | `SF_REVIEW_MAX_TURNS` | `60` | `maxTurns` of the Claude review. |
 | `SF_REVIEW_SKILL` | `code-review/SKILL.md` of the skills snapshot's folder the job pinned at its start (`<state dir>/skills.d/<id>/`), for a reviewer whose step lists `code-review` | The code-review skill whose method both reviewers follow (the `<review_method>` block of the Claude review's and the Codex gate's prompt, section Jobs); set, it wins over the steps' lists; empty sends none. Read at each review; a missing or unreadable file sends none, and the record says `review_method: "none"`. |
 | `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Coordinator column of Settings' Skills section and of `sf skills` shows, read from its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read. |
-| `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch`, `sf update` and `sf workflow engine` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `auth.env`, which every `sf` command reads. |
+| `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `auth.env`, which every `sf` command reads. |
 | `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies a job's listed skills from into its skills snapshot, and reads the skills listed for the plan check, the plan revision and the planner from (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
 | `SF_SIMPLIFY` | off | The simplification pass (SF-055) after the clean round of a job with at least one Fix section, opt-in: only exactly `on` runs it; otherwise the job goes straight to MR preparation. On the workflow engine a settings file or a Task that says `enabled` for the step comes first, in both directions. It uses `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS`. |
@@ -886,33 +883,26 @@ socket answers it as `bad_request`. The requests of the factory's own steps (`pi
 `digest-run`, `digest-latest`, `mcp-port`, and `check`, `fix` and `clean` under `SF_TEST_HOOKS`)
 are entries of the table without a description, so no `sf` command or help line of their own.
 
-## Workflow engine switch
+## The engine of a job
 
-Each workspace runs the classic engine or the workflow engine (ADR 0006, `src/workspace-engine.ts`);
-the switch decides the engine of jobs claimed after it, and a job keeps the engine its claim froze.
+Every new job runs on the workflow engine (ADR 0006), in every workspace and however it starts: by the
+dashboard's Start, `sf start`, `sf restart`, the run queue or the smoke test. There is nothing to
+choose. The claim writes `engine: "workflow"` into `job.json`, and the job keeps it to its end. A job
+whose record has no `engine`, or `classic`, was claimed on the classic engine and finishes there; its
+Restart claims on the workflow engine. The files in `<state dir>/workspace-engines/`, where an earlier
+factory kept each workspace's choice, are neither read nor written. A `canary_revision` in `job.json`
+marks a job of that time that tried the workflow engine first; nothing depends on it.
 
-- **Settings.** `<state dir>/workspace-engines/<workspace>.json` (0600 in a 0700 folder): strict
-  JSON `{schema_version: 1, workspace, mode, revision, history}`. A missing file is `classic` at
-  revision 0. A file that is a link, not a regular file, not JSON or not that shape is refused
-  (`engine_settings_invalid`) by every claim, inspection and switch; fix or remove it. Each switch
-  raises `revision` by one and appends `{mode, revision, at, actor: "user", via, canaries?}` to
-  `history`; the history is never cut, so the first switch to workflow stays recorded across a
-  rollback. Only `sf workflow engine` records a switch, with `via: "cli"`; an older record may
-  carry `via: "dashboard"`, which stays valid.
-- **Canaries.** `sf start <ws> <ticket> --workflow-canary` claims the job on the workflow engine
-  while the workspace is classic, with the workspace's current revision (`job.json`: `engine:
-  "workflow"`, `canary_revision`); on a workflow workspace it is refused (`workspace_not_classic`)
-  before anything is created. Every other start (the dashboard's Start, the run queue, `sf start`,
-  `sf restart`) takes the workspace's mode. A workflow claim runs the workspace's routing: a Task
-  whose `workflow:` names another template or whose `overrides:` change a step's `executor` or
-  `enabled` is refused (`workflow_routing_variant`); `model`, `effort` and `skills` overrides are
-  allowed (a step's skills never change the routing, but the last review's).
+- **The routing.** A claim (`src/workspace-engine.ts`) runs the workspace's routing: a Task whose
+  `workflow:` names another template or whose `overrides:` change a step's `executor` or `enabled` is
+  refused (`workflow_routing_variant`); `model`, `effort` and `skills` overrides are allowed (a step's
+  skills never change the routing, but the last review's). Start asks before anything is created. A
+  Restart asks before its runner stops, again once it stopped, and a last time right before the old run
+  is archived: refused there, the old worktree and branch are put back.
 - **The last review is the files' to decide.** Its list of skills decides whether it runs, so no Task
-  sets it, on either engine: a Task with `last_review:skills`, whatever its value, is refused at the
-  claim with the same code: `Only the workflow files decide whether the last review runs; remove
-  last_review:skills from the Task's overrides.` So is `last_review:enabled` on a classic claim when the
-  files give the step a list and another `enabled` (absent means `true`); without a list the classic
-  engine reads no `enabled`, and a workflow claim's is refused as any step's is.
+  sets it: a Task with `last_review:skills`, whatever its value, is refused at the claim with the same
+  code: `Only the workflow files decide whether the last review runs; remove last_review:skills from
+  the Task's overrides.` `last_review:enabled` is refused as any step's `enabled` is.
 - **A step of a workspace's own** (ADR 0006, amendment 2026-12-24; `src/execution/own-step.ts`). A
   settings file inserts it with `insert_after` right after `implement`, with `executor: claude`,
   `action: skill` and at least one skill: a read-only Claude session, the last review's in its tools,
@@ -938,11 +928,9 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   steps it knows there. A workflow whose steps that surely run stand in another order is refused, with
   the place in the settings file and what to write instead, by every claim (Start, the run queue,
   Restart), `sf workflow validate` and Preview and Save of the Workflow page, a change of the shared
-  file for each workspace that reads it. Preview and Save check this in every workspace, whatever
-  engine its jobs start on. A step whose condition only the job can decide is not refused.
-  The loader does not judge this order, so a saved file can still be read, and a workspace on the
-  classic engine, which runs no inserted step, starts with it. A running job meets the same limit as
-  `workflow_route_unsupported`.
+  file for each workspace that reads it. A step whose condition only the job can decide is not refused.
+  The loader does not judge this order, so a saved file can still be read. A running job meets the same
+  limit as `workflow_route_unsupported`.
 - **A review, Simplify or the hand-over turned off.** On the workflow engine `claude_review`,
   `codex_gate`, `simplify` and `handover` do not run where the job's frozen workflow has them
   `enabled: false`, whoever turned them off; the classic engine reads no `enabled`. *Claude review:*
@@ -955,10 +943,9 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   job is handed over again. With the reviews on, a claim is refused (`invalid_content`) when the
   Task's `review:` names a review that the workflow turns off, and when the workflow turns the Claude
   review off and the gate is off too, by the workflow or by a setting, also with a last review;
-  Preview and Save of the Workflow page refuse the second in every workspace, whatever engine its jobs
-  start on, and the page says there too what a review that is off means. The frozen `enabled` of the
-  gate is the workflow's word alone: `SF_GATE` is read in every round. A claim with `SF_REVIEW=off` freezes both
-  reviews as off, whatever the workflow says; such a job meets neither refusal, and when the reviews
+  Preview and Save of the Workflow page refuse the second, and the page says what a review that is off
+  means. The frozen `enabled` of the gate is the workflow's word alone: `SF_GATE` is read in every
+  round. A claim with `SF_REVIEW=off` freezes both reviews as off, whatever the workflow says; such a job meets neither refusal, and when the reviews
   come back, the answer of its start decides who reviews it: the settings, the Task's `review:` and the
   settings files' `reviews.claude_review`, not what the workflow turns off. When a setting turns the gate off after the claim of a job without the Claude review,
   its next round stops at `gate_failed`. A run that cannot be read is logged, and the settings decide.
@@ -990,39 +977,6 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   other skill; a pinned skill that is missing or corrupt stops the job at `skill_unavailable` (Restart
   or Abort). Such a job gets no other skill, no `/implement` command and no `SF_REVIEW_SKILL`; its
   Restart claims without pins.
-- **Inspection.** `sf workflow engine <ws>` prints `workspace:`, `mode:`, `revision:` and the first
-  activation; each `--canary <ticket>` adds the ticket's run: its exact reference
-  `<ticket>@<created_at>`, its state, whether it can be a canary (and why not), whether it shows a
-  review Fix (the checkpoint's applied uses of the frozen `review_fix` edge) and, with an e2e
-  command, a failed e2e spec (a failed e2e result that names its failed specs, or, for an older
-  result, has a named screenshot or the `failed_tests` its iteration's e2e record binds to that
-  attempt; a later pass keeps it), each `seen`, `none` or `unavailable`, and each attempt's outcome
-  as `step#attempt=status` (`outcomes: none` without any); then the coverage gaps. The shapes are
-  advisory. When the workspace is classic and the selection is two or three tickets whose runs can
-  all be canaries, the last line is `inspection_sha256: <64 hex digits>`: the digest of what the
-  preview read (the runs' references, states, iterations, prepared commits, results, review Fix
-  uses, the older e2e records' failed spec names it used, and coverage). Read-only, no `sf serve`
-  needed.
-- **Switch.** `sf workflow engine <ws> workflow --yes --inspection-sha256 <sha256> --canary <ref>
-  --canary <ref> [--canary <ref>]`, through `sf serve`, with the references and the
-  `inspection_sha256` line the preview of those tickets printed: under its operation lock and
-  `<state dir>/workspace-engines.lock`, each reference must name the ticket's current job, a canary
-  claimed at the current revision, not superseded (its run never left the workflow), in
-  `ready_for_human_review`, `handed_over` or `pushed`; two or three distinct tickets; and the digest
-  computed again from the runs as they are then must be the one given, else nothing is written
-  (`canary_inspection_changed`: preview again and give a fresh yes). Refusals:
-  `confirmation_required`, `bad_request` (no or a malformed digest), `canary_invalid`,
-  `canary_count`, `canary_not_eligible`, `canary_inspection_changed`, `workspace_not_classic`. A
-  workspace other than `software-factory` needs a recorded first activation of the registered
-  `software-factory` workspace (`factory_first_required`).
-- **Rollback.** `sf workflow engine <ws> classic` switches new claims to classic at once, whatever
-  runs and whatever the workflow's files hold; again it writes nothing. A job running on the
-  workflow engine finishes there, or is reset and started again on classic. With `sf serve` down it
-  runs in the CLI under the same file lock, after the update marker's gate (`update_in_progress`)
-  and the state version check (`state_too_new`). A switch back to workflow needs fresh canaries
-  and the yes.
-- Every write prints `workspace:`, `mode:` and `revision:`. A wrong command line exits 2 with the
-  help; a refusal prints `sf: <code>: <message>` and exits 1.
 
 ## Live smoke test
 
@@ -1034,10 +988,9 @@ as SF-054's StructuredOutput that never came through the hook). Run it after eve
 sf smoke [--keep] [--timeout-min N] [--budget-usd N]
 ```
 
-- **Run.** The job goes through every step below once, on the workflow engine (`sf start
-  --workflow-canary`: a canary). The Start step checks that the job record holds that engine. An
-  ordinary failure ends the run; a halt (a budget, a signal) fails the running step. Cleanup runs
-  either way. A run that failed only because the model left something out (the Implementer did not run
+- **Run.** The job goes through every step below once, begun by an ordinary `sf start`. The Start step
+  checks that the job record holds the workflow engine. An ordinary failure ends the run; a halt (a
+  budget, a signal) fails the running step. Cleanup runs either way. A run that failed only because the model left something out (the Implementer did not run
   the probe or made no Write outside the worktree, or the Claude review's session ended without a
   verdict) runs once more in a new directory, unless a halt came (the line `runs once more (<step>:
   <detail>)`): the second try decides, its rows stand in the table in place of the first one's, and the last line counts both
@@ -1464,7 +1417,7 @@ changes nothing. Version 11 (SF-314): `job.json` may hold `clean`, `meta.json` `
 review or gate item `outside_delta`; its migration from 10 changes nothing. Version 12 (SF-355):
 a `job.json` `handover` record may hold `comment_char`; its migration from 11 changes nothing,
 since a record without it set no comment character. Version 13 (SF-381): `job.json` may hold
-`engine` and `canary_revision` (section Workflow engine switch); its migration from 12 changes
+`engine` and `canary_revision` (section The engine of a job); its migration from 12 changes
 nothing, since a job without `engine` was claimed on the classic engine and one without
 `canary_revision` is no canary. Version 14 (SF-407): `job.json` may hold `limit.kind` (`login`: a
 park on an expired Claude login) and `login_retries` (at most three times of those parks, section
@@ -2308,7 +2261,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `reviews.claude_review` of the workspace's settings file, then of the shared one, which a
   workspace's file that extends a template never reads (`ticket`: no, `always`: yes; ADR 0006,
   amendment 2026-12-25), as the job's snapshot freezes it; else
-  `SF_CLAUDE_REVIEW` (the same two words); never where the job's workflow turns the Claude review off (section Workflow engine switch). A job without the field (started before) counts as `true`. With `claude_review` false the
+  `SF_CLAUDE_REVIEW` (the same two words); never where the job's workflow turns the Claude review off (section The engine of a job). A job without the field (started before) counts as `true`. With `claude_review` false the
   gate is the review: `startReview` starts the gate (at level `full`, `gate_level` reasons `no
   Claude review`), its prompt says it is the only reviewer, its fix verdict is the next Fix section
   (`SF_GATE_MAX_ROUNDS` does not apply; `SF_MAX_ITERATIONS` does), its clean verdict goes to Clean
@@ -2920,7 +2873,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `SF_REVIEW_MODEL`, `SF_REVIEW_MAX_TURNS`; its messages go to `events.jsonl` as `review_message`
   of reviewer `simplify`, redacted). It runs only with `SF_SIMPLIFY=on` or, on
   the workflow engine, where the job's workflow says `enabled: true` for the step, and not
-  where the job's workflow turns it off (section Workflow engine switch). Its prompt holds the Task file
+  where the job's workflow turns it off (section The engine of a job). Its prompt holds the Task file
   without its Fix sections (cut at the first `## Fix N` heading), the user's messages to the job up to
   and including the clean iteration (when there are any; what they ask for is needed), the whole ledger, per Fix section
   N the files iteration N+1 changed (its Patch compared file by file with iteration N's), and the
@@ -2930,7 +2883,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `{summary, suggestions: [{path, what, why, saves_lines, ledger_ids}]}`; the factory drops every
   suggestion whose `ledger_ids` name a `fixed` blocker entry or whose path is the path of one (the
   prompt names those paths too), whatever the pass says: the path check does not trust the pass's
-  `ledger_ids`. With a list of its own (`steps.simplify.skills`, section Workflow engine switch, Skill
+  `ledger_ids`. With a list of its own (`steps.simplify.skills`, section The engine of a job, Skill
   selection) its prompt also holds those skills before the Task file, each in a `<skill>` block, in
   order, from the job's copies (64 KiB in all; a file left out is named). The list never decides whether
   the pass runs. A skill of the template's list that was not installed at the claim is passed over; any
@@ -3607,7 +3560,7 @@ skill"). It stands in no list, and the snapshot does not hold it.
   template's list that is not installed is passed over; one in a settings file or a Task is refused.
 - **A step's list**: `steps.<step>.skills` in the workflow's settings files (one for every
   workspace, one for each) or a Task's `overrides:` replaces the template's list for that step alone, and
-  `[]` leaves the step without a skill (section Workflow engine switch, Skill selection).
+  `[]` leaves the step without a skill (section The engine of a job, Skill selection).
   `implement`, `fix` and `mr_text` are the Implementer's turns, `claude_review` and `codex_gate` the
   reviewers. A message's and a merge conflict's turns go on with the step that wrote last:
   `implement` until the first Fix is applied, then `fix`. What a step does with its skills is
@@ -4248,7 +4201,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    of decisions or findings, no word of who decided what or how the change was made, and none of
    the factory's notes. It asks for a short report (`# Report: <ticket>, MR
    preparation <attempt>`, `## Done`, `## Open questions`) and ends with the Handbook's `## Git rules` and `## MR template` verbatim.
-   A `template` of the workspace's own (section Workflow engine switch) stands in the place of the second,
+   A `template` of the workspace's own (section The engine of a job) stands in the place of the second,
    whole, and a `title` of its own in one more paragraph at the end.
 
    **The test step** (SF-128, `src/test-command.ts`). The factory runs the workspace's

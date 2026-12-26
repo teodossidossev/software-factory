@@ -4,7 +4,7 @@
 // recovery's Fix step, the Fix follows it there, and the same pull request lands; that turn killed, held,
 // parked, failed or without its session; the runner killed between the merge's commit and the start of the
 // Fix's provider, or around the stop of a turn past the budget's cap; a Fix that cannot be kept meanwhile.
-// No case pins a run on the workflow engine; a classic run and one pinned earlier recover the classic way.
+// No case pins a run on the workflow engine; one pinned earlier recovers the classic way.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -208,27 +208,22 @@ test('a conflict whose Fix cannot be kept, nor what is in its place removed: the
   });
 });
 
-for (const [name, title, options, pin] of [
-  ['pinned', 'a run pinned by an earlier quick fix', {}, 'quick_fix'],
-  ['classic', 'a classic job', { classic: true }, undefined],
-] as const) {
-  test(`${title} resolves its conflict the classic way: the merge, the Fix and the recovered commit`, TIMEOUT, async () => {
-    const w = await world(`landing-conflict-${name}`, [turn('world'), MR_TURN, RESOLVED, turn('fixed reader'), MR_TURN], options);
-    await withWorld(w, async () => {
-      const pushed = (await reach(w, 'ready_for_human_review', 1)).prepared_commit;
-      await quiet(w);
-      if (pin !== undefined) await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: pin });
-      w.fake.hold.push({ match: /^POST .*\/pulls$/, run: async () => void moveMain(w, 'README.md', 'hello from main\n') });
-      await w.land.pass();
-      const ready = await reach(w, 'ready_for_human_review', 2);
-      const merge = ready.landing_recovery!.fix_parent_sha!;
-      assert.deepEqual([ready.workflow_superseded, ready.fixes, parentsOf(w, merge), parentsOf(w, ready.prepared_commit!)], [pin, 1, [pushed, mainNow(w)], [merge]], w.notes.join('\n'));
-      const turns = await fakeLog(w.env);
-      assert.deepEqual([turns.length, CONFLICT.test(turns[2]!.prompt)], [5, true]);
-      if (pin !== undefined) assert.ok(!(await checkpointOf(w)).decisions.applied.some((each) => each.startsWith('landing-fix:')));
-    });
+test('a run pinned by an earlier quick fix resolves its conflict the classic way: the merge, the Fix and the recovered commit', TIMEOUT, async () => {
+  const w = await world('landing-conflict-pinned', [turn('world'), MR_TURN, RESOLVED, turn('fixed reader'), MR_TURN]);
+  await withWorld(w, async () => {
+    const pushed = (await reach(w, 'ready_for_human_review', 1)).prepared_commit;
+    await quiet(w);
+    await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: 'quick_fix' });
+    w.fake.hold.push({ match: /^POST .*\/pulls$/, run: async () => void moveMain(w, 'README.md', 'hello from main\n') });
+    await w.land.pass();
+    const ready = await reach(w, 'ready_for_human_review', 2);
+    const merge = ready.landing_recovery!.fix_parent_sha!;
+    assert.deepEqual([ready.workflow_superseded, ready.fixes, parentsOf(w, merge), parentsOf(w, ready.prepared_commit!)], ['quick_fix', 1, [pushed, mainNow(w)], [merge]], w.notes.join('\n'));
+    const turns = await fakeLog(w.env);
+    assert.deepEqual([turns.length, CONFLICT.test(turns[2]!.prompt)], [5, true]);
+    assert.ok(!(await checkpointOf(w)).decisions.applied.some((each) => each.startsWith('landing-fix:')));
   });
-}
+});
 
 // The fake Claude Code whose refused sign-in follows the assistant message Claude Code reports it with.
 async function signInClaude(name: string): Promise<string> {

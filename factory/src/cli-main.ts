@@ -12,8 +12,7 @@
 // service, src/service.ts) and `sf update` (the install updated, drained first, src/update.ts) and
 // `sf guard` (the guard, src/guard.ts: run here, no sf serve needed; `sf guard install-hook` writes the pre-push hook)
 // and `sf planner setup` (a workspace's planning copy for Claude Code, src/planning-copy.ts: no sf serve needed)
-// and `sf workflow validate` (a workspace's effective workflow, src/workflow-cli.ts: after the environment file is read)
-// and `sf workflow engine` (a workspace's engine switch, src/workflow-cli.ts: after the environment file is read).
+// and `sf workflow validate` (a workspace's effective workflow, src/workflow-cli.ts: after the environment file is read).
 // The help is src/cli-usage.ts's.
 // Exit codes: 0 ok, 1 error, 2 usage.
 import { basename, dirname, resolve } from 'node:path';
@@ -1521,9 +1520,8 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === 'workflow') {
-    if (rest[0] === 'engine' || (rest[0] === 'validate' && rest.length === 2)) {
-      // Both read the state directory, engine writes it too, and SF_* settings decide what validate refuses: they come first.
-      loadEnvFile();
+    if (rest[0] === 'validate' && rest.length === 2) {
+      loadEnvFile(); // SF_* settings decide what validate refuses: they come first
     }
     // Loaded here: the YAML parser stays out of every other command's start.
     process.exitCode = await (await import('./workflow-cli.js')).workflowCommand(rest);

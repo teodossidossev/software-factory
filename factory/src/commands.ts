@@ -28,7 +28,6 @@ import { type SkillsView, skillsLines, skillsView } from './skill-uses.js';
 import type { TaskChecks } from './task-check.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { VISION_ANSWERS, VISION_COMMANDS } from './vision.js';
-import { setWorkspaceEngine } from './workspace-engine.js';
 import { DECISION_ANSWERS, DECISION_COMMANDS } from './decision-commands.js';
 import { type Worklog, WORKLOG_ANSWERS, WORKLOG_COMMANDS } from './worklog.js';
 
@@ -91,20 +90,9 @@ export interface Command {
 
 export const COMMANDS = {
   start: {
-    name: 'start', args: ['<workspace>', '<ticket>'], flags: ['--workflow-canary'],
-    description: 'Start the job for .software-factory/<ticket>.md in a worktree of its own, on the workspace\'s engine (sf workflow engine); --workflow-canary: on the workflow engine as a canary of a classic workspace, at its current revision (workspace_not_classic on a workflow one)',
-    run: (s, [w = '', t = ''], flags) => s.execution.start(w, t, { canary: flags['workflow-canary'] === true }),
-  },
-  // sf workflow engine's switch on the socket (src/workflow-cli.ts sends it; no CLI command of its
-  // own): classic, or workflow with --yes, the canaries' exact references and the preview's
-  // --inspection-sha256, under Execution.exclusive and the engines' file lock (src/workspace-engine.ts).
-  workflowEngine: {
-    name: 'workflow-engine', args: ['<workspace>', 'classic|workflow', '[canaries...]'], flags: ['--yes', '--inspection-sha256 <sha256>'],
-    refuse: ([, mode, ...canaries], { yes, 'inspection-sha256': digest }) => (mode === 'classic'
-      ? (canaries.length > 0 || yes !== undefined || digest !== undefined ? 'workflow-engine classic takes no canaries, no --yes and no --inspection-sha256.' : undefined)
-      : (digest === undefined ? 'workflow-engine workflow needs --inspection-sha256, as the preview prints it.' : undefined)),
-    run: (s, [w = '', mode, ...canaries], { yes, 'inspection-sha256': digest }) => s.execution.exclusive(() => setWorkspaceEngine(w, mode === 'classic' ? { mode }
-      : { mode: 'workflow', yes: yes === true, canaries, inspection_sha256: typeof digest === 'string' ? digest : '' }, 'cli')),
+    name: 'start', args: ['<workspace>', '<ticket>'],
+    description: 'Start the job for .software-factory/<ticket>.md in a worktree of its own',
+    run: (s, [w = '', t = '']) => s.execution.start(w, t),
   },
   // sf queue: the run queue of sf serve.
   queueList: {

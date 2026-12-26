@@ -1,4 +1,4 @@
-// `sf smoke`: one tiny real job on the workflow engine (a canary Start) from Setup to the push,
+// `sf smoke`: one tiny real job on the workflow engine (an ordinary Start) from Setup to the push,
 // against a throwaway local repository with a local bare remote, through the factory's own CLI and
 // HTTP only, in its own throwaway state, config and Git. A run that failed only because the model
 // left something out runs once more, in new ones. Every path and port comes from one temporary
@@ -808,14 +808,14 @@ class Smoke {
     return { status: 'PASS', detail: `verdict ${record.output.verdict}, ${record.output.findings.length} finding(s), ${usd(record.cost_usd)}` };
   }
 
-  // A canary Start (--workflow-canary); the job record must hold the workflow engine (a record
+  // An ordinary Start; the job record must hold the workflow engine (a record
   // without engine is classic's). A Start that failed exits with an error; one that exits 0 has queued
   // the first turn, so a job that stopped by the time it is read here stopped in that turn, and the
   // Implementer turn step fails with it.
   async start(): Promise<Outcome> {
-    const result = await this.#step(['start', WORKSPACE, TICKET, '--workflow-canary']);
+    const result = await this.#step(['start', WORKSPACE, TICKET]);
     if (result.code !== 0) {
-      return { status: 'FAIL', detail: this.#failed('sf start --workflow-canary', result) };
+      return { status: 'FAIL', detail: this.#failed('sf start', result) };
     }
     const job = await this.#job();
     if (job === undefined) {

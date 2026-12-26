@@ -1330,10 +1330,10 @@ test('dashboard engine: a registered workspace\'s engine has no address: GET api
   }
 });
 
-test('dashboard: a ticket\'s Start refused for its workspace\'s engine settings or for the workflow\'s routing answers 409 with that code', async () => {
+test('dashboard: a ticket\'s Start refused for a broken workspaces.json or for the workflow\'s routing answers 409 with that code', async () => {
   const fake = fakeActions();
   await withDashboard('dash-start-engine', fake, async (dashboard) => {
-    for (const code of ['engine_settings_invalid', 'workflow_routing_variant']) {
+    for (const code of ['registry_invalid', 'workflow_routing_variant']) {
       fake.calls.length = 0;
       fake.answer = new FactoryError(code, `The ${code} message.`);
       const reply = await act(dashboard.url, 'api/tickets/app/T-5/start', {});

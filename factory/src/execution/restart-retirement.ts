@@ -1,25 +1,22 @@
 // Restart's retirement of the old run and its claim of the new one, once the old runner has stopped:
 // the kept files staged (--keep-files), the job and its hold checked again (restartRecheck, its
-// decision lock held to the end), the final claim prepared, the old worktree and branch set aside
-// reversibly under the workspace's Git lock (src/worktree.ts retireWorktree), then the engine
-// selected again under its lock, held through the archive and the claim. A refusal of that last
-// selection (the engine settings, the live routing check, a switch the prepared bytes cannot serve)
-// puts the old worktree and branch back once the engine lock is released, so the old run stays as it
-// was; once the archive begins, the hold stays and a failure names its locations. After the claim is
-// recorded, discardRestartHold drops the hold. Git and the runner's shutdown stay outside the engine lock.
+// decision lock held to the end), the routing checked and the final claim prepared, the old worktree and
+// branch set aside reversibly under the workspace's Git lock (src/worktree.ts retireWorktree), then the
+// routing checked a last time, right before the archive and the claim. A refusal of that last check puts
+// the old worktree and branch back, so the old run stays as it was; once the archive begins, the hold
+// stays and a failure names its locations. After the claim is recorded, discardRestartHold drops the
+// hold. Restart holds the operation lock around all of this, so no other claim comes between.
 import { randomUUID } from 'node:crypto';
 import { type BigIntStats, lstatSync, readFileSync } from 'node:fs';
 import { link, lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import type { Job } from '../jobs.js';
-import { type ClaimEngine, type ClaimRequest, withClaimEngine, type WorkspaceEngine } from '../workspace-engine.js';
 import { checkRetirable, discardRetiredWorktree, holdLocations, restoreRetiredWorktree, RetirementError, type RetiredWorktree, retireWorktree } from '../worktree.js';
 import { archiveWithFindings } from './archive.js';
 import { type Kept, saveKept } from './kept-files.js';
 import type { LockPort } from './ports.js';
 import { exists } from './shared.js';
-import { prepareRestartClaim, restartClaimBytes } from './workflow-budget.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { restartRecheck } from './workflow-hook-holds.js';
 
@@ -30,13 +27,14 @@ export interface RetireAndClaimInput<T> {
   // The old worktree's path (job.worktree, else where it would be).
   worktree: string;
   keepFiles: boolean;
-  claim: ClaimRequest;
+  // Whether the Task keeps to the routing of its workspace's files as they are now (src/workspace-engine.ts's checkRoutingNow).
+  checkRouting: () => Promise<void>;
   // The branch check of the Restart, repeated under the retirement's Git lock: true when the old branch exists and may go.
   branchCheck: () => Promise<boolean>;
-  // The claim's bytes for an engine (its snapshot, its budget fuse), for prepareRestartClaim.
-  prepare: (engine: WorkspaceEngine) => Promise<Buffer>;
-  // The new claim's record, under the final engine lock, after the archive.
-  claimWith: (engine: ClaimEngine, snapshot: Buffer) => Promise<T>;
+  // The claim still valid, and its bytes: the snapshot whose hooks were verified, with its budget fuse.
+  prepare: () => Promise<Buffer>;
+  // The new claim's record, after the archive.
+  claimWith: (snapshot: Buffer) => Promise<T>;
 }
 
 export interface RetiredAndClaimed<T> {
@@ -122,8 +120,9 @@ export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<
     }
     // The runner drained: the job and its hold checked again under the decision lock, held through the archive and the claim (a Stop's settlement is serialized with it).
     release = await restartRecheck(ports, old);
-    // The final claim prepared and validated now, before anything is retired: the selected engine's (a failure refuses), the other best effort (workflow-budget.ts).
-    const prepared = await withClaimEngine(input.claim, (engine) => prepareRestartClaim(engine.engine, input.prepare));
+    // The final claim checked and prepared now, before anything is retired. A hook's script changed after its bytes were verified is caught at launch.
+    await input.checkRouting();
+    const snapshot = await input.prepare();
     // Recorded inside the Git lock: a lock that fails to release after the retirement is not an untouched
     // refusal, and one that fails after a failed retirement keeps the retirement's error, never reported
     // put back (gitLockedOwn).
@@ -140,23 +139,17 @@ export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<
     const retired = held!;
     let archiving = false;
     try {
-      // The engine selected again under its lock, which holds through the archive and the claim.
-      const done = await withClaimEngine(input.claim, async (engine) => {
-        // The bytes prepared for this selection before the retirement (a workflow claim's: the snapshot its precheck verified,
-        // hooks included; a script changed since is caught at launch); recalibrated at this run's created_at.
-        const snapshot = restartClaimBytes(prepared, engine.engine);
-        archiving = true;
-        const name = await archiveWithFindings(ports.store, old);
-        return { claim: await input.claimWith(engine, snapshot), archived: `jobs/${workspace}/${name}` };
-      });
-      return { ...done, saved, retired };
+      await input.checkRouting();
+      archiving = true;
+      const name = await archiveWithFindings(ports.store, old);
+      return { claim: await input.claimWith(snapshot), archived: `jobs/${workspace}/${name}`, saved, retired };
     } catch (error) {
       if (archiving) {
         notPutBack = true;
         throw noted(error, ` ${await holdLocations(retired)}`, label);
       }
-      // A refusal of the final selection: the old worktree and branch put back, the engine lock released.
-      // A failed restore's own error names what is left, even when the lock's release fails after it.
+      // A refusal of the last check: the old worktree and branch put back.
+      // A failed restore's own error names what is left, even when the Git lock's release fails after it.
       const failure = await gitLockedOwn(ports.locks, workspace, label, () => restoreRetiredWorktree(retired)).then(() => undefined, (undo: unknown) => undo);
       if (failure !== undefined) {
         notPutBack = true;

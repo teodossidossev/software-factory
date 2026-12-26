@@ -145,12 +145,21 @@ test('--keep keeps the directory and prints it; the bare remote has the job\'s b
 });
 
 test('a job that is not on the workflow engine fails the Start step, naming its engine; the later steps SKIP, final', async () => {
-  // The smoke's sf start loses its --workflow-canary, by a module that every child sf process loads
-  // first, so its job starts on the classic engine.
-  const module = (home: string): string => join(home, 'ordinary-start.mjs');
+  // No Start makes such a job: a module that sf smoke loads first has it read a record that says so.
+  const module = (home: string): string => join(home, 'another-engine.mjs');
   const ran = await smoke('smoke-classic-job', [], async (env) => {
     await giveScripts(env, { turns: [{ ...CLEAN_TURNS[0], delayMs: 60_000 }], reviews: [{ output: CHECK_READY }], runs: [] });
-    await writeFile(module(env.home), 'if (process.argv[2] === \'start\') {\n  process.argv = process.argv.filter((arg) => arg !== \'--workflow-canary\');\n}\n');
+    await writeFile(module(env.home), `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+if (process.argv[2] === 'smoke') {
+  const { readFile } = fs.promises;
+  fs.promises.readFile = async (path, ...rest) => {
+    const read = await readFile(path, ...rest);
+    return String(path).endsWith('/jobs/smoke/SMOKE-1/job.json') ? JSON.stringify({ ...JSON.parse(read), engine: 'classic' }) : read;
+  };
+  syncBuiltinESMExports();
+}
+`);
   }, {}, undefined, (env) => ({ NODE_OPTIONS: `--import=${pathToFileURL(module(env.home)).href}` }));
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);

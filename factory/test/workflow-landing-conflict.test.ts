@@ -4,7 +4,6 @@
 // recovery's Fix step, the Fix follows it there, and the same pull request lands; that turn killed, held,
 // parked, failed or without its session; the runner killed between the merge's commit and the start of the
 // Fix's provider, or around the stop of a turn past the budget's cap; a Fix that cannot be kept meanwhile.
-// No case pins a run on the workflow engine; one pinned earlier recovers the classic way.
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -205,23 +204,6 @@ test('a conflict whose Fix cannot be kept, nor what is in its place removed: the
     assert.match(error!.message, /was not all undone: the file landing-fix\.md could not be removed: [^;]*$/);
     assert.deepEqual([await checkpointOf(w), inRepo(w, 'rev-parse', branch), inRepo(w, 'worktree', 'list', '--porcelain').includes(`refs/heads/${branch}`)], [before.checkpoint, before.job.prepared_commit, false]);
     assert.equal((await fakeLog(w.env)).length, 2);
-  });
-});
-
-test('a run pinned by an earlier quick fix resolves its conflict the classic way: the merge, the Fix and the recovered commit', TIMEOUT, async () => {
-  const w = await world('landing-conflict-pinned', [turn('world'), MR_TURN, RESOLVED, turn('fixed reader'), MR_TURN]);
-  await withWorld(w, async () => {
-    const pushed = (await reach(w, 'ready_for_human_review', 1)).prepared_commit;
-    await quiet(w);
-    await w.jobs.write({ ...(await jobOf(w)), workflow_superseded: 'quick_fix' });
-    w.fake.hold.push({ match: /^POST .*\/pulls$/, run: async () => void moveMain(w, 'README.md', 'hello from main\n') });
-    await w.land.pass();
-    const ready = await reach(w, 'ready_for_human_review', 2);
-    const merge = ready.landing_recovery!.fix_parent_sha!;
-    assert.deepEqual([ready.workflow_superseded, ready.fixes, parentsOf(w, merge), parentsOf(w, ready.prepared_commit!)], ['quick_fix', 1, [pushed, mainNow(w)], [merge]], w.notes.join('\n'));
-    const turns = await fakeLog(w.env);
-    assert.deepEqual([turns.length, CONFLICT.test(turns[2]!.prompt)], [5, true]);
-    assert.ok(!(await checkpointOf(w)).decisions.applied.some((each) => each.startsWith('landing-fix:')));
   });
 });
 

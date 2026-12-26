@@ -56,7 +56,7 @@ import { builtinStop, runLiveBuiltin } from './workflow-builtin-guards.js';
 import { builtinRefusalStop } from './workflow-guarded-decisions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { checkpointStore, pinGuardFix } from './workflow-dispatch-recovery.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
+import { jobEngine, refuseOldRun, runEngine } from './workflow-dispatch.js';
 import { moveGoesOn } from './workflow-command.js';
 import { admittedLaunch, launchOrStop } from './workflow-stock-launch.js'; // the budget admission of the command checks and the MR text turn
 import { settledBeforeStop } from './workflow-budget.js';
@@ -422,16 +422,13 @@ export class MrPart {
 
   // The user's Retry (sf retry, the dashboard's Retry): a job that a transient failure
   // stopped in MR preparation after the deciding clean verdict prepares the MR again, with no fix
-  // turn, no review, no gate and no simplification pass. On mr_push_failed it is approve without
-  // --as-is: the push again, in sf serve.
+  // turn, no review, no gate and no simplification pass. A failed push (mr_push_failed) goes again only
+  // on the user's explicit approval, its Push again: refused here (push_approval_required).
   async retryMr(workspaceName: string, ticket: string): Promise<MrOutcome | { state: JobState; iteration: number; branch: string }> {
     const job = await this.#store.job(workspaceName, ticket);
+    refuseOldRun(this.#settings.engine ?? jobEngine, job);
     if (job.state === 'needs_human' && job.error?.code === 'mr_push_failed') {
-      // A workflow claim's failed push goes again only on the user's explicit approval: its Push again.
-      if (job.engine === 'workflow') {
-        throw new FactoryError('push_approval_required', `The failed push of ${workspaceName}/${ticket} goes again only with your approval of its commit: use Push again on the Merge request screen, or sf approve --commit ${job.prepared_commit ?? '<full OID of the prepared commit>'}.`);
-      }
-      return this.approve(workspaceName, ticket, false);
+      throw new FactoryError('push_approval_required', `The failed push of ${workspaceName}/${ticket} goes again only with your approval of its commit: use Push again on the Merge request screen, or sf approve --commit ${job.prepared_commit ?? '<full OID of the prepared commit>'}.`);
     }
     return this.#peers.control.request(workspaceName, ticket, { kind: 'retry' }) as Promise<{ state: JobState; iteration: number; branch: string }>;
   }
@@ -795,8 +792,8 @@ export class MrPart {
 
   // A push of a workflow claim as its guarded push builtin (runLiveBuiltin, before anything is sent): its frozen binding,
   // capability and inputs (the request, the attempt and the approval) checked, then send. A refusal is the push's error
-  // (builtin_unavailable, the job unchanged); an attempt no longer current sends nothing (invalid_state). A classic claim,
-  // and a workflow that runs no push step, push as they always did. Only under the lock.
+  // (builtin_unavailable, the job unchanged); an attempt no longer current sends nothing (invalid_state). A
+  // workflow that runs no push step sends without one. Only under the lock.
   async #guardedPush(job: Job, workspace: Workspace, request: PushRequest, approval: PushApproval | undefined, supplied: DeliveryAttempt | undefined, send: (attempt: DeliveryAttempt | undefined) => Promise<MrOutcome>): Promise<MrOutcome> {
     // No approval, or one that is not of this run and of the commit the push would send (#commitToSend), is
     // push_approval_required before the push builtin's own checks, naming that commit; #prepareApprovedPush
@@ -849,6 +846,7 @@ export class MrPart {
   }
 
   #checkApprovable(job: Job, command: string): void {
+    refuseOldRun(this.#settings.engine ?? jobEngine, job);
     // A cut-off step of the hand-over is repaired first; a delivery without its design proof takes only Restart and Abort.
     if (job.handover !== undefined && job.handover.step !== null) throw cutOffError(job, job.handover.step);
     refuseDesignHold(job);
@@ -1039,6 +1037,7 @@ export class MrPart {
         await this.settled(workspaceName, ticket);
       }
       const job = await this.#store.job(workspaceName, ticket);
+      refuseOldRun(this.#settings.engine ?? jobEngine, job);
       // A recovered revision's landing that is pushed already: its request looked up again, none opened.
       const landed = await takeUpLanding(this.#settings, job, landingId, (at) => this.#forge(at));
       if (landed !== undefined) return landed;
@@ -1095,6 +1094,7 @@ export class MrPart {
   mergeMergeRequest(workspaceName: string, ticket: string, landing?: { id: string; sha: string; onOutcome?: (observed: MergeCheckObservation) => void }): Promise<{ state: JobState; branch: string; mr: JobMr; remote_branch: RemoteBranch }> {
     return this.#mergeChecks.merge(workspaceName, ticket, async (job) => {
       await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket, landing?.id);
+      refuseOldRun(this.#settings.engine ?? jobEngine, job);
       checkLandingHead(landing, job.prepared_commit, `The prepared commit of ${workspaceName}/${ticket}`);
       return this.#forge(job);
     }, async (job, forge, head) => {

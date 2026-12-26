@@ -84,7 +84,7 @@ import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
 import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbiter.js';
 import type { VisualStepOptions } from './execution/workflow-visual.js';
-import { type ClassicWork, WorkflowDispatch } from './execution/workflow-dispatch.js';
+import { type ClassicWork, refuseOldRun, WorkflowDispatch } from './execution/workflow-dispatch.js';
 import { tellWorking, waitingMessages } from './execution/working-messages.js';
 import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
 import type { RoundFix } from './execution/workflow-dispute-settlement.js';
@@ -421,7 +421,8 @@ export class Execution implements RunnerWork {
   // sf decision resolve: the user's answer, authorized only by sf serve's local CLI socket handler
   // (authority: issueDecisionAuthority's, src/ipc-handlers.ts; any other caller, MCP and the
   // dashboard among them, gets decision_authority_required), the trusted actor set here, queued to
-  // the job's runner after ControlPart.request's guard. On a finished job (no runner serves it) only
+  // the job's runner after ControlPart.request's guard. An old run is refused (refuseOldRun), finished
+  // too, before anything of its checkpoint is read. On a finished job (no runner serves it) only
   // a request already consumed is answered, here: an exact repeat gets its receipt (read from the
   // checkpoint), any other valid answer is kept as history only (resolveRequest's rules), written
   // under the job's runner lock, which sf serve takes for the write; no continuation runs.
@@ -429,6 +430,7 @@ export class Execution implements RunnerWork {
     checkDecisionAuthority(authority, ['local_cli']);
     const core = this.#core;
     const job = await core.job(workspaceName, ticket);
+    refuseOldRun(core.engine, job);
     if (!TERMINAL_STATES.includes(job.state)) {
       return this.#parts.control.request(workspaceName, ticket, { kind: 'resolve_decision', ...answer, actor: 'user' }) as Promise<Resolved['result']>;
     }
@@ -466,7 +468,8 @@ export class Execution implements RunnerWork {
   // sf decide and the dashboard's answer: the user's Yes or No to a frozen decision batch
   // (src/execution/workflow-confirmation.ts). The authority is checked before anything is read: the
   // local CLI's or the dashboard's batch authority (src/dashboard-posts.ts); MCP and the agents hold
-  // none (decision_authority_required). An exact repeat of the recorded answer gets its receipt here,
+  // none (decision_authority_required). An old run is refused (refuseOldRun), a repeat too, before its
+  // batches are read. Else an exact repeat of the recorded answer gets its receipt here,
   // in any state (a Yes's member a cut left is its runner's pickup's to carry out); a selector the job's current run does not hold, or another answer, is
   // decision_batch_stale; a new answer is queued to the job's runner (ControlPart.request), actor user.
   async confirmDecisionBatch(workspaceName: string, ticket: string, batchId: string, answer: BatchAnswer, authority?: DecisionAuthority): Promise<WorkflowDecisionBatchReceipt> {
@@ -477,6 +480,7 @@ export class Execution implements RunnerWork {
       // A job reset or archived: its run's selectors are retired.
       throw batchStale();
     }
+    refuseOldRun(core.engine, job);
     const receipt = await recordedReceipt({ store: core, locks: core, settings: core }, job, batchId, answer);
     return receipt ?? (this.#parts.control.request(workspaceName, ticket, { kind: 'confirm_decision_batch', batch: batchId, answer, actor: 'user' }) as Promise<WorkflowDecisionBatchReceipt>);
   }

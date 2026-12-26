@@ -887,11 +887,27 @@ are entries of the table without a description, so no `sf` command or help line 
 
 Every new job runs on the workflow engine (ADR 0006), in every workspace and however it starts: by the
 dashboard's Start, `sf start`, `sf restart`, the run queue or the smoke test. There is nothing to
-choose. The claim writes `engine: "workflow"` into `job.json`, and the job keeps it to its end. A job
-whose record has no `engine`, or `classic`, was claimed on the classic engine and finishes there; its
-Restart claims on the workflow engine. The files in `<state dir>/workspace-engines/`, where an earlier
-factory kept each workspace's choice, are neither read nor written. A `canary_revision` in `job.json`
-marks a job of that time that tried the workflow engine first; nothing depends on it.
+choose. The claim writes `engine: "workflow"` into `job.json`, and the job keeps it to its end. The
+files in `<state dir>/workspace-engines/`, where an earlier factory kept each workspace's choice, are
+neither read nor written. A `canary_revision` in `job.json` marks a job of that time that tried the
+workflow engine first; nothing depends on it.
+
+A job whose `job.json` has no `engine`, has `engine: "classic"` or has `workflow_superseded` is an old
+run: the classic engine that carried it is gone. A command that would go on with it is refused
+(`invalid_state`): "This run was made on the classic engine, which is gone. Start again with the
+files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --keep-files."
+
+- **What it still takes.** Pause (its Resume is then refused), Abort, Restart with and without
+  `--keep-files`, Reset, Archive, Take it back, `sf handed-done` (I opened the MR) and Merged —
+  archive. Its Restart claims on the workflow engine. Its pages and its MR text open as before, and a
+  confirmed screenshot or a dismissed review comment is still recorded. A pending decision or a failed
+  hook holds none of these back, the dismissal of a comment included: only the command's own checks
+  apply.
+- **What `sf serve` does for it.** It starts nothing for an old run: no runner, no automatic landing,
+  no move onto its base, no hand-over and no explanation of its stop (one written before still
+  shows). At its start it finishes a step of the hand-over that was cut off, and stops an old run
+  found at work in `needs_human` with the words above; the reset of a usage limit stops a parked one
+  the same way.
 
 - **The routing.** A claim (`src/workspace-engine.ts`) runs the workspace's routing: a Task whose
   `workflow:` names another template or whose `overrides:` change a step's `executor` or `enabled` is
@@ -7621,12 +7637,13 @@ without a restart. The digest's `digest.language` is its own.
 (`{at: updated_at, code: error.code}`) differs from the one seen before, a `needs_human` to
 `needs_human` change included; settling one entry of the same stop does not. A usage-limit stop
 (`session_failed` with Claude's limit message) explains itself and gets none, and so does every stop
-while `explain.on` is false. At its start `sf serve` explains every stopped job without a finished
-explanation of its current stop (a pending file a stopped `sf serve` left is written again; a stored
-error is not retried). At most two are written at once; the others wait, one per job. A newer stop
-of the job, or the job leaving `needs_human`, aborts its running or waiting one, and a call is
-written only while `explanation.json` still holds its own stop, so an older call never overwrites a
-newer stop's file; `sf serve`'s stop aborts every call.
+while `explain.on` is false and every stop of an old run (section The engine of a job). At its start
+`sf serve` explains each of the remaining stopped jobs that has no finished explanation of its
+current stop (a pending file a stopped `sf serve` left is written again; a stored error is not
+retried). At most two are written at once; the others wait, one per job. A newer stop of the job, or
+the job leaving `needs_human`, aborts its running or waiting one, and a call is written only while
+`explanation.json` still holds its own stop, so an older call never overwrites a newer stop's file;
+`sf serve`'s stop aborts every call.
 
 **The model**: one Agent SDK session as the digest's: no tools but the structured output, no setting
 sources, an empty temporary directory as its cwd, a 120-second timeout, retried once; a second

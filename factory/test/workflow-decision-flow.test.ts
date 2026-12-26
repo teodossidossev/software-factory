@@ -47,7 +47,7 @@ import type { Workspace } from '../src/registry.js';
 import { canonicalResultPath, commandClassic, readCommandAttempt, recordDeliveryResult, writeResultAt } from '../src/review-result-store.js';
 import { attemptId, commandResult, deliveryResult, lastReviewResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
 import { enqueue, heldSay, lockPath, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
-import { continuationScope, workflowStop } from '../src/execution/workflow-dispatch.js';
+import { classicRunGone, continuationScope, workflowStop } from '../src/execution/workflow-dispatch.js';
 import { guardedReplay } from '../src/execution/workflow-dispatch-pickup.js';
 import { pickUpContinuations, unreconciled } from '../src/execution/workflow-continuations.js';
 import type { BoundResultRef, WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
@@ -690,7 +690,7 @@ test('an answer an earlier version consumed with no route on the workflow, its r
   }
 });
 
-test('a run pinned to classic takes no decision answer: an Accept is refused through the runner with the pin on job.json (the classic engine\'s words) and with it in the checkpoint alone (decision_request_unknown), nothing recorded; the pickup of an Accept or a Stop consumed before the pin asks no route and writes nothing, twice; Abort ends the job, and the runner\'s finalization and pickup after it leave the answer open', async () => {
+test('a run pinned to classic takes no decision answer: an Accept is refused through the runner with the pin on job.json (an old run\'s refusal) and with it in the checkpoint alone (decision_request_unknown), nothing recorded; the pickup of an Accept or a Stop consumed before the pin asks no route and writes nothing, twice; a Say meets the old run\'s refusal, not the open answer; Abort ends the job, and the runner\'s finalization and pickup after it leave the answer open', async () => {
   for (const place of ['job.json', 'the checkpoint alone'] as const) {
     // The checkpoint's pin put in place as it is: a pending request keeps the engine from writing one.
     const pinned = async (current: World): Promise<void> => {
@@ -707,7 +707,7 @@ test('a run pinned to classic takes no decision answer: an Accept is refused thr
     const { current, request, answer } = await atStopOf('caps', edges({ accept: 'findings' }));
     await pinned(current);
     const before = await jobFiles(current);
-    const refusal = place === 'job.json' ? refusedWith('invalid_state', 'Decision requests are a workflow job\'s; this job runs on the classic engine.') : refusedWith('decision_request_unknown');
+    const refusal = place === 'job.json' ? refusedWith('invalid_state', classicRunGone(current.job).message) : refusedWith('decision_request_unknown');
     await assert.rejects(asRunner(current.dir, () => execution(current, { runner: { workspace: 'app', ticket: 'T-1' } }).apply({ kind: 'resolve_decision', ...answer('accept') })), refusal, place);
     assert.deepEqual(await jobFiles(current), before, place);
     assert.deepEqual((await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![request.id]!.resolutions, [], place);
@@ -732,6 +732,11 @@ test('a run pinned to classic takes no decision answer: an Accept is refused thr
         const { decision_requests, continuations: kept } = (await store.load())!;
         assert.deepEqual([asked, decision_requests![open.request.id]!.consumed, decision_requests![open.request.id]!.continued, kept![`decision:${consumed}`]!.continued_at], [[], consumed, false, null], `${label}: ${pickup}`);
         assert.deepEqual(await jobFiles(open.current), files, `${label}: ${pickup}`);
+      }
+      // The open answer holds no command back: the user's Say meets the refusal of an old run, and nothing is queued.
+      if (place === 'job.json') {
+        await assert.rejects(execution(open.current).say('app', 'T-1', 'Go on.'), refusedWith('invalid_state', classicRunGone(open.job).message), label);
+        assert.deepEqual(await jobFiles(open.current), files, `${label}: a Say`);
       }
       await aborted(open.current, label);
       // Off its stop, with no effect of it left to prove, the answer still stays open: the runner neither carries it out nor finalizes it.
@@ -1789,6 +1794,73 @@ test('a finished job takes a further answer to a consumed request as history onl
   assert.deepEqual([kept.head, kept.consumed, kept.continued, kept.resolutions.length, kept.resolutions[1]!.id], [resolved.result.resolution_id, resolved.result.resolution_id, true, 2, later.resolution_id]);
   await assert.rejects(execution.resolveDecision('app', 'T-1', { request: pending!.id, head: null, action: 'accept', payload: null, reason: 'r' }, authority), refusedWith('decision_action_unknown'));
   assert.equal((await current.core.jobs.read('app', 'T-1'))!.state, 'aborted');
+});
+
+// The three records that make an old run (workflow-dispatch.ts's refuseOldRun), written past the store, which keeps a pin.
+const OLD_RUNS: Array<[kind: string, old: (job: Job) => Job]> = [
+  ['no engine', ({ engine: _engine, ...rest }) => rest],
+  ['engine: classic', (job) => ({ ...job, engine: 'classic' })],
+  ['workflow_superseded', (job) => ({ ...job, workflow_superseded: 'command' })],
+];
+const writeRecord = (current: World, record: Job): Promise<void> => writeFile(join(current.dir, 'job.json'), `${JSON.stringify(record, null, 2)}\n`);
+// The answers refused in an old run's words; the job's files as they were and nothing queued.
+async function refusedAsOldRun(current: World, label: string, answers: Array<() => Promise<unknown>>): Promise<void> {
+  const before = await jobFiles(current);
+  for (const [index, answered] of answers.entries()) {
+    await assert.rejects(answered(), refusedWith('invalid_state', classicRunGone(current.job).message), `${label}: answer ${index + 1}`);
+  }
+  assert.deepEqual([await jobFiles(current), await exists(join(current.dir, 'queue'))], [before, false], label);
+}
+
+test('sf decision resolve on an old run of each kind, stopped or finished: every answer (an exact repeat, a further one, one nothing offers, an unknown request) meets the old run\'s refusal and changes no file; the authority and a missing job are refused first; a finished run on the workflow engine gets its receipt, and a pin in the checkpoint alone keeps decision_request_unknown', async () => {
+  const current = await world();
+  await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, capStop, { code: 'iteration_limit', message: 'm' }));
+  const stopped = await current.core.transition(current.job, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: WAITING });
+  const [pending] = await listDecisions(current.ports, stopped);
+  const execution = new Execution(current.config, async () => assert.fail('no registry'), () => undefined, '', {});
+  const authority = issueDecisionAuthority();
+  const stop = { request: pending!.id, head: null as string | null, action: 'stop', payload: null, reason: 'Enough.' };
+  const answers = (head: string | null) => [stop, { ...stop, head, reason: 'Recorded later.' }, { ...stop, action: 'accept' }, { ...stop, action: 'unknown' }, { ...stop, request: 'f'.repeat(64) }]
+    .map((answer) => () => execution.resolveDecision('app', 'T-1', answer, authority));
+  for (const [kind, old] of OLD_RUNS) {
+    await writeRecord(current, old(stopped));
+    await refusedAsOldRun(current, `${kind}, needs_human`, answers(null));
+  }
+  await writeRecord(current, stopped);
+  const { result } = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, stopped, { ...stop, actor: 'user' }));
+  const aborted = await jobNow(current);
+  assert.equal(aborted.state, 'aborted');
+  for (const [kind, old] of OLD_RUNS) {
+    await writeRecord(current, old(aborted));
+    await refusedAsOldRun(current, `${kind}, aborted`, answers(result.resolution_id));
+    await assert.rejects(execution.resolveDecision('app', 'T-1', stop), refusedWith('decision_authority_required'), kind);
+  }
+  await assert.rejects(execution.resolveDecision('app', 'GONE-1', stop, authority), refusedWith('job_not_found'));
+  await writeRecord(current, aborted);
+  assert.equal((await execution.resolveDecision('app', 'T-1', stop, authority)).resolution_id, result.resolution_id);
+  await asRunner(current.dir, async () => (await checkpointStore(current.ports, aborted)).supersede('command'));
+  await assert.rejects(execution.resolveDecision('app', 'T-1', stop, authority), refusedWith('decision_request_unknown'));
+});
+
+test('sf decide and the dashboard\'s batch answer on an old run of each kind, stopped or finished: a batch not answered and one answered already meet the old run\'s refusal and change no file; a pin in the checkpoint alone keeps the stale answer and the receipt of a repeat', async () => {
+  for (const answered of [false, true]) {
+    const current = await routed([dispute(RERUN)], ROUTED);
+    await freeze(current);
+    const [batch] = await batchesOf(current);
+    const receipt = answered ? (await confirm(current, batch!.id, 'yes')).receipt : undefined;
+    const execution = new Execution(current.config, async () => assert.fail('no registry'), () => undefined, '', {});
+    const answer = (given: 'yes' | 'no', kind: 'local_cli' | 'dashboard_batch' = 'local_cli') => execution.confirmDecisionBatch('app', 'T-1', batch!.id, given, issueDecisionAuthority(kind));
+    const record = await jobNow(current);
+    for (const [kind, old] of OLD_RUNS) {
+      for (const state of [record.state, 'aborted'] as const) {
+        await writeRecord(current, old({ ...record, state }));
+        await refusedAsOldRun(current, `${kind}, ${state}, answered: ${answered}`, [() => answer('yes'), () => answer('no'), () => answer('yes', 'dashboard_batch')]);
+      }
+    }
+    await writeRecord(current, record);
+    await asRunner(current.dir, async () => (await checkpointStore(current.ports, record)).supersede('command'));
+    await (receipt === undefined ? assert.rejects(answer('yes'), refusedWith('decision_batch_stale')) : assert.deepEqual(await answer('yes'), receipt));
+  }
 });
 
 test('the arbiter actor only with the runner\'s grant: a refused recheck writes nothing; a granted answer is a version 2 record written with its records and carried out as the user\'s; the user\'s same words are no receipt of it', async () => {

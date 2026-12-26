@@ -14,12 +14,13 @@ import { loadConfig } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { iterationLimitMessage } from '../src/execution/turns.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
+import { runnerLauncher } from '../src/runner.js';
 import { QueueStore } from '../src/queue.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { FACTORY_PROMPT_RULES, factoryPrompt } from '../src/prompts.js';
 import { taskSha256 } from '../src/task-file.js';
 import {
-  assertRules, bwrapLog, call, type Env, FAKE, fakeLog, git, implementerRun, type LoggedRun, newEnv, newRepo, putRules, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted,
+  assertRules, bwrapLog, call, type Env, FAKE, fakeLog, git, implementerRun, type LoggedRun, newEnv, newRepo, processEnv, putRules, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted,
   jobPrompt, waitFor, wholeFlow,
 } from './support/harness.js';
 import { LONG } from './support/pause.js';
@@ -615,6 +616,7 @@ test('usage limit (SF-072): a parked job counts against max_running for the queu
   const jobs = new JobStore(env.state);
   const at = new Date(Date.now() - 60_000).toISOString();
   const record = (ticket: string, state: JobState, parkedAt = at): Job => ({
+    engine: 'workflow',
     workspace: 'app', ticket, branch: `${ticket}-b`, base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: null, state, worktree: null, prepared_commit: null,
     iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, created_at: at, updated_at: at,
     ...(state === 'waiting_limit' ? { paused: { from: 'working' as const, step: 'turn' as const, at: parkedAt }, limit: { provider: 'claude' as const, resets_at: at } } : {}),
@@ -625,7 +627,7 @@ test('usage limit (SF-072): a parked job counts against max_running for the queu
   const store = new QueueStore(env.state, 3);
   await store.write({ ...(await store.read()), max_running: 2 });
   const config = loadConfig({ SF_STATE_DIR: env.state, SF_CLAUDE: FAKE });
-  const execution = new Execution(config, (name) => resolveWorkspace(name, env.config), undefined, undefined, { maxRunning: async () => (await store.read()).max_running });
+  const execution = new Execution(config, (name) => resolveWorkspace(name, env.config), undefined, undefined, { maxRunning: async () => (await store.read()).max_running, launch: runnerLauncher(processEnv(env)) });
   await assert.rejects(execution.start('app', 'L-9', { queued: true }), { code: 'job_limit', message: '2 jobs run (L-1 waiting_limit, L-3 waiting_limit); the limit is 2.' });
   assert.equal(await execution.limitReset('app', 'L-2', at, true), 'skipped');
   assert.equal(await execution.limitReset('app', 'L-3', at, true), 'skipped', 'parked again since the queue saw it');

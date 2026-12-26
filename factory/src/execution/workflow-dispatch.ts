@@ -3,7 +3,9 @@
 // and answers the engine frozen in the job's claim; ExecutionOptions.engine injects another (a test). A
 // run pinned to classic (job.workflow_superseded: the classic recovery of an interrupted delivery step
 // or, by an earlier version, a move, a quick fix or a command the workflow misses, mirrored from the
-// checkpoint's superseded) is classic whatever the selector says; nothing unpins it.
+// checkpoint's superseded) is classic whatever the selector says; nothing unpins it. A run that is not on
+// the workflow engine is an old run: every request for it is refused in the same words (refuseOldRun), and
+// recover, reconcile, finalize and resume do nothing for it.
 //
 // On the workflow engine (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's
 // side): the runner's pickup recovers the workflow after each lock it takes (recover), before it
@@ -17,7 +19,7 @@
 // part onto its base is staged and carried out as a stock command is (WorkflowSide.move). A message to a job in
 // working is no command: it goes into the turn that runs (#tellWorking). An answer to a
 // decision request has its own rule (#carryOut). Send refuses while the recovery data is invalid. The
-// limit_reset request is the workflow's own reset of a parked job (classic keeps its resume).
+// limit_reset request is the workflow's own reset of a parked job.
 //
 // The stop table (workflowStop) and the phase moves (phaseMove, stopAction) are what a workflow
 // decision publishes: a stop's job.error and the stop row whose actions (src/stops.ts) the user is
@@ -89,6 +91,20 @@ export const jobEngine: EngineSelector = (job) => job.engine ?? 'classic';
 
 // The engine of the job's run: classic once pinned (workflow_superseded), else the selector's.
 export const runEngine = (select: EngineSelector, job: Job): Engine => (job.workflow_superseded !== undefined ? 'classic' : select(job));
+
+// The refusal of a command on an old run: the saved record of a run on the classic engine or pinned to it. Nothing goes
+// on with it, and the ticket starts again with its files. Both steps are named, for a state sf restart refuses too.
+export function classicRunGone(job: Pick<Job, 'workspace' | 'ticket'>): FactoryError {
+  const { workspace, ticket } = job;
+  return new FactoryError('invalid_state', `This run was made on the classic engine, which is gone. Start again with the files: sf abort ${workspace} ${ticket}, then sf restart ${workspace} ${ticket} --keep-files.`);
+}
+
+// Refuses an old run (classicRunGone), by job.json alone: a pin that stands only in the checkpoint is its pickup's to mirror.
+export function refuseOldRun(select: EngineSelector, job: Job): void {
+  if (runEngine(select, job) !== 'workflow') {
+    throw classicRunGone(job);
+  }
+}
 
 // The continuation a classic handler runs as the adapter of (Core.continueOnFirstChange sets it for
 // the handler's whole run): the effects it writes (a waiver, a Skip, a Fix section and their events)
@@ -414,33 +430,41 @@ export class WorkflowDispatch implements RunnerWork {
     return { ...resolved.result, ...(typeof answered === 'object' && answered !== null && 'state' in answered ? { state: (answered as { state: unknown }).state } : {}) };
   }
 
-  // The engine of the runner's job now; classic for a job that is gone.
-  async #engine(): Promise<{ engine: Engine; job: Job | undefined }> {
+  // The runner's job while its run is on the workflow engine; undefined for an old run and for a job that is gone.
+  async #workflowJob(): Promise<Job | undefined> {
     const job = await this.#job();
-    return { engine: job === undefined ? 'classic' : runEngine(this.#select, job), job };
+    return job === undefined || runEngine(this.#select, job) !== 'workflow' ? undefined : job;
+  }
+
+  // A request for a job that is gone: the classic part refuses it, but for the reset and the answers, which are a workflow job's.
+  #gone(request: RunnerRequest): Promise<unknown> {
+    if (request.kind === 'limit_reset') {
+      throw new FactoryError('invalid_state', 'The workflow\'s limit reset needs a job on the workflow engine; a classic job is resumed.');
+    }
+    if (request.kind === 'resolve_decision' || request.kind === 'confirm_decision_batch') {
+      throw classicDecision(request);
+    }
+    return this.#classic.apply(request);
   }
 
   async apply(request: RunnerRequest, id?: string): Promise<unknown> {
-    const { engine, job } = await this.#engine();
-    // A pinned skill missing or corrupt (agent-holds.ts's skillHeld): no command goes on, on either route; Restart and Abort are no runner requests.
-    if (job !== undefined && skillHeld(job)) {
+    const job = await this.#job();
+    if (job === undefined) {
+      return this.#gone(request);
+    }
+    // An old run takes no request at all, whatever holds it.
+    refuseOldRun(this.#select, job);
+    // A pinned skill missing or corrupt (agent-holds.ts's skillHeld): no command goes on; Restart and Abort are no runner requests.
+    if (skillHeld(job)) {
       throw skillHeldRefusal();
     }
-    // Nor at the hold of a delivery without its design proof, on either route.
-    if (job !== undefined) {
-      refuseDesignHold(job);
-    }
+    // Nor at the hold of a delivery without its design proof.
+    refuseDesignHold(job);
     if (request.kind === 'limit_reset') {
-      if (engine !== 'workflow' || job === undefined) {
-        throw new FactoryError('invalid_state', 'The workflow\'s limit reset needs a job on the workflow engine; a classic job is resumed.');
-      }
       return this.#workflow.limitReset(job, request);
     }
     if (request.kind === 'resolve_decision' || request.kind === 'confirm_decision_batch') {
-      // A batch's answer goes to the workflow's side on either engine: an exact repeat of its recorded answer is its receipt on a run
-      // pinned to classic too; anything else there is stale (confirmBatch).
-      const batch = request.kind === 'confirm_decision_batch' && this.#workflow.confirmDecisionBatch !== undefined;
-      if ((engine !== 'workflow' && !batch) || job === undefined || (request.kind === 'confirm_decision_batch' && !batch)) {
+      if (request.kind === 'confirm_decision_batch' && this.#workflow.confirmDecisionBatch === undefined) {
         throw classicDecision(request);
       }
       // The user's answer recorded, consumed and carried out by the workflow's side (#carryOut): a
@@ -458,9 +482,6 @@ export class WorkflowDispatch implements RunnerWork {
       const { receipt, carried } = await this.#workflow.confirmDecisionBatch!(job, request);
       await (carried === undefined ? undefined : this.#carryOut(job, carried.requestId, carried.resolved));
       return receipt;
-    }
-    if (engine !== 'workflow' || job === undefined) {
-      return this.#classic.apply(request);
     }
     // A failed hook's stop takes no continuation (Say, Go on, Retry, Accept, …): only Restart and Abort, which are no runner request.
     refuseAtHookStop(job);
@@ -507,11 +528,9 @@ export class WorkflowDispatch implements RunnerWork {
       return this.#continueOnFirstChange(job, routed.key, () => this.#classic.apply(request, id));
     }
     // No route: refused by the job as it is now, since a turn or a landing may have ended while the command waited for the
-    // lock. One that pinned the run meanwhile leaves the command to the classic handler.
+    // lock. One that pinned the run meanwhile left an old run.
     const now = (await this.#job()) ?? job;
-    if (runEngine(this.#select, now) !== 'workflow') {
-      return this.#classic.apply(request);
-    }
+    refuseOldRun(this.#select, now);
     // A message whose job went to working meanwhile goes into its turn.
     if (request.kind === 'say' && now.state === 'working') {
       return this.#tellWorking(now, request, id);
@@ -551,36 +570,31 @@ export class WorkflowDispatch implements RunnerWork {
     return job === undefined ? resumed : { ...resumed, state: job.state, iteration: job.iteration };
   }
 
-  // The classic pickup (the runner recovered the workflow when it took the lock).
-  resume(): Promise<void> {
-    return this.#classic.resume();
+  // The classic pickup (the runner recovered the workflow when it took the lock). Like the three below it does nothing for
+  // an old run, so a runner started for one by hand launches nothing and ends.
+  async resume(): Promise<void> {
+    if ((await this.#workflowJob()) !== undefined) {
+      await this.#classic.resume();
+    }
   }
 
-  // A run claimed on the workflow engine and pinned to classic since is reconciled too
-  // (WorkflowSide.reconcile) before the classic engine goes on: the turn of the Guard Fix that pinned
-  // it may still be owed (resumeGuardFix). Its decision answers stay as they are.
   async recover(): Promise<void> {
-    const { engine, job } = await this.#engine();
-    if (engine === 'workflow') {
+    if ((await this.#workflowJob()) !== undefined) {
       await this.#workflow.recover();
       // A request held at the stop, a saved candidate or a notice left: the arbiter looks again.
       this.#arbitrate();
-    } else if (job !== undefined && this.#select(job) === 'workflow') {
-      await this.#workflow.reconcile?.();
     }
   }
 
   async reconcile(request?: RunnerRequest): Promise<void> {
-    const { job } = await this.#engine();
-    if (job !== undefined && this.#select(job) === 'workflow') {
+    if ((await this.#workflowJob()) !== undefined) {
       await this.#workflow.reconcile?.(request);
     }
   }
 
-  // The journaled continuations finalized before the runner lets go (a run pinned since included).
+  // The journaled continuations finalized before the runner lets go.
   async finalize(): Promise<void> {
-    const { job } = await this.#engine();
-    if (job !== undefined && this.#select(job) === 'workflow') {
+    if ((await this.#workflowJob()) !== undefined) {
       await this.#workflow.finalize?.();
     }
   }
@@ -601,7 +615,7 @@ export class WorkflowDispatch implements RunnerWork {
   // A held Say's journal binding: the workflow side's for a job claimed on the workflow engine, a run
   // pinned to classic since included (its open journal still binds the Say), else none.
   async sayBinding(id: string): Promise<{ sha256: string; continuation: string } | undefined> {
-    const { job } = await this.#engine();
+    const job = await this.#job();
     return job === undefined || this.#select(job) !== 'workflow' ? undefined : this.#workflow.sayBinding?.(job, id);
   }
 }

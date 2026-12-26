@@ -62,7 +62,7 @@ function stopped(code: string, extra: Partial<Job> = {}, message = `The stop of 
   return {
     workspace: 'app', ticket: 'T-1', branch: 'T-1-rows', base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: null, target_commit: null, worktree: '/wt/T-1', prepared_commit: null,
     mr_attempts: 0, mr_conflict_turn: false, fixes: 2, gate_fixes: 0, gate_tokens: 0, state: 'needs_human', iteration: 3, session_id: 's1', mr: null,
-    created_at: '2026-11-06T09:00:00.000Z', updated_at: T0, error: { code, message }, ...extra,
+    created_at: '2026-11-06T09:00:00.000Z', updated_at: T0, error: { code, message }, engine: 'workflow', ...extra,
   };
 }
 
@@ -332,6 +332,54 @@ test('explain: at sf serve\'s start a stopped job without an explanation gets on
   assert.equal(fake.calls.length, count + 1);
 });
 
+test('explain: an old run of each kind starts no model call, at sf serve\'s start and at a later stop; a finished explanation of its stop stays readable, a pending one is no "being written"; a run that becomes an old one at its stop has its call aborted; the same stops on the workflow engine are explained', async () => {
+  const kinds: Array<[kind: string, old: (job: Job) => Job]> = [
+    ['no engine', ({ engine: _engine, ...rest }) => rest],
+    ['engine: classic', (job) => ({ ...job, engine: 'classic' })],
+    ['workflow_superseded', (job) => ({ ...job, workflow_superseded: 'move' })],
+    ['the workflow engine', (job) => job],
+  ];
+  for (const [index, [kind, old]] of kinds.entries()) {
+    const own = kind === 'the workflow engine';
+    const { jobs, config, job } = await fixture(`old-${index}`, undefined, old(stopped('serve_restarted')));
+    const fake = fakeModel(jobs);
+    const explainer = new Explainer({ jobs, configDir: config, model: fake.model });
+    await explainer.start();
+    await explainer.idle();
+    assert.deepEqual([fake.calls.length, (await currentExplanation(jobs, job))?.output], own ? [1, OUTPUT] : [0, undefined], `${kind}: the start`);
+    // What the job follower sees next: the stop again, then the job at work and a new stop.
+    const next: Job = { ...job, updated_at: '2026-11-06T11:00:00.000Z', error: { code: 'escalated', message: 'm' } };
+    for (const seen of [job, { ...job, state: 'working' as const }, next]) {
+      explainer.jobChanged(seen);
+      await explainer.idle();
+    }
+    assert.equal(fake.calls.length, own ? 2 : 0, `${kind}: a later stop`);
+    if (own) {
+      continue;
+    }
+    assert.equal(await readExplanation(jobs, 'app', 'T-1'), undefined, kind);
+    // Left by an earlier sf serve: finished it shows, pending nothing finishes it.
+    const record: ExplanationRecord = { stop: { at: T0, code: 'serve_restarted' }, model: 'sonnet', language: 'English', started_at: T0, ended_at: T0, cost_usd: 0.01, output: OUTPUT, error: null };
+    await writeFile(explanationPath(jobs, 'app', 'T-1'), JSON.stringify(record));
+    assert.deepEqual(await currentExplanation(jobs, job), record, kind);
+    const pending = JSON.stringify({ ...record, ended_at: null, cost_usd: null, output: null });
+    await writeFile(explanationPath(jobs, 'app', 'T-1'), pending);
+    const again = new Explainer({ jobs, configDir: config, model: fake.model });
+    await again.start();
+    await again.idle();
+    assert.deepEqual([fake.calls.length, await readFile(explanationPath(jobs, 'app', 'T-1'), 'utf8')], [0, pending], kind);
+    assert.deepEqual(explanationLines(await currentExplanation(jobs, job)), ['No explanation for the current stop.'], kind);
+    // The pin written at the same stop while its call runs.
+    const hung = fakeModel(jobs, ['hang']);
+    const running = new Explainer({ jobs, configDir: config, model: hung.model });
+    running.jobChanged(stopped('escalated'));
+    await until(() => hung.calls.length === 1);
+    running.jobChanged(old(stopped('escalated')));
+    await running.idle();
+    assert.deepEqual([hung.calls.length, hung.calls[0]!.signal.aborted], [1, true], kind);
+  }
+});
+
 test('explain: at most two are written at once; the others wait, one per job', async () => {
   const { jobs, config, job } = await fixture('parallel');
   for (const ticket of ['T-2', 'T-3']) {
@@ -476,7 +524,7 @@ test('stopAnswers (SF-129): per row, its commands are those of the actions the j
     for (const extra of [{}, { mr_conflict_turn: true }, { claude_review: false }]) {
       for (const review of REVIEWS) {
         const job = stopped(code, { ...extra, prepared_commit: code === 'mr_push_failed' ? 'a'.repeat(40) : null }, message);
-        const shown = jobActions(job, { ...NO_FACTS, ledger, review }, new Date()).actions.map((action) => actionCommand(job, action.action));
+        const shown = jobActions(job, { ...NO_FACTS, ledger, review, engine: 'workflow' }, new Date()).actions.map((action) => actionCommand(job, action.action));
         const answers: string[] = stopAnswers(job, { ledger, review }).map((answer) => answer.command);
         const settle = answers.filter((command) => command.startsWith('sf settle '));
         assert.deepEqual(answers.slice(-2), ['sf say app T-1 "<message>"', 'sf abort app T-1'], code);
@@ -548,9 +596,11 @@ test('stopAnswers (SF-128): tests_failed offers Accept with a clean review; test
   const retry = ['Retry', 'sf retry app T-1'];
   assert.deepEqual(commands(stopped('tests_failed'), { review: CLEAN_REVIEW }), [accept, ...ALWAYS]);
   assert.deepEqual(commands(stopped('tests_failed'), { review: FIX_REVIEW }), ALWAYS);
-  assert.deepEqual(commands(stopped('tests_unavailable'), { review: CLEAN_REVIEW }), [retry, accept, ...ALWAYS]);
+  // The Accept over an unavailable check is a classic record's alone: the workflow engine has none.
+  assert.deepEqual(commands(stopped('tests_unavailable', { engine: 'classic' }), { review: CLEAN_REVIEW }), [retry, accept, ...ALWAYS]);
+  assert.deepEqual(commands(stopped('tests_unavailable'), { review: CLEAN_REVIEW }), [retry, ...ALWAYS]);
   assert.deepEqual(commands(stopped('tests_unavailable')), [retry, ...ALWAYS]);
-  assert.deepEqual(commands(stopped('tests_unavailable', { mr_conflict_turn: true }), { review: CLEAN_REVIEW }), [accept, ...ALWAYS]);
+  assert.deepEqual(commands(stopped('tests_unavailable', { engine: 'classic', mr_conflict_turn: true }), { review: CLEAN_REVIEW }), [accept, ...ALWAYS]);
   // Without the Claude review (SF-131) Accept needs no review.
   assert.deepEqual(commands(stopped('tests_failed', { claude_review: false })), [accept, ...ALWAYS]);
 });

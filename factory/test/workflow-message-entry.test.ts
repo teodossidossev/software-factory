@@ -19,6 +19,7 @@ import type { Config } from '../src/config.js';
 import { Core } from '../src/execution/core.js';
 import { entryStep } from '../src/execution/workflow-command.js';
 import { applyContinuation } from '../src/execution/workflow-continuations.js';
+import { classicRunGone } from '../src/execution/workflow-dispatch.js';
 import { WorkflowRecovery } from '../src/execution/workflow-dispatch-recovery.js';
 import { pinClassic } from '../src/execution/workflow-pin.js';
 import { type Job, JobStore } from '../src/jobs.js';
@@ -1256,7 +1257,7 @@ describe('a message that reopens a risk the arbiter accepted', PARALLEL, () => {
       const id = await enqueue(w.dir, { kind: 'say', message: 'The user reopened R1, a risk the arbiter accepted, to fix.', reopens: { id: 'R1', note: 'Name them.' } });
       const ran = await runCli(w.env, ['run', 'app', T]);
       assert.equal(ran.code, 0, ran.stdout + ran.stderr);
-      assert.deepEqual(JSON.parse(await readFile(join(w.dir, 'replies', `${id}.json`), 'utf8')), { ok: false, error: { code: 'invalid_state', message: 'The run is on the classic engine now. Nothing was changed. Send sf settle again.' } });
+      assert.deepEqual(JSON.parse(await readFile(join(w.dir, 'replies', `${id}.json`), 'utf8')), { ok: false, error: { code: 'invalid_state', message: classicRunGone(await jobOf(w)).message } });
       assert.deepEqual([await now(), await readdir(join(w.dir, 'queue'))], [before, [`.said-${id}.json`]]);
     } finally {
       await stop(w.served);

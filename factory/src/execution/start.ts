@@ -45,6 +45,7 @@ import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
 import { branchName, lstatOrMissing, ownTaskDir, restartableBranch } from './shared.js';
 import { verifyClaimHooks } from './workflow-hooks.js';
 import { discardRestartHold, retireAndClaim } from './restart-retirement.js';
+import { classicRunGone, jobEngine, runEngine } from './workflow-dispatch.js';
 import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
 import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-arbiter.js';
 import { checkLandingFence } from './auto-land.js';
@@ -119,8 +120,8 @@ export class StartPart {
   }
 
   // At serve start, jobs with a live runner, paused ones and ones parked on a usage limit are left alone. Without a runner, a workflow job is picked up first (workflow-dispatch-recovery.ts:
-  // invalid data stops it, a runner replays its interrupted step); a classic working job or MR preparation needs a person (the automatic landing's merge conflict turn: its merge aborted, mr_conflict),
-  // an interrupted start failed, and a job awaiting review with a step left (review, gate, simplification pass, Clean with the gate off) gets a runner. With startRunners false (an updating marker stays) the states are repaired and ensureResumable starts runners later.
+  // invalid data stops it, a runner replays its interrupted step); a working job or MR preparation it cannot replay needs a person (the automatic landing's merge conflict turn: its merge aborted, mr_conflict),
+  // an interrupted start failed, and a job awaiting review with a step left (review, gate, simplification pass, Clean with the gate off) gets a runner. An old run (refuseOldRun) never gets one. With startRunners false (an updating marker stays) the states are repaired and ensureResumable starts runners later.
   recover({ startRunners = true }: { startRunners?: boolean } = {}): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
@@ -136,12 +137,16 @@ export class StartPart {
   }
 
   // The catch-up after an update: a runner for each job awaiting review that has something to resume and none running, as recover() starts them;
-  // and for each job, at any state, with a continuation its runner still reconciles (unreconciled's records: a pinned or aborted run's journaled one among them);
+  // and for each job, at any state, with a continuation its runner still reconciles (unreconciled's records: an aborted run's journaled one among them);
   // and for each held job with arbitration or confirmation work left (arbitrationOutstanding: a freeze due, a confirmed Yes to carry out), as recover() starts them.
+  // An old run is passed over.
   ensureResumable(): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
       for (const job of await this.#store.jobs.list()) {
+        if (runEngine(this.#settings.engine ?? jobEngine, job) !== 'workflow') {
+          continue;
+        }
         const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
         const unowned = (await runners.owner(job.workspace, job.ticket)) === undefined;
         if (unowned && ((await unreconciled(ports, job, true).catch(() => [] as string[])).length > 0 || (await arbitrationOutstanding(ports, job).catch(() => false)))) {
@@ -165,20 +170,20 @@ export class StartPart {
   // recover() for one job. Only under the lock.
   async #recoverJob(runners: Runners, found: Job, startRunners: boolean): Promise<void> {
     const owned = (await runners.owner(found.workspace, found.ticket)) !== undefined;
+    if (await this.#recoverOldRun(found, owned)) {
+      return;
+    }
     // A stock command's continuation not reconciled yet: the job's runner reconciles it first (its
     // pickup), before anything here judges the job. Recovery data that fails its checks proves none.
-    // A run pinned to classic since has only its journals finished there; the classic recovery of the
-    // job (an interrupted MR preparation's stop among it) goes on here beside it.
     if (!owned && (await unreconciled({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, true).catch(() => [] as string[])).length > 0) {
       await (startRunners ? runners.ensure(found.workspace, found.ticket) : undefined);
-      if (found.workflow_superseded === undefined) {
-        return;
-      }
+      return;
     }
     // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data, pinned before a classic delivery recovery; the agents' scratch of a job no runner holds reconciled for its run (agent-scratch.ts).
     await (owned ? undefined : pickUpAgentScratch(this.#store.jobs.dir(found.workspace, found.ticket), found));
     const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);
-    if (job === undefined) {
+    // The pickup writes a pin that stood in the checkpoint alone into job.json: an old run from then on.
+    if (job === undefined || (await this.#recoverOldRun(job, owned))) {
       return;
     }
     // A step of the hand-over cut off, before the job's generic handling; left alone
@@ -219,9 +224,34 @@ export class StartPart {
       // from: preparing_mr (the branch above)
       await this.#store.transition(job, 'needs_human', 'recover', cutPreparation(job, 'mr_serve_restarted'));
     } else if (job.state === 'starting') {
-      // from: starting (the branch above)
-      await this.#store.transition(job, 'failed', 'recover', { code: 'serve_restarted', message: 'sf serve restarted while the job was starting.' });
+      await this.#cutStart(job);
     }
+  }
+
+  // recover() for an old run, which gets no runner: one that a runner still owns is left alone, a cut-off step of its
+  // hand-over is repaired, one found at work stops, and any other keeps its record. Whether the job is one.
+  async #recoverOldRun(job: Job, owned: boolean): Promise<boolean> {
+    if (runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow') {
+      return false;
+    }
+    if (owned) {
+      return true;
+    }
+    if (job.handover !== undefined && job.handover.step !== null) {
+      await this.#peers.handover.repairHandover(job, job.handover).catch((error: unknown) => console.error(error));
+    } else if (job.state === 'working' || job.state === 'awaiting_review' || job.state === 'preparing_mr') {
+      // from: working, awaiting_review, preparing_mr (the branch above)
+      await this.#store.transition(job, 'needs_human', 'recover', { code: 'serve_restarted', message: classicRunGone(job).message });
+    } else if (job.state === 'starting') {
+      await this.#cutStart(job);
+    }
+    return true;
+  }
+
+  // A start that a restart of sf serve cut off.
+  async #cutStart(job: Job): Promise<void> {
+    // from: starting (the callers' branches)
+    await this.#store.transition(job, 'failed', 'recover', { code: 'serve_restarted', message: 'sf serve restarted while the job was starting.' });
   }
 
   // A job awaiting review that has something to resume, with the review on (a quick fix's, whatever SF_REVIEW says: its decision first): its round (src/round.ts) while a reviewer

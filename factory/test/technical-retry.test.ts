@@ -35,8 +35,9 @@ const START = Date.parse('2026-12-23T14:00:00.000Z');
 const at = (minute: number): string => new Date(START + minute * 60_000).toISOString();
 const FLOOR_RETRY = 'The tests did not run on the reviewed change. Run the checks again with sf retry, or abort the job.';
 const FLOOR_TELL = 'The tests did not run on the reviewed change. Tell the Implementer what to do, or abort the job.';
-// The stop of a workspace without a test command as job records with the longer wording hold it.
-const OLD_NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
+// The stop of a workspace without a test command as job records with a longer sentence hold it, with either advice.
+const SAVED_NO_TEST_COMMAND = ['.', ', or roll the workspace back to classic.'].map((end) =>
+  `The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry${end}`);
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
 
@@ -170,13 +171,13 @@ test('retryCommand: every code and alias of STOPS, and workflow_floor_unmet: the
   assert.deepEqual([retryCommand({ state: 'working', error: { code: 'session_failed', message: 'x' } }, new Date(START)), retryCommand({ state: 'needs_human' }, new Date(START))], [undefined, undefined]);
 });
 
-test('the stop of a workspace without a test command, in either wording: atPreparationStop takes its Retry and retryCommand gives none; any other tests_unavailable the other way round', () => {
+test('the stop of a workspace without a test command, also in the longer sentence of a saved record: atPreparationStop takes its Retry and retryCommand gives none; any other tests_unavailable the other way round', () => {
   const routesOf = (message: string, state: JobState = 'needs_human', code = 'tests_unavailable'): unknown[] => {
     const job = { state, error: { code, message } } as Job;
     return [atPreparationStop(job), retryCommand(job, new Date(START))];
   };
-  assert.notEqual(NO_TEST_COMMAND, OLD_NO_TEST_COMMAND);
-  for (const message of [NO_TEST_COMMAND, OLD_NO_TEST_COMMAND]) {
+  assert.ok(!SAVED_NO_TEST_COMMAND.includes(NO_TEST_COMMAND));
+  for (const message of [NO_TEST_COMMAND, ...SAVED_NO_TEST_COMMAND]) {
     assert.deepEqual(routesOf(message), [true, undefined], message);
     // The message alone is no such stop: another state or code keeps its own answer.
     assert.deepEqual([routesOf(message, 'working'), routesOf(message, 'needs_human', 'e2e_unavailable')[0]], [[false, undefined], false], message);
@@ -209,7 +210,7 @@ test('the wrapper plans the attempt five minutes after the stop and holds the no
 });
 
 test('a workspace without a test command: no row, no attempt, and the notification at once; any other tests_unavailable keeps its attempt', async () => {
-  for (const message of [NO_TEST_COMMAND, OLD_NO_TEST_COMMAND]) {
+  for (const message of [NO_TEST_COMMAND, ...SAVED_NO_TEST_COMMAND]) {
     const w = await world(1, 'preparing_mr');
     await w.stops(1, 'tests_unavailable', message, ['kept']);
     assert.deepEqual([await w.rows(), w.sent], [[], [{ code: 'tests_unavailable', from: 'preparing_mr', lines: ['kept'] }]], message);

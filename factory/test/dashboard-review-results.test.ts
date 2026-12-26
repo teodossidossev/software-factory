@@ -405,7 +405,7 @@ test('the command steps\' groups after the review steps: each attempt with its i
     ['failed', 'iteration 2', '1 min 31 s', 'exit 1', ["output.log (the command's combined stdout and stderr, redacted)"]],
     ['pass', 'iteration 2', '1 min 31 s · reused the pass of iteration 1', null, []],
   ]);
-  assert.deepEqual(rows(blocks[2]!), [['failed', 'iteration 2', '1 min 31 s', 'timed out after 30 min', ['Classic reason: 127.0.0.1:3000 stopped answering during the run', 'No log: output withheld']]]);
+  assert.deepEqual(rows(blocks[2]!), [['failed', 'iteration 2', '1 min 31 s', 'timed out after 30 min', ['Reason in the record: 127.0.0.1:3000 stopped answering during the run', 'No log: output withheld']]]);
   assert.deepEqual(rows(blocks[3]!), [['needs you', 'iteration 2', 'duration unknown', 'the sandbox could not be built: no registry', ['No log: redaction unavailable']]]);
   const link = blocks[1]!.querySelector('a')!;
   assert.deepEqual([link.href, link.target, link.rel, link.textContent], [

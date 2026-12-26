@@ -329,7 +329,7 @@ function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
     node.append(el('div', 'problem', result.reason));
   }
   if (result.classic_reason !== null && result.classic_reason !== result.reason) {
-    node.append(el('div', 'expected', `Classic reason: ${result.classic_reason}`));
+    node.append(el('div', 'expected', `Reason in the record: ${result.classic_reason}`));
   }
   for (const omission of result.omissions) {
     node.append(el('div', 'expected', `No ${omission.kind}: ${omission.reason}`));

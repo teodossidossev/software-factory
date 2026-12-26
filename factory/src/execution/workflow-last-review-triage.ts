@@ -224,7 +224,7 @@ export async function triageStep(ports: WorkflowPorts, job: Job): Promise<{ stat
   if (outcome.kind === 'refused') {
     return { status: 'needs_human', classic: await builtinStop(ports, job, outcome) };
   }
-  const read: TriageRead = outcome.kind === 'done' ? (outcome.value as TriageRead) : { missing: outcome.kind === 'classic' ? 'the run is not on the workflow engine' : 'the triage\'s attempt is no longer current' };
+  const read: TriageRead = outcome.kind === 'done' ? (outcome.value as TriageRead) : { missing: outcome.kind === 'classic' ? 'the workflow has no last-review triage step' : 'the triage\'s attempt is no longer current' };
   if ('missing' in read) {
     const message = `The last review of iteration ${job.iteration} cannot be verified (${read.missing}), so nothing is committed. Retry runs the last review again with the MR preparation.`;
     return { status: 'needs_human', classic: { code: 'last_review_failed', message } };

@@ -79,8 +79,8 @@ export function formatEvent(raw: string): string[] {
 // (src/execution/mr-limit.ts); the other two lines are for the saved records of a run on the classic engine.
 const MR_LIMIT_CUTS: Readonly<Record<string, string>> = {
   mr_text: 'The usage limit cut the MR text turn; it runs again on Resume.',
-  mr_rebase: 'The usage limit cut the conflict turn of MR preparation; the rebase was undone and runs again on Resume.',
-  move_rebase: 'The usage limit cut the conflict turn of the move onto the base; the rebase was undone and runs again on Resume.',
+  mr_rebase: 'The usage limit cut the conflict turn of MR preparation; the rebase was undone.',
+  move_rebase: 'The usage limit cut the conflict turn of the move onto the base; the rebase was undone.',
 };
 
 // The line of a state change into or out of waiting_limit: parked on a usage limit, or

@@ -845,7 +845,7 @@ test('dashboard retry (SF-087): POST only, the action checks, Execution.retryMr 
     assert.equal(reply.status, 200);
     assert.deepEqual(result(reply), { state: 'preparing_mr', iteration: 1, branch: 'T-1-demo' });
     assert.deepEqual(fake.calls, [['retryMr', 'app', 'T-1']]);
-    fake.answer = new FactoryError('invalid_state', 'The MR preparation ran a conflict turn whose changes no reviewer saw; tell the Implementer to go on (the iteration is reviewed again).');
+    fake.answer = new FactoryError('invalid_state', 'The MR preparation published a change that no reviewer saw; tell the Implementer to go on (the iteration is reviewed again).');
     assert.deepEqual(error(await act(base, path, {})), { status: 409, code: 'invalid_state' });
     assert.equal(fake.calls.length, 2);
   });

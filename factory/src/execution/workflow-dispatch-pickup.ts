@@ -247,12 +247,13 @@ export function atPreparationStop(job: Job): boolean {
 // The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
 // is unavailable, never met). Its message tells it from a run that could not happen, whatever a Retry
 // cut before its state change has written since: the job keeps the stop until then.
-const NO_TEST_COMMAND_FIRST_SENTENCE = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine.';
-export const NO_TEST_COMMAND = `${NO_TEST_COMMAND_FIRST_SENTENCE} Add a test_command to the workspace and run sf retry.`;
+const NO_TEST_COMMAND_BEGINNING = 'The workspace has no test command, so the required tests check cannot be met';
+export const NO_TEST_COMMAND = `${NO_TEST_COMMAND_BEGINNING}. Add a test_command to the workspace and run sf retry.`;
 
-// Whether a stop's message is that one, by its first sentence: a job record may hold other advice after it.
+// Whether a stop's message is that one, by its beginning: a job record may hold a longer first sentence
+// ("… cannot be met on the workflow engine.") and other advice after it.
 export function isNoTestCommand(message: string): boolean {
-  return message.startsWith(NO_TEST_COMMAND_FIRST_SENTENCE);
+  return message.startsWith(NO_TEST_COMMAND_BEGINNING);
 }
 
 // That stop as a recovery publishes it, whose runner ended between the gate's settlement of the tests and the stop's

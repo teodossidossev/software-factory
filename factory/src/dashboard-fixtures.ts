@@ -4,7 +4,7 @@
 // workspace, "fixture", with a ready job (one iteration, a Stream message, one modified text file,
 // an MR draft, its last review's two comments), a working one, a pushed and merged one, one stopped
 // at the Codex check's round limit (its stop card's three findings of both reviewers), three in MR
-// preparation (one running the end-to-end tests with Cypress progress, one resolving conflicts, one
+// preparation (one running the end-to-end tests with Cypress progress, one running the tests, one
 // writing the MR text), four handed over with their managed preview ready (seen here and from
 // another device), starting and unavailable, and a planned ticket; the factory's own workspace
 // (auto_land on) with a ready job the factory lands (its rail at the rebase) and an archived, landed
@@ -193,7 +193,7 @@ const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'ne
   availability: { accept: '', goon: '', say: '', settle: '', abort: '' },
 });
 // Jobs in MR preparation: one runs the end-to-end tests (the Factory, with Cypress progress), one
-// resolves conflicts (the Implementer), one writes the MR text (the MR writer).
+// runs the tests (the Factory), one writes the MR text (the MR writer).
 const preparing = (ticket: string, title: string, now: { who: string; what: string }, extra: Partial<JobRow> = {}): JobRow => jobRow(ticket, title, 'preparing_mr', {
   review: 'clean', now: { ...now, ts: at('10:37') }, preparation_label: `${now.what.charAt(0).toUpperCase()}${now.what.slice(1)}`, ...extra,
 });
@@ -253,7 +253,7 @@ const PREVIEW_JOBS = PREVIEW_CASES.map(({ ticket, title }) => jobRow(ticket, tit
 }));
 const JOBS: JobRow[] = [
   READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
-  preparing('SF-7', 'Rebase the greeting on main', { who: 'Implementer', what: 'resolving conflicts with main' }),
+  preparing('SF-7', 'Rebase the greeting on main', { who: 'Factory', what: 'running the tests' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
   LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, LANDING, ...PREVIEW_JOBS,
 ];

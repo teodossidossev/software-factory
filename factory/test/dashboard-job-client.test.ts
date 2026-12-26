@@ -1235,7 +1235,7 @@ test('job client: a paused job whose Task file changed says what Resume does wit
   assert.deepEqual(notices(), []);
 });
 
-test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr_failed offers Retry before Tell it to go on, not after a conflict turn; mr_push_failed leads to the Merge request screen', async () => {
+test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr_failed offers Retry before Tell it to go on, not after a change that no reviewer saw; mr_push_failed leads to the Merge request screen', async () => {
   const fetchFailed = job('needs_human', { error: { code: 'fetch_failed', message: 'git fetch origin main failed.' } });
   const page = await openJob(detail(fetchFailed));
   const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];

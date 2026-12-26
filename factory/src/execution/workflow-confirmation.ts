@@ -537,6 +537,8 @@ export function checkDecisionRequest(job: Job, request: Extract<RunnerRequest, {
   }
 }
 
-// A decision answer on the classic engine: no workflow request (a batch's selector retired).
+// The refusal of a decision answer that nothing takes: its job is gone (workflow-dispatch.ts's #gone), or it
+// reached the runner's native handler (ControlPart.apply), which takes none. A batch's selector is stale
+// there, and also where the dispatch has no confirmDecisionBatch.
 export const classicDecision = (request: Extract<RunnerRequest, { kind: 'resolve_decision' | 'confirm_decision_batch' }>): FactoryError =>
-  (request.kind === 'confirm_decision_batch' ? batchStale() : refused('Decision requests are a workflow job\'s; this job runs on the classic engine.'));
+  (request.kind === 'confirm_decision_batch' ? batchStale() : refused('There is no job to take this answer. Nothing was changed.'));

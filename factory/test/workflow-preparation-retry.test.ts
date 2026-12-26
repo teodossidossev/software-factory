@@ -835,7 +835,7 @@ const REFUSALS: Record<string, { because: RegExp; changeFiles(w: World, stopped:
     },
   },
   'without the worktree': { because: /worktree .* is missing/, changeFiles: (_w, stopped) => rename(stopped.worktree!, `${stopped.worktree!}.away`) },
-  'after a conflict turn': { because: /conflict turn/, changeFiles: (w, stopped) => w.jobs.write({ ...stopped, mr_conflict_turn: true }) },
+  'after a change that no reviewer saw': { because: /published a change that no reviewer saw/, changeFiles: (w, stopped) => w.jobs.write({ ...stopped, mr_conflict_turn: true }) },
   'when the log names no phase': {
     because: new RegExp(HELD_PHASE_UNKNOWN.replaceAll('.', '\\.')),
     changeFiles: async (w) => {

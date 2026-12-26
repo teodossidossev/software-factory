@@ -339,7 +339,7 @@ test('board client: a preparing card keeps "Preparing merge request", names who 
   const e2eNow = { who: 'Factory', what: 'running the end-to-end tests', ts: minutesAgo(23) };
   const jobs = [
     job('E', 'preparing_mr', { now: e2eNow, preparation_label: 'Running the end-to-end tests', cypress_progress: 'Cypress: 3 of 81 specs' }),
-    job('C', 'preparing_mr', { now: { who: 'Implementer', what: 'resolving conflicts with main', ts: minutesAgo(1) }, preparation_label: 'Resolving conflicts with main' }),
+    job('C', 'preparing_mr', { now: { who: 'Factory', what: 'running the tests', ts: minutesAgo(1) }, preparation_label: 'Running the tests' }),
     job('M', 'preparing_mr', { now: { who: 'MR writer', what: 'writing the MR text', ts: minutesAgo(1) }, preparation_label: 'Writing the MR text' }),
     // A progress on another state is not shown.
     job('R', 'awaiting_review', { now: { who: 'Claude review', what: 'reviewing iteration 1', ts: minutesAgo(1) }, cypress_progress: 'Cypress: 1 of 2 specs' }),
@@ -353,7 +353,7 @@ test('board client: a preparing card keeps "Preparing merge request", names who 
   // The progress line comes right below the Now line.
   const metas = e.all().filter((element) => element.classList.contains('meta'));
   assert.deepEqual(metas.map((element) => element.className), ['meta now', 'meta progress']);
-  assert.deepEqual(['app/E', 'app/C', 'app/M', 'app/R'].map((key) => whoOf(key).className), ['factory', '', 'factory', '']);
+  assert.deepEqual(['app/E', 'app/C', 'app/M', 'app/R'].map((key) => whoOf(key).className), ['factory', 'factory', 'factory', '']);
   assert.deepEqual(['app/C', 'app/M', 'app/R'].map((key) => part(card(page, key), 'progress')), [undefined, undefined, undefined]);
   // A jobs event redraws it: the estimate from spec 4 on, then none once the run ended.
   page.streams.at(-1)!.emit('jobs', { jobs: [{ ...jobs[0], cypress_progress: 'Cypress: 34 of 81 specs, about 34 min left' }, ...jobs.slice(1)], landings: [] });

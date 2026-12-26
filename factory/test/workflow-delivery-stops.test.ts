@@ -411,7 +411,7 @@ describe('a rebase conflict at the commit', PARALLEL, () => {
     });
   });
 
-  test('the two stops of a cut-off MR preparation say what takes the job on, without a Retry after a conflict turn, which refuses it', () => {
+  test('the two stops of a cut-off MR preparation say what takes the job on, without a Retry after a change that no reviewer saw', () => {
     for (const code of ['mr_interrupted', 'mr_serve_restarted'] as const) {
       assert.deepEqual([false, true].map((mr_conflict_turn) => cutPreparation({ workspace: 'app', ticket: T, mr_conflict_turn }, code)), CUT[code].map((message) => ({ code, message })));
     }

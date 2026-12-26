@@ -240,7 +240,7 @@ export const COMMANDS = {
   // sf pause, resume and restart.
   pause: {
     name: 'pause', args: ['<workspace>', '<ticket>'], openWhileUpdating: true,
-    description: 'Pause a working job, one awaiting review or, on the workflow engine, one preparing its MR: the turn, review, gate or check stops at once; worktree, branch, session and history stay',
+    description: 'Pause a working job, one awaiting review or one preparing its MR: the turn, review, gate or check stops at once; worktree, branch, session and history stay',
     run: (s, [w = '', t = '']) => s.execution.pause(w, t),
   },
   resume: {

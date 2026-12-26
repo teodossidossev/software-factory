@@ -31,7 +31,7 @@
 // the attempt and walks on through the evidence check to the commit, whose attempt MrPart delivers.
 // A cancelled or superseded capture publishes nothing.
 //
-// The advisory verdicts: a capture of a workflow run whose own result was published with differences
+// The advisory verdicts: a capture whose own result was published with differences
 // (an incomplete one's usable pairs too) starts its screenshot judgement (src/execution/screenshot-
 // judgement.ts) in the background, under a handle of its own (never a running review), while the gate
 // goes on at once. Abort, Restart, the runner's stop() and a newer capture cancel it (MrPart exposes
@@ -64,7 +64,6 @@ import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPo
 import { codexJudgement, judgeScreenshots, type JudgementSession, recordJudgement } from './screenshot-judgement.js';
 import { type RunningReview, VISUAL_RUNNER } from './shared.js';
 import { type CommandRefusal, type CommandRefusalReason, commandLaunchFor, commandRefusal, launchRefusal, runGuardedCommand, type WorkflowCommandLaunch } from './workflow-command-launch.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { GateAnswer, StepOutcome } from './workflow-dispatch-steps.js';
@@ -539,20 +538,12 @@ export class VisualStep {
     }
   }
 
-  // The advisory verdicts of a just-published capture with differences (src/execution/screenshot-judgement.ts), only
-  // for a run on the workflow engine (runEngine): started outside the operation and Git
-  // locks under the job's own handle, recorded under the operation lock while that handle is still this one's. Its
+  // The advisory verdicts of a just-published capture with differences (src/execution/screenshot-judgement.ts):
+  // started outside the operation and Git locks under the job's own handle, recorded under the operation lock while that handle is still this one's. Its
   // failures stay its own: the capture's settlement never sees them. Only under the lock (the handle is set at once).
   #judge(job: Job, attempt: string, judged: NonNullable<Published['judged']>): void {
-    let engine: string;
-    try {
-      engine = runEngine(this.#ports.settings.engine ?? jobEngine, job);
-    } catch (error) { // a selector that fails judges nothing; the capture's settlement never sees it
-      console.error(`${job.workspace}/${job.ticket}: no screenshot judgement (${(error as Error).name}).`);
-      return;
-    }
     // A runner that is stopping (its stop() may have cancelled every judgement already) starts none.
-    if (engine !== 'workflow' || this.#ports.stop.isStopping()) {
+    if (this.#ports.stop.isStopping()) {
       return;
     }
     const key = `${job.workspace}/${job.ticket}`;

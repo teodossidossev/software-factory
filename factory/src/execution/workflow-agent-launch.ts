@@ -466,10 +466,9 @@ export function codexHasFlags(codexPath: string, env: NodeJS.ProcessEnv): Promis
 
 // ---------- Workflow agent steps: the guarded launch ----------
 //
-// A workflow claim's agent steps (the Implementer's turns, the Claude review, the Codex gate,
+// A run's agent steps (the Implementer's turns, the Claude review, the Codex gate,
 // Simplify, the last review, the MR text, the rebase's conflict turn) run in the same kind of
-// wrapper, selected by the job's frozen claim (job.engine workflow, a rollback's pinned run
-// included; a classic claim keeps the classic sandbox): the whole system read-only, a private /tmp,
+// wrapper: the whole system read-only, a private /tmp,
 // the protected path policy of src/protected-paths.ts (the settings, the state and the provider homes
 // hidden, the worktree read-write or read-only by role, protected files read-only, the write grant),
 // the attempt's scratch (src/agent-scratch.ts) with the provider's configuration folder, and the
@@ -590,12 +589,11 @@ async function runCheckpoint(jobDir: string, job: Job): Promise<WorkflowCheckpoi
   }
 }
 
-// The guarded launch of a job's agent step in a role: none for a classic claim; for a workflow
-// claim, the step the checkpoint's cursor is at (its attempt, or the prelaunch position) with its
-// frozen handler. Recovery data that does not verify still launches guarded: the policy refuses
+// The guarded launch of a job's agent step in a role: none for a job without a worktree; else that of
+// the step the checkpoint's cursor is at (its attempt, or the prelaunch position) with its frozen handler. Recovery data that does not verify still launches guarded: the policy refuses
 // without a verified snapshot (fail closed).
 export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: AgentRole): Promise<AgentLauncherOption> {
-  if (job.engine !== 'workflow' || job.worktree === null) {
+  if (job.worktree === null) {
     return {};
   }
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => {

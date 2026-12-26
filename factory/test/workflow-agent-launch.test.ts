@@ -25,7 +25,7 @@ import {
 } from '../src/execution/workflow-agent-launch.js';
 import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { type Job, JobStore } from '../src/jobs.js';
-import { LastReviewStep, lastReviewStop } from '../src/execution/last-review-step.js';
+import { LastReviewStep } from '../src/execution/last-review-step.js';
 import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
 import { recordLastReview } from '../src/execution/review-result-hooks.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
@@ -903,13 +903,6 @@ test('a writable worktree\'s missing discovery folders are made and masked, thei
   for (const launch of [writing, reading, linked, linkedReading]) {
     unseal(launch.root);
   }
-});
-
-test('lastReviewStop: a workflow run is never stopped there (dispatch\'s last_review step decides)', async () => {
-  const jobs = new JobStore(await tempDir());
-  const job = { workspace: 'app', ticket: 'T-1', iteration: 2, created_at: '2026-12-14T10:00:00.000Z', mr_conflict_turn: false, engine: 'workflow' } as Job;
-  await mkdir(jobs.iterationDir('app', 'T-1', 2), { recursive: true });
-  assert.equal(await lastReviewStop(jobs, job, { key: '/skills/last' }), undefined);
 });
 
 // A workflow job in MR preparation, its flow text (MR text), last (last review, its when given), commit;

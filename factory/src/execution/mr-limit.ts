@@ -1,8 +1,8 @@
-// The usage limit in MR preparation: a Claude subscription limit that cuts the MR text turn of a run on
-// the workflow engine parks the job in waiting_limit instead of stopping it (mrTurnParks). The park keeps
+// The usage limit in MR preparation: a Claude subscription limit that cuts the MR text turn
+// parks the job in waiting_limit instead of stopping it. The park keeps
 // no input of the cut turn: its Resume (the user's, or the run queue's at the reset) leaves the job to the
 // workflow's recovery, which runs the step at the cursor again (docs/adr/0006-workflow-engine.md). Any
-// other turn of MR preparation, and a run on the classic engine or pinned to it, takes its ordinary stop,
+// other turn of MR preparation takes its ordinary stop,
 // and a guarded launch's hold goes its own way. A Resume first checks the worktree (checkMrWorktree). Only
 // under the operation lock, in the runner.
 import { FactoryError } from '../errors.js';
@@ -11,7 +11,6 @@ import type { Job } from '../jobs.js';
 import { rebaseInProgress, unmergedPaths } from '../mr.js';
 import type { IdleOutcome } from '../session.js';
 import { usageLimit, type UsageLimit } from '../usage-limit.js';
-import { mrTurnParks } from './implementer-adapter.js';
 import type { MrControl } from './mr-peers.js';
 import { HUMAN_STOP, type MrTextStep } from './mr-text-step.js';
 import type { JobStorePort, LivePort, LockPort, StopPort } from './ports.js';
@@ -27,12 +26,11 @@ export interface MrLimitPorts {
   control(): MrControl;
 }
 
-// The usage limit a failed MR text turn of the job reports, as the park takes it: the turn's
+// The usage limit a failed MR text turn reports, as the park takes it: the turn's
 // settlement's (its time and resolved reset, and its record), else the failure message's first-line
-// Claude match, resolved by the park now. Undefined for any other end, and for a run whose MR text turn
-// does not park (mrTurnParks).
-function cutLimit(job: Job, outcome: IdleOutcome): { limit: UsageLimit; at?: string; result?: string } | undefined {
-  if (outcome.ok || outcome.hold !== undefined || !mrTurnParks(job, 'mr_text') || (outcome.code !== 'session_failed' && outcome.code !== 'turn_failed')) {
+// Claude match, resolved by the park now. Undefined for any other end.
+function cutLimit(outcome: IdleOutcome): { limit: UsageLimit; at?: string; result?: string } | undefined {
+  if (outcome.ok || outcome.hold !== undefined || (outcome.code !== 'session_failed' && outcome.code !== 'turn_failed')) {
     return undefined;
   }
   const settled = outcome.settled?.limit;
@@ -99,7 +97,7 @@ export class MrLimit {
   // the limit handled the end (a stop that won included); false: the ordinary way, a conflict turn among
   // them (mr_conflict_turn) whose rebase is no longer in progress: it takes its ordinary stop.
   async writerIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<boolean> {
-    const cut = cutLimit(job, outcome);
+    const cut = cutLimit(outcome);
     if (cut === undefined || job.mr_conflict_turn) {
       return false;
     }

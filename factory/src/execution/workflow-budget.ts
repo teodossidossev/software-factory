@@ -262,12 +262,9 @@ export async function refuseOverBudget(jobs: Pick<JobStore, 'dir' | 'iterationDi
 // finished sessions settled first (settleActive), so an Abort after it cannot drop a
 // measured session. A first warning their charge crosses is committed and published by the store
 // (its receipt, Stream event and notification); past the cap the budget stop is published instead
-// (publishBudgetStop) and true returned: the caller writes no stop of its own. An old run
-// (oldRun), and one without a checkpoint, settle nothing here. Only under the operation lock, in the runner.
+// (publishBudgetStop) and true returned: the caller writes no stop of its own. A run
+// without a checkpoint settles nothing here. Only under the operation lock, in the runner.
 export async function settledBeforeStop(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  if (oldRun(job)) {
-    return false;
-  }
   const store = await checkpointStore(ports, job);
   const snapshot = await store.snapshot().catch(() => undefined); // data the recovery has to judge: its validation stops the job
   const checkpoint = snapshot === undefined ? undefined : await store.load().catch(() => undefined);

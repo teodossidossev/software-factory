@@ -19,7 +19,6 @@ import { LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE } from './implementer-ada
 import { pendingFixBlock } from './prompts.js';
 import { exists } from './shared.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { onWorkflow } from './workflow-landing-recovery.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { quickFixLimits } from './workflow-step-model.js';
 import { sayEvidence } from './continuation-effects.js';
@@ -226,9 +225,8 @@ export class UserTurns {
       const free = job;
       const { worktree } = free;
       const checkFree = (): Promise<void> => checkBranchFree(workspace.workCheckout, worktree, free.branch, ticket);
-      // A rebase of the factory's own that a cut of MR preparation left goes first on a run of the workflow engine: the turn
-      // starts on the branch. The classic engine's is continued at the turn's end.
-      const abortsLeft = job.state === 'needs_human' && onWorkflow(this.#holdPorts(), job);
+      // A rebase of the factory's own that a cut of MR preparation left goes first: the turn starts on the branch.
+      const abortsLeft = job.state === 'needs_human';
       await this.#locks.gitLocked(workspaceName, async () => {
         await checkFree();
         if (abortsLeft && worktree !== null && (await exists(worktree)) && (await abortLeftRebase(worktree))) await checkFree(); // the first check says nothing of a worktree in a rebase

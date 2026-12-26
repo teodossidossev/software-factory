@@ -406,7 +406,7 @@ test('session: a stall resent and a second stall stopped are two attempts; a fai
 
 test('settledLimit and turnKind: a working job\'s failure with a usage limit, parsed or by the fallback, at one time; the kinds of a turn', () => {
   const at = '2026-12-12T10:00:00.000Z';
-  const job = { state: 'working', target_commit: null, mr_conflict_turn: false } as unknown as Job;
+  const job = { state: 'working', engine: 'workflow', target_commit: null, mr_conflict_turn: false } as unknown as Job;
   const failed = (message: string, code = 'turn_failed'): FinishedTurn => finished({ kind: 'failed', code, message });
   assert.deepEqual(settledLimit(failed("You've hit your limit · try again in 2 hours"), job, at), { at, provider: 'claude', resets_at: '2026-12-12T12:00:00.000Z' });
   assert.deepEqual(settledLimit(failed("You've hit your limit", 'session_failed'), job, at), { at, provider: 'claude', resets_at: new Date(Date.parse(at) + LIMIT_RETRY_MS).toISOString() });
@@ -425,36 +425,27 @@ test('settledLimit and turnKind: a working job\'s failure with a usage limit, pa
 
 test('settledLimit in MR preparation honors usage limits for MR text turns', () => {
   const at = '2026-12-12T10:00:00.000Z';
-  const classic = { workspace: 'software-factory', state: 'preparing_mr', target_commit: 'a'.repeat(40), mr_conflict_turn: false } as unknown as Job;
+  const preparing = { workspace: 'software-factory', engine: 'workflow', state: 'preparing_mr', target_commit: 'a'.repeat(40), mr_conflict_turn: false } as unknown as Job;
   const failed = (message: string, code = 'turn_failed', extra: { diagnostics?: string[]; status?: number } = {}): FinishedTurn => finished({ kind: 'failed', code, message, ...extra });
   const parsed = { at, provider: 'claude', resets_at: '2026-12-12T12:00:00.000Z' };
   const fallback = { at, provider: 'claude', resets_at: new Date(Date.parse(at) + LIMIT_RETRY_MS).toISOString() };
-  // A workflow claim takes the limit for its MR text turn, with session_failed or turn_failed, including a record with canary_revision.
+  // The limit is taken for the MR text turn, with session_failed or turn_failed, including a record with canary_revision.
   // Not for a conflict turn, not without the recorded kind or for an implementation turn, not for another code or a failure without the limit.
-  for (const workflow of [{ engine: 'workflow' }, { engine: 'workflow', canary_revision: 0 }]) {
-    const job = { ...classic, ...workflow } as Job;
-    assert.deepEqual(settledLimit(failed("You've hit your limit · try again in 2 hours"), job, at, 'mr_text'), parsed, JSON.stringify(workflow));
-    assert.deepEqual(settledLimit(failed("You've hit your limit", 'session_failed'), job, at, 'mr_text'), fallback, JSON.stringify(workflow));
-    assert.equal(settledLimit(failed("You've hit your limit"), job, at, 'rebase'), undefined, JSON.stringify(workflow));
-    assert.equal(settledLimit(failed("You've hit your limit"), job, at), undefined, JSON.stringify(workflow));
-    assert.equal(settledLimit(failed("You've hit your limit"), job, at, 'implementation'), undefined, JSON.stringify(workflow));
-    assert.equal(settledLimit(failed("You've hit your limit", 'mr_failed'), job, at, 'mr_text'), undefined, JSON.stringify(workflow));
-    assert.equal(settledLimit(failed('plain failure'), job, at, 'mr_text'), undefined, JSON.stringify(workflow));
-  }
-  // A run of the classic engine (an absent engine is classic) and a superseded one (pinned to classic) keep their stop at either turn.
-  for (const run of [{}, { engine: 'classic' }, { engine: 'workflow', workflow_superseded: 'move' }]) {
-    const job = { ...classic, ...run } as Job;
-    for (const kind of ['mr_text', 'rebase'] as const) {
-      assert.equal(settledLimit(failed("You've hit your limit · try again in 2 hours"), job, at, kind), undefined, `${JSON.stringify(run)} ${kind}`);
-      assert.equal(settledLimit(failed("You've hit your limit", 'session_failed'), job, at, kind), undefined, `${JSON.stringify(run)} ${kind}`);
-    }
+  for (const extra of [{}, { canary_revision: 0 }]) {
+    const job = { ...preparing, ...extra } as Job;
+    assert.deepEqual(settledLimit(failed("You've hit your limit · try again in 2 hours"), job, at, 'mr_text'), parsed, JSON.stringify(extra));
+    assert.deepEqual(settledLimit(failed("You've hit your limit", 'session_failed'), job, at, 'mr_text'), fallback, JSON.stringify(extra));
+    assert.equal(settledLimit(failed("You've hit your limit"), job, at, 'rebase'), undefined, JSON.stringify(extra));
+    assert.equal(settledLimit(failed("You've hit your limit"), job, at), undefined, JSON.stringify(extra));
+    assert.equal(settledLimit(failed("You've hit your limit"), job, at, 'implementation'), undefined, JSON.stringify(extra));
+    assert.equal(settledLimit(failed("You've hit your limit", 'mr_failed'), job, at, 'mr_text'), undefined, JSON.stringify(extra));
+    assert.equal(settledLimit(failed('plain failure'), job, at, 'mr_text'), undefined, JSON.stringify(extra));
   }
   // An expired OAuth login of the factory's own workspace parks a working turn, never an MR turn.
   const expired = failed('Failed to authenticate. API Error: 401 OAuth token has expired.', 'session_failed', { diagnostics: ['Failed to authenticate. API Error: 401 OAuth token has expired.'], status: 401 });
-  assert.equal(settledLimit(expired, { ...classic, engine: 'workflow' }, at, 'mr_text'), undefined);
-  assert.equal(settledLimit(expired, { ...classic, state: 'working' }, at, 'implementation')?.kind, 'login');
-  assert.equal(settledLimit(expired, classic, at, 'mr_text'), undefined);
-  assert.equal(settledLimit(expired, classic, at, 'rebase'), undefined);
+  assert.equal(settledLimit(expired, { ...preparing, state: 'working' }, at, 'implementation')?.kind, 'login');
+  assert.equal(settledLimit(expired, preparing, at, 'mr_text'), undefined);
+  assert.equal(settledLimit(expired, preparing, at, 'rebase'), undefined);
 });
 
 test('receipts: written at 0600, cleared only for its own job and attempt; recovery records interrupted once, a valid record wins, another job\'s receipt stays, an unreadable one is a gap', async () => {
@@ -537,8 +528,8 @@ test('implementerWorkflowInput with the evaluator: advance, human stops, waits o
   assert.deepEqual([error.kind, error.kind === 'needs_human' && error.reason], ['needs_human', { code: 'unhandled_result' }]);
   // A parked turn: waits before its reset (parsed or fallback), then auto retries at the exact reset, manual stops.
   const at = '2026-12-12T10:00:00.000Z';
-  const parsed = settledLimit(finished({ kind: 'failed', code: 'turn_failed', message: "You've hit your limit · try again in 1 hour" }), { state: 'working', target_commit: null } as Job, at)!;
-  const fallback = settledLimit(finished({ kind: 'failed', code: 'turn_failed', message: "You've hit your limit" }), { state: 'working', target_commit: null } as Job, at)!;
+  const parsed = settledLimit(finished({ kind: 'failed', code: 'turn_failed', message: "You've hit your limit · try again in 1 hour" }), { state: 'working', engine: 'workflow', target_commit: null } as Job, at)!;
+  const fallback = settledLimit(finished({ kind: 'failed', code: 'turn_failed', message: "You've hit your limit" }), { state: 'working', engine: 'workflow', target_commit: null } as Job, at)!;
   for (const limit of [parsed, fallback]) {
     const parked = turn({ kind: 'failed', code: 'turn_failed', message: 'x' }, 'implementation', limit);
     assert.deepEqual(implementerWorkflowInput(parked, 'implement', 'manual').providerLimit, { provider: 'claude', resets_at: limit.resets_at, policy: 'manual' });

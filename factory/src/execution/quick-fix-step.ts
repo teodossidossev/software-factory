@@ -5,8 +5,8 @@
 // text turn and the commit-tree check still run. Full: the event with its reasons, quick_fix removed,
 // and the round runs as for any iteration.
 //
-// On a classic run it is judged first in startReview (decide). A workflow run plans its round at the
-// gate before that, so there it is judged once, as its iteration is published (published): the job
+// The run plans its round at the gate before startReview,
+// so it is judged once, as its iteration is published (published): the job
 // keeps quick_fix only when the change is small, and that is what the gates' facts
 // (workflow-gate-reads.ts), decide and every replay go by, whatever the settings say since. The
 // iteration goes into job.json with it, before anything else can stop the job: that stop, or the
@@ -15,7 +15,6 @@ import { type FileChange, type Job, now } from '../jobs.js';
 import { type DeltaEntry, quickFixDecision, readDelta, withoutQuickFix } from '../quick-fix.js';
 import { readVerifiedSnapshot } from '../workflow-snapshot.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { disputeRoutes } from './workflow-dispute-settlement.js';
 import { quickFixLimits, reviewRules } from './workflow-step-model.js';
 
@@ -37,11 +36,7 @@ export class QuickFixStep {
     this.#ports = ports;
   }
 
-  #onWorkflow(job: Job): boolean {
-    return runEngine(this.#ports.settings.engine ?? jobEngine, job) === 'workflow';
-  }
-
-  // The job of an iteration just published, before anything is planned for it: a workflow run's quick
+  // The job of an iteration just published, before anything is planned for it: a quick
   // fix judged (the file's header), any other job as it is. The judged job is in job.json before its event,
   // so a cut or a failure right after leaves it. In MR preparation (a conflict turn's end, an unreviewed
   // change) no gate comes before the state change that follows, so until then job.json marks the iteration as
@@ -49,7 +44,7 @@ export class QuickFixStep {
   // it was, and that state change writes it: there neither the write nor the event throws, a failure of either
   // is reported only, since a throw could bring back the job from before the judgement. Only under the lock.
   async published(job: Job): Promise<Job> {
-    if (job.quick_fix === undefined || !this.#onWorkflow(job)) {
+    if (job.quick_fix === undefined) {
       return job;
     }
     const { small, event } = await this.#judge(job, await this.#ownReview(job));
@@ -66,28 +61,13 @@ export class QuickFixStep {
     return judged;
   }
 
-  // The decision on the job's last iteration (a job awaiting review with quick_fix): undefined when
-  // it was small and no round is to run: MR preparation took the job on, or a workflow run's gate
-  // stopped it; else the job without quick_fix, as written, for the review round. On a workflow run it
-  // was judged small already (published): its round, planned without a reviewer, passes at that gate.
-  // Only under the lock.
-  async decide(job: Job): Promise<Job | undefined> {
+  // The end of the round of a job awaiting review with quick_fix, whose change was judged small
+  // already (published): the round, planned without a reviewer, passes at the review gate, and MR
+  // preparation takes the job on unless that gate stopped it. Only under the lock.
+  async decide(job: Job): Promise<void> {
     const { accepted } = job.quick_fix!;
-    if (this.#onWorkflow(job)) {
-      const gated = await this.#ports.settings.steps?.gate(job, 'review', { status: 'pass' }, { expect: ['clean'] });
-      await (gated?.go === false ? undefined : this.#ports.prepare(job, accepted));
-      return undefined;
-    }
-    const { small, event } = await this.#judge(job);
-    if (small) {
-      await event();
-      await this.#ports.prepare(job, accepted);
-      return undefined;
-    }
-    const full = withoutQuickFix(job);
-    await this.#ports.store.jobs.write(full);
-    await event();
-    return full;
+    const gated = await this.#ports.settings.steps?.gate(job, 'review', { status: 'pass' }, { expect: ['clean'] });
+    await (gated?.go === false ? undefined : this.#ports.prepare(job, accepted));
   }
 
   // Why no change is small on the job's frozen workflow: one without the stock review routes may plan its
@@ -104,7 +84,7 @@ export class QuickFixStep {
   }
 
   // Whether the change of the job's last iteration is small, and the writer of its event. others: the caller's own reasons why it is not.
-  async #judge(job: Job, others: string[] = []): Promise<{ small: boolean; event: () => Promise<void> }> {
+  async #judge(job: Job, others: string[]): Promise<{ small: boolean; event: () => Promise<void> }> {
     const { workspace, ticket, iteration } = job;
     let files: FileChange[] | undefined;
     let delta: DeltaEntry[] | { error: string };

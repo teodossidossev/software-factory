@@ -47,7 +47,7 @@ import { acceptNote } from '../accepted-findings.js';
 import { FactoryError } from '../errors.js';
 import { findBwrap } from '../gate.js';
 import { readImplementerResult } from '../implementer-results.js';
-import { type Job, now } from '../jobs.js';
+import { type Job, now, oldRun } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { notifyConfig, sendArbitrationNotice, type NotifyModeOf } from '../notify.js';
 import { tryLock } from '../pid-lock.js';
@@ -361,7 +361,7 @@ export class WorkflowArbiter {
   async #admit(given: Job): Promise<Admitted> {
     const ports = this.#ports;
     const job = await ports.store.jobs.read(given.workspace, given.ticket);
-    if (job === undefined || job.created_at !== given.created_at || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' || job.state !== 'needs_human' || job.error?.code !== DECISION_REQUESTED) {
+    if (job === undefined || job.created_at !== given.created_at || oldRun(job) || job.state !== 'needs_human' || job.error?.code !== DECISION_REQUESTED) {
       return 'none';
     }
     const { snapshot, store, checkpoint: found } = await validateRecovery(ports, job);

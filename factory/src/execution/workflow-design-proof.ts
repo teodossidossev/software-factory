@@ -326,7 +326,7 @@ async function renewReview(job: Job, store: WorkflowCheckpointStore, workflow: E
 // The recovery data of a job held before its Design review started (a sandbox refusal, a login): its
 // review the cursor's attempt, active or left interrupted by a cut-off Retry. Undefined for another stop.
 async function heldReview(ports: WorkflowPorts, job: Job): Promise<(Recovery & { checkpoint: WorkflowCheckpointV1 }) | undefined> {
-  if (!atHeldStep(job) || job.engine !== 'workflow' || job.mr_conflict_turn === true || job.worktree === null || job.prepared_commit !== null) {
+  if (!atHeldStep(job) || job.mr_conflict_turn === true || job.worktree === null || job.prepared_commit !== null) {
     return undefined;
   }
   const recovery = await validateRecovery(ports, job).catch(() => undefined);

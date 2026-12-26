@@ -1,4 +1,4 @@
-// The checks of Clean and of a push that both engines share (MrPart's prepareMr and the workflow's
+// The checks of Clean and of a push (MrPart's prepareMr and the workflow's
 // Clean builtin, src/execution/workflow-builtin-guards.ts): MR preparation's target, the guard's
 // terms, the guard's scan of the change at Clean with its Fix limit (GUARD_MAX_FIXES), and the push
 // guard. prepareWorkflowClean runs Clean's checks and reports the outcome without acting on it: its
@@ -168,17 +168,13 @@ const FULL_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u;
 // The push's explicit approval (MrPart's #prepareApprovedPush, under the lock, just before the send):
 // the run (the job's created_at) and the full commit OID the request carries, as the user saw and chose
 // them (the dashboard's Approve and Create MR, sf approve and sf mr create --commit), or as the automatic
-// landing verified them under the user's standing delegation. On a workflow claim every push needs one,
+// landing verified them under the user's standing delegation. Every push needs one,
 // and both must be the job's run and the exact commit it sends, a tip pushed as it is (asIs) and a
-// handed-over branch's commit included: none, or a stale run or commit, is push_approval_required. A
-// classic claim keeps its behaviour: no approval is checked. An approved commit that is not a full
-// lowercase OID never is the commit sent. commit: the commit the push sends, undefined while it is not
+// handed-over branch's commit included: none, or a stale run or commit, is push_approval_required.
+// An approved commit that is not a full lowercase OID never is the commit sent. commit: the commit the push sends, undefined while it is not
 // known yet (the tip of a push as it is, a handed-over branch's): the refusal names the branch's tip.
 // compare: false before the commit is known for sure (MrPart's #guardedPush): the run and the form only.
-export function checkPushApproval(job: Pick<Job, 'workspace' | 'ticket' | 'created_at' | 'engine' | 'branch'>, commit: string | undefined, approval: { run: string; oid: string } | undefined, compare = true): void {
-  if (job.engine !== 'workflow') {
-    return;
-  }
+export function checkPushApproval(job: Pick<Job, 'workspace' | 'ticket' | 'created_at' | 'branch'>, commit: string | undefined, approval: { run: string; oid: string } | undefined, compare = true): void {
   const sends = commit ?? `the tip of ${job.branch}, its full OID`;
   const again = `sf approve --commit ${commit ?? `<the full OID of the tip of ${job.branch}>`}`;
   if (approval === undefined) {

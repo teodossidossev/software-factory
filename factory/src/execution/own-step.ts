@@ -22,7 +22,7 @@
 import { readFile } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
-import { claudeReviews, type Job, type JobStore, now, oldRun } from '../jobs.js';
+import { claudeReviews, type Job, type JobStore, now } from '../jobs.js';
 import { LAST_REVIEW_TIMEOUT_MS, type LastReviewOutput, lastReviewComments, MAX_COMMENTS, ownStepPrompt, runLastReview, skillsMethod } from '../last-review.js';
 import { ownStepEvent, ownStepFailed, type OwnStepOutcome } from '../own-step-result.js';
 import type { Redactor } from '../redact.js';
@@ -48,7 +48,7 @@ import type { ReviewsControl, ReviewsTurns } from './reviews.js';
 import type { RunningReview } from './shared.js';
 import { agentLaunchFor, WORKFLOW_AUTH_REFRESH_REQUIRED } from './workflow-agent-launch.js';
 import { refuseOverBudget, stepUsage } from './workflow-budget.js';
-import { type ClassicStop, jobEngine, runEngine } from './workflow-dispatch.js';
+import type { ClassicStop } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { StepOutcome } from './workflow-dispatch-steps.js';
@@ -109,12 +109,8 @@ const leftOut = (dropped: number): string => (dropped === 0 ? '' : ` (${dropped}
 
 const minutes = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} minutes` : `${ms / 1000} seconds`);
 
-// The recovery data of a job on the workflow engine; undefined for an old run, and when it proves
-// nothing.
+// The verified recovery data of a job; undefined when it proves nothing.
 async function recoveryOf(ports: WorkflowPorts, job: Job): Promise<Recovery | undefined> {
-  if (oldRun(job) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
-    return undefined;
-  }
   return validateRecovery(ports, job).catch((error: unknown) => {
     if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
       return undefined;

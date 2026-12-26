@@ -4,7 +4,7 @@
 // e2e lock, src/e2e-lock.ts, held around the run only), registered as the job's running review, and
 // its end under the lock: a pass goes on through the caller's passed; a failure is an E2E Fix, past
 // E2E_FIX_ROUNDS a stop (e2e_failed); a run that could not happen stops the job (e2e_unavailable).
-// Its e2e_started event names the run's limit (timeout_ms: on the workflow engine the frozen step's
+// Its e2e_started event names the run's limit (timeout_ms: the frozen step's
 // own before SF_E2E_TIMEOUT_MS, workflow-command-settings.ts), and each first Cypress spec header of
 // its output is an e2e_progress event (src/cypress-progress.ts), written before the run's end.
 // The run's unified result carries its command's proof, its tree captured under the Git lock once
@@ -36,7 +36,7 @@ import { baselineFixContent, baselineOptIn, runE2eBaseline } from './e2e-baselin
 import { commandGuardFor, type GuardedCommand, INTEGRITY_CHANGED_REASON, launchRefusal } from './workflow-command-launch.js';
 import { type E2eLaunchSettings, e2eLaunchSettings } from './workflow-command-settings.js';
 import { stopInvalidRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import { E2E_BASELINE_INCONCLUSIVE, type Engine, jobEngine, runEngine } from './workflow-dispatch.js';
+import { E2E_BASELINE_INCONCLUSIVE } from './workflow-dispatch.js';
 import { guardedHold, guardedStopMessage } from './workflow-guarded-decisions.js';
 
 // What E2eStep uses: the test step's ports.
@@ -61,11 +61,9 @@ function commandInMessage(command: string): string {
 
 // The stop of an e2e run that could not happen (e2e_unavailable, or a guarded run's
 // command_unavailable): its reason first, on a line of its own (the dashboard's sentence quotes the
-// first line). engine: the job's run's; only a classic run offers the Accept, and never at a typed
-// stop (record.stop_code).
-export function unavailableMessage(record: E2eRecord, iteration: number, engine: Engine): string {
-  const accept = engine === 'classic' && record.stop_code === undefined ? ', or accept the iteration without e2e specs (sf accept)' : '';
-  return `${record.reason ?? 'the command could not run'}.\nThe workspace's e2e command ${commandInMessage(record.command)} could not run on iteration ${iteration}. Fix it on this machine (for example start the backend), then run sf retry${accept}.`;
+// first line). It offers the Retry alone: an Accept counts only over a failed run (checkAcceptable).
+export function unavailableMessage(record: E2eRecord, iteration: number): string {
+  return `${record.reason ?? 'the command could not run'}.\nThe workspace's e2e command ${commandInMessage(record.command)} could not run on iteration ${iteration}. Fix it on this machine (for example start the backend), then run sf retry.`;
 }
 
 // The stop at the bound of the E2E Fix rounds (e2e_failed): the command and how it ended.
@@ -399,7 +397,7 @@ export class E2eStep {
         await attachCommandResult(this.#store.jobs, current, 'e2e', shadow, record, published);
       }
       await this.#store.jobs.appendEvent(name, ticket, e2eEvent(iteration, run, record));
-      const unavailable = unavailableMessage(record, iteration, runEngine(settings.engine ?? jobEngine, back));
+      const unavailable = unavailableMessage(record, iteration);
       if (record.stop_code !== undefined) {
         const words = { reason: record.reason, message: unavailable };
         // A refusal that proves no request (stale to the checkpoint) still stops the job, at its native stop: the step never hangs.

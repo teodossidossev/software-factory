@@ -37,7 +37,7 @@ import { settleJournal } from './continuation-effects.js';
 import { comparisonAccept, OPTED_RETRY_REFUSAL, optedRetryAt, STANDALONE_RETRY_REFUSAL } from './e2e-baseline.js';
 import { checkAcceptable } from './test-step.js';
 import { refuseOverBudget } from './workflow-budget.js';
-import { type CommandRoute, type EngineSelector, runEngine } from './workflow-dispatch.js';
+import { type CommandRoute, type EngineSelector } from './workflow-dispatch.js';
 import { authorizedAccept, commandFacts, comparisonRetryFrom, continuationAction, floorRetry, floorRetryAsked, isDeliveryStep, originalStop, stepHandler, stockEdge, verifiedUnavailable } from './workflow-dispatch-adapters.js';
 import { journalPublishes } from './continuation-journal.js';
 import { attemptProved, openContinuation, ownedRequest } from './workflow-continuations.js';
@@ -60,7 +60,7 @@ export interface CommandSite {
 }
 
 // A user's command (src/workflow-evaluator.ts's evaluateCommand) at the checkpoint's position, its
-// classic guards rechecked first. A classic run's command is evaluated with the facts commandFacts
+// classic guards rechecked first. It is evaluated with the facts commandFacts
 // derives from the original stop. A stock edge's dispatching decision (classic.yaml's command edges) is
 // staged with its continuation under command:<kind>:<attempt> in one write, after its proof is
 // verified, and handed back (continue): the dispatch runs the classic handler as its adapter, the
@@ -182,7 +182,7 @@ async function stage(store: WorkflowCheckpointStore, key: string, job: Job, of: 
   await store.stageContinuation(key, { action, original_stop: stop, continued_at: null, route: 'workflow', decision, destination_attempt: null, ...(input !== undefined ? { input } : {}), intent }, accept);
 }
 
-// A workflow job's Accept at a check that could not run is refused (invalid_state, test-step.ts's
+// An Accept at a check that could not run is refused (invalid_state, test-step.ts's
 // checkAcceptable) before anything is written, with what the check needs instead of noRoute's advice.
 async function checkUnavailableAccept(ports: WorkflowPorts, job: Job, kind: CommandKind): Promise<void> {
   const code = canonicalStop(job.error?.code, job.error?.message, new Date());
@@ -191,7 +191,7 @@ async function checkUnavailableAccept(ports: WorkflowPorts, job: Job, kind: Comm
   }
   const check = code === 'e2e_unavailable' ? 'e2e' : 'tests';
   const record = await ports.store.jobs.readTests(job.workspace, job.ticket, job.iteration, check);
-  checkAcceptable(record, check, job.iteration, true);
+  checkAcceptable(record, check, job.iteration);
   comparisonAccept(check, record); // an inconclusive E2E comparison's stop: refused
 }
 
@@ -229,8 +229,7 @@ async function finishedSource(store: WorkflowCheckpointStore, workflow: Effectiv
 }
 
 // The entry of a message at a stop that no Say edge takes, or to a finished job (FINISHED), staged;
-// undefined where the message has no route: in any other state, on a run the selector gives to
-// the classic engine, at a position that names no attempt, at a guarded stop (its own Retry is the
+// undefined where the message has no route: in any other state, at a position that names no attempt, at a guarded stop (its own Retry is the
 // workflow's), on a finished job's run that may not be entered (finishedSource), and with no Implementer
 // step to enter. Go on at an agent's hold never comes here: it runs the held step again
 // (WorkflowSide.heldStep). The stop keeps the job's own error code (a finished job's: its state), which its
@@ -242,7 +241,7 @@ async function enter(site: CommandSite, job: Job, message: string, { snapshot, s
   const { jobs } = ports.store;
   const finished = FINISHED[job.state];
   const stop = finished ?? (job.state === 'needs_human' ? job.error : undefined);
-  if (stop === undefined || runEngine(site.select, job) !== 'workflow') {
+  if (stop === undefined) {
     return undefined;
   }
   const workflow = snapshot.payload.workflow;
@@ -277,14 +276,13 @@ async function enter(site: CommandSite, job: Job, message: string, { snapshot, s
 
 // Retry review that no declared review edge takes (its guard proved the review_failed stop): the
 // iteration's round once more in a new attempt (againDecision), staged; the classic handler is its
-// adapter and removes both stored verdicts. Undefined on a run the selector gives to the classic engine,
-// and where againDecision has none. Refused before anything is
+// adapter and removes both stored verdicts. Undefined where againDecision has none. Refused before anything is
 // staged: past the frozen budget, and with a bound result of the source that does not read back.
 async function again(site: CommandSite, job: Job, { snapshot, store, checkpoint }: Recovery & { checkpoint: WorkflowCheckpointV1 }): Promise<CommandRoute | undefined> {
   const { ports } = site;
   const { jobs } = ports.store;
   const { error: stop } = job;
-  const decision = stop === undefined || runEngine(site.select, job) !== 'workflow' ? undefined : againDecision({ snapshot, checkpoint });
+  const decision = stop === undefined ? undefined : againDecision({ snapshot, checkpoint });
   if (stop === undefined || decision === undefined) {
     return undefined;
   }

@@ -8,7 +8,7 @@
 // worktree kept); every other mutation is refused (refuseAtHookStop): a hook's failure takes no
 // Say, Go on, Retry or Accept.
 import { FactoryError } from '../errors.js';
-import { type Job, now, RESTARTABLE_STATES, TERMINAL_STATES } from '../jobs.js';
+import { type Job, now, oldRun, RESTARTABLE_STATES, TERMINAL_STATES } from '../jobs.js';
 import { lockPath } from '../runner.js';
 import { type HeldLock, tryLock } from '../pid-lock.js';
 import { lockedJob } from './ports.js';
@@ -237,9 +237,10 @@ export async function publishHalted(ports: WorkflowPorts, job: Job, halt: Exclud
 // unconsumed request (proved by its receipt) answered with its Stop by the user and consumed (its
 // stop continuation kept); the returned finish marks it carried out once the abort was written, and
 // releases both locks (also when the abort failed: then nothing is marked). Undefined when there is no
-// eligible request (a direct Abort), or the runner lock is another process's.
+// eligible request (a direct Abort), for an old run (oldRun: its request stays as it is), or when the
+// runner lock is another process's.
 export async function settleHookStop(ports: WorkflowPorts, observed: Job): Promise<((aborted: Job | undefined) => Promise<void>) | undefined> {
-  if (!atHookStop(observed) || observed.engine !== 'workflow') {
+  if (!atHookStop(observed) || oldRun(observed)) {
     return undefined;
   }
   const decision = await holdDecisionLock(ports.settings.config.stateDir, observed);

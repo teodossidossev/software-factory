@@ -1,6 +1,5 @@
-// The command steps (the workspace's tests and e2e command) as the workflow engine will read them,
-// while the classic routing still drives every job: what a completed or bypassed run proves
-// (readCommandCheck), the evidence each check that meets the quality floor cites
+// The command steps (the workspace's tests and e2e command) as the workflow engine reads them: what a
+// completed or bypassed run proves (readCommandCheck), the evidence each check that meets the quality floor cites
 // (checkCommandEvidence), and MR preparation's continuation from the tests through the e2e step to
 // the MR text turn (continueCommandChecks). The readers write nothing; they read the classic record
 // of the job's iteration (<check>-<N>.json), its attachment (TestsRecord.workflow_result: the id of
@@ -29,7 +28,7 @@ import { e2eAttemptOf, verifiedBaseline } from '../workflow-e2e-baseline.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { E2eStep } from './e2e-step.js';
-import { type EngineSelector, jobEngine, runEngine } from './workflow-dispatch.js';
+import type { EngineSelector } from './workflow-dispatch.js';
 import type { TestsContext, TestStep } from './test-step.js';
 
 // Whether the cursor's stop is an inconclusive E2E comparison's (src/workflow-e2e-baseline.ts): the
@@ -380,19 +379,18 @@ async function iterationTree(jobs: JobStore, job: Job): Promise<IterationTree> {
   return { tree, moved: tree !== undefined && meta?.base_commit !== undefined && meta.base_commit !== job.base_commit };
 }
 
-// Whether the iteration's record of check is, on a workflow run (runEngine with engine, else the
-// claim's), a pass on another merge than the job's pin (mergeOf stale): it no longer settles the
-// check, so MR preparation runs it again (continueCommandChecks' stale). A classic run never; a
-// record that cannot be read is none: the check's own settled() decides.
-export const staleCheck = (jobs: JobStore, engine: EngineSelector = jobEngine) => async (job: Job, check: Check): Promise<boolean> =>
-  runEngine(engine, job) === 'workflow' && mergeOf(await readRecord(jobs, job, check), pinOf(job)) === 'stale';
+// Whether the iteration's record of check is a pass on another merge than the job's pin (mergeOf
+// stale): it no longer settles the check, so MR preparation runs it again (continueCommandChecks'
+// stale). A record that cannot be read is none: the check's own settled() decides.
+export const staleCheck = (jobs: JobStore, _engine?: EngineSelector) => async (job: Job, check: Check): Promise<boolean> =>
+  mergeOf(await readRecord(jobs, job, check), pinOf(job)) === 'stale';
 
 // The stale of a preparation: staleCheck, and for one that takes a part off the commit of the ticket it builds on (offPart: its
 // move, a Retry after that move stopped at Clean) any pass of the tests too, since that pass says nothing of the change on its
 // new base. The test step then runs them there, or takes the pass over for exactly the same files. The user's Accept over a
 // failure stays, and so does the e2e step's pass.
-export const preparationStale = (jobs: JobStore, engine: EngineSelector = jobEngine, offPart = false) => async (job: Job, check: Check): Promise<boolean> =>
-  (await staleCheck(jobs, engine)(job, check)) || (offPart && check === 'tests' && runEngine(engine, job) === 'workflow' && (await readRecord(jobs, job, check))?.outcome === 'passed');
+export const preparationStale = (jobs: JobStore, _engine?: EngineSelector, offPart = false) => async (job: Job, check: Check): Promise<boolean> =>
+  (await staleCheck(jobs)(job, check)) || (offPart && check === 'tests' && (await readRecord(jobs, job, check))?.outcome === 'passed');
 
 // A required check of the frozen quality floor: its step's ID and its command.
 export type RequiredCheck = { id: string; check: Check };
@@ -634,7 +632,7 @@ export async function interruptedChecks(jobs: JobStore, job: Job, checkpoint: Wo
 // fresh: a pass on the same tree and command may still be taken over, recorded for the new pin.
 // context.rerun (interruptedChecks): checks run again, fresh, whatever their record says, beside
 // context.retried (both a pickup's interrupted tests and a pending e2e Retry run). context.recovered:
-// the job's branch is recovered on the workflow engine (recoversOnWorkflow): its unsettled tests run
+// the job's branch is a recovered one (recoversOnWorkflow): its unsettled tests run
 // fresh, since a pass from before the failed merge check proves nothing for the recovered iteration.
 export async function continueCommandChecks(
   tests: Pick<TestStep, 'start' | 'settled'>, e2e: Pick<E2eStep, 'start' | 'settled'>,

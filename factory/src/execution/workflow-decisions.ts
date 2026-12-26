@@ -6,7 +6,7 @@
 // could not run, the Implementer's execution_error), each bound to its own proof; and the caps the evaluator counted (edge_cap, iteration_cap,
 // cost_cap: the frozen limit with the counter or the usage that reached it), offering Stop alone. The cap of the review's edge is the review cap
 // iteration_limit where that is proved, and a counted one otherwise. The prelaunch gate_budget hold, a review cap that stopped at the setting's
-// limit (not frozen, or the run unreadable then), an old run, an unbound category and an unproved stop (a bound result of the
+// limit (not frozen, or the run unreadable then), an unbound category and an unproved stop (a bound result of the
 // cursor's attempt that does not read back, or none that is the cause's own) keep their native stop. A staged request is in the checkpoint and its
 // decision_requested event appended, both before the job's state changes (a cut in between
 // leaves the request, which the pickup publishes: restoreDecisionHold), and the stop published as
@@ -330,7 +330,7 @@ export async function appendRequestEvent(ports: WorkflowPorts, job: Job, entry: 
 // originates from (comparisonCause), never classified natively; one that proves nothing keeps the native stop.
 export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, error: ClassicPair, given?: Classified): Promise<ClassicPair | undefined> {
   const counted = COUNTED_CAPS.includes(decision.reason.code);
-  if ((!counted && given === undefined && !(NATIVE_CODES as readonly string[]).includes(error.code)) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  if (!counted && given === undefined && !(NATIVE_CODES as readonly string[]).includes(error.code)) {
     return undefined;
   }
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);

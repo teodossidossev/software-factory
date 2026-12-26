@@ -2,9 +2,8 @@
 // a pushed job whose merge check conflicted, or failed or timed out on its retry, goes on under its
 // frozen workflow, from the end of the flow back to its Implementer step.
 //
-// The route is chosen before anything changes in Git (landingRoute). An old run (runEngine) has none
-// and recovers the classic way. A run on the workflow engine never leaves
-// it: its recovery data verifies, nothing is outstanding at its cursor (nothingOutstanding), and its
+// The route is checked before anything changes in Git (landingRoute): the run's
+// recovery data verifies, nothing is outstanding at its cursor (nothingOutstanding), and its
 // frozen workflow has the Implementer step a message at a stop would enter, with fix_due (guardFixStep);
 // otherwise the recovery is refused (workflow_recovery_invalid) with nothing changed. The budget's final
 // admission is asked there too, the one the step's begin asks (admitBudget): its refusal ends the recovery
@@ -63,12 +62,8 @@ export const RECOVERED_REVISION = 'recovered_revision';
 // The route as admitted: what the re-entry needs, and the Implementer step it goes back to.
 export interface LandingRoute { store: WorkflowCheckpointStore; workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1; to: string }
 
-// Whether the job's run is on the workflow engine (runEngine: an old run is not).
-export const onWorkflow = (ports: Pick<WorkflowPorts, 'settings'>, job: Job): boolean => runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow';
-
-// Whether the job is a recovered branch whose run is still on the workflow engine: its unsettled
-// tests run fresh (continueCommandChecks).
-export const recoversOnWorkflow = (ports: Pick<WorkflowPorts, 'settings'>, job: Job): boolean => job.landing_recovery !== undefined && onWorkflow(ports, job);
+// Whether the job is a recovered branch: its unsettled tests run fresh (continueCommandChecks).
+export const recoversOnWorkflow = (job: Job): boolean => job.landing_recovery !== undefined;
 
 // The steps and the merge request a landing is claimed with: RECOVERED_REVISION and the recovery's own
 // request for a revision recovered on the workflow engine; else the job's request.
@@ -82,9 +77,9 @@ export function claimFields(job: Job, records: ReadonlyArray<{ record: Pick<Land
 }
 
 // Whether the job's push, landing and merge look its request up exactly and open none in its place: a
-// recovery on the workflow engine, and its landing to the end.
+// recovered branch, and its landing to the end.
 export async function landsRecovered(ports: Pick<WorkflowPorts, 'settings'>, job: Job, landingId: string | undefined): Promise<boolean> {
-  return recoversOnWorkflow(ports, job) || (landingId !== undefined && (await readLanding(ports.settings.config.stateDir, landingId))?.steps[RECOVERED_REVISION] === 1);
+  return recoversOnWorkflow(job) || (landingId !== undefined && (await readLanding(ports.settings.config.stateDir, landingId))?.steps[RECOVERED_REVISION] === 1);
 }
 
 // What a recovered revision's landing of the job has pushed already (MrPart.createMergeRequest); undefined
@@ -136,10 +131,10 @@ export async function keepsSession(resolve: (name: string) => Promise<Pick<Works
     && (job.mr === null || job.mr.state === 'open') && (await resolve(job.workspace).catch(() => undefined))?.autoLand === true;
 }
 
-// Refuses (workflow_recovery_invalid) a landing whose take-back began on the workflow route while its job,
-// on the workflow engine, is still pushed (the file's header).
-export function checkNotStarted(ports: Pick<WorkflowPorts, 'settings'>, job: Job, record: Pick<LandingRecord, 'steps'>): void {
-  if (record.steps[RECOVER_STARTED] === 1 && onWorkflow(ports, job)) {
+// Refuses (workflow_recovery_invalid) a landing whose take-back began while its job is still pushed (the
+// file's header).
+export function checkNotStarted(record: Pick<LandingRecord, 'steps'>): void {
+  if (record.steps[RECOVER_STARTED] === 1) {
     throw new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
   }
 }
@@ -168,12 +163,9 @@ export function enteringResults(workflow: EffectiveWorkflow, checkpoint: Workflo
   return Object.fromEntries(Object.entries(checkpoint.results).filter(([stepId]) => !cleared.has(stepId)));
 }
 
-// The workflow route of the landing's recovery (the file's header); undefined: the run is the classic
-// engine's. Nothing is written. Throws the header's refusals. Only under the operation lock.
-export async function landingRoute(ports: WorkflowPorts, job: Job): Promise<LandingRoute | undefined> {
-  if (!onWorkflow(ports, job)) {
-    return undefined;
-  }
+// The route of the landing's recovery (the file's header). Nothing is written. Throws the header's
+// refusals. Only under the operation lock.
+export async function landingRoute(ports: WorkflowPorts, job: Job): Promise<LandingRoute> {
   const { store, snapshot, checkpoint } = await validateRecovery(ports, job);
   const { workflow } = snapshot.payload;
   const to = checkpoint === undefined || !nothingOutstanding(checkpoint) ? undefined : guardFixStep(workflow, checkpoint, job);

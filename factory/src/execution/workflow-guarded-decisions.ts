@@ -283,11 +283,11 @@ export async function latestBuiltinRefusal(jobDir: string, job: Pick<Job, 'works
   return latest;
 }
 
-// Whether a job waits at a guarded stop whose Retry is the guarded one (workflow-guarded-retry.ts): a
-// workflow claim at a typed stop (a command's sandbox refusal by its message), or at its request's
-// saved stop. The claim alone is asked: a command of an old run is refused before (refuseOldRun).
-export function atGuardedStop(job: Pick<Job, 'state' | 'error' | 'engine'>): boolean {
-  if (job.state !== 'needs_human' || job.engine !== 'workflow') {
+// Whether a job waits at a guarded stop whose Retry is the guarded one (workflow-guarded-retry.ts): at
+// a typed stop (a command's sandbox refusal by its message), or at its request's saved stop. The run is
+// not asked: a command of an old run is refused before (refuseOldRun).
+export function atGuardedStop(job: Pick<Job, 'state' | 'error'>): boolean {
+  if (job.state !== 'needs_human') {
     return false;
   }
   const { code, message } = job.error ?? {};

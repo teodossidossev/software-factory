@@ -4,8 +4,8 @@
 // merge's conflict (test-step.ts, onto-target.ts) takes the same admission and the same entry, under the
 // same decision ID: an iteration has one saved Fix at most.
 //
-// The admission (takesGuardFix), before anything of the Fix is written: the run is on the workflow
-// engine (onWorkflow), its recovery data is valid, and its frozen workflow has the
+// The admission (takesGuardFix), before anything of the Fix is written: the run is not an old one
+// (oldRun), its recovery data is valid, and its frozen workflow has the
 // Implementer step a message at a stop would enter (entryStep), on the facts and results the entry
 // leaves (withFixDue).
 //
@@ -23,7 +23,7 @@
 // iteration, goes back to the review round (enterReview, through the job's WorkflowSteps: stepsOf).
 import { readFile } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
-import { type Job, type JobStore, now } from '../jobs.js';
+import { type Job, type JobStore, now, oldRun } from '../jobs.js';
 import { answered } from '../runner.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -35,7 +35,7 @@ import { closeCursor, entryStep } from './workflow-command.js';
 import { isDeliveryStep, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
-import { onWorkflow, withFixDue } from './workflow-landing-recovery.js';
+import { withFixDue } from './workflow-landing-recovery.js';
 import { settleActive } from './workflow-sessions.js';
 
 type Entry = Recovery & { checkpoint: WorkflowCheckpointV1; to: string };
@@ -46,12 +46,12 @@ export function guardFixStep(workflow: EffectiveWorkflow, checkpoint: WorkflowCh
   return entryStep(workflow, withFixDue(workflow, checkpoint), job.iteration >= 1);
 }
 
-// The run's recovery data and the step its Guard Fix enters (the header's admission); undefined for a run
-// that is not the workflow engine's to go on with. Throws workflow_recovery_invalid for recovery data that
+// The run's recovery data and the step its Guard Fix enters (the header's admission); undefined for an old
+// run, and for another run of the ticket. Throws workflow_recovery_invalid for recovery data that
 // is not valid, or a frozen workflow without such a step.
 async function admitted(ports: WorkflowPorts, job: Job): Promise<Entry | undefined> {
   const current = (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
-  if (current.created_at !== job.created_at || !onWorkflow(ports, current)) {
+  if (current.created_at !== job.created_at || oldRun(current)) {
     return undefined;
   }
   const { checkpoint, ...recovery } = await validateRecovery(ports, current);
@@ -110,11 +110,10 @@ const stepsOf = (ports: WorkflowPorts): WorkflowSteps => (ports.settings.steps i
 
 // A change that no reviewer has seen, published at Commit as the next iteration (MrPart's unreviewed change; the job is
 // at awaiting_review already): the run goes from Commit's ended attempt back to the review round (no counter charged, no
-// continuation). True: the round may start, also where nothing is to be entered (an old run, or one that
+// continuation). True: the round may start, also where nothing is to be entered (a run that
 // left the delivery already). False: a stop was published. A cut between the job's change and this entry leaves it to
 // the runner's pickup (WorkflowRecovery.#replay). Only under the operation lock.
 export async function enterReview(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  if (!onWorkflow(ports, job)) return true;
   const recovery = await validateRecovery(ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
   const checkpoint = recovery?.checkpoint;
   if (recovery === undefined || checkpoint === undefined) {

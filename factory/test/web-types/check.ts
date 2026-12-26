@@ -327,6 +327,7 @@ export interface Checks {
   WorkflowViewSetting: Copy<WorkflowViewSetting, ServerWorkflowOk['settings'][number]>;
   WorkflowViewLimits: Copy<WorkflowViewLimits, ServerWorkflowOk['limits']>;
   WorkflowViewPlanning: Copy<WorkflowViewPlanning, NonNullable<ServerWorkflowOk['planning']>>;
+  WorkflowViewLanding: Copy<WorkflowViewLanding, NonNullable<ServerWorkflowOk['landing']>>;
   WorkflowViewPlanningStage: Copy<WorkflowViewPlanningStage, NonNullable<ServerWorkflowOk['planning']>['stages'][number]>;
   WorkflowViewCheckPolicy: Copy<WorkflowViewCheckPolicy, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['policy']>>;
   WorkflowViewPolicyValue: Copy<WorkflowViewPolicyValue, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['policy']>['enabled']>;

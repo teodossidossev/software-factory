@@ -1617,7 +1617,7 @@ interface WorkflowViewDiagnostic {
   problems: number;
 }
 
-// A planning stage: src/dashboard-workflow.ts WorkflowViewPlanningStage (user: a human executor;
+// A stage of the planning or after the job: src/dashboard-workflow.ts WorkflowViewPlanningStage (user: a human executor;
 // within: null for a top-level stage; loop.rounds: the workspace's value of the cap, or null, kept
 // when the loop is off; loop.enabled: whether the loop runs in the workspace; revision_policy: the
 // plan revision's policy, each value with its source, on the plan_revision stage alone).
@@ -1695,9 +1695,19 @@ interface WorkflowViewPlanning {
   steps?: WorkflowViewStep[];
 }
 
+// The part after the job: src/dashboard-workflow.ts WorkflowViewLanding (messages: what the workspace
+// sends after the merge, in the file's order; to: the name of the line in auth.env that has the address,
+// never the address; sample: the text as it goes out for a Task made up).
+interface WorkflowViewLanding {
+  note: string;
+  stages: WorkflowViewPlanningStage[];
+  messages: Array<{ id: string; to: string; text: string; sample: string; added_in: 'shared' | 'overlay' }>;
+}
+
 // The selected workspace's workflow, or with _shared as its workspace the one of the shared settings
 // alone: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
-// flow in depth-first child order, the flow's own group first; planning: null without one;
+// flow in depth-first child order, the flow's own group first; planning: null without one; landing: the
+// part after the job, absent without one and from an older server;
 // settings: the settings referenced, with their values and sources; job_limits: the limits the
 // workspace's next job gets, with where each comes from as a WorkflowViewPolicyValue
 // says it and its setting's name, absent from an older server, or there without the limits it does not
@@ -1715,7 +1725,7 @@ interface WorkflowViewPlanning {
 type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
-    planning: WorkflowViewPlanning | null;
+    planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     job_limits?: Record<
       | 'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget'
@@ -1746,7 +1756,8 @@ type WorkflowViewSelection =
 // which one can stand, in the flow's order (both absent from an older server), and with the shared settings alone (_shared) reach:
 // every registered workspace in the list's order, whether its own file lets the shared settings take
 // part (null: that file cannot be read or names nothing it extends), and the places of
-// choices that its own file states).
+// choices that its own file states; addresses: whether auth.env has an https address now under each name
+// that a message of the selection gives, absent without a message and from an older server).
 interface WorkflowViewPayload {
   workspaces: string[];
   selection: WorkflowViewSelection | null;
@@ -1757,6 +1768,7 @@ interface WorkflowViewPayload {
     reach?: Array<{ workspace: string; reads: boolean | null; own: string[] }>;
   };
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
+  addresses?: Record<string, boolean>;
 }
 
 // The page's read of a workspace's overlay, GET api/workspaces/<ws>/workflow-overlay:

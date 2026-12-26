@@ -380,8 +380,8 @@ function wpStepMeaning(shown: WfShown, step: WorkflowViewStep): string | null {
 // row in the details; null: nothing to say.
 function wpMeaning(shown: WfShown, found: WfFound, at: string): string | null {
   const field = at.slice(at.lastIndexOf('.') + 1);
-  if (found.kind === 'step') {
-    return field === 'enabled' ? wpStepMeaning(shown, found.step) : null;
+  if (found.kind !== 'stage') {
+    return found.kind === 'step' && field === 'enabled' ? wpStepMeaning(shown, found.step) : null;
   }
   const { policy, revision_policy: revision } = found.stage;
   if (policy !== null) {
@@ -713,9 +713,12 @@ function wpRevisionRows(policy: WorkflowViewRevisionPolicy): WfSettingRow[] {
 
 // The settings the plan check's policy rows already say, left out of its list of settings.
 const WF_POLICY_SETTINGS: ReadonlySet<string> = new Set(['SF_TASK_CHECK_AUTO', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_TASK_CHECK_CODEX']);
-const WF_STAGE_SETTINGS: Readonly<Record<string, string>> = { 'plan_revision.rounds': 'Rounds', 'plan_revision.force_majors': 'Majors alone start the job at the cap' };
+// The settings that the plan revision's policy rows already say, left out of its list too.
+const WF_REVISION_SETTINGS: ReadonlySet<string> = new Set(['plan_revision.rounds', 'plan_revision.force_majors']);
+// The names of a stage's settings in words.
+const WF_STAGE_SETTINGS: Readonly<Record<string, string>> = { 'plan_revision.rounds': 'Rounds', 'plan_revision.force_majors': 'Majors alone start the job at the cap', auto_land: 'The factory merges by itself', test_command: 'Check command' };
 
-// A planning stage's settings: the policy of the plan check or the plan revision for the workspace, the
+// The settings of a stage, of the planning or after the job: the policy of the plan check or the plan revision for the workspace, the
 // skills of the stage's agents and the check's rules, then each
 // setting the stage reads with its value and source where the page knows it, else the code that
 // reads it; the plan revision's without its policy "off in this workspace"; the plan approval's mode
@@ -742,7 +745,7 @@ function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): WfSe
     if (setting.name === 'SF_TASK_CHECK_MAX_TURNS' && stage.policy?.claude.max_turns !== undefined) {
       continue;
     }
-    if (stage.revision_policy !== null && Object.hasOwn(WF_STAGE_SETTINGS, setting.name)) {
+    if (stage.revision_policy !== null && WF_REVISION_SETTINGS.has(setting.name)) {
       continue;
     }
     const found = wpSetting(shown, setting.name);

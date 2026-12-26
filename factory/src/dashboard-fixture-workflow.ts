@@ -24,8 +24,12 @@ const SENSITIVE_PATHS = ['src/billing/**', 'config/production/**'];
 const listed = (patterns: readonly string[]): string => patterns.map((pattern) => `    - "${pattern}"\n`).join('');
 // A step of the first workspace's own that reads each plan beside the plan check.
 const PLAN_STEP = 'insert_after:\n  - after: task_check\n    step:\n      id: plan_security\n      executor: claude\n      action: skill\n      skills: [security-audit]\n      optional: true\n';
-// The first workspace's own file: OWN_FILE, with who reviews its jobs and how closely, and PLAN_STEP.
-const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}${PLAN_STEP}`;
+// The first workspace's two messages after the merge (MESSAGES), and whether each has an address (ADDRESSES).
+const messageStep = (id: string, to: string, text: string): string => `  - after: merge\n    step:\n      id: ${id}\n      executor: builtin\n      action: message\n      to: ${to}\n      text: "${text}"\n`;
+const MESSAGES = messageStep('tell_boss', 'SF_BOSS_SECRET', '{ticket} is merged.') + messageStep('tell_team', 'SF_TEAM_SECRET', '{ticket} is merged: {title} {link}');
+const ADDRESSES = { SF_TEAM_SECRET: true, SF_BOSS_SECRET: false };
+// The first workspace's own file: OWN_FILE, with who reviews its jobs and how closely, PLAN_STEP and MESSAGES.
+const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}${PLAN_STEP}${MESSAGES}`;
 
 // The package's classic workflow (in a capture, the worktree's workflows/classic.yaml), as the
 // Workflow page shows it for the workspace named, whose own file (text) sets Implement's effort and who
@@ -40,6 +44,7 @@ function shown(workspace: string, text: string): ReturnType<typeof projectWorkfl
 export function workflowView(workspace: string, names: [string, string]): WorkflowViewPayload {
   return {
     workspaces: [...names], selection: shown(workspace, workspace === SHARED_FILE ? FILE : workspace === names[0] ? FIRST_FILE : OWN_FILE), can_edit_overlay: true,
+    ...(workspace === names[0] ? { addresses: ADDRESSES } : {}),
     form: {
       models: { claude: ['claude-opus-5-5', 'claude-opus-5-6[1m]'], codex: ['gpt-5.6-codex'] }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] },
       own_step: 'runs', own_step_places: ['implement'],

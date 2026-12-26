@@ -162,11 +162,12 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // footer, digest-cards.js, right after digest-brief.js; SF-450: the Workflow page's routes and
     // stops, workflow-stops.js, between goals.js and workflow-planning.js; SF-388: the job page's
     // confirmation of workflow proposals, workflow-confirmation.js, right before job-page.js;
-    // the Workflow page's settings in words, workflow-settings.js, right before workflow-view.js, and
+    // the Workflow page's part after the job, workflow-landing.js, right after workflow-planning.js;
+    // its settings in words, workflow-settings.js, right before workflow-view.js, and
     // its form, workflow-form.js, right after workflow-editor.js, then the settings file's view,
     // workflow-yaml.js, and a step of the user's own on it, workflow-step.js; the Stream's test runs,
     // test-entries.js, right after job-screens.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -1161,6 +1162,23 @@ test('dashboard: what the Workflow page\'s form offers: the efforts and the mode
     assert.deepEqual(project(loaded).choices!['steps.implement.model'], own(below('from-template', 'default', null)));
     assert.equal(Object.hasOwn(project({ ...loaded, layers: () => [] }), 'choices'), false);
   });
+});
+
+test('dashboard: a template without a part after the job has none in the answer, nor its settings; with one, its settings follow the planning\'s in the order of its stages', async () => {
+  const template = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
+  const answers = [template, template.replace(/^landing:\n(?:[ #].*\n)+/m, '')].map((text) => projectWorkflowView('app', buildWorkflow('classic', text), { read_checkout: temp }, loadConfig({ HOME: temp })));
+  const [withPart, without] = answers;
+  assert.deepEqual(answers.map((view) => Object.hasOwn(view, 'landing')), [true, false]);
+  assert.deepEqual([withPart!.landing!.stages.map(({ id }) => id), withPart!.landing!.messages], [['merge_check', 'merge', 'archive'], []]);
+  const names = ({ settings }: { settings: ReadonlyArray<{ name: string }> }): string[] => settings.map(({ name }) => name);
+  const planned = new Set(withPart!.planning!.stages.flatMap((stage) => stage.settings.map(({ name }) => name)));
+  const last = names(withPart!).findLastIndex((name) => planned.has(name));
+  assert.deepEqual(names(withPart!).slice(last + 1, last + 5), ['test_command', 'SF_TEST_TIMEOUT_MS', 'SF_TEST_LANE', 'auto_land']);
+  assert.deepEqual(['test_command', 'auto_land'].map((name) => names(without!).includes(name)), [false, false]);
+  // All else is the same.
+  const { landing: _landing, settings: _settings, yaml: _yaml, ...rest } = withPart!;
+  const { settings: _others, yaml: _text, ...bare } = without!;
+  assert.deepEqual(rest, bare);
 });
 
 test('dashboard: choices of the switches, of who checks and of the rounds: the allowed values in order, whether the own file states each, and what holds below from the shared file, workspaces.json, the template or nothing; a switch only with optional: true', async () => {

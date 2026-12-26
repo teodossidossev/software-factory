@@ -1,9 +1,9 @@
 // workflow-planning.js, the dashboard's script right after workflow-stops.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-planning.ts into dist/web/: the Workflow page's rail,
 // drawn by workflow-view.js for the selection read and for the editor's validated preview alike.
-// One vertical rail from the request to the hand-over: the template's planning stages (the
-// projection's planning, as the template words them), the Start rule, then the job's steps in their
-// effective order. A sequential group is flattened into its steps; a parallel group is one row with
+// One vertical rail from the request to the archive: the template's planning stages (the
+// projection's planning, as the template words them), the Start rule, the job's steps in their
+// effective order, then the part after the job (workflow-landing.js). A sequential group is flattened into its steps; a parallel group is one row with
 // a card per child side by side, with "Both must pass" or "All must pass" (its classic words only
 // when its children are the ones they describe, wpGroupWords): a step's card with its actor's tag and
 // when it runs (by the rows' rules), a branch's card (a group inside it) with its own parts inside,
@@ -249,8 +249,9 @@ type WpSub = { key: string; stage: WorkflowViewPlanningStage } | { key: string; 
 const wpSubActors = (sub: WpSub): WpActor[] => ('stage' in sub ? wpStageActors(sub.stage) : [wpStepActor(sub.step)]);
 
 // A row of the rail. key: the selection's key of what the name selects (a planning stage's
-// "plan:<id>", a job step's ID; null for a parallel row, whose cards are selected instead); parts:
-// a parallel row's children, cards: all its step cards in their order; add: at the row of "Add a step",
+// "plan:<id>", a later one's "after_job:<id>", a job step's or a message's ID; null for a parallel row, whose cards are selected instead); parts:
+// a parallel row's children, cards: all its step cards in their order; off: the words of a disabled row's
+// tag where they are not "off"; add: at the row of "Add a step",
 // which is no part of the workflow and has nothing else but that step's name, the ID of the step it
 // stands after.
 interface WpRow {
@@ -264,6 +265,7 @@ interface WpRow {
   actors: WpActor[];
   shape: 'fill' | 'ring' | 'optional';
   disabled: boolean;
+  off?: string;
   line: WpLine;
   parts: WpPart[];
   cards: WpCard[];
@@ -629,7 +631,7 @@ function wpRowOf(row: WpRow, index: number, brackets: readonly WpBracket[], inne
     title.append(el('span', `wp-tag wp-a-${actor.token}`, actor.name));
   }
   if (row.disabled) {
-    title.append(el('span', 'wp-offtag', wpHere('off')));
+    title.append(el('span', 'wp-offtag', row.off ?? wpHere('off')));
   }
   if (row.when !== '') {
     title.append(el('span', 'wp-when', row.when));
@@ -692,34 +694,35 @@ function wpBand(label: string, note: string, rows: readonly WpRow[], brackets: W
   return band;
 }
 
-// The Start rule between the planning and the job: a full-width rule with a dark pill.
-function wpGate(): HTMLElement {
+// The rule between two parts of the rail, Start before the job and Done after it: a full-width rule with
+// a dark pill.
+function wpGate(pill: string, note: string): HTMLElement {
   const gate = el('div', 'wp-gate');
   gate.setAttribute('role', 'separator');
-  gate.setAttribute('aria-label', 'Start: the queue starts the job in its own worktree');
-  gate.append(el('span', 'wp-pill', 'Start'), el('span', 'wp-gatenote', 'the queue starts the job in its own worktree'));
+  gate.setAttribute('aria-label', `${pill}: ${note}`);
+  gate.append(el('span', 'wp-pill', pill), el('span', 'wp-gatenote', note));
   return gate;
 }
 
-// The whole rail of a workflow: the Planning band and the Start rule when it has planning, then the
-// job; onSelect gets the key of the step whose name or value is clicked, for a value its place too.
+// The whole rail of a workflow: the Planning band and the Start rule when it has planning, the job, then
+// the part after it (wlBand); onSelect gets the key of the step whose name or value is clicked, for a value its place too.
 function wpRail(shown: WfShown, onSelect: WpSelect): HTMLElement {
   const rail = el('div', 'wp-railcard');
   rail.setAttribute('aria-label', 'How a ticket reaches main');
   if (shown.planning !== null) {
     const rows = wpPlanningRows(shown);
-    rail.append(wpBand('Planning', shown.planning.note, rows, wpPlanningBrackets(shown.planning, rows), onSelect), wpGate());
+    rail.append(wpBand('Planning', shown.planning.note, rows, wpPlanningBrackets(shown.planning, rows), onSelect), wpGate('Start', 'the queue starts the job in its own worktree'));
   }
   const { rows, anchors } = wpJobRows(shown);
   const { brackets, inner } = wpJobRoutes(shown, rows, anchors);
   const stops = rows.map((row, index) => (row.add === undefined ? wpStopLine(shown, rows, anchors, index) : null));
-  rail.append(wpBand('The job', 'after Start, on a branch of its own', rows, brackets, onSelect, inner, stops));
+  rail.append(wpBand('The job', 'after Start, on a branch of its own', rows, brackets, onSelect, inner, stops), ...wlBand(shown, onSelect));
   return rail;
 }
 
 // The actors of a workflow's rows, in WP_ACTOR_ORDER, for the "Who does what" chips.
 function wpActorsOf(shown: WfShown): WpActor[] {
-  const rows = [...wpPlanningRows(shown), ...wpJobRows(shown).rows];
+  const rows = [...wpPlanningRows(shown), ...wpJobRows(shown).rows, ...wlRows(shown)];
   const actors = wpDistinct(rows.flatMap((row) => [...row.actors, ...row.cards.map((card) => card.actor), ...row.subs.flatMap(wpSubActors)]));
   return actors.sort((a, b) => WP_ACTOR_ORDER.indexOf(a.token) - WP_ACTOR_ORDER.indexOf(b.token));
 }

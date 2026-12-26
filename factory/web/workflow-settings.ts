@@ -34,6 +34,18 @@ function wpEntryName(workspace: string): string {
   const draft = workspace === wf.workspace ? undefined : ed.drafts.get(workspace);
   return `${workspace === WP_ALL ? 'All workspaces' : workspace}${draft !== undefined && edDirty(draft) ? ' · not saved' : ''}`;
 }
+// The words of a column of the comparison: draws while the page has that column's workspace and answer,
+// which is all that the words read of it, and then puts the page's own back, also when draw throws. draw
+// waits for nothing, so nobody else sees the page meanwhile.
+function wpWithWorkspace<T>(data: WorkflowViewPayload, draw: () => T): T {
+  const { workspace, selection, form, canEdit, codex } = wf;
+  try {
+    Object.assign(wf, { workspace: data.selection?.workspace ?? null, selection: data.selection, form: data.form ?? null, canEdit: data.can_edit_overlay, codex: data.codex_defaults ?? WP_NO_CODEX } satisfies Partial<typeof wf>);
+    return draw();
+  } finally {
+    Object.assign(wf, { workspace, selection, form, canEdit, codex });
+  }
+}
 // Words about the one workspace shown; for all of them without "in this workspace".
 const wpHere = (words: string): string => (wpAll() ? words : `${words} in this workspace`);
 // A value that workspaces.json decides, for all workspaces at once: not one, but each workspace's own.
@@ -96,8 +108,9 @@ function wpUnsaved(): void {
 
 // The pair above the settings of a step or a stage of which one row at least has a control: the
 // workspace alone or all of them, the entry shown pressed; the other leads to the same step there in
-// the view that shows (wfChoose), while the focus waits on Back (fmReturn). A sentence in its place for
-// a step that only the workspace's own file adds.
+// the view that shows (wfChoose), while the focus waits on Back (fmReturn), or, where the workspaces are
+// compared, to the cell of its column in the same row, off without one. A sentence in its place for a
+// step that only the workspace's own file adds.
 function wpPair(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): HTMLElement[] {
   if (wf.workspace === null || !rows.some(([, , at]) => at !== undefined && fmChoosable(shown, at))) {
     return [];
@@ -118,7 +131,11 @@ function wpPair(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
     // fm-back: its label wraps, a long name too, where .seg2 would cut it off.
     const pick = button(`fm-back${here ? ' on' : ''}`, wpPairName(workspace), { wf: here ? 'pair:here' : 'pair:other' });
     pick.setAttribute('aria-pressed', String(here));
-    if (!here) {
+    if (!here && wf.view === 'compare') {
+      const to = cw.open === null ? null : { workspace, at: cw.open.at };
+      pick.disabled = to === null || !cwHas(to);
+      pick.addEventListener('click', () => to !== null && cwPick(to));
+    } else if (!here) {
       pick.addEventListener('click', () => {
         wfChoose(workspace, wf.step);
         fmWaitOnBack();

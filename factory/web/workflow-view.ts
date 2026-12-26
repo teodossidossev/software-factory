@@ -6,7 +6,8 @@
 // comes after it (workflow-landing.js); or, as the first entry of the workspaces' list, what all of them share (WP_ALL: the template with the
 // shared settings alone, whose file then takes the overlay's place below). Above it "Who does what",
 // whose chips highlight an actor's rows, and Show step IDs; at the top right the
-// workspace and the page's two views, Steps and YAML, which has the file as text in the place of the
+// workspace and the page's views, Steps, Compare workspaces, which has the values of all entries side by
+// side (workflow-compare.js) and so no choice of one, and YAML, which has the file as text in the place of the
 // rail (workflow-yaml.js). Beside the rail a sticky panel: "Where you act" until a step is
 // selected, then that step's details (workflow-details.js). Close (and Escape, routing.js) goes back to
 // "Where you act" and puts the focus on the step's name, Escape in the panel on the value of the rail
@@ -16,14 +17,15 @@
 // without a choice the read names none and the server shows its default (software-factory when
 // registered, else the first). A kept choice the server no longer knows (an empty 404) is forgotten
 // and the default read at once, without an error. Each open, change of workspace and Retry reads
-// again, clearing the rail and the panel until the answer, and an answer to an older read or to a
+// again, clearing the rail and the panel until the answer, but in the comparison, where the table stays
+// and a cell turns the page with what its column has; an answer to an older read or to a
 // page left is dropped. Where the answer says can_edit_overlay, the values can be changed in the
 // details' controls (workflow-form.js) and in the text; both change one unsaved draft
-// (workflow-editor.js), which either view shows, with a bar under it. A click on a value of the rail
+// (workflow-editor.js), which every view shows, with a bar under it. A click on a value of the rail
 // leads to its row in the details.
 //
 // The address names the entry shown and the view, #workflow?ws=<workspace>&view=yaml (workflowQuery in
-// workflow-yaml.js), and each choice of either is a history entry; an address is not remembered as a choice.
+// workflow-yaml.js), and each choice of either is a history entry, but for a cell's; an address is not remembered as a choice.
 // #workflow/<step> (routing.js) opens the page with that step's details, #workflow/<workspace>:<step>
 // in that workspace's workflow and #workflow/_shared[:<step>] on the shared settings; each then takes
 // the other form. Every string
@@ -60,7 +62,7 @@ const wf: {
   load: number;
   step: string | null;
   inspector: boolean;
-  view: 'steps' | 'yaml';
+  view: 'steps' | 'compare' | 'yaml';
   canEdit: boolean;
   codex: WpCodexDefaults;
   form: NonNullable<WorkflowViewPayload['form']> | null;
@@ -102,6 +104,7 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
   const before = wfAsked();
   wf.visiting = visiting;
   wf.view = view;
+  cwOpening();
   setHash(address);
   if (wfAsked() !== before) {
     wf.workspace = wfAsked();
@@ -153,6 +156,7 @@ function wfTurn(workspace: string | null, step: string | null = null): void {
   wf.inspector = false;
   wf.wanted = step;
   edLeave(workspace);
+  cwOpening();
   yamlOpening();
   void loadWorkflowView();
 }
@@ -161,10 +165,86 @@ function wfTurn(workspace: string | null, step: string | null = null): void {
 function leaveWorkflow(): void {
   wf.load += 1;
   wf.loading = false;
+  cwOpening();
   edLeave(null);
 }
 
 const wfPath = (workspace: string | null): string => `api/workflows${workspace === null ? '' : `?workspace=${encodeURIComponent(workspace)}`}`;
+
+// Whether an answer has a workspace's workflow with the parts that the page draws, or why it is refused.
+function wfUsable(selection: unknown): selection is WorkflowViewSelection {
+  const part = (name: string): unknown => fieldOf(selection, name);
+  if (part('state') === 'invalid') {
+    const [message, file, line] = ['message', 'file', 'line'].map((name) => fieldOf(part('diagnostic'), name));
+    return typeof message === 'string' && (file === null || typeof file === 'string') && (line === null || typeof line === 'number');
+  }
+  const records = (value: unknown): boolean => Array.isArray(value) && value.every(isRecord);
+  const choices = part('choices') === undefined ? {} : part('choices');
+  return part('state') === 'ok' && ['nodes', 'transitions', 'settings'].every((name) => records(part(name))) && isRecord(part('limits')) && isRecord(part('lines')) && typeof part('yaml') === 'string'
+    && (part('planning') === null || records(fieldOf(part('planning'), 'stages')))
+    && (part('landing') === undefined || ['stages', 'messages'].every((name) => records(fieldOf(part('landing'), name)))) && isRecord(choices) && Object.values(choices).every((choice) => isRecord(fieldOf(choice, 'below')));
+}
+
+// An answer of api/workflows, for the workspace that was asked for by its name (null: for the server's
+// default, or for none where none is registered). One for another workspace, or that the page cannot draw,
+// is thrown out before anything of it is taken: such a read failed, and the page stays with its workspace.
+function wfAnswer(text: string, asked: string | null): WorkflowViewPayload {
+  const data = payload<WorkflowViewPayload>(text);
+  const selection: unknown = fieldOf(data, 'selection');
+  if (asked !== null && fieldOf(selection, 'workspace') !== asked) {
+    throw new Error(`the answer is not one for ${cwName(asked)}`);
+  }
+  const offers = ['models', 'efforts'].flatMap((name) => ['claude', 'codex'].map((agent) => fieldOf(fieldOf(data.form, name), agent)));
+  if (!Array.isArray(data.workspaces) || (selection !== null && (typeof fieldOf(selection, 'workspace') !== 'string' || !wfUsable(selection))) || (data.form !== undefined && !offers.every(Array.isArray))) {
+    throw new Error('the answer is not a workflow');
+  }
+  if (cwShows()) {
+    // Drawn once to see that it can be, without the unsaved text: what throws here would break the table.
+    cwView(data, data.selection);
+  }
+  return data;
+}
+
+// Whether that is the valid workflow of this very workspace.
+const wfPassed = (projection: unknown, workspace: string): projection is WfShown => fieldOf(projection, 'state') === 'ok' && fieldOf(projection, 'workspace') === workspace && wfUsable(projection);
+
+// The server's check of a workspace's unsaved text, thrown out in the same way. data: what its column in
+// the comparison is drawn from, null for none.
+function wfCheck(answer: unknown, workspace: string, data = cwShows() ? cwData(workspace) : null): WorkflowOverlayPreview {
+  const projection = fieldOf(answer, 'projection');
+  const passed = fieldOf(answer, 'valid') === true && wfPassed(projection, workspace) && Array.isArray(fieldOf(answer, 'places'));
+  if (!passed && (fieldOf(answer, 'valid') !== false || typeof fieldOf(fieldOf(answer, 'diagnostic'), 'message') !== 'string')) {
+    throw new Error(`the answer is not a check for ${cwName(workspace)}`);
+  }
+  if (passed && data !== null) {
+    cwView(data, projection);
+  }
+  return answer as WorkflowOverlayPreview;
+}
+
+// The answer to a Save of a workspace's file, thrown out in the same way. In every view it is drawn once
+// as a column where the page has the workspace: after it the draft is no longer there to go back to.
+function wfSaved(answer: unknown, workspace: string): WorkflowOverlaySaved {
+  const projection = fieldOf(answer, 'projection');
+  if (typeof fieldOf(answer, 'sha256') !== 'string' || !wfPassed(projection, workspace)) {
+    throw new Error(`it is not one to a Save of ${cwName(workspace)}`);
+  }
+  const data = cwData(workspace);
+  if (data !== null) {
+    cwView(data, projection);
+  }
+  return answer as WorkflowOverlaySaved;
+}
+
+// The answer to a read of a workspace's file, thrown out where its check is not one for that workspace.
+// Only a check that passed names one: the text, and a check that refuses it, do not.
+function wfSource(text: string, workspace: string): WorkflowOverlaySource {
+  const found = payload<WorkflowOverlaySource>(text);
+  if (found.check !== null) {
+    wfCheck(found.check, workspace);
+  }
+  return found;
+}
 
 // The page's answer taken over, also as what the drafts there were when its read began compare with.
 function wfTake(data: WorkflowViewPayload, drafts: ReadonlySet<EdDraft>): void {
@@ -179,16 +259,17 @@ function wfTake(data: WorkflowViewPayload, drafts: ReadonlySet<EdDraft>): void {
     wf.before = wf.workspace;
   }
   edPageRead(wf.selection, drafts);
+  cwTaken();
 }
 
 // One read of the chosen workspace (the server's default without a choice); its answer is applied
-// only when it is the last read and the page is shown. A read without an answer within ED_WAIT_MS
-// failed as any other: the page says so with Retry, and nothing reads again by itself. A chosen workspace the server does not know
+// only when it is the last read and the page is shown. A read without an answer within ED_WAIT_MS, or
+// with one that wfAnswer throws out, failed as any other: the page says so with Retry, the workspace stays, and nothing reads again by itself. A chosen workspace the server does not know
 // is forgotten and the default read instead; an address's that it does not know, with the step
 // wanted there, and the chosen one read. A choice of the form under way is dropped (fmStop); the page then takes over the workspace's
 // draft, whose check decides which steps there are (edCheck), or in the YAML view without one reads the
-// file (edLoad). quiet: for the choice under way itself, which goes on until the answer, and for the
-// text in its field; until then the page stays as it is drawn. After it what a Save of another entry
+// file (edLoad). quiet: for the choice under way itself, which goes on until the answer, for the
+// text in its field and for the comparison; until then the page stays as it is drawn. After it what a Save of another entry
 // changed meanwhile is read (edFollow).
 async function loadWorkflowView(quiet = false): Promise<void> {
   wf.load += 1;
@@ -204,9 +285,10 @@ async function loadWorkflowView(quiet = false): Promise<void> {
     wf.selection = null;
     renderWorkflow();
   }
-  const asked = wfAsked();
+  // A quiet read is one of what shows, also where the server's default does.
+  const asked = wfAsked() ?? (quiet ? wf.workspace : null);
   try {
-    const data = payload<WorkflowViewPayload>(await edAnswer(getText(wfPath(asked))));
+    const data = wfAnswer(await edAnswer(getText(wfPath(asked))), asked);
     if (load !== wf.load || ui.screen !== 'workflow') {
       return;
     }
@@ -245,12 +327,16 @@ async function loadWorkflowView(quiet = false): Promise<void> {
     }
     wf.selection = null;
     wf.error = message;
+    cwRead();
     // A Save that waited is dropped: the text was checked beside files that may have changed.
     ed.queued = null;
   }
   wf.loading = false;
   if (quiet) {
+    // The comparison is read like this after Reload too, whose focus waits for the open cell.
+    const returning = fm.returning && cwShows();
     fmStop();
+    fm.returning = returning;
     // Scrolled as it was.
     fmDraw();
   } else {
@@ -366,11 +452,13 @@ function wfReveal(key: string): void {
 }
 
 function workflowInspectorShown(): boolean {
-  return ui.screen === 'workflow' && wf.view === 'steps' && ((wf.inspector && wf.step !== null) || ws.place !== null) && wfShown() !== null;
+  return cwShows() ? cw.open !== null
+    : ui.screen === 'workflow' && wf.view === 'steps' && ((wf.inspector && wf.step !== null) || ws.place !== null) && wfShown() !== null;
 }
 
 // Escape in the panel, in its fields too: in the steps it closes the details, with the focus on the
-// value of the rail that led there, else on the step's name; beside the text it goes back to the text.
+// value of the rail that led there, else on the step's name, and in the comparison with the focus on the
+// cell; beside the text it goes back to the text.
 // Whether it did either.
 function workflowEscape(target: HTMLElement | null): boolean {
   if (ui.screen !== 'workflow' || target === null || target.closest('.wf-inspector') === null) {
@@ -403,9 +491,9 @@ function workflowSave(): void {
 }
 
 // The details closed: the panel shows "Where you act", the step stays selected and its name has
-// the focus. "New step" in their place goes back to its button.
+// the focus. "New step" in their place goes back to its button, and the comparison to the cell (cwClose).
 function closeWorkflowInspector(): void {
-  if (wsCancel()) {
+  if (wsCancel() || cwClose()) {
     return;
   }
   wf.wanted = null;
@@ -417,7 +505,7 @@ function closeWorkflowInspector(): void {
 }
 
 // The selection drawn where it shows: the names' pressed state, the actor's highlight, the IDs, the
-// panel (beside the text yamlPanel's, "New step" wsPanel's) and the marked lines of the workflow in force, with scroll their
+// panel (beside the text yamlPanel's, "New step" wsPanel's, before a cell is open cwHint's) and the marked lines of the workflow in force, with scroll their
 // first one scrolled into view where it is the page's text.
 function wfSync(scroll = false): void {
   const page = byId('workflow');
@@ -439,11 +527,14 @@ function wfSync(scroll = false): void {
   if (inspector !== null && edOpen()) {
     inspector.replaceChildren();
     yamlPanel(inspector, shown, found);
+  } else if (inspector !== null && cwShows() && (cw.open === null || !wf.inspector || found === undefined)) {
+    inspector.replaceChildren();
+    cwHint(inspector);
   } else if (inspector !== null && shown !== null) {
     inspector.replaceChildren();
     if (wf.inspector && found !== undefined) {
       const head = wfHead(found);
-      if (wf.view === 'steps') {
+      if (wf.view !== 'yaml') {
         const close = button('btn small', 'Close', { wf: 'close' });
         close.setAttribute('aria-label', 'Close the details');
         close.addEventListener('click', closeWorkflowInspector);
@@ -538,7 +629,9 @@ function wfBody(): HTMLElement {
   const body = el('div', 'st-body wf-body');
   const selection = wf.selection;
   const shown = wfShown();
-  if (wf.loading && selection === null) {
+  if (cwShows() && cw.columns.size > 0 && wf.workspace !== null) {
+    body.append(cwBody());
+  } else if (wf.loading && selection === null) {
     body.append(el('p', 'muted fs13', 'Loading the workflow…'));
   } else if (wf.error !== null) {
     body.append(wfRetryCard(el('p', 'err-text fs13', `The workflow could not be read (${wf.error}).`)));
@@ -561,6 +654,9 @@ function wfBody(): HTMLElement {
 function wfLede(): string {
   if (wf.view === 'yaml') {
     return yamlLede();
+  }
+  if (wf.view === 'compare') {
+    return `The values of all workspaces side by side. Choose one to ${wf.canEdit ? 'change it' : 'see where it comes from'}.`;
   }
   if (wpAll()) {
     return 'The shared settings: these values hold for every workspace that does not set its own.';
@@ -634,12 +730,12 @@ function renderWorkflow(): void {
   pick.disabled = names.length === 0;
   pick.addEventListener('change', () => wfChoose(pick.value));
   const tools = el('div', 'tools');
-  tools.append(pick);
+  tools.append(...(wf.view === 'compare' ? [] : [pick]));
   if (wf.workspace !== null) {
     const views = el('div', 'seg2');
     views.setAttribute('role', 'group');
     views.setAttribute('aria-label', 'View');
-    for (const [view, text] of [['steps', 'Steps'], ['yaml', 'YAML']] as const) {
+    for (const [view, text] of [['steps', 'Steps'], ...(cwOffered() ? [['compare', 'Compare workspaces'] as const] : []), ['yaml', 'YAML']] as const) {
       const turn = button(wf.view === view ? 'on' : '', text, { wf: view });
       turn.setAttribute('aria-pressed', String(wf.view === view));
       turn.addEventListener('click', () => wfShow(view));

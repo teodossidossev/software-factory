@@ -14,7 +14,7 @@ import { SHARED_FILE } from './workflow-source.js';
 // Implement's effort: what the settings file of either answer sets.
 const EFFORT = 'steps.implement.effort';
 const FILE = 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    effort: medium\n';
-// A workspace's own file: with a comment, and one that is longer than the page's text is wide.
+// What both workspaces' own files are made from: with a comment, and one that is longer than the page's text is wide.
 const OWN_FILE = `# What this workspace does its own way.\n${FILE}# ${'Claude alone checks a plan here, because the plans of this workspace are small and their author reads each one again. '.repeat(2).trim()}\nplanning:\n  task_check:\n    executor: claude\n`;
 // The paths that make a change full in the first workspace: more than one line of the page's details holds.
 const FULL_PATHS = [
@@ -30,6 +30,9 @@ const MESSAGES = messageStep('tell_boss', 'SF_BOSS_SECRET', '{ticket} is merged.
 const ADDRESSES = { SF_TEAM_SECRET: true, SF_BOSS_SECRET: false };
 // The first workspace's own file: OWN_FILE, with who reviews its jobs and how closely, PLAN_STEP and MESSAGES.
 const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}${PLAN_STEP}${MESSAGES}`;
+// The second workspace's own file: OWN_FILE with another effort for Implement, and a step after it whose
+// findings stay as comments.
+const SECOND_FILE = `${OWN_FILE.replace('effort: medium', 'effort: max')}insert_after:\n  - after: implement\n    step:\n      id: change_wording\n      executor: claude\n      action: skill\n      skills: [code-review]\n      findings: comments\n      optional: true\n`;
 
 // The package's classic workflow (in a capture, the worktree's workflows/classic.yaml), as the
 // Workflow page shows it for the workspace named, whose own file (text) sets Implement's effort and who
@@ -43,7 +46,7 @@ function shown(workspace: string, text: string): ReturnType<typeof projectWorkfl
 // workspaces (names) takes the effort and the second has its own of it.
 export function workflowView(workspace: string, names: [string, string]): WorkflowViewPayload {
   return {
-    workspaces: [...names], selection: shown(workspace, workspace === SHARED_FILE ? FILE : workspace === names[0] ? FIRST_FILE : OWN_FILE), can_edit_overlay: true,
+    workspaces: [...names], selection: shown(workspace, workspace === SHARED_FILE ? FILE : workspace === names[0] ? FIRST_FILE : SECOND_FILE), can_edit_overlay: true,
     ...(workspace === names[0] ? { addresses: ADDRESSES } : {}),
     form: {
       models: { claude: ['claude-opus-5-5', 'claude-opus-5-6[1m]'], codex: ['gpt-5.6-codex'] }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] },

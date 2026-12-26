@@ -13,19 +13,24 @@
 // force and the selected step's lines. The page's address with its views, Back and Forward, and both
 // views for somebody who cannot edit. Then the file as text beside the steps: late answers, a conflict,
 // a Save without an answer, Reload's second click, Ctrl+S and Escape, and the browser's question before
-// unsaved changes are lost. Last, a step of the user's own: where "Add a step" stands, "New step" with
-// its search, and the words of such a step and of one that reads a plan. Script checks, not browser acceptance.
+// unsaved changes are lost. Then a step of the user's own: where "Add a step" stands, "New step" with
+// its search, and the words of such a step and of one that reads a plan. Last, the comparison of the
+// workspaces (workflow-compare.js): its rows and columns, "Only where they differ", when each column is
+// read, a cell and the way back to it, unsaved changes in several, and its address, over answers made by
+// the factory's own functions from files of the test's. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
-import { projectWorkflowView, readWorkflowView } from '../src/dashboard-workflow.js';
+import { projectWorkflowView, readWorkflowView, type WorkflowViewPayload } from '../src/dashboard-workflow.js';
 import { saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { changeWorkflowText, workflowPlaces, type WorkflowValue } from '../src/workflow-edit.js';
+import { openWorkflowOverlay, previewWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
+import { newEnv, newRepo } from './support/harness.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 
@@ -205,13 +210,13 @@ async function pickEntry(page: Page, name: string): Promise<void> {
   pick.dispatch('change');
   await page.flush();
 }
-async function pickView(page: Page, view: 'steps' | 'yaml'): Promise<void> {
+async function pickView(page: Page, view: 'steps' | 'compare' | 'yaml'): Promise<void> {
   const chosen = control(page, view)!;
   chosen.focus();
   chosen.click();
   await page.flush();
 }
-const viewShown = (page: Page): string | undefined => ['steps', 'yaml'].find((view) => control(page, view)?.getAttribute('aria-pressed') === 'true');
+const viewShown = (page: Page): string | undefined => ['steps', 'compare', 'yaml'].find((view) => control(page, view)?.getAttribute('aria-pressed') === 'true');
 const lede = (page: Page): string => root(page).querySelector('.jhead .t2')!.textContent;
 const marked = (page: Page): string[] => root(page).querySelectorAll('.wf-yaml li.hl').map((line) => line.querySelector('code')!.textContent);
 const control = (page: Page, name: string): FakeElement | undefined => root(page).querySelectorAll('button, select, textarea, input').find((node) => node.dataset.wf === name);
@@ -358,11 +363,11 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   const page = await openWorkflow(await classic());
   const head = root(page).querySelector('.jhead')!;
   assert.equal(head.querySelector('.t2')!.textContent, 'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.');
-  assert.deepEqual(head.querySelectorAll('.tools button, .tools select').map((node) => node.dataset.wf), ['workspace', 'steps', 'yaml']);
-  // The two views, one of them pressed.
+  assert.deepEqual(head.querySelectorAll('.tools button, .tools select').map((node) => node.dataset.wf), ['workspace', 'steps', 'compare', 'yaml']);
+  // The three views, one of them pressed.
   const view = head.querySelector('.tools .seg2')!;
   assert.deepEqual([view.getAttribute('role'), view.getAttribute('aria-label')], ['group', 'View']);
-  assert.deepEqual(view.querySelectorAll('button').map((node) => [node.textContent, node.getAttribute('aria-pressed')]), [['Steps', 'true'], ['YAML', 'false']]);
+  assert.deepEqual(view.querySelectorAll('button').map((node) => [node.textContent, node.getAttribute('aria-pressed')]), [['Steps', 'true'], ['Compare workspaces', 'false'], ['YAML', 'false']]);
   // The rail: Planning, the Start rule, the job, the line Done, what comes after it.
   const rail = root(page).querySelector('.wp-railcard')!;
   assert.deepEqual((rail.children as FakeElement[]).map((node) => `${node.className}:${node.getAttribute('aria-label')}`), ['wp-band:Planning', 'wp-gate:Start: the queue starts the job in its own worktree', 'wp-band:The job', 'wp-gate:Done: the job is over; the change is with you', 'wp-band:After the job']);
@@ -2582,7 +2587,7 @@ test('workflow text: Save sends the text over the digest read and adopts the tex
   await press(page, 'undo');
   assert.deepEqual([overlayReads(page).length, source(page).value, reads(page).length], [1, draft, 1]);
   const next = 'b'.repeat(64);
-  savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: next, projection: webSelection() } });
+  savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: next, projection: { ...webSelection(), workspace: 'app' } } });
   await page.flush();
   assert.deepEqual([status(page), control(page, 'save'), source(page).value, foldOf(page, 'lines').hidden], ['Saved workflows/app.yaml.', undefined, draft, true]);
   assert.equal(root(page).querySelector('.wy-holds')!.textContent, 'Only what app sets apart. Everything else comes from what this file extends.');
@@ -3571,4 +3576,928 @@ test('workflow after the job: a step of the user\'s own gets no ID that a messag
     await page.flush();
     assert.deepEqual(JSON.parse(checksOf(page).at(-1)!.body!).add, { after: 'implement', id: 'look-2', skill: 'look' });
   }
+});
+
+// ---------- The comparison of the workspaces (workflow-compare.js) ----------
+
+// The settings folder that a comparison is read from: the page's requests in it, each answered once, by
+// the factory's own functions over the files as they are then.
+interface World {
+  // Writes the file of a workspace or of all ("_shared"); null: none.
+  put(name: string, text: string | null): Promise<void>;
+  text(name: string): Promise<string | null>;
+  // What the page's read of that entry answers now.
+  view(name: string): Promise<WorkflowViewPayload>;
+  // The requests not answered yet, as "GET web", "check web", "file web", "save web".
+  waiting(page: Page): string[];
+  // The oldest one that waits, taken for the test to answer; the same answered, and all until none is left.
+  take(page: Page): FetchRequest;
+  next(page: Page): Promise<string>;
+  settle(page: Page): Promise<void>;
+}
+let worlds = 0;
+const COMPARE = '#workflow?view=compare';
+const READS_SHARED = 'schema_version: 1\nextends: shared\n';
+const effortFile = (level: string, head = READS_SHARED): string => `${head}steps:\n  implement:\n    effort: ${level}\n`;
+
+async function withWorld(files: Record<string, string>, work: (world: World) => Promise<void>, { names = ['app', 'web'], entries = {}, edits = true }: { names?: string[]; entries?: Record<string, object>; edits?: boolean } = {}): Promise<void> {
+  worlds += 1;
+  const env = await newEnv(`compare-${worlds}`);
+  const checkout = await newRepo(env, `compare-${worlds}-repo`, false);
+  const configRoot = env.config;
+  const pathOf = (name: string): string => join(configRoot, 'workflows', `${name}.yaml`);
+  const put = async (name: string, text: string | null): Promise<void> => (text === null ? rm(pathOf(name), { force: true }) : writeFile(pathOf(name), text));
+  const service = { configRoot, config: loadConfig({ HOME: env.home, SF_STATE_DIR: env.state }) };
+  const answered = new WeakSet<FetchRequest>();
+  const open = (page: Page): FetchRequest[] => page.requests.filter((request) => /^api\/(workflows|workspaces\/)/.test(request.path) && !answered.has(request));
+  const partsOf = ({ method, path }: FetchRequest): { kind: string; name: string } => {
+    const [at, query] = path.split('?') as [string, string?];
+    return at === 'api/workflows' ? { kind: 'GET', name: new URLSearchParams(query).get('workspace') ?? '' }
+      : { kind: method === 'GET' ? 'file' : at.endsWith('/validate') ? 'check' : 'save', name: at.split('/')[2]! };
+  };
+  const answerOf = async (request: FetchRequest): Promise<unknown> => {
+    const { kind, name } = partsOf(request);
+    const sent = JSON.parse(request.body ?? '{}') as { content: string; sha256: string | null; change?: { at: string; value: WorkflowValue | null } };
+    switch (kind) {
+      case 'GET': return readWorkflowView(name === '' ? undefined : name, configRoot, edits, service.config);
+      case 'file': return openWorkflowOverlay(name, service);
+      case 'check': return { ok: true, result: await previewWorkflowOverlay(name, sent.content, service, sent) };
+      default: return { ok: true, result: await saveWorkflowOverlay(name, sent.content, sent.sha256, service) };
+    }
+  };
+  const world: World = {
+    put, text: (name) => readFile(pathOf(name), 'utf8').catch(() => null),
+    view: async (name) => (await readWorkflowView(name, configRoot, edits, service.config))!,
+    waiting: (page) => open(page).map((request) => Object.values(partsOf(request)).join(' ').trim()),
+    take: (page) => {
+      const request = open(page)[0];
+      assert.ok(request !== undefined, 'no request is waiting');
+      answered.add(request);
+      return request;
+    },
+    next: async (page) => {
+      const [said] = world.waiting(page);
+      const request = world.take(page);
+      const [status, body] = await answerOf(request).then((answer) => [200, answer] as const, (error: { code: string; message: string }) => [409, { ok: false, error: { code: error.code, message: error.message } }] as const);
+      request.respond(status, body);
+      await page.flush();
+      return said!;
+    },
+    settle: async (page) => {
+      await page.flush();
+      for (let count = 0; open(page).length > 0; count += 1) {
+        assert.ok(count < 50, `the page goes on asking: ${world.waiting(page).join(', ')}`);
+        await world.next(page);
+      }
+    },
+  };
+  await saveRegistry({ workspaces: Object.fromEntries(names.map((name) => [name, { read_checkout: checkout, ...entries[name] }])) }, configRoot);
+  await mkdir(join(configRoot, 'workflows'), { recursive: true });
+  await Promise.all(Object.entries(files).map(([name, text]) => put(name, text)));
+  await work(world);
+}
+// The page opened at the hash, every answer there.
+async function openCompare(world: World, hash = COMPARE, globals: Record<string, unknown> = {}): Promise<Page> {
+  const page = await openPage(hash, globals);
+  await world.settle(page);
+  return page;
+}
+// A control clicked, and everything that it asks for answered.
+async function clicked(world: World, page: Page, name: string): Promise<void> {
+  control(page, name)!.click();
+  await world.settle(page);
+}
+const table = (page: Page): FakeElement | null => root(page).querySelector('.cw-table');
+const columnsOf = (page: Page): string[] => table(page)!.querySelectorAll('thead th').map((node) => node.textContent);
+// A row's cells: a value with the words after it, or why there is none; "-" where the column is not read.
+const cellsOf = (row: FakeElement): string[] => row.querySelectorAll('td').map((cell) => (cell.querySelector('.cw-cell') ?? cell.querySelector('.cw-lacks'))?.textContent ?? '-');
+// The table's rows: a step's name, and each of its values with the cells after its name.
+const tableRows = (page: Page): string[] => table(page)?.querySelectorAll('tbody tr').map((row) => (row.classList.contains('cw-step') ? row.textContent : `  ${[row.querySelector('th')!.textContent, ...cellsOf(row)].join(' | ')}`)) ?? [];
+const valuesAt = (page: Page, at: string): string[] => cellsOf(table(page)!.querySelectorAll('tbody tr').find((row) => row.dataset.at === at)!);
+const cellAt = (page: Page, workspace: string, at: string): FakeElement | undefined => control(page, `cell:${workspace}:${at}`);
+async function onlyWhere(page: Page, on: boolean): Promise<void> {
+  const box = control(page, 'compare:only')!;
+  box.checked = on;
+  box.dispatch('change');
+  await page.flush();
+}
+// The requests answered one after another until none is left, as they were.
+async function sequence(world: World, page: Page): Promise<string[]> {
+  const said: string[] = [];
+  await page.flush();
+  while (world.waiting(page).length > 0) {
+    assert.ok(said.length < 50, said.join(', '));
+    said.push(await world.next(page));
+  }
+  return said;
+}
+const selected = (page: Page): string | undefined => root(page).querySelector('.jhead select')?.value;
+const hint = 'Choose a value in the table. It opens here, with where it comes from and what else it can be.';
+const EFFORT = 'steps.implement.effort';
+const MODEL = 'steps.implement.model';
+// The settings of all workspaces, which web takes, and app's own file: another effort, a step that reads
+// the plan and one that reads the change, whose findings stay as comments.
+const FOR_ALL = `${effortFile('medium', STARTER)}planning:\n  task_check:\n    claude:\n      model: claude-sonnet-5-5\n`;
+const FOR_APP = `${effortFile('max')}insert_after:\n  - after: task_check\n    step: {id: plan_security, executor: claude, action: skill, skills: [tdd]}\n  - after: implement\n    step:\n      id: human-review\n      executor: claude\n      action: skill\n      skills: [tdd]\n      findings: comments\n`;
+
+test('workflow comparison: a column for each workspace, "All workspaces" first, and a row for each value in the order of the rail under its step\'s name; "only here", "no such step", "each workspace\'s own" and the plan check\'s value in their words; the unsaved ones "not saved"; a table with a caption and head cells', async () => {
+  await withWorld({ _shared: FOR_ALL, app: FOR_APP }, async (world) => {
+    const page = await openCompare(world);
+    assert.deepEqual([viewShown(page), lede(page)], ['compare', 'The values of all workspaces side by side. Choose one to change it.']);
+    // No list of workspaces, and none of what belongs to the rail.
+    assert.deepEqual([selected(page), root(page).querySelector('.wf-who'), root(page).querySelector('.wp-railcard')], [undefined, null, null]);
+    assert.deepEqual(columnsOf(page), ['Value', 'All workspaces', 'app', 'web']);
+    const same = (name: string, value: string): string => `  ${[name, value, value, value].join(' | ')}`;
+    const MODEL_OF_CLAUDE = same('Model', 'Claude Code default');
+    assert.deepEqual(tableRows(page), [
+      'Plan check', same('Automatic checks', 'on'), same('Who checks', 'the default rule'), same('Claude model', 'Sonnet 5.5'), same('Claude effort', 'high'), same('Codex model', 'Codex default'), same('Codex effort', 'Codex default'),
+      'Plan security', '  Model | no such step | Sonnet 5.5 · as the plan check | no such step', '  Effort | no such step | high · as the plan check | no such step', '  What it finds | no such step | fixed before the start | no such step',
+      'Plan revision', '  Revision | each workspace\'s own | on | off', '  Rounds | each workspace\'s own | 2 | not set', same('Codex model', 'Codex default'), same('Codex effort', 'Codex default'),
+      'Implement', MODEL_OF_CLAUDE, '  Effort | medium | max only here | medium',
+      'Human review', '  Model | no such step | Claude Code default | no such step', '  Effort | no such step | high | no such step', '  What it finds | no such step | stays as comments only here | no such step',
+      'Fix', MODEL_OF_CLAUDE, same('Effort', 'Claude Code default'),
+      'Claude review', MODEL_OF_CLAUDE, same('Effort', 'high'), same('Enabled', 'on'),
+      'Codex gate', same('Model', 'Codex default'), same('Effort', 'Codex default'), same('Enabled', 'on'),
+      'Simplify', MODEL_OF_CLAUDE, same('Effort', 'high'), same('Enabled', 'off'),
+      'Merge request text', MODEL_OF_CLAUDE, same('Effort', 'Claude Code default'),
+      'Last review', MODEL_OF_CLAUDE, same('Effort', 'high'), same('Enabled', 'on'),
+      'Design review', same('Effort', 'high'), same('Enabled', 'off'),
+      'Hand-over', same('Enabled', 'on'),
+    ]);
+    // Neither the limits nor the skills are there.
+    assert.doesNotMatch(table(page)!.textContent, /limit|Skills/i);
+
+    // What a screen reader has: the caption, the head cells with their roles, which a block would lose, and
+    // each cell's full name.
+    const row = table(page)!.querySelectorAll('tbody tr').find((node) => node.dataset.at === EFFORT)!;
+    assert.deepEqual([table(page)!.querySelector('caption')!.textContent, table(page)!.getAttribute('role'), row.getAttribute('role')], ['Workflow values by workspace', 'table', 'row']);
+    assert.deepEqual(table(page)!.querySelectorAll('thead th').map((node) => [node.getAttribute('scope'), node.getAttribute('role')]), Array(4).fill(['col', 'columnheader']));
+    assert.deepEqual([row.querySelector('th')!.getAttribute('scope'), row.querySelector('th')!.getAttribute('role'), row.querySelectorAll('td').map((node) => node.getAttribute('role'))], ['row', 'rowheader', Array(3).fill('cell')]);
+    assert.deepEqual(['_shared', 'app', 'web'].map((name) => cellAt(page, name, EFFORT)!.getAttribute('aria-label')), ['Implement, Effort in All workspaces: medium', 'Implement, Effort in app: max, only here', 'Implement, Effort in web: medium']);
+    // A value that is not there is no button.
+    assert.equal(cellAt(page, 'web', 'steps.human-review.effort'), undefined);
+
+    // With unsaved changes a column has its text's values, those that differ from the file marked.
+    await clicked(world, page, `cell:web:${EFFORT}`);
+    await clicked(world, page, `fm:${EFFORT}=high`);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), cellAt(page, 'web', EFFORT)!.getAttribute('aria-label')], [['Value', 'All workspaces', 'app', 'web · not saved'], ['medium', 'max only here', 'high only here, not saved'], 'Implement, Effort in web: high, only here, not saved']);
+    // The value given back to the shared one is not the workspace's own any more, and not saved either.
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    await clicked(world, page, `fm:${EFFORT}:back`);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'web · not saved'], ['medium', 'medium not saved', 'high only here, not saved']]);
+    // A text with an error: the column has what is saved, and its head still says that there is more.
+    await pickView(page, 'yaml');
+    await typeInto(page, `${STARTER}steps: 7\n`);
+    page.tick(300);
+    await world.settle(page);
+    await pickView(page, 'compare');
+    await world.settle(page);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'web · not saved'], ['medium', 'max only here', 'high only here, not saved']]);
+  }, { entries: { app: { plan_revision: { rounds: 2 } } } });
+});
+
+test('workflow comparison: a step that no column before it has stands right after the one it follows in its own workspace, and one of which a workspace lacks a value alone says so', async () => {
+  const more = (after: string, id: string, last = ''): string => `  - after: ${after}\n    step: {id: ${id}, executor: claude, action: simplify${last}}\n`;
+  await withWorld({ app: `${STARTER}insert_after:\n${more('clean', 'polish', ', optional: true')}${more('polish', 'comb')}`, web: `${STARTER}insert_after:\n${more('clean', 'brush')}${more('brush', 'polish')}` }, async (world) => {
+    const page = await openCompare(world);
+    const steps = tableRows(page).filter((row) => !row.startsWith(' '));
+    assert.deepEqual(steps.slice(steps.indexOf('Codex gate'), steps.indexOf('Simplify') + 1), ['Codex gate', 'Brush', 'Polish', 'Comb', 'Simplify']);
+    assert.deepEqual(valuesAt(page, 'steps.polish.enabled'), ['no such step', 'off', 'no such value']);
+  });
+});
+
+test('workflow comparison: "Only where they differ" goes by the values that hold, "All workspaces" among them, not by their words; a step that one lacks is a difference, a value that each workspace decides is not compared; the open row stays until its panel closes; the choice stays with the page', async () => {
+  const differing = async (files: Record<string, string>, given: Parameters<typeof withWorld>[2] = {}): Promise<string[]> => {
+    let found: string[] = [];
+    await withWorld(files, async (world) => {
+      const page = await openCompare(world);
+      const all = tableRows(page).length;
+      await onlyWhere(page, true);
+      found = tableRows(page);
+      const said = root(page).querySelector('.cw-same')?.textContent;
+      assert.deepEqual([said, table(page) === null], found.length === 0 ? ['Every workspace has the same values.', true] : [undefined, false]);
+      await onlyWhere(page, false);
+      assert.deepEqual([tableRows(page).length, root(page).querySelector('.cw-same')], [all, null]);
+    }, given);
+    return found;
+  };
+  // All the same: a value set by each file on its own is no difference, nor is what each workspace decides.
+  assert.deepEqual(await differing({}), []);
+  assert.deepEqual(await differing({ _shared: effortFile('high', STARTER), app: effortFile('high'), web: effortFile('high', STARTER) }), []);
+  assert.deepEqual(await differing({}, { entries: { app: { plan_revision: { rounds: 2 } }, web: { plan_revision: { rounds: 2 } } } }), []);
+  // The workspaces alike and the shared settings another; one workspace apart; what each decides, differently.
+  assert.deepEqual(await differing({ _shared: effortFile('low', STARTER), app: effortFile('high'), web: effortFile('high') }), ['Implement', '  Effort | low | high only here | high only here']);
+  assert.deepEqual(await differing({ web: effortFile('high', STARTER) }), ['Implement', '  Effort | Claude Code default | Claude Code default | high only here']);
+  assert.deepEqual(await differing({}, { entries: { app: { plan_revision: { rounds: 2 } }, web: { plan_revision: { rounds: 3 } } } }), ['Plan revision', '  Rounds | each workspace\'s own | 2 | 3']);
+  // A step that one of them has: each of its values.
+  assert.deepEqual(await differing({ web: `${STARTER}insert_after:\n  - after: clean\n    step: {id: polish, executor: claude, action: simplify, optional: true}\n` }), [
+    'Polish', '  Model | no such step | no such step | Claude Code default', '  Effort | no such step | no such step | high', '  Enabled | no such step | no such step | off',
+  ]);
+  // Names that are not shown have the same words, and differ all the same.
+  const HIDDEN = '<may be a path: not shown>';
+  const model = (name: string, head = STARTER): string => `${head}steps:\n  implement:\n    model: ${name}\n`;
+  assert.deepEqual(await differing({ _shared: model('x/y/z'), app: model('x/y/z', READS_SHARED), web: model('x/y/z') }), []);
+  assert.deepEqual(await differing({ _shared: model('x/y/z'), app: model('a/b/c', READS_SHARED) }), ['Implement', `  Model | ${HIDDEN} | ${HIDDEN} only here | ${HIDDEN}`]);
+
+  await withWorld({ _shared: FOR_ALL, app: effortFile('max') }, async (world) => {
+    const page = await openCompare(world);
+    const only = '  Effort | medium | max only here | medium';
+    await clicked(world, page, `cell:web:${MODEL}`);
+    await onlyWhere(page, true);
+    const open = '  Model | Claude Code default | Claude Code default | Claude Code default';
+    assert.deepEqual([tableRows(page), detailsTitle(page)], [['Implement', open, only], 'web: Implement']);
+    // Its row goes with the panel, and the focus to the checkbox.
+    await clicked(world, page, 'close');
+    assert.deepEqual([tableRows(page), focusOn(page)], [['Implement', only], 'compare:only']);
+    // A choice that ends the difference leaves the row too, until the panel closes.
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    await clicked(world, page, `fm:${EFFORT}:back`);
+    assert.deepEqual([tableRows(page), root(page).querySelector('.cw-same')], [['Implement', '  Effort | medium | medium not saved | medium'], null]);
+    await clicked(world, page, 'close');
+    assert.deepEqual([tableRows(page), root(page).querySelector('.cw-same')?.textContent, focusOn(page)], [[], 'Every workspace has the same values.', 'compare:only']);
+    await clicked(world, page, 'undo');
+    assert.deepEqual(tableRows(page), ['Implement', only]);
+
+    // In the view opened again it is on as before, and until two columns are read every row is there.
+    await pickView(page, 'steps');
+    await pickView(page, 'compare');
+    assert.deepEqual([control(page, 'compare:only')!.checked, columnsOf(page)], [true, ['Value', 'All workspacesReading…', 'app', 'webReading…']]);
+    assert.ok(tableRows(page).length > 20);
+    assert.deepEqual(valuesAt(page, EFFORT), ['-', 'max only here', '-']);
+    await world.next(page);
+    assert.deepEqual(tableRows(page), ['Implement', '  Effort | medium | max only here | -']);
+    await world.settle(page);
+    assert.deepEqual(tableRows(page), ['Implement', only]);
+  });
+});
+
+test('workflow comparison: up to six columns stand side by side, with more each row is a block that names the workspace of each value; with one workspace there is no such view', async () => {
+  const names = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7'];
+  for (const [count, blocks] of [[2, false], [5, false], [6, true], [7, true]] as const) {
+    await withWorld({ w2: effortFile('max', STARTER) }, async (world) => {
+      const page = await openCompare(world);
+      const of = names.slice(0, count);
+      assert.deepEqual([columnsOf(page), table(page)!.classList.contains('cw-blocks')], [['Value', 'All workspaces', ...of], blocks], String(count));
+      const row = table(page)!.querySelectorAll('tbody tr').find((node) => node.dataset.at === EFFORT)!;
+      assert.deepEqual(row.querySelectorAll('td').map((cell) => cell.textContent), ['All workspacesClaude Code default', ...of.map((name) => `${name}${name === 'w2' ? 'max only here' : 'Claude Code default'}`)]);
+      // The name is there for the eyes: the head cell says it to a screen reader. Both with the mark of
+      // unsaved changes, since a block shows no head.
+      assert.ok(row.querySelectorAll('.cw-col').every((node) => node.getAttribute('aria-hidden') === 'true'));
+      await clicked(world, page, `cell:w1:${EFFORT}`);
+      await clicked(world, page, `fm:${EFFORT}=low`);
+      const marked = table(page)!.querySelectorAll('tbody tr').find((node) => node.dataset.at === MODEL)!.querySelectorAll('.cw-col').map((node) => node.textContent);
+      assert.deepEqual([marked, columnsOf(page)], [['All workspaces', 'w1 · not saved', ...of.slice(1)], ['Value', 'All workspaces', 'w1 · not saved', ...of.slice(1)]]);
+    }, { names: names.slice(0, count) });
+  }
+  await withWorld({}, async (world) => {
+    const page = await openCompare(world, '#workflow');
+    assert.deepEqual([root(page).querySelectorAll('.tools button').map((node) => node.dataset.wf), root(page).querySelectorAll('.tools option').length], [['steps', 'yaml'], 2]);
+  }, { names: ['app'] });
+});
+
+test('workflow comparison: the view reads the workspaces that the page does not show one after another; a column says "Reading…", and "Could not be read" with "Retry" after a failure, an answer for another workspace or one that cannot be drawn; the page still shows its own; an answer after the view was left or opened anew changes nothing', async () => {
+  await withWorld({ _shared: FOR_ALL }, async (world) => {
+    const page = await openPage(COMPARE);
+    assert.deepEqual([world.waiting(page), body(page).textContent], [['GET'], 'Loading the workflow…']);
+    await world.next(page);
+    // app, the page's own, is there; the others one after another.
+    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [['GET _shared'], ['Value', 'All workspacesReading…', 'app', 'webReading…'], ['-', 'medium', '-']]);
+    await world.next(page);
+    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [['GET web'], ['Value', 'All workspaces', 'app', 'webReading…'], ['medium', 'medium', '-']]);
+
+    const { selection: app } = await world.view('app');
+    assert.ok(app?.state === 'ok');
+    const failures: Array<(request: FetchRequest) => void> = [
+      (request) => request.fail(), (request) => request.respond(500, ''), (request) => request.respond(200, { workspaces: ['app', 'web'], selection: null, can_edit_overlay: true }),
+      (request) => request.respond(200, { workspaces: ['app', 'web'], selection: app, can_edit_overlay: true }),
+      // The drawing of this one throws, in the middle of its cells.
+      (request) => request.respond(200, { workspaces: ['app', 'web'], selection: { ...app, workspace: 'web', nodes: app.nodes.map((node) => (node.id === 'handover' ? { ...node, action_settings: 7 } : node)) }, can_edit_overlay: false }),
+    ];
+    for (const [index, failure] of failures.entries()) {
+      failure(world.take(page));
+      await page.flush();
+      assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [[], ['Value', 'All workspaces', 'app', 'webCould not be readRetry'], ['medium', 'medium', '-']], String(index));
+      // The page still is app's, for whoever can edit.
+      assert.deepEqual([lede(page), root(page).querySelector('.err-text')?.textContent], ['The values of all workspaces side by side. Choose one to change it.', 'Could not be read'], String(index));
+      assert.equal(control(page, 'compare:retry:web')!.getAttribute('aria-label'), 'Retry: read web');
+      await press(page, 'compare:retry:web');
+      assert.deepEqual([world.waiting(page), columnsOf(page).at(-1), focusOn(page)], [['GET web'], 'webReading…', 'compare:only'], String(index));
+    }
+    await world.settle(page);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'medium', 'medium']]);
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    assert.deepEqual([detailsTitle(page), page.location.hash], ['app: Implement', '#workflow?ws=app&view=compare']);
+    await pickView(page, 'steps');
+    assert.deepEqual([selected(page), lede(page), detailsTitle(page)], ['app', 'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.', 'Implement']);
+
+    // Left with a read under way: its answer, which is from before, is not taken by the view opened anew.
+    await pickView(page, 'compare');
+    const reading = world.take(page);
+    const before = await world.view('_shared');
+    await pickView(page, 'steps');
+    await world.put('_shared', FOR_ALL.replace('effort: medium', 'effort: low'));
+    await pickView(page, 'compare');
+    assert.deepEqual(world.waiting(page), ['GET _shared']);
+    reading.respond(200, before);
+    await page.flush();
+    assert.deepEqual([columnsOf(page)[1], valuesAt(page, EFFORT)[0], world.waiting(page)], ['All workspacesReading…', '-', ['GET _shared']]);
+    await world.settle(page);
+    assert.deepEqual(valuesAt(page, EFFORT), ['low', 'medium', 'low']);
+    // The page's own read failed: its column says so, with a Retry of its own beside the others, in the
+    // view opened after that and in the one that the page was turned to.
+    const FAILED = ['Value', 'All workspaces', 'app', 'webCould not be readRetry'];
+    await pickView(page, 'steps');
+    await pickEntry(page, 'web');
+    world.take(page).respond(500, '');
+    await page.flush();
+    await pickView(page, 'compare');
+    assert.deepEqual([await sequence(world, page), columnsOf(page), valuesAt(page, EFFORT)], [['GET _shared', 'GET app'], FAILED, ['low', 'low', '-']]);
+    await press(page, 'compare:retry:web');
+    assert.deepEqual([world.waiting(page), columnsOf(page).at(-1)], [['GET web'], 'webReading…']);
+    await world.settle(page);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['low', 'low', 'low']]);
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    page.location.hash = '#workflow?ws=web&view=compare';
+    page.window.dispatch('hashchange');
+    await page.flush();
+    world.take(page).fail();
+    assert.deepEqual([await sequence(world, page), columnsOf(page)], [['GET _shared', 'GET app'], FAILED]);
+    // A cell of another column leaves it for later.
+    await press(page, `cell:app:${EFFORT}`);
+    assert.deepEqual([columnsOf(page), detailsTitle(page), world.waiting(page)], [FAILED, 'app: Implement', []]);
+    await clicked(world, page, 'compare:retry:web');
+    assert.deepEqual(valuesAt(page, EFFORT), ['low', 'low', 'low']);
+
+    // The whole page left: nothing more is asked for, and nothing of it shows.
+    await pickView(page, 'steps');
+    await pickView(page, 'compare');
+    root(page).querySelector('[data-back]')!.click();
+    await world.next(page);
+    assert.deepEqual([root(page).hidden, world.waiting(page)], [true, []]);
+  });
+});
+
+test('workflow comparison: a malformed answer is a failed read with "Retry", and the column after it is read all the same; so is one to the check of unsaved changes, and one to the page\'s own read', async () => {
+  await withWorld({ _shared: FOR_ALL, app: effortFile('max') }, async (world) => {
+    const page = await openPage(COMPARE);
+    await world.next(page);
+    const { selection: ok, ...rest } = await world.view('_shared');
+    assert.ok(ok?.state === 'ok');
+    const malformed = (workspace: string): object[] => {
+      const as = { ...ok, workspace };
+      return [
+        { ...rest, selection: { workspace, state: 'invalid' } }, { ...rest, selection: { workspace, state: 'invalid', diagnostic: null } }, { ...rest, selection: { workspace, state: 'invalid', diagnostic: { file: null, line: null } } },
+        { ...rest, selection: { workspace, state: 'invalid', diagnostic: { message: 'No.', file: 7, line: null } } }, { ...rest, selection: { workspace, state: 'invalid', diagnostic: { message: 'No.', file: null, line: '3' } } },
+        { ...rest, selection: { ...as, state: 'later' } }, { ...rest, selection: { workspace } }, { ...rest, selection: { workspace, state: 'ok' } }, { ...rest, selection: { ...as, nodes: {} } }, { ...rest, selection: { ...as, planning: {} } },
+        { ...rest, selection: { ...as, choices: 'all' } }, { ...rest, selection: { ...as, choices: { ...ok.choices, [EFFORT]: null } } }, { ...rest, selection: { ...as, transitions: [null] } }, { ...rest, selection: { ...as, nodes: [null] } }, { ...rest, selection: as, form: {} }, { ...rest, selection: as, workspaces: null }, { selection: null }, [],
+        { ...rest, selection: { ...as, landing: {} } }, { ...rest, selection: { ...as, landing: { ...ok.landing, stages: [null] } } }, { ...rest, selection: { ...as, landing: { ...ok.landing, messages: [null] } } },
+      ];
+    };
+    for (const [index, answer] of malformed('_shared').entries()) {
+      // web waits behind the column that fails: at first unread, then with what it had.
+      assert.deepEqual(world.waiting(page), ['GET _shared'], String(index));
+      world.take(page).respond(200, answer);
+      await page.flush();
+      const FAILED = 'All workspacesCould not be readRetry';
+      assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [['GET web'], ['Value', FAILED, 'app', 'webReading…'], ['-', 'max only here', '-']], String(index));
+      await world.settle(page);
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', FAILED, 'app', 'web'], ['-', 'max only here', 'medium']], String(index));
+      // Read anew with the view, for the next one.
+      await pickView(page, 'steps');
+      await pickView(page, 'compare');
+    }
+    world.take(page).respond(200, malformed('_shared')[0]);
+    await world.settle(page);
+    await clicked(world, page, 'compare:retry:_shared');
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'max only here', 'medium']]);
+
+    // The check of a column's unsaved changes, with a column behind it.
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    await clicked(world, page, `fm:${EFFORT}=low`);
+    await clicked(world, page, `cell:web:${EFFORT}`);
+    const app = (await world.view('app')).selection!;
+    for (const [index, result] of [{}, { valid: true, places: [] }, { valid: true, places: [], projection: { ...app, nodes: [null] } }, { valid: true, places: [], projection: { ...app, workspace: 'web' } }, { valid: false }].entries()) {
+      await pickView(page, 'steps');
+      await pickView(page, 'compare');
+      assert.deepEqual([await world.next(page), await world.next(page), world.waiting(page)], ['GET _shared', 'GET app', ['check app']], String(index));
+      world.take(page).respond(200, { ok: true, result });
+      await page.flush();
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not savedCould not be readRetry', 'web'], ['medium', '-', 'medium']], String(index));
+      await clicked(world, page, 'compare:retry:app');
+      assert.deepEqual(valuesAt(page, EFFORT), ['medium', 'low only here, not saved', 'medium'], String(index));
+    }
+
+    const goTo = async (hash: string): Promise<void> => {
+      page.location.hash = hash;
+      page.window.dispatch('hashchange');
+      await page.flush();
+    };
+    // The check of the page's own unsaved changes: the bar says that it failed, the column has what is
+    // saved, and the others are read.
+    await pickView(page, 'steps');
+    await goTo('#workflow?ws=app&view=compare');
+    assert.equal(await world.next(page), 'GET app');
+    const asked = [world.take(page), world.take(page)];
+    assert.deepEqual([asked.map(({ path }) => path).sort(), world.waiting(page)], [['api/workflows?workspace=_shared', 'api/workspaces/app/workflow-overlay/validate'], []]);
+    asked.find(({ path }) => path.endsWith('/validate'))!.respond(200, { ok: true, result: { valid: true, places: [] } });
+    asked.find(({ path }) => !path.endsWith('/validate'))!.respond(200, await world.view('_shared'));
+    assert.deepEqual([await sequence(world, page), valuesAt(page, EFFORT), status(page)], [['GET web'], ['medium', 'max only here', 'medium'], 'The draft could not be checked (the answer is not a check for app).']);
+
+    // The page's own read, by which web's column goes: it fails once, and at each Retry.
+    await goTo('#workflow?ws=web&view=compare');
+    world.take(page).fail();
+    await world.settle(page);
+    for (const [index, answer] of malformed('web').entries()) {
+      await press(page, 'compare:retry:web');
+      assert.deepEqual(world.waiting(page), ['GET web'], String(index));
+      world.take(page).respond(200, answer);
+      await page.flush();
+      assert.deepEqual(world.waiting(page), [], String(index));
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'webCould not be readRetry'], ['medium', 'low only here, not saved', '-']], String(index));
+    }
+    await clicked(world, page, 'compare:retry:web');
+    assert.deepEqual(valuesAt(page, EFFORT), ['medium', 'low only here, not saved', 'medium']);
+  });
+});
+
+test('workflow comparison: the page\'s own read answered for another workspace, on Reload and after another entry\'s Save, is a failed one with "Retry": the workspace stays the one of the cell, and so do its unsaved changes and the file that Save writes; in Steps the same', async () => {
+  await withWorld({ _shared: FOR_ALL, app: effortFile('max') }, async (world) => {
+    // Opened without a workspace of its own, so the first answer names it.
+    const page = await openCompare(world);
+    const [app, web] = [await world.view('app'), await world.view('web')];
+    const FAILED = ['Value', 'All workspaces', 'appCould not be readRetry', 'web'];
+    const isApps = (at: string): void => assert.deepEqual([page.location.hash, lede(page)], ['#workflow?ws=app&view=compare', 'The values of all workspaces side by side. Choose one to change it.'], at);
+
+    // Reload after a file changed by hand, answered with web's workflow, and with none.
+    for (const [index, answer] of [web, { ...app, selection: null }].entries()) {
+      await clicked(world, page, `cell:app:${EFFORT}`);
+      await clicked(world, page, `fm:${EFFORT}=low`);
+      await world.put('app', effortFile('max', `# by hand ${index}\n${READS_SHARED}`));
+      await clicked(world, page, 'save');
+      await press(page, 'reload');
+      await press(page, 'reload');
+      assert.deepEqual(world.waiting(page), ['GET app']);
+      world.take(page).respond(200, answer);
+      await page.flush();
+      assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT), inspector(page).textContent], [[], FAILED, ['medium', '-', 'medium'], hint], String(index));
+      isApps(String(index));
+      await clicked(world, page, 'compare:retry:app');
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'max only here', 'medium']], String(index));
+    }
+
+    // A Save of the shared settings, with app's cell open and unsaved when its answer comes. The read after
+    // it is made once more, as after any other failure: first only one of the two is answered with web's
+    // workflow, then both.
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    await clicked(world, page, `fm:${EFFORT}=low`);
+    for (const [index, level] of ['high', 'xhigh'].entries()) {
+      const twice = index === 1;
+      await clicked(world, page, `cell:_shared:${EFFORT}`);
+      await clicked(world, page, `fm:${EFFORT}=${level}`);
+      await press(page, 'save');
+      await press(page, `cell:app:${EFFORT}`);
+      const said: string[] = [];
+      let wrong = 0;
+      await page.flush();
+      while (world.waiting(page).length > 0) {
+        if (world.waiting(page)[0] === 'GET app' && wrong < (twice ? 2 : 1)) {
+          wrong += 1;
+          said.push('web for app');
+          world.take(page).respond(200, web);
+          await page.flush();
+          // Never web's value in app's column.
+          assert.ok(['low only here, not saved', '-', 'max only here'].includes(valuesAt(page, EFFORT)[1]!), valuesAt(page, EFFORT)[1]);
+          isApps(level);
+        } else {
+          said.push(await world.next(page));
+        }
+      }
+      assert.deepEqual([wrong, said.filter((item) => item === 'GET app').length], [twice ? 2 : 1, twice ? 0 : 1], said.join(', '));
+      if (twice) {
+        assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not savedCould not be readRetry', 'web'], [level, '-', level]]);
+        await clicked(world, page, 'compare:retry:app');
+        await clicked(world, page, `cell:app:${EFFORT}`);
+      }
+      isApps(level);
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), detailsTitle(page)], [['Value', 'All workspaces', 'app · not saved', 'web'], [level, 'low only here, not saved', level], 'app: Implement'], level);
+    }
+    await clicked(world, page, 'save');
+    assert.deepEqual([await world.text('app'), await world.text('web')], [effortFile('low', `# by hand 1\n${READS_SHARED}`), null]);
+
+    // In Steps: no other workspace's rail under the name of the one chosen.
+    await pickView(page, 'steps');
+    await pickEntry(page, 'web');
+    world.take(page).respond(200, app);
+    await page.flush();
+    assert.deepEqual([body(page).textContent, selected(page), page.location.hash], ['The workflow could not be read (the answer is not one for web).Retry', 'web', '#workflow?ws=web']);
+    await clicked(world, page, 'retry');
+    assert.deepEqual([selected(page), root(page).querySelector('.wp-railcard') !== null], ['web', true]);
+
+    // The workspace is not registered any more, and the read of the default in its place fails: the page
+    // shows none, and says so with "Retry".
+    await pickView(page, 'compare');
+    await world.settle(page);
+    await clicked(world, page, `cell:_shared:${EFFORT}`);
+    await clicked(world, page, `fm:${EFFORT}=low`);
+    await world.put('_shared', `# by hand\n${(await world.text('_shared'))!}`);
+    await clicked(world, page, 'save');
+    await press(page, 'reload');
+    await press(page, 'reload');
+    world.take(page).respond(404, '');
+    await page.flush();
+    assert.deepEqual(world.waiting(page), ['GET']);
+    world.take(page).respond(500, '');
+    await page.flush();
+    assert.deepEqual([table(page), root(page).querySelector('.err-text')?.textContent.startsWith('The workflow could not be read'), control(page, 'retry') !== undefined], [null, true, true]);
+    await clicked(world, page, 'retry');
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['xhigh', 'low only here', 'xhigh']]);
+  });
+});
+
+test('workflow comparison: a Save answered for another workspace, or without a workflow that can be drawn, is one without an answer, also once a cell of another column is open: its column never has the other\'s values, the changes stay unsaved until Reload, and the columns that the file may have changed are read again; in Steps the same; so is a read of the file answered for another workspace a failed one', async () => {
+  await withWorld({ _shared: FOR_ALL, app: effortFile('max'), web: effortFile('high') }, async (world) => {
+    const page = await openCompare(world);
+    const [{ selection: app }, { selection: web }] = [await world.view('app'), await world.view('web')];
+    assert.ok(app?.state === 'ok' && web?.state === 'ok');
+    const sha256 = 'b'.repeat(64);
+    const uncertain = /^The answer cannot be used \(.+\): the file may or may not be saved\. Reload to read it before saving again\.$/;
+    const answers: unknown[] = [
+      { sha256, projection: web }, { sha256, projection: { ...app, workspace: '_shared' } }, { projection: app }, { sha256: null, projection: app }, { sha256 }, { sha256, projection: null }, null, [],
+      { sha256, projection: { ...app, state: 'later' } }, { sha256, projection: { workspace: 'app', state: 'invalid', diagnostic: { message: 'No.', file: null, line: null } } }, { sha256, projection: { ...app, nodes: [null] } }, { sha256, projection: { ...app, choices: 'all' } },
+      { sha256, projection: { ...app, landing: null } },
+    ];
+    let before = 'max';
+    for (const [index, result] of answers.entries()) {
+      const level = index % 2 === 0 ? 'low' : 'xhigh';
+      await clicked(world, page, `cell:app:${EFFORT}`);
+      await clicked(world, page, `fm:${EFFORT}=${level}`);
+      await press(page, 'save');
+      // Two come after web's cell was opened, then two while app's own is open still.
+      const left = index % 4 < 2;
+      if (left) {
+        await press(page, `cell:web:${EFFORT}`);
+      }
+      assert.deepEqual(world.waiting(page), ['save app'], String(index));
+      world.take(page).respond(200, { ok: true, result });
+      await page.flush();
+      const heads = ['Value', 'All workspaces', 'app · not saved', 'web'];
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [heads, ['medium', `${level} only here, not saved`, 'high only here']], String(index));
+      assert.deepEqual([(await sequence(world, page)).sort(), columnsOf(page), valuesAt(page, EFFORT)], [['GET _shared', 'GET app', 'check app'], heads, ['medium', `${level} only here, not saved`, 'high only here']], String(index));
+      assert.deepEqual([asksToLeave(page), await world.text('app'), await world.text('web')], [true, effortFile(before), effortFile('high')], String(index));
+      if (left) {
+        assert.equal(detailsTitle(page), 'web: Implement', String(index));
+        await clicked(world, page, `cell:app:${EFFORT}`);
+      }
+      assert.match(status(page)!, uncertain, String(index));
+      assert.deepEqual([control(page, 'save')!.disabled, control(page, 'undo')], [true, undefined], String(index));
+      // The file was written after all, which Reload finds.
+      before = level;
+      await world.put('app', effortFile(level));
+      await press(page, 'reload');
+      await clicked(world, page, 'reload');
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), asksToLeave(page)], [['Value', 'All workspaces', 'app', 'web'], ['medium', `${level} only here`, 'high only here'], false], String(index));
+    }
+
+    // The file that the first change begins from, read with the check of web's.
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    await press(page, `fm:${EFFORT}=max`);
+    assert.deepEqual(world.waiting(page), ['file app']);
+    world.take(page).respond(200, { content: effortFile('high'), sha256, check: { valid: true, projection: web, places: [] } });
+    await page.flush();
+    assert.deepEqual([world.waiting(page), valuesAt(page, EFFORT), root(page).querySelector('.fm-bar')], [[], ['medium', `${before} only here`, 'high only here'], null]);
+    assert.ok(inspector(page).textContent.includes('The workflow file could not be read (the answer is not a check for app).'));
+    // The check of the change itself, answered with web's.
+    await press(page, `fm:${EFFORT}=max`);
+    assert.equal(await world.next(page), 'file app');
+    assert.deepEqual(world.waiting(page), ['check app']);
+    world.take(page).respond(200, { ok: true, result: { valid: true, projection: web, places: [] } });
+    await page.flush();
+    assert.deepEqual([world.waiting(page), valuesAt(page, EFFORT)], [[], ['medium', `${before} only here`, 'high only here']]);
+    assert.ok(inspector(page).textContent.includes('The answer cannot be used (the answer is not a check for app). Choose again.'), inspector(page).textContent);
+    await clicked(world, page, `fm:${EFFORT}=max`);
+    await clicked(world, page, 'save');
+    assert.deepEqual([valuesAt(page, EFFORT), await world.text('app'), await world.text('web')], [['medium', 'max only here', 'high only here'], effortFile('max'), effortFile('high')]);
+
+    // In Steps: app's rail and its changes stay, also where only drawing shows that the answer is none.
+    await pickView(page, 'steps');
+    await world.settle(page);
+    const onRail = (): string | undefined => control(page, `rail:${EFFORT}`)?.textContent;
+    for (const [index, projection] of [web, { ...app, nodes: app.nodes.map((node) => (node.type === 'step' ? { type: 'step', id: node.id, parent: node.parent } : node)) }].entries()) {
+      await clicked(world, page, `rail:${EFFORT}`);
+      await clicked(world, page, `fm:${EFFORT}=low`);
+      const drawn = onRail();
+      await press(page, 'save');
+      world.take(page).respond(200, { ok: true, result: { sha256, projection } });
+      await world.settle(page);
+      assert.deepEqual([selected(page), onRail(), asksToLeave(page)], ['app', drawn, true], String(index));
+      assert.match(status(page)!, uncertain, String(index));
+      await press(page, 'reload');
+      await clicked(world, page, 'reload');
+    }
+    // The YAML view does not take web's file for app's either.
+    await pickView(page, 'yaml');
+    assert.deepEqual(world.waiting(page), ['file app']);
+    world.take(page).respond(200, { content: effortFile('high'), sha256, check: { valid: true, projection: web, places: [] } });
+    await page.flush();
+    assert.ok(body(page).textContent.includes('The workflow file could not be read (the answer is not a check for app).'), body(page).textContent);
+  });
+});
+
+test('workflow comparison: after a Save the columns that go by that file are read again, all others after one for all workspaces and "All workspaces" after one for a workspace; its own too where the answer did not come; none after a refused one; after Reload its own; until then each keeps what it shows', async () => {
+  await withWorld({ _shared: FOR_ALL, app: effortFile('max') }, async (world) => {
+    const page = await openCompare(world);
+    const choose = async (name: string, level: string): Promise<void> => {
+      await clicked(world, page, `cell:${name}:${EFFORT}`);
+      await clicked(world, page, `fm:${EFFORT}=${level}`);
+    };
+    const save = async (): Promise<void> => {
+      await press(page, 'save');
+      assert.equal(world.waiting(page).length, 1);
+    };
+    await choose('web', 'high');
+    await save();
+    assert.equal(await world.next(page), 'save web');
+    // The column keeps its values while it is read again.
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'max only here', 'high only here']]);
+    assert.deepEqual(await sequence(world, page), ['GET _shared']);
+    assert.equal(await world.text('web'), effortFile('high'));
+
+    await choose('_shared', 'low');
+    await save();
+    assert.deepEqual(await sequence(world, page), ['save _shared', 'GET app', 'GET web']);
+    assert.deepEqual(valuesAt(page, EFFORT), ['low', 'max only here', 'high only here']);
+
+    // A Save whose cell is not the open one any more when its answer comes: its column has the values.
+    await choose('app', 'xhigh');
+    await save();
+    await press(page, `cell:web:${EFFORT}`);
+    assert.deepEqual([columnsOf(page), detailsTitle(page)], [['Value', 'All workspaces', 'app · not saved', 'web'], 'web: Implement']);
+    assert.deepEqual(await sequence(world, page), ['save app', 'GET _shared']);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), detailsTitle(page), await world.text('app')], [['Value', 'All workspaces', 'app', 'web'], ['low', 'xhigh only here', 'high only here'], 'web: Implement', effortFile('xhigh')]);
+
+    // Refused: nothing is read, and the changes stay.
+    await choose('web', 'max');
+    await save();
+    world.take(page).respond(400, { ok: false, error: { code: 'overlay_unwritable', message: 'The disk is full.' } });
+    await page.flush();
+    assert.deepEqual([world.waiting(page), columnsOf(page).at(-1), status(page)], [[], 'web · not saved', 'Not saved: The disk is full.']);
+
+    // No answer: the file may have been written, so its own column is read again too.
+    await save();
+    world.take(page).fail();
+    assert.deepEqual((await sequence(world, page)).sort(), ['GET _shared', 'GET web', 'check web']);
+    assert.deepEqual([valuesAt(page, EFFORT), status(page)?.startsWith('The answer did not arrive')], [['low', 'xhigh only here', 'max only here, not saved'], true]);
+    // Reload, at its second click: the workspace's own column alone; the table stays meanwhile.
+    await world.put('web', effortFile('medium'));
+    await press(page, 'reload');
+    await press(page, 'reload');
+    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)[2]], [['GET web'], ['Value', 'All workspaces', 'app', 'web'], 'high only here']);
+    assert.deepEqual([await sequence(world, page), valuesAt(page, EFFORT)], [['GET web'], ['low', 'xhigh only here', 'medium only here']]);
+    assert.deepEqual([detailsTitle(page), focusOn(page)], ['web: Implement', `cell:web:${EFFORT}`]);
+
+    // Reload, and another view before its answer: that view waits for a read of its own, so no choice is
+    // made over the values from before.
+    for (const view of ['steps', 'yaml'] as const) {
+      await choose('web', view === 'steps' ? 'high' : 'xhigh');
+      await world.put('web', effortFile('medium', `# by hand, before ${view}\n${READS_SHARED}`));
+      await clicked(world, page, 'save');
+      await press(page, 'reload');
+      await press(page, 'reload');
+      assert.equal(control(page, `fm:${EFFORT}=max`)!.disabled, true, 'off while the page is read');
+      await pickView(page, view);
+      assert.deepEqual([body(page).textContent, control(page, `fm:${EFFORT}=max`)], ['Loading the workflow…', undefined], view);
+      await world.settle(page);
+      assert.equal(offered(page, EFFORT).find((name) => name.endsWith('*')), 'medium*', view);
+      await pickView(page, 'compare');
+      await world.settle(page);
+      assert.deepEqual([columnsOf(page).at(-1), valuesAt(page, EFFORT)[2]], ['web', 'medium only here']);
+    }
+
+    // The same without an answer while another cell is open.
+    await choose('app', 'max');
+    await save();
+    await press(page, `cell:web:${EFFORT}`);
+    world.take(page).fail();
+    assert.deepEqual(await sequence(world, page), ['GET _shared', 'GET app', 'check app']);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'web'], ['low', 'max only here, not saved', 'medium only here']]);
+  });
+});
+
+test('workflow comparison: a workspace whose saved file has an error has no column: the sentence says the line of its own file, or that its workflow does not pass its checks, for all workspaces too; "Open its YAML" leads to its text', async () => {
+  const broken = `${STARTER}steps:\n  implement:\n    effort: [7]\n`;
+  await withWorld({ _shared: broken, app: READS_SHARED, web: effortFile('max', STARTER), zeta: effortFile('[7]', STARTER) }, async (world) => {
+    const page = await openCompare(world);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'web'], ['max only here']]);
+    assert.deepEqual(root(page).querySelectorAll('.cw-refused').map((node) => node.textContent), [
+      'The shared settings are not compared: workflows/_shared.yaml has an error on line 5. Open its YAML',
+      'app is not compared: its workflow does not pass its checks. Open its YAML',
+      'zeta is not compared: workflows/zeta.yaml has an error on line 5. Open its YAML',
+    ]);
+    assert.equal(control(page, 'compare:yaml:zeta')!.getAttribute('aria-label'), 'Open the YAML of zeta');
+    await clicked(world, page, 'compare:yaml:zeta');
+    assert.deepEqual([viewShown(page), selected(page), source(page).value, page.location.hash], ['yaml', 'zeta', broken, '#workflow?ws=zeta&view=yaml']);
+    // Mended there, it is compared again.
+    await pickView(page, 'compare');
+    await world.settle(page);
+    await clicked(world, page, 'compare:yaml:zeta');
+    assert.deepEqual([viewShown(page), selected(page), source(page).value], ['yaml', 'zeta', broken]);
+    await typeInto(page, effortFile('low', STARTER));
+    page.tick(300);
+    await world.settle(page);
+    await clicked(world, page, 'save');
+    await pickView(page, 'compare');
+    await world.settle(page);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'web', 'zeta'], ['max only here', 'low only here']]);
+  }, { names: ['app', 'web', 'zeta'] });
+});
+
+test('workflow comparison: a cell opens its value in the panel for the workspace of its column, without a read, with the focus on its row; Close and Escape lead back to it; "Change it for" goes to the cell of the other column; no step is removed here', async () => {
+  await withWorld({ _shared: FOR_ALL, app: FOR_APP }, async (world) => {
+    const stored = new Map<string, string>();
+    const page = await openCompare(world, COMPARE, { localStorage: storageOf(stored) });
+    assert.deepEqual([inspector(page).textContent, inspector(page).getAttribute('aria-label')], [hint, 'The value chosen']);
+    const pressed = (): string[] => table(page)!.querySelectorAll('.cw-cell').filter((node) => node.getAttribute('aria-pressed') === 'true').map((node) => node.dataset.wf!);
+    // A cell, its panel, and the way back by Close and by Escape.
+    for (const [name, back] of [['web', 'close'], ['app', 'Escape'], ['_shared', 'close'], ['web', 'Escape']] as const) {
+      const cell = `cell:${name}:${EFFORT}`;
+      await press(page, cell);
+      const title = `${name === '_shared' ? 'All workspaces' : name}: Implement`;
+      assert.deepEqual([world.waiting(page), pressed(), detailsTitle(page), page.location.hash, stored.get('sf-workflow-workspace')], [[], [cell], title, `#workflow?ws=${name}&view=compare`, name], name);
+      assert.equal(focusOn(page), `fm:${EFFORT}=${name === 'app' ? 'max' : 'medium'}`, name);
+      assert.ok(root(page).all().find((node) => node.dataset.wf === `row:${EFFORT}`)!.scrolledIntoView > 0);
+      if (back === 'close') {
+        await press(page, 'close');
+      } else {
+        page.key('Escape');
+        await page.flush();
+      }
+      assert.deepEqual([pressed(), focusOn(page), inspector(page).textContent, viewShown(page)], [[], cell, hint, 'compare'], name);
+    }
+
+    // The pair: the same row of the other column, and back to the workspace that it came from.
+    await press(page, `cell:app:${MODEL}`);
+    assert.deepEqual([control(page, 'pair:here')!.textContent, control(page, 'pair:other')!.textContent, control(page, 'pair:other')!.disabled], ['Only app', 'All workspaces', false]);
+    await press(page, 'pair:other');
+    assert.deepEqual([pressed(), detailsTitle(page), control(page, 'pair:other')!.textContent, focusOn(page)?.startsWith(`fm:${MODEL}`), world.waiting(page)], [[`cell:_shared:${MODEL}`], 'All workspaces: Implement', 'Only app', true, []]);
+    await press(page, 'pair:other');
+    assert.deepEqual([pressed(), detailsTitle(page)], [[`cell:app:${MODEL}`], 'app: Implement']);
+    page.key('Escape');
+    assert.equal(focusOn(page), `cell:app:${MODEL}`);
+
+    // An added step has its way out in Steps, not here; its first value from the plan check's details.
+    await press(page, 'cell:app:steps.human-review.findings');
+    assert.deepEqual([detailsTitle(page), root(page).querySelector('.ws-remove'), control(page, 'pair:other')], ['app: Human review', null, undefined]);
+    await press(page, 'cell:app:planning.task_check.executor');
+    partOf(page, 'Also reads this plan')!.querySelector('button')!.click();
+    await page.flush();
+    assert.deepEqual([pressed(), detailsTitle(page)], [['cell:app:steps.plan_security.model'], 'app: Plan security']);
+    await pickView(page, 'steps');
+    stepButton(page, 'human-review').click();
+    assert.ok(root(page).querySelector('.ws-remove') !== null);
+    // The step chosen in Steps is no cell: the panel is as before one.
+    await pickView(page, 'compare');
+    assert.equal(inspector(page).textContent, hint);
+    // "Change it for" while the other column is not read yet.
+    await press(page, `cell:app:${EFFORT}`);
+    assert.deepEqual([columnsOf(page)[1], control(page, 'pair:other')!.disabled], ['All workspacesReading…', true]);
+    await world.settle(page);
+    assert.equal(control(page, 'pair:other')!.disabled, false);
+
+    // The step of the open cell is gone once its workspace is read again: the panel waits for a cell, and
+    // the focus is on the checkbox.
+    await press(page, 'cell:app:steps.human-review.effort');
+    await clicked(world, page, 'fm:steps.human-review.effort=low');
+    await world.put('app', effortFile('max'));
+    // The file changed since it was read: Reload, at its second click.
+    await clicked(world, page, 'save');
+    await press(page, 'reload');
+    await clicked(world, page, 'reload');
+    assert.deepEqual([inspector(page).textContent, pressed(), tableRows(page).includes('Human review'), focusOn(page)], [hint, [], false, 'compare:only']);
+  });
+});
+
+test('workflow comparison: a choice changes the text of its column alone and Save writes that one\'s file; the unsaved changes of the others stay, and theirs is the bar once a cell of them is open', async () => {
+  await withWorld({ _shared: FOR_ALL, app: effortFile('max') }, async (world) => {
+    const page = await openCompare(world);
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    await clicked(world, page, `fm:${EFFORT}=low`);
+    const changes = (): string[] => root(page).querySelectorAll('.fm-changes li').map((node) => node.textContent);
+    const ofApp = ['Implement, Effort: max · set for this workspace → low · set for this workspace'];
+    assert.deepEqual([changes(), columnsOf(page)], [ofApp, ['Value', 'All workspaces', 'app · not saved', 'web']]);
+    // Another column: no bar of app's, whose changes the browser still asks about.
+    await clicked(world, page, `cell:web:${EFFORT}`);
+    assert.deepEqual([root(page).querySelector('.fm-bar'), columnsOf(page)[2], valuesAt(page, EFFORT), asksToLeave(page)], [null, 'app · not saved', ['medium', 'low only here, not saved', 'medium'], true]);
+    await clicked(world, page, `fm:${EFFORT}=high`);
+    assert.deepEqual([changes(), columnsOf(page), valuesAt(page, EFFORT)], [['Implement, Effort: medium · from the shared settings → high · set for this workspace'], ['Value', 'All workspaces', 'app · not saved', 'web · not saved'], ['medium', 'low only here, not saved', 'high only here, not saved']]);
+    await clicked(world, page, 'save');
+    assert.deepEqual([await world.text('web'), await world.text('app'), await world.text('_shared')], [effortFile('high'), effortFile('max'), FOR_ALL]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'web'], ['medium', 'low only here, not saved', 'high only here']]);
+    await clicked(world, page, `cell:app:${EFFORT}`);
+    assert.deepEqual([changes(), focusOn(page)], [ofApp, `fm:${EFFORT}=low`]);
+    await clicked(world, page, 'save');
+    assert.deepEqual([await world.text('web'), await world.text('app'), await world.text('_shared')], [effortFile('high'), effortFile('low'), FOR_ALL]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), asksToLeave(page)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'low only here', 'high only here'], false]);
+
+    // The answer to a choice that comes after a cell of another column was opened changes nothing.
+    await press(page, `fm:${EFFORT}=max`);
+    await press(page, `cell:web:${EFFORT}`);
+    await world.settle(page);
+    assert.deepEqual([valuesAt(page, EFFORT), columnsOf(page), detailsTitle(page), root(page).querySelector('.fm-bar .fm-changes')], [['medium', 'low only here', 'high only here'], ['Value', 'All workspaces', 'app', 'web'], 'web: Implement', null]);
+  });
+});
+
+test('workflow comparison: its address opens it, with one workspace the steps in the same history entry; the view is an entry of its own, a cell none: it changes the workspace of that entry, and Back leads to the one before', async () => {
+  await withWorld({}, async (world) => {
+    for (const hash of [COMPARE, '#workflow?ws=app&view=compare']) {
+      const { page, entries } = await openWithHistory(hash);
+      await world.settle(page);
+      assert.deepEqual([entries(), viewShown(page), control(page, 'compare'), root(page).querySelector('.wp-railcard') !== null], [[`> ${hash.replace(/[?&]view=compare/, '')}`], 'steps', undefined, true]);
+      // Turned to by hand while the page is open: the same.
+      page.location.hash = '#workflow?ws=app&view=compare';
+      page.window.dispatch('hashchange');
+      await world.settle(page);
+      assert.deepEqual([entries(), viewShown(page)], [['> #workflow?ws=app'], 'steps']);
+    }
+  }, { names: ['app'] });
+  await withWorld({ web: effortFile('max', STARTER) }, async (world) => {
+    const { page, entries, go } = await openWithHistory('#workflow');
+    await world.settle(page);
+    await pickView(page, 'compare');
+    await world.settle(page);
+    assert.deepEqual([entries(), viewShown(page), focusOn(page)], [['#workflow?ws=app', '> #workflow?ws=app&view=compare'], 'compare', 'compare']);
+    await press(page, `cell:web:${EFFORT}`);
+    await press(page, `cell:_shared:${EFFORT}`);
+    await press(page, `cell:web:${EFFORT}`);
+    assert.deepEqual(entries(), ['#workflow?ws=app', '> #workflow?ws=web&view=compare']);
+    await go(-1);
+    await world.settle(page);
+    assert.deepEqual([entries(), viewShown(page), selected(page)], [['> #workflow?ws=app', '#workflow?ws=web&view=compare'], 'steps', 'app']);
+    // Forward: the comparison, all columns read anew, with web the page's own.
+    await go(1);
+    assert.deepEqual(await sequence(world, page), ['GET web', 'GET _shared', 'GET app']);
+    assert.deepEqual([viewShown(page), columnsOf(page), inspector(page).textContent], ['compare', ['Value', 'All workspaces', 'app', 'web'], hint]);
+    // Steps and YAML show the workspace of the last cell.
+    await press(page, `cell:_shared:${EFFORT}`);
+    await pickView(page, 'steps');
+    assert.deepEqual([selected(page), entries()], ['_shared', ['#workflow?ws=app', '#workflow?ws=_shared&view=compare', '> #workflow?ws=_shared']]);
+  });
+});
+
+test('workflow comparison: the part after the job has no row, with messages in one workspace alone too; Steps opened after a cell say of a message\'s address what the read of that cell\'s workspace found, without a new read', async () => {
+  const saved = process.env.SF_ENV_FILE;
+  const folder = await mkdtemp(join(tmpdir(), 'sf-compare-addresses-'));
+  process.env.SF_ENV_FILE = join(folder, 'auth.env');
+  try {
+    await writeFile(process.env.SF_ENV_FILE, 'SF_APP_SECRET=https://hooks.example/app\n');
+    const tells = (to: string): string => `${STARTER}insert_after:\n${sends('tell_team', to, '{ticket} is merged.').join('\n')}\n`;
+    await withWorld({ app: tells('SF_APP_SECRET'), web: tells('SF_WEB_SECRET') }, async (world) => {
+      const page = await openCompare(world);
+      assert.deepEqual(tableRows(page).filter((row) => /^(Merge check|Merge|Tell team|Archive)$/.test(row)), []);
+      await onlyWhere(page, true);
+      assert.equal(root(page).querySelector('.cw-same')?.textContent, 'Every workspace has the same values.');
+      await onlyWhere(page, false);
+      const address = (): string[] => {
+        stepButton(page, 'tell_team').click();
+        return partOf(page, 'Sent to')!.children.slice(1).map((node) => node.textContent);
+      };
+      const WEB = ['the address in SF_WEB_SECRET, a line of auth.env', 'auth.env has no https address under SF_WEB_SECRET. Until it has one, nothing is sent: add the line.'];
+      const APP = ['the address in SF_APP_SECRET, a line of auth.env', 'The address is set.'];
+      await press(page, `cell:web:${EFFORT}`);
+      await pickView(page, 'steps');
+      assert.deepEqual([world.waiting(page), selected(page), rowOf(page, 'tell_team').querySelector('.wp-offtag')?.textContent, address()], [[], 'web', 'no address', WEB]);
+      // A message that is open leaves the comparison without an open cell. There and back again: what the
+      // page had goes with the column that is left.
+      await pickView(page, 'compare');
+      await world.settle(page);
+      assert.equal(inspector(page).textContent, hint);
+      await press(page, `cell:app:${EFFORT}`);
+      await press(page, `cell:web:${EFFORT}`);
+      await press(page, `cell:app:${EFFORT}`);
+      await pickView(page, 'steps');
+      assert.deepEqual([world.waiting(page), selected(page), rowOf(page, 'tell_team').querySelector('.wp-offtag')?.textContent, address()], [[], 'app', undefined, APP]);
+    });
+    await withWorld({ app: tells('SF_APP_SECRET') }, async (world) => {
+      const page = await openCompare(world);
+      await onlyWhere(page, true);
+      assert.deepEqual(tableRows(page), []);
+    });
+  } finally {
+    if (saved === undefined) {
+      delete process.env.SF_ENV_FILE;
+    } else {
+      process.env.SF_ENV_FILE = saved;
+    }
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('workflow comparison: somebody who cannot edit sees the values and opens them, without a control', async () => {
+  await withWorld({ _shared: FOR_ALL, app: FOR_APP }, async (world) => {
+    const page = await openCompare(world);
+    assert.deepEqual([lede(page), columnsOf(page), valuesAt(page, EFFORT)], ['The values of all workspaces side by side. Choose one to see where it comes from.', ['Value', 'All workspaces', 'app', 'web'], ['medium', 'max only here', 'medium']]);
+    await press(page, `cell:app:${EFFORT}`);
+    assert.deepEqual([detailsTitle(page), settingRows(page).Effort, focusOn(page), offered(page, EFFORT), control(page, 'pair:other'), control(page, 'save')], ['app: Implement', 'max · set for this workspace', `row:${EFFORT}`, [], undefined, undefined]);
+    page.key('Escape');
+    assert.deepEqual([focusOn(page), world.waiting(page)], [`cell:app:${EFFORT}`, []]);
+  }, { edits: false });
 });

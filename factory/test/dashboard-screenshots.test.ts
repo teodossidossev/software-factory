@@ -74,7 +74,8 @@ const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashe
 test('each file of factory/web/ shows its pages; every other file there and every file of factory/static/ the shared ones; other paths none; each page once, in PAGES order', () => {
   const cases: Array<[string, string[]]> = [
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
-    ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']],
+    // The page's head with the button of the third view, and that view.
+    ['workflow-view.ts', ['#workflow', '#workflow?view=compare']], ['workflow-compare.ts', ['#workflow?view=compare']], ['workflow-graph.ts', ['#workflow']],
     // The planning rows, and a model in words, which the planned ticket's page writes too.
     ['workflow-planning.ts', ['#workflow', '#fixture/SF-4/ticket']],
     // The workspace's file as the page's second view: what keeps it, and what draws it.
@@ -85,7 +86,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // that step's values for all workspaces; the rows alone also of the Codex gate, whose lists have no control.
     // The part after the job, and a message's details, which the details' own script opens too.
     ['workflow-landing.ts', ['#workflow', '#workflow/tell_team']],
-    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team']], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
+    // The comparison has the words of the rows, and a panel of the details once a cell is open.
+    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare']], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
@@ -571,7 +573,7 @@ test('a capture with the factory\'s installation and the browser under hidden pa
   await writeFile(join(folder, 'locales', 'credentials.txt'), 'secret');
   // The installation (factory/ of this checkout) under a hidden parent: the checkout's own folder.
   const factory = realpathSync(fileURLToPath(PACKAGE_ROOT));
-  const hashes = ['#workflow'];
+  const hashes = ['#workflow', '#workflow?view=compare'];
   const captured = await captureDashboard({ worktree: await worktree('wt-hidden'), paths: ['factory/web/workflow-view.ts'], hidden: [dirname(factory), chromeHome], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: chrome.path }, tmp, bwrap });
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
   assert.deepEqual(await scratchLeft(tmp), []);
@@ -738,7 +740,7 @@ test('with the real browser (through a pass-through bwrap): an older api/workflo
   // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
-  const hashes = ['#workflow'];
+  const hashes = ['#workflow', '#workflow?view=compare'];
   const { shots } = await captureDashboard({ worktree: tree, paths: ['factory/web/workflow-view.ts'], hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
   for (const shot of shots) {
@@ -776,7 +778,7 @@ test('in the real bubblewrap with the real browser: #workflow is captured in bot
   }
   await seedFixturePackage(tree);
   await writeFile(join(tree, 'probe.mjs'), 'import { readFileSync } from \'node:fs\';\nconst seen = {};\nfor (const path of process.argv.slice(2)) {\n  try {\n    readFileSync(path);\n    seen[path] = \'read\';\n  } catch (error) {\n    seen[path] = error.code;\n  }\n}\nprocess.stdout.write(JSON.stringify(seen));\n');
-  const hashes = ['#workflow'];
+  const hashes = ['#workflow', '#workflow?view=compare'];
   const { shots } = await captureDashboard({ worktree: tree, paths: ['factory/web/workflow-view.ts'], hidden: [checkout, home], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: join(folder, basename(real)) }, tmp, bwrap });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
   for (const shot of shots) {
@@ -1114,6 +1116,14 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.ok(Object.values(reviews).every(({ from }) => from === 'default'));
   }
   assert.equal((PAGES.get('#workflow?view=yaml') as { text: string }).text, String(lines.length));
+  // The second workspace has another effort for Implement and one more step after it, whose findings are
+  // comments, so the comparison has a value and a step to tell apart; it is ready with that effort in all three columns.
+  const stepsOf = ({ selection }: WorkflowViewPayload) => (selection?.state === 'ok' ? selection.nodes.flatMap((node) => (node.type === 'step' ? [node] : [])) : []);
+  assert.deepEqual([all, workflow, second].map((answer) => stepsOf(answer).find(({ id }) => id === 'implement')?.effort), ['medium', 'medium', 'max']);
+  assert.deepEqual([all, workflow, second].map((answer) => stepsOf(answer).filter(({ origin }) => origin === 'inserted').map(({ id, findings, added_in: file }) => [id, findings, file])), [[], [], [['change_wording', 'comments', 'overlay']]]);
+  assert.deepEqual(PAGES.get('#workflow?view=compare'), {
+    selector: '.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:fixture:"]) [data-wf^="cell:software-factory:"]', text: 'max',
+  });
   // Its step that reads the plan, on and with a switch, without which the rail and the plan check's
   // details do not count as drawn.
   assert.deepEqual(workflow.selection.planning!.steps?.map(({ id, parent, added_in: file, enabled, optional, skills }) => [id, parent, file, enabled, optional, skills]), [['plan_security', 'task_check', 'overlay', true, true, ['security-audit']]]);
@@ -1127,8 +1137,8 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([all.selection, second.selection].map(({ landing }) => landing!.messages), [[], []]);
   assert.deepEqual((PAGES.get('#workflow/tell_team') as { selector: string }).selector.match(/data-wfrow="\w+"/g), ['data-wfrow="tell_boss"', 'data-wfrow="tell_team"']);
   // The page of one step comes right after the whole page, then the plan check's, that step's for all
-  // workspaces, the Codex gate's, a message's, and the file.
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 7), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow/tell_team', '#workflow?view=yaml']);
+  // workspaces, the Codex gate's, a message's, the file, and the comparison.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 8), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow/tell_team', '#workflow?view=yaml', '#workflow?view=compare']);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });

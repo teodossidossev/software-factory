@@ -1,8 +1,8 @@
 // workflow-editor.js, the dashboard's script right after workflow-view.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-editor.ts into dist/web/: the text of a workspace's
 // workflow file (workflows/<ws>.yaml in the settings folder), or, as if it were one more workspace's,
-// of the settings all of them share (workflows/_shared.yaml), as both views of the Workflow page change
-// it: the steps by their form (workflow-form.js), the YAML by its field (workflow-yaml.js). It has
+// of the settings all of them share (workflows/_shared.yaml), as the views of the Workflow page change
+// it: the steps and the comparison by their form (workflow-form.js), the YAML by its field (workflow-yaml.js). It has
 // nothing to draw of its own.
 //
 // Each workspace has one draft (EdDraft), in memory while the dashboard is open: the file as it was
@@ -17,7 +17,8 @@
 // takes no edit, so that the answer is about the text there is; the page and the draft can be left. Asked
 // for while a check or a read is due or under way it waits for that (ed.queued) and writes only a text
 // that passed; with an error it writes nothing. A file changed since it was read keeps the draft and
-// offers Reload, Save off until then; an answer that did not arrive leaves Save off until Reload too.
+// offers Reload, Save off until then; an answer that did not arrive, or that is not one for this
+// workspace (wfSaved), leaves Save off until Reload too.
 // Reload of a draft with changes confirms in place, as the dashboard's other destructive buttons do
 // (ARM_MS in core.js, no browser confirm()). "Undo all" goes back to the saved text at once, and
 // "Bring them back" undoes that (ed.undone). Save tells no other page; each sees the file at its next
@@ -42,7 +43,7 @@ type EdCheck = WorkflowOverlayPreview;
 // A workspace's draft: the text as saved (null: no file) and its digest, the text it started from
 // without a file, the draft's text, how many edits it had, its check (null while one is due or under
 // way) or why the check failed, whether a Save is under way, the last Save's outcome, a conflict (the
-// file changed since it was read), an uncertain Save (no answer: Reload first) and whether a Save was
+// file changed since it was read), an uncertain Save (no answer that can be used: Reload first) and whether a Save was
 // asked for while the text has an error (refused). seen: the last projection a check of the draft
 // passed with, and failed: what the last check refused, null after one that passed; the YAML view's
 // panel shows the one or the other while the next check is under way. was: the check of the saved text,
@@ -140,6 +141,9 @@ function edAnswer<T>(request: Promise<T>): Promise<T> {
   });
   return Promise.race([request, late]).finally(() => clearTimeout(timer));
 }
+
+// The words for no answer, and for one that arrived and was thrown out (wfCheck, wfSaved).
+const edNoAnswer = (arrived: boolean, error: unknown): string => `The answer ${arrived ? 'cannot be used' : 'did not arrive'} (${errorMessage(error)})`;
 
 function edStopTimer(): void {
   clearTimeout(ed.timer ?? undefined);
@@ -246,7 +250,7 @@ async function edLoad(keep = false): Promise<void> {
   }
   let found: WorkflowOverlaySource;
   try {
-    found = payload<WorkflowOverlaySource>(await edAnswer(getText(overlayPath(workspace))));
+    found = wfSource(await edAnswer(getText(overlayPath(workspace))), workspace);
   } catch (error) {
     if (instance === ed.instance && edShownNow(workspace)) {
       ed.loading = false;
@@ -318,7 +322,7 @@ async function edCheck(): Promise<void> {
   let answer: WorkflowOverlayPreview | undefined;
   let failure = '';
   try {
-    answer = (await edAnswer(post(`${overlayPath(workspace)}/validate`, { content }))) as WorkflowOverlayPreview;
+    answer = wfCheck(await edAnswer(post(`${overlayPath(workspace)}/validate`, { content })), workspace);
   } catch (error) {
     failure = error instanceof ActionError ? error.message : errorMessage(error);
   }
@@ -495,8 +499,12 @@ async function edSave(): Promise<void> {
   draft.outcome = null;
   edArm(false);
   fmDraw();
+  let arrived = false;
   try {
-    const saved = (await edAnswer(post(overlayPath(workspace), { content, sha256: draft.sha256 }))) as WorkflowOverlaySaved;
+    const answer = await edAnswer(post(overlayPath(workspace), { content, sha256: draft.sha256 }));
+    arrived = true;
+    // One for another workspace, or that cannot be drawn, is thrown out before the draft takes anything of it.
+    const saved = wfSaved(answer, workspace);
     draft.saved = content;
     draft.sha256 = saved.sha256;
     draft.base = saved.projection;
@@ -512,6 +520,7 @@ async function edSave(): Promise<void> {
     draft.unread = null;
     fmSaved(workspace, saved.projection);
     edWrote(workspace);
+    cwSaved(workspace, saved.projection);
   } catch (error) {
     if (error instanceof ActionError && error.code === 'overlay_changed') {
       draft.conflict = true;
@@ -521,15 +530,17 @@ async function edSave(): Promise<void> {
     } else {
       draft.uncertain = true;
       edWrote(workspace);
-      draft.outcome = { level: 'warn', text: `The answer did not arrive (${errorMessage(error)}): the file may or may not be saved. Reload to read it before saving again.` };
+      cwSaved(workspace, null);
+      draft.outcome = { level: 'warn', text: `${edNoAnswer(arrived, error)}: the file may or may not be saved. Reload to read it before saving again.` };
     }
   }
   draft.saving = false;
   if (!edShownNow(workspace)) {
     wpUnsaved();
   }
-  if (edShownNow(workspace) || edGoesBy(wf.workspace, workspace)) {
-    // Of another entry too: what waited for this Save goes on, or says what it waits for now.
+  if (edShownNow(workspace) || edGoesBy(wf.workspace, workspace) || cwShows()) {
+    // Of another entry too: what waited for this Save goes on, or says what it waits for now, and its
+    // column of the comparison has the file's values.
     fmDraw();
   }
   void edFollow();
@@ -610,13 +621,13 @@ async function edFollow(): Promise<void> {
   const number = edNumber();
   // The draft to check: the one that shows, or the starter as it is now in its place.
   const checked = async (): Promise<{ to: EdDraft; check: WorkflowOverlayPreview } | null> => {
-    const found = edIsStarter(draft) ? payload<WorkflowOverlaySource>(await edAnswer(getText(overlayPath(workspace)))) : null;
+    const found = edIsStarter(draft) ? wfSource(await edAnswer(getText(overlayPath(workspace))), workspace) : null;
     const to = found === null ? draft : edNewDraft(found);
     if (to === undefined) {
       return null;
     }
     try {
-      return { to, check: (found === null ? null : to.check) ?? (await edAnswer(post(`${overlayPath(workspace)}/validate`, { content: to.text }))) as WorkflowOverlayPreview };
+      return { to, check: (found === null ? null : to.check) ?? wfCheck(await edAnswer(post(`${overlayPath(workspace)}/validate`, { content: to.text })), workspace) };
     } catch (error) {
       if (number !== ed.checks) {
         return null;
@@ -626,8 +637,8 @@ async function edFollow(): Promise<void> {
   };
   let answers: [WorkflowViewPayload, Awaited<ReturnType<typeof checked>>] | null = null;
   try {
-    answers = await Promise.all([edAnswer(getText(wfPath(workspace))).then(payload<WorkflowViewPayload>), checked()]);
-  } catch { // a request refused, cut or too late: all are made again below, where a failure is said
+    answers = await Promise.all([edAnswer(getText(wfPath(workspace))).then((text) => wfAnswer(text, workspace)), checked()]);
+  } catch { // a request refused, cut, too late or without a usable answer for this workspace: all are made again below, where a failure is said
   }
   if (!current()) {
     return;
@@ -639,7 +650,7 @@ async function edFollow(): Promise<void> {
   }
   if (answers === null) {
     // The text that shows stays in its field; its check comes after the page's read.
-    await loadWorkflowView(edOpen() && edDraft() !== undefined);
+    await loadWorkflowView(cwShows() || (edOpen() && edDraft() !== undefined));
     return;
   }
   wf.stale = null;
@@ -687,7 +698,11 @@ function edReload(): boolean {
   }
   ed.drafts.delete(ed.workspace);
   edLeave(ed.workspace);
-  void loadWorkflowView();
+  // The comparison stays while its one column is read.
+  void loadWorkflowView(cwShows());
+  if (cwShows()) {
+    fmDraw();
+  }
   return true;
 }
 

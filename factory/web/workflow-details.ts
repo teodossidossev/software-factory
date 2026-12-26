@@ -61,10 +61,14 @@ function wfList(rows: ReadonlyArray<[string, string]>, className = 'wf-dl'): HTM
   return list;
 }
 
-// The details' heading: the name of the step, the stage or the message.
+// The name of the step, the stage or the message.
+const wfName = (found: WfFound): string => (found.kind === 'stage' ? found.stage.label : found.kind === 'message' ? wpHuman(found.message.id) : wpStepWords(found.step).name);
+
+// The details' heading: that name, in the comparison after its workspace's.
 function wfHead(found: WfFound): HTMLElement {
   const head = el('div', 'wf-ihead');
-  head.append(el('h3', '', found.kind === 'stage' ? found.stage.label : found.kind === 'message' ? wpHuman(found.message.id) : wpStepWords(found.step).name));
+  const name = wfName(found);
+  head.append(el('h3', '', wf.view === 'compare' && wf.workspace !== null ? `${cwName(wf.workspace)}: ${name}` : name));
   return head;
 }
 
@@ -88,11 +92,15 @@ function wfLinks(links: ReadonlyArray<{ key: string; name: string; when: string 
 }
 
 // The plan check's part with a link to each step that is on and reads the plan beside it; none without
-// one. A click opens the step: on the rail the focus goes to its name, beside the text to its lines, and
-// where neither is there to Back.
+// one. A click opens the step: on the rail the focus goes to its name, beside the text to its lines, in
+// the comparison to its first value (cwStep), and where none of these is there to Back.
 function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElement[] {
   const links = (shown.planning?.steps ?? []).filter((step) => step.parent === stage.id && step.enabled).map((step) => ({ key: step.id, name: wpStepWords(step).name, when: '' }));
   return links.length === 0 ? [] : [wfPart('Also reads this plan', wfLinks(links, (key) => {
+    if (cwShows()) {
+      cwStep(key);
+      return;
+    }
     selectWorkflowStep(key, true);
     if (edOpen()) {
       yamlOpening();
@@ -108,8 +116,8 @@ function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElem
 // The details of what is selected, in order: what it does with its actor, when it runs, its
 // settings, what a step that reads the plan costs or the plan check's links to those steps
 // (wfAlsoReads), a planning stage's routes or a job step's routes and stops (wfStepStops), what the
-// overlay may change, its origin, with Show step IDs its ID, and an added step's way out (wsRemoval).
-// A message's are wlDetails.
+// overlay may change, its origin, with Show step IDs its ID, and, but in the comparison, an added step's
+// way out (wsRemoval). A message's are wlDetails.
 function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   if (found.kind === 'message') {
     return wlDetails(shown, found.message);
@@ -170,7 +178,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   if (wp.ids) {
     parts.push(wfStepId(step === null ? stage!.id : step.id));
   }
-  return step === null ? parts : [...parts, ...wsRemoval(shown, step)];
+  return step === null || wf.view === 'compare' ? parts : [...parts, ...wsRemoval(shown, step)];
 }
 
 // "Where you act": a link to each of the user's own steps, with when it runs.

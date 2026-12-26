@@ -15,7 +15,7 @@
 // of the line's own value marked. Any other line selects none. On an error the panel has its message.
 // Under both, two folds: the changed lines, and the whole workflow in force as read-only text, which
 // somebody who cannot edit has in the place of the text. First come the page's address, which names the view, and
-// the change from one view to the other (workflow-view.js draws the buttons). Every string of the answers is set as text. A classic
+// the change from one of the three views to another (workflow-view.js draws the buttons). Every string of the answers is set as text. A classic
 // script, loaded in order with defer, sharing the page's globals with the others. This file has no
 // import or export on purpose: the compiler keeps it a script, so its top-level names stay the page's
 // globals.
@@ -38,18 +38,18 @@ const wy: {
   folds: Set<string>;
 } = { area: null, at: 0, opening: true, kept: false, moved: false, row: null, show: false, drawn: null, folds: new Set() };
 
-// ---------- The two views and their address ----------
+// ---------- The three views and their address ----------
 
 // The page's address after #workflow: the entry it shows, once one is chosen, remembered or named by an
-// address, and the YAML view.
+// address, and the view but for the steps.
 function workflowQuery(): string {
   const params = new URLSearchParams();
   const asked = wfAsked();
   if (asked !== null) {
     params.set('ws', asked);
   }
-  if (wf.view === 'yaml') {
-    params.set('view', 'yaml');
+  if (wf.view !== 'steps') {
+    params.set('view', wf.view);
   }
   const text = params.toString();
   return text === '' ? '' : `?${text}`;
@@ -65,10 +65,13 @@ function wfLeaveEntry(): void {
 }
 
 // The page at such an address, opened or, where it is open, turned to it. The choice remembered stays.
+// Where the page knows that there is one workspace alone, the comparison's address leads to the steps;
+// before its first answer that decides (cwTaken).
 function readWorkflowQuery(query: string): void {
   const params = new URLSearchParams(query);
   const visiting = params.get('ws') || null;
-  const view = params.get('view') === 'yaml' ? 'yaml' : 'steps';
+  const named = params.get('view');
+  const view = named === 'yaml' || (named === 'compare' && (ui.screen !== 'workflow' || wf.workspaces.length === 0 || cwOffered())) ? named : 'steps';
   if (ui.screen !== 'workflow') {
     openWorkflow(null, visiting, view, true);
     return;
@@ -86,10 +89,11 @@ function readWorkflowQuery(query: string): void {
   setHash(true);
 }
 
-// The other view of the same entry, its draft and its step; chosen: by its button, which keeps the
+// Another view of the same entry, its draft and its step; chosen: by its button, which keeps the
 // focus and makes a history entry. The YAML view reads the file unless there are unsaved changes (or a
-// choice under way, which brings its text), after the page where that has the file's error; and the
-// steps read the page again where the text showed an error the page does not know of.
+// choice under way, which brings its text), after the page where that has the file's error; the other
+// two read the page again where the text showed an error the page does not know of; and the comparison
+// reads the other workspaces each time.
 function wfShow(view: typeof wf.view, chosen = true): void {
   if (wf.view === view) {
     return;
@@ -97,20 +101,30 @@ function wfShow(view: typeof wf.view, chosen = true): void {
   if (chosen) {
     wfLeaveEntry();
   }
+  const compared = wf.view === 'compare';
   wf.view = view;
+  cwOpening();
   if (chosen) {
     setHash();
   }
   const draft = edDraft();
   const kept = draft !== undefined && edDirty(draft);
   const invalid = wf.selection?.state === 'invalid';
-  if (wf.loading || wf.selection === null) {
+  if (compared && wf.loading && wf.selection !== null) {
+    // The comparison stays as drawn, with its controls off, while the page is read: the other views begin
+    // that read anew, as one of their own.
+    void loadWorkflowView();
+  } else if (wf.loading || wf.selection === null) {
+    if (!wf.loading) {
+      cwRead();
+    }
     renderWorkflow();
   } else if (!edOpen()) {
-    if (view === 'steps' && !kept && draft?.check?.valid === false && !invalid) {
+    if (view !== 'yaml' && !kept && draft?.check?.valid === false && !invalid) {
       void loadWorkflowView();
     } else {
       wf.wanted = kept && draft.check === null && wf.inspector ? wf.step : null;
+      cwRead();
       renderWorkflow();
       wfSync(true);
     }

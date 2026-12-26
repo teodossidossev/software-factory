@@ -1080,8 +1080,8 @@ pre.raw.doc .heading { font-weight: 700; }
 .gl-ticket dl { margin: 0; display: grid; grid-template-columns: minmax(120px, 40%) minmax(0, 1fr); gap: 4px 12px; font-size: 13px; }
 .gl-ticket dt { color: var(--muted); }
 .gl-ticket dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-/* Workflow: in Steps "Who does what", then the rail, in YAML the file's text, with the sticky details
-   panel beside it from 980 px; on a narrow screen the panel follows the rail or the text. */
+/* Workflow: in Steps "Who does what", then the rail, in Compare workspaces the table, in YAML the file's
+   text, with the sticky details panel beside it from 980 px; on a narrow screen the panel follows it. */
 .wf-who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
 .wf-wholabel { color: var(--muted); font-size: 13px; margin-right: 2px; }
 .wf-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 16px; align-items: start; min-width: 0; }
@@ -1207,8 +1207,8 @@ pre.raw.doc .heading { font-weight: 700; }
 .wy-again { margin-top: 6px; padding: 0 12px; }
 .wy-text { --wy-gutter: 4.5em; display: grid; margin-top: 8px; border-block: 1px solid var(--border); background: var(--panel-2); font: 12px/1.5 var(--mono); min-width: 0; }
 .wy-field:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
-/* No line above the two in this view: the panel begins where the text's card does. */
-:is(.wy-file, .wf-def) + .wf-inspector { top: 0; }
+/* No line above the two in this view and in the comparison: the panel begins where what is beside it does. */
+:is(.wy-file, .wf-def, .cw) + .wf-inspector { top: 0; }
 .wy-behind, .wy-field { grid-area: 1 / 1; min-width: 0; }
 .wy-layer { list-style: none; margin: 0; padding: 0; }
 .wy-layer li, .wy-field { box-sizing: border-box; padding: 0 12px 0 var(--wy-gutter); font: inherit; font-variant-ligatures: none; letter-spacing: normal; tab-size: 2; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; }
@@ -1253,6 +1253,46 @@ pre.raw.doc .heading { font-weight: 700; }
 .fm-changes { margin: 0; padding-left: 18px; max-height: 7.5em; overflow-y: auto; overflow-wrap: anywhere; }
 .fm-status.we-ok { color: var(--add); }
 .fm-status.we-warn { color: var(--warn); }
+/* Compare workspaces (workflow-compare.js). Each row is a block: its name, and under it a line for each
+   column with that column's name; of the head only a column that is not read shows. From 768 px, but
+   with more than six columns (.cw-blocks), it is a table whose columns are equally wide. */
+.cw { display: grid; gap: 8px; min-width: 0; }
+.cw p { margin: 0; overflow-wrap: anywhere; }
+.cw-only { justify-self: start; font-size: 13px; cursor: pointer; }
+.cw-refused { font-size: 13px; }
+.cw-same { color: var(--muted); }
+.cw-table { position: relative; min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); border-spacing: 0; font-size: 12.5px; overflow-wrap: anywhere; }
+.cw-table, .cw-table :is(thead, tbody, tr, th, td) { display: block; }
+.cw-table th { text-align: left; font-weight: 400; color: var(--muted); }
+.cw-table thead th { font-weight: 600; color: var(--fg); }
+.cw-table thead th:not(.cw-waits) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.cw-table .cw-waits { padding: 8px 12px 0; }
+.cw-table .cw-step th { padding: 12px 12px 2px; font-weight: 600; font-size: 13.5px; color: var(--fg); }
+.cw-table tbody tr:not(.cw-step) { padding: 4px 12px 8px; }
+.cw-table tbody + tbody { border-top: 1px solid var(--border); }
+.cw-table td { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; }
+.cw-table .cw-none { display: none; }
+.cw-col { flex: none; width: 40%; max-width: 180px; color: var(--muted); }
+.cw-state { display: block; margin: 2px 0; font-weight: 400; }
+/* A cell that takes the focus stays clear of the head above it. */
+.cw-cell { scroll-margin-top: 48px; }
+.cw-cell b { color: var(--fg); }
+.cw-cell.cw-open { outline: 2px solid var(--accent); }
+@media (min-width: 768px) {
+  .cw-table:not(.cw-blocks) { display: table; table-layout: fixed; width: 100%; }
+  .cw-table:not(.cw-blocks) thead { display: table-header-group; }
+  .cw-table:not(.cw-blocks) tbody { display: table-row-group; }
+  .cw-table:not(.cw-blocks) tr { display: table-row; }
+  .cw-table:not(.cw-blocks) :is(th, td) { display: table-cell; padding: 4px 8px; vertical-align: top; }
+  /* The words without a button stand on the first line of the buttons beside them. */
+  .cw-table:not(.cw-blocks) tbody th { padding-top: 6px; }
+  .cw-table:not(.cw-blocks) .cw-lacks { display: block; padding-top: 2px; }
+  /* At the very top of what scrolls, over its padding. */
+  .cw-table:not(.cw-blocks) thead th { position: sticky; top: -16px; z-index: 1; width: auto; height: auto; overflow: visible; clip-path: none; white-space: normal; padding-block: 8px; background: var(--panel); border-bottom: 1px solid var(--border-strong); border-radius: var(--radius) var(--radius) 0 0; }
+  .cw-table:not(.cw-blocks) .cw-step th { padding-top: 10px; }
+  .cw-table:not(.cw-blocks) tbody + tbody .cw-step th { border-top: 1px solid var(--border); }
+  .cw-table:not(.cw-blocks) .cw-col { display: none; }
+}
 /* A step of one's own (workflow-step.js): the installed skills under the search of "New step", each a
    button with its name and at most two lines of its description. */
 .ws-new { margin-top: 10px; }

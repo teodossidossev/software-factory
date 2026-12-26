@@ -10,7 +10,7 @@
 // kernel kills one of its processes for memory (the kernel may still pick sf serve itself), and
 // MemoryMax= from SF_SERVICE_MEMORY_MAX (75% by default, none with off; no swap limit).
 // Its environment is the PATH of the shell that ran the install (node, git, gh, claude and codex are found as there) and the directory settings set
-// in that shell; every other setting comes from auth.env, which sf serve reads. Logs go to
+// in that shell; every other setting comes from the settings files, which sf serve reads. Logs go to
 // journald. On a machine without systemd user services sf service says so, and sf serve works
 // without it. Run while the service's own sf serve answers, install rewrites the unit and restarts the
 // service; an sf serve started by hand refuses it. Next to it install writes the watchdog (sf health
@@ -88,9 +88,9 @@ export function serveBusyLines({ checks = [], handovers = [], revisions = [] }: 
 }
 
 export interface ServiceOptions {
-  // The environment of the shell that runs sf service, without what auth.env added.
+  // The environment of the shell that runs sf service, without what the settings files added.
   env: NodeJS.ProcessEnv;
-  // The settings that auth.env set (loadEnvFile): not the shell's, never copied nor named.
+  // The settings that the files set (loadEnvFile): not the shell's, never copied nor named.
   fromEnvFile?: readonly string[];
   // The absolute path of the installed sf.
   sf?: string;
@@ -211,8 +211,8 @@ function memoryDropinText(memoryMax: string): string {
   return [HEADER, '[Service]', 'OOMPolicy=continue', ...(memoryMax === 'off' ? [] : [`MemoryMax=${memoryMax}`]), ''].join('\n');
 }
 
-// The SF_* settings of the shell that the unit does not take: they belong in auth.env. The memory
-// setting is not one of them: install writes it into the memory drop-in.
+// The SF_* settings of the shell that the unit does not take: they belong in the settings files. The
+// memory setting is not one of them: install writes it into the memory drop-in.
 export function uncopiedSettings(env: NodeJS.ProcessEnv, fromEnvFile: readonly string[] = []): string[] {
   return Object.keys(env).filter((name) => name.startsWith('SF_') && name !== MEMORY_MAX_SETTING && env[name] !== undefined && !(COPIED_SETTINGS as readonly string[]).includes(name) && !fromEnvFile.includes(name)).sort();
 }
@@ -335,7 +335,7 @@ class Service {
     this.#print(`Wrote ${this.memoryDropin} (OOMPolicy=continue, ${memoryMax === 'off' ? `no MemoryMax: ${MEMORY_MAX_SETTING}=off` : `MemoryMax=${memoryMax}`}).`);
     const uncopied = uncopiedSettings(this.#o.env, this.#o.fromEnvFile);
     if (uncopied.length > 0) {
-      this.#print(`Not copied into the unit: ${uncopied.join(', ')}. Put them in auth.env (sf info shows where it is), which the service reads.`);
+      this.#print(`Not copied into the unit: ${uncopied.join(', ')}. Put them in secrets.env or machine.env (sf info shows where they are), which the service reads.`);
     }
     await this.#lingerWarning();
     await this.#must('daemon-reload');

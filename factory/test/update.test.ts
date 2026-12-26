@@ -1154,13 +1154,13 @@ test('the CLI: an invalid SF_SERVICE_MEMORY_MAX refuses a normal sf update befor
   assert.match(abandoned.stdout, /There is no updating marker; nothing to abandon\./);
 });
 
-test('the CLI: the npm of sf update gets no SF_* variable, neither the shell\'s nor one of auth.env, and everything else as it was', { timeout: 60_000 }, async () => {
+test('the CLI: the npm of sf update gets no SF_* variable, neither the shell\'s nor one of secrets.env, and everything else as it was', { timeout: 60_000 }, async () => {
   const r = await repos('npm-env');
   const fixture = await isolatedInstall(r);
   await push(r, 'newer', { 'factory/package-lock.json': '{"lockfileVersion":3,"packages":{}}\n' });
   const env = await newEnv('update-npm-env');
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), 'SF_GITHUB_TOKEN=github-secret\nSF_GITLAB_TOKEN=gitlab-secret\nSF_NTFY_URL=http://127.0.0.1:1/topic\nOTHER_TOKEN=other\n');
+  await writeFile(join(env.config, 'secrets.env'), 'SF_GITHUB_TOKEN=github-secret\nSF_GITLAB_TOKEN=gitlab-secret\nSF_NTFY_URL=http://127.0.0.1:1/topic\nOTHER_TOKEN=other\n');
   // Each call of npm: its arguments and its environment, as one line of JSON.
   const npmLog = join(fixture.gitBin, 'npm.log');
   await writeFile(join(fixture.gitBin, 'npm'), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(npmLog)}, JSON.stringify([process.argv.slice(2).join(' '), process.env]) + '\\n');\n`);
@@ -1182,7 +1182,7 @@ test('the CLI: the npm of sf update gets no SF_* variable, neither the shell\'s 
   }
 });
 
-test('the CLI: sf update --auto that fails before the update begins holds the run queue and tells the user, for an invalid SF_SERVICE_MEMORY_MAX and a broken auth.env, whose line it does not show; without sf serve it still tells', { timeout: 120_000 }, async () => {
+test('the CLI: sf update --auto that fails before the update begins holds the run queue and tells the user, for an invalid SF_SERVICE_MEMORY_MAX and a broken secrets.env, whose line it does not show; without sf serve it still tells', { timeout: 120_000 }, async () => {
   const r = await repos('auto-preflight');
   const fixture = await isolatedInstall(r);
   const received: Array<{ title: unknown; priority: unknown; body: string }> = [];
@@ -1218,13 +1218,14 @@ test('the CLI: sf update --auto that fails before the update begins holds the ru
 
     assert.equal((await runCli(env, ['queue', 'release'])).code, 0);
     await mkdir(env.config, { recursive: true });
-    await writeFile(join(env.config, 'auth.env'), 'SF_NTFY_TOKEN a-secret-value\n');
+    await writeFile(join(env.config, 'secrets.env'), 'SF_NTFY_TOKEN a-secret-value\n');
     const broken = await runSf(fixture.cli, sfEnv, ['update', '--auto']);
-    const words = 'invalid_env_file: auth.env has a line that is not KEY=VALUE; correct it.';
+    const words = 'invalid_env_file: secrets.env has a line that is not KEY=VALUE; correct it.';
     assert.deepEqual([broken.code, broken.stderr], [1, `sf: ${words}\n`]);
     assert.equal((await store.read()).hold_reason, `auto_land: the update failed: ${words}`);
     assert.deepEqual(received.slice(1).map(({ body }) => body), [`${words}${second}`]);
     assert.doesNotMatch(broken.stdout, /a-secret-value/);
+    await rm(join(env.config, 'secrets.env'));
 
     // The file that failed is named, whichever of them it is; one that cannot be read and one that says
     // where the files are keep the words of loadEnvFile.
@@ -1244,7 +1245,6 @@ test('the CLI: sf update --auto that fails before the update begins holds the ru
     await mkdir(machine);
     await told('machine.env could not be read.');
     await rm(machine, { recursive: true });
-    await rm(join(env.config, 'auth.env'));
     received.splice(2);
 
     // A Git that does not start is told as that, not as an install in no clone; the hold in force stays.

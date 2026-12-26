@@ -3455,7 +3455,7 @@ const MESSAGES = ['insert_after:', ...sends('tell_boss', 'SF_BOSS_SECRET', '{tic
 const ADDRESSES = { SF_TEAM_SECRET: true, SF_BOSS_SECRET: false };
 const AT_MERGE = 'Sends this text after every merge in app, however the factory learns of it: its own merge, the Merge button, or a merge at your Git host.';
 const TRIED = 'A message that does not get through is tried again after 5 minutes and once more 15 minutes later. Then you are told. The merge stays as it is.';
-const NO_BOSS = 'auth.env has no https address under SF_BOSS_SECRET. Until it has one, nothing is sent: add the line.';
+const NO_BOSS = 'There is no https address under SF_BOSS_SECRET. Until there is one, nothing is sent: add the line to secrets.env.';
 const TEMPLATES = 'Nothing: what comes after the job is the template\'s.';
 // The details' text in order, a part's under its heading.
 const saysAll = (page: Page): Array<string | string[]> => (inspector(page).children as FakeElement[]).slice(1).map((node) => (node.className === 'wf-part' ? node.children.map((child) => child.textContent) : node.textContent));
@@ -3566,7 +3566,7 @@ test('workflow after the job: a message\'s details: what it sends with a sample,
   const TEXTS = { tell_boss: ['{ticket} is merged.', 'APP-12 is merged.'], tell_team: ['{ticket} is merged: {title}\n{link}', 'APP-12 is merged: Greet the whole world\nhttps://git.example/app/12'] } as const;
   const said = (id: keyof typeof TEXTS, to: string, ...address: string[]): unknown[] => [
     `Factory ${AT_MERGE}`, ['Text', TEXTS[id][0], 'It knows {ticket}, {title} and {link}.', 'Like this:', TEXTS[id][1]],
-    ['Sent to', `the address in ${to}, a line of auth.env`, ...address], TRIED, 'Added in workflows/app.yaml',
+    ['Sent to', `the address in ${to}, a line of secrets.env or machine.env`, ...address], TRIED, 'Added in workflows/app.yaml',
   ];
   const page = await openSteps(selection, { addresses: ADDRESSES }, '#workflow/tell_team');
   assert.deepEqual([detailsTitle(page), saysAll(page)], ['Tell team', said('tell_team', 'SF_TEAM_SECRET', 'The address is set.')]);
@@ -3626,7 +3626,7 @@ test('workflow after the job: a message\'s last results stand between where it g
   const page = await openPage('#workflow/tell_team', { Date: Noon });
   reads(page).at(-1)!.respond(200, { ...editable(selection), form: OWN, addresses: ADDRESSES, last_messages: { tell_team: results, tell_boss: [] } });
   await page.flush();
-  assert.deepEqual(saysAll(page).slice(2), [['Sent to', 'the address in SF_TEAM_SECRET, a line of auth.env', 'The address is set.'], ['Last messages', ...lines], TRIED, 'Added in workflows/app.yaml']);
+  assert.deepEqual(saysAll(page).slice(2), [['Sent to', 'the address in SF_TEAM_SECRET, a line of secrets.env or machine.env', 'The address is set.'], ['Last messages', ...lines], TRIED, 'Added in workflows/app.yaml']);
   const links = partOf(page, 'Last messages')!.querySelectorAll('a');
   const runOf = ({ run }: MessageHistoryItem): string => new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'medium' }).format(new Date(run));
   assert.deepEqual(links.map((link) => [link.textContent, link.href, link.getAttribute('aria-label')]), [
@@ -3648,9 +3648,9 @@ test('workflow after the job: a message\'s last results stand between where it g
     source(page).dispatch('click');
     return [detailsTitle(page), ...saysAll(page).slice(-4)];
   });
-  const team = ['Sent to', 'the address in SF_TEAM_SECRET, a line of auth.env', 'The address is set.'];
+  const team = ['Sent to', 'the address in SF_TEAM_SECRET, a line of secrets.env or machine.env', 'The address is set.'];
   assert.deepEqual(besides.map((said) => said.slice(0, -2)), [
-    ['Tell boss', ['Sent to', 'the address in SF_BOSS_SECRET, a line of auth.env', NO_BOSS], ['Last messages', NONE_YET]], ['Tell team', team, ['Last messages', ...lines]],
+    ['Tell boss', ['Sent to', 'the address in SF_BOSS_SECRET, a line of secrets.env or machine.env', NO_BOSS], ['Last messages', NONE_YET]], ['Tell team', team, ['Last messages', ...lines]],
     ['Tell all', ['Text', 'Merged.', 'It knows {ticket}, {title} and {link}.', 'Like this:', 'Merged.'], team],
   ]);
   assert.deepEqual(besides.map((said) => said.at(-2)), [TRIED, TRIED, TRIED]);
@@ -4562,7 +4562,7 @@ test('workflow comparison: its address opens it, with one workspace the steps in
 test('workflow comparison: the part after the job has no row, with messages in one workspace alone too; Steps opened after a cell say of a message\'s address what the read of that cell\'s workspace found, without a new read', async () => {
   const saved = process.env.SF_ENV_FILE;
   const folder = await mkdtemp(join(tmpdir(), 'sf-compare-addresses-'));
-  process.env.SF_ENV_FILE = join(folder, 'auth.env');
+  process.env.SF_ENV_FILE = join(folder, 'secrets.env');
   try {
     await writeFile(process.env.SF_ENV_FILE, 'SF_APP_SECRET=https://hooks.example/app\n');
     const tells = (to: string): string => `${STARTER}insert_after:\n${sends('tell_team', to, '{ticket} is merged.').join('\n')}\n`;
@@ -4576,8 +4576,8 @@ test('workflow comparison: the part after the job has no row, with messages in o
         stepButton(page, 'tell_team').click();
         return partOf(page, 'Sent to')!.children.slice(1).map((node) => node.textContent);
       };
-      const WEB = ['the address in SF_WEB_SECRET, a line of auth.env', 'auth.env has no https address under SF_WEB_SECRET. Until it has one, nothing is sent: add the line.'];
-      const APP = ['the address in SF_APP_SECRET, a line of auth.env', 'The address is set.'];
+      const WEB = ['the address in SF_WEB_SECRET, a line of secrets.env or machine.env', 'There is no https address under SF_WEB_SECRET. Until there is one, nothing is sent: add the line to secrets.env.'];
+      const APP = ['the address in SF_APP_SECRET, a line of secrets.env or machine.env', 'The address is set.'];
       await press(page, `cell:web:${EFFORT}`);
       await pickView(page, 'steps');
       assert.deepEqual([world.waiting(page), selected(page), rowOf(page, 'tell_team').querySelector('.wp-offtag')?.textContent, address()], [[], 'web', 'no address', WEB]);
@@ -4657,7 +4657,7 @@ const ADDS_APP = `${effortFile('max')}insert_after:\n  - after: implement\n    s
 const ADDED = { plan_words: { entry: '_shared', line: 4, name: 'Plan words' }, 'human-review': { entry: 'app', line: 7, name: 'Human review' }, tell_boss: { entry: 'app', line: 9, name: 'Tell boss' } } as const;
 type Added = keyof typeof ADDED;
 const linkTo = (id: Added): string => `#workflow?ws=${ADDED[id].entry}&view=yaml&step=${id}`;
-// These files' world; its answers look for the message's address in no auth.env.
+// These files' world; its answers look for the message's address in no settings file.
 async function withAdded(work: (world: World) => Promise<void>, options: Parameters<typeof withWorld>[2] = {}): Promise<void> {
   const saved = process.env.SF_ENV_FILE;
   process.env.SF_ENV_FILE = '';

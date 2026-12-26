@@ -61,7 +61,7 @@ test('a continuing job starts from origin/<continues>, is rebased onto its moved
   });
   const env = await newEnv('continues-approve');
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=github_pat_TEST\nSF_GITHUB_API=${fake.url}\n`);
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=github_pat_TEST\nSF_GITHUB_API=${fake.url}\n`);
   const { repo, origin, tip, move } = await continuedRepo(env, 'continues-approve');
   await putContinuingTask(env, repo);
   await script(env, [{ write: { 'README.md': 'hello world\n' } }, { write: { '.software-factory/T-1.mr.md': mrText(TITLE) } }]);
@@ -124,7 +124,7 @@ test('with merge requests off, Approve of a continuing job is refused with the f
   });
   const env = await newEnv('continues-moved');
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=github_pat_TEST\nSF_GITHUB_API=${fake.url}\n`);
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=github_pat_TEST\nSF_GITHUB_API=${fake.url}\n`);
   const { repo, origin, tip, move } = await continuedRepo(env, 'continues-moved');
   await putContinuingTask(env, repo);
   // Written straight to disk: write_task would refuse it already.

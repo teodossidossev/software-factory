@@ -838,18 +838,19 @@ test('PW-5: sf planner waiting exits 0 with no stdin, for an unknown workspace a
 
     // An environment file that is malformed, or cannot be read (a folder): one stderr line naming
     // the file only (never its line), exit 0, nothing sent. Another command still fails on it.
-    const envFile = join(env.config, 'auth.env');
+    const envFile = join(env.config, 'secrets.env');
     await mkdir(env.config, { recursive: true });
     await writeFile(envFile, 'SF_NTFY_TOKEN secret-in-a-broken-line\n');
     for (const args of [['planner', 'waiting', 'app'], ['planner', 'waiting', 'app', 'permission']]) {
       const broken = await runCli(env, args);
-      assert.deepEqual([broken.code, broken.stdout, broken.stderr], [0, '', 'sf planner waiting: auth.env could not be read.\n'], args.join(' '));
+      assert.deepEqual([broken.code, broken.stdout, broken.stderr], [0, '', 'sf planner waiting: secrets.env could not be read.\n'], args.join(' '));
     }
     assert.equal((await runCli(env, ['planner', 'setup', 'app'])).code, 1);
     await rm(envFile);
     await mkdir(envFile);
     const unreadable = await runCli(env, ['planner', 'waiting', 'app']);
-    assert.deepEqual([unreadable.code, unreadable.stderr], [0, 'sf planner waiting: auth.env could not be read.\n']);
+    assert.deepEqual([unreadable.code, unreadable.stderr], [0, 'sf planner waiting: secrets.env could not be read.\n']);
+    await rm(envFile, { recursive: true });
     // The file that failed is named, whichever of them it is; one that says where the files are, in the
     // words that say what to do.
     for (const [text, words] of [

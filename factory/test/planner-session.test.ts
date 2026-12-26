@@ -26,7 +26,7 @@ async function writeClaude(bin: string, body: string): Promise<void> {
   await chmod(join(bin, 'claude'), 0o755);
 }
 
-// Workspace app with its planning copy set up and trusted, auth.env with Anthropic credentials, and
+// Workspace app with its planning copy set up and trusted, secrets.env with Anthropic credentials, and
 // a fake script and claude first on PATH. The fake script logs as script.log, runs its command with
 // sh -c in the background, its own input passed on (a background command gets /dev/null otherwise),
 // and, like the real one, ignores SIGTERM; its child does not.
@@ -40,7 +40,7 @@ async function sessionEnv(name: string): Promise<{ env: Env; copy: string; bin: 
   await writeFile(join(copy, '.claude', 'planning-copy.md'), '# Planning copy of `app`\n');
   await mkdir(join(env.home, 'cc'));
   await trust(env, copy);
-  await writeFile(join(env.config, 'auth.env'), 'ANTHROPIC_API_KEY=test-anthropic\nCLAUDE_CODE_OAUTH_TOKEN=test-oauth\n');
+  await writeFile(join(env.config, 'secrets.env'), 'ANTHROPIC_API_KEY=test-anthropic\nCLAUDE_CODE_OAUTH_TOKEN=test-oauth\n');
   const bin = join(temp, `${name}-bin`);
   await mkdir(bin);
   const log = join(bin, 'script.log');

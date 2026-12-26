@@ -101,7 +101,7 @@ refused), and the factory's test command passed in a sandbox without network on 
 
 - **The agent that writes code works in a sandbox.**
   - It cannot read your home directory except the paths its tools need.
-  - It cannot reach your keys, `auth.env`, SSH, the dashboard token, or other jobs.
+  - It cannot reach your keys, the settings files, SSH, the dashboard token, or other jobs.
   - It cannot reach the session bus, docker or the Tailscale daemon.
   - The agent sees no host `/tmp`: no other program's sockets, no other session's output.
   - It writes only in its own worktree. Its file tools write nothing in the worktree's `.git` or
@@ -382,7 +382,7 @@ refused), and the factory's test command passed in a sandbox without network on 
   the classic engine), every agent step (the Implementer's turns, the MR text, the rebase's
   conflict turn, the Claude review, the Codex gate, Simplify and the last review) runs in its own
   bubblewrap wrapper, built by role:
-  - the system read-only and a private `/tmp`; the factory's settings folder (with `auth.env`), its
+  - the system read-only and a private `/tmp`; the factory's settings folder, its
     state folder (job records, snapshots, other jobs) and the provider homes (`~/.claude`,
     `~/.codex`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and the real folders their links lead to)
     hidden, and every path the job's classic sessions are denied reading (your other credentials,
@@ -631,8 +631,8 @@ refused), and the factory's test command passed in a sandbox without network on 
     the pull request's link are filled in. It goes to an `https` address only, and no redirect is
     followed. A user and a password in the address go along as the request's credential.
   - Whoever may edit the workspace's own settings file chooses the text and the name of the address. Only
-    an environment file gives the address itself, never a workflow file: the first of `secrets.env`,
-    `machine.env` and `auth.env` that has its name, or the one file that `SF_ENV_FILE` names. The file that
+    an environment file gives the address itself, never a workflow file: the first of `secrets.env` and
+    `machine.env` that has its name, or the one file that `SF_ENV_FILE` names. The file that
     all workspaces share cannot hold a message, and no Task can change one.
   - A `<`, `>` or `&` in the title or the link is escaped, so a title cannot become a link or call people
     in the chat.

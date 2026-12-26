@@ -41,7 +41,7 @@ review, the simplification pass, the last review, the Task check):
 
 | What | Why it matters |
 | --- | --- |
-| The factory's config directory and the env file it loads (`auth.env`) | every token: Git hosts, notifications |
+| The factory's config directory and the settings files it loads | every token: Git hosts, notifications |
 | The state directory, whole: `sf.sock`, `dashboard-token`, `mcp-token`, `jobs/`, `checks/`, `queue.json`, the logs, the worktrees | `sf.sock` and the tokens accept approve, accept and merge; the jobs hold every Report and review |
 | The worktree root, whole, also when `SF_WORKTREE_ROOT` puts it outside the state directory: every other job's worktree, in every workspace | another ticket's work in progress |
 | Other workspaces' checkouts (from the registry) | other repositories |
@@ -320,7 +320,7 @@ before the MR text, on the reviewed worktree, or, with `test_merged`, on the rev
 into its target in a temporary worktree:
 
 - the whole file system read-only, and every path of the table above hidden: a directory shows as
-  empty, a file as empty (`/dev/null`). So `auth.env`, `sf.sock` and the tokens are out of reach;
+  empty, a file as empty (`/dev/null`). So the settings files, `sf.sock` and the tokens are out of reach;
 - `/run` hidden too, with the Unix sockets in it (your D-Bus and systemd user manager, the SSH and
   keyring agents, Docker): through them a command could start a process outside the sandbox;
 - only the job's worktree and a private `/tmp` writable (with `test_merged`, a run on the merge has

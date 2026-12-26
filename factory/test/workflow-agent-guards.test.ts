@@ -69,7 +69,7 @@ async function fixture(role: ProtectedPathInput['role'] = 'implementer', snapsho
   for (const dir of [join(worktree, 'factory', 'workflows'), join(worktree, 'src'), jobDir, join(configDir, 'workflows'), join(home, '.claude'), join(home, '.codex')]) {
     await mkdir(dir, { recursive: true });
   }
-  await writeFile(join(configDir, 'auth.env'), 'SF_TOKEN=secret\n');
+  await writeFile(join(configDir, 'secrets.env'), 'SF_TOKEN=secret\n');
   await writeFile(join(home, '.claude', '.credentials.json'), '{"token":"t"}');
   await writeFile(join(worktree, 'factory', 'workflows', 'a.yaml'), 'a\n');
   await writeFile(join(worktree, 'factory', 'workflows', 'b.yaml'), 'b\n');
@@ -389,7 +389,7 @@ test('real bwrap: hidden descendants stay hidden, the grant writes one file and 
   const granted = writing.grants[0]!;
   assert.notEqual(inBwrap(protectedMounts(writing), `touch '${join(input.worktree, '.git', 'config')}'`).status, 0, '.git stays read-only');
   const sibling = join(input.worktree, 'factory', 'workflows', 'b.yaml');
-  const secret = join(input.configDir, 'auth.env');
+  const secret = join(input.configDir, 'secrets.env');
   const credential = join(input.home, '.claude', '.credentials.json');
   const before = await readFile(credential);
   const hiddenRun = inBwrap(protectedMounts(writing), `test ! -e '${secret}' && test ! -e '${credential}' && test ! -e '${join(input.jobDir, 'workflow.snapshot.json')}' && echo hidden`);

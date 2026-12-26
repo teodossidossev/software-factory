@@ -116,8 +116,9 @@ sf service status      # the unit's state; logs: journalctl --user -u software-f
 `sf service install` writes `~/.config/systemd/user/software-factory.service` with the `PATH` of
 the shell you run it in (so `node`, `git`, `claude` and `codex` are found as there) and the
 directory settings set there (`SF_STATE_DIR`, `SF_CONFIG_DIR`, …); every other setting belongs in
-`auth.env`, and it names the `SF_*` variables of your shell it did not copy. It warns when user
-lingering is off (a logout would stop the service) and tells you `loginctl enable-linger`.
+`secrets.env` or `machine.env`, and it names the `SF_*` variables of your shell it did not copy. It
+warns when user lingering is off (a logout would stop the service) and tells you
+`loginctl enable-linger`.
 `systemctl --user stop software-factory` and a restart leave running jobs running (the unit has
 `KillMode=process`). Running `sf service install` again while the service runs (for example after
 an update changed the unit) rewrites the unit and restarts the service; jobs keep running. It waits
@@ -146,7 +147,7 @@ the root, `factory/bin/sf`, or `sf` on your `PATH`).
 
 | Location | Contents |
 | --- | --- |
-| `~/.config/software-factory/` (`SF_CONFIG_DIR`) | `workspaces.json` (the workspaces), `auth.env` (the settings), `rules/` (your coding rules), `tunnel-runtime.key` (the tunnel's key) |
+| `~/.config/software-factory/` (`SF_CONFIG_DIR`) | `workspaces.json` (the workspaces), `secrets.env` and `machine.env` (the settings), `rules/` (your coding rules), `tunnel-runtime.key` (the tunnel's key) |
 | `~/.local/state/software-factory/` (`SF_STATE_DIR`) | `jobs/<workspace>/<ticket>/` (each job: `job.json`, `events.jsonl`, `iterations/`, `ledger.json`, `mr.md`, `runner.log`), archived jobs as `<ticket>.<stamp>/`, `queue.json`, `checks/` (Task checks), `tickets/` (ticket history), `requests/` (your New ticket words), `pins.json` (only on an older install: the pins of the removed Point mode, kept as legacy data that the factory never reads, changes or deletes), `locks/`, `tmp/`, `sf.sock` (while `sf serve` runs), `dashboard-token`, `state-version` (the state's format), `update.log` and, while `sf update` runs, `updating` |
 | `~/.local/state/software-factory/worktrees/<workspace>/<ticket>/` (`SF_WORKTREE_ROOT`) | each job's worktree, while the job needs it |
 | `.software-factory/` in each workspace's checkout | the Task files `<ticket>.md`, their images `<ticket>/`, the MR texts, `archive/`; excluded from Git through `.git/info/exclude` |
@@ -158,9 +159,9 @@ with `sf watch` or the job's Stream).
 
 ## The first start
 
-1. **Settings (optional).** Create `~/.config/software-factory/auth.env` with the settings you want
-   ([Configuration](configuration.md#the-environment-file-authenv)); without it every default
-   applies.
+1. **Settings (optional).** Put secrets in `secrets.env` and other settings in `machine.env` under
+   `~/.config/software-factory/` ([Configuration](configuration.md#the-settings-files-secretsenv-machineenv)).
+   If both files are absent, the defaults apply to settings you leave unset in the shell.
 
 2. **Start it.**
 

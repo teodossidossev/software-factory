@@ -45,7 +45,7 @@ the sentence, the full finding texts and the factory's raw message.
 | Push again | Push again | `sf approve my-app APP-12` | The push again, after a failed push. |
 | Restart | Restart… | `sf restart my-app APP-12 [--keep-files]` | A new job from the current Task file on a fresh worktree and branch. |
 | Abort | Abort… | `sf abort my-app APP-12 [--discard]` | Ends the job; the branch and the worktree stay (`--discard` removes both). |
-| Raise a limit | | edit `~/.config/software-factory/auth.env`, restart `sf serve`, then act | Rarely needed: at `iteration_limit`, `gate_rounds` and `gate_budget`, *Tell it to go on* (or any message) starts the count again without a setting. To change a limit for every job: a stopped job's next runner starts with `sf serve`'s settings, so restart `sf serve` before you answer the job. On the workflow engine write the number under `limits:` in the workspace's workflow file or in the shared one ([The limits of the reviews](#the-limits-of-the-reviews)); it reaches the jobs started afterwards, and a job keeps the one it started with. |
+| Raise a limit | | edit `~/.config/software-factory/machine.env`, restart `sf serve`, then act | Rarely needed: at `iteration_limit`, `gate_rounds` and `gate_budget`, *Tell it to go on* (or any message) starts the count again without a setting. To change a limit for every job: a stopped job's next runner starts with `sf serve`'s settings, so restart `sf serve` before you answer the job. On the workflow engine write the number under `limits:` in the workspace's workflow file or in the shared one ([The limits of the reviews](#the-limits-of-the-reviews)); it reaches the jobs started afterwards, and a job keeps the one it started with. |
 
 ## Technical failures: the factory tries once by itself
 
@@ -116,7 +116,7 @@ limits:
 
 Each can stand alone, but the token budget always needs both its numbers. A workspace's file that
 says `extends: shared` instead keeps the shared file's other values. A limit that neither file sets
-comes from its setting when `auth.env` has it (`SF_MAX_ITERATIONS`, `SF_GATE_MAX_ROUNDS`,
+comes from its setting when the settings files have it (`SF_MAX_ITERATIONS`, `SF_GATE_MAX_ROUNDS`,
 `SF_GATE_MAX_TOKENS`), else from the workflow template. A change reaches the jobs started
 afterwards; a job keeps the limits it started with. A job that started without limits of its own,
 and every job on the classic engine, goes by the settings.
@@ -158,7 +158,7 @@ and every job on the classic engine, goes by the settings.
 | `mr_serve_restarted` | MR preparation interrupted · Retry | `sf serve` started while the job was `preparing_mr` and its runner was gone. | Retry. |
 | `mr_interrupted` | MR preparation interrupted · Retry | You paused the job just as MR preparation began. | Retry. |
 | `fetch_failed` | Fetch failed · Retry | `git fetch origin <base>` failed or took over 60 s (at Clean). | Check the network and your Git credentials, then Retry. |
-| `guard_hit`, `guard_terms_invalid`, `guard_failed` | Guard stopped the MR · Retry | The guard found text that must not be published, or could not read its terms or `auth.env` ([Configuration: the guard](configuration.md#the-guard)). | Tell the Implementer how to word it (Send), or fix the file and Retry (`sf retry`). |
+| `guard_hit`, `guard_terms_invalid`, `guard_failed` | Guard stopped the MR · Retry | The guard found text that must not be published, or could not read its terms or a settings file ([Configuration: the guard](configuration.md#the-guard)). | Tell the Implementer how to word it (Send), or fix the file and Retry (`sf retry`). |
 | `tests_unavailable` | Tests could not run · Retry | The workspace's `test_command` could not run: `bwrap` (bubblewrap) is missing or its sandbox did not start, or the command exited with 126 or 127 (not executable, not found). The reason is the message's first line. A workspace without a `test_command` stops here on the workflow engine; the job's Stream says so at the start. | Fix it on this machine (install bubblewrap, install the dependencies in the worktree, correct `test_command` in `workspaces.json`), then Retry (`sf retry`): the tests run again. Or Accept and prepare MR without tests (on the classic engine only), or Send. Add the command in `workspaces.json`, then run `sf retry`. |
 | `e2e_unavailable` | E2E specs could not run · Retry | The workspace's `e2e_command` could not run: a port of `e2e_ports` did not answer before the run, or stopped answering during a run that failed; the e2e lock or the sandbox failed; or the command exited with 126 or 127 (not executable, not found, or the command says it cannot run). The reason is the message's first line. | Start the backend, or fix the command or the tools it needs (`e2e_command` in `workspaces.json`, a tool folder of your home directory in `SF_SANDBOX_ALLOW_READ`), then Retry (`sf retry`): the e2e specs run again. Or Accept and prepare MR without e2e specs (on the classic engine only), or Send. |
 | `command_unavailable` | A command could not run · Retry | On the workflow engine: a command of the workspace started in its sandbox but could not run. The test command, the e2e command or the command of the paired screenshots exited with 126 or 127 (not executable, not found, or the command says it cannot run), or a port of `e2e_ports` stopped answering during an e2e run that failed. The reason is the message's first line; at the test and e2e commands the second line names the command. | Fix it on this machine (install the dependencies, start the backend, correct the command in `workspaces.json`), then Retry (`sf retry`): the step runs again. Or Abort. There is no Accept here. |
@@ -245,8 +245,8 @@ job stays `pushed` (or where it was) and the answer says why.
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `mr_token_missing` | No token for the workspace's host. | Set `SF_GITHUB_TOKEN` or `SF_GITLAB_TOKEN` in `auth.env`, restart `sf serve`. |
-| `mr_host_unsupported` | `origin` names no GitHub or GitLab repository; or it is on a host other than `github.com` and `gitlab.com` while `SF_GITLAB_URL` is not set ("<host> is not GitHub or gitlab.com; if it is a GitLab, set SF_GITLAB_URL to its API (https://<host>/api/v4)"); or on a host other than `SF_GITLAB_URL`'s. No token is sent to that host. | For a self-hosted GitLab, set `SF_GITLAB_URL` to its API in `auth.env` and restart `sf serve`; otherwise open the merge request yourself, or fix `SF_GITLAB_URL`. |
+| `mr_token_missing` | No token for the workspace's host. | Set `SF_GITHUB_TOKEN` or `SF_GITLAB_TOKEN` in `secrets.env`, restart `sf serve`. |
+| `mr_host_unsupported` | `origin` names no GitHub or GitLab repository; or it is on a host other than `github.com` and `gitlab.com` while `SF_GITLAB_URL` is not set ("<host> is not GitHub or gitlab.com; if it is a GitLab, set SF_GITLAB_URL to its API (https://<host>/api/v4)"); or on a host other than `SF_GITLAB_URL`'s. No token is sent to that host. | For a self-hosted GitLab, set `SF_GITLAB_URL` to its API in `machine.env` and restart `sf serve`; otherwise open the merge request yourself, or fix `SF_GITLAB_URL`. |
 | `mr_auth_failed` | The host refused the token (401). | Renew the token and its permissions. |
 | `mr_host_error` | The host refused the request (its status and words), or redirected. | Read the host's words. |
 | `mr_host_unreachable` | The host did not answer within 30 s. | Try again later. |

@@ -3,7 +3,7 @@
 // of a workspace (lastMessagesOf, on the Workflow page). Both come from the record in the archived job's
 // folder, by the reader that the sender goes by (src/landing-message-parts.ts), and are only read here.
 //
-// The projection is an allowlist: no result has the name of the line in auth.env that has the address. In a
+// The projection is an allowlist: no result has the setting name for the address. In a
 // reason "[redacted]" stands in its place, and one sentence without it where there was no address. The
 // address itself is not in the record.
 import { constants, type Stats } from 'node:fs';
@@ -30,7 +30,7 @@ export type MessageView = {
 // links the archived run.
 export type MessageHistoryItem = { ticket: string; run: string } & Omit<MessageView, 'text'>;
 
-const NO_ADDRESS = 'No https address is set in auth.env.';
+const NO_ADDRESS = 'No https address is set in secrets.env or machine.env.';
 const REDACTED = '[redacted]';
 // How many results of a message its history has.
 const LAST_RESULTS = 3;

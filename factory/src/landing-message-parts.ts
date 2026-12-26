@@ -43,7 +43,7 @@ export const messageNextAt = (attempts: number, attemptedAt: string | null): num
   attemptedAt === null || attempts < 1 || attempts >= MAX_TRIES ? null : Date.parse(attemptedAt) + WAITS_MS[attempts]!);
 
 // The reason of a try that found no address under the message's name.
-export const noAddressReason = (name: string): string => `${name} has no https address in auth.env.`;
+export const noAddressReason = (name: string): string => `${name} has no https address in secrets.env or machine.env.`;
 
 // The folders in a folder, by name, none of them a symbolic link; none when it does not exist.
 export async function folders(dir: string): Promise<string[]> {

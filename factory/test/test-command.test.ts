@@ -279,7 +279,7 @@ if (process.env[CHILD] !== undefined) {
     await mkdir(config, { recursive: true });
     await mkdir(join(state, 'jobs'), { recursive: true });
     await mkdir(own, { recursive: true });
-    await writeFile(join(config, 'auth.env'), 'GITHUB_TOKEN=sf152-secret-value\n');
+    await writeFile(join(config, 'secrets.env'), 'GITHUB_TOKEN=sf152-secret-value\n');
     await writeFile(join(state, 'jobs', 'job.json'), '{}\n');
     const denials = await pathDenials({
       session: 'job', workspace: 'app', checkout: worktree, worktree: own, stateDir: state, worktreeRoot, configDir: config,
@@ -376,7 +376,7 @@ if (process.env[CHILD] !== undefined) {
     const own = join(worktreeRoot, 'app', 'T-1');
     await mkdir(config, { recursive: true });
     await mkdir(own, { recursive: true });
-    await writeFile(join(config, 'auth.env'), 'GITHUB_TOKEN=sf128-secret-value\n');
+    await writeFile(join(config, 'secrets.env'), 'GITHUB_TOKEN=sf128-secret-value\n');
     await writeFile(join(state, 'mcp-token'), 'sf128-token\n');
     const socket = join(state, 'sf.sock');
     const server = createServer();
@@ -393,12 +393,12 @@ if (process.env[CHILD] !== undefined) {
         session: 'job', workspace: 'app', checkout: worktree, worktree: own, stateDir: state, worktreeRoot, configDir: config,
         env: { HOME: join(root, 'home'), SF_CONFIG_DIR: config },
       });
-      assert.ok(denials.sandbox.denyRead.includes(join(config, 'auth.env')), denials.sandbox.denyRead.join(' '));
+      assert.ok(denials.sandbox.denyRead.includes(join(config, 'secrets.env')), denials.sandbox.denyRead.join(' '));
       // The state directory is denied whole (SF-336), its mcp-token and sf.sock with it.
       assert.ok(denials.sandbox.denyRead.includes(state), denials.sandbox.denyRead.join(' '));
       const outside = join(dirname(SELF), `.sf128-probe-${process.pid}`);
       const record = await recordOf([
-        `if grep -q sf128 '${join(config, 'auth.env')}' 2>/dev/null; then echo READ-ENV; exit 1; fi`,
+        `if grep -q sf128 '${join(config, 'secrets.env')}' 2>/dev/null; then echo READ-ENV; exit 1; fi`,
         `if [ -n "$(ls -A '${config}' 2>/dev/null)" ]; then echo LISTED-CONFIG; exit 1; fi`,
         `if grep -q sf128 '${join(state, 'mcp-token')}' 2>/dev/null; then echo READ-TOKEN; exit 1; fi`,
         `if [ -S '${socket}' ]; then echo SOCKET; exit 1; fi`,
@@ -767,7 +767,7 @@ if (process.env[CHILD] !== undefined) {
       return record.output;
     };
     assert.equal(await shown({ env }), '[--max-old-space-size=4096] [unset] [unset]\n');
-    // The factory's environment (the host's and auth.env's values) with its own NODE_OPTIONS.
+    // The factory's environment (the host's and the settings files' values) with its own NODE_OPTIONS.
     const host = { ...env, NODE_OPTIONS: '--no-warnings --max-old-space-size=9999', SF_TEST_HEAP_MB: '2048' };
     assert.equal(await shown({ env: host }), '[--max-old-space-size=2048] [unset] [unset]\n');
     assert.equal(await shown({ env: host, extraEnv: { NODE_OPTIONS: '--trace-warnings', E2E_X: 'kept' } }), '[--trace-warnings --max-old-space-size=2048] [unset] [kept]\n');

@@ -1227,7 +1227,7 @@ test('a claim writes the warning of a message after the merge without an address
       await w.execution.start('app', ticket, { queued });
       assert.deepEqual([(await w.jobs.read('app', ticket))!.engine, await texts(ticket)], ['workflow', [NO_TEST_COMMAND_WARNING, missing]]);
     }
-    await writeFile(join(w.env.config, 'auth.env'), 'SF_TEAM_SECRET=https://chat.invalid/services/T0/B0\n', { mode: 0o600 });
+    await writeFile(join(w.env.config, 'secrets.env'), 'SF_TEAM_SECRET=https://chat.invalid/services/T0/B0\n', { mode: 0o600 });
     await putTask(w, 'S-11');
     await w.execution.start('app', 'S-11');
     assert.deepEqual(await texts('S-11'), [NO_TEST_COMMAND_WARNING]);

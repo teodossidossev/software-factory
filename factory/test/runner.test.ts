@@ -1880,7 +1880,7 @@ test('the workflow engine over IPC, the push: a commit that is no full object id
   const fake = await startFakeForge('github', 'acme/app');
   const env = await newEnv('runner-workflow-push', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=ghp_${'x'.repeat(36)}\nSF_GITHUB_API=${fake.url}\n`);
+  await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=ghp_${'x'.repeat(36)}\nSF_GITHUB_API=${fake.url}\n`);
   const repo = await newRepo(env, 'runner-workflow-push-repo', true);
   const origin = join(temp, 'runner-workflow-push-repo-origin.git');
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);

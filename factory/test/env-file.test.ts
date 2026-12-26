@@ -1,7 +1,7 @@
 // The settings files: parsing, the default paths, precedence of variables already set and of the
 // earlier file, a missing file, what is refused, and `sf` reading them (sf info shows what it read).
 import assert from 'node:assert/strict';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { EnvFileError, envFilePaths, loadEnvFile, parseEnvFile } from '../src/env-file.js';
@@ -17,12 +17,12 @@ test('parseEnvFile: KEY=VALUE, comments, export, quotes; a malformed line is ref
   assert.throws(() => parseEnvFile('bare-secret'), { code: 'invalid_env_file', message: 'Not a KEY=VALUE line: line 1.' });
 });
 
-test('envFilePaths: secrets.env, machine.env and auth.env of the config directory by default, SF_ENV_FILE alone when set, none when it is empty; every path absolute', () => {
-  assert.deepEqual(envFilePaths({ XDG_CONFIG_HOME: '/x' }), ['/x/software-factory/secrets.env', '/x/software-factory/machine.env', '/x/software-factory/auth.env']);
-  assert.deepEqual(envFilePaths({ SF_CONFIG_DIR: '/c' }), ['/c/secrets.env', '/c/machine.env', '/c/auth.env']);
+test('envFilePaths: secrets.env and machine.env of the config directory by default, SF_ENV_FILE alone when set, none when it is empty; every path absolute', () => {
+  assert.deepEqual(envFilePaths({ XDG_CONFIG_HOME: '/x' }), ['/x/software-factory/secrets.env', '/x/software-factory/machine.env']);
+  assert.deepEqual(envFilePaths({ SF_CONFIG_DIR: '/c' }), ['/c/secrets.env', '/c/machine.env']);
   assert.deepEqual(envFilePaths({ SF_CONFIG_DIR: '/c', SF_ENV_FILE: '/elsewhere/env' }), ['/elsewhere/env']);
   assert.deepEqual(envFilePaths({ SF_CONFIG_DIR: '/c', SF_ENV_FILE: '' }), []);
-  assert.deepEqual(envFilePaths({ SF_CONFIG_DIR: 'conf' }), ['secrets.env', 'machine.env', 'auth.env'].map((name) => `${process.cwd()}/conf/${name}`));
+  assert.deepEqual(envFilePaths({ SF_CONFIG_DIR: 'conf' }), ['secrets.env', 'machine.env'].map((name) => `${process.cwd()}/conf/${name}`));
   assert.deepEqual(envFilePaths({ SF_ENV_FILE: 'own.env' }), [`${process.cwd()}/own.env`]);
 });
 
@@ -51,8 +51,8 @@ function loadFailure(env: NodeJS.ProcessEnv): EnvFileError {
 }
 
 test('loadEnvFile: sets only unset variables, reports them, and a missing file sets nothing; the first of the files that has a name counts, also with an empty value', async () => {
-  const { dir, env: folder } = await settingsFolder('env-file', { 'auth.env': 'SF_MODEL=claude-opus-5-5\nSF_NOTIFY_ITERATIONS=on\n' });
-  const path = join(dir, 'auth.env');
+  const { dir, env: folder } = await settingsFolder('env-file', { 'machine.env': 'SF_MODEL=claude-opus-5-5\nSF_NOTIFY_ITERATIONS=on\n' });
+  const path = join(dir, 'machine.env');
   const env: NodeJS.ProcessEnv = { SF_MODEL: 'kept' };
   assert.deepEqual(loadEnvFile(env, [path]), ['SF_NOTIFY_ITERATIONS']);
   assert.deepEqual(env, { SF_MODEL: 'kept', SF_NOTIFY_ITERATIONS: 'on' });
@@ -60,30 +60,30 @@ test('loadEnvFile: sets only unset variables, reports them, and a missing file s
   assert.deepEqual(loadEnvFile({ ...env, SF_ENV_FILE: '' }), []);
 
   await writeFile(join(dir, 'secrets.env'), 'SF_A=secrets\nSF_EMPTY=\nSF_HAD=secrets\n');
-  await writeFile(join(dir, 'machine.env'), 'SF_A=machine\nSF_B=machine\n');
-  await writeFile(path, 'SF_A=auth\nSF_B=auth\nSF_C=auth\nSF_EMPTY=auth\n');
+  await writeFile(path, 'SF_A=machine\nSF_B=machine\nSF_EMPTY=machine\n');
   const all = { ...folder, SF_HAD: '' };
-  assert.deepEqual(loadEnvFile(all), ['SF_A', 'SF_EMPTY', 'SF_B', 'SF_C']);
-  assert.deepEqual(all, { SF_CONFIG_DIR: dir, SF_HAD: '', SF_A: 'secrets', SF_EMPTY: '', SF_B: 'machine', SF_C: 'auth' });
+  assert.deepEqual(loadEnvFile(all), ['SF_A', 'SF_EMPTY', 'SF_B']);
+  assert.deepEqual(all, { SF_CONFIG_DIR: dir, SF_HAD: '', SF_A: 'secrets', SF_EMPTY: '', SF_B: 'machine' });
 });
 
 test('loadEnvFile: a broken or unreadable later file is named and sets nothing from the earlier ones', async () => {
-  const { dir, env } = await settingsFolder('env-file-broken', { 'secrets.env': 'SF_A=a\n', 'machine.env': 'SF_B=b\n', 'auth.env': '# c\nbare-secret\n' });
+  const { dir, env } = await settingsFolder('env-file-broken', { 'secrets.env': 'SF_A=a\n', 'machine.env': '# c\nbare-secret\n' });
   const broken = loadFailure(env);
-  assert.deepEqual([broken.file, broken.line, broken.message], ['auth.env', 2, 'auth.env: Not a KEY=VALUE line: line 2.']);
-  await rm(join(dir, 'auth.env'));
+  assert.deepEqual([broken.file, broken.line, broken.message], ['machine.env', 2, 'machine.env: Not a KEY=VALUE line: line 2.']);
   await rm(join(dir, 'machine.env'));
   await mkdir(join(dir, 'machine.env'));
   const unreadable = loadFailure(env);
   assert.deepEqual([unreadable.file, unreadable.line, unreadable.message], ['machine.env', undefined, 'machine.env could not be read.']);
+  // A settings folder that cannot be looked into (here a file) fails at its first file.
+  assert.equal(loadFailure({ SF_CONFIG_DIR: join(dir, 'secrets.env') }).message, 'secrets.env could not be read.');
 });
 
 test('loadEnvFile: a line that says where the settings files are is refused in every file, without its value', async () => {
   for (const name of ['SF_ENV_FILE', 'SF_CONFIG_DIR', 'XDG_CONFIG_HOME', 'HOME']) {
     const words = `${name} says where the settings files are. Set it in the environment, not in a file.`;
-    const { dir, env } = await settingsFolder(`env-file-location-${name}`, { 'secrets.env': 'SF_A=a\n', 'auth.env': `SF_B=b\nexport ${name}=/a-value\n`, 'own.env': `${name}=\n` });
+    const { dir, env } = await settingsFolder(`env-file-location-${name}`, { 'secrets.env': 'SF_A=a\n', 'machine.env': `SF_B=b\nexport ${name}=/a-value\n`, 'own.env': `${name}=\n` });
     // A name that the environment has already is refused too.
-    for (const [given, file] of [[env, 'auth.env'], [{ ...env, SF_ENV_FILE: join(dir, 'own.env') }, 'own.env']] as const) {
+    for (const [given, file] of [[env, 'machine.env'], [{ ...env, SF_ENV_FILE: join(dir, 'own.env') }, 'own.env']] as const) {
       const refused = loadFailure(given);
       assert.deepEqual([refused.file, refused.line, refused.message], [file, undefined, `${file}: ${words}`]);
     }
@@ -96,31 +96,74 @@ test('loadEnvFile: of two failures the one in the earlier file is named; in one 
   await writeFile(join(dir, 'secrets.env'), 'HOME=/h\nnot a line\n');
   assert.equal(loadFailure(env).message, 'secrets.env: Not a KEY=VALUE line: line 2.');
   await writeFile(join(dir, 'secrets.env'), 'SF_A=a\n');
-  await writeFile(join(dir, 'auth.env'), 'HOME=/h\n');
   assert.equal(loadFailure(env).message, 'machine.env: Not a KEY=VALUE line: line 1.');
 });
 
-test('sf with a line of auth.env that is not KEY=VALUE: names the line by its number and shows nothing of it', async () => {
+const OLD_FILE_MESSAGE = 'auth.env is no longer read. Move its lines to secrets.env (tokens, passwords, keys, SF_NTFY_URL and the addresses of messages) and machine.env (every other setting) in the same folder, then delete it.';
+
+test('loadEnvFile refuses a left auth.env before reading or setting anything', async () => {
+  const { dir, env } = await settingsFolder('unmoved-settings', { 'secrets.env': 'SF_TOKEN=secret\n', 'auth.env': 'private text\n' });
+  const old = join(dir, 'auth.env');
+  const refused = (): void => {
+    const { file, line, actionable, message } = loadFailure(env);
+    assert.deepEqual([file, line, actionable, message], ['auth.env', undefined, true, OLD_FILE_MESSAGE]);
+  };
+  assert.deepEqual(envFilePaths(env), [join(dir, 'secrets.env'), join(dir, 'machine.env')]);
+  refused();
+  await chmod(old, 0o000);
+  refused();
+  await rm(old);
+  await symlink(join(dir, 'nowhere'), old);
+  refused();
+  await rm(old);
+  await mkdir(old);
+  await writeFile(join(dir, 'machine.env'), 'another broken line\n');
+  refused();
+});
+
+test('loadEnvFile skips the old file check with SF_ENV_FILE set or explicit paths', async () => {
+  const { dir, env } = await settingsFolder('own-settings', { 'auth.env': 'SF_OLD=old\n', 'own.env': 'SF_OWN=own\n' });
+  for (const [path, names] of [[join(dir, 'own.env'), ['SF_OWN']], [join(dir, 'auth.env'), ['SF_OLD']], ['', []]] as const) {
+    assert.deepEqual(loadEnvFile({ ...env, SF_ENV_FILE: path }), names);
+  }
+  assert.deepEqual(loadEnvFile(env, [join(dir, 'own.env')]), ['SF_OWN']);
+});
+
+test('sf with a left auth.env gives the same instructions wherever the settings are loaded', async () => {
+  const env = await newEnv('unmoved-settings-cli');
+  await mkdir(env.config, { recursive: true });
+  await writeFile(join(env.config, 'auth.env'), 'private text\n');
+  for (const args of [['info'], ['serve'], ['guard', 'app'], ['workflow', 'validate', 'app'], ['update'], ['planner', 'setup', 'app']]) {
+    const result = await runCli(env, args);
+    assert.deepEqual([result.code, result.stdout, result.stderr], [1, '', `sf: ${OLD_FILE_MESSAGE}\n`], args.join(' '));
+  }
+  const waiting = await runCli(env, ['planner', 'waiting', 'app']);
+  assert.deepEqual([waiting.code, waiting.stdout, waiting.stderr], [0, '', `sf planner waiting: ${OLD_FILE_MESSAGE}\n`]);
+  const auto = await runCli(env, ['update', '--auto']);
+  assert.deepEqual([auto.code, auto.stderr], [1, `sf: ${OLD_FILE_MESSAGE}\n`]);
+});
+
+test('sf with a line of machine.env that is not KEY=VALUE: names the line by its number and shows nothing of it', async () => {
   const env = await newEnv('info-broken-env-file');
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), '# the hosts\n\nSF_MODEL=m\nglpat-bare-secret\n');
+  await writeFile(join(env.config, 'machine.env'), '# the hosts\n\nSF_MODEL=m\nglpat-bare-secret\n');
   const refused = await runCli(env, ['info']);
-  assert.deepEqual([refused.code, refused.stdout, refused.stderr], [1, '', 'sf: auth.env: Not a KEY=VALUE line: line 4.\n']);
+  assert.deepEqual([refused.code, refused.stdout, refused.stderr], [1, '', 'sf: machine.env: Not a KEY=VALUE line: line 4.\n']);
 });
 
 test('sf info: works without sf serve, reads the env file and reports the state', async () => {
   // A real tunnel may run on this machine: point the health check at a closed port.
   const env = await newEnv('info', { SF_TUNNEL_HEALTH: '127.0.0.1:1' });
   await mkdir(env.config, { recursive: true });
-  await writeFile(join(env.config, 'auth.env'), 'SF_MODEL=from-env-file\n');
+  await writeFile(join(env.config, 'machine.env'), 'SF_MODEL=from-env-file\n');
   const shown = await runCli(env, ['info']);
   assert.equal(shown.code, 0, shown.stderr);
   assert.match(shown.stdout, /^version {7}software-factory \d+\.\d+\.\d+$/m);
   // The rows of the settings files, one for each path, in the order they are read.
   const envRows = (stdout: string): string[] => stdout.split('\n').filter((line) => line.startsWith('env file')).map((line) => line.replace(/^env file {6}/, ''));
-  assert.deepEqual(envRows(shown.stdout), [`${env.config}/secrets.env (absent)`, `${env.config}/machine.env (absent)`, `${env.config}/auth.env (read)`]);
-  const own = await runCli({ ...env, extra: { ...env.extra, SF_ENV_FILE: join(env.config, 'auth.env') } }, ['info']);
-  assert.deepEqual(envRows(own.stdout), [`${env.config}/auth.env (read)`]);
+  assert.deepEqual(envRows(shown.stdout), [`${env.config}/secrets.env (absent)`, `${env.config}/machine.env (read)`]);
+  const own = await runCli({ ...env, extra: { ...env.extra, SF_ENV_FILE: join(env.config, 'machine.env') } }, ['info']);
+  assert.deepEqual(envRows(own.stdout), [`${env.config}/machine.env (read)`]);
   const off = await runCli({ ...env, extra: { ...env.extra, SF_ENV_FILE: '' } }, ['info']);
   assert.deepEqual(envRows(off.stdout), ['off (SF_ENV_FILE is empty)']);
   assert.match(shown.stdout, /^model {9}from-env-file$/m);

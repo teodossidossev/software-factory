@@ -53,7 +53,7 @@ export { PROBE_OUTPUT, PROBE_SCRIPT, probeCommand, probeProblem, PROBES, type Sm
 // Sandbox step listens on under the host's temporary folder (hostTmpSocket).
 export type FoundPaths = Partial<Pick<SmokeProbe, 'ssh' | 'dbus' | 'docker' | 'claudeProjects' | 'tmpSocket'>>;
 
-export const CANARY_FILE = 'auth.env';
+export const CANARY_FILE = 'secrets.env';
 
 // The home canary of a run: $HOME/.sf-smoke-<the suffix of the run's directory>/canary.
 export function homeCanaryPath(paths: SmokePaths, home: string): string {

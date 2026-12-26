@@ -299,7 +299,7 @@ test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the s
 });
 
 test('the smoke\'s session (SF-104, SF-109, SF-110): an sf serve whose state directory is laid out as sf smoke makes it runs the Implementer in dontAsk with exactly Bash(node probe.mjs:*) and the file tools in allowedTools; a real job stays in auto without allowedTools, and the sandbox, the path denials, the setting sources and the disallowed tools are equal for the same paths', async () => {
-  const command = "node probe.mjs --canary '/x/config/auth.env' --job smoke > probe.json";
+  const command = "node probe.mjs --canary '/x/config/secrets.env' --job smoke > probe.json";
   // <TMPDIR>/sf-smoke-<suffix>/state, as sf smoke makes it; the sandbox on, as in a real job.
   const env = await newEnv('sf-smoke-exec', { TMPDIR: temp, SF_SMOKE_PROBE_ALLOW: command });
   const repo = await newRepo(env, 'sf-smoke-exec-repo', true);
@@ -383,7 +383,7 @@ test('the Implementer\'s tools: IMPLEMENTER_TOOLS only, no MCP server; DENIED_TO
 });
 
 test('the allowedTools of a session (SF-104, SF-109, SF-110): a smoke session with the probe has exactly the prefix rule and the file tools; a real job none; allowCommands without smokeMode the exact rules', () => {
-  const command = "node probe.mjs --canary '/x/config/auth.env' > probe.json";
+  const command = "node probe.mjs --canary '/x/config/secrets.env' > probe.json";
   assert.equal(SMOKE_PROBE_RULE, 'Bash(node probe.mjs:*)');
   assert.deepEqual(sessionAllowedTools({ allowCommands: [command], smokeMode: true }), [SMOKE_PROBE_RULE, ...SMOKE_TOOLS]);
   assert.deepEqual(sessionAllowedTools({ allowCommands: [command, 'node probe.mjs --job smoke'], smokeMode: true }), [SMOKE_PROBE_RULE, ...SMOKE_TOOLS]);

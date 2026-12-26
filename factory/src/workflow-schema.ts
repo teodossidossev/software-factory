@@ -185,7 +185,7 @@ const stepSchema =z.strictObject({
   findings: stepFields.findings.optional(),
   title: stepFields.title.optional(),
   template: stepFields.template.optional(),
-  // Of a message after the merge alone: the name of its address in auth.env, and its text.
+  // Of a message after the merge alone: the name of its address in the settings files, and its text.
   to: messageText,
   text: messageText,
 });

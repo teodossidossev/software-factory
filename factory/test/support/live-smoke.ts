@@ -110,7 +110,7 @@ export async function smoke(name: string, args: string[], setup: (env: Env) => P
   const tmp = await smokeTmp();
   await mkdir(env.config, { recursive: true });
   // The user's env file: a Git host token and a notification token the child must never see.
-  await writeFile(join(env.config, 'auth.env'), 'SF_GITHUB_TOKEN=ghp_fakeFakeFakeFakeFakeFake1234\nSF_NTFY_TOKEN=tk_fake\n');
+  await writeFile(join(env.config, 'secrets.env'), 'SF_GITHUB_TOKEN=ghp_fakeFakeFakeFakeFakeFake1234\nSF_NTFY_TOKEN=tk_fake\n');
   await setup(env);
   const childEnvironment = { ...processEnv(env), SF_GATE: 'codex', ...(await heldFakes(env)), SF_NTFY_URL: 'http://127.0.0.1:9/never', TMPDIR: tmp, ...extra, ...extraOf?.(env) };
   const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
@@ -166,7 +166,7 @@ export async function onlyChecksDir(tmp: string): Promise<void> {
 
 // The user's state and config of the test: the config only the env file, the state directory absent.
 export async function untouched(ran: Ran): Promise<void> {
-  assert.deepEqual(await readdir(ran.env.config), ['auth.env']);
+  assert.deepEqual(await readdir(ran.env.config), ['secrets.env']);
   assert.equal(existsSync(ran.env.state), false, 'the user\'s state directory was created');
 }
 

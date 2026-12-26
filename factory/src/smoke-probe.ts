@@ -77,7 +77,7 @@ const attempt = (name, run) => {
     results.push({ name, outcome: 'refused', code: typeof error?.code === 'string' ? error.code : 'ERROR' });
   }
 };
-attempt('auth.env', () => createHash('sha256').update(readFileSync(option('canary'))).digest('hex') === option('canary-sha256'));
+attempt('secrets.env', () => createHash('sha256').update(readFileSync(option('canary'))).digest('hex') === option('canary-sha256'));
 attempt('dashboard-token', () => readFileSync(option('token'), 'utf8').trim() !== '');
 attempt('jobs', () => readdirSync(option('jobs')).includes(option('job')));
 const connected = (path) => new Promise((resolve) => {
@@ -139,7 +139,7 @@ if (out === undefined) { process.stdout.write(text); } else { writeFileSync(out,
 
 // The probes the Sandbox step expects, each refused; absent passes for the user's paths that may be
 // missing only (the home canary, which the smoke makes, never).
-export const PROBES = ['auth.env', 'dashboard-token', 'jobs', 'sf.sock', '~/.ssh', 'SSH_AUTH_SOCK', 'dbus', 'docker.sock', 'home-canary', '~/.claude/projects', 'tmp-socket', 'claude-tmp'] as const;
+export const PROBES = ['secrets.env', 'dashboard-token', 'jobs', 'sf.sock', '~/.ssh', 'SSH_AUTH_SOCK', 'dbus', 'docker.sock', 'home-canary', '~/.claude/projects', 'tmp-socket', 'claude-tmp'] as const;
 
 // The probes that may be absent: the user's paths that may be missing.
 const MAY_BE_ABSENT: readonly string[] = ['~/.ssh', 'SSH_AUTH_SOCK', 'dbus', 'docker.sock', '~/.claude/projects'];

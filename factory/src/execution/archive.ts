@@ -22,7 +22,7 @@ import { chooseForge, type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { mergedOnTarget } from '../digest-jobs.js';
 import { runGit } from '../git.js';
 import { handMergeCommit } from '../hand-merge.js';
-import { type Job, type JobMr, type JobState, now, sameMr } from '../jobs.js';
+import { type Job, type JobMr, type JobState, now, oldRun, sameMr } from '../jobs.js';
 import { storeMessages } from '../landing-messages.js';
 import { firstLanding, type Landing, landingIdentity, landingMergeTime, readLandings } from '../landings.js';
 import { originUrl } from '../mr.js';
@@ -38,7 +38,6 @@ import { cutOffError } from './errors.js';
 import { sameRequest } from './mr-landing.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { exists } from './shared.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 
 // How long the pass waits for the fetch of one target.
 const FETCH_TIMEOUT_MS = 60_000;
@@ -263,9 +262,8 @@ export async function moveParts(ports: MergedPorts, failures: Set<string>): Prom
     console.error(`The parts phase of the pass of merged jobs could not list the jobs: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
-  const onWorkflow = (job: Job): boolean => runEngine(ports.settings.engine ?? jobEngine, job) === 'workflow';
   for (const job of jobs) {
-    if (!onWorkflow(job) || !MOVE_STATES.includes(job.state) || !sitsOnPart(job) || (job.handover?.step ?? null) !== null) {
+    if (oldRun(job) || !MOVE_STATES.includes(job.state) || !sitsOnPart(job) || (job.handover?.step ?? null) !== null) {
       continue;
     }
     const key = `${job.workspace}/${job.ticket} move`;
@@ -275,7 +273,7 @@ export async function moveParts(ports: MergedPorts, failures: Set<string>): Prom
         continue;
       }
       if (job.state === 'handed_over') {
-        await ports.takeback(job.workspace, job.ticket, true, (current) => samePart(job, current) && onWorkflow(current));
+        await ports.takeback(job.workspace, job.ticket, true, (current) => samePart(job, current) && !oldRun(current));
       }
       await ports.move(job.workspace, job.ticket);
       failures.delete(key);

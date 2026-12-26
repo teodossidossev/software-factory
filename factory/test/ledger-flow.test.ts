@@ -596,7 +596,7 @@ test('only a clean round settles: a clean Claude verdict beside the gate\'s fix 
 // The offer the job's page shows now, as the runner derives it again.
 async function offerOf(jobs: JobStore, ticket: string): Promise<StopFindings> {
   const job = (await jobs.read('app', ticket))!;
-  return stopFindings(job, await findingFacts(jobs, job, 'workflow', new Date()), new Date())!;
+  return stopFindings(job, await findingFacts(jobs, job, new Date()), new Date())!;
 }
 
 // The batch's Settle events of the job, and its Settles with an entry's id.

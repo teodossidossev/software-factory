@@ -5,9 +5,7 @@
 // logic: the parts hold it. Core implements the narrow ports of ./ports.ts; each part takes
 // only the ports it uses, and src/execution.ts wires the parts to each other.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { SNAPSHOT_FILE } from '../workflow-snapshot.js';
 import { withoutImageData } from '../attachments.js';
 import type { Config } from '../config.js';
 import { type DecisionNote, DecisionRecorder } from '../decision-records.js';
@@ -24,7 +22,7 @@ import { TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import type { Retired, StateListener } from './dto.js';
 import type { JobScope, JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import type { ExecutionOptions, Live, RunningReview } from './shared.js';
-import { continuationScope, type EngineSelector, jobEngine } from './workflow-dispatch.js';
+import { continuationScope } from './workflow-dispatch.js';
 import { refusePendingDecision } from './workflow-decisions.js';
 import { applyContinuation, settleContinuation, unreconciled } from './workflow-continuations.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
@@ -73,8 +71,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   readonly maxRunning: (() => Promise<number>) | undefined;
   // Setup's ticket archive (ExecutionOptions.archiveTicket), the automatic landing's id forwarded; undefined: none.
   readonly archiveTicket: ((workspace: string, ticket: string, landingId?: string) => Promise<Retired | undefined>) | undefined;
-  // The engine each job runs on (ExecutionOptions.engine, else jobEngine: classic).
-  readonly engine: EngineSelector;
   // The workflow's gates at the classic boundaries (execution/workflow-dispatch-steps.ts).
   readonly steps: WorkflowSteps;
   // Runner mode: stop() was called; nothing new starts.
@@ -102,10 +98,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     this.lockProc = options.lockProc;
     this.maxRunning = options.maxRunning;
     this.archiveTicket = options.archiveTicket;
-    // A legacy job (claimed before workflows were frozen: no workflow.snapshot.json) runs classic,
-    // whatever the selector says.
-    const select = options.engine;
-    this.engine = select === undefined ? jobEngine : (job) => (select(job) === 'workflow' && existsSync(join(this.jobs.dir(job.workspace, job.ticket), SNAPSHOT_FILE)) ? 'workflow' : 'classic');
     this.jobs.setBeforeChange((workspace, ticket) => this.applyInFlight({ workspace, ticket }));
     this.steps = new WorkflowSteps({ store: this, locks: this, settings: this });
   }

@@ -21,7 +21,7 @@ function job(state: Job['state'], extra: Partial<Job> = {}): Job {
   return {
     workspace: 'app', ticket: 'T-1', branch: 'T-1-demo', base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: null, target_commit: null, worktree: '/wt/T-1', prepared_commit: null,
     mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state, iteration: 2, session_id: 's1', mr: null,
-    created_at: T0, updated_at: T0, ...extra,
+    created_at: T0, updated_at: T0, engine: 'workflow', ...extra,
   };
 }
 const stopped = (code: string, extra: Partial<Job> = {}, message = `The ${code} message.`): Job => job('needs_human', { error: { code, message }, ...extra });
@@ -90,13 +90,12 @@ test('a pending workflow decision refuses a mutation with its list command: the 
 });
 
 test('jobActions per state: the shown list in order, the first non-dangerous one primary; none primary on a finished or handed-over job', () => {
-  for (const state of ['starting', 'working', 'awaiting_review'] as const) {
+  for (const state of ['starting', 'working'] as const) {
     assert.deepEqual(shown(job(state)), ['*say:Send', 'pause:Pause', '!abort:Abort…'], state);
   }
-  // preparing_mr: Pause on the workflow engine only.
-  assert.deepEqual(shown(job('preparing_mr')), ['!abort:Abort…']);
-  assert.deepEqual(shown(job('preparing_mr'), { engine: 'classic' }), ['!abort:Abort…']);
-  assert.deepEqual(shown(job('preparing_mr'), { engine: 'workflow' }), ['*pause:Pause', '!abort:Abort…']);
+  for (const state of ['awaiting_review', 'preparing_mr'] as const) {
+    assert.deepEqual(shown(job(state)), ['*pause:Pause', '!abort:Abort…'], state);
+  }
   assert.deepEqual(shown(job('paused')), ['*resume:Resume', 'restart:Restart…', '!abort:Abort…']);
   assert.deepEqual(shown(job('waiting_limit')), ['*resume:Resume now', '!abort:Abort…']);
   // ready_for_human_review: the workspace's way to finish first (its hand-over setting).
@@ -121,68 +120,71 @@ test('jobActions per state: the shown list in order, the first non-dangerous one
   assert.deepEqual(shown(job('pushed', { mr: mr('closed') })), ['mr-create:Create merge request', 'mr-status:Refresh MR status', ...tail]);
 });
 
-test('a job at work on the workflow engine: working offers Send first and primary (SF-535), its goon off since the agent works; awaiting_review takes no message (SF-522), shows Pause first and no Send, and says what to do; every other state, a classic run and a run without the fact stay as they were', () => {
-  const workflow = { engine: 'workflow' } as const;
+// The page asks no engine: an old run is offered the same actions as any other, and the command itself refuses it.
+test('the offered actions and every action\'s availability are the same for otherwise identical jobs whose record has the workflow engine, no engine, the classic one or a pin', () => {
+  const table: Array<[string, Job, string[]]> = [
+    ['tests_unavailable', stopped('tests_unavailable'), ['*retry:Retry', 'say:Send', '!abort:Abort…']],
+    ['e2e_unavailable', stopped('e2e_unavailable'), ['*retry:Retry', 'say:Send', '!abort:Abort…']],
+    ['working', job('working'), ['*say:Send', 'pause:Pause', '!abort:Abort…']],
+    ['awaiting_review', job('awaiting_review'), ['*pause:Pause', '!abort:Abort…']],
+    ['preparing_mr', job('preparing_mr'), ['*pause:Pause', '!abort:Abort…']],
+  ];
+  const kinds: Array<[string, Partial<Job>]> = [
+    ['engine: workflow', { engine: 'workflow' }], ['no engine', { engine: undefined }], ['engine: classic', { engine: 'classic' }], ['pinned', { engine: 'workflow', workflow_superseded: 'command' }],
+  ];
+  // With a clean review, which an Accept needs.
+  const answer = (subject: Job) => jobActions(subject, { ...NO_FACTS, mrHost: GITHUB, review: CLEAN }, NOW);
+  for (const [at, subject, actions] of table) {
+    for (const [kind, fields] of kinds) {
+      assert.deepEqual(shown({ ...subject, ...fields }, { review: CLEAN }), actions, `${at}, ${kind}`);
+      assert.deepEqual(answer({ ...subject, ...fields }), answer(subject), `${at}, ${kind}`);
+    }
+  }
+});
+
+test('a job at work: working offers Send first and primary (SF-535), its goon off since the agent works; awaiting_review takes no message (SF-522), shows Pause first and no Send, and says what to do; a paused turn\'s Resume takes the message', () => {
   const reviews = 'the reviewers are at work; send the message when the reviews end.';
   for (const [state, actions, say, goon] of [
     ['working', ['*say:Send', 'pause:Pause', '!abort:Abort…'], '', 'the agent is already working.'],
     ['awaiting_review', ['*pause:Pause', '!abort:Abort…'], reviews, reviews],
   ] as const) {
-    assert.deepEqual(shown(job(state), workflow), actions, state);
-    assert.deepEqual([reason(job(state), 'say', workflow), reason(job(state), 'goon', workflow)], [say, goon], state);
-    assert.deepEqual([reason(job(state), 'pause', workflow), reason(job(state), 'abort', workflow)], ['', ''], state);
-    // The Merge request screen's saves share the message's states, not its new reasons.
-    assert.deepEqual([reason(job(state), 'mr-save', workflow), reason(job(state), 'mr-reset', workflow)], ['', ''], state);
-    for (const facts of [{}, { engine: 'classic' as const }]) {
-      assert.deepEqual(shown(job(state), facts), ['*say:Send', 'pause:Pause', '!abort:Abort…'], `${state} ${JSON.stringify(facts)}`);
-      assert.deepEqual([reason(job(state), 'say', facts), reason(job(state), 'goon', facts)], ['', ''], `${state} ${JSON.stringify(facts)}`);
-    }
+    assert.deepEqual(shown(job(state)), actions, state);
+    assert.deepEqual([reason(job(state), 'say'), reason(job(state), 'goon')], [say, goon], state);
+    assert.deepEqual([reason(job(state), 'pause'), reason(job(state), 'abort')], ['', ''], state);
+    // The Merge request screen's saves share the message's states, not its reasons.
+    assert.deepEqual([reason(job(state), 'mr-save'), reason(job(state), 'mr-reset')], ['', ''], state);
   }
-  // Where the job waits for the user, a message has a route on either engine.
+  // Where the job waits for the user, a message has a route.
   for (const subject of [stopped('escalated'), job('ready_for_human_review'), job('handed_over')]) {
-    assert.deepEqual([reason(subject, 'say', workflow), reason(subject, 'goon', workflow)], ['', ''], subject.state);
+    assert.deepEqual([reason(subject, 'say'), reason(subject, 'goon')], ['', ''], subject.state);
   }
-  // starting keeps its actions and its reason; a paused turn's Resume takes the message.
-  assert.deepEqual(shown(job('starting'), workflow), ['*say:Send', 'pause:Pause', '!abort:Abort…']);
-  assert.equal(reason(job('starting'), 'say', workflow), 'messages need working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is starting.');
+  // starting offers Send with a reason of its own; a paused turn's Resume takes the message.
+  assert.deepEqual(shown(job('starting')), ['*say:Send', 'pause:Pause', '!abort:Abort…']);
+  assert.equal(reason(job('starting'), 'say'), 'messages need working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is starting.');
   const paused = job('paused', { paused: { from: 'working', step: 'turn', at: T0 } });
-  assert.deepEqual([shown(paused, workflow)[0], reason(paused, 'resume', workflow), reason(paused, 'say', workflow)], ['*resume:Resume', '', 'the job is paused: Resume sends the message.']);
-  // The engine changes these two states, preparing_mr's Pause and an unavailable check's Accept only.
-  const at = (subject: Job, facts: Partial<JobFacts>) => jobActions(subject, { ...NO_FACTS, mrHost: GITHUB, ...facts }, NOW);
-  for (const state of ['starting', 'needs_human', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over', 'pushed', 'aborted', 'failed'] as const) {
-    assert.deepEqual(at(job(state), workflow), at(job(state), {}), state);
-  }
-  for (const state of ['starting', 'working', 'awaiting_review', 'preparing_mr', 'needs_human', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over', 'pushed', 'aborted', 'failed'] as const) {
-    assert.deepEqual(at(job(state), { engine: 'classic' }), at(job(state), {}), state);
-  }
+  assert.deepEqual([shown(paused)[0], reason(paused, 'resume'), reason(paused, 'say')], ['*resume:Resume', '', 'the job is paused: Resume sends the message.']);
 });
 
-test('hook_failed: an ungrouped error row of exactly Restart (primary) then Abort, on either engine; say, goon, retry and accept unavailable', () => {
+test('hook_failed: an ungrouped error row of exactly Restart (primary) then Abort; say, goon, retry and accept unavailable', () => {
   assert.equal(canonicalStop('hook_failed', 'A workflow hook failed.', NOW), 'hook_failed');
   assert.deepEqual([STOPS.hook_failed.kind, STOPS.hook_failed.group, STOPS.hook_failed.settle, STOPS.hook_failed.fix], ['error', null, null, false]);
   assert.deepEqual(STOPS.hook_failed.actions.map((each) => each.id), ['restart', 'abort']);
   const reviews: Array<ReviewRecord | undefined> = [CLEAN, FIX, undefined];
-  for (const engine of ['classic', 'workflow'] as const) {
-    for (const last of reviews) {
-      const actions: string[] = shown(stopped('hook_failed', { engine }), { review: last, engine });
-      assert.deepEqual(actions, ['*restart:Restart…', '!abort:Abort…'], engine);
-    }
+  for (const last of reviews) {
+    assert.deepEqual(shown(stopped('hook_failed'), { review: last }), ['*restart:Restart…', '!abort:Abort…']);
   }
   assert.equal(reason(stopped('hook_failed'), 'restart'), '');
   assert.notEqual(reason(stopped('hook_failed'), 'retry'), '');
   assert.notEqual(reason(stopped('hook_failed'), 'accept'), '');
 });
 
-test('a workflow that the engine cannot run: both codes are one ungrouped error row of exactly Restart (primary) then Abort, whatever the review and the engine, also after a conflict turn; Retry and Accept unavailable', () => {
+test('a workflow that the engine cannot run: both codes are one ungrouped error row of exactly Restart (primary) then Abort, whatever the review, also after a conflict turn; Retry and Accept unavailable', () => {
   const reviews: Array<ReviewRecord | undefined> = [CLEAN, FIX, undefined];
   for (const code of ['workflow_route_unsupported', 'workflow_setting_unsupported']) {
     assert.equal(canonicalStop(code, 'The workflow selects the step fix.', NOW), 'workflow_route_unsupported', code);
-    for (const engine of ['classic', 'workflow'] as const) {
-      for (const last of reviews) {
-        for (const extra of [{}, { mr_conflict_turn: true }, { claude_review: false }]) {
-          const actions: string[] = shown(stopped(code, { engine, ...extra }), { review: last, engine });
-          assert.deepEqual(actions, ['*restart:Restart…', '!abort:Abort…'], `${code} ${engine}`);
-        }
+    for (const last of reviews) {
+      for (const extra of [{}, { mr_conflict_turn: true }, { claude_review: false }]) {
+        assert.deepEqual(shown(stopped(code, extra), { review: last }), ['*restart:Restart…', '!abort:Abort…'], code);
       }
     }
     assert.deepEqual([reason(stopped(code), 'restart'), reason(stopped(code), 'abort')], ['', ''], code);
@@ -228,9 +230,9 @@ test('jobActions per row: each stop shows its row\'s actions in order, each prec
     assert.deepEqual(shown(stopped('decision_requested'), { review }), [abort]);
   }
   assert.deepEqual({ kind: STOPS.decision_requested.kind, group: STOPS.decision_requested.group, settle: STOPS.decision_requested.settle }, { kind: 'decision', group: null, settle: null });
-  // retryable and not_retryable: Retry, never after a conflict turn.
+  // retryable and not_retryable: Retry, never after a conflict turn; an unavailable check has no Accept, with a clean review either.
   for (const code of ['tests_unavailable', 'e2e_unavailable']) {
-    assert.deepEqual(shown(stopped(code), clean), ['*retry:Retry', 'accept:Accept and prepare MR', send, abort], code);
+    assert.deepEqual(shown(stopped(code), clean), ['*retry:Retry', send, abort], code);
     assert.deepEqual(shown(stopped(code, { mr_conflict_turn: true })), [`*${send}`, abort], code);
   }
   assert.deepEqual(shown(stopped('fetch_failed')), ['*retry:Retry', abort]);
@@ -272,14 +274,12 @@ test('jobActions per row: each stop shows its row\'s actions in order, each prec
 test('availability: every action has an entry, \'\' or its one-line reason, as the page\'s rules said them', () => {
   const all = jobActions(job('working'), { ...NO_FACTS, mrHost: GITHUB }, NOW).availability;
   assert.deepEqual(Object.keys(all).sort(), [...ACTION_IDS].sort());
-  assert.deepEqual([reason(job('working'), 'say'), reason(job('working'), 'goon'), reason(job('working'), 'pause'), reason(job('working'), 'abort')], ['', '', '', '']);
+  assert.deepEqual([reason(job('working'), 'say'), reason(job('working'), 'goon'), reason(job('working'), 'pause'), reason(job('working'), 'abort')], ['', 'the agent is already working.', '', '']);
   assert.equal(reason(job('working'), 'approve'), 'not available while the job is working.');
   assert.equal(reason(job('awaiting_review'), 'approve'), 'the reviewers have not reached Clean yet.');
   assert.equal(reason(job('preparing_mr'), 'approve'), 'the branch is being prepared.');
   assert.equal(reason(stopped('gate_rounds'), 'approve'), 'approve pushes a branch prepared at Clean; this job has none yet.');
-  assert.equal(reason(job('preparing_mr'), 'pause'), 'the MR is being prepared (commit, rebase); it cannot be paused now.');
-  assert.equal(reason(job('preparing_mr'), 'pause', { engine: 'classic' }), 'the MR is being prepared (commit, rebase); it cannot be paused now.');
-  assert.equal(reason(job('preparing_mr'), 'pause', { engine: 'workflow' }), '');
+  assert.equal(reason(job('preparing_mr'), 'pause'), '');
   assert.equal(reason(job('paused'), 'pause'), 'only while the Implementer works or the reviewers review.');
   assert.equal(reason(job('working'), 'resume'), 'only for a paused job, or one waiting for limits.');
   assert.equal(reason(job('working'), 'restart'), 'only for a paused, waiting for limits, aborted, failed or needs_human job.');

@@ -22,7 +22,7 @@ const ABOVE_EXECUTION: readonly string[] = [...DASHBOARD_MODULES, 'server.ts', '
 const DASHBOARD_PARTS: readonly string[] = ['dashboard-changes.ts', 'dashboard-reads.ts', 'dashboard-posts.ts'];
 const isDashboardModule = (file: string): boolean => /^dashboard(-[a-z]+)?\.ts$/.test(file);
 // The settings only src/test-hooks.ts reads.
-const HOOK_SETTINGS: readonly string[] = ['SF_TEST_HOOKS', 'SF_TEST_TASK_CHECK_DELAY_MS', 'SF_TEST_MARKER_POLL_MS', 'SF_TEST_PROC_DIR', 'SF_TEST_ENGINE', 'SF_TEST_JUDGEMENT_WAIT', 'SF_TEST_JUDGEMENT_REPLY'];
+const HOOK_SETTINGS: readonly string[] = ['SF_TEST_HOOKS', 'SF_TEST_TASK_CHECK_DELAY_MS', 'SF_TEST_MARKER_POLL_MS', 'SF_TEST_PROC_DIR', 'SF_TEST_JUDGEMENT_WAIT', 'SF_TEST_JUDGEMENT_REPLY'];
 const HOOKS_MODULE = 'test-hooks.ts';
 
 // The source without its whole-line // comments, which name settings and modules freely (the
@@ -302,14 +302,13 @@ test('only src/test-hooks.ts reads the settings of the test hooks', async () => 
 });
 
 test('every test hook is off unless SF_TEST_HOOKS=on; a delay that is not a whole number and an empty directory count as unset', () => {
-  const settings = { SF_TEST_TASK_CHECK_DELAY_MS: '300', SF_TEST_MARKER_POLL_MS: '200', SF_TEST_PROC_DIR: '/tmp/proc', SF_TEST_ENGINE: 'workflow', SF_TEST_JUDGEMENT_WAIT: '/tmp/go', SF_TEST_JUDGEMENT_REPLY: '{"verdicts":[]}' };
-  const off = { socketCommands: false, taskCheckDelayMs: undefined, markerPollMs: undefined, procDir: undefined, engine: undefined, judgement: undefined };
+  const settings = { SF_TEST_TASK_CHECK_DELAY_MS: '300', SF_TEST_MARKER_POLL_MS: '200', SF_TEST_PROC_DIR: '/tmp/proc', SF_TEST_JUDGEMENT_WAIT: '/tmp/go', SF_TEST_JUDGEMENT_REPLY: '{"verdicts":[]}' };
+  const off = { socketCommands: false, taskCheckDelayMs: undefined, markerPollMs: undefined, procDir: undefined, judgement: undefined };
   for (const value of [undefined, '', 'off', 'ON', '1', 'true', ' on']) {
     assert.deepEqual(readTestHooks({ ...settings, ...(value !== undefined ? { SF_TEST_HOOKS: value } : {}) }), off, `SF_TEST_HOOKS=${value}`);
   }
   const on = readTestHooks({ ...settings, SF_TEST_HOOKS: 'on' });
-  assert.deepEqual(on, { socketCommands: true, taskCheckDelayMs: 300, markerPollMs: 200, procDir: '/tmp/proc', engine: 'workflow', judgement: { wait: '/tmp/go', reply: '{"verdicts":[]}' } });
-  assert.equal(readTestHooks({ SF_TEST_HOOKS: 'on', SF_TEST_ENGINE: 'classic' }).engine, undefined);
+  assert.deepEqual(on, { socketCommands: true, taskCheckDelayMs: 300, markerPollMs: 200, procDir: '/tmp/proc', judgement: { wait: '/tmp/go', reply: '{"verdicts":[]}' } });
   assert.ok(Object.isFrozen(on));
   assert.deepEqual(readTestHooks({ SF_TEST_HOOKS: 'on', SF_TEST_TASK_CHECK_DELAY_MS: '1.5', SF_TEST_MARKER_POLL_MS: '-1', SF_TEST_PROC_DIR: '' }), { ...off, socketCommands: true });
   assert.deepEqual(readTestHooks({ SF_TEST_HOOKS: 'on' }), { ...off, socketCommands: true });

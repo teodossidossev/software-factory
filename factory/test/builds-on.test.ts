@@ -9,8 +9,7 @@
 // move being the Fix `Conflict`; a handed-over part is taken back from the checkout, moved and handed
 // over again, unless the checkout changed since the hand-over.
 // The move is one more MR preparation of the job's own workflow: a new MR text turn, the tests asked
-// again (a pass on the same files taken over), no pin to the classic engine; its refusals leave the
-// part as it was.
+// again (a pass on the same files taken over); its refusals leave the part as it was.
 // With test_merged, where a part's tests run: on the change merged into the target once that ticket is
 // merged, and on the job's worktree otherwise.
 // Some tests give the review's verdict by hand (wholeFlow); the others script the review or the gate.
@@ -48,7 +47,7 @@ function partOneJob(state: JobState, prepared: string | null, extra: Partial<Job
   const at = now();
   return {
     workspace: 'app', ticket: 'T-1', branch: PART_ONE, base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: null, state, worktree: null, prepared_commit: prepared,
-    iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 1, mr_conflict_turn: false, created_at: at, updated_at: at, ...extra,
+    iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 1, mr_conflict_turn: false, created_at: at, updated_at: at, engine: 'workflow', ...extra,
   };
 }
 
@@ -355,7 +354,7 @@ interface Tested {
 // T-2 on the workflow engine with command, by default RUN, whose output says where it ran, and e2e as its e2e command, by
 // default none. Its first turn is held while meanwhile changes part one; then the test's work; sf serve stopped after it.
 async function testedOnWorkflow(name: string, { turns = [HELD_TURN, TEXT_TURN], command = RUN, e2e, testMerged = true, extra = {}, beforeStart, meanwhile }: { turns?: unknown[]; command?: string; e2e?: string; testMerged?: boolean; extra?: Record<string, string>; beforeStart?: (env: Env) => Promise<void>; meanwhile: (p: Parts) => Promise<string> }, work: (tested: Tested) => Promise<void>): Promise<void> {
-  const p = await parts(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', ...extra });
+  const p = await parts(name, { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', ...extra });
   await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: command, ...(e2e === undefined ? {} : { e2e_command: e2e }), ...(testMerged ? { test_merged: true } : {}) } } }, p.env.config);
   await script(p.env, turns);
   await codexScript(p.env, turns.map(() => CLEAN_REVIEW));

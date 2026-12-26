@@ -31,7 +31,7 @@ function job(state: string, extra: Record<string, unknown> = {}): Row {
     workspace: 'app', ticket: 'T-1', branch: 'T-1-demo', base: 'main', state, iteration: 1, mr_attempts: 0,
     updated_at: '2026-11-01T10:05:00.000Z', created_at: '2026-11-01T10:00:00.000Z', error: null,
     prepared_commit: prepared ? 'a'.repeat(40) : null, worktree: prepared ? null : '/wt/T-1', mr: null, mr_host: { host: 'github', reason: null },
-    fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 2, undeclared: 0, deleted: 0, title: 'Demo', cost_usd: 1.5, now: null, tool_calls: 0, stop: null, ...extra,
+    fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 2, undeclared: 0, deleted: 0, title: 'Demo', cost_usd: 1.5, now: null, tool_calls: 0, stop: null, engine: 'workflow', ...extra,
   });
 }
 
@@ -662,11 +662,9 @@ test("stream client: the implement prompt's Task toggle shows the Task text, rea
 // shows inline, and the composer's buttons in order.
 // The messages of the test step's stops (SF-128), as src/execution/test-step.ts writes them.
 const TESTS_FAILED_MESSAGE = "The workspace's tests still fail after 2 Tests Fix rounds: `npm test` (exit 1) on iteration 1. Accept the iteration without passing tests (sf accept), or tell the Implementer what to do (sf say).";
-const TESTS_UNAVAILABLE_MESSAGE = "bwrap is not installed.\nThe workspace's test command `npm test` could not run on iteration 1. Fix it on this machine and run sf retry, or accept the iteration without tests (sf accept).";
 // The messages of the e2e step's stops (SF-326), in the form of the test step's.
 const E2E_FAILED_MESSAGE = "The workspace's e2e specs still fail after 2 E2E Fix rounds: `npm run e2e` (exit 1) on iteration 1. Accept the iteration without passing e2e specs (sf accept), or tell the Implementer what to do (sf say).";
-const E2E_UNAVAILABLE_MESSAGE = "the backend did not answer on port 8080.\nThe workspace's e2e command `npm run e2e` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry, or accept the iteration without e2e specs (sf accept).";
-// The same two on the workflow engine, and a command that could not run there: without the Accept.
+// A check that could not run, and a command that could not: Retry without an Accept.
 const TESTS_UNAVAILABLE_ON_WORKFLOW = "bwrap is not installed.\nThe workspace's test command `npm test` could not run on iteration 1. Fix it on this machine and run sf retry.";
 const E2E_UNAVAILABLE_ON_WORKFLOW = "the backend did not answer on port 8080.\nThe workspace's e2e command `npm run e2e` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.";
 const COMMAND_UNAVAILABLE_MESSAGE = "the dependencies are not installed (exit 127).\nThe workspace's e2e command `npm run e2e` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.";
@@ -712,30 +710,20 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
     "The workspace's tests still fail after the Tests Fix rounds (exit 1). Accept the change without passing tests, or tell the Implementer what to do.", /^The workspace's tests still fail/, ['Accept and prepare MR', 'Send', 'Abort…']],
   ['tests_failed', { message: TESTS_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Your decision',
     "The workspace's tests still fail after the Tests Fix rounds (timed out after 30 min). Accept the change without passing tests, or tell the Implementer what to do.", /^The workspace's tests still fail/, ['Send', 'Abort…']],
-  ['tests_unavailable', { message: TESTS_UNAVAILABLE_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry, or accept without tests.", /^bwrap is not installed\.\nThe workspace's test command/, ['Try again', 'Accept and prepare MR', 'Send', 'Abort…']],
-  // The sentence offers what the job takes: a message where no Retry applies, an Accept only where it is available.
-  ['tests_unavailable', { message: TESTS_UNAVAILABLE_MESSAGE, mr_conflict_turn: true }, {}, 'Stopped',
+  // The sentence offers what the job takes: a message where no Retry applies.
+  ['tests_unavailable', { message: TESTS_UNAVAILABLE_ON_WORKFLOW, mr_conflict_turn: true }, {}, 'Stopped',
     "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and send a message.", /^bwrap is not installed\./, ['Send', 'Abort…']],
-  ['tests_unavailable', { message: TESTS_UNAVAILABLE_MESSAGE, mr_conflict_turn: true }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and send a message, or accept without tests.", /^bwrap is not installed\./, ['Accept and prepare MR', 'Send', 'Abort…']],
-  ['tests_unavailable', { message: TESTS_UNAVAILABLE_MESSAGE }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Stopped',
-    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry.", /^bwrap is not installed\./, ['Try again', 'Send', 'Abort…']],
-  ['tests_unavailable', { message: TESTS_UNAVAILABLE_ON_WORKFLOW, engine: 'workflow' }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry.", /run sf retry\.$/, ['Try again', 'Send', 'Abort…']],
+  ['tests_unavailable', { message: TESTS_UNAVAILABLE_ON_WORKFLOW }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
+    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry.", /^bwrap is not installed\.\nThe workspace's test command .* run sf retry\.$/, ['Try again', 'Send', 'Abort…']],
   ['e2e_failed', { message: E2E_FAILED_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Your decision',
     "The workspace's e2e specs still fail after the E2E Fix rounds (exit 1). Accept the change without passing e2e specs, or tell the Implementer what to do.", /^The workspace's e2e specs still fail/, ['Accept and prepare MR', 'Send', 'Abort…']],
   ['e2e_failed', { message: E2E_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Your decision',
     "The workspace's e2e specs still fail after the E2E Fix rounds (timed out after 30 min). Accept the change without passing e2e specs, or tell the Implementer what to do.", /^The workspace's e2e specs still fail/, ['Send', 'Abort…']],
-  ['e2e_unavailable', { message: E2E_UNAVAILABLE_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry, or accept without e2e specs.", /^the backend did not answer on port 8080\.\nThe workspace's e2e command/, ['Try again', 'Accept and prepare MR', 'Send', 'Abort…']],
-  ['e2e_unavailable', { message: E2E_UNAVAILABLE_MESSAGE, mr_conflict_turn: true }, {}, 'Stopped',
+  ['e2e_unavailable', { message: E2E_UNAVAILABLE_ON_WORKFLOW, mr_conflict_turn: true }, {}, 'Stopped',
     "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and send a message.", /^the backend did not answer on port 8080\./, ['Send', 'Abort…']],
-  ['e2e_unavailable', { message: E2E_UNAVAILABLE_MESSAGE, mr_conflict_turn: true }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and send a message, or accept without e2e specs.", /^the backend did not answer on port 8080\./, ['Accept and prepare MR', 'Send', 'Abort…']],
-  ['e2e_unavailable', { message: E2E_UNAVAILABLE_ON_WORKFLOW, engine: 'workflow' }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry.", /run sf retry\.$/, ['Try again', 'Send', 'Abort…']],
-  ['command_unavailable', { message: COMMAND_UNAVAILABLE_MESSAGE, engine: 'workflow' }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
+  ['e2e_unavailable', { message: E2E_UNAVAILABLE_ON_WORKFLOW }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
+    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry.", /^the backend did not answer on port 8080\.\nThe workspace's e2e command .* run sf retry\.$/, ['Try again', 'Send', 'Abort…']],
+  ['command_unavailable', { message: COMMAND_UNAVAILABLE_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
     'A command of the workspace could not run: the dependencies are not installed (exit 127). Fix it on this machine, then Retry.', /^the dependencies are not installed \(exit 127\)\.\nThe workspace's e2e command/, ['Try again', 'Abort…']],
   ['odd_code', {}, {}, 'Stopped', 'The job stopped: The first line. Tell the Implementer what to do, or abort.', /^The first line\.\nThe second line\.$/, ['Send', 'Abort…']],
 ];
@@ -748,11 +736,11 @@ function stopped(code: string, extra: Record<string, unknown>): Row {
 test('stream client: the stop block of every needs_human code: its label (a decision never as an error), the reason and the code, the sentence, what it shows inline and the composer\'s buttons', async () => {
   for (const [code, jobExtra, detailExtra, label, sentence, inline, buttons] of STOPS) {
     // The jobs payload and the detail as the server sends them: the same availability, with the detail's
-    // reviews, and on the workflow engine that engine's.
+    // reviews.
     const given = detail(stopped(code, jobExtra), detailExtra);
-    const row = jobExtra.engine === 'workflow' ? asServed(given.job, { engine: 'workflow' }) : given.job;
+    const row = given.job;
     const entries = [state('0', 'working', 'needs_human', 'serve_restarted', 'An earlier stop.'), state('1', 'starting', 'working'), state('2', 'working', 'needs_human', code, 'x', 9)];
-    const page = await withEntries(row, { ...given, job: row }, entries);
+    const page = await withEntries(row, given, entries);
     const block = page.$('stopblock');
     const name = `${code} ${JSON.stringify(jobExtra)}`;
     assert.equal(block.parentNode!.parentNode, entryOf(page, '2'), name);
@@ -1239,13 +1227,11 @@ test('stream client (SF-542): a failure on GitHub with output: its line is the b
 });
 
 test('stream client (SF-326): an e2e stop\'s Accept confirmation says without passing e2e specs', async () => {
-  for (const [code, message] of [['e2e_failed', E2E_FAILED_MESSAGE], ['e2e_unavailable', E2E_UNAVAILABLE_MESSAGE]] as const) {
-    const row = stopped(code, { message });
-    const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN })] }), []);
-    act(page, 'Accept and prepare MR').click();
-    assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing e2e specs; the job records it, and so does the merge request\'s text where it lists the checks.', code);
-    assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR', code);
-  }
+  const row = stopped('e2e_failed', { message: E2E_FAILED_MESSAGE });
+  const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN })] }), []);
+  act(page, 'Accept and prepare MR').click();
+  assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing e2e specs; the job records it, and so does the merge request\'s text where it lists the checks.');
+  assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR');
 });
 
 test('stream client: the stop moves with the job: it is live only while the job waits and on its last needs_human entry; a churn entry settles with the card\'s field as its note; an earlier stop says what became of it', async () => {
@@ -1383,8 +1369,8 @@ test('stream client: the composer per state: its sentence, its message box and i
   const cases: Array<[Row, string[], string[], 'shown' | 'hidden' | 'disabled', string]> = [
     [job('starting', { iteration: 0 }), ['Send'], ['Stop…'], 'disabled', 'The worktree is being created and the Implementer starts.'],
     [job('working'), ['Send'], ['Pause', 'Stop…'], 'shown', 'The Implementer is working on iteration 2.'],
-    [job('awaiting_review'), ['Send'], ['Pause', 'Stop…'], 'shown', 'Claude and Codex are reviewing iteration 1.'],
-    [job('preparing_mr'), [], ['Stop…'], 'disabled', 'Writing the MR text.'],
+    [job('awaiting_review'), [], ['Pause', 'Stop…'], 'disabled', 'Claude and Codex are reviewing iteration 1.'],
+    [job('preparing_mr'), [], ['Pause', 'Stop…'], 'disabled', 'Writing the MR text.'],
     [job('paused', { paused: { from: 'working', step: 'turn', at: at(5) }, task_changed: true }), [], ['Resume', 'Restart…', 'Stop…'], 'shown',
       'Paused by you during iteration 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current Task file.'],
     [job('paused', { paused: { from: 'awaiting_review', step: 'review', at: at(5) } }), [], ['Resume', 'Restart…', 'Stop…'], 'disabled',
@@ -1412,16 +1398,13 @@ test('stream client: the composer per state: its sentence, its message box and i
     // A paused job's Resume beside Job ▾ too.
     assert.equal(page.document.getElementById('resume-button')?.textContent, row.state === 'paused' ? 'Resume' : undefined, name);
   }
-  // A job at work on the workflow engine. While the reviews run it takes no message: no button in the
+  // A job at work. While the reviews run it takes no message: no button in the
   // row, Pause in Job ▾, the box off with what to do first; Ctrl+Enter sends nothing. In working, Send
   // alone and primary, and the box on with its hint; paused, the box is on too.
-  const onWorkflow = async (state: string, extra: Record<string, unknown> = {}): Promise<void> => {
-    const shown = asServed(job(state, extra), { engine: 'workflow' });
-    await update(page, shown, { ...detail(shown), job: shown });
-  };
+  const showState = (state: string, extra: Record<string, unknown> = {}): Promise<void> => update(page, job(state, extra));
   const msgBox = page.$('msg') as FakeElement & { placeholder: string };
   const works = 'Message the Implementer; it reads it after the command it runs now, and nothing is stopped (Ctrl+Enter sends)';
-  await onWorkflow('awaiting_review');
+  await showState('awaiting_review');
   assert.deepEqual([labels(page), jobItems(page)], [[], ['Pause', 'Stop…']]);
   assert.deepEqual([msgBox.hidden, msgBox.disabled, msgBox.placeholder], [false, true, 'Write here when the reviews end']);
   msgBox.value = 'Hi';
@@ -1430,18 +1413,13 @@ test('stream client: the composer per state: its sentence, its message box and i
   await page.flush();
   assert.deepEqual([sent(page), msgBox.value], [[], 'Hi']);
   msgBox.value = '';
-  await onWorkflow('working');
+  await showState('working');
   assert.deepEqual([labels(page), acts(page)[0]!.className, jobItems(page)], [['Send'], 'btn primary', ['Pause', 'Stop…']]);
   assert.deepEqual([msgBox.hidden, msgBox.disabled, msgBox.placeholder], [false, false, works]);
-  await onWorkflow('paused', { paused: { from: 'working', step: 'turn', at: at(5) } });
+  await showState('paused', { paused: { from: 'working', step: 'turn', at: at(5) } });
   assert.deepEqual([msgBox.disabled, msgBox.placeholder, page.$('resume-button').disabled], [false, 'Resume sends this to the Implementer, if you write one', false]);
-  // A classic run's working job has the same hint; its other hints, and starting's on both engines, stay.
   const reads = 'Message the Implementer; it reads it at its next step (Ctrl+Enter sends)';
-  for (const [state, hint] of [['working', works], ['awaiting_review', 'Message the job; the Implementer reads it when the reviews end']] as const) {
-    await update(page, job(state));
-    assert.deepEqual([msgBox.disabled, msgBox.placeholder], [false, hint], `classic ${state}`);
-  }
-  await onWorkflow('starting', { iteration: 0 });
+  await showState('starting', { iteration: 0 });
   assert.deepEqual([labels(page), msgBox.disabled, msgBox.placeholder], [['Send'], true, reads]);
   // MR preparation: the label of what runs now; a detail alone (no jobs event) moves the sentence on.
   await update(page, job('preparing_mr', { preparation_label: 'Running the tests' }));
@@ -1502,16 +1480,13 @@ test('stream client: the composer per state: its sentence, its message box and i
   assert.equal(page.document.activeElement, page.$('jhead').querySelectorAll('[data-goto="changes"]')[0]);
 });
 
-test('stream client: Ctrl+Enter sends the message to a working job, on either engine', async () => {
-  for (const engine of ['workflow', 'classic'] as const) {
-    const row = asServed(job('working'), { engine }) as Row;
-    const page = await openJob(row, { ...detail(row), job: row });
-    page.$('msg').value = 'Hi';
-    page.$('msg').focus();
-    page.key('Enter', { ctrlKey: true });
-    await page.flush();
-    assert.deepEqual(sent(page), [['say', { message: 'Hi' }]], engine);
-  }
+test('stream client: Ctrl+Enter sends the message to a working job', async () => {
+  const page = await openJob(job('working'));
+  page.$('msg').value = 'Hi';
+  page.$('msg').focus();
+  page.key('Enter', { ctrlKey: true });
+  await page.flush();
+  assert.deepEqual(sent(page), [['say', { message: 'Hi' }]]);
 });
 
 test('stream client: each confirmation opens inline in the composer before it posts; Cancel posts nothing; Confirm posts its body once', async () => {

@@ -78,9 +78,6 @@ const storeOf = (jobs: JobStore, job: Job): WorkflowCheckpointStore =>
 // needed. The job's copy of the Task says nothing of it either way (it follows the checkout's).
 interface Policy { required: boolean; records?: { snapshot: VerifiedSnapshot; checkpoint: WorkflowCheckpointV1 } }
 async function policyOf(jobs: JobStore, job: Job): Promise<Policy> {
-  if (job.engine !== 'workflow') {
-    return { required: false };
-  }
   const checkpoint = await storeOf(jobs, job).load().catch(() => undefined);
   const snapshot = await readVerifiedSnapshot(jobs.dir(job.workspace, job.ticket), 'workflow').catch(() => undefined);
   if (snapshot !== undefined && checkpoint?.snapshot_digest === snapshot.digest) {
@@ -94,7 +91,7 @@ export const needsProof = async (jobs: JobStore, job: Job): Promise<boolean> => 
 // to judge; none otherwise, so another run's facts stay as they were. Read from the snapshot alone,
 // since the first gate comes before the checkpoint; the gate stops on records that do not verify.
 export async function designFacts(jobs: JobStore, job: Job): Promise<Record<string, boolean>> {
-  const snapshot = job.engine === 'workflow' ? await readVerifiedSnapshot(jobs.dir(job.workspace, job.ticket), 'workflow').catch(() => undefined) : undefined;
+  const snapshot = await readVerifiedSnapshot(jobs.dir(job.workspace, job.ticket), 'workflow').catch(() => undefined);
   return reviewedPrinciples(snapshot?.payload.design_principles).length > 0 ? { design_review_due: true } : {};
 }
 

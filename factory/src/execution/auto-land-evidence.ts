@@ -8,13 +8,12 @@
 // Anything not proved stays with the user.
 import { createHash, type Hash } from 'node:crypto';
 import { runGit, runGitToHash } from '../git.js';
-import type { IterationMeta, Job, JobStore } from '../jobs.js';
+import { type IterationMeta, type Job, type JobStore, oldRun } from '../jobs.js';
 import { GIT_TIMEOUT_MS, MERGE_IDENTITY } from '../merge-check.js';
 import { readCommandAttempt } from '../review-result-store.js';
 import { GIT_OBJECT } from '../review-results.js';
 import type { TestsRecord } from '../test-command.js';
 import { type Check, checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 
 // The plumbing diff both changes are taken with: every file on its own path (no rename pairing),
 // binary files in full, full blob ids, three context lines, every submodule pointer change whatever
@@ -223,14 +222,12 @@ async function resultsGap(jobs: JobStore, job: Job, check: Check, tree: string, 
 // What proved a check: a pass or an Accepted failure, with the end of the run that proves it; or the gap.
 export type Proved = { gap: string } | { accepted: boolean; ended_at: string | null };
 
-// Why the check's command is not proved passed, or undefined when it is. By the job's effective
-// engine (runEngine: a classic claim, an older job without one and a run pinned to classic are
-// classic): on classic, the iteration's classic record proves it on the reviewed tree or on
-// preparedTree, the tree of the commit to land once changeProof proved it carries the reviewed
-// change (classicGap: its embedded output is the evidence), else the unified results do on the
-// reviewed tree (an Accept, a proved reuse); on the workflow engine, the unified results alone, a
-// pass on the reviewed tree or on preparedTree, an Accept on the reviewed tree, with a readable
-// evidence file.
+// Why the check's command is not proved passed, or undefined when it is. The unified results alone
+// prove it, a pass on the reviewed tree or on preparedTree, the tree of the commit to land once
+// changeProof proved it carries the reviewed change, or an Accept on the reviewed tree, with a
+// readable evidence file. For an old run (oldRun) the iteration's classic record proves it on either
+// tree (classicGap: its embedded output is the evidence), else the unified results do on the
+// reviewed tree (an Accept, a proved reuse).
 export async function commandProof(jobs: JobStore, job: Job, check: Check, tree: string, command: string, preparedTree: string): Promise<string | undefined> {
   const proved = await commandProved(jobs, job, check, tree, command, preparedTree);
   return 'gap' in proved ? proved.gap : undefined;
@@ -241,7 +238,7 @@ export async function commandProof(jobs: JobStore, job: Job, check: Check, tree:
 // (accepted: true, from the unified result that proved it), each with the end of the run that proves
 // it (the classic record's own run, the unified result's, on a reuse the original pass's); else the gap.
 export async function commandProved(jobs: JobStore, job: Job, check: Check, tree: string, command: string, preparedTree: string): Promise<Proved> {
-  if (runEngine(jobEngine, job) !== 'classic') {
+  if (!oldRun(job)) {
     return resultsGap(jobs, job, check, tree, command, preparedTree);
   }
   const record: unknown = await jobs.readTests(job.workspace, job.ticket, job.iteration, check).catch(() => null);

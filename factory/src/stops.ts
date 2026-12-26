@@ -262,8 +262,6 @@ export interface JobFacts {
   // Whether the job's workspace hands a job ready for review over to its checkout (its handoff in
   // workspaces.json, else SF_HANDOFF, is checkout); absent, it does not.
   handsOver?: boolean;
-  // The engine the job's run is on (src/execution/workflow-dispatch.ts's runEngine); absent: classic.
-  engine?: 'classic' | 'workflow';
   // Whether the automatic landing owns the job's ticket (execution/auto-land.ts ticketLandingOwner):
   // owned, unresolved while a landing record cannot be read, null or absent when free.
   landing?: 'owned' | 'unresolved' | null;
@@ -276,14 +274,14 @@ export function landingFence(landing: JobFacts['landing']): string {
     : landing === 'owned' ? 'the automatic landing owns this ticket; wait for it to finish.' : '';
 }
 
-// The rows of a check that could not run: on the workflow engine an Accept counts only over a proved
-// failure, so these rows offer no Accept there (sf accept refuses it with invalid_state).
-// Retry, Send, Abort or a quick fix remain.
+// The rows of a check that could not run: an Accept counts only over a proved failure, so these rows
+// offer no Accept (sf accept refuses it with invalid_state). Retry, Send, Abort or a quick fix
+// remain.
 export const UNAVAILABLE_CHECKS: readonly StopCode[] = ['tests_unavailable', 'e2e_unavailable'];
 
-// A row's actions as the job's engine offers them: without Accept on a workflow job's unavailable check.
-export function engineActions(code: StopCode, actions: readonly StopAction[], engine: JobFacts['engine']): readonly StopAction[] {
-  return engine === 'workflow' && UNAVAILABLE_CHECKS.includes(code) ? actions.filter((candidate) => candidate.id !== 'accept') : actions;
+// A row's actions as they are offered: without Accept on an unavailable check.
+export function engineActions(code: StopCode, actions: readonly StopAction[]): readonly StopAction[] {
+  return UNAVAILABLE_CHECKS.includes(code) ? actions.filter((candidate) => candidate.id !== 'accept') : actions;
 }
 
 export const NO_FACTS: JobFacts = { ledger: [], review: undefined, gate: undefined, mrHost: null };
@@ -329,7 +327,7 @@ const actedClean = (review: ReviewRecord | undefined): boolean => review !== und
 // with a clean Claude review of the last iteration.
 function acceptable(job: Job, facts: JobFacts, now: Date): boolean {
   const stop = stopRowOf(job, now);
-  if (stop === null || !engineActions(stop.code, stop.row.actions, facts.engine).some((candidate) => candidate.id === 'accept')) {
+  if (stop === null || !engineActions(stop.code, stop.row.actions).some((candidate) => candidate.id === 'accept')) {
     return false;
   }
   return stop.row.group === 'limit' || !claudeReviews(job) || actedClean(facts.review);
@@ -376,23 +374,23 @@ const pausedTurn = (job: Job): boolean => RESUME_STATES.includes(job.state) && j
 
 const SETTLE_REASON = `only while a stop waits for you to settle findings (${STOP_CODES.filter((code) => rowOf(code).settle !== null || rowOf(code).fix).join(', ')}).`;
 
-// Why a job at work on the workflow engine takes no message, by state: a message there has no route
-// on the workflow, and the page offers none that would move the run to the classic engine (ADR 0006).
+// Why a job at work takes no message, by state: a message there has no route on the workflow
+// (ADR 0006), so the page offers none.
 const WORKFLOW_SAY_OFF: Readonly<Partial<Record<JobState, string>>> = {
   awaiting_review: 'the reviewers are at work; send the message when the reviews end.',
 };
 const WORKING_GOON_REASON = 'the agent is already working.';
-const workflowSayOff = (job: Job, facts: JobFacts): string => (facts.engine === 'workflow' ? WORKFLOW_SAY_OFF[job.state] ?? '' : '');
+const workflowSayOff = (job: Job): string => WORKFLOW_SAY_OFF[job.state] ?? '';
 
 // Why an action is unavailable for the job, or ''. The factory's own guards decide again.
 function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): string {
   const terminal = (TERMINAL_STATES as readonly string[]).includes(job.state);
-  const sayOff = id === 'say' || id === 'goon' ? workflowSayOff(job, facts) : '';
+  const sayOff = id === 'say' || id === 'goon' ? workflowSayOff(job) : '';
   if (sayOff !== '') {
     return sayOff;
   }
   // In working a message goes into the turn that runs, but "Go on." (goon) is refused.
-  if (id === 'goon' && job.state === 'working' && facts.engine === 'workflow') {
+  if (id === 'goon' && job.state === 'working') {
     return WORKING_GOON_REASON;
   }
   if (DESIGN_HOLD_OFF.includes(id) && designHold(job)) {
@@ -428,11 +426,8 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
       return job.state === 'ready_for_human_review' || job.state === 'handed_over' || job.state === 'pushed'
         ? landingFence(facts.landing) : `only for a job ready for review, handed over or pushed; it is ${job.state}.`;
     case 'pause':
-      if (job.state === 'preparing_mr') {
-        // On the workflow engine but for a delivery step, which sf pause itself refuses.
-        return facts.engine === 'workflow' ? '' : 'the MR is being prepared (commit, rebase); it cannot be paused now.';
-      }
-      return (PAUSABLE_STATES as readonly string[]).includes(job.state) ? '' : 'only while the Implementer works or the reviewers review.';
+      // MR preparation too, but for a delivery step, which sf pause itself refuses.
+      return job.state === 'preparing_mr' || (PAUSABLE_STATES as readonly string[]).includes(job.state) ? '' : 'only while the Implementer works or the reviewers review.';
     case 'resume':
       return RESUME_STATES.includes(job.state) ? '' : 'only for a paused job, or one waiting for limits.';
     case 'restart':
@@ -453,7 +448,7 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
     case 'simplify':
       return stopRowOf(job, now)?.row.group === 'simplify' ? '' : 'only when the simplification pass offers suggestions (simplify_offered).';
     case 'accept':
-      if (facts.engine === 'workflow' && UNAVAILABLE_CHECKS.includes(stopRowOf(job, now)?.code ?? 'other')) {
+      if (UNAVAILABLE_CHECKS.includes(stopRowOf(job, now)?.code ?? 'other')) {
         return 'on the workflow engine an Accept counts only over a failed run: Retry runs the check again.';
       }
       return acceptable(job, facts, now)
@@ -490,7 +485,7 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
     case 'starting':
     case 'working':
     case 'awaiting_review':
-      return { list: [...(workflowSayOff(job, facts) === '' ? [SEND] : []), listed('pause', 'Pause'), ABORT].map(toListed), primary: true };
+      return { list: [...(workflowSayOff(job) === '' ? [SEND] : []), listed('pause', 'Pause'), ABORT].map(toListed), primary: true };
     case 'paused':
       return { list: [listed('resume', 'Resume'), toListed(RESTART), toListed(ABORT)], primary: true };
     case 'waiting_limit':
@@ -513,7 +508,7 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
       return { list: [toListed(ABORT)], primary: false };
     case 'needs_human': {
       const stop = stopRowOf(job, now)!;
-      return { list: engineActions(stop.code, stop.row.actions, facts.engine).filter((candidate) => holds(candidate.precondition, job, facts, now)).map(toListed), primary: true };
+      return { list: engineActions(stop.code, stop.row.actions).filter((candidate) => holds(candidate.precondition, job, facts, now)).map(toListed), primary: true };
     }
     case 'pushed':
       return {
@@ -524,8 +519,8 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
     case 'failed':
       return { list: [toListed(RESTART), listed('archive', 'Archive')], primary: false };
     default:
-      // preparing_mr: Pause on the workflow engine, and Abort; no message is taken.
-      return { list: [...(facts.engine === 'workflow' ? [listed('pause', 'Pause')] : []), toListed(ABORT)], primary: true };
+      // preparing_mr: Pause and Abort; no message is taken.
+      return { list: [listed('pause', 'Pause'), toListed(ABORT)], primary: true };
   }
 }
 

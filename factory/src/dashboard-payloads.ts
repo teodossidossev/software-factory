@@ -34,7 +34,6 @@ import { mayTouch, parseFrontMatter, taskPoints, taskScope, taskSha256, taskSize
 import { type JobActions, type JobFacts, jobActions, NO_FACTS, settleEntries, type StopCode, stopFields } from './stops.js';
 import { hasStagedFix } from './fix-history.js';
 import { stopFindings } from './stop-findings.js';
-import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
 import { visualJudgement } from './execution/screenshot-judgement.js';
 import { visualConfirmation } from './execution/visual-confirm.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
@@ -196,16 +195,14 @@ async function progressFor(jobs: JobStore, job: Job, build?: HistoryReads): Prom
 
 // What the rules of a job's actions read (src/stops.ts): for a needs_human job its ledger and the
 // last iteration's Claude review and gate; for every job the workspace's Git host and whether it
-// hands its jobs over (handsOver), and the engine of the job's run as its claim froze it (engine:
-// a workflow job's unavailable check offers no Accept), and whether the automatic landing owns its
-// ticket (landing: the fence of Archive and Merged — archive, from one listLandings read of the
-// payload). Only the stopped jobs cost the extra reads.
+// hands its jobs over (handsOver), and whether the automatic landing owns its ticket (landing: the
+// fence of Archive and Merged — archive, from one listLandings read of the payload). Only the
+// stopped jobs cost the extra reads.
 async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: boolean, landings: Listed): Promise<JobFacts> {
-  const engine = runEngine(jobEngine, job);
   const owner = ticketLandingOwner(landings, job.workspace, job.ticket);
   const landing = owner === 'unresolved' ? 'unresolved' : owner === undefined ? null : 'owned';
   if (job.state !== 'needs_human') {
-    return { ...NO_FACTS, mrHost, handsOver, engine, landing };
+    return { ...NO_FACTS, mrHost, handsOver, landing };
   }
   const last = job.iteration >= 1;
   return {
@@ -214,7 +211,6 @@ async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: bo
     gate: last ? await jobs.readGate(job.workspace, job.ticket, job.iteration) : undefined,
     mrHost,
     handsOver,
-    engine,
     landing,
   };
 }

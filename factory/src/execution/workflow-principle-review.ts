@@ -31,7 +31,6 @@ import { type PrincipleId, REVIEW_PRINCIPLES } from '../workflow-principles.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import { holdOf } from './agent-holds.js';
 import { type AgentHold, agentLaunchFor, type AgentLauncherOption } from './workflow-agent-launch.js';
-import { jobEngine } from './workflow-dispatch.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 
@@ -327,7 +326,7 @@ export async function runPrincipleReview(ports: WorkflowPorts, job: Job, options
   const { config } = ports.settings;
   const { signal } = options;
   try {
-    const snapshot = await (options.readSnapshot ?? readVerifiedSnapshot)(ports.store.jobs.dir(job.workspace, job.ticket), jobEngine(job));
+    const snapshot = await (options.readSnapshot ?? readVerifiedSnapshot)(ports.store.jobs.dir(job.workspace, job.ticket), 'workflow');
     if (snapshot === undefined) {
       return { status: 'needs_human' };
     }

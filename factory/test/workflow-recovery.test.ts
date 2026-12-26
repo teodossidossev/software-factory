@@ -1061,7 +1061,7 @@ test('budget fuse: a wake is denied by the calibrated cap: an auto reset over 3Ã
 test('budget fuse: a stock launch is admitted under the checkpoint\'s ownership and recorded on its attempt; past a cap it is refused, its attempt settled once as a proven zero; data the recovery has to judge is left to it', async () => {
   const { store, dir } = await fusedJob(grouped());
   const job = { ...FUSED_JOB, worktree: null } as unknown as Job;
-  const ports = { store: { jobs: { dir: () => dir } as unknown as JobStore }, settings: {} };
+  const ports = { store: { jobs: { dir: () => dir } as unknown as JobStore } };
   const a = readyAt(await recover(store), 'a');
   let launched = 0;
   assert.equal(await stockLaunch(ports, job, 'think', async () => (launched += 1)), 1);

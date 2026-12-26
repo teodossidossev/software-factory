@@ -14,7 +14,7 @@ import { recoverInterrupted } from '../implementer-results.js';
 import { claudeReviewDecision, fixSessionDecision, planningDir } from '../config.js';
 import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js';
 import { startBranch, taskContinues } from '../continues.js';
-import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
+import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, oldRun, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
 import { type Carried, carryKept, type Kept } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
@@ -45,7 +45,7 @@ import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
 import { branchName, lstatOrMissing, ownTaskDir, restartableBranch } from './shared.js';
 import { verifyClaimHooks } from './workflow-hooks.js';
 import { discardRestartHold, retireAndClaim } from './restart-retirement.js';
-import { classicRunGone, jobEngine, runEngine } from './workflow-dispatch.js';
+import { classicRunGone } from './workflow-dispatch.js';
 import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
 import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-arbiter.js';
 import { checkLandingFence } from './auto-land.js';
@@ -144,7 +144,7 @@ export class StartPart {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
       for (const job of await this.#store.jobs.list()) {
-        if (runEngine(this.#settings.engine ?? jobEngine, job) !== 'workflow') {
+        if (oldRun(job)) {
           continue;
         }
         const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
@@ -156,7 +156,7 @@ export class StartPart {
         if (['awaiting_review', 'working', 'preparing_mr'].includes(job.state) && (job.handover === undefined || job.handover.step === null) && (await runners.owner(job.workspace, job.ticket)) === undefined) {
           await (async () => {
             const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
-            // The workflow's pickup first (invalid data stops the job; its agents' scratch reconciled), then what each state resumes.
+            // The agents' scratch reconciled, then the pickup (invalid data stops the job), then what each state resumes.
             const picked = await pickUpAgentScratch(this.#store.jobs.dir(job.workspace, job.ticket), job).then(() => servePickup(ports, job, false));
             if (picked !== undefined && (job.state !== 'awaiting_review' ? await workflowReplay(ports, picked) : await this.resumable(picked))) {
               await runners.ensure(job.workspace, job.ticket);
@@ -179,7 +179,7 @@ export class StartPart {
       await (startRunners ? runners.ensure(found.workspace, found.ticket) : undefined);
       return;
     }
-    // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data; the agents' scratch of a job no runner holds reconciled for its run (agent-scratch.ts).
+    // The agents' scratch of a job no runner holds reconciled for its run (agent-scratch.ts), then the pickup (workflow-dispatch-recovery.ts): stopped on invalid data.
     await (owned ? undefined : pickUpAgentScratch(this.#store.jobs.dir(found.workspace, found.ticket), found));
     const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);
     if (job === undefined) {
@@ -230,7 +230,7 @@ export class StartPart {
   // recover() for an old run, which gets no runner: one that a runner still owns is left alone, a cut-off step of its
   // hand-over is repaired, one found at work stops, and any other keeps its record. Whether the job is one.
   async #recoverOldRun(job: Job, owned: boolean): Promise<boolean> {
-    if (runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow') {
+    if (!oldRun(job)) {
       return false;
     }
     if (owned) {

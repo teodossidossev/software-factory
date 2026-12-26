@@ -15,7 +15,7 @@ import { IMPLEMENTER_SCRATCH_KEY, IMPLEMENTER_SESSION, prepareAgentScratch, reco
 import { type Config, loadConfig } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { GATE_REVIEWER } from '../src/gate.js';
-import { type Job, JobStore } from '../src/jobs.js';
+import { type Job, JobStore, oldRun } from '../src/jobs.js';
 import type { LastReviewComment } from '../src/last-review.js';
 import { REVIEWER } from '../src/review.js';
 import { Core } from '../src/execution/core.js';
@@ -26,7 +26,7 @@ import type { RunningReview } from '../src/execution/shared.js';
 import { StartPart, type StartPeers } from '../src/execution/start.js';
 import { StatusPart } from '../src/execution/status.js';
 import {
-  type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, WorkflowDispatch, type WorkflowSide, type WorkflowStop, workflowStop,
+  phaseMove, phaseOf, stopAction, WorkflowDispatch, type WorkflowSide, type WorkflowStop, workflowStop,
 } from '../src/execution/workflow-dispatch.js';
 import { checkpointStore, servePickup, workflowReplay, validateRecovery, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { tryLock } from '../src/pid-lock.js';
@@ -67,7 +67,7 @@ function job(ticket: string, extra: Partial<Job> = {}): Job {
   return {
     workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
     mr_attempts: 0, mr_conflict_turn: false, state: 'working', iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
-    created_at: at, updated_at: at, mr: null, ...extra,
+    created_at: at, updated_at: at, mr: null, engine: 'workflow', ...extra,
   } as Job;
 }
 
@@ -105,11 +105,11 @@ async function publish(jobs: JobStore, ticket: string, report: string): Promise<
   });
 }
 
-// ---------- The engine selector and the workflow's dispatch ----------
+// ---------- The workflow's dispatch ----------
 
 // The ports of the workflow's side over a real JobStore: transition writes the job in its new state
 // with its error and records the change.
-async function workflowPorts(engine?: EngineSelector): Promise<{ root: string; jobs: JobStore; ports: WorkflowPorts; changes: Array<[string, string, string, string | undefined]> }> {
+async function workflowPorts(): Promise<{ root: string; jobs: JobStore; ports: WorkflowPorts; changes: Array<[string, string, string, string | undefined]> }> {
   const root = await mkdtemp(join(tmpdir(), 'sf-execution-workflow-'));
   roots.push(root);
   const jobs = new JobStore(root);
@@ -125,7 +125,7 @@ async function workflowPorts(engine?: EngineSelector): Promise<{ root: string; j
       return next;
     },
   };
-  return { root, jobs, changes, ports: { store, locks: { locked: (work) => work(), gitLocked: (_workspace, work) => work() }, settings: { config: { stateDir: root } as Config, ...(engine !== undefined ? { engine } : {}) } } };
+  return { root, jobs, changes, ports: { store, locks: { locked: (work) => work(), gitLocked: (_workspace, work) => work() }, settings: { config: { stateDir: root } as Config } } };
 }
 
 // The job's folder with the classic template frozen as its snapshot.
@@ -135,8 +135,6 @@ async function frozen(jobs: JobStore, ticket: string): Promise<void> {
   await writeWorkflowSnapshot(jobs.dir('app', ticket), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
 }
 
-const workflowAll: EngineSelector = () => 'workflow';
-
 // The three records that make an old run (workflow-dispatch.ts's refuseOldRun), each from a record of a run on the workflow engine.
 const OLD_RUNS: Array<[kind: string, old: (current: Job) => Job]> = [
   ['no engine', ({ engine: _engine, ...rest }) => rest],
@@ -145,25 +143,6 @@ const OLD_RUNS: Array<[kind: string, old: (current: Job) => Job]> = [
 ];
 const oldRunRefusal = (ticket: string): { code: string; message: string } => ({
   code: 'invalid_state', message: `This run was made on the classic engine, which is gone. Start again with the files: sf abort app ${ticket}, then sf restart app ${ticket} --keep-files.`,
-});
-
-test('the selector: production\'s jobEngine answers classic; Core takes ExecutionOptions.engine, else jobEngine, and keeps a legacy job (no frozen workflow) classic; a pinned run is classic whatever it says', async () => {
-  assert.equal(jobEngine(job('S-1')), 'classic');
-  const root = await mkdtemp(join(tmpdir(), 'sf-execution-core-'));
-  roots.push(root);
-  const config = { stateDir: root } as Config;
-  const resolve = async (): Promise<never> => assert.fail('no registry');
-  assert.equal(new Core(config, resolve, () => undefined, '', {}).engine, jobEngine);
-  const core = new Core(config, resolve, () => undefined, '', { engine: workflowAll });
-  // A legacy job: no workflow.snapshot.json in its folder.
-  assert.equal(core.engine(job('S-1')), 'classic');
-  await frozen(core.jobs, 'S-1');
-  assert.equal(core.engine(job('S-1')), 'workflow');
-  assert.equal(new Core(config, resolve, () => undefined, '', { engine: () => 'classic' }).engine(job('S-1')), 'classic');
-  assert.equal(runEngine(workflowAll, job('S-1')), 'workflow');
-  assert.equal(runEngine(workflowAll, job('S-1', { workflow_superseded: 'quick_fix' })), 'classic');
-  assert.equal(runEngine(workflowAll, job('S-1', { workflow_superseded: 'move' })), 'classic');
-  assert.equal(runEngine(jobEngine, job('S-1')), 'classic');
 });
 
 // A classic part and a workflow side that record what they are asked.
@@ -213,13 +192,12 @@ test('the dispatch refuses a command its workflow\'s side has no route for, what
   for (const [state, message, other] of advice) {
     for (const [request, name] of requests) {
       const { classic, side, calls } = routed();
-      const dispatch = (select: typeof workflowAll, extra: Partial<Job> = {}): WorkflowDispatch =>
-        new WorkflowDispatch(classic, side, select, async () => job('R-1', { state, ...extra }), async () => assert.fail('nothing is continued'));
-      await assert.rejects(dispatch(workflowAll).apply(request), { code: 'invalid_state', message: `The workflow engine has no route for ${name} here. Nothing was changed. ${request.kind === 'say' ? message : other}`.trimEnd() });
+      const dispatch = (current: Job): WorkflowDispatch => new WorkflowDispatch(classic, side, async () => current, async () => assert.fail('nothing is continued'));
+      await assert.rejects(dispatch(job('R-1', { state })).apply(request), { code: 'invalid_state', message: `The workflow engine has no route for ${name} here. Nothing was changed. ${request.kind === 'say' ? message : other}`.trimEnd() });
       assert.deepEqual(calls.splice(0).filter((call) => !call.startsWith('workflow:')), []);
-      for (const before of [dispatch(jobEngine), dispatch(workflowAll, { workflow_superseded: 'move' })]) {
-        await assert.rejects(before.apply(request), oldRunRefusal('R-1'));
-        assert.deepEqual(calls, []);
+      for (const [kind, old] of OLD_RUNS) {
+        await assert.rejects(dispatch(old(job('R-1', { state }))).apply(request), oldRunRefusal('R-1'), kind);
+        assert.deepEqual(calls, [], kind);
       }
     }
   }
@@ -227,7 +205,7 @@ test('the dispatch refuses a command its workflow\'s side has no route for, what
   const { classic, side, calls } = routed();
   const meanwhile = (left: Partial<Job>): WorkflowDispatch => {
     let current = job('R-1', { state: 'needs_human' });
-    return new WorkflowDispatch(classic, { ...side, command: async () => ((current = job('R-1', left)), { kind: 'fallback' }) }, workflowAll, async () => current, async () => assert.fail('nothing is continued'));
+    return new WorkflowDispatch(classic, { ...side, command: async () => ((current = job('R-1', left)), { kind: 'fallback' }) }, async () => current, async () => assert.fail('nothing is continued'));
   };
   await assert.rejects(meanwhile({ state: 'awaiting_review' }).apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: `The workflow engine has no route for a message here. Nothing was changed. ${wait}` });
   await assert.rejects(meanwhile({ state: 'needs_human', workflow_superseded: 'delivery' }).apply({ kind: 'retry' }), oldRunRefusal('R-1'));
@@ -235,24 +213,22 @@ test('the dispatch refuses a command its workflow\'s side has no route for, what
 });
 
 test('the dispatch asks the workflow\'s side before the classic handler runs; an old run is refused and nothing of either runs but its stop', async () => {
-  const classicJob = job('R-1');
   const { classic, side, calls } = routed();
-  const byClassic = new WorkflowDispatch(classic, side, jobEngine, async () => classicJob);
-  await assert.rejects(byClassic.apply({ kind: 'say', message: 'x' }), oldRunRefusal('R-1'));
-  await byClassic.recover();
-  await byClassic.resume();
-  await byClassic.stop();
-  await assert.rejects(byClassic.apply({ kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: true }), oldRunRefusal('R-1'));
-  assert.deepEqual(calls.splice(0), ['classic:stop()']);
-  // A pinned run, whatever the selector says: refused all the same.
-  const pinned = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1', { workflow_superseded: 'move' }));
-  await assert.rejects(pinned.apply({ kind: 'review' }), oldRunRefusal('R-1'));
-  await pinned.recover();
-  await pinned.resume();
-  await pinned.reconcile();
-  await pinned.finalize();
-  assert.deepEqual(calls.splice(0), []);
-  const flow = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1'));
+  side.reconcile = async () => void calls.push('workflow:reconcile');
+  side.finalize = async () => void calls.push('workflow:finalize');
+  for (const [kind, old] of OLD_RUNS) {
+    const dispatch = new WorkflowDispatch(classic, side, async () => old(job('R-1')));
+    for (const request of [{ kind: 'say', message: 'x' }, { kind: 'review' }, { kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: true }] as const) {
+      await assert.rejects(dispatch.apply(request), oldRunRefusal('R-1'), kind);
+    }
+    await dispatch.recover();
+    await dispatch.resume();
+    await dispatch.reconcile();
+    await dispatch.finalize();
+    await dispatch.stop();
+    assert.deepEqual(calls.splice(0), ['classic:stop()'], kind);
+  }
+  const flow = new WorkflowDispatch(classic, side, async () => job('R-1'));
   await flow.apply({ kind: 'turn', prompt: 'p', images: [] });
   await flow.apply({ kind: 'resume', message: '' });
   // A command its workflow side has no route for is refused, never handed to the classic engine.
@@ -268,38 +244,38 @@ test('the dispatch asks the workflow\'s side before the classic handler runs; an
   // A declared command's decision is the reply: the classic command never runs. A stock edge's
   // continuation runs the classic handler as its adapter, with its key and the request's ID.
   const decided = routed('decided');
-  assert.deepEqual(await new WorkflowDispatch(decided.classic, decided.side, workflowAll, async () => job('R-1')).apply({ kind: 'retry' }), { decided: 'retry' });
+  assert.deepEqual(await new WorkflowDispatch(decided.classic, decided.side, async () => job('R-1')).apply({ kind: 'retry' }), { decided: 'retry' });
   const continued = routed('continue');
   const adapters: string[] = [];
-  const dispatch = new WorkflowDispatch(continued.classic, continued.side, workflowAll, async () => job('R-1', { state: 'needs_human' }),
+  const dispatch = new WorkflowDispatch(continued.classic, continued.side, async () => job('R-1', { state: 'needs_human' }),
     async (_job, key, work) => (adapters.push(key), work()));
   assert.deepEqual(await dispatch.apply({ kind: 'accept' }, 'request-1'), { classic: 'accept' });
   assert.deepEqual([decided.calls, continued.calls, adapters], [['workflow:command:retry'], ['workflow:command:accept:request-1', 'classic:accept'], ['command:accept:request-1']]);
   // A job that is gone is classic's to refuse.
   const gone = routed();
-  await new WorkflowDispatch(gone.classic, gone.side, workflowAll, async () => undefined).apply({ kind: 'review' });
+  await new WorkflowDispatch(gone.classic, gone.side, async () => undefined).apply({ kind: 'review' });
   assert.deepEqual(gone.calls, ['classic:review']);
 });
 
 test('the dispatch asks the workflow\'s side for the key of a part\'s move first and runs the classic handler under it; its refusal runs nothing', async () => {
   const ready = { state: 'ready_for_human_review' } as const;
   const { classic, side, calls } = routed();
-  const under: WorkflowDispatch = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1', ready),
+  const under: WorkflowDispatch = new WorkflowDispatch(classic, side, async () => job('R-1', ready),
     async (_job, key, work) => (calls.push(`continue:${key}`), work()));
   assert.deepEqual([await under.apply({ kind: 'move' }), calls.splice(0)], [{ classic: 'move' }, ['workflow:move', 'continue:command:clean:attempt-1', 'classic:move']]);
   const refusal = new FactoryError('invalid_state', 'no');
-  await assert.rejects(new WorkflowDispatch(classic, { ...side, move: () => Promise.reject(refusal) }, workflowAll, async () => job('R-1', ready), async () => assert.fail('nothing is continued')).apply({ kind: 'move' }), refusal);
-  for (const [select, extra] of [[jobEngine, {}], [workflowAll, { workflow_superseded: 'move' }]] as const) {
-    const old = new WorkflowDispatch(classic, side, select, async () => job('R-1', { ...ready, ...extra }), async () => assert.fail('nothing is continued'));
-    await assert.rejects(old.apply({ kind: 'move' }), oldRunRefusal('R-1'));
-    assert.deepEqual(calls, []);
+  await assert.rejects(new WorkflowDispatch(classic, { ...side, move: () => Promise.reject(refusal) }, async () => job('R-1', ready), async () => assert.fail('nothing is continued')).apply({ kind: 'move' }), refusal);
+  for (const [kind, old] of OLD_RUNS) {
+    const dispatch = new WorkflowDispatch(classic, side, async () => old(job('R-1', ready)), async () => assert.fail('nothing is continued'));
+    await assert.rejects(dispatch.apply({ kind: 'move' }), oldRunRefusal('R-1'), kind);
+    assert.deepEqual(calls, [], kind);
   }
 });
 
-test('the dispatch hands a message to a working job on the workflow engine to tellWorking with its request\'s ID, after checkSend, no command evaluated: its answer is the reply; undefined, the state the job is in by then decides; "Go on." is refused before it; a classic and a pinned run never ask it', async () => {
+test('the dispatch hands a message to a working job to tellWorking with its request\'s ID, after checkSend, no command evaluated: its answer is the reply; undefined, the state the job is in by then decides; "Go on." is refused before it; an old run never asks it', async () => {
   const say = { kind: 'say' as const, message: 'Name the reader.' };
   // The job's states in turn (the last one stays), and what tellWorking answers in turn.
-  const telling = (states: Array<Partial<Job>>, answers: Array<{ state: 'working'; queued: false } | undefined>, command: Parameters<typeof routed>[0] = 'fallback', select = workflowAll): { dispatch: WorkflowDispatch; calls: string[] } => {
+  const telling = (states: Job[], answers: Array<{ state: 'working'; queued: false } | undefined>, command: Parameters<typeof routed>[0] = 'fallback'): { dispatch: WorkflowDispatch; calls: string[] } => {
     const { classic, side, calls } = routed(command);
     const jobs = [...states];
     const move = (): void => void (jobs.length > 1 && jobs.shift());
@@ -307,49 +283,49 @@ test('the dispatch hands a message to a working job on the workflow engine to te
     side.command = async (...args) => (move(), evaluated(...args));
     side.reconcile = async (request) => (calls.push(`workflow:reconcile:${request?.kind}`), Promise.reject(new Error('The checkpoint cannot be read.')));
     const tellWorking = async ({ id, message }: { id: string; message: string }) => (calls.push(`classic:tellWorking:${id}:${message}`), move(), answers.shift());
-    return { calls, dispatch: new WorkflowDispatch({ ...classic, tellWorking }, side, select, async () => job('R-1', jobs[0]), async (_job, _key, work) => work()) };
+    return { calls, dispatch: new WorkflowDispatch({ ...classic, tellWorking }, side, async () => jobs[0], async (_job, _key, work) => work()) };
   };
   const told = { state: 'working', queued: false } as const;
   const asked = 'classic:tellWorking:q-1:Name the reader.';
-  const taken = telling([{}], [told]);
+  const working = job('R-1');
+  const taken = telling([working], [told]);
   assert.deepEqual([await taken.dispatch.apply(say, 'q-1'), taken.calls], [told, ['workflow:checkSend', asked]]);
 
   // The job left working before the message was taken: applied from the start (a failed reconciliation is logged).
   const wait = 'Wait until the reviews end, then send a message.';
-  const reviewed = telling([{}, { state: 'awaiting_review' }], [undefined]);
+  const reviewed = telling([working, job('R-1', { state: 'awaiting_review' })], [undefined]);
   await assert.rejects(reviewed.dispatch.apply(say, 'q-1'), { code: 'invalid_state', message: `The workflow engine has no route for a message here. Nothing was changed. ${wait}` });
   assert.deepEqual(reviewed.calls, ['workflow:checkSend', asked, 'workflow:reconcile:say', 'workflow:checkSend', 'workflow:command:say:q-1']);
-  const stopped = telling([{}, { state: 'needs_human' }], [undefined], 'continue');
+  const stopped = telling([working, job('R-1', { state: 'needs_human' })], [undefined], 'continue');
   assert.deepEqual([await stopped.dispatch.apply(say, 'q-1'), stopped.calls], [{ classic: 'say' }, ['workflow:checkSend', asked, 'workflow:reconcile:say', 'workflow:checkSend', 'workflow:command:say:q-1', 'classic:say']]);
 
   // No route, since the job went to working meanwhile.
-  const moved = telling([{ state: 'awaiting_review' }, {}], [told]);
+  const moved = telling([job('R-1', { state: 'awaiting_review' }), working], [told]);
   assert.deepEqual([await moved.dispatch.apply(say, 'q-1'), moved.calls], [told, ['workflow:checkSend', 'workflow:command:say:q-1', asked]]);
 
-  const goOn = telling([{}], []);
+  const goOn = telling([working], []);
   await assert.rejects(goOn.dispatch.apply({ kind: 'say', message: ' Go on.\n' }, 'q-1'), { code: 'invalid_state', message: 'The agent is already working. Nothing was changed.' });
   assert.deepEqual(goOn.calls, ['workflow:checkSend']);
   // Nobody can tell a message without its request's ID.
-  const nameless = telling([{}], []);
+  const nameless = telling([working], []);
   await assert.rejects(nameless.dispatch.apply(say), { code: 'invalid_state', message: 'The workflow engine has no route for a message here. Nothing was changed.' });
   assert.deepEqual(nameless.calls, ['workflow:checkSend']);
-  for (const [select, extra] of [[jobEngine, {}], [workflowAll, { workflow_superseded: 'move' }]] as const) {
-    const classic = telling([extra], [], 'fallback', select);
-    await assert.rejects(classic.dispatch.apply(say, 'q-1'), oldRunRefusal('R-1'));
-    assert.deepEqual(classic.calls, []);
+  for (const [kind, old] of OLD_RUNS) {
+    const { dispatch, calls } = telling([old(working)], []);
+    await assert.rejects(dispatch.apply(say, 'q-1'), oldRunRefusal('R-1'), kind);
+    assert.deepEqual(calls, [], kind);
   }
 });
 
-test('the dispatch hands a decision answer to the workflow\'s side alone: a classic run refuses it; a classic-route continuation takes the workflow\'s own command route and is then carried out; one it misses is refused, the job back at its decision stop', async () => {
+test('the dispatch hands a decision answer to the workflow\'s side alone: an old run refuses it; a classic-route continuation takes the workflow\'s own command route and is then carried out; one it misses is refused, the job back at its decision stop', async () => {
   const answer = { kind: 'resolve_decision' as const, request: 'a'.repeat(64), head: null, action: 'stop', payload: null, reason: 'r', actor: 'user' as const };
   const flow = routed();
-  assert.deepEqual(await new WorkflowDispatch(flow.classic, flow.side, workflowAll, async () => job('D-1', { state: 'needs_human' })).apply(answer), { request_id: '', resolution_id: '', state: 'aborted' });
+  assert.deepEqual(await new WorkflowDispatch(flow.classic, flow.side, async () => job('D-1', { state: 'needs_human' })).apply(answer), { request_id: '', resolution_id: '', state: 'aborted' });
   assert.deepEqual(flow.calls, ['workflow:resolveDecision']);
-  for (const select of [jobEngine, workflowAll]) {
-    const classic = routed();
-    const pinnedOrClassic = new WorkflowDispatch(classic.classic, classic.side, select, async () => job('D-1', select === workflowAll ? { workflow_superseded: 'move' } : {}));
-    await assert.rejects(pinnedOrClassic.apply(answer), oldRunRefusal('D-1'));
-    assert.deepEqual(classic.calls, []);
+  for (const [kind, old] of OLD_RUNS) {
+    const { classic, side, calls } = routed();
+    await assert.rejects(new WorkflowDispatch(classic, side, async () => old(job('D-1'))).apply(answer), oldRunRefusal('D-1'), kind);
+    assert.deepEqual(calls, [], kind);
   }
   // A classic-route continuation (carried: what its resolution leaves) through a side whose command
   // comes to route: the calls and the adapters' keys.
@@ -359,7 +335,7 @@ test('the dispatch hands a decision answer to the workflow\'s side alone: a clas
     made.side.resolveDecision = async () => (made.calls.push('workflow:resolveDecision'), { result: { request_id: 'r', resolution_id: 's', state: 'needs_human' }, classic: { key: 'decision:s', kind: 'accept', ...carried } });
     change(made);
     const adapters: string[] = [];
-    const dispatch = new WorkflowDispatch(made.classic, made.side, workflowAll, async () => job('D-1', { state: 'needs_human' }), async (_job, key, work) => (adapters.push(key), work()));
+    const dispatch = new WorkflowDispatch(made.classic, made.side, async () => job('D-1', { state: 'needs_human' }), async (_job, key, work) => (adapters.push(key), work()));
     const reply = await dispatch.apply(answer).catch((error: unknown) => (error instanceof FactoryError ? `${error.code}: ${error.message}` : Promise.reject(error)));
     return { reply, calls: made.calls, adapters };
   };
@@ -473,7 +449,7 @@ test('the stop table: each reason\'s job.error and stop row with its actions, or
   const classicPair = { code: 'tests_unavailable', message: 'The tests could not run.' };
   assert.deepEqual(row(workflowStop({ code: 'result_mismatch' }, 'a')), ['workflow_result_mismatch', 'Workflow result does not match the current attempt.', 'other', ['say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'a')), ['workflow_result_needs_human', 'A workflow result needs your decision.', 'other', ['say', 'abort']]);
-  // An unavailable check offers no Accept on the workflow engine.
+  // An unavailable check offers no Accept.
   assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'tests', classicPair)), ['tests_unavailable', 'The tests could not run.', 'tests_unavailable', ['retry', 'say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'e2e', { code: 'e2e_unavailable', message: 'm' })), ['e2e_unavailable', 'm', 'e2e_unavailable', ['retry', 'say', 'abort']]);
   assert.deepEqual(row(workflowStop({ code: 'unhandled_result' }, 'a')), ['workflow_unhandled_result', 'No workflow transition handles this result.', 'other', ['say', 'abort']]);
@@ -520,7 +496,7 @@ test('the phase moves: publish, review Fix, MR preparation and a check\'s Fix; s
 });
 
 test('validation and the first turn: no snapshot is invalid; a snapshot without a checkpoint only on the initial working run with its first turn at the queue\'s head; the first turn begins the root\'s first step', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const first = job('V-1', { worktree: '/work/app' });
   await jobs.write(first);
   await assert.rejects(validateRecovery(ports, first), { code: 'workflow_recovery_invalid', message: 'Workflow recovery data is missing or invalid.' });
@@ -551,7 +527,7 @@ test('validation and the first turn: no snapshot is invalid; a snapshot without 
 });
 
 test('the pickups: sf serve leaves owned, paused and parked jobs, and stops a running workflow job whose data is invalid; the runner\'s pickup does the same', async () => {
-  const { jobs, ports, changes } = await workflowPorts(workflowAll);
+  const { jobs, ports, changes } = await workflowPorts();
   for (const [ticket, state] of [['P-1', 'awaiting_review'], ['P-2', 'paused'], ['P-3', 'waiting_limit'], ['P-4', 'preparing_mr']] as const) {
     await jobs.write(job(ticket, { state, iteration: 1 }));
   }
@@ -575,7 +551,7 @@ test('the pickups: sf serve leaves owned, paused and parked jobs, and stops a ru
 });
 
 test('sf serve\'s pickup reads the recovery data of a working job up to four times, 100 ms apart, before it stops the job; another error is thrown at once, and other states read once', async (t) => {
-  const { jobs, ports, changes } = await workflowPorts(workflowAll);
+  const { jobs, ports, changes } = await workflowPorts();
   // A working job on a valid checkpoint, whose bytes are then broken.
   const working = async (ticket: string): Promise<{ record: Job; file: string; bytes: string }> => {
     const record = job(ticket, { worktree: '/work/app' });
@@ -619,7 +595,7 @@ test('sf serve\'s pickup reads the recovery data of a working job up to four tim
 });
 
 test('the key of a cut-off Fix launch is found over a checkpoint that cannot be read for a moment: up to four reads, 100 ms apart', async (t) => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const working = job('F-1', { engine: 'workflow', iteration: 1, worktree: '/work/app' });
   await openEntry(ports, jobs, working);
   // No launch of a Fix in the journal: no key.
@@ -649,7 +625,7 @@ test('the key of a cut-off Fix launch is found over a checkpoint that cannot be 
 });
 
 test('the workflow\'s reset: skipped unless still parked as the queue saw it; waiting before the reset; manual stamps reset_seen and holds; auto resumes once', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const parkedAt = '2026-11-08T10:00:00.000Z';
   const past = '2026-11-08T10:30:00.000Z';
   const parked = job('L-1', { state: 'waiting_limit', iteration: 1, paused: { from: 'awaiting_review', step: 'review', at: parkedAt }, limit: { provider: 'claude', resets_at: past } });
@@ -722,7 +698,7 @@ async function declared(ports: WorkflowPorts, jobs: JobStore, ticket: string, st
 }
 
 test('a declared command: the owner rechecks the classic guards first; the cursor\'s bound result is verified; an Accept of tests_failed over a failed commit result (not the stop\'s check) is refused', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const guarded: string[] = [];
   let refuse = true;
   const guard = (current: Job, request: { kind: string }): void => {
@@ -774,21 +750,19 @@ test('a declared command: the owner rechecks the classic guards first; the curso
   }
 });
 
-test('Accept over an unavailable check: hidden on a workflow job\'s row (shown on a classic one), and refused with invalid_state before any pin', async () => {
+test('Accept over an unavailable check: hidden and refused with invalid_state', async () => {
   // Without the Claude review (the gate is the review), Accept applies at a tests stop.
   const stopped = job('U-1', { state: 'needs_human', iteration: 2, claude_review: false, error: { code: 'tests_unavailable', message: 'the backend is down' } });
   const facts = { ledger: [], review: undefined, gate: undefined, mrHost: null };
-  const ids = (engine?: 'classic' | 'workflow'): string[] => jobActions(stopped, { ...facts, ...(engine !== undefined ? { engine } : {}) }, new Date()).actions.map((item) => item.action);
-  assert.ok(ids().includes('accept'));
-  assert.ok(ids('classic').includes('accept'));
-  assert.deepEqual(ids('workflow'), ['retry', 'say', 'abort']);
-  assert.match(jobActions(stopped, { ...facts, engine: 'workflow' }, new Date()).availability.accept, /^on the workflow engine an Accept counts only over a failed run/u);
+  const { actions, availability } = jobActions(stopped, facts, new Date());
+  assert.deepEqual(actions.map((item) => item.action), ['retry', 'say', 'abort']);
+  assert.match(availability.accept, /^on the workflow engine an Accept counts only over a failed run/u);
   const e2e = { ...stopped, error: { code: 'e2e_unavailable', message: 'm' } };
-  assert.ok(!jobActions(e2e, { ...facts, engine: 'workflow' }, new Date()).actions.some((item) => item.action === 'accept'));
-  // A failed run's stop keeps its Accept on both engines.
-  assert.ok(jobActions({ ...stopped, error: { code: 'tests_failed', message: 'm' } }, { ...facts, engine: 'workflow' }, new Date()).actions.some((item) => item.action === 'accept'));
+  assert.ok(!jobActions(e2e, facts, new Date()).actions.some((item) => item.action === 'accept'));
+  // A failed run's stop keeps its Accept.
+  assert.ok(jobActions({ ...stopped, error: { code: 'tests_failed', message: 'm' } }, facts, new Date()).actions.some((item) => item.action === 'accept'));
   // The runner refuses the Accept, and the checkpoint stays as it was.
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   await jobs.write({ ...stopped, worktree: '/work/app' });
   await frozen(jobs, 'U-1');
   await jobs.writeTests('app', 'U-1', 2, { command: 'npm test', started_at: '2026-11-08T10:00:00.000Z', ended_at: '2026-11-08T10:01:00.000Z', outcome: 'unavailable', reason: 'the backend is down' } as never);
@@ -808,7 +782,7 @@ test('Accept over an unavailable check: hidden on a workflow job\'s row (shown o
 });
 
 test('sf serve marks a workflow job\'s interrupted delivery step (the commit) under the runner lock it takes, before the classic recovery stops the job, and pins nothing; MR preparation\'s checks are replayed instead; a live owner\'s job is left', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
   // A job whose cursor is at the step given, its attempt begun.
   const at = async (ticket: string, stepId: string): Promise<Job> => {
@@ -831,12 +805,11 @@ test('sf serve marks a workflow job\'s interrupted delivery step (the commit) un
   // A live owner's job is left to that runner.
   assert.equal(await servePickup(ports, committing, true), committing);
   const picked = await servePickup(ports, committing, false);
-  assert.equal(picked?.workflow_superseded, undefined);
+  assert.ok(picked !== undefined && !oldRun(picked));
   const store = await checkpointStore(ports, committing);
   const marked = (await store.load())!;
   assert.deepEqual([marked.superseded, marked.attempts[marked.position.attempt!]!.disposition], [undefined, 'interrupted']);
   assert.equal(await exists(lockPath(jobs.dir('app', 'M-1'))), false);
-  assert.equal(runEngine(workflowAll, picked!), 'workflow');
   // MR preparation's checks: its runner replays them.
   const checking = await at('M-2', 'mr_prep');
   assert.equal(await servePickup(ports, checking, false), checking);
@@ -846,7 +819,7 @@ test('sf serve marks a workflow job\'s interrupted delivery step (the commit) un
 });
 
 test('a commit that does not succeed: the gate completes its attempt with that status, decides nothing and pins nothing; its classic outcome stands (ADR 0006\'s delivery exception)', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const preparing = job('K-9', { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
   await jobs.write(preparing);
   await frozen(jobs, 'K-9');
@@ -888,7 +861,7 @@ test('a successful hand-over whose result cannot be bound: the classic outcome s
   git('checkout', '-q', 'main');
   const workspace = { name: 'app', readCheckout: repo, workCheckout: repo, handoff: 'checkout' } as Workspace;
   const config = { stateDir: root, review: true, gate: { on: false }, handoff: 'checkout', sensitivePaths: [] } as unknown as Config;
-  const core = new Core(config, async () => workspace, () => undefined, '', { runner: { workspace: 'app', ticket: 'K-8' }, engine: workflowAll });
+  const core = new Core(config, async () => workspace, () => undefined, '', { runner: { workspace: 'app', ticket: 'K-8' } });
   const preparing = job('K-8', { state: 'preparing_mr', iteration: 1, branch: 'K-8-x', worktree: repo, base_commit: target, target_commit: target });
   await core.jobs.write(preparing);
   await frozen(core.jobs, 'K-8');
@@ -927,7 +900,7 @@ test('a successful hand-over whose result cannot be bound: the classic outcome s
 });
 
 test('the runner\'s pickup republishes a turn\'s applied decision whose publication was cut off: the review round begun, the job still working', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const working = job('U-2', { engine: 'workflow', state: 'working', iteration: 1, worktree: '/work/app' });
   await jobs.write(working);
   await frozen(jobs, 'U-2');
@@ -988,7 +961,7 @@ async function onMini(ports: WorkflowPorts, jobs: JobStore, ticket: string, step
 }
 
 test('a pin in the checkpoint alone has no effect: the pickup goes on with the workflow and writes no pin', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const { current, store, release } = await onMini(ports, jobs, 'P-5', [], { engine: 'workflow' }, null);
   try {
     const file = join(jobs.dir('app', 'P-5'), CHECKPOINT_FILE);
@@ -1023,7 +996,7 @@ async function turnRecord(dir: string, at: string): Promise<void> {
 const KEEPS_WORKFLOW = 'This job keeps the workflow it started with. Change the workflow file, then restart the job (sf restart), or abort it.';
 
 test('sessions and effort through workflow-agent.ts: a review step\'s own effort reaches its launch as the attempt\'s override; the turn\'s session is recorded; a review step that resumes a session stops the job (workflow_setting_unsupported)', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   Object.assign(ports.settings.config, { reviewEffort: 'low', review: true, gate: { on: false } });
   const { current, store, release } = await onMini(ports, jobs, 'E-1', [{ id: 'claude_review', executor: 'claude', action: 'claude_review', effort: 'high', session: 'fresh' }]);
   try {
@@ -1050,7 +1023,7 @@ test('sessions and effort through workflow-agent.ts: a review step\'s own effort
 });
 
 test('the gate fails closed: a completed turn with no readable record inside its start-time bound (none, or an earlier run\'s) is not routed on; the job stops with workflow_result_mismatch on the other row', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   Object.assign(ports.settings.config, { review: true, gate: { on: false } });
   const review = [{ id: 'claude_review', executor: 'claude', action: 'claude_review', session: 'fresh' }];
   // No record at all; then a record that started before the attempt began (an earlier run's).
@@ -1071,7 +1044,7 @@ test('the gate fails closed: a completed turn with no readable record inside its
 });
 
 test('a step completed in passing (the simplification pass at MR preparation\'s gate) binds only a result inside its start-time bound: the start of the attempt whose decision led to it (Clean\'s); an earlier run\'s stops the job (workflow_result_mismatch)', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   Object.assign(ports.settings.config, { review: true, gate: { on: false } });
   const scrub = new Redactor({ cwd: '/work/app', secrets: [] });
   for (const [ticket, ranAt] of [['S-1', '2026-11-08T11:00:30.000Z'], ['S-2', '2026-11-08T10:59:00.000Z']] as const) {
@@ -1105,7 +1078,7 @@ test('a step completed in passing (the simplification pass at MR preparation\'s 
 });
 
 test('a check whose classic record attaches a result that started before the check\'s attempt is not bound or routed: the job stops (workflow_result_mismatch)', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   Object.assign(ports.settings.config, { review: true, gate: { on: false } });
   const preparing = job('S-3', { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
   await jobs.write(preparing);
@@ -1137,7 +1110,7 @@ test('a check whose classic record attaches a result that started before the che
 });
 
 test('sessions through workflow-agent.ts: a Fix step that runs fresh makes the Fix round start a fresh session though the job\'s fix_session resumes', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   Object.assign(ports.settings.config, { review: true, gate: { on: false } });
   const { current, store, release } = await onMini(ports, jobs, 'E-3', [{ id: 'fix', executor: 'claude', action: 'fix', session: 'fresh' }], { fix_session: 'resume' });
   try {
@@ -1174,7 +1147,7 @@ async function atReview(ports: WorkflowPorts, jobs: JobStore, ticket: string): P
 }
 
 test('a classic Fix round while every reviewer is clean (the factory\'s own items, the ledger) still takes review_fix: the join blocks with the round\'s Fix item, the cursor goes to fix', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const { current, release } = await atReview(ports, jobs, 'X-1');
   try {
     const answer = await new WorkflowSteps(ports).gate(current, 'review', { status: 'findings' }, { expect: ['fix'] });
@@ -1232,7 +1205,7 @@ async function atHookedReview(ports: WorkflowPorts, jobs: JobStore, ticket: stri
 
 test('a parallel review whose reviewer\'s hook failed: the other reviewer, ended too, drains with its published original and measured usage; no join decides; the job holds on hook_failed (an after hook failing at the boundary, or a stop recorded before it)', async () => {
   for (const when of ['after', 'during'] as const) {
-    const { jobs, ports } = await workflowPorts(workflowAll);
+    const { jobs, ports } = await workflowPorts();
     const ticket = when === 'after' ? 'X-8' : 'X-9';
     const { current, children, group, store, release } = await atHookedReview(ports, jobs, ticket);
     try {
@@ -1299,7 +1272,7 @@ async function heldRound(ports: WorkflowPorts, jobs: JobStore, ticket: string, c
 
 test('rerunRound since the hold (heldAt), on a round as the hold left it and on one half replaced: every reviewer ends on an attempt begun at or after the hold, its usage charged once, no completion left; a second call writes nothing and keeps a completion made since', async () => {
   for (const cut of ['none', 'half'] as const) {
-    const { jobs, ports } = await workflowPorts(workflowAll);
+    const { jobs, ports } = await workflowPorts();
     const ticket = cut === 'none' ? 'R-1' : 'R-2';
     const { held, children, group, store, release } = await heldRound(ports, jobs, ticket, cut);
     try {
@@ -1329,7 +1302,7 @@ test('rerunRound since the hold (heldAt), on a round as the hold left it and on 
 
 test('rerunHeldRound at a reviewer\'s after hook hold, as the hold left it and half replaced: every reviewer starts the rerun on a new attempt, and the rerun\'s review gate binds its results with no checkpoint_conflict', async () => {
   for (const cut of ['none', 'half'] as const) {
-    const { jobs, ports } = await workflowPorts(workflowAll);
+    const { jobs, ports } = await workflowPorts();
     const ticket = cut === 'none' ? 'R-3' : 'R-4';
     const { held, since, children, group, store, release } = await heldRound(ports, jobs, ticket, cut, false);
     try {
@@ -1476,7 +1449,7 @@ async function heldReviewRetry(ticket: string, after: readonly string[], how: 's
 }
 
 test('the route check: a step the evaluator selects that the classic continuation does not run stops the job (workflow_route_unsupported) before anything runs', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const { current, release } = await atReview(ports, jobs, 'X-2');
   try {
     // The round asked for a Fix, but the caller's continuation runs Clean.
@@ -1491,7 +1464,7 @@ test('the route check: a step the evaluator selects that the classic continuatio
 });
 
 test('the replay of an interrupted turn resumes only a session owned by the run', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const cases: Array<[string, string | null, string | undefined, 'resume' | 'fresh']> = [
     ['P-1', 'session-1', 'session-1', 'resume'],
     ['P-2', 'session-1', 'session-old', 'fresh'],
@@ -1541,7 +1514,7 @@ test('the replay of an interrupted turn resumes only a session owned by the run'
 });
 
 test('a check\'s Fix decision applied, its Fix turn never sent: sf serve hands the job to its runner, whose pickup sends the classic Fix', async () => {
-  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { jobs, ports } = await workflowPorts();
   const preparing = job('X-3', { engine: 'workflow', state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
   await jobs.write(preparing);
   await frozen(jobs, 'X-3');
@@ -1575,7 +1548,7 @@ test('a pinned run stays pinned: a later write of the same run without workflow_
 });
 
 test('Core\'s write hook: a staged stock continuation is applied once, just before its work\'s first change of the job\'s files (an event append is none); work that refuses before any change leaves it unapplied', async () => {
-  const { root, jobs, ports } = await workflowPorts(workflowAll);
+  const { root, jobs, ports } = await workflowPorts();
   const running = job('N-1', { state: 'needs_human', iteration: 1, worktree: '/work/app' });
   await jobs.write(running);
   await frozen(jobs, 'N-1');
@@ -1588,7 +1561,7 @@ test('Core\'s write hook: a staged stock continuation is applied once, just befo
     await store.initialize(start, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
     const attempt = (await store.beginAttempt(start, '2026-11-08T10:00:00.000Z', ['claude'])).position.attempt!;
     const position = positionOf(await store.completeAttempt({ stepId: 'implement', attempt, status: 'needs_human', findings: [] }, {}));
-    const core = new Core({ stateDir: root } as Config, async () => assert.fail('no registry'), () => undefined, '', { runner: { workspace: 'app', ticket: 'N-1' }, engine: workflowAll });
+    const core = new Core({ stateDir: root } as Config, async () => assert.fail('no registry'), () => undefined, '', { runner: { workspace: 'app', ticket: 'N-1' } });
     const key = `command:retry:${attempt}`;
     const stage = () => store.stageContinuation(key, {
       action: 'retry', original_stop: { code: 'tests_unavailable', message: 'm' }, continued_at: null, route: 'workflow', destination_attempt: null,
@@ -1635,7 +1608,7 @@ test('Core\'s write hook: a staged stock continuation is applied once, just befo
 });
 
 test('an undeclared command its classic handler refuses before any change (Retry, its worktree missing) leaves the run unpinned', async () => {
-  const { root, jobs, ports } = await workflowPorts(workflowAll);
+  const { root, jobs, ports } = await workflowPorts();
   const stopped = job('W-1', { state: 'needs_human', iteration: 1, mr_attempts: 1, worktree: join(root, 'gone'), error: { code: 'fetch_failed', message: 'm' } });
   await jobs.write(stopped);
   await frozen(jobs, 'W-1');
@@ -1646,7 +1619,7 @@ test('an undeclared command its classic handler refuses before any change (Retry
     const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
     await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
     const execution = new Execution({ stateDir: root, worktreeRoot: join(root, 'worktrees'), review: true, gate: { on: true } } as Config, async () => assert.fail('no registry'), () => undefined, '', {
-      runner: { workspace: 'app', ticket: 'W-1' }, engine: workflowAll,
+      runner: { workspace: 'app', ticket: 'W-1' },
     });
     await assert.rejects(execution.apply({ kind: 'retry' }), { code: 'invalid_state', message: /worktree .* is missing/u });
     assert.equal((await jobs.read('app', 'W-1'))!.workflow_superseded, undefined);
@@ -1657,7 +1630,7 @@ test('an undeclared command its classic handler refuses before any change (Retry
 });
 
 test('a replay that fails stops the running job with its own reason (here the runner lock not held), and returns', async () => {
-  const { jobs, ports, changes } = await workflowPorts(workflowAll);
+  const { jobs, ports, changes } = await workflowPorts();
   const running = job('F-1', { state: 'awaiting_review', iteration: 1, worktree: '/work/app' });
   await jobs.write(running);
   await frozen(jobs, 'F-1');
@@ -1697,7 +1670,7 @@ test('an old run of each kind: the dispatch refuses every request of the runner 
       side.confirmDecisionBatch = async () => assert.fail('the batch');
       side.reconcile = async () => void calls.push('workflow:reconcile');
       side.finalize = async () => void calls.push('workflow:finalize');
-      const dispatch = new WorkflowDispatch(classic, side, jobEngine, async () => old(job('R-1', { engine: 'workflow', ...fields })), async () => assert.fail('nothing is continued'));
+      const dispatch = new WorkflowDispatch(classic, side, async () => old(job('R-1', { engine: 'workflow', ...fields })), async () => assert.fail('nothing is continued'));
       const label = `${kind}, ${fields.state} ${fields.error?.code ?? ''}`;
       for (const request of Object.values(requests)) {
         await assert.rejects(dispatch.apply(request, 'q-1'), oldRunRefusal('R-1'), `${label}: ${request.kind}`);
@@ -1884,7 +1857,7 @@ test('a restart of sf serve starts no runner for an old run: one that needs you,
       stopped.push([record.ticket, state]);
     }
   }
-  await jobs.write(job('Z9-9', { state: 'starting' }));
+  await jobs.write(job('Z9-9', { state: 'starting', engine: undefined }));
   const before = new Map(await Promise.all(still.map(async (ticket) => [ticket, await untouched(jobs, ticket)] as const)));
   const served = await serve(env);
   try {
@@ -2017,7 +1990,8 @@ test('the start\'s recovery of an old run: one its runner still owns is left alo
     handover: { repairHandover: async (current: Job) => void repaired.push(current.ticket), cleanSavedRefs: async () => undefined, worktreePath: no('a worktree') },
   } as unknown as StartPeers);
   const handover = { branch: 'H-1-x', saved: 'a'.repeat(40), base: 'b'.repeat(40), previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: '2026-11-08T10:00:00.000Z', checked_at: null };
-  const records = [job('H-1', { state: 'ready_for_human_review', handover: { ...handover, step: 'handing_over' } }), job('H-2', { state: 'working', handover: { ...handover, step: 'asking' } }), job('H-3', { state: 'working', engine: 'classic' })];
+  // Two records without an engine, and a classic one.
+  const records = [job('H-1', { engine: undefined, state: 'ready_for_human_review', handover: { ...handover, step: 'handing_over' } }), job('H-2', { engine: undefined, state: 'working', handover: { ...handover, step: 'asking' } }), job('H-3', { state: 'working', engine: 'classic' })];
   for (const record of records) {
     await jobs.write(record);
   }

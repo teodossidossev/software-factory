@@ -127,7 +127,7 @@ async function settled(w: World, id: string, decision: 'accept' | 'fix', ...note
 const resolve = (w: World, request: string, payload: unknown): ReturnType<typeof runCli> => runCli(w.env, ['decision', 'resolve', 'app', T, request, 'none', 'settle_findings', JSON.stringify(payload), 'As agreed.']);
 const choices = (one: string): unknown => [{ id: 'R1', choice: one }, { id: 'R2', choice: 'accept_risk' }];
 const requestOf = async (w: World): Promise<string> => Object.keys((await checkpointOf(w)).decision_requests!)[0]!;
-const offerOf = async (w: World): Promise<StopFindings> => stopFindings(await jobOf(w), await findingFacts(w.jobs, await jobOf(w), 'workflow', new Date()), new Date())!;
+const offerOf = async (w: World): Promise<StopFindings> => stopFindings(await jobOf(w), await findingFacts(w.jobs, await jobOf(w), new Date()), new Date())!;
 const post = async (w: World, selected: string[], note?: string): ReturnType<typeof act> => act(w.served.dashboard!, `api/jobs/app/${T}/settle`, { offer_id: (await offerOf(w)).offer_id, selected_ids: selected, ...(note === undefined ? {} : { note }) });
 
 async function within(w: World, work: () => Promise<void>): Promise<void> {

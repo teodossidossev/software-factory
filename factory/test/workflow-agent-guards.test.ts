@@ -334,12 +334,12 @@ test('owned resume: the Implementer\'s session handle survives a runner exit whi
   // A new runner reads the references from disk.
   assert.equal(await ownedImplementerSession(input.jobDir, run), 'session-9');
   assert.equal(await ownedImplementerSession(input.jobDir, { ...run, created_at: '2026-12-14T12:00:00.000Z' }), undefined, 'another run');
-  await pickUpAgentScratch(input.jobDir, { ...run, engine: 'workflow' });
+  await pickUpAgentScratch(input.jobDir, run);
   assert.equal(await ownedImplementerSession(input.jobDir, run), 'session-9', 'the pickup keeps the run\'s own');
   await rm(join(input.jobDir, AGENT_SCRATCH_DIR, IMPLEMENTER_SCRATCH_KEY), { recursive: true });
   assert.equal(await ownedImplementerSession(input.jobDir, run), undefined, 'its folder gone: fresh');
   // A Restart's pickup drops the earlier run's references.
-  await pickUpAgentScratch(input.jobDir, { ...run, created_at: '2026-12-14T12:00:00.000Z', engine: 'workflow' });
+  await pickUpAgentScratch(input.jobDir, { ...run, created_at: '2026-12-14T12:00:00.000Z' });
   assert.deepEqual((await readScratchReferences(input.jobDir)).sessions, {});
 });
 

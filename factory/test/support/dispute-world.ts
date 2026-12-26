@@ -215,7 +215,7 @@ export const resolve = (w: World, request: string, payload: string, head = 'none
 
 export async function offerOf(w: World): Promise<StopFindings> {
   const job = await jobOf(w);
-  return stopFindings(job, await findingFacts(w.jobs, job, 'workflow', new Date()), new Date())!;
+  return stopFindings(job, await findingFacts(w.jobs, job, new Date()), new Date())!;
 }
 
 // A rule the dispute's turn breaks: the factory's own finding of the round, kept in meta.json alone;

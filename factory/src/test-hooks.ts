@@ -15,10 +15,6 @@ export interface TestHooks {
   // scans instead of the real one, so that the machine's other processes cannot keep a test's
   // lock; sf run inherits it with the environment. undefined: the real /proc.
   readonly procDir: string | undefined;
-  // SF_TEST_ENGINE=workflow supplies ExecutionOptions.engine to sf serve, to each sf run it starts
-  // and to the Execution of sf check-task. An unset hook leaves the choice to jobEngine, which reads
-  // the job's recorded engine.
-  readonly engine: 'workflow' | undefined;
   // SF_TEST_JUDGEMENT_WAIT (a file) with SF_TEST_JUDGEMENT_REPLY (Codex's JSON reply): each paired screenshots' judgement
   // session waits until that file exists, then answers the reply (src/execution/screenshot-judgement.ts heldJudgement), in
   // every sf run, which inherits them with the environment; undefined: the configured Codex's session.
@@ -38,7 +34,6 @@ export function readTestHooks(env: NodeJS.ProcessEnv): TestHooks {
     taskCheckDelayMs: on ? wholeNumber(env.SF_TEST_TASK_CHECK_DELAY_MS) : undefined,
     markerPollMs: on ? wholeNumber(env.SF_TEST_MARKER_POLL_MS) : undefined,
     procDir: on && procDir !== undefined && procDir !== '' ? procDir : undefined,
-    engine: on && env.SF_TEST_ENGINE === 'workflow' ? 'workflow' : undefined,
     judgement: on && wait !== undefined && wait !== '' ? { wait, reply: env.SF_TEST_JUDGEMENT_REPLY ?? '{}' } : undefined,
   });
 }

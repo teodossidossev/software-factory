@@ -20,7 +20,11 @@ import { commitAndRebase, rebaseInProgress, rebaseOnto } from '../src/mr.js';
 import { fileChanges, iterationDelta, MAX_PATCH_BYTES } from '../src/patch.js';
 import type { Marks } from '../src/rules.js';
 import { type MergedInto, testsFixContent, type TestsRecord } from '../src/test-command.js';
+import { READ_ONLY_SCRUB } from '../src/workflow-checkpoint-budget.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { loadWorkflow } from '../src/workflow.js';
+import { asRunner } from './support/triage-world.js';
 
 const { PATH, HOME } = process.env;
 let temp: string;
@@ -123,7 +127,7 @@ async function world({ base: first = BASE, target: second = TARGET, change: mine
   const job: Job = {
     workspace: 'app', ticket: 'T-1', branch: 'T-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: base, target_commit: target, worktree,
     prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'preparing_mr', iteration: 1, session_id: null, mr: null,
-    created_at: '2026-12-25T09:00:00.000Z', updated_at: '2026-12-25T09:00:00.000Z',
+    created_at: '2026-12-25T09:00:00.000Z', updated_at: '2026-12-25T09:00:00.000Z', engine: 'workflow',
   };
   await jobs.write(job);
   await jobs.writeIteration('app', 'T-1', { report: '', patch: Buffer.alloc(0), meta: { iteration: 1, base_commit: base, commit_tree: reviewed } as IterationMeta });
@@ -190,12 +194,23 @@ test('movesOnto: a yes for a run that takes a Fix, whose worktree holds the revi
   assert.equal(logged.mock.callCount(), 0);
 });
 
-// A workflow claim without a snapshot that verifies: the proof is needed.
-const NEEDS_PROOF: Partial<Job> = { engine: 'workflow' };
+// The world's run has no snapshot that verifies, so it needs the design proof. This gives it one without
+// design principles, and its checkpoint: a run that needs none.
+async function withoutProof(w: World): Promise<void> {
+  const dir = w.jobs.dir('app', 'T-1');
+  const { workflow } = await loadWorkflow('app', join(temp, 'workflow-config'));
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } };
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  await asRunner(dir, async () => {
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    await new WorkflowCheckpointStore(dir, w.job, READ_ONLY_SCRUB).initialize({ stepId: 'implement', attempt: null, iterations: 1, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+  });
+  assert.equal(await needsProof(w.jobs, w.job), false);
+}
 
 test('movesOnto and whyItStays: a run that needs a design proof may move as any other', async () => {
   const w = await world();
-  const job = { ...w.job, ...NEEDS_PROOF };
+  const { job } = w;
   assert.equal(await needsProof(w.jobs, job), true);
   assert.equal(await movesOnto(w.ports, job, w.into, w.tree), true);
   assert.equal(await whyItStays(w.ports, job, w.into, w.tree), undefined);
@@ -234,15 +249,20 @@ function commitByHand(w: World): string {
   return theirs;
 }
 
-for (const [name, needs] of [['any run', {}], ['a run that needs a design proof', NEEDS_PROOF]] as const) {
-  const own = needs.engine === 'workflow';
+for (const [name, own] of [['a run without design principles', false], ['a run that needs a design proof', true]] as const) {
+  // The world with its conflict; own: the run needs the design proof.
+  const conflicting = async (): Promise<World> => {
+    const w = await world(CONFLICTS);
+    await (own ? undefined : withoutProof(w));
+    return w;
+  };
 
   test(`backToBase: from the factory's stopped rebase, for ${name}: the reviewed files, nothing staged, the branch at the base, and the commit comes back`, async () => {
-    const w = await world(CONFLICTS);
+    const w = await conflicting();
     const before = await stateOf(w);
     await stoppedRebase(w, own);
     const made = git(w.repo, 'rev-parse', 'T-1-x');
-    const commit = await backToBase(w.ports, { ...w.job, ...needs });
+    const commit = await backToBase(w.ports, w.job);
     assert.equal(commit, made);
     assert.deepEqual([git(w.repo, 'rev-parse', `${commit}^`), git(w.repo, 'rev-parse', `${commit}^{tree}`)], [w.base, w.reviewed]);
     assert.deepEqual(await stateOf(w), before);
@@ -252,20 +272,20 @@ for (const [name, needs] of [['any run', {}], ['a run that needs a design proof'
     assert.equal(git(w.repo, 'reflog', '-1', '--format=%gs', 'T-1-x'), 'reset: the reviewed change back on its base');
     // What Commit goes on with: the worktree may move, with the merge of the commit that came back.
     const { onto } = await conflictAt(optionsOf(w), w.into, commit);
-    assert.equal(await whyItStays(w.ports, { ...w.job, ...needs }, w.into, onto.tree), undefined);
+    assert.equal(await whyItStays(w.ports, w.job, w.into, onto.tree), undefined);
   });
 
   test(`backToBase: a commit put on the branch by hand during the rebase, for ${name}: it stays there and the call throws`, async () => {
-    const w = await world(CONFLICTS);
+    const w = await conflicting();
     await stoppedRebase(w, own);
     const theirs = commitByHand(w);
     // The rebase is still in progress: Git's own abort would put the branch back where that began.
-    await assert.rejects(backToBase(w.ports, { ...w.job, ...needs }), { message: `T-1-x holds ${theirs.slice(0, 12)}, which is not the factory's commit of iteration 1, so it was left there` });
+    await assert.rejects(backToBase(w.ports, w.job), { message: `T-1-x holds ${theirs.slice(0, 12)}, which is not the factory's commit of iteration 1, so it was left there` });
     assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await rebaseInProgress(w.worktree), git(w.worktree, 'symbolic-ref', 'HEAD'), git(w.worktree, 'status', '--porcelain')], [theirs, false, 'refs/heads/T-1-x', '']);
   });
 
   test(`abortLeftRebase: a commit put on the branch by hand during the rebase, for ${name}: the rebase is aborted and the commit stays`, async () => {
-    const w = await world(CONFLICTS);
+    const w = await conflicting();
     await stoppedRebase(w, own);
     const theirs = commitByHand(w);
     assert.equal(await abortLeftRebase(w.worktree), true);
@@ -344,8 +364,9 @@ test('backToBase: a commit by hand of the same tree and parent: a run that needs
   await stoppedRebase(w, true);
   const amended = git(w.repo, 'commit-tree', '-p', w.base, '-m', 'by hand', w.reviewed);
   git(w.repo, 'update-ref', 'refs/heads/T-1-x', amended);
-  await assert.rejects(backToBase(w.ports, { ...w.job, ...NEEDS_PROOF }), { message: `T-1-x holds ${amended.slice(0, 12)}, which is not the factory's commit of iteration 1, so it was left there` });
+  await assert.rejects(backToBase(w.ports, w.job), { message: `T-1-x holds ${amended.slice(0, 12)}, which is not the factory's commit of iteration 1, so it was left there` });
   assert.deepEqual([git(w.repo, 'rev-parse', 'T-1-x'), await rebaseInProgress(w.worktree)], [amended, false]);
+  await withoutProof(w);
   assert.equal(await backToBase(w.ports, w.job), amended);
   assert.equal(git(w.repo, 'rev-parse', 'T-1-x'), w.base);
 });
@@ -370,6 +391,7 @@ test('backToBase: a worktree on another branch throws, and neither branch moves'
 for (const [arg, command, left] of [['reset: the reviewed change back on its base', 'update-ref', 'change'], ['--mixed', 'reset', 'base']] as const) {
   test(`backToBase: a git ${command} that fails, once the rebase is aborted, throws with its words`, async () => {
     const w = await world(CONFLICTS);
+    await withoutProof(w);
     await stoppedRebase(w);
     const commit = git(w.repo, 'rev-parse', 'T-1-x');
     await fakeGit(w, arg, 'echo "fatal: no room left" >&2; exit 128');
@@ -1138,6 +1160,7 @@ for (const files of [{}, { 'b.txt/in.txt': 'the' }, { 'b.txt/in.txt': 'theirs\n'
 for (const saved of [false, true]) {
   test(`moveOnto: a commit that a person made since the Fix was saved${saved ? ', once the base was saved too' : ''}: it stays on the branch and the move throws; with the branch taken back the move is made`, async () => {
     const w = await world();
+    await withoutProof(w);
     await fixSaved(w);
     if (saved) {
       begun(w);
@@ -1154,6 +1177,7 @@ for (const saved of [false, true]) {
 
 test('moveOnto: a commit that the branch held before the Fix was saved, as an earlier preparation of the factory\'s leaves one, is left behind; one whose Fix\'s file cannot be read stays', async () => {
   const w = await world();
+  await withoutProof(w);
   committed(w, LONG_AGO);
   const at = git(w.repo, 'rev-parse', 'T-1-x');
   await assertKept(w, `T-1-x holds ${at.slice(0, 12)}, a commit made since the Fix was saved`, w.base);
@@ -1163,7 +1187,6 @@ test('moveOnto: a commit that the branch held before the Fix was saved, as an ea
 
 test('moveOnto for a run that needs a design proof: a branch moved to an older commit stops the move; a commit that the factory recorded is left behind', async (t) => {
   const w = await world();
-  await w.jobs.write({ ...w.job, ...NEEDS_PROOF });
   const older = committed(w, LONG_AGO);
   await fixSaved(w);
   const refused = (): Promise<void> => assertKept(w, `T-1-x holds ${older.slice(0, 12)}, a commit that the factory did not make`, w.base);
@@ -1183,7 +1206,7 @@ test('moveOnto for a run that needs a design proof: a branch moved to an older c
     await assertMoved(w, await moveOnto(w.ports, (await w.jobs.read('app', 'T-1'))!, cleanOnto(w)));
     // Back to before the move.
     git(w.worktree, 'reset', '-q', '--hard', older);
-    await w.jobs.write({ ...w.job, ...NEEDS_PROOF });
+    await w.jobs.write(w.job);
   }
 });
 

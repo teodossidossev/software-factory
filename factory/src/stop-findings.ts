@@ -26,7 +26,7 @@ import { GATE_REVIEWER } from './gate.js';
 import type { GateOverride, GateRecord, Job, JobState, JobStore, ReviewRecord } from './jobs.js';
 import { entryItem, type FixItem, type LedgerEntry, type LedgerStop, nextNumber, sameText, SEVERITY_RANK, userFixItems } from './ledger.js';
 import { fixContent, oneLine, REVIEWER, type ReviewItem, type Severity } from './review.js';
-import { canonicalStop, fixCodes, type JobFacts, jobActions, settleCodes, type StopCode, withoutDropped } from './stops.js';
+import { canonicalStop, fixCodes, jobActions, settleCodes, type StopCode, withoutDropped } from './stops.js';
 import { recordBatchSettles } from './user-actions.js';
 
 export interface StopFinding {
@@ -265,14 +265,12 @@ export function checkBatch(job: Job, batch: StopBatch, now: Date): void {
   }
 }
 
-// What settleBatch reads and changes, under the job's lock: the job's files, the job now, the engine
-// of its run (whether Accept applies depends on it) and the Execution's turns: a Fix saved and not
-// applied goes on as saved (resumeFix: whether there was one), the user's Fix from the stop (fix),
-// an escalation's go-on (goOn).
+// What settleBatch reads and changes, under the job's lock: the job's files, the job now and the
+// Execution's turns: a Fix saved and not applied goes on as saved (resumeFix: whether there was
+// one), the user's Fix from the stop (fix), an escalation's go-on (goOn).
 export interface BatchDeps {
   jobs: Pick<JobStore, 'readLedger' | 'writeLedger' | 'readReview' | 'readGate' | 'readLegacyFixIndex' | 'readFix' | 'appendEvent' | 'dir' | 'eventsPath'>;
   job(): Promise<Job>;
-  engine(job: Job): JobFacts['engine'];
   turns: {
     resumeFix?(job: Job): Promise<boolean>;
     fix(job: Job, content: string, options: { ledger: LedgerEntry[]; fromStop: true; byUser: true }, note: { by: { command: 'settle'; actor: 'user' } }): Promise<unknown>;
@@ -283,12 +281,12 @@ export interface BatchDeps {
 // The facts of the job's stop now: its ledger, its iteration's review and gate, why Accept is off
 // as the job's actions say (src/stops.ts jobActions), and whether a Fix is saved and not applied
 // (hasStagedFix, which reads only the legacy Fix index and the iteration's Fix).
-export async function findingFacts(jobs: BatchDeps['jobs'], job: Job, engine: JobFacts['engine'], now: Date): Promise<FindingFacts> {
+export async function findingFacts(jobs: BatchDeps['jobs'], job: Job, now: Date): Promise<FindingFacts> {
   const { workspace, ticket, iteration } = job;
   const ledger = await jobs.readLedger(workspace, ticket);
   const review = iteration > 0 ? await jobs.readReview(workspace, ticket, iteration) : undefined;
   const gate = iteration > 0 ? await jobs.readGate(workspace, ticket, iteration) : undefined;
-  const accept = jobActions(job, { ledger, review, gate, engine }, now).availability.accept;
+  const accept = jobActions(job, { ledger, review, gate }, now).availability.accept;
   return { ledger, review, gate, accept, saved_fix: await hasStagedFix(jobs as JobStore, job) };
 }
 
@@ -306,7 +304,7 @@ export async function settleBatch(deps: BatchDeps, batch: StopBatch, now: Date):
   const job = await deps.job();
   const { workspace, ticket } = job;
   checkBatch(job, batch, now);
-  const facts = await findingFacts(deps.jobs, job, deps.engine(job), now);
+  const facts = await findingFacts(deps.jobs, job, now);
   await recordBatchSettles(deps.jobs, workspace, ticket, job.iteration, facts.ledger);
   const offer = stopFindings(job, facts, now);
   if (offer === null || offer.offer_id !== batch.offer_id) {

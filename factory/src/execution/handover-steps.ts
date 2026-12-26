@@ -9,7 +9,7 @@ import type { Decider } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { askForChanges, commitMessagePath, finishAsk, handOver, remoteBranch, type RemoteBranch, restoreConfig, takeBack, undoHandover } from '../handoff.js';
-import { type FileChange, type Handover, type Job, type JobState, now, statesWith } from '../jobs.js';
+import { type FileChange, type Handover, type Job, type JobState, now, oldRun, statesWith } from '../jobs.js';
 import { mrMessage } from '../mr.js';
 import { SILENT_LINES } from '../notify.js';
 import { notificationLine } from '../patch.js';
@@ -25,7 +25,7 @@ import { cutOffError, mrFailure } from './errors.js';
 import { journalScope } from './continuation-journal.js';
 import { type DeliveryAttempt, handoverOutcome, openAttempt, settleDelivery } from './delivery-effects.js';
 import { checkBranchCommit, DESIGN_PROOF_REQUIRED } from './workflow-design-proof.js';
-import { jobEngine, refuseOldRun, runEngine } from './workflow-dispatch.js';
+import { refuseOldRun } from './workflow-dispatch.js';
 import { HANDOVER_UNDONE } from '../review-results.js';
 
 // The states in which a job's sessions may run under Claude Code's sandbox, which binds the
@@ -347,7 +347,7 @@ export class HandoverPart {
       return;
     }
     const all = await this.#store.jobs.list();
-    for (const job of all.filter((one) => lockedOut(one) && runEngine(this.#settings.engine ?? jobEngine, one) === 'workflow' && (workspace === undefined || one.workspace === workspace))) {
+    for (const job of all.filter((one) => lockedOut(one) && !oldRun(one) && (workspace === undefined || one.workspace === workspace))) {
       if (sandboxesRunning(all, job.workspace)) {
         continue;
       }
@@ -391,7 +391,7 @@ export class HandoverPart {
   #handoverLocked(workspaceName: string, ticket: string, retry: boolean): Promise<{ state: JobState; branch: string } | undefined> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const check = (job: Job): boolean => {
-        refuseOldRun(this.#settings.engine ?? jobEngine, job);
+        refuseOldRun(job);
         if (retry && !lockedOut(job)) {
           return false;
         }

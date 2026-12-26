@@ -94,7 +94,6 @@ import { stepHandler } from '../src/execution/workflow-dispatch-adapters.js';
 import { evidenceIntact } from '../src/workflow-decision-records.js';
 import { STOPS } from '../src/stops.js';
 import { saveRegistry } from '../src/registry.js';
-import { jobEngine } from '../src/execution/workflow-dispatch.js';
 import { call, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, task, waitFor, wholeFlow } from './support/harness.js';
 import { freePort } from './support/fake-tunnel.js';
 import { exists, until } from './support/pause.js';
@@ -1274,7 +1273,7 @@ test('a journal-bound Say has its binding: validated on the job and exposed by t
   assert.deepEqual(await sayBindingOf(current.ports, (await current.core.jobs.read('app', 'T-1'))!, id), { sha256, continuation: key });
   const classic = { idle: true, apply: async () => undefined, resume: async () => undefined, recover: async () => undefined, stop: async () => undefined };
   const side = { sayBinding: (job: Job, request: string) => sayBindingOf(current.ports, job, request) } as unknown as WorkflowSide;
-  const dispatch = new WorkflowDispatch(classic, side, current.core.engine, async () => current.core.jobs.read('app', 'T-1'));
+  const dispatch = new WorkflowDispatch(classic, side, async () => current.core.jobs.read('app', 'T-1'));
   assert.deepEqual(await dispatch.sayBinding(id), { sha256, continuation: key });
   // A marked prompt followed only by an initialization: the legacy evidence would retire it, the journal's keeps it held.
   const attempt = '20261212T100001000Z-0000000a';
@@ -6075,7 +6074,7 @@ async function arbiterAnswers(current: Proposing, answer: Omit<Parameters<typeof
   const arbiter = { kick: (_job: unknown, given: typeof resolve) => void (resolve = given) } as unknown as WorkflowArbiter;
   const native: string[] = [];
   const classic = { idle: true, apply: async ({ kind }: { kind: string }) => void native.push(kind), resume: async () => undefined, recover: async () => undefined, stop: async () => undefined };
-  const dispatch = new WorkflowDispatch(classic, pickupSide(current, counted()), jobEngine, () => jobNow(current), async () => assert.fail('no stock edge here'), arbiter);
+  const dispatch = new WorkflowDispatch(classic, pickupSide(current, counted()), () => jobNow(current), async () => assert.fail('no stock edge here'), arbiter);
   await asRunner(current.dir, async () => {
     await dispatch.recover();
     await resolve!({ ...answer, actor: 'arbiter' }, { recheck: async () => undefined, alongside: () => undefined });

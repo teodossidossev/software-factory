@@ -14,13 +14,12 @@ import { writeFileAtomic } from './atomic.js';
 import { MAX_MODEL_INPUT_CHARS } from './digest.js';
 import { digestSessionOptions } from './digest-run.js';
 import { jobUserMessages } from './job-stream.js';
-import { claudeReviews, type Job, type JobStore } from './jobs.js';
+import { claudeReviews, type Job, type JobStore, oldRun } from './jobs.js';
 import { DECISIONS, type LedgerEntry, unsettled } from './ledger.js';
 import { explainPrompt } from './prompts.js';
 import { configDir as defaultConfigDir, explainSettings, type ExplainSettings, loadRegistry } from './registry.js';
 import { runStructuredSession, type StructuredOutcome } from './review.js';
 import { type ActionId, canonicalStop, designHold, type JobFacts, jobActions, SETTLE_LABELS, settleEntries } from './stops.js';
-import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
 import { parseFrontMatter } from './task-file.js';
 
 export const EXPLANATION_FILE = 'explanation.json';
@@ -75,9 +74,6 @@ export function stopId(job: Job): StopId | null {
 export const sameStop = (a: StopId, b: StopId): boolean => a.at === b.at && a.code === b.code;
 const stopKey = (stop: StopId): string => `${stop.at}\n${stop.code}`;
 const jobKey = (job: Job): string => `${job.workspace}/${job.ticket}`;
-
-// An old run (workflow-dispatch.ts's refuseOldRun): sf serve starts no session for it, so its stops get no explanation.
-const oldRun = (job: Job): boolean => runEngine(jobEngine, job) !== 'workflow';
 
 // A usage-limit stop: session_failed with a message the usage limit's test recognises (it explains
 // itself: the dashboard shows the reset and Tell it to go on).
@@ -176,8 +172,7 @@ export function stopAnswers(job: Job, facts: StopFacts, now = new Date()): StopA
   if (designHold(job) || (job.state === 'needs_human' && job.error?.code === 'hook_failed')) {
     return [answer('Restart', actionCommand(job, 'restart')), answer('Abort', actionCommand(job, 'abort'))];
   }
-  // The engine of the job's run as its claim froze it: a workflow job's unavailable check offers no Accept.
-  const actions = jobActions(job, { ...facts, gate: undefined, mrHost: null, engine: runEngine(jobEngine, job) }, now).actions
+  const actions = jobActions(job, { ...facts, gate: undefined, mrHost: null }, now).actions
     .filter((shown) => shown.action !== 'abort' && !(shown.action === 'say' && shown.label === 'Send'))
     .map((shown) => answer(shown.label.replace(/…$/u, ''), actionCommand(job, shown.action)));
   const settle = settleEntries(job, facts.ledger, now).flatMap((entry) => DECISIONS.map((decision) => (
@@ -420,6 +415,7 @@ export class Explainer {
 
   async #consider(job: Job): Promise<void> {
     const key = jobKey(job);
+    // sf serve starts no session for an old run, so its stops get no explanation.
     const stop = oldRun(job) ? null : stopId(job);
     if (stop === null) {
       if (this.#seen.delete(key)) {

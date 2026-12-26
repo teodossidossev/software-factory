@@ -30,7 +30,6 @@ import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoin
 import { dispatchBudgetStop, type StopReason } from '../workflow-evaluator.js';
 import type { JobStorePort } from './ports.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
-import type { EngineSelector } from './workflow-dispatch.js';
 import { publishBudgetStop, publishBudgetWarning } from './workflow-budget.js';
 import { attemptSessions, type Session, settleSessions } from './workflow-sessions.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -38,10 +37,9 @@ import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 // The workflow handlers whose steps run the Implementer's turns (a turn's chain is admitted as theirs).
 export const TURN_HANDLERS = ['implement', 'fix', 'mr_text'] as const;
 
-// What the admission reads: the job store. The callers give the engine selector with their settings.
+// What the admission reads: the job store.
 export interface StockLaunchPorts {
   store: Pick<JobStorePort, 'jobs'>;
-  settings: { engine?: EngineSelector };
 }
 
 // The admission (the file's header) of a launch of handler's step (of any of the handlers given):

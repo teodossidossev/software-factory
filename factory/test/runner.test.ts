@@ -18,7 +18,6 @@ import { verifiedScreenshots } from '../src/dashboard-screenshots.js';
 import { DECISIONS_FILE } from '../src/decision-records.js';
 import { iterationLimitMessage } from '../src/execution/turns.js';
 import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
-import type { EngineSelector } from '../src/execution/workflow-dispatch.js';
 import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
 import type { Workspace } from '../src/registry.js';
 import { type FakeChromeMode, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
@@ -1260,13 +1259,11 @@ test('sf run picks up the review of a killed runner: Start made the snapshot and
   assert.equal((await codexLog(env)).length, 2);
 });
 
-// The same selector in sf serve and in every sf run it starts: the test hook SF_TEST_ENGINE.
-const WORKFLOW = { SF_TEST_ENGINE: 'workflow' };
 const checkpointIn = async (dir: string): Promise<WorkflowCheckpointV1> => JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
 const stepsOf = (checkpoint: WorkflowCheckpointV1): string[] => Object.values(checkpoint.attempts).map((attempt) => `${attempt.stepId}/${attempt.disposition}`);
 
 test('the workflow engine over IPC: implement, the review round (the gate its planned reviewer), Clean, MR preparation\'s children in order (the tests, the MR text), the quality floor, the commit with its attempt: ready, never pinned', async () => {
-  const env = await newEnv('runner-workflow-loop', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-loop', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-loop-repo', false);
   // A test command with output: its log is the evidence the quality floor cites.
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
@@ -1318,7 +1315,7 @@ test('the workflow engine over IPC: implement, the review round (the gate its pl
 });
 
 test('the workflow engine over IPC: a test command failing three times takes tests_fix twice, then stops at its cap with tests_failed and the test step\'s message; an Accept is authorized over the bound failure', async () => {
-  const env = await newEnv('runner-workflow-tests-cap', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-tests-cap', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-tests-cap-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
   await putTask(env, repo, 'T-1', 'Tests cap');
@@ -1378,7 +1375,7 @@ test('the workflow engine over IPC: a test command failing three times takes tes
 });
 
 test('the workflow engine over IPC: a workspace without a test command stops at MR preparation (the required tests check is unavailable, never met): tests_unavailable, its stop row without Accept', async () => {
-  const env = await newEnv('runner-workflow-no-tests', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-no-tests', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-no-tests-repo', false);
   await putTask(env, repo, 'N-1', 'No tests');
   await script(env, [{ write: { 'a.txt': '1\n' } }]);
@@ -1389,9 +1386,9 @@ test('the workflow engine over IPC: a workspace without a test command stops at 
     await call(served, 'start', { workspace: 'app', ticket: 'N-1' });
     await until('the stop', async () => (await jobs.read('app', 'N-1'))?.state === 'needs_human');
     // The stop's row and actions (src/stops.ts) for the job the run left: the tests stop's actions,
-    // Accept hidden on the workflow engine with its reason.
+    // Accept hidden with its reason.
     const stopped = (await jobs.read('app', 'N-1'))!;
-    const shown = jobActions(stopped, { ledger: [], review: undefined, gate: undefined, mrHost: null, engine: 'workflow' }, new Date());
+    const shown = jobActions(stopped, { ledger: [], review: undefined, gate: undefined, mrHost: null }, new Date());
     assert.equal(stopFields(stopped, new Date()).stop_code, 'tests_unavailable');
     assert.deepEqual(shown.actions.map((action) => action.action), ['retry', 'say', 'abort']);
     assert.match(shown.availability.accept, /^on the workflow engine an Accept counts only over a failed run/);
@@ -1409,7 +1406,7 @@ test('the workflow engine over IPC: a workspace without a test command stops at 
 });
 
 test('the workflow engine over IPC: a round asking for a Fix goes back to the fix step under review_fix (counters charged once), the Fix turn\'s end starts the next round, a clean one hands over to classic', async () => {
-  const env = await newEnv('runner-workflow-fix', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-fix', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-fix-repo', false);
   await putTask(env, repo, 'F-1', 'Fix');
   await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fixed' }, { delayMs: 30_000 }]);
@@ -1438,7 +1435,7 @@ test('the workflow engine over IPC: a round asking for a Fix goes back to the fi
 });
 
 test('the workflow engine over IPC: a workspace workflow\'s own settings reach the launches: the gate runs the codex_gate step\'s effort, the Fix round starts the fresh session its step asks for (the job\'s fix rounds resume)', async () => {
-  const env = await newEnv('runner-workflow-overrides', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-overrides', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-overrides-repo', false);
   await mkdir(join(env.config, 'workflows'), { recursive: true });
   await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  codex_gate:\n    effort: low\n  fix:\n    session: fresh\n');
@@ -1471,7 +1468,7 @@ test('the workflow engine over IPC: a workspace workflow\'s own settings reach t
 });
 
 test('the workflow engine over IPC: a Fix round stopped at the round limit through the gate keeps the round\'s ledger and its decision row with the round\'s result files', async () => {
-  const env = await newEnv('runner-workflow-limit', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', SF_MAX_ITERATIONS: '1' });
+  const env = await newEnv('runner-workflow-limit', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', SF_MAX_ITERATIONS: '1' });
   const repo = await newRepo(env, 'runner-workflow-limit-repo', false);
   await putTask(env, repo, 'L-1', 'Limit');
   await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fixed' }]);
@@ -1501,7 +1498,7 @@ test('the workflow engine over IPC: a Fix round stopped at the round limit throu
 });
 
 test('the workflow engine over IPC: a classic round stop (the gate failed) is the join\'s result: every planned reviewer settles needs_human, the stop keeps its classic code, review_fix untouched', async () => {
-  const env = await newEnv('runner-workflow-round-stop', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-round-stop', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-round-stop-repo', false);
   await putTask(env, repo, 'G-1', 'Gate stop');
   await script(env, [{ write: { 'a.txt': '1\n' } }]);
@@ -1523,7 +1520,7 @@ test('the workflow engine over IPC: a classic round stop (the gate failed) is th
 });
 
 test('a workflow job whose runner died during MR preparation\'s tests: sf serve does not pin it or stop it; its runner replaces the interrupted children and runs the preparation again to ready', async () => {
-  const env = await newEnv('runner-workflow-replay-tests', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-replay-tests', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-replay-tests-repo', false);
   // The first run hangs (the runner is killed during it); the second passes.
   const marker = join(env.home, 'tests-ran');
@@ -1561,7 +1558,7 @@ test('a workflow job whose runner died during MR preparation\'s tests: sf serve 
 });
 
 test('the workflow engine over IPC: a Quick fix on a ready workflow job enters its turn on the workflow, never pinned', async () => {
-  const env = await newEnv('runner-workflow-quickfix', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-quickfix', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-quickfix-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, 'Q-1', 'Quick fix');
@@ -1590,7 +1587,7 @@ test('the workflow engine over IPC: a Quick fix on a ready workflow job enters i
 });
 
 test('the workflow engine over IPC: Retry at tests_unavailable without a test command runs Clean again on the workflow, never pinned: the same stop again, and once a command is added the tests run and the job is ready; a bound infrastructure_error asks no decision', async () => {
-  const env = await newEnv('runner-workflow-retry', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-retry', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-retry-repo', false);
   await putTask(env, repo, 'B-1', 'Retry');
   const mr = [
@@ -1637,7 +1634,7 @@ test('the workflow engine over IPC: Retry at tests_unavailable without a test co
 });
 
 test('the workflow engine over IPC: Accept at tests_failed takes the stock edge accept_tests_failed (never pinned, nothing charged): the tests child rebound to the accepted failure, the MR text runs, the floor met, ready', async () => {
-  const env = await newEnv('runner-workflow-accept', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-accept', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-accept-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
   await putTask(env, repo, 'A-1', 'Accept');
@@ -1690,7 +1687,7 @@ test('the workflow engine over IPC: Accept at tests_failed takes the stock edge 
 });
 
 test('the workflow engine over IPC: Say at tests_failed takes say_tests_failed_fix (the newest Implementer attempt is a Fix): the held request bound once, its message delivered by the classic Say, uncharged, never pinned', async () => {
-  const env = await newEnv('runner-workflow-say', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-say', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-say-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
   await putTask(env, repo, 'S-1', 'Say');
@@ -1737,7 +1734,7 @@ test('the workflow engine over IPC: Say at tests_failed takes say_tests_failed_f
 });
 
 test('the workflow engine over IPC: Pause mid-turn stops the runner before anything is published (the cut-off turn never completes its attempt); Resume validates, the turn goes on and its end goes through the gate', async () => {
-  const env = await newEnv('runner-workflow-pause', WORKFLOW);
+  const env = await newEnv('runner-workflow-pause');
   const repo = await newRepo(env, 'runner-workflow-pause-repo', false);
   await putTask(env, repo, 'Z-1', 'Pause');
   await script(env, [{ delayMs: 15_000, write: { 'late.txt': 'never\n' } }, { write: { 'b.txt': 'b\n' }, text: 'resumed' }]);
@@ -1763,7 +1760,7 @@ test('the workflow engine over IPC: Pause mid-turn stops the runner before anyth
 });
 
 test('the workflow engine over IPC: Restart retires the run (its checkpoint archived with it) and the new run starts its own checkpoint', async () => {
-  const env = await newEnv('runner-workflow-restart', WORKFLOW);
+  const env = await newEnv('runner-workflow-restart');
   const repo = await newRepo(env, 'runner-workflow-restart-repo', false);
   await putTask(env, repo, 'Y-1', 'Restart');
   await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' } }]);
@@ -1792,7 +1789,7 @@ test('the workflow engine over IPC: Restart retires the run (its checkpoint arch
 });
 
 test('a workflow job whose runner died mid-turn: the restarted sf serve hands it to a runner, which replaces the attempt (no failure) and sends the turn again (its session not available: fresh, with the turn\'s prompt); no serve_restarted', async () => {
-  const env = await newEnv('runner-workflow-replay', WORKFLOW);
+  const env = await newEnv('runner-workflow-replay');
   const repo = await newRepo(env, 'runner-workflow-replay-repo', false);
   await putTask(env, repo, 'R-1', 'Replay');
   await script(env, [{ delayMs: 15_000, write: { 'late.txt': 'never\n' } }, { write: { 'b.txt': 'b\n' }, text: 'replayed' }]);
@@ -1826,7 +1823,7 @@ test('a workflow job whose runner died mid-turn: the restarted sf serve hands it
 });
 
 test('the workflow engine over IPC, the hand-over: a refused one (the checkout has changes) leaves the job ready and the run on the workflow, and the Hand-over action retries it; one cut off midway is repaired by the restarted sf serve, its attempt marked interrupted', async () => {
-  const env = await newEnv('runner-workflow-handover', { ...WORKFLOW, SF_HANDOFF: 'checkout', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-handover', { SF_HANDOFF: 'checkout', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-handover-repo', true);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed', handoff: 'checkout' } } }, env.config);
   await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn('K-1'), { write: { 'b.txt': '1\n' } }, mrTurn('K-2')]);
@@ -1878,7 +1875,7 @@ test('the workflow engine over IPC, the hand-over: a refused one (the checkout h
 
 test('the workflow engine over IPC, the push: a commit that is no full object id, an Approve that names no commit and a branch edited by hand are refused before anything is sent; a failed push stops (mr_push_failed), Retry is refused and a new approval pushes; the combined create publishes in order (the push result, pushed with the MR, then its event); never pinned', async () => {
   const fake = await startFakeForge('github', 'acme/app');
-  const env = await newEnv('runner-workflow-push', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-push', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   await mkdir(env.config, { recursive: true });
   await writeFile(join(env.config, 'secrets.env'), `SF_GITHUB_TOKEN=ghp_${'x'.repeat(36)}\nSF_GITHUB_API=${fake.url}\n`);
   const repo = await newRepo(env, 'runner-workflow-push-repo', true);
@@ -1970,7 +1967,7 @@ test('the workflow engine over IPC, the push: a commit that is no full object id
 });
 
 test('a workflow job whose runner died during the commit: the restarted sf serve marks its attempt interrupted and stops it (mr_serve_restarted); Retry commits again on the workflow, with the MR text there is', async () => {
-  const env = await newEnv('runner-workflow-commit-cut', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const env = await newEnv('runner-workflow-commit-cut', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-commit-cut-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await putTask(env, repo, 'C-1', 'Commit cut');
@@ -2017,7 +2014,7 @@ test('a workflow job whose runner died during the commit: the restarted sf serve
 });
 
 test('the workflow engine over IPC, usage-limit resets: under the wait rule the reset reaches the job\'s runner, which marks it seen and holds (manual); a duplicate and a stale reset are skipped by the runner; Resume goes on through the gate', async () => {
-  const env = await newEnv('runner-workflow-resets', WORKFLOW);
+  const env = await newEnv('runner-workflow-resets');
   const repo = await newRepo(env, 'runner-workflow-resets-repo', false);
   await putTask(env, repo, 'U-1', 'Resets');
   await script(env, [{ subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 2s"] }, { write: { 'a.txt': 'a\n' }, text: 'went on' }]);
@@ -2075,7 +2072,7 @@ async function killedMidTurn(env: Env, ticket: string): Promise<void> {
 }
 
 test('a workflow job cut off mid-turn, picked up by an sf serve that starts under an update (startRunners false): left working with no runner and no stop; the catch-up once the marker goes hands it to a runner, which sends the turn again', async () => {
-  const env = await newEnv('runner-workflow-deferred', { ...WORKFLOW, SF_TEST_MARKER_POLL_MS: '200' });
+  const env = await newEnv('runner-workflow-deferred', { SF_TEST_MARKER_POLL_MS: '200' });
   await killedMidTurn(env, 'H-1');
   const jobs = new JobStore(env.state);
   await writeMarker(env.state, { phase: 'draining', pid: process.pid, pid_start: startTime(process.pid) ?? null, start_commit: 'b'.repeat(40), paused: [], at: now() });
@@ -2096,7 +2093,7 @@ test('a workflow job cut off mid-turn, picked up by an sf serve that starts unde
 });
 
 test('invalid recovery data over IPC: the runner\'s pickup stops the workflow job (workflow_recovery_invalid) and Send is refused with that error', async () => {
-  const env = await newEnv('runner-workflow-invalid', WORKFLOW);
+  const env = await newEnv('runner-workflow-invalid');
   const repo = await newRepo(env, 'runner-workflow-invalid-repo', false);
   await putTask(env, repo, 'V-1', 'Invalid');
   await script(env, [{ write: { 'a.txt': '1\n' } }]);
@@ -2152,7 +2149,7 @@ const screenshotCallsIn = async (log: string): Promise<number> => (await readFil
 const waiting = async (jobs: JobStore, ticket: string): Promise<boolean> => ['ready_for_human_review', 'needs_human'].includes((await jobs.read(FACTORY_WORKSPACE, ticket))?.state ?? '');
 
 test('the workflow engine over IPC, a dashboard change: the checks first (mr_prep), then the dashboard screenshots bound to the very attempt they published, then the MR text, the quality floor and the commit', async () => {
-  const { env, repo, jobs } = await shotEnv('runner-shots-workflow', 'ok', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const { env, repo, jobs } = await shotEnv('runner-shots-workflow', 'ok', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'W-2', task('W-2', 'Draw the board'), jobs);
   await script(env, shotTurns('W-2'));
   await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
@@ -2188,7 +2185,7 @@ test('the workflow engine over IPC, a dashboard change: the checks first (mr_pre
 });
 
 test('a workflow job whose runner died during the dashboard capture: its runner goes on from the capture\'s attempt (no failure charged) and, with nothing published within it, captures afresh to ready', async () => {
-  const { env, repo, jobs, chrome } = await shotEnv('runner-shots-replay', 'hang', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const { env, repo, jobs, chrome } = await shotEnv('runner-shots-replay', 'hang', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'W-3', task('W-3', 'Draw the board'), jobs);
   await script(env, shotTurns('W-3'));
   await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
@@ -2224,7 +2221,7 @@ test('a workflow job whose runner died during the dashboard capture: its runner 
 test('a workflow job whose runner died during its preparation\'s checks, with a complete capture of the iteration published before that preparation: the replay captures afresh (the older one never bound, no workflow_result_mismatch) to ready', async () => {
   // The first test run hangs (the runner is killed during it); the second passes.
   const marker = (env: Env): string => join(env.home, 'tests-ran');
-  const { env, repo, jobs, chrome } = await shotEnv('runner-shots-stale', 'ok', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' },
+  const { env, repo, jobs, chrome } = await shotEnv('runner-shots-stale', 'ok', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' },
     (each) => `test -f '${marker(each)}' && echo all tests passed || { touch '${marker(each)}'; sleep 60; }`);
   await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'W-4', task('W-4', 'Draw the board'), jobs);
   await script(env, shotTurns('W-4'));
@@ -2283,7 +2280,7 @@ test('a workflow frozen before the dashboard screenshots (the MR text a child of
       },
     },
     locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() },
-    settings: { config: { stateDir: root } as Config, engine: (() => 'workflow') as EngineSelector, resolve: async () => ({ name: FACTORY_WORKSPACE }) as Workspace },
+    settings: { config: { stateDir: root } as Config, resolve: async () => ({ name: FACTORY_WORKSPACE }) as Workspace },
   } as unknown as WorkflowPorts;
   const frozenAt = async (ticket: string, workflow: unknown, childIds: string[]): Promise<{ job: Job; bytes: () => Promise<Buffer>; release: () => Promise<void> }> => {
     const dir = jobs.dir(FACTORY_WORKSPACE, ticket);
@@ -2292,7 +2289,7 @@ test('a workflow frozen before the dashboard screenshots (the MR text a child of
     const at = '2026-12-13T10:00:00.000Z';
     const job = {
       workspace: FACTORY_WORKSPACE, ticket, branch: `${ticket}-x`, base: 'main', base_commit: null, target_commit: null, worktree: '/work/sf', prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false,
-      state: 'preparing_mr', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, created_at: at, updated_at: at, mr: null,
+      state: 'preparing_mr', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, created_at: at, updated_at: at, mr: null, engine: 'workflow',
     } as unknown as Job;
     await jobs.write(job);
     await mkdir(jobs.iterationDir(FACTORY_WORKSPACE, ticket, 1), { recursive: true });

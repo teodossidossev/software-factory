@@ -12,7 +12,7 @@
 // when configured, proved passed with the command configured now (auto-land-evidence.ts commandProof).
 import { readFile } from 'node:fs/promises';
 import { sitsOnPart } from '../builds-on.js';
-import { claudeReviews, type Job, type JobStore } from '../jobs.js';
+import { claudeReviews, type Job, type JobStore, oldRun } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import { iterationResults } from '../review-result-store.js';
 import type { ReviewResult } from '../review-results.js';
@@ -22,7 +22,6 @@ import { landsAfter, parseFrontMatter, readTask, type TicketRef } from '../task-
 import { changeProof, commandProof } from './auto-land-evidence.js';
 import { CONTINUES_REFUSAL, FULL_OID, landingId, readLanding } from './auto-land.js';
 import { screenshotsUnconfirmed } from './visual-confirm.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 
 // What the eligibility reads: the state folder (the landing records), the job store and the dependency rule's states; evidence:
 // the evaluator of the evidence (landingEvidence unless given: AutoLand gives its own evidence method).
@@ -117,7 +116,7 @@ export async function landingEligibility(ports: EligibilityPorts, job: Job, work
   if (job.builds_on !== null && (sitsOnPart(job) || !(await ticketMerged(jobs, { workspace: job.workspace, ticket: job.builds_on }, workspace.workCheckout)))) {
     return excluded(EXCLUSIONS.buildsOn);
   }
-  if (runEngine(jobEngine, job) !== 'workflow') {
+  if (oldRun(job)) {
     return excluded(EXCLUSIONS.oldRun);
   }
   // The current iteration's paired screenshots with differences wait for the user's confirmation (visual-confirm.ts).

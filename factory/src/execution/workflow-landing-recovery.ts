@@ -50,7 +50,6 @@ import type { MrOutcome } from './dto.js';
 import { usageKeysOf } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { guardFixStep } from './workflow-guard-fix.js';
 import { stepWithHandler } from './workflow-last-review-triage.js';
 
@@ -66,14 +65,14 @@ export interface LandingRoute { store: WorkflowCheckpointStore; workflow: Effect
 export const recoversOnWorkflow = (job: Job): boolean => job.landing_recovery !== undefined;
 
 // The steps and the merge request a landing is claimed with: RECOVERED_REVISION and the recovery's own
-// request for a revision recovered on the workflow engine; else the job's request.
+// request for a recovered revision (never an old run's); else the job's request.
 // Once pushed (by hand too) the job has no landing_recovery; the record of the landing it recovered from,
 // the latest of an earlier iteration of the run, still names both, whatever request the job has by then.
 export function claimFields(job: Job, records: ReadonlyArray<{ record: Pick<LandingRecord, 'key' | 'steps' | 'mr'> }>): Pick<LandingRecord, 'steps' | 'mr'> {
   const origin = job.landing_recovery ?? records.map(({ record }) => record).filter(({ key, steps }) =>
     steps[RECOVER_STARTED] === 1 && key.workspace === job.workspace && key.ticket === job.ticket && key.created_at === job.created_at && key.iteration < job.iteration)
     .sort((a, b) => b.key.iteration - a.key.iteration)[0];
-  return origin !== undefined && runEngine(jobEngine, job) === 'workflow' ? { steps: { [RECOVERED_REVISION]: 1 }, mr: origin.mr } : { steps: {}, mr: job.mr === null ? null : identity(job.mr) };
+  return origin !== undefined && !oldRun(job) ? { steps: { [RECOVERED_REVISION]: 1 }, mr: origin.mr } : { steps: {}, mr: job.mr === null ? null : identity(job.mr) };
 }
 
 // Whether the job's push, landing and merge look its request up exactly and open none in its place: a

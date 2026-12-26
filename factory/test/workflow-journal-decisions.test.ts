@@ -73,7 +73,7 @@ async function heldForDecision(name: string, writer: string, skip: number, turns
   const mark = join(await mkdtemp(join(tmpdir(), 'sf-kill-')), 'fired');
   const preload = new URL('./support/fault.js', import.meta.url).href;
   const env = await newEnv(name, {
-    SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', ...extraEnv,
+    SF_REVIEW: 'on', ...extraEnv,
     NODE_OPTIONS: `--import=${preload}`, SF_TEST_FAULT: writer, SF_TEST_FAULT_MARK: mark, SF_TEST_FAULT_TIMES: '1', SF_TEST_FAULT_MODE: 'kill', SF_TEST_FAULT_SKIP: String(skip),
   });
   const repo = await newRepo(env, `${name}-repo`, false);

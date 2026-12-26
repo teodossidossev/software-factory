@@ -110,7 +110,7 @@ export function checkPushOids(job: Pick<Job, 'prepared_commit' | 'handover'>, ta
 export interface ReadyPorts {
   store: JobStorePort;
   sessions: Pick<LivePort, 'live'>;
-  settings: Pick<SettingsPort, 'config' | 'resolve'> & Partial<Pick<SettingsPort, 'engine'>>;
+  settings: Pick<SettingsPort, 'config' | 'resolve'>;
   lastFiles(job: Job): Promise<FileChange[] | undefined>;
   handOver(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }>;
   // The workflow's gates (workflow-dispatch-steps.ts): the commit's and the hand-over's.

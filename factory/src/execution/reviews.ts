@@ -25,7 +25,7 @@ import { USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { gateSandboxFor, type GateSandbox } from '../sandbox-restart.js';
 import { guardSuggestions, offerMessage, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput } from '../simplify.js';
 import { checkAcceptable } from './test-step.js';
-import { continuationScope, jobEngine, refuseOldRun } from './workflow-dispatch.js';
+import { continuationScope, refuseOldRun } from './workflow-dispatch.js';
 import { hasContinuationFix } from './continuation-effects.js';
 import { judgedByGate } from './settled-round-evidence.js';
 import { settleSimplifyOffer } from './workflow-dispatch-adapters.js';
@@ -437,7 +437,7 @@ export class ReviewsPart {
     const request = { kind: 'settle', id: first, decision, note } as const;
     const job = decision === 'fix' ? await this.#store.job(workspaceName, ticket) : undefined;
     if (job !== undefined) {
-      refuseOldRun(this.#settings.engine ?? jobEngine, job);
+      refuseOldRun(job);
       this.checkSettle(job, request);
       if (reopensArbiterRisk(await this.#store.jobs.readLedger(workspaceName, ticket), first, job.state)) {
         const { state } = await send({ kind: 'say', message: reopenedMessage(first), reopens: { id: first, note } }) as { state: JobState };
@@ -474,8 +474,7 @@ export class ReviewsPart {
   settleInRunner(workspaceName: string, ticket: string, request: Extract<RunnerRequest, { kind: 'settle' }>): Promise<unknown> {
     const read = (): Promise<Job> => this.#store.job(workspaceName, ticket);
     if ('offer_id' in request) {
-      const engine = () => 'workflow' as const;
-      return lockedJob(this.#locks, { workspace: workspaceName, ticket }, () => settleBatch({ jobs: this.#store.jobs, job: read, engine, turns: this.#peers.turns }, request, new Date()));
+      return lockedJob(this.#locks, { workspace: workspaceName, ticket }, () => settleBatch({ jobs: this.#store.jobs, job: read, turns: this.#peers.turns }, request, new Date()));
     }
     const { id, decision, note } = request;
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {

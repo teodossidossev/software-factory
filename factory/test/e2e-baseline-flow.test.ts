@@ -928,7 +928,7 @@ async function atJoin(comparison: E2eBaselineComparison, options: { requests?: b
       },
     },
     locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() },
-    settings: { config: { stateDir: root, maxIterations: 8, gateMaxRounds: 5, review: true, gate: { on: true } }, engine: () => 'workflow', resolve: async () => ({ name: 'app', testCommand: 'npm test', e2eCommand: 'npm run e2e' }) },
+    settings: { config: { stateDir: root, maxIterations: 8, gateMaxRounds: 5, review: true, gate: { on: true } }, resolve: async () => ({ name: 'app', testCommand: 'npm test', e2eCommand: 'npm run e2e' }) },
   } as unknown as import('../src/execution/workflow-dispatch-recovery.js').WorkflowPorts;
   assert.ok(adapter !== undefined);
   return { job, store, ports, transitions, jobs, dir, workflow, group, child: joined.joins![group]!.childAttempts.e2e!, adapter };
@@ -1061,7 +1061,7 @@ function gatePorts(jobs: import('../src/jobs.js').JobStore, transitions: string[
       },
     },
     locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() },
-    settings: { config: { stateDir: root0, maxIterations: 8, gateMaxRounds: 5, review: true, gate: { on: true } }, engine: () => 'workflow', resolve: async () => ({ name: 'app', e2eCommand: 'npm run e2e' }) },
+    settings: { config: { stateDir: root0, maxIterations: 8, gateMaxRounds: 5, review: true, gate: { on: true } }, resolve: async () => ({ name: 'app', e2eCommand: 'npm run e2e' }) },
   } as unknown as import('../src/execution/workflow-dispatch-recovery.js').WorkflowPorts;
 }
 
@@ -1719,7 +1719,7 @@ async function twoJob(workflow: EffectiveWorkflow, stepId: string, error?: { cod
   const attempt = (await store.beginAttempt(position, new Date(NOW).toISOString(), [])).position.attempt!;
   const ports = {
     store: { jobs, job: async (workspace: string, ticket: string) => (await jobs.read(workspace, ticket))! }, locks: { locked: <T>(work: () => Promise<T>) => work() },
-    settings: { config: { stateDir: base }, engine: () => 'workflow' },
+    settings: { config: { stateDir: base } },
   } as unknown as import('../src/execution/workflow-dispatch-recovery.js').WorkflowPorts;
   return { jobs, store, dir, job, ports, attempt };
 }
@@ -1981,7 +1981,7 @@ test('declared standalone Retry: an opted-in e2e step\'s own Retry edge is refus
   // The runner's own entry for a queued Retry (Execution.apply: WorkflowDispatch, then WorkflowRecovery.command).
   const stateDir = (at.ports.settings.config as { stateDir: string }).stateDir;
   const execution = new Execution({ stateDir, worktreeRoot: join(stateDir, 'worktrees'), review: true, gate: { on: true } } as import('../src/config.js').Config,
-    async () => ({ name: 'app', e2eCommand: 'npm run e2e' }) as never, () => undefined, '', { runner: { workspace: 'app', ticket: 'M-1' }, engine: () => 'workflow' });
+    async () => ({ name: 'app', e2eCommand: 'npm run e2e' }) as never, () => undefined, '', { runner: { workspace: 'app', ticket: 'M-1' } });
   await assert.rejects(execution.apply({ kind: 'retry' }), (error: Error & { code?: string }) => error.code === 'invalid_state' && error.message === STANDALONE_RETRY_REFUSAL);
   assert.match(STANDALONE_RETRY_REFUSAL, /sf restart.*sf abort/u);
   assert.deepEqual(await files(), before);
@@ -2110,7 +2110,7 @@ async function gateTwo(stepId: string | undefined) {
       },
     },
     locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() },
-    settings: { config: { stateDir: root0, maxIterations: 8, gateMaxRounds: 5, review: true, gate: { on: true } }, engine: () => 'workflow', resolve: async () => ({ name: 'app', e2eCommand: 'npm run e2e' }) },
+    settings: { config: { stateDir: root0, maxIterations: 8, gateMaxRounds: 5, review: true, gate: { on: true } }, resolve: async () => ({ name: 'app', e2eCommand: 'npm run e2e' }) },
   } as unknown as import('../src/execution/workflow-dispatch-recovery.js').WorkflowPorts;
   const answer = await new WorkflowSteps(ports).gate(job, 'e2e', { status: 'fail', e2eBaseline: { disposition: 'fixable', target_commit: TARGET }, ...(stepId !== undefined ? { stepId } : {}) }, { expect: ['fix'] });
   return { answer, checkpoint: (await store.load())!, plain, compared };

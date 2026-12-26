@@ -19,7 +19,6 @@ import type { Launch } from '../runner.js';
 import type { ImplementerSession } from '../session.js';
 import type { Retired } from './dto.js';
 import type { E2E_RUNNER, TESTS_RUNNER } from './events.js';
-import type { EngineSelector } from './workflow-dispatch.js';
 
 export const MAX_REPORT_BYTES = 64 * 1024;
 
@@ -155,9 +154,6 @@ export interface ExecutionOptions {
   // one lock acquisition; the retired job, if any. Without it the Archive retires the job alone.
   // landingId: the automatic landing's own Archive of a ticket it owns (src/execution/auto-land.ts).
   archiveTicket?: (workspace: string, ticket: string, landingId?: string) => Promise<Retired | undefined>;
-  // The engine each job runs on (src/execution/workflow-dispatch.ts); without it jobEngine, which
-  // answers classic. sf serve and the job's runner must be given the same selector.
-  engine?: EngineSelector;
 }
 
 // The options of a Fix section (fix).

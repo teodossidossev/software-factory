@@ -867,7 +867,7 @@ test('at the stop: Say, Go on, Retry and Accept are refused (queued or in the ru
     // The runner's dispatch refuses before the workflow's command side is asked.
     let asked = 0;
     const side = { command: async () => (asked += 1, { kind: 'fallback' as const }), checkSend: async () => undefined, firstTurn: async () => undefined } as unknown as WorkflowSide;
-    const dispatch = new WorkflowDispatch({ idle: true, apply: async () => 'classic', resume: async () => undefined, stop: async () => undefined, recover: async () => undefined } as never, side, () => 'workflow', async () => job);
+    const dispatch = new WorkflowDispatch({ idle: true, apply: async () => 'classic', resume: async () => undefined, stop: async () => undefined, recover: async () => undefined } as never, side, async () => job);
     // Say, Go on (say "Go on.", the dashboard's goon), Retry and Accept, each also queued (lockedJob's check: refusePendingDecision).
     for (const request of [{ kind: 'say', message: 'Tell me more.' }, { kind: 'say', message: 'Go on.' }, { kind: 'retry' }, { kind: 'accept' }] as const) {
       assert.equal(await errorCode(dispatch.apply(request as never)), 'invalid_state', JSON.stringify(request));

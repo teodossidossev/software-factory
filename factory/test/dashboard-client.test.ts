@@ -33,7 +33,7 @@ function job(shape: JobShape) {
   return served({
     workspace: shape.workspace, ticket: shape.ticket, branch: `${shape.ticket}-demo`, base: 'main', state: shape.state,
     iteration: shape.iteration ?? 1, mr_attempts: shape.mr_attempts ?? 0, updated_at: shape.updated_at ?? '2026-11-01T10:05:00.000Z',
-    created_at: '2026-11-01T10:00:00.000Z', error: shape.error ?? null,
+    created_at: '2026-11-01T10:00:00.000Z', error: shape.error ?? null, engine: 'workflow',
     prepared_commit: shape.prepared_commit !== undefined ? shape.prepared_commit : (prepared ? 'a'.repeat(40) : null),
     worktree: shape.worktree !== undefined ? shape.worktree : (prepared ? null : `/wt/${shape.ticket}`),
     files: 0, undeclared: 0, deleted: 0,
@@ -148,7 +148,7 @@ test('client: the controls follow the state matrix and the pending action', asyn
     // state, mr_attempts, approve on, abort on, message box on, Send on
     ['starting', 0, false, true, false, false],
     ['working', 0, false, true, true, true],
-    ['awaiting_review', 0, false, true, true, true],
+    ['awaiting_review', 0, false, true, false, false],
     ['needs_human', 0, false, true, true, true],
     ['needs_human', 1, false, true, true, true],
     // A failed push: Push again (approve) is off without a prepared branch...

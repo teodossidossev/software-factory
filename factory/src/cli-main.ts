@@ -634,8 +634,6 @@ async function viaServer(command: Command, args: string[]): Promise<void> {
 function executionOptions(config: Config, hooks: TestHooks): ExecutionOptions & { visual?: VisualStepOptions } {
   return {
     ...(hooks.procDir !== undefined ? { lockProc: hooks.procDir } : {}),
-    // The test hook's selector, the same in sf serve and in every sf run (test-hooks.ts).
-    ...(hooks.engine !== undefined ? { engine: () => hooks.engine! } : {}),
     // The test hook's judgement session, held until its file exists (test-hooks.ts).
     ...(hooks.judgement !== undefined ? { visual: { judge: () => heldJudgement(hooks.judgement!) } } : {}),
     maxRunning: async () => (await new QueueStore(config.stateDir, config.maxJobs).read()).max_running,

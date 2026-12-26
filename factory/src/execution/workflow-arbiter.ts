@@ -1,7 +1,7 @@
 // The workflow arbiter in a job's runner (ADR 0006, decision modes; the rules: src/workflow-arbiter.ts;
 // the session: src/execution/workflow-agent-launch.ts). src/execution/workflow-dispatch.ts kicks it
 // after a decision request is staged (its stop then published under the lock the arbiter waits for)
-// and after each recovery of the job, on the workflow engine (Core.engine); the runner is not idle
+// and after each recovery of the job, never an old run's (oldRun); the runner is not idle
 // while it works, and its stop cancels it. A kick goes through the run's pending requests in turn
 // (arbitrationQueue: urgent first, each in request-ID order; resolve only for the first), one attempt
 // at a time, until none has arbitration left; then it waits while the runner's other work runs (a
@@ -71,7 +71,6 @@ import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { registeredCheckouts, type SessionInput, type SessionOutcome, runArbiterSession } from './workflow-agent-launch.js';
 import { commandRouted, comparisonRetryFrom, latestRound } from './workflow-dispatch-adapters.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { type ArbiterGrant, CLASSIC_ROUTES, DECISION_REQUESTED, type DecisionAnswer } from './workflow-decisions.js';
 import { refusalProved } from './agent-holds.js';
@@ -695,9 +694,10 @@ export async function recoverArbitrationNotices(ports: WorkflowPorts, job: Job, 
 // own stop: #admit replays it), or a pending request the arbiter takes (arbitrationQueue) with a saved
 // candidate or room for another attempt; or confirmation work at the decision stop (a freeze due, a
 // confirmed Yes left to carry out: confirmationOutstanding). Recovery data that fails its checks has
-// none. Only for a job no runner owns (its callers in src/execution/start.ts check that).
+// none. Only for a job no runner owns that is no old run (its callers in src/execution/start.ts check
+// both).
 export async function arbitrationOutstanding(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  const recovery = job.state !== 'needs_human' || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow' ? undefined : await validateRecovery(ports, job).catch(() => undefined);
+  const recovery = job.state !== 'needs_human' ? undefined : await validateRecovery(ports, job).catch(() => undefined);
   if (recovery?.checkpoint === undefined) {
     return false;
   }

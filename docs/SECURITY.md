@@ -398,7 +398,8 @@ refused), and the factory's test command passed in a sandbox without network on 
     `settings.local.json` (Codex: `auth.json` and `config.toml`) bound read-only into it at each
     spawn, each a regular file of one link reached without a link. A login refresh is the host's:
     a failed login stops the job at "Agent sign-in required" (`workflow_auth_refresh_required`);
-    you sign in on this machine and tell it to go on;
+    you sign in on this machine and tell it to go on, or retry the workflow step before the first
+    change;
   - on a Task whose design claim pins a prototype, each Implement and Fix turn only: the job's own
     copy (published at the claim from the planning folder's file, after its SHA-256 was checked)
     read again through real folders as a regular file of one link within 4 MiB and of the pinned

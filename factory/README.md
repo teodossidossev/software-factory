@@ -74,19 +74,19 @@ bin/sf queue force <workspace> <ticket>        # Start anyway: the queued ticket
 bin/sf say <workspace> <ticket> <message...>   # a user message into the session; on a handed-over job it is Ask for changes (section Hand-over to your checkout); needs sf serve
 bin/sf quickfix <workspace> <ticket> <message...>  # a quick fix of a job ready for review or handed over: one turn, then MR preparation without a review round while the change stays small and away from sensitive paths, else the full loop (Quick fix, below); needs sf serve
 bin/sf review <workspace> <ticket>             # retry a failed Claude review (needs_human with review_failed); needs sf serve
-bin/sf retry <workspace> <ticket>              # retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, last_review_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed), a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose `builds_on` ticket has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; needs sf serve
-bin/sf accept <workspace> <ticket>             # accept the last iteration over a stopped gate (gate_rounds, gate_budget, gate_failed) or a ledger stop (review_churn, review_disputed), with a clean Claude review or none on the job, or at the Fix round limit (iteration_limit) whatever the last verdict, or over the workspace's tests or e2e specs (tests_failed, tests_unavailable, e2e_failed, e2e_unavailable: without passing them), and prepare the MR; or skip the simplification pass's suggestions (simplify_offered); needs sf serve
+bin/sf retry <workspace> <ticket>              # retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, last_review_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed), a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose `builds_on` ticket has no prepared commit (builds_on_not_ready) without a new review; needs sf serve
+bin/sf accept <workspace> <ticket>             # accept the last iteration over a stopped gate (gate_rounds, gate_budget, gate_failed) or a ledger stop (review_churn, review_disputed), with a clean Claude review or none on the job, or at the Fix round limit (iteration_limit) whatever the last verdict, or over the workspace's failed tests or e2e specs (tests_failed, e2e_failed: without passing them), and prepare the MR; or skip the simplification pass's suggestions (simplify_offered); needs sf serve
 bin/sf simplify <workspace> <ticket>           # apply the simplification pass's suggestions (needs_human with simplify_offered): one Fix section "Simplify", reviewed as usual; needs sf serve
 bin/sf settle <workspace> <ticket> <id> accept|fix [note...]  # settle an escalated or contested finding of the ledger (needs_human); needs sf serve
 bin/sf status [<workspace> <ticket>]           # one job (with its worktree, sensitive, out-of-scope and deleted paths) or all jobs, with estimated cost and elapsed time, and the dashboard's full URL; works without sf serve
 bin/sf watch <workspace> <ticket> [--once]     # the session live; works without sf serve
-bin/sf approve <workspace> <ticket> [--as-is] [--commit <oid>]  # push the branch prepared at Clean; --as-is pushes a tip edited by hand; --commit approves the exact commit pushed (its full OID, for the job's current run): a workflow job pushes only with it; needs sf serve
-bin/sf mr create <workspace> <ticket> [--commit <oid>]          # open the job's merge request on GitHub or GitLab (or reuse the open one); from ready_for_human_review: approve, then open (--commit as sf approve's); needs sf serve
+bin/sf approve <workspace> <ticket> [--as-is] --commit <full OID>  # push the branch prepared at Clean; --as-is pushes a tip edited by hand; --commit approves the exact commit pushed (its full OID, for the job's current run); needs sf serve
+bin/sf mr create <workspace> <ticket> [--commit <full OID>]          # open the job's merge request on GitHub or GitLab (or reuse the open one); from ready_for_human_review: requires --commit to approve the push, then opens the MR; needs sf serve
 bin/sf mr merge <workspace> <ticket>           # merge the job's open merge request through the host's API, after the test command passed on the change merged into the current base (refused with the reason); then deletes the merged branch on the host; needs sf serve
 bin/sf mr status <workspace> <ticket>          # the merge request on the host: open, merged or closed, mergeable or why not, the checks; without a record, finds the open one of the job's branch; needs sf serve
 bin/sf mr list <workspace>                     # the open merge requests of the workspace's origin, anyone's, newest update first (at most 50); reads only; needs sf serve
 bin/sf mr comments <workspace> <N>             # the review threads of merge request N of the workspace's origin, oldest first; reads only; needs sf serve
-bin/sf pause <workspace> <ticket>              # stop a working job, one awaiting review or, on the workflow engine, one that prepares its MR at once (section Pause, Resume and Restart); worktree, branch, session and history stay; needs sf serve
+bin/sf pause <workspace> <ticket>              # stop a working job, one awaiting review or one that prepares its MR at once (section Pause, Resume and Restart); worktree, branch, session and history stay; needs sf serve
 bin/sf resume <workspace> <ticket> [message...]   # go on with a paused job where it stopped; a Task file changed meanwhile goes with its diff (a job paused while it prepared its MR keeps the Task file it had, and takes no message); needs sf serve
 bin/sf restart <workspace> <ticket> [--keep-files] # start the ticket again from its current Task file on a fresh worktree and branch (paused, waiting_limit, aborted, failed, needs_human); needs sf serve
 bin/sf handover <workspace> <ticket>           # Hand over to my checkout: the job's branch in the workspace's checkout with its changes as Local Changes (ready_for_human_review); needs sf serve
@@ -101,7 +101,7 @@ bin/sf health --notify [--force]               # the watchdog the service's time
 bin/sf metrics [<workspace>] [--since YYYY-MM-DD] [--json]  # the Codex gate per job, current and archived: levels, runs, tokens, items by outcome, yield; then the totals (section sf metrics); works without sf serve
 bin/sf guard <workspace> [<rev> | <a>..<b>] [--remote <name>] [--branch <name>] [--mr <ticket>] [--worktree <ticket>] [--history]  # the guard (section Guard): what a push of <rev> (default HEAD) to --remote (default origin) would publish, a range, or --history every commit; each hit with its matched text (a secret's never); exit 1 on hits; works without sf serve
 bin/sf guard install-hook <workspace>          # write the guard's pre-push hook into the workspace's checkout (section Guard); never over a hook it did not write
-bin/sf smoke [--keep] [--timeout-min N] [--budget-usd N]  # the live smoke test (section Live smoke test): one tiny real job from Task check to push on a throwaway repository and state, on the workflow engine; a pass/fail table; works without sf serve and touches nothing of yours
+bin/sf smoke [--keep] [--timeout-min N] [--budget-usd N]  # the live smoke test (section Live smoke test): one tiny real job from Task check to push on a throwaway repository and state; a pass/fail table; works without sf serve and touches nothing of yours
 bin/sf run <workspace> <ticket>                # the job's runner (section Jobs); sf serve starts it detached, one per job; refused (runner_running) while the job has one
 bin/sf service install|uninstall|status        # sf serve as a systemd user service with its watchdog (section Service); install refuses while an sf serve started by hand answers; run while the service runs, it rewrites the units and restarts the service
 bin/sf update [--check|--abandon] [--no-smoke] # update this Git install to origin/main, drained first, rolled back on a failed build (section Updating the install)
@@ -785,7 +785,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SF_PORT` | `8787` | Port of `http://127.0.0.1:<port>/mcp/<token>` (loopback only, Host and Origin checked, the MCP token required; section MCP endpoint). |
-| `SF_ENV_FILE` | unset: `secrets.env` and `machine.env` in the config directory | The one settings file to read in the place of these two: `KEY=VALUE` lines, `#` comments, optional `export`, quotes allowed; a variable already set in the environment wins; a missing file is fine. Empty value: no file. The repository root's `npm run serve` relies on it. |
+| `SF_ENV_FILE` | unset: `secrets.env` and `machine.env` in the config directory | The one settings file to read in the place of these two: `KEY=VALUE` lines, `#` comments, optional `export`, quotes allowed; a variable already set in the environment wins; a missing file is fine. An old `auth.env` blocks default loading. Name it explicitly to read it. An empty value reads no file. The repository root's `npm run serve` relies on it. |
 | `SF_DASHBOARD` | on | `off` starts no dashboard listener (and removes an old `dashboard-token`). |
 | `SF_DASHBOARD_PORT` | `8788` | Port of the dashboard, `http://127.0.0.1:<port>/d/<token>/` (loopback only, Host and Origin checked; the token visit sets the cookie `sf_dashboard_<port>`, section Dashboard). |
 | `SF_DASHBOARD_REMOTE_ORIGINS` | none | Comma-separated `https://<machine>.<tailnet>.ts.net` origins of your `tailscale serve` (section Dashboard). With them a second listener opens on `SF_DASHBOARD_REMOTE_PORT`, the only one that accepts them; the token (or its cookie) stays required; anything else (http, another domain, a port or a path) is refused at start (`invalid_config`). |
@@ -799,7 +799,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_PLANNING_DIR` | `~/planning` | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; absolute; `sf serve` reads it too, for the prototypes it serves: set it in `machine.env`, since the service copies none from your shell. |
 | `SF_PLANNER_TRUST` | `ask` | Who accepts Claude Code's trust dialog for a planning copy: `ask`, you, once per copy (`sf planner trust`); `auto`, the factory, for its own planning copies only (section The planner session). Read by `sf planner setup` and `sf planner start` at their start; empty is the default, anything else stops them (`invalid_config`). |
 | `SF_MAX_JOBS` | `3` | The default of the run queue's limit `max_running` (section Run queue), within 1-20, while `queue.json` does not exist yet; `sf queue limit` and the board's stepper change the limit from then on. |
-| `SF_SENSITIVE_PATHS` | empty | Comma-separated globs added to the sensitive paths of `src/rules.ts`. On the workflow engine the list `reviews.sensitive_paths` in the job's frozen workflow takes the place of this one (section Jobs, the gate level). |
+| `SF_SENSITIVE_PATHS` | empty | Comma-separated globs added to the sensitive paths of `src/rules.ts`. The list `reviews.sensitive_paths` in the job's frozen workflow takes the place of this one (section Jobs, the gate level). |
 | `SF_CHECK_AFTER_START_MIN` | `15` | `check_after_minutes` in the result of a start and of the job's status during the first iteration. |
 | `SF_CHECK_AFTER_FIX_MIN` | `5` | `check_after_minutes` in the job's status during later iterations. |
 | `SF_MAX_TURNS` | `150` | `maxTurns` of every Implementer turn. |
@@ -810,8 +810,8 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_QUICK_FIX_MAX_FILES` | `2` | The files a quick fix's change since the hand-over may touch and still skip the review round; over it, the full loop. |
 | `SF_CLAUDE` | bundled binary | Absolute path of the Claude Code executable (`pathToClaudeCodeExecutable`). |
 | `SF_MODEL` | unset | Model of every Implementer turn, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
-| `SF_REVIEW` | on | `off` runs no Claude review (nor the gate): a published iteration stays in `awaiting_review` until the user goes on with `sf say` or aborts. |
-| `SF_CLAUDE_REVIEW` | `ticket` | Which jobs get the Claude review (SF-131): `ticket` only those whose Task file says `review: claude`; `always` every job but those that say `review: codex`; any other value is `invalid_config`. On the workflow engine `reviews.claude_review` in a settings file that takes part in the workspace's workflow comes before it (section Jobs, the review setting). Decided at Start; without it the Codex gate is the job's only review. With the gate off (`SF_GATE=off`, no Codex, or, on the workflow engine, the job's workflow), Claude reviews every job; a Claude review that the job's workflow turns off does not run (section The engine of a job). |
+| `SF_REVIEW` | on | `off` skips the regular review round. A normal published iteration waits in `awaiting_review`, where you can Pause or Abort. |
+| `SF_CLAUDE_REVIEW` | `ticket` | `ticket` (also empty) adds Claude only on request. `always` adds it unless the Task says `review: codex`. When the gate is on, the Task's `review:` wins, then the workflow's `reviews.claude_review`, then this variable. With the gate off, Claude reviews when enabled. Start refuses a workflow with no reviewer while reviews are on. |
 | `SF_REVIEW_MODEL` | unset | Model of the Claude review, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
 | `SF_REVIEW_EFFORT` | `high` | Reasoning effort of the Claude sessions that judge a job's code: the Claude review, the simplification pass, the last review and the Claude Task check, passed as the `effort` option of `query()`. One of `low`, `medium`, `high`, `xhigh`, `max`; unset or empty gives `high`, any other value stops the factory at start. The Implementer keeps the user's `effortLevel`, unless the workflow file sets an effort for the step (`implement`, `fix`, `mr_text`). |
 | `SF_REVIEW_MAX_TURNS` | `60` | `maxTurns` of the Claude review. |
@@ -820,7 +820,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `secrets.env` or `machine.env`, which every `sf` command reads. |
 | `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies a job's listed skills from into its skills snapshot, and reads the skills listed for the plan check, the plan revision and the planner from (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
-| `SF_SIMPLIFY` | off | The simplification pass (SF-055) after the clean round of a job with at least one Fix section, opt-in: only exactly `on` runs it; otherwise the job goes straight to MR preparation. On the workflow engine a settings file or a Task that says `enabled` for the step comes first, in both directions. It uses `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS`. |
+| `SF_SIMPLIFY` | off | The simplification pass (SF-055) after the clean round of a job with at least one Fix section, opt-in: only exactly `on` runs it; otherwise the job goes straight to MR preparation. A settings file that says `enabled` for the step comes first, in both directions. It uses the step's model and the job's review turn cap, with `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS` as fallbacks. |
 | `SF_TASK_CHECK_MAX_TURNS` | `30` | `maxTurns` of the Task check (SF-054); its model is `SF_REVIEW_MODEL`. |
 | `SF_TASK_CHECK_AUTO` | `on` | The automatic Task check of `sf serve` (SF-086, section Task check): `on` checks a written Task file 60 s after its last change; `off` keeps the check manual (Check again on the planned ticket page, `sf check-task`; the page's Planning block says so). Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_TASK_CHECK_PARALLEL` | `1` | The automatic Task checks that run at once over every workspace, 1 to 4 (SF-086); a manual Check counts toward it but never waits. Anything else refuses to start (`invalid_config`). |
@@ -843,11 +843,11 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_TEST_HEAP_MB` | `4096` | Node's old-space heap in MB in each run of a workspace's `test_command` and `e2e_command` (SF-410, section MR preparation): `--max-old-space-size=<MB>` appended to the run's `NODE_OPTIONS`; 1 to 100000 (digits only), empty is `4096`, `off` adds nothing. Read by each run from the environment of the process that runs it; neither it nor the factory's own `NODE_OPTIONS` reaches the sandbox. An invalid value makes the run `unavailable` with its message. A failed run whose output has Node's `FATAL ERROR: … JavaScript heap out of memory` line gets the reason "Node heap limit reached"; after it an e2e run probes its ports again as after a failure without a reason, and a port that stopped answering makes it `unavailable` as before. |
 | `SF_SERVICE_MEMORY_MAX` | `75%` | `MemoryMax=` of the service's `memory.conf` drop-in (SF-410, section Service): `off` (no `MemoryMax=` line), a whole percentage `1%` to `100%`, or a positive number of bytes with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `75%`; written as given (`48G` stays `48G`). Read by `sf service install` and a normal `sf update` (from the shell, else the settings files) before either writes anything or looks at the install; anything else refuses with `invalid_config` naming it. `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it, nor does `sf serve`. |
 | `SF_PROCESS_MEMORY_MAX` | `15G` | The memory each single process may ask for, `sf serve` itself and all it starts (`src/process-limit.ts`): `off`, or a number of bytes from `1G` up with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `15G`; anything else refuses to start (`invalid_config`). `sf serve` and `sf up` run `prlimit --pid <own pid> --data=<bytes> --core=1` before they start any other program; what they start inherits both limits and cannot raise them (`--core=1`: no crash dump). A `prlimit` that is missing or fails is one line, `warning: the memory limit of each process (SF_PROCESS_MEMORY_MAX) could not be set in full: <reason>; sf serve goes on.` `off` runs nothing. |
-| `SF_GATE_LEVEL` | `auto` | The gate level of each iteration (SF-092, section Jobs): `auto` by the risk of the job's change (`full`, `light` or `none`); `full` runs the gate in every round, as before SF-092. Empty is the default; anything else refuses to start (`invalid_config`). On the workflow engine `reviews.gate_level` in the job's frozen workflow comes before it. |
-| `SF_GATE_FULL_PATHS` | empty | Comma-separated globs (as `SF_SENSITIVE_PATHS`) whose changed paths make an iteration's gate level `full`. On the workflow engine the list `reviews.gate_full_paths` in the job's frozen workflow takes the place of this one. |
+| `SF_GATE_LEVEL` | `auto` | The gate level of each iteration (SF-092, section Jobs): `auto` by the risk of the job's change (`full`, `light` or `none`); `full` runs the gate in every round, as before SF-092. Empty is the default; anything else refuses to start (`invalid_config`). `reviews.gate_level` in the job's frozen workflow comes before it. |
+| `SF_GATE_FULL_PATHS` | empty | Comma-separated globs (as `SF_SENSITIVE_PATHS`) whose changed paths make an iteration's gate level `full`. The list `reviews.gate_full_paths` in the job's frozen workflow takes the place of this one. |
 | `SF_SMOKE_MODEL` | `haiku` | The model of `sf smoke`'s job (section Live smoke test): its `SF_MODEL` and `SF_REVIEW_MODEL` (Implementer, Claude review, Task check). |
 | `SF_SMOKE_CODEX_MODEL` | unset | The gate's model in `sf smoke`, its `SF_CODEX_MODEL`; unset uses Codex's default. |
-| `SF_SANDBOX` | on | `off` runs the Implementer, the reviews, the simplification pass and the Task check without Claude Code's sandbox, and the Codex gate (SF-125) and the Implementer's Claude Code (SF-181) without their bubblewrap wrappers. The path denials for the tools (SF-100) still apply; those for Bash go with the sandbox. |
+| `SF_SANDBOX` | on | Job agents refuse to start with `off`. |
 | `SF_SANDBOX_DOMAINS` | empty | Comma-separated extra hosts sandboxed commands may reach, besides `registry.npmjs.org`. |
 | `SF_SANDBOX_ALLOW_READ` | empty | Comma-separated paths relative to the home directory that a job's sandboxed commands may read there besides the kept paths (SF-123, section Jobs, "The path denials"), for other toolchains: `.m2/repository,.gradle/caches`. An absolute entry, one with a `..` segment or a `~`, one that is or holds the home directory itself (`.`, a link to it), or one that is, holds or lies in a path denied for reading stops the session with `invalid_config`, naming the entry. |
 | `SF_DESKTOP_NOTIFY` | on | `off` disables the desktop notification. |
@@ -897,17 +897,17 @@ run: the classic engine that carried it is gone. A command that would go on with
 (`invalid_state`): "This run was made on the classic engine, which is gone. Start again with the
 files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --keep-files."
 
-- **What it still takes.** Pause (its Resume is then refused), Abort, Restart with and without
+- **What it still takes.** Pause in `working` or `awaiting_review` (Resume is refused), Abort, Restart with and without
   `--keep-files`, Reset, Archive, Take it back, `sf handed-done` (I opened the MR) and Merged —
-  archive. Its Restart claims on the workflow engine. Its pages and its MR text open as before, and a
+  archive. Its Restart begins a new run like any other. Its pages and its MR text open as before, and a
   confirmed screenshot or a dismissed review comment is still recorded. A pending decision or a failed
   hook holds none of these back, the dismissal of a comment included: only the command's own checks
   apply.
 - **What `sf serve` does for it.** It starts nothing for an old run: no runner, no automatic landing,
   no move onto its base, no hand-over and no explanation of its stop (one written before still
-  shows). At its start it finishes a step of the hand-over that was cut off, and stops an old run
-  found at work in `needs_human` with the words above; the reset of a usage limit stops a parked one
-  the same way.
+  shows). At startup it leaves live runners alone and tries to repair interrupted hand-over.
+  Unowned working, reviewing or preparing jobs stop in `needs_human`. An interrupted start
+  goes to `failed`. A parked job stops when its usage limit resets.
 
 - **The routing.** A claim (`src/workspace-engine.ts`) runs the workspace's routing: a Task whose
   `workflow:` names another template or whose `overrides:` change a step's `executor` or `enabled` is
@@ -929,7 +929,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
   `SF_REVIEW_EFFORT` and 10 minutes. The step has no `session`, `hooks`, `principles`, `escalate`,
   `budget` or `floor`, and after `implement` stands at most one step with the action `skill` (those with
-  `after: task_check` read the plan: section Task check). It runs only on the workflow engine, not with
+  `after: task_check` read the plan: section Task check). It does not run with
   `SF_REVIEW=off`. What it says is redacted, recorded per session (`skill.result-<attempt>.json`, an
   `own_step` event) and, for a session that was cut, not used. Without a valid answer the job stops at
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
@@ -947,9 +947,9 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   file for each workspace that reads it. A step whose condition only the job can decide is not refused.
   The loader does not judge this order, so a saved file can still be read. A running job meets the same
   limit as `workflow_route_unsupported`.
-- **A review, Simplify or the hand-over turned off.** On the workflow engine `claude_review`,
+- **A review, Simplify or the hand-over turned off.** The steps `claude_review`,
   `codex_gate`, `simplify` and `handover` do not run where the job's frozen workflow has them
-  `enabled: false`, whoever turned them off; the classic engine reads no `enabled`. *Claude review:*
+  `enabled: false`, whoever turned them off. *Claude review:*
   `claude_review` in `job.json` is false, and the gate reviews every round alone at level `full`.
   *Codex gate:* Claude reviews every job and every round alone, and each iteration's gate level is
   `none` (`ran: false`, `files` and `lines` `null`, reason `the job's workflow turns it off`;
@@ -972,8 +972,8 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   and `[]` gives the step none. A step without a list has no skill, whatever the template and the other
   steps: the `classic` template lists the factory's own at five steps (section The agents' skills), and
   none at `simplify` and `last_review`, where `last_review_skill` then decides whether there is a last
-  review. A list at `last_review` decides that alone: `[]`, or `enabled: false` beside a list, is no last review (section
-  Jobs, The last review). It is the same on both engines. Every claim (Start, the run queue,
+  review. An empty list clears the skill selection. Turn the step off with `enabled: false` to skip
+  it (section Jobs, The last review). Every claim (Start, the run queue,
   Restart), `sf workflow validate` and the Workflow page (its read, Preview and Save) check the
   names of the settings files and the Task against the installed skills, each layer's before the next one, cited by file and field or the Task's one-based entry, never by the
   name: `Skill 2 is not installed (sf skills lists the installed ones).`; such a list with a skill at
@@ -1136,7 +1136,7 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   the state directory is the one the smoke made, `<tmpdir>/sf-smoke-*/state` (both resolved); a
   real install's state directory never is, so a real job never leaves mode `auto` and the
   classifier, nor gets an allow rule, even with the variable set. With `SF_SANDBOX=off` the
-  run never gets here: the workflow engine starts no agent without the sandbox, so the smoke fails at
+  run never gets here: the factory starts no agent without the sandbox, so the smoke fails at
   the Implementer turn with `sandbox_unavailable`.
 - **Budget.** Both budgets hold for both tries together. `--timeout-min` (default 20) counts
   from the run's start to the end of the last Dashboard;
@@ -1338,10 +1338,9 @@ In this order:
    Work already past a gate when the marker was written may
    still start a runner; the drain pauses that job like any other.
 4. **The drain**, with a running `sf serve` (over its socket, one command per job, as `sf pause`):
-   it waits until `serve-busy` lists no running Task check, no hand-over and no plan revision; pauses every job in
-   `working`, `awaiting_review` or `preparing_mr`, each recorded in the marker before its pause is
-   sent (one whose pause is refused, as in `preparing_mr` on the classic engine or while the commit
-   is made, is taken off again and asked again at the next look; a job the
+   it waits until `serve-busy` lists no running Task check, hand-over or plan revision. It requests
+   Pause for each `working`, `awaiting_review` or `preparing_mr` job, recording it in the marker
+   before asking. It takes refused requests off the list and asks again at the next look (a job the
    pause did not pause is dropped from the list and named with the state it reached, for example
    `needs_human` with `mr_interrupted` when the pause cut off the start of an MR preparation: `sf
    say` goes on with it); waits until every job is idle (`needs_human`, `ready_for_human_review`,
@@ -1434,9 +1433,9 @@ review or gate item `outside_delta`; its migration from 10 changes nothing. Vers
 a `job.json` `handover` record may hold `comment_char`; its migration from 11 changes nothing,
 since a record without it set no comment character. Version 13 (SF-381): `job.json` may hold
 `engine` and `canary_revision` (section The engine of a job); its migration from 12 changes
-nothing, since a job without `engine` was claimed on the classic engine and one without
-`canary_revision` is no canary. Version 14 (SF-407): `job.json` may hold `limit.kind` (`login`: a
-park on an expired Claude login) and `login_retries` (at most three times of those parks, section
+nothing. A job without `engine` is an old run and one without `canary_revision` is no canary.
+Version 14 (SF-407): `job.json` may hold `limit.kind` (`login`: a park on an expired Claude login)
+and `login_retries` (at most three times of those parks, section
 Usage limit); its migration from 13 changes nothing, since a limit without `kind` is a usage limit
 and a job without `login_retries` has no such park counted. Version 15 (SF-406): a `queue.json`
 entry may hold `revision` (the factory's plan revision of the queued Task: the text it belongs to,
@@ -1764,7 +1763,7 @@ runs it by itself after each change of a Task file (below); the user can always 
   `src/workflow-places.ts`). A settings file, the shared one too, inserts them with `insert_after` and
   `after: task_check`: `executor: claude`, `action: skill`, at least one skill, and only `model`, `effort`,
   `timeout_ms`, `findings`, `optional` and `enabled` beside them. They stand in `planning.steps` of the
-  effective workflow, the shared file's first, on both engines; a job's snapshot has none of them, and a
+  effective workflow, the shared file's first; a job's snapshot has none of them, and a
   Task's `overrides:` cannot change one.
   - Every check, whoever reads in it (Claude, Codex or both), reads the settings files afresh and starts
     each step that is on beside its own sessions: a Claude session in the same checkout with the check's
@@ -1940,8 +1939,8 @@ the Report, the Fix sections, the tools).
   `sf restart` the ticket. A budget that cannot hold every file whole fails the job the same way,
   with `rules_over_budget` (Budget, above).
 - **Where it goes**:
-  - the system prompt of every Implementer session, as `rules.md` holds it, on both engines and
-    whatever opens the session (Start, Restart, a fresh Fix, a Resume, your message, the MR text or
+  - the system prompt of every Implementer session, as `rules.md` holds it, whatever opens
+    the session (Start, Restart, a fresh Fix, a Resume, your message, the MR text or
     a merge conflict's turn). No message holds it: Claude Code writes what follows a command's name
     twice, so behind `/implement` it would stand twice. Nothing else is in the system prompt, so a
     session with the same rule files soon after reads it from the prompt cache. Each query of the
@@ -2102,7 +2101,8 @@ its `aliases`, its `group` (`gate`, `ledger`, `limit`, `simplify`, `tests` or no
 settlement moves the job on) and its `actions` in order, each with a label and a precondition
 (`always`; `clean_review`: Accept applies, a clean Claude review of the last iteration with the
 dropped items aside, none needed without the Claude review or at the Fix round limit; `retryable`
-and `not_retryable`: Retry applies, never after a conflict turn). `jobActions(job, facts, now)`
+and `not_retryable`: Retry applies, never after MR preparation published a change that no reviewer saw).
+`jobActions(job, facts, now)`
 gives the actions a job shows in every state (the stop's row in `needs_human`) and every action's
 availability, `''` or its one-line reason; `facts` (the ledger, the last iteration's review and
 gate) are read only for stopped jobs, plus the workspace's Git host. Every list the factory checks
@@ -2161,8 +2161,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   120 s: `runner_timeout`; a runner that ends without answering, or that is started three times
   and never takes the request: `runner_failed`). `start` does not
   wait: it answers once the job is `working` and its first turn queued. A request queued while a
-  turn runs is taken by the runner and, for `sf say` on the classic engine, waits in the session as
-  the next turn; on the workflow engine it goes into the turn that runs (`sf say`, below).
+  turn runs is taken by that turn when it can, or kept for the next turn (`sf say`, below).
 - `sf abort` and `sf reset` stop the runner with SIGTERM (SIGKILL after 15 s): its turn, review,
   gate and run of the workspace's test command (SF-128) end without their outcome being applied, and what the runner started that is still left
   (its process group) ends too; then `sf serve` changes the state. `approve` and the merge request
@@ -2271,9 +2270,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   the Claude review and the gate together (the joint round, SF-214).
 - The **review setting** (SF-131): at Start the factory decides once whether the job gets the
   Claude review and stores it as `claude_review` in `job.json`, with a `review_setup` event that
-  gives the reason (`claudeReviewDecision` in `src/config.ts`): with the gate off (by a setting or,
-  on the workflow engine, by the job's workflow), always; else the
-  Task file's `review: claude` or `review: codex`; else, on the workflow engine,
+  gives the reason (`claudeReviewDecision` in `src/config.ts`): with the gate off (by a setting or
+  by the job's workflow), always; else the Task file's `review: claude` or `review: codex`; else
   `reviews.claude_review` of the workspace's settings file, then of the shared one, which a
   workspace's file that extends a template never reads (`ticket`: no, `always`: yes; ADR 0006,
   amendment 2026-12-25), as the job's snapshot freezes it; else
@@ -2619,24 +2617,11 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, either case), `OPENAI_*` and `CODEX_*`: no `SF_*`
   setting, no SSH agent, no other tool's key. The gate sees the Task file, the Report, the Patch and the
   repository with its `AGENTS.md` (SF-050): `--disable memories` and `memories.use_memories=false`
-  keep the user's Codex memories out, whatever `config.toml` says. The user's global
-  `~/.codex/AGENTS.md` (or `AGENTS.override.md`) still loads: Codex documents no switch for it, and
-  `CODEX_HOME` is not moved, since the login refreshes itself there. Codex reads the worktree
-  itself in its read-only sandbox.
-- The gate's **wrapper** (SF-125, `gateWrapper` in `src/sandbox-denials.ts`): with the sandbox on
-  (`SF_SANDBOX` not `off`) the factory runs `bwrap <wrapper> -- <codex> <argv>`, the wrapper
-  built before each run from the `denyRead` list of the job's path denials (the Claude sessions'
-  scope, `gateWrapperFor`), a later mount winning: `--die-with-parent --unshare-pid --seccomp 3
-  --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp` (and a `--tmpfs` over the system temporary
-  directory when it is not under `/tmp`); every `denyRead` entry not under those hidden (a folder as `--tmpfs`, a
-  file or socket as `--ro-bind /dev/null`; one gone since is left out); `--ro-bind` back the
-  worktree, the Task's images, the real path of the Codex executable's nearest `node_modules`
-  ancestor (else its own folder: a launcher spawns its sibling package) and node's prefix
-  (`dirname(dirname(realpath(process.execPath)))`), then the `denyRead` entries inside one of
-  these binds and the binds inside such an entry again, shallowest first, so the most specific
-  path wins (a `.env` of the worktree stays hidden; an image under a bound `jobs/` stays bound);
-  last `--bind` of `CODEX_HOME` (else `~/.codex`) and the iteration's directory. No
-  `--unshare-net`: Codex reaches OpenAI, and its own read-only sandbox holds its commands. So the
+  keep the user's Codex memories out, whatever `config.toml` says.
+- The gate's **wrapper** (`src/execution/workflow-agent-launch.ts`) mounts the worktree and Task
+  images read-only. `CODEX_HOME` points to private scratch with the host's `auth.json` and
+  `config.toml` mounted read-only. The wrapper hides denied paths, including the worktree's `.env`.
+  Codex reaches OpenAI through the host's network. The
   host's abstract Unix sockets (the X server's `@/tmp/.X11-unix/X0`, which may accept the user
   without a cookie) would be in reach; `--seccomp 3` (SF-161, `src/seccomp.ts`) loads a classic BPF
   seccomp filter that bwrap reads from fd 3, where the factory writes it and closes the pipe
@@ -2644,13 +2629,9 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   architecture than the host's (i386) and, on x86_64, every x32 syscall; everything else is allowed,
   `socketpair` (Node's child stdio), TCP and UDP included. Built for x64 and arm64.
   `--unshare-pid` is there because an unprivileged `bwrap` mounts a new `/proc` only in a PID
-  namespace of its own. The gate **fails closed**: with the sandbox on and no `bwrap` on `PATH`
-  (`findBwrap`), on another platform than Linux, or on an architecture the socket filter does not
-  support (not x64 or arm64), Codex does not start; `gate.json` and the
-  `review_failed` event carry the factory's message naming the cause, and the job goes to
-  `needs_human` with `gate_sandbox_unavailable` (install bubblewrap, then tell the job to go on;
-  `SF_SANDBOX=off` runs the gate unwrapped, with the rest of the sandbox off too). Its prompt is the review prompt adapted: the base commit (so
-  it can run `git diff <base_commit>`), the read-only commands
+  namespace of its own. The gate requires the sandbox, Linux, `bwrap` on `PATH` and x64 or arm64.
+  If the guard cannot start, the stop names the cause. Its prompt adapts the review prompt with
+  the base commit (so it can run `git diff <base_commit>`), the read-only commands
   it may run, that it must not leave the worktree or read credentials, its role (in a joint round
   "You are one of two independent reviewers of this iteration; either's blocker or major item
   makes a fix.", without the Claude review that it is the only reviewer), then the same rules and
@@ -2682,7 +2663,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   a Claude review that failed or was refused, never over its usage limit: the Fix section is made as
   the gate alone makes it, it counts in `gate_fixes` and settles no reviewer's finding of an earlier
   round. When the gate's side would stop the job itself (`gate_budget`, `gate_rounds`, a ledger
-  stop), the job stops with the review's failure. On the workflow engine a reviewer that failed in a
+  stop), the job stops with the review's failure. A reviewer that failed in a
   round with a Fix completes as `skipped`, so the round's result is the other one's findings.
   Clean (a `fix` with nits only too) runs the clean path with the union of both reviewers'
   `accepted_sensitive`; an undeclared sensitive path or a path outside the Task's scope a reviewer
@@ -2732,14 +2713,14 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     asked for a fix, a later `light` iteration skips it: the Claude review checks the fixes of the
     gate's items through the ledger, and Claude's verdict decides, as with `SF_GATE=off`.
   - The job's gate level, full paths and sensitive paths (`reviewRules` in
-    `src/execution/workflow-step-model.ts`): on the workflow engine each is what
+    `src/execution/workflow-step-model.ts`): each is what
     `reviews.gate_level` (`auto` or `full`), `reviews.gate_full_paths` and
     `reviews.sensitive_paths` (lists of globs) say in the job's frozen workflow: the word of the
     workspace's settings file, else of the shared one, as the files were at Start. A list replaces a
     lower file's and the setting's whole, and `[]` leaves none; what the factory itself holds for
-    risky or sensitive counts all the same. One that no file states, and all three on the classic
-    engine and for a workflow run that cannot be read (which is logged), follows its setting, in a
-    running job too: `SF_GATE_LEVEL`, `SF_GATE_FULL_PATHS`, `SF_SENSITIVE_PATHS`.
+    risky or sensitive counts all the same. One that no file states follows its setting, and so do all
+    three when the frozen workflow cannot be read (which is logged), in a running job too:
+    `SF_GATE_LEVEL`, `SF_GATE_FULL_PATHS`, `SF_SENSITIVE_PATHS`.
   - With `none` and a skipped `light` the Claude review runs alone and its clean verdict goes to
     the clean path as the gate-off path does (the simplification pass, MR preparation, Claude's
     `accepted_sensitive`), never stopping on `gate_budget`. The level is decided again at each
@@ -2886,9 +2867,9 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   the factory acts on it, SF-051) of a job with `fixes` ≥ 1 (at `SF_MAX_ITERATIONS` too),
   a fresh read-only Agent SDK
   `query()` runs like the Claude review (its tools, the isolation of SF-050, the sandbox,
-  `SF_REVIEW_MODEL`, `SF_REVIEW_MAX_TURNS`; its messages go to `events.jsonl` as `review_message`
-  of reviewer `simplify`, redacted). It runs only with `SF_SIMPLIFY=on` or, on
-  the workflow engine, where the job's workflow says `enabled: true` for the step, and not
+  the step's model and the job's review turn cap). Its messages go to `events.jsonl` as `review_message`
+  of reviewer `simplify`, redacted. It runs only with `SF_SIMPLIFY=on` or
+  where the job's workflow says `enabled: true` for the step, and not
   where the job's workflow turns it off (section The engine of a job). Its prompt holds the Task file
   without its Fix sections (cut at the first `## Fix N` heading), the user's messages to the job up to
   and including the clean iteration (when there are any; what they ask for is needed), the whole ledger, per Fix section
@@ -2908,12 +2889,11 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   model, started_at, ended_at}`, or `{reviewer, error, started_at, ended_at}` for a failed run, its
   message redacted) and a `simplify` event (`{reviewer, suggestions, dropped, error?, ignored?}`; a
   pass the job moved on from leaves only its event, `ignored`).
-  - No suggestion, or a failed run: the job goes on to MR preparation as before.
+  - No suggestions or an ordinary failure: MR preparation goes on. A launch hold can stop the job.
   - Suggestions: `needs_human` with `simplify_offered`, the message listing them (within 2,000
-    characters, `stopMessage`). The user chooses:
-    - **Simplify**: `sf simplify <workspace> <ticket>`, or *Simplify…* on the dashboard (`POST
-      api/jobs/<ws>/<ticket>/simplify`), writes one Fix section `## Fix N: Simplify` with the
-      suggestions and runs the normal pipeline (the Implementer, the Claude review, the gate). It
+    characters, `stopMessage`). Automatic landing can skip the offer. Otherwise the user chooses:
+    - **Simplify**: `sf simplify <workspace> <ticket>` writes one Fix section `## Fix N: Simplify`
+      with the suggestions. The Implementer applies them and the next iteration is reviewed. It
       counts in `fixes`, and it is written even at `SF_MAX_ITERATIONS` (the one Fix that may go
       over the limit; the next review round without progress after it stops with `iteration_limit`
       as usual). Each suggestion becomes a ledger entry of reviewer `simplify`, `accepted_risk` with
@@ -2924,42 +2904,29 @@ ended. A restart of `sf serve` therefore leaves a working job working.
       (no longer the user's removal). Result `{state, iteration, check_after_minutes}`; a
       `simplify_chosen` event (`choice: "simplify"`). Refused with `invalid_state` outside
       `simplify_offered`, and once the ledger holds a Simplify.
-    - **Skip**: `sf accept` (*Accept and prepare MR…*), allowed for `simplify_offered`: MR
+    - **Skip**: `sf accept` (*Skip* on the dashboard), allowed for `simplify_offered`: MR
       preparation with the paths both reviewers accepted; `simplify.json` gets `skipped_at`, a
       `simplify_chosen` event (`choice: "skip"`), no `gate-override.json`. The suggestions are
       listed on the Merge request screen, never in the MR text (below). Answering the offer with
       `sf say` is neither: nothing is listed.
-  - At most once per job: before the pass starts, the factory writes the iteration it runs on to the
-    job (`simplify_iteration` in `job.json`), and a job that has it never gets another pass, whether
-    that run ended, failed, was cancelled, or the job moved on (`sf say`) while it ran. A runner that
-    ended before the outcome applied is resumed: the stored `simplify.json` applies; one that ended
-    while the pass ran records it as failed ("interrupted") and goes on to MR preparation.
-- **The last review** (SF-309, `src/last-review.ts`, `src/execution/last-review-step.ts`): Whether
-  a job has one is one answer (`lastReviewSkills` in `src/skills.ts`), on both engines: the list of
-  the step `last_review` its claim recorded (`steps.last_review.skills` in the workflow's settings
-  files) decides, and a list that is empty, or whose step has `enabled: false`, is none; without a
-  list the workspace's `last_review_skill` decides, and the workflow engine also skips a step that a
-  file turns off, which the classic engine does not read. Where there is one, every iteration of the review
-  loop passes the last review before its commit: none is committed, and so none is handed over or
-  pushed, unless that review ran and succeeded; a run that fails runs once more, and a second
-  failure stops the job before the commit (`last_review_failed`). A quick fix after it is bounded
-  (`SF_QUICK_FIX_MAX_LINES`, `SF_QUICK_FIX_MAX_FILES`, no sensitive path) and not reviewed again.
-  It is advisory in its comments. After a clean round it starts as MR preparation starts; after an
-  Accept over a stop or a Retry, when the MR text turn ends, if the iteration has no record of a
-  last review run. A clean round is the deciding clean
-  verdict (both of a joint round, the gate alone without the Claude review, the Claude review alone
-  with `SF_GATE=off` or a gate level that skipped the gate); an Accept over a stop (the gate's, the
-  ledger's, the Fix round limit's, the tests') is not one, and with `SF_REVIEW=off` no round runs.
-  It starts once MR preparation answers `preparing_mr` after that round (after the simplification
-  pass, or its Skip, when the pass runs), so never on an iteration the pass may still change, and
-  not on a Guard fix. One run per iteration: none while the iteration has a record of a last review
-  run or a run of it is under way; the Retry of `last_review_failed` removes the failed record, so
-  its MR preparation runs it again; the move of a part runs a new one, and a quick fix runs none; and a
-  run of an earlier iteration is cancelled when a newer iteration's run starts. A job keeps the list its claim recorded until a Restart; the workspace's entry, for the key,
-  is read at each start.
+  - The pass records its iteration in `simplify_iteration`. Pause or a usage-limit park can
+    run it again on Resume. If the runner ended before applying the outcome, the saved
+    `simplify.json` applies. If it ended mid-pass, the pass is recorded as interrupted.
+- **The last review** (SF-309, `src/last-review.ts`, `src/execution/last-review-step.ts`): A disabled
+  step is skipped. Otherwise the recorded `steps.last_review.skills` list supplies the skills, even
+  when empty. Without a list it uses the workspace's `last_review_skill`. When normal MR
+  preparation reaches a configured last review, it must pass before Commit. A quick fix judged
+  small skips it. The comments are advisory by default. A workflow with `last_review_comments`
+  can hold delivery until the comments are dismissed or chosen for a Fix.
+  The review starts after the MR text passes its checks.
+  record of the iteration that is older than this attempt of the step does not count, and while a run
+  of the iteration is under way no second one starts. The Retry of `last_review_failed` removes the
+  failed record first; the move of a part runs a new one, and a quick fix runs none; and a run of an
+  earlier iteration is cancelled when a newer iteration's run starts. A job keeps the list its claim
+  recorded until a Restart; the workspace's entry, for the key, is read at each start.
   - The session: a fresh read-only Agent SDK `query()` in the job's worktree, as the Claude
     review's (its tools, path denials and sandbox, no user settings, memory or MCP server), on
-    `SF_REVIEW_MODEL` with `SF_REVIEW_MAX_TURNS`, aborted after 10 minutes. Its prompt holds the
+    the step's model with the job's review turn cap, stopped after 10 minutes. Its prompt holds the
     method: a skill's `SKILL.md` without its front matter, then each other text file of the folder
     in a `<skill_file>` block, up to 64 KiB (a file left out is named); of a list, each skill in
     order, in a `<skill>` block, up to 64 KiB in all. It holds too the factory's copy of the
@@ -2979,29 +2946,20 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     `last-review-skill/`, with `last-review-skill.json` (`path`, `sha256` of the copy, `files`);
     every later run reads that copy. A folder without a regular `SKILL.md` at its top, with more
     than 50 files or 512 KiB, or that cannot be read is a failed run with its message.
-  - After a clean round MR preparation runs beside it: the test step, then the MR text turn; when
-    that turn ends while the run is under way, the commit, rebase and hand-over wait for its end
-    (section MR preparation, step 3); when it ends first, nothing waits. After an Accept over a
-    stop or a Retry, if the iteration has no record of a last review run, the run starts when the
-    MR text turn ends and the commit, rebase and hand-over wait for its end. The runner stays while
-    a run is under way.
   - `iterations/NNN/last-review.json`: `{reviewer: "last_review", summary, comments, dropped,
     skill, cost_usd, model, started_at, ended_at}`, or for a failed run `{reviewer, error,
     timed_out, skill, started_at, ended_at}` (`skill` is the copy of `last_review_skill`, `null` when
     none was made, as in every run by a list, whose names the job's `skills` event has; a timeout's
     error is "The last review timed out after 10 minutes."). One `last_review` event at its end
     (`comments`, and `error`, `timed_out` or `ignored` when the job had moved past its iteration).
-  - A run that fails (the skill folder, the session, a usage limit, user settings that weaken the
-    sandbox, the time limit) runs once more at once; when that run fails too, the job stops with
-    `last_review_failed` before the commit, its error in the message. Retry runs it again with the
-    MR preparation. To go on without it: for a job that follows `last_review_skill`, remove the key
-    from the workspace, then Retry; for one that follows a list, turn the step `last_review` off in the
-    workflow file, then `sf restart --keep-files`. When the workflow engine reaches the step and no run
-    starts, the job stops with `mr_failed`, whose message says to name a skill in
-    `steps.last_review.skills` when the job has none. It never parks or fixes the job. A cancelled run (abort, reset, the runner's stop, a newer
-    iteration's run) leaves no record. A runner that ends while it runs leaves the job to recovery
-    (`mr_serve_restarted`) and the run to nothing: its comments are lost, and the Retry of that
-    stop runs it, if the iteration has no record of a last review run.
+  - An ordinary failure runs once more if the job is still admitted. A second failure stops
+    preparation with `last_review_failed`. Launch holds and budget stops follow their own paths.
+    Retry runs the step again. To go on without it, turn the step `last_review` off in the workflow file, or
+    remove `last_review_skill` if that is the only setting for the step, then run
+    `sf restart --keep-files`. If Retry reaches the step and no run starts, the job stops with
+    `mr_failed`, whose message says to name a skill in `steps.last_review.skills` when the job has
+    none. A cancelled run leaves no record. If the runner ends mid-review, recovery replays the
+    step when it can. Otherwise preparation can stop with `mr_serve_restarted`.
   - Its comments are stored with the iteration only; no MR text reads them.
   - Shown, sent and dismissed (SF-309-3, `src/last-review-choices.ts`): while the job waits for the user (`needs_human`, `ready_for_human_review`,
     `handed_over`) at the iteration the last review read, the job's detail has `last_review`
@@ -3022,19 +2980,15 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     `iterations/NNN/last-review-choices.json` (`{sent: [{id, at}], dismissed: [{id, at}]}`,
     written atomically) beside `last-review.json`, which stays as the session wrote it.
 - `sf say` queues a message as the next turn (in `needs_human` or `ready_for_human_review`, where
-  it reopens the worktree like the fix path, and on the classic engine also in `working` and
-  `awaiting_review`); outside `working`
-  the job goes back to `working` and publishes a new iteration at the end. At a limit stop, and
+  it reopens the worktree like the fix path); the job goes back to `working` and publishes a new
+  iteration at the end. At a limit stop, and
   from `ready_for_human_review` or `handed_over`, it also starts the limits' counts again (above).
-  On the workflow engine a message in `working` goes into the turn that runs
-  (`src/execution/working-messages.ts`, `src/turn-input.ts`): the agent reads it after the command it
-  runs now, no turn is ended and no command is stopped, and the job stays `working`. A message that
-  comes after the agent's last text is answered before the iteration is published, and the Report then has the
-  newer text first. Until the agent answered after it, the message waits in `messages/` of the job
+  In `working`, the current turn takes the message when it can. Otherwise it waits for the next
+  turn. Sending stops no turn or command. Until the agent answers, the message waits in `messages/` of the job
   directory, so a Pause, a usage limit, a failed turn or a runner that dies does not lose it: the
   job's next turn in `working` takes it (after such a cut it can be told twice). "Go on." is refused
-  in `working` (`invalid_state`: the agent is already working). In `awaiting_review` the workflow
-  engine refuses a message (`invalid_state`): wait until the reviews end.
+  in `working` (`invalid_state`: the agent is already working). In `awaiting_review` the factory
+  refuses a message (`invalid_state`): wait until the reviews end.
 - **Quick fix** (SF-313, `sf quickfix <workspace> <ticket> <message...>`, `src/quick-fix.ts`,
   `src/execution/quick-fix-step.ts`). A small fix to a change waiting for the user is one
   Implementer turn, then MR preparation as after a clean round, without a review round.
@@ -3049,9 +3003,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   - *The record.* `job.json` gets `quick_fix: {from, tree, accepted}`: the state it came from, the
     baseline's tree, and the paths of the last iteration's `meta.json` files with a mark (sensitive,
     or outside the scope), which passed MR preparation's `sensitive_unacknowledged` check then;
-    all read from the job before Ask for changes, and written with the turn's state change (action
-    `quick_fix`, to `working`) before the turn. On a workflow run it is written with the first change
-    of the job that takes the baseline away (`prepared_commit` cleared, or Ask for changes begun), so
+    all read from the job before Ask for changes, and written with the first change of the job that
+    takes the baseline away (`prepared_commit` cleared, or Ask for changes begun), so
     a replay finds it. It is removed at the fallback, at the ready step (either outcome) and by any
     `sf say`.
   - *The turn* gets the message, then a note (`quickFixNote`, `src/prompts.ts`): only this change;
@@ -3062,8 +3015,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   - *The decision* runs first in the review round's start for a job with `quick_fix` (the quick
     fix's turn, a Tests Fix in the lane, an unreviewed change at the MR text turn and the runner's
     pick-up all pass it), before `SF_REVIEW` (with `SF_REVIEW=off` a quick one goes on to MR
-    preparation, a full one waits in `awaiting_review`), not while the runner stops. A workflow run
-    plans its round before that start, so there each iteration is judged once, as it is published,
+    preparation, a full one waits in `awaiting_review`), not while the runner stops. The job
+    plans its round before that start, so each iteration is judged once, as it is published,
     and a turn's judged iteration is in `job.json` before the round is planned, for a stop or a cut:
     a small one's round is planned without a reviewer and passes at its gate. The change is
     `git diff --numstat --no-renames` from the baseline to the new iteration's `commit_tree`. It is
@@ -3076,7 +3029,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     iteration marks outside the Task's scope; a change, a Task file or a frozen workflow that cannot
     be read. Reasons: `size: 31 lines`, `size: 3 files`, `binary: <path>`, `submodule: <path>`, the gate level's
     (`sensitive: package.json`), `scope: <path>`, `unknown: <message>`, and `review: the workflow has
-    review steps of its own` on a workflow run whose frozen workflow changes the stock review routes.
+    review steps of its own` when the frozen workflow changes the stock review routes.
   - *Quick:* the event, then MR preparation with `quick_fix.accepted` (also accepted by the
     `sensitive_unacknowledged` check while the quick fix runs): the guard's scan, the test step,
     the MR text turn, the commit-tree check, the rebase and the ready step. No Claude review, gate,
@@ -3128,18 +3081,15 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   (`escalated`, `review_disputed`, `review_churn`), or the offer of the simplification pass
   (`simplify_offered`) put the job in `needs_human`. After a gate code, `review_disputed` /
   `review_churn`, the iteration limit (`iteration_limit`, SF-115) or `simplify_offered`,
-  `sf accept` (above) goes on to MR preparation when Claude's review of the last iteration is
-  clean; after a ledger code `sf settle` settles a finding; after `simplify_offered` `sf simplify`
-  applies the suggestions; otherwise `sf say` starts another iteration.
-  When `sf serve` starts, a job found `working`, `preparing_mr` or `awaiting_review` whose runner is
-  alive is left alone. Without a live runner, jobs found `working` become `needs_human`
-  (`serve_restarted`) and keep their session for `sf say`; jobs found `preparing_mr` become
-  `needs_human` (`mr_serve_restarted`) (`sf retry` goes on: the MR is prepared again without a new
-  review, but not after a conflict turn; so does `sf say`: its iteration is reviewed again); a job
-  found `awaiting_review` whose last iteration has no `review.json` gets a runner that runs its
-  review, and one whose last iteration has a clean `review.json` and no `gate.json` gets a runner
-  that runs its gate (with the gate off by now, the Claude verdict runs Clean). Nothing is retried
-  automatically.
+  `sf accept` can go on to MR preparation. If Claude reviewed, it must be clean except at the Fix
+  round limit. `sf settle` settles a ledger finding and `sf simplify` applies offered suggestions.
+  Use `sf say` where the stop and workflow offer it.
+  When `sf serve` starts, it leaves `working`, `preparing_mr` and `awaiting_review` jobs with
+  live runners alone. Without a live runner it replays recoverable workflow steps and resumes
+  unfinished review rounds where it can. An interrupted turn or MR preparation that cannot be
+  replayed usually stops in `needs_human` with `serve_restarted` or `mr_serve_restarted`,
+  respectively. An interrupted Start goes to `failed`.
+  Old runs follow [The engine of a job](#the-engine-of-a-job).
 - `check` also returns `mr`, the MR text, once MR preparation produced one.
 - `sf abort` works in every non-terminal state: it stops the job's runner, which aborts the running
   turn (queued prompts and requests are dropped) and sets `aborted` without `error`; the branch and the worktree stay, and the
@@ -3233,7 +3183,7 @@ turn, MR preparation included), the file-tool guard as its `hooks` (SF-123, belo
 filtered environment (no `SF_*`, no inherited Claude Code session markers; the cloud providers'
 `AWS_*`, `GOOGLE_*` and `CLOUD_ML_*` only when `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_USE_VERTEX`
 is set, SF-123) with Claude Code's Bash settings on top (`SESSION_SHELL_ENV` of `src/session.ts`,
-below), and, unless `SF_SANDBOX=off`, the sandbox
+below), and the sandbox
 `{enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, filesystem: {disabled: false}, network: {allowedDomains:
 ["registry.npmjs.org", ...SF_SANDBOX_DOMAINS], allowLocalBinding: true, allowAllUnixSockets: true}}`.
 Local binding and Unix sockets are allowed so that the repository's own tests, which start servers on
@@ -3252,8 +3202,7 @@ review, the simplification pass, the Task check: `readOnlySessionOptions`, SF-12
 already there. No command runs outside the sandbox (`allowUnsandboxedCommands: false`, SF-100):
 Claude Code ignores a command's `dangerouslyDisableSandbox`, and a project's `.claude/settings.json`
 (which the Implementer can write in its worktree) can neither switch the sandbox off nor widen it,
-so the path denials below hold for every Bash command. A repository whose checks cannot run inside
-the sandbox needs `SF_SANDBOX=off`.
+so the path denials below hold for every Bash command.
 
 **A turn waits for its commands** (SF-196). Claude Code keeps a session's stream open while a
 background task runs, so a turn whose Implementer left one behind (a test suite with
@@ -3309,55 +3258,20 @@ tool: "Bash", command, open_s, reason: "no_process" | "past_cap", action: "resen
 (one line in `sf watch` and in the Stream's factory note); in the Stream the resent prompt shows as
 the factory's continuation, its text the note, never as one of the user's messages.
 
-**The Implementer's wrapper** (SF-181, `src/session-wrapper.ts`). With the sandbox on, every
-`query()` of the Implementer session (its first, Fix, Tests Fix and MR text turns) passes
-`spawnClaudeCodeProcess`, which starts the Claude Code command the SDK gives, its argv, cwd and
-environment unchanged, as `bwrap <wrapper> --chdir <cwd> -- <command> <argv>`. The file-tool guard
-checks a path before Claude Code writes it, and a Bash command of the same session can swap a folder
-for a link in between; the wrapper makes everything outside the allowed set unwritable for the
-whole process, so such a write fails. The wrapper (`implementerWrapper`), a later mount winning:
-the whole system read-only, a new `/dev` and `/proc` (`--unshare-pid`), `--die-with-parent`, and
-a private, empty, writable `/tmp` (`--tmpfs /tmp`, SF-185: Claude Code's own Bash sandbox creates
-its socket in `/tmp` and does not start when `/tmp` is read-only), placed before every bind: nothing
-of the host's `/tmp` is seen inside, nothing written there reaches the host, and a bind under `/tmp`
-(the session's temporary folder) is the host folder, mounted on top of it; every `denyRead` entry of
-the session's path denials not under `/tmp` hidden as the gate's wrapper hides them (an empty tmpfs
-over a folder, `/dev/null` over a file), but those the CLI needs itself: its credentials
-(`~/.claude/.credentials.json`), its global config (`~/.claude.json`), its installation (the
-executable's real path, its nearest `node_modules` ancestor else its folder, `~/.local/share/claude`
-when it lives there, and node's prefix) and the folders it writes; the installation bound back
-read-only; read-write exactly the job's worktree, the session's temporary folder
-(`CLAUDE_CODE_TMPDIR`), `~/.claude/projects`, `shell-snapshots`, `todos`, `statsig` and
-`session-env`, the credentials and the global config (each made before the wrapper starts when
-missing: a folder, or a file holding `{}` with mode 0600; an existing one is never overwritten);
-then the gate's fix-up pass (a denial inside a bind hidden again, so a worktree's `.env` stays
-hidden); last, read-only again: the worktree's `.git` (the factory runs Git itself, outside) and
-agent configuration (`.claude`, `.mcp.json`, `.codex`), each `denyWrite` entry inside a read-write
-bind that is not denied for reading, and the user settings (`settings.json`, `settings.local.json`),
-which the CLI reads; and very last an empty tmpfs on `<CLAUDE_CONFIG_DIR or ~/.claude>/skills`
-(on the real path of a link there, the path the CLI reaches; `prepareClaudeState` makes the folder
-when it is missing; nothing when the path is a dangling link), each skill folder of the list of the
-turn's step (section The agents' skills: as the job recorded it, in the job's snapshot
-folder, resolved when the wrapper is built) bound read-only in it, then the tmpfs remounted
-read-only. So `/implement` runs the snapshot's copy of the user's installed skill, the CLI lists
-exactly the skills of that step (`implement`, `tdd`, `code-review` and
-`grilling` in the `classic` template) as user skills, and no other skill can be seen or added. The checkout's Git directory is read-only through the root. The rest
-of `~/.claude` (the user's `CLAUDE.md`, their own skills, plugins) and `~/.agents` stay hidden from
-the Implementer's CLI, and a hidden folder is an empty tmpfs whose writes stay inside the wrapper.
+**The Implementer's wrapper** (`src/execution/workflow-agent-launch.ts`). Bubblewrap gives each
+job agent private scratch and a private `/tmp` with its session temporary paths mounted in it.
+Implement, Fix, conflict resolution and MR text turns can write the job's worktree. The Claude
+review, Codex gate, simplification pass and last review get it read-only. The worktree's `.git`
+stays read-only. An approved file grant can open named files in protected folders for writing.
+Denied paths stay hidden.
+Claude Code writes its session state in scratch. The host's credentials and selected settings
+are mounted read-only. The agent gets the skills of its step from the job's snapshot.
 When the turn's step has `implement` and the session's init message lists no `implement` among its slash commands, the job's
 `events.jsonl` gets `{ "type": "skill_missing", "skill": "implement" }` once per job and the job's
 Stream shows "The implement skill is missing: /implement was read as plain text."; the job carries
-on. The host's network namespace
-(Claude Code reaches the API) and no seccomp filter (Claude Code's own Bash sandbox, a bwrap nested
-inside, makes its own sockets). It is one more layer: Claude Code's sandbox, the path denials and
-the file-tool guard stay as they are; the Claude review, the simplification pass, the Task check and
-the digest, read-only sessions, run without it. `bwrap` is required for jobs, as it is for the gate
-and the workspaces' tests: with the sandbox on and no `bwrap` on `PATH` the turn fails with
-`sandbox_unavailable` ("bwrap is required to run the Implementer and was not found."), and a bwrap
-that fails (an error, or an exit other than 0 before Claude Code gives its result, its first messages
-notwithstanding) fails it with
-`sandbox_unavailable` and bwrap's first error line, redacted; Claude Code is never started
-unwrapped. `SF_SANDBOX=off` runs it without the wrapper, as the gate.
+on. Claude Code reaches its API through the host's network and runs its own Bash sandbox inside
+the wrapper. Job agents require Linux and `bwrap`. If the guard cannot start, the job stops before
+the session starts. With `SF_SANDBOX=off` the guard refuses with `sandbox_disabled`.
 
 **The path denials** (SF-100, `src/sandbox-denials.ts`). Every session the factory starts (the
 Implementer and its MR turns, the Claude review, the simplification pass, the Task check) gets deny
@@ -3523,8 +3437,7 @@ absolute, each also by its real path when that differs. Enforcement: for the too
 rules added to the session's `disallowedTools` (`Read(//<path>)`, `Edit(//<path>)`, `Write(//<path>)`,
 plus `<path>/**` for a directory; the Implementer's go on top of every prompt's deny list); for
 Bash, the sandbox's `filesystem.denyRead` and `filesystem.denyWrite` (the installed Agent SDK's
-`SandboxSettings`). With `SF_SANDBOX=off` the tool rules still apply; the Bash ones go with the
-sandbox. The SDK hands `disallowedTools` to the CLI as one comma-joined argument, which the CLI
+`SandboxSettings`). The SDK hands `disallowedTools` to the CLI as one comma-joined argument, which the CLI
 splits at commas and spaces outside a rule's parentheses (up to the next `)`, escaped or not): a
 comma in a path is kept whole, but a path the CLI would cut (a space or comma after a `)` in it)
 cannot be denied for the tools, so the session is refused (`path_denial_unrepresentable`: the
@@ -3848,8 +3761,8 @@ build files at any depth and the build wrappers (`**/pom.xml`, `**/build.gradle`
 `.claude/**`, `.codex/**`, `CLAUDE.md`, `AGENTS.md`), Git hooks (`.husky/**`, `.githooks/**`) and
 every dotfile in the root (`.envrc` and `.mcp.json` among them). A sensitive path also keeps the
 automatic hand-over from running (section Hand-over to your checkout). A settings file's
-`reviews.sensitive_paths` (a list of globs) adds patterns on the workflow engine, as the job's
-frozen workflow holds it; where no file states it, and on the classic engine, `SF_SENSITIVE_PATHS`
+`reviews.sensitive_paths` (a list of globs) adds patterns as the job's frozen workflow holds it;
+where no file states it, `SF_SENSITIVE_PATHS`
 (comma-separated globs) does. The Task file's front matter may declare `may_touch:` with
 paths or globs the ticket is expected to change (`[a, b]` or `a, b`): a sensitive path matching it
 is `declared`, every other sensitive path `undeclared`. The Report's `## Changed files` lists the
@@ -3909,15 +3822,13 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   `review.json`, `gate.json` or `simplify.json` and no verdict event (a verdict of the joint round
   that already ended stays), only an
   `interrupted` event (`sf watch`: "review by claude interrupted by the pause"); an interrupted
-  simplification pass does not use up its one run per job. A job in `preparing_mr` is taken on the
-  workflow engine, except at a delivery step (while its commit is made or it is handed over): the
-  test command, its wait for the test lane, the end-to-end tests, the screenshots or the MR text turn
-  that ran is cut off without a result, no MR attempt and no Fix is counted, and `paused` has `from`
-  `preparing_mr` and `step` null. On the classic engine, for a run pinned to it and at a delivery
-  step it is refused (`invalid_state`, with the reason: the MR text, the commit and the rebase); so is any other state.
+  simplification pass does not use up its run. A job in `preparing_mr` can pause where its
+  workflow can resume. Its running check or MR text turn is cut off without a result. No MR
+  attempt or Fix is counted, and `paused` has `from` set to `preparing_mr` and `step` null.
+  Elsewhere in preparation, Pause is refused (`invalid_state`).
   A step that ended on its own while the runner stopped leaves the job as it left it. The runner is
-  another process, so the job is judged again once it stopped: one that by then had begun MR
-  preparation on the classic engine, or the commit, goes to
+  another process, so the job is judged again once it stopped: one that by then had begun
+  the commit goes to
   `needs_human` (`mr_interrupted`; `sf retry` prepares the MR again without a new review, `sf say` goes on with one).
 - **Resume** (`sf resume [message...]`, the paused job's *Resume*, no confirmation) goes on where
   the job stopped. A paused turn: the job is `working` again and the same Implementer session is
@@ -3928,7 +3839,7 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   job is `preparing_mr` again and goes on at the step that was cut off, as after a runner that died:
   tests that passed do not run again, a cut test run and a cut MR text turn do. A message is refused
   (`invalid_content`), and the reply is the job as that left it (`needs_human` when it stopped again).
-  On the workflow engine Resume first looks at the job's worktree: while it is on another branch or
+  Resume first looks at the job's worktree: while it is on another branch or
   your checkout holds the job's (`branch_in_checkout`; a detached worktree is switched back first), or it has a rebase in progress
   (`rebase_in_progress`) or unmerged files (`mr_conflict`), Resume is refused with that code, nothing
   changes, and the same Resume works once the worktree is right again. A paused job
@@ -3956,7 +3867,8 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   board shows "Task file changed since the job started" on a paused job whose Task file differs
   (`task_changed` in `api/jobs`).
 - **Restart** (`sf restart [--keep-files]`, the job's *Restart…*, confirmed with what is thrown
-  away and a *Keep the files* checkbox) takes a `paused`, `aborted`, `failed` or `needs_human` job.
+  away and a *Keep the files* checkbox) takes a `paused`, `waiting_limit`, `aborted`, `failed`
+  or `needs_human` job.
   It starts the ticket again from its current Task file (its base and title: the branch name may
   change) as a new job on a fresh worktree and branch from the Task's base, after the checks of
   `start` (`task_draft`, a new branch name that exists: `branch_exists`; no run limit, SF-071). The old job is retired as `sf reset` retires it (its runner stopped, its worktree
@@ -4002,9 +3914,8 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   that date (next year when past), "try again in <duration>" now plus the duration; no zone or an
   unknown one is `sf serve`'s; nothing parseable: the queue tries again 30 minutes after the park.
   In MR preparation (`preparing_mr`) the MR text turn (`mr_text`, the turn kind its dequeue recorded)
-  of a run on the workflow engine parks too when it ends `session_failed` or `turn_failed` with a
-  Claude usage limit (`mrTurnParks`). An expired login there does not park, nor does any turn of a run
-  on the classic engine or pinned to it: each takes its ordinary stop. A turn that ends over an open
+  parks too when it ends `session_failed` or `turn_failed` with a Claude usage limit
+  (`mrTurnParks`). An expired login there takes its ordinary stop. A turn that ends over an open
   rebase stops the job instead, whatever its outcome (section MR preparation, step 4).
   The Task checks stop in `needs_human` (their stored error names the limit). A round the job
   had moved on from is recorded as before, `ignored`. SF-407: an expired Claude login (`loginExpired(text, status?)`) parks an
@@ -4061,9 +3972,6 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   before anything changes: a refused Resume leaves the job parked (`branch_in_checkout`,
   `rebase_in_progress` or `mr_conflict`), and at the reset a refusal hands it to you in `needs_human`
   with the same code and message.
-  A saved pause or park of a run on the classic engine, or pinned to it, is refused with
-  `invalid_state`: start it again with its files, with `sf abort <ws> <ticket>`, then
-  `sf restart <ws> <ticket> --keep-files`.
 - **The limit hold**: while any job is `waiting_limit` the run queue starts nothing, whichever
   provider's limit it is; jobs that run go on, and one that hits its own limit parks too. This hold
   is computed, never stored: `sf queue release` does not end it. A start by hand, a restart or a
@@ -4132,9 +4040,10 @@ again: the MR text turn (an MR text that you edited is kept), the last review wh
 has one, a design review where the workflow has one, and the test step, because its pass was
 measured on the old base. With `test_merged` the tests run on the merge; a pass on exactly the
 same files is taken over (step 2). The e2e step's pass and an accepted failure of the tests count
-as before. The commit and its rebase are steps 3 and 4: a conflict there is the Fix `Conflict`, on
-the target. When the part sat on a newer commit of the other ticket than the one its iteration
-was reviewed on, the tests run on its worktree, and the change becomes the next iteration, with a
+as before. The commit and its rebase are steps 3 and 4. At Commit, if the worktree can move onto
+the target, the Implementer gets a `Conflict` Fix there and the result is reviewed. Otherwise the
+job stops with `mr_conflict` and the reason. When the part sat on a newer commit of the other
+ticket than the one its iteration was reviewed on, the tests run on its worktree, and the change becomes the next iteration, with a
 review of its own. A stop before `preparing_mr` (no test command any more) is `needs_human` by
 `fix`. Such a stop after that change, found when an ended runner is picked up, removes the
 iteration's pass of the tests while their check is still open, so that the Retry runs them. A
@@ -4188,17 +4097,16 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    `test_command` itself on the reviewed worktree, before the MR text turn, the commit and the
    rebase, on every way into MR preparation (the clean path, Accept, Skip and Retry). It is skipped
    when the iteration's record already says `passed`, or `accepted_failing` (the user's Accept,
-   below); without the key nothing of this happens: no run, no record, no event, no `### Checks`.
+   below). A missing required command stops the job with `tests_unavailable`.
    The run never holds the job lock: MR preparation starts it, registered among the job's running
    reviews (`RunningReview.reviewer` `tests`), and returns, as a review does; its end takes the lock
-   and applies the outcome. Abort and the runner's `stop()` cancel it (its process group killed),
-   and nothing of it is applied; a runner that ended mid-run is `mr_serve_restarted` as before
-   (Retry runs the tests again). Pause stops the run on the workflow engine, and Resume starts it again.
-   - **On the merge (`test_merged`)** (SF-349, `src/execution/test-step.ts`). In a workspace
-     whose registry entry has `test_merged: true` (read at the run; a registry that cannot be read
-     counts as without it), the run is on the reviewed change merged into its target when the
-     job's `target_commit` is set and differs from its `base_commit` and the iteration's meta has
-     `commit_tree`. A part (a job with `builds_on`) runs there only on the workflow engine, and only
+   and applies the outcome. Abort and the runner's `stop()` cancel it. A lost runner can replay
+   the interrupted step when recovery data allows. Pause stops the run, and Resume starts it again.
+   - **On the merge (`test_merged`)** (SF-349, `src/execution/test-step.ts`). The tests binding's
+     frozen `settings.merged` wins over the registry's `test_merged`. A quality-floor Retry runs
+     in the job's worktree. With merged testing on, the run is on the reviewed change merged into
+     the target if `target_commit` differs from `base_commit` and the iteration has `commit_tree`.
+     `commit_tree`. A part (a job with `builds_on`) runs there only
      once the ticket it builds on is merged and it targets its base branch (`builds_on_commit` null);
      otherwise it runs on its worktree. The run also stays on the worktree when the job's base moved
      since its iteration (a part rebased onto a newer commit of the other ticket). A move runs its
@@ -4247,11 +4155,10 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      link what it needs there. The e2e step, the commit and the rebase are as without the key: a
      conflict that no run on the merge met, or whose worktree may not move, is met at the rebase
      (step 4).
-   - **The worktree moves onto the target** (`src/execution/onto-target.ts`), on the workflow engine,
+   - **The worktree moves onto the target** (`src/execution/onto-target.ts`),
      before the Fix of a conflict, met here or at the rebase after the commit (step 4), and before the
      Fix of a failed run on the merge. It may (`movesOnto`; at the commit `whyItStays`, which gives the
-     reason) when the run is
-     not pinned to the classic engine and its workflow has a step for a Fix; the job is in no landing's
+     reason) when the workflow has a step for a Fix; the job is in no landing's
      recovery; the merge's base and target are still the job's, and the base
      the iteration's; the target changed no submodule and no `.gitignore`; and the worktree is on the
      job's branch, has neither `core.sparseCheckout` nor `core.ignoreCase` on (with either, Git could
@@ -4285,9 +4192,9 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    - **On GitHub's machines (`run_on: github`)** (`src/execution/github-tests.ts`; for the user
      [tests-on-github.md](../docs/guide/tests-on-github.md)). `run_on: github` in the settings of the
      action with the handler `tests`, in the workspace's own workflow file, sends the run to GitHub: the
-     job's frozen workflow decides, and a run on the classic engine, the merge check and
-     the e2e command stay here. It comes after the look for an earlier pass and before the path denials
-     and the test lane, which it does not take; the wait for a job about to land stays. One run takes all
+     job's frozen workflow decides. The merge check and the e2e command stay here. The GitHub run
+     comes after the look for an earlier pass and before the path denials and the test lane, which
+     it does not take; the wait for a job about to land stays. One run takes all
      the machines GitHub gives an account at once, so the jobs of all workspaces take turns there. The run
      takes the lane for GitHub's machines first (`test-lane-github.lock` in the state folder, `kind:
      'github'` of `src/test-lane.ts`), and asks GitHub nothing about its branch or its run before. A run
@@ -4417,8 +4324,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      The key is the tree and the command: what the command reads outside the tree (an installed
      dependency, the machine) is not part of it. A run whose tree is not known (a `meta.json`
      without `commit_tree` or `base_commit`, a job whose `base_commit` moved since the iteration,
-     as after a part's rebase onto a newer commit of the other ticket, or after its move onto
-     origin/<base> on the classic engine, a failed `git rev-parse`) looks
+     as after a part's rebase onto a newer commit of the other ticket, or a failed `git rev-parse`) looks
      nothing up and runs. On a match nothing
      runs: no sandbox, no lane, no `tests_started` (so health sees no open run), and the merge's
      worktree, if any, is removed as after a run. Its end goes on as a pass does: the record
@@ -4438,21 +4344,23 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      and the job goes to `working` (action `tests`) for the usual iteration, its reviews and Clean.
      A Tests Fix does not count in `fixes` and never uses up `SF_MAX_ITERATIONS`. One more failure
      stops the job: `needs_human` with `tests_failed`, naming the command and the exit code (or the
-     timeout, or the jobs that failed on GitHub). bwrap
-     missing, a sandbox that does not start, a spawn error, and exit 126 or 127 are
-     `tests_unavailable`. A step that does not pass puts `mr_attempts` back to its value before the
-     preparation (no MR text turn ran), so the next MR text turn is not told the test failure.
+     timeout, or the jobs that failed on GitHub). Exit 126 or 127 stops with `command_unavailable`.
+     If the sandbox cannot start, including when `bwrap` is missing, the job stops with
+     `sandbox_unavailable` or asks for a decision. A missing required test command stops with
+     `tests_unavailable`. Add it and Retry. A step that does not pass puts `mr_attempts` back to
+     its value before the preparation (no MR text turn ran), so the next MR text turn is not told
+     the test failure.
      A conflict that is the run's result (`test_merged`, above) is no failure: it writes
      `## Fix N: Conflict` (Git's `CONFLICT` lines, and how to resolve them in the worktree, which then
      stands on the target), and it counts nowhere: not as one of the two Tests Fixes, not in `fixes`
-     and not for `SF_MAX_ITERATIONS`. On the workflow engine a conflict at the rebase after the commit
-     gets the same Fix (step 4), with first sentences of its own. Its turn is followed by the usual
-     iteration, reviewed whole. A
+     and not for `SF_MAX_ITERATIONS`. A conflict at Commit gets the same Fix (step 4) if the
+     worktree can move onto the target. If it cannot move, `mr_conflict` explains why.
+     The Fix turn is followed by the usual iteration, reviewed whole. A
      turn that leaves a conflict marker in one of the files, in the length that Git wrote it
      (`conflict-marker-size`), stops the job with `mr_conflict` before anything is published; the user's
      message starts the next turn in the same worktree. The files are read from the tree that would be
      published, so a link is not followed.
-   - **The choices.** `sf accept` (Accept and prepare MR) takes both stops with the usual checks
+   - **The choices.** `sf accept` (Accept and prepare MR) takes `tests_failed` with the usual checks
      (a clean Claude review on a job with the Claude review, none without it, SF-131; the accepted
      paths): no gate override is written, the accepted paths are the Retry's (the Claude review's
      plus the gate's when it was clean and not overridden, or the gate's without the Claude
@@ -4461,11 +4369,11 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      `sf retry` runs the command again after `tests_unavailable`. `sf say` gives a direction.
 
    **The e2e step** (SF-326, `src/e2e-command.ts`). With an `e2e_command` in the workspace's entry,
-   the factory runs it before the MR text turn: after the test step has passed (or was accepted)
-   when the entry has a `test_command`, and without a test step when it has none. It runs on every
-   way into MR preparation, as the test step; it is skipped when the iteration's `e2e-<N>.json`
-   already says `passed` or `accepted_failing`, so a part's move onto its base runs none on the
-   workflow engine after such a record, and never one on the classic engine.
+   the factory runs it before the MR text turn, after the test step has passed (or was accepted).
+   It runs on every way into MR preparation, as the test step; it is skipped when the iteration's
+   `e2e-<N>.json`
+   already says `passed` or `accepted_failing`, so a part's move onto its base runs none after
+   such a record.
    Without the key nothing of this happens. It is registered among the job's running
    reviews (`RunningReview.reviewer` `e2e`), its end takes the job lock, and Abort and `stop()`
    cancel it, a wait for the lock included.
@@ -4520,15 +4428,17 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    - **A failure is a bounded Fix.** Up to `E2E_FIX_ROUNDS` (2) failed records, the factory writes
      `## Fix N: E2E` (the command, where its network reached, how it ended, the failing tests it
      listed and the output's last lines) and the job goes to `working`, as for a Tests Fix; one
-     more failure stops it: `needs_human` with `e2e_failed`. A run that cannot happen (a port that
-     does not answer, the lock or the sandbox that fails, exit 126 or 127) stops it with
-     `e2e_unavailable`. As with the test run, a file the run leaves in the worktree that Git does
-     not ignore sends the change back to review (step 3), and a run that changes `.git`,
+     more failure stops it: `needs_human` with `e2e_failed`. A port that does not answer before
+     launch or a failed e2e lock can stop the job with `e2e_unavailable`. Exit 126 or 127, or
+     port loss during a failed guarded run, stops it with `command_unavailable`. If the sandbox
+     cannot start, the job stops with `sandbox_unavailable` or asks for a decision.
+     As with the test run, a file the run leaves in the worktree that Git does not ignore sends
+     the change back to review (step 3), and a run that changes `.git`,
      `.claude/**`, `.mcp.json` or `.codex/**` fails.
-   - **The choices.** `sf accept` takes both stops as the test step's and goes on without passing
-     e2e specs (the record becomes `accepted_failing`); `sf retry` runs the e2e step again after
+   - **The choices.** `sf accept` takes `e2e_failed` as it takes `tests_failed` and goes on without
+     passing e2e specs (the record becomes `accepted_failing`); `sf retry` runs the e2e step again after
      `e2e_unavailable`; `sf say` gives a direction.
-   - **The comparison with the frozen target (workflow claims that opt in).** A workflow whose
+   - **The comparison with the frozen target.** A workflow whose
      command binding of `e2e_command` says `baseline: frozen_target` (only an e2e command step may
      run such a binding) asks the runner for one more file before it exits:
      `$E2E_ARTIFACT_DIR/spec-results.json`, UTF-8 JSON of at most 256 KiB, a regular file of a single
@@ -4564,12 +4474,9 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      target commit, the times, the verdict, its reason and each spec's two outcomes, its labels
      redacted), shown as "Baseline comparison" in its Review results; it never counts for the
      quality floor, and the target run's output is not kept.
-3. When that turn ends while the iteration's last review (section Jobs) still runs, or after an
-   Accept over a stop or a Retry, if the iteration has no record of a last review run, the job
-   stays `preparing_mr` and everything below waits for that run to end (at most its 10 minutes,
-   twice that when its first run fails), then goes on with that turn's outcome; a failed run stops
-   it with `last_review_failed`. When that turn ends, the factory checks the MR text, then works in the
-   worktree under the workspace's Git lock. Every Git call runs with a 60 s timeout and, like every Git call of the
+3. When that turn ends, the factory checks the MR text. If preparation reaches an enabled last
+   review, it waits for it to pass (section Jobs). The factory then works in the worktree under the
+   workspace's Git lock. Every Git call runs with a 60 s timeout and, like every Git call of the
    factory (SF-124: `runGit` and its siblings in `src/git.ts`, the only module that starts `git`),
    with `-c core.hooksPath=/dev/null -c core.fsmonitor=false`, so no repository hook and no
    fsmonitor runs outside the sandbox. No argument or environment variable switches that off.
@@ -4598,8 +4505,9 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    at every preparation. With a `template` of the workspace's own it stands at the end of the section
    whose heading is over the line `{checks}` (`MrForm.checks`), and nowhere when the template has no such
    line. One line per step, the check in words and its result (`checksLine`): `- Tests: passed in
-   4 min 12 s.`, `- Tests: failed.` or `- Tests: could not run.`, for a run the user accepted too; the
-   e2e step's line comes after the test step's, as `- End-to-end tests: passed in 4 min 12 s.`. It never
+   4 min 12 s.` or `- Tests: failed.` for a run the user accepted. An earlier run's MR text can also
+   hold `- Tests: could not run.`. The e2e step's line comes after the test step's, as
+   `- End-to-end tests: passed in 4 min 12 s.`. It never
    has the command or a reason, which may hold a path of this machine. The prompt of the MR text turn
    names the same lines right after `MR_READER_RULE`, whether or not the text has a place for them, so
    that the writer does not write about them. A text the user saved (SF-080)
@@ -4707,15 +4615,17 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `mr_rebase_failed` | `git rebase` failed without conflicts; it was aborted |
    | `mr_conflict` | the change conflicts with its target and the worktree may not move onto it (the message names the files and the reason); nothing was committed and the worktree is on its base again. Also: the turn of a `## Fix N: Conflict` left conflict markers (the message names the files); nothing was published, the worktree stays as the turn left it, and `sf say` starts the next turn there. Also: a rebase was left in progress in the worktree when a turn ended; nothing was published. Finish or abort an open rebase in the worktree, then tell the Implementer to go on. |
    | `mr_failed`, `mr_serve_restarted` | the factory failed, or `sf serve` restarted, during preparation |
-   | `last_review_failed` | the iteration's last review failed, ran once more and failed again, or did not run; nothing is committed; Retry runs it again |
+   | `last_review_failed` | the last review failed or its result could not be verified. Nothing was committed. Retry runs it again. |
    | `guard_hit` | the guard found text that must not be published: in the change after two Guard fixes (step 0), or in the MR text after three MR text turns (step 3); the message names the places only (section Guard) |
    | `guard_terms_invalid` | `guard-terms.txt` could not be read or has an invalid line (its number in the message) |
    | `guard_failed` | a scan of the guard failed: a Git command, a diff over 16 MiB, or an environment or token file that could not be read for the secret check; at the push of a workspace with `"guard": true`, also LFS files in the pushed range (the guard cannot read their content; section Approve) |
    | `tests_failed` | the workspace's tests still failed after `TEST_FIX_ROUNDS` (2) Tests Fixes (SF-128): the command and the exit code (or the timeout, or the jobs that failed on GitHub) in the message; Accept, or `sf say` |
-   | `tests_unavailable` | the workspace's tests could not run (SF-128): bwrap missing, the sandbox did not start, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept (on the classic engine only), or `sf say` |
+   | `tests_unavailable` | a required test command is missing or the tests could not run. Follow the reason in the Stream, then Retry when offered. |
    | `e2e_failed` | the workspace's e2e specs still failed after `E2E_FIX_ROUNDS` (2) E2E Fixes (SF-326): the command and the exit code (or the timeout) in the message; Accept, or `sf say` |
-   | `e2e_unavailable` | the workspace's e2e specs could not run (SF-326): a listed port that did not answer before the run or stopped answering in a failed run, the e2e lock or the sandbox that failed, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept (on the classic engine only), or `sf say` |
-   | `command_unavailable` | a job claimed on the workflow engine: the test command, the e2e command or the paired screenshots' command started in its sandbox but could not run (exit 126 or 127), or a listed port stopped answering in a failed e2e run; the reason is the message's first line, and at the test and e2e commands the second names the command and the iteration; Retry only |
+   | `e2e_unavailable` | e2e preflight failed or a target comparison was inconclusive. Read the first line of the message, then Retry or Send when offered. |
+   | `sandbox_unavailable` | the command sandbox could not start, for example because `bwrap` is missing |
+   | `decision_requested` | a workflow decision is pending. Answer it with `sf decision resolve`. |
+   | `command_unavailable` | the test command, the e2e command or the paired screenshots' command started in its sandbox but could not run (exit 126 or 127), or a listed port stopped answering in a failed e2e run; the reason is the message's first line, and at the test and e2e commands the second names the command and the iteration. Retry when offered, or Abort |
 
    A failed MR text turn keeps its own code (for example `turn_failed` or `sandbox_unavailable`).
    Fix with `sf say` (its iteration is reviewed again, and a clean verdict prepares again) or by
@@ -4732,22 +4642,22 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    first), or `tests_unavailable` (SF-128: the test step runs again), or `e2e_unavailable`
    (SF-326: the e2e step runs again), or `builds_on_not_ready` (step 1: the ticket the job builds
    on has a prepared commit again) (`MR_RETRY_CODES` in
-   `src/execution/shared.ts`, derived from the stop table of `src/stops.ts`), with the worktree,
-   no `prepared_commit` and a clean Claude review of the last iteration; anything else is
-   `invalid_state` naming the state and code. Retry runs the iteration's last review before the
-   commit, if the iteration has no record of a last review run; after `last_review_failed` it
-   removes the failed record first. The accepted sensitive paths are the clean path's:
+   `src/execution/errors.ts`, derived from the stop table of `src/stops.ts`). Retry needs the
+   worktree on disk, no `prepared_commit` and a clean verdict on the last iteration from Claude,
+   or from the gate if Claude did not review. A recorded gate override waives the clean verdict.
+   A failed check gives `invalid_state`. After `last_review_failed` Retry removes the failed record,
+   and the last review runs again before the commit. The accepted sensitive paths are the clean path's:
    those of the last iteration's `review.json`, plus its `gate.json`'s when the gate's verdict is
    clean, or the review's alone after a gate override. The MR text turn names the previous error
    only when an MR text turn ran before (`mr_attempts > 0`) and the stop was not one of the test
-   step's. An iteration that MR preparation, or a quick fix's judgement, published and that no reviewer
-   has seen, because its review could not start, makes a job not retryable. `job.json`'s
-   `mr_conflict_turn` records this veto; while it is set Retry is refused ("tell the Implementer to go
-   on"), and the message (`sf say`) has the change reviewed. It is cleared when MR preparation starts
-   and when an iteration rebased by hand onto the target is published. A retry that fails again stops the job with the new code; nothing is retried by
-   itself. The other codes (`mr_conflict`, `implementer_question`, `mr_text_missing`, `mr_text_invalid`, `mr_empty`, `unreviewed_change`,
+   step's. If MR preparation publishes an iteration and cannot get it to review, it sets
+   `mr_conflict_turn` in `job.json` and refuses Retry. The flag is also saved during a quick
+   fix's judgement in MR preparation until the next state is written. Tell the Implementer to go
+   on (`sf say`) to have the iteration reviewed again. The flag is cleared when MR preparation starts
+   and when an iteration rebased by hand onto the target is published. A retry that fails again
+   stops with the new code. The other codes (`mr_conflict`, `implementer_question`, `mr_text_missing`, `mr_text_invalid`, `mr_empty`, `unreviewed_change`,
    `mr_push_protected`, a failed MR text turn) need the Implementer: `sf say`. On `mr_push_failed`
-   `sf retry` is `sf approve` (without `--as-is`, step 7): the push again.
+   use Push again or `sf approve --commit <full OID>`.
 6. Ready: the MR text is copied to `mr.md` (an MR text the user saved on the Merge
    request screen stays, below), `base_commit` and `target_commit` become the target,
    `prepared_commit` the branch tip, and the worktree stays (SF-073). With hand-over on (the
@@ -4806,8 +4716,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    through its saved ref; the LFS step above takes the same commit as its `<ref>`) with the
    protection below (120 s); a job with `continues` (section Jobs) pushes
    `<commit>:refs/heads/<continues>` instead, never forced, and never its own branch: a
-   `<continues>` that moved on `origin` since the preparation rejects the push (`mr_push_failed`)
-   and `sf retry` prepares again on its new tip. `pushed` with the
+   `<continues>` that moved on `origin` since preparation rejects the push (`mr_push_failed`).
+   Use `sf restart <workspace> <ticket> --keep-files` to prepare against the new tip. `pushed` with the
    title and the merge request link (for `<continues>` with `continues`) (GitHub's compare page for `github.com`, GitLab's new merge
    request form otherwise; only the branch when the `origin` URL cannot be parsed). A failed
    push is `needs_human` with `mr_push_failed` or `mr_push_protected`; `sf approve` again
@@ -5034,7 +4944,7 @@ file when a commit holds them. A diff over 16 MiB or a failing Git command is `g
 
 **Where it runs:** at MR preparation (section MR preparation, steps 0 and 3: the worktree's change,
 then the factory's MR text), and before every push and merge request the factory makes: `sf
-approve` (the dashboard's Push, `sf retry` on `mr_push_failed`, `--as-is` too) and `sf mr create`
+approve` (the dashboard's Push and Push again, `--as-is` too) and `sf mr create`
 check the commits `git rev-list <commit> --not --remotes=origin` lists, the branch name and the MR
 text, and refuse with `guard_hit` (`The guard refused the push of <ws>/<ticket>: <places>. See the
 matches with: sf guard <ws> <commit> --mr <ticket>`) before anything is pushed and without changing
@@ -5085,7 +4995,7 @@ action, the same on the board and in the CLI:
 | Take it back | `sf takeback <ws> <ticket>` | `handed_over` |
 | I opened the MR myself | `sf handed-done <ws> <ticket>` | `handed_over` |
 | Merged — archive | `sf handed-done <ws> <ticket> --merged` | `handed_over`, `pushed` |
-| Approve | `sf approve <ws> <ticket>` | `handed_over` too |
+| Approve | `sf approve <ws> <ticket> --commit <full OID>` | `handed_over` too |
 
 The board shows "In your checkout on <branch>" for a `handed_over` job, `sf status` and the
 notification "in your checkout on <branch>" with the MR title and the file lines.
@@ -5220,7 +5130,7 @@ without it `SF_HANDOFF` applies (default `checkout`). The registry is read when 
 an edit applies to running jobs too. Hand-over off leaves the job in `ready_for_human_review` with
 `handoff_skipped` code `handoff_off`, whose message names what decided: "hand-over off
 for this workspace (handoff "off" in workspaces.json)", "hand-over off (SF_HANDOFF=off)" or, with
-both on and the step `handover` off in the workflow of a job on the workflow engine, "hand-over off
+both on and the step `handover` off in the job's workflow, "hand-over off
 (the job's workflow turns it off)".
 `sf status` and the board show it; the notification leaves it out (a setting is not news) and keeps
 the MR title and the file lines. `sf handover` still hands the job over by hand. On the job's page
@@ -5276,7 +5186,7 @@ are as before.
 The factory takes a handed-over part back by itself to move it onto its base once the part it
 builds on is merged (section MR preparation, The move onto the base), with the same checks.
 
-**Approve on a handed-over job** (`sf approve`, the board's Approve, `sf mr create`) reads the
+**Approve on a handed-over job** (`sf approve --commit <full OID>`, the board's Approve, or Create merge request) reads the
 branch's tip T in the checkout: T is B (the user did not commit): `git push origin
 refs/factory/<ticket>:refs/heads/<branch>`, then the branch moves to S in the checkout (only while
 it is still at B), so the IDE shows only the user's own edits: "Pushed the factory's commit <S>."
@@ -5322,14 +5232,12 @@ locally: no ticket is typed.
 live runner): `handing_over` is undone when it is safe (the checkout on the branch with exactly S,
 or still on what it was on); the job goes to `ready_for_human_review` with `handoff_skipped`
 `handover_interrupted` and its worktree on the branch; otherwise nothing in the checkout changes
-and the job is `needs_human` with `handover_interrupted`. `asking` is finished from the snapshot
-without the turn: `needs_human` with `ask_interrupted` ("sf serve restarted during Ask for changes;
-your edits are in the job's worktree; use sf say to go on."). On the workflow engine the message that
-began the Ask for changes finishes it instead, from the snapshot, and is then sent; the user does
-nothing. When it cannot be finished, the job stops at `ask_interrupted` with its hand-over record, and
-no message is sent: Git's `index.lock` is left in the checkout, for example, or a change that is saved
-nowhere would be removed (a file or a commit made on the job's branch in the checkout after the last
-snapshot, or a file edited in the job's worktree), which stays where it is. A worktree that is made
+and the job is `needs_human` with `handover_interrupted`. A recoverable workflow continuation of
+Ask for changes can finish it and send the kept message. Direct repair, including for old runs,
+stops at `ask_interrupted` without sending it. Repair can be blocked if Git's
+`index.lock` is left in the checkout, for example, or a change that is saved nowhere would be
+removed (a file or a commit made on the job's branch in the checkout after the last snapshot, or a
+file edited in the job's worktree), which stays where it is. A worktree that is made
 again here is first moved aside whole, to `<ticket>.left-<time>` beside it (`runner.log` names the
 path), and the factory does not delete that folder. The job's message names the cause of the first
 stop; a later try that fails for another cause leaves that message. Once the cause is gone, the next start of `sf serve`, or the user's next message or Go on, finishes it and sends the
@@ -5544,7 +5452,7 @@ jobs/<workspace>/<ticket>/mr.md              # the MR text, once the branch is r
 jobs/<workspace>/<ticket>/mr-factory.md      # the factory's MR text, once the user saved their own (SF-080)
 jobs/<workspace>/<ticket>/runner.pid     # the pid of the job's runner (sf run) while it runs (SF-042)
 jobs/<workspace>/<ticket>/queue/, replies/   # sf serve's requests to the runner, one JSON file each, and the runner's answers
-jobs/<workspace>/<ticket>/messages/      # the messages to a working job on the workflow engine that the agent has not answered yet, one JSON file each
+jobs/<workspace>/<ticket>/messages/      # the messages to a working job that the agent has not answered yet, one JSON file each
 jobs/<workspace>/<ticket>/runner.log     # the output of the job's runners
 locks/git-<workspace>.lock               # held during a Git operation on the workspace's checkout, by sf serve or a runner
 jobs/<workspace>/<ticket>.<timestamp>/   # an archived earlier job
@@ -5754,12 +5662,11 @@ deletes any such header the client sent (Tailscale's `ipn/ipnlocal/serve.go`,
 Funnel get none). Another process on the PC can reach `127.0.0.1:8789` and write the header itself,
 but still needs the token, as on the local port.
 
-The actions keep the Origin check (a listed origin on the remote port). The four that can push or
-merge, `approve`, `retry` (which pushes again after `mr_push_failed`), `mr-create` and `mr-merge`,
-need `"confirm": "<the job's ticket>"` in their body on the remote port; without it, or with
-another value, they answer 409 `confirm_required` before anything runs (locally `confirm` is
-accepted and ignored). `merged-archive` (Merged — archive, which marks the job merged and archives
-it without asking origin) and `archive` (which removes a kept worktree with its uncommitted
+The actions keep the Origin check (a listed origin on the remote port). On the remote port,
+`approve`, `retry`, `mr-create` and `mr-merge` need `"confirm": "<the job's ticket>"` in the
+body. A missing or different value returns 409 `confirm_required` before anything runs. Locally,
+`confirm` is accepted and ignored. `merged-archive` (Merged — archive, which marks the job merged
+and archives it without asking origin) and `archive` (which removes a kept worktree with its uncommitted
 changes and takes the job off the board; the branch and its commits stay) need no ticket: on both
 ports they accept an optional string `confirm` and ignore it, so their own confirmation (the
 second click, the Archive button) posts from another device as locally. `api/jobs` and the
@@ -6019,7 +5926,7 @@ words of each row, keyed by `stop_code`:
 
 | Code | Kind | Reason on the card | Button |
 |---|---|---|---|
-| `simplify_offered` | decision | Simplification offered | Simplify or skip |
+| `simplify_offered` | decision | Simplification offered | Skip here, or run sf simplify |
 | `escalated` | decision | Question for you | Answer N questions |
 | `review_disputed` | decision | A reviewer disputes a contest | Settle N findings |
 | `review_churn` | decision | Fixes keep making findings | Decide N findings |
@@ -6027,18 +5934,18 @@ words of each row, keyed by `stop_code`:
 | `gate_budget` | decision | Codex token budget used up | Decide |
 | `iteration_limit` | decision | Fix round limit reached | Give a direction |
 | `tests_failed` | decision | Tests keep failing | Decide |
-| `tests_unavailable` | error | Tests could not run | Retry (Decide after a conflict turn) |
+| `tests_unavailable` | error | Tests could not run | Retry when available, otherwise Decide |
 | `e2e_failed` | decision | E2E specs keep failing | Decide |
-| `e2e_unavailable` | error | E2E specs could not run | Retry (Decide after a conflict turn) |
+| `e2e_unavailable` | error | E2E specs could not run | Retry when available, otherwise Decide |
 | `command_unavailable` | error | A command could not run | Retry |
 | `max_turns` | decision | Turn limit reached | Tell it to go on |
 | `gate_failed` | error | Codex gate gave no verdict | Decide |
 | `review_failed` | error | Claude review could not run | Retry review |
 | `serve_restarted` | error | Interrupted by a restart | Tell it to go on |
-| `mr_serve_restarted`, `mr_interrupted` | error | MR preparation interrupted | Retry (Tell it to go on after a conflict turn) |
-| `session_failed` with the usage-limit message (a job stopped before SF-072; the MR text turn of a run on the classic engine or pinned to it) | error | Usage limit reached | Tell it to go on |
+| `mr_serve_restarted`, `mr_interrupted` | error | MR preparation interrupted | Retry (Tell it to go on after an unreviewed change) |
+| `session_failed` with the usage-limit message (a job stopped before SF-072) | error | Usage limit reached | Tell it to go on |
 | `session_failed`, `turn_failed`, `permission_mode_mismatch` | error | Implementer session failed | Tell it to go on |
-| `sandbox_unavailable` | error | Sandbox unavailable | Tell it to go on |
+| `sandbox_unavailable` | error | Sandbox unavailable | Tell it to go on for an agent, Retry when offered for a command |
 | `workflow_route_unsupported`, `workflow_setting_unsupported` | error | Workflow cannot go on | Restart or abort |
 | `publish_failed` | error | Iteration not published | Tell it to go on |
 | `mr_conflict` | error | Rebase conflict | Tell it how |
@@ -6047,9 +5954,9 @@ words of each row, keyed by `stop_code`:
 | `mr_text_missing`, `mr_text_invalid` | error | MR text missing or invalid | Tell it to fix it |
 | `mr_empty` | error | Nothing to commit | Tell it what is missing |
 | `unreviewed_change` | decision | Changed after review | Tell it how |
-| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | error | MR preparation failed | Retry (Tell it to go on after a conflict turn) |
-| `fetch_failed` | error | Fetch failed | Retry (Tell it to go on after a conflict turn) |
-| `guard_hit`, `guard_terms_invalid`, `guard_failed` | error | Guard stopped the MR | Retry (Tell it how after a conflict turn) |
+| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | error | MR preparation failed | Retry (Tell it to go on after an unreviewed change) |
+| `fetch_failed` | error | Fetch failed | Retry (Tell it to go on after an unreviewed change) |
+| `guard_hit`, `guard_terms_invalid`, `guard_failed` | error | Guard stopped the MR | Retry (Tell it how after an unreviewed change) |
 | `worktree_remove_failed` | error | Worktree not removed | Tell it to go on |
 | `mr_push_failed` | error | Push failed | Push again |
 | `mr_push_protected` | error | Push refused | Open the job |
@@ -6063,7 +5970,7 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 
 | Code | The stop block shows | The composer's actions |
 |---|---|---|
-| `simplify_offered` | each suggestion: its path, what, why and the lines it saves | Simplify, Skip (Accept and prepare MR without them: they are listed on the Merge request screen), Send, Abort… |
+| `simplify_offered` | each suggestion: its path, what, why and the lines it saves | Skip (Accept and prepare MR without them: they are listed on the Merge request screen), Send, Abort… |
 | `escalated` | each escalated finding with the Implementer's question, a note and *Accept risk* / *Must fix* (sent at once) | Send, Abort… |
 | `review_disputed` | each contested finding with the contest, its evidence and the reviewer's reason, a note and *Accept risk* / *Must fix* | Accept and prepare MR (with a clean Claude review), Send, Abort… |
 | `review_churn` | the open findings of the ledger (*Accept risk* / *Must fix* on those to settle: the settlement is only recorded, the job stays `needs_human`) | Accept and prepare MR (with a clean Claude review), Send, Abort… |
@@ -6071,16 +5978,16 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 | `gate_budget` | the gate's tokens used | Accept and prepare MR (with a clean Claude review), Tell it to go on (a new budget from the tokens used), Send, Abort… |
 | `iteration_limit` | the open blocker and major ledger entries | Accept and prepare MR (whatever the last verdict), Tell it to go on (the held-back findings and a new count), Send, Restart…, Abort… |
 | `tests_failed` | the whole message | Accept and prepare MR (with a clean Claude review; without passing tests), Send, Abort… |
-| `tests_unavailable` | the whole message | Retry (the test step again; no Retry after a conflict turn), Accept and prepare MR (with a clean Claude review), Send, Abort… |
+| `tests_unavailable` | the whole message | Retry (the test step again; no Retry after an unreviewed change), Send, Abort… |
 | `e2e_failed` | the whole message | Accept and prepare MR (with a clean Claude review; without passing e2e specs), Send, Abort… |
-| `e2e_unavailable` | the whole message | Retry (the e2e step again; no Retry after a conflict turn), Accept and prepare MR (with a clean Claude review), Send, Abort… |
+| `e2e_unavailable` | the whole message | Retry (the e2e step again; no Retry after an unreviewed change), Send, Abort… |
 | `max_turns` | nothing | Tell it to go on, Abort… |
 | `gate_failed` | the gate's error | Accept and prepare MR (with a clean Claude review), Tell it to go on, Abort… |
 | `review_failed` | the review's error | Retry review, Send, Abort… |
 | `serve_restarted` | nothing | Tell it to go on, Restart…, Abort… |
-| `mr_serve_restarted`, `mr_interrupted` | nothing | Retry (MR preparation again without a new review, SF-087), Tell it to go on (the iteration is reviewed again), Abort…; after a conflict turn (`mr_conflict_turn`) no Retry |
+| `mr_serve_restarted`, `mr_interrupted` | nothing | Retry (MR preparation again without a new review, SF-087), Tell it to go on (the iteration is reviewed again), Abort…; after an unreviewed change (`mr_conflict_turn`) no Retry |
 | `publish_failed` | nothing | Tell it to go on, Abort… |
-| `session_failed` with the usage-limit message (before SF-072, and the MR text turn of a run on the classic engine or pinned to it), `sandbox_unavailable` | the message | Tell it to go on, Abort… |
+| `session_failed` with the usage-limit message (before SF-072), `sandbox_unavailable` | the message | Tell it to go on for an agent or a usage limit. Retry when offered for a command. Abort… |
 | `session_failed`, `turn_failed`, `permission_mode_mismatch` | the whole message | Tell it to go on, Restart…, Abort… |
 | `workflow_route_unsupported`, `workflow_setting_unsupported` | the whole message | Restart…, Abort… |
 | `mr_conflict` | the conflicting files; the whole message when the worktree may not move onto the target | Tell it how (Send), Abort… |
@@ -6089,9 +5996,9 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 | `mr_text_missing`, `mr_text_invalid` | the rule it breaks | Send, Abort… |
 | `mr_empty` | nothing | Send, Abort… |
 | `unreviewed_change` | the whole message | Send, Abort… |
-| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | the whole message | Retry, Tell it to go on, Abort…; after a conflict turn no Retry |
-| `fetch_failed` | the whole message | Retry, Abort…; after a conflict turn Tell it to go on, Abort… |
-| `guard_hit`, `guard_terms_invalid`, `guard_failed` | the whole message | Retry (as `sf retry`, SF-122), Send, Abort…; after a conflict turn no Retry |
+| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | the whole message | Retry, Tell it to go on, Abort…; after an unreviewed change no Retry |
+| `fetch_failed` | the whole message | Retry, Abort…; after an unreviewed change Tell it to go on, Abort… |
+| `guard_hit`, `guard_terms_invalid`, `guard_failed` | the whole message | Retry (as `sf retry`, SF-122), Send, Abort…; after an unreviewed change no Retry |
 | `worktree_remove_failed` | the worktree's path | Tell it to go on, Abort… |
 | `mr_push_failed` | the whole message | Push again (Approve, its confirmation), Abort… |
 | `mr_push_protected` | nothing | the Merge request screen (rename the branch, change the base, SF-080), then Approve; Abort… |
@@ -6378,13 +6285,11 @@ a header, then the Stream with the composer pinned at the bottom.
   plain block with its message.
 - **Composer**, at the bottom: the sentence in bold, the message box (with a hint per state; Enter
   adds a line, Ctrl+Enter or Send sends) and the actions that apply now, the primary first; one that
-  is off says why in its title. `starting`, `working`, `awaiting_review`: Send, Pause, Abort…; on the
-  workflow engine `awaiting_review` has no Send, and the message box is off with the hint to write
-  when the reviews end; in `working` the hint says that the agent reads the message after the command
-  it runs now, and that nothing is stopped;
-  `preparing_mr`: Pause on the workflow engine, and Abort… (no message is taken while the MR text is
-  written); `paused`: Resume
-  (with the box's text when the Implementer's turn was paused), Restart…, Abort…; `waiting_limit`
+  is off says why in its title. Job ▾ holds Pause, Stop… (Abort… at a stop), Resume and Restart…
+  when available. The composer takes messages in `working`, but waits through `awaiting_review`
+  and `preparing_mr`. Job ▾ offers Pause and Stop… during preparation. Pause succeeds only when
+  preparation can resume. If an Implementer turn was paused, Resume takes the box's text.
+  `waiting_limit`
   (SF-072): *Resume now* (with the box's text when the job was parked in a turn; no message waits for
   a parked job), Abort…;
   `ready_for_human_review` (SF-286): the ready panel instead of the box and the row: the chip
@@ -6445,37 +6350,24 @@ The old job detail of SF-047 is gone: its pipeline, next-action panel, facts, st
 Task, Reviews and Live log tabs are covered by the Stream (the state changes, the verdicts, the
 prompts and the implement prompt's Task) and the composer.
 
-The job's actions take the user's commands with the same meaning as in the terminal: approve (`sf
-approve`, the push of the branch prepared at Clean, with an explicit "as it is" choice for a tip
-edited by hand: `sf approve --as-is`), abort (`sf abort`, with an explicit discard choice that is
-unchecked every time a confirmation opens: `sf abort --discard`), say (`sf say`: a multiline
-message; Enter adds a line, Send or Ctrl+Enter sends; *Tell it to go on* sends the box's text, or
-"Go on." when it is empty), Retry review (`sf review`, SF-044, sent at once without a
-confirmation), Retry (`sf retry`, SF-087, sent at once: MR preparation again without a new review,
-on `fetch_failed`, `mr_serve_restarted`, `mr_interrupted`, `mr_commit_failed`, `mr_rebase_failed`,
-`mr_failed` and `last_review_failed` without a conflict turn), Simplify and settle (SF-055, SF-052), Pause, Resume and Restart (SF-067) and Accept
-and prepare MR (`sf accept`, SF-047: its confirmation
-names the job and lists the Codex items that will not be applied, path and problem, or the gate's
-error, so the user accepts them knowingly). The merge request (SF-048) has Create merge request
+The dashboard's Approve sends the run and full commit OID, like `sf approve --commit <full OID>`.
+For a tip edited by hand, choose “as it is” (`sf approve --as-is --commit <full OID>`).
+Abort has a discard option (`sf abort --discard`), unchecked each time. Send takes a multiline
+message, and *Tell it to go on* sends “Go on.” if the box is empty. Retry and Retry review
+appear as *Try again* in the composer when available. Retry can prepare the MR again without
+a new review. Accept and prepare MR asks first and names the job and the findings or error
+you are accepting. The merge request (SF-048) has Create merge request
 (`sf mr create`; its confirmation shows the title, the host and the target branch, and from
 `ready_for_human_review` says the branch is pushed first), Merge (`sf mr merge`; its confirmation
 names the number and the target branch) and Refresh MR status (`sf mr status`) in the composer,
 with the merge request's link. Without the
 token for the workspace's host the buttons stay off and the reason names the missing variable.
-Approve stays for users who open merge requests themselves. Each is one deliberate click;
-approve (and Push again), abort, restart, accept (and Skip), Simplify, Create merge request, Merge
-and Archive ask first, inline in the composer, with a confirmation that names the job, explains what
-follows (the push; the session ends and the worktree stays, or the worktree and the branch go with
-discard; MR preparation without the Codex items or the suggestions; "Archive the job: its worktree
-is removed and it leaves the board. The branch and its commits stay.") and sends nothing when
-cancelled; Send, Tell it to go on, Pause, Resume, Retry review, Retry, settle and Refresh MR status
-go at once. The page enables
-a control from the state it shows (approve in `ready_for_human_review` and in `needs_human`
-after a failed push; abort in every non-terminal state; say in `working`, in `awaiting_review` on
-the classic engine, and in `needs_human` and `ready_for_human_review`; accept after a gate code
-with a clean Claude review) and says why one is off, but the factory decides: a refusal such as
-`invalid_state` or `turn_running` from a concurrent `sf` command or reviewer verdict is
-shown as it comes. Nothing is retried or replayed: a reload, a reconnect or a network error never
+Approve stays for users who open merge requests themselves. Approve, Push again, Abort, Restart,
+Accept, Skip, Create merge request, Merge and Archive ask first. From another device, Retry asks
+for the ticket before sending. Send and Accept appear only when the stop and workflow offer them.
+Accept can cover a proved test or e2e failure. Where Claude reviewed the job it must be clean,
+except at the Fix round limit. The factory checks the action again and shows any refusal, such
+as `invalid_state` or `turn_running`. Nothing is retried or replayed: a reload, a reconnect or a network error never
 repeats an action. An answer that does not settle the outcome (no answer, a body cut after the
 headers even with status 200, a 2xx without a result, `internal_error` or any 5xx without a
 factory code) is reported as an unknown outcome, because the action may have run; a 4xx, with or
@@ -6622,18 +6514,17 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 
 | Method and path | JSON body | Calls |
 |---|---|---|
-| `POST api/jobs/<ws>/<ticket>/approve` | `{"as_is"?: boolean}` | `Execution.approve(ws, ticket, as_is)`: the push of the prepared branch; `as_is` pushes a tip edited by hand; it waits up to 10 s for the job's runner to end and is refused with `409 runner_active` while the runner runs or a request (`sf say`, a fix) waits for it (SF-042) |
+| `POST api/jobs/<ws>/<ticket>/approve` | `{"as_is"?: boolean, "run": string, "commit": string, "confirm"?: string}` | `Execution.approve(ws, ticket, as_is)`: pushes the approved full commit OID for the run. Send the ticket as `confirm` on the remote port. `as_is` pushes a tip edited by hand; it waits up to 10 s for the job's runner to end and is refused with `409 runner_active` while the runner runs or a request (`sf say`, a fix) waits for it (SF-042) |
 | `POST api/jobs/<ws>/<ticket>/abort` | `{"discard": false}`; `discard` optional, default false | `Execution.abort(ws, ticket, discard)` |
 | `POST api/jobs/<ws>/<ticket>/say` | `{"message": "<text>"}` | `Execution.say(ws, ticket, message)`; the text goes as it is (nothing trimmed or split); answered by the job's runner (SF-042), so `500 runner_failed` or `500 runner_timeout` can come back |
 | `POST api/jobs/<ws>/<ticket>/quickfix` | `{"message": "<text>"}` | `Execution.quickFix(ws, ticket, message)` (`sf quickfix`); the text goes as it is (nothing trimmed or split), as `say`'s; `409 invalid_state` on any state but `ready_for_human_review` and `handed_over`, `400 invalid_content` for an empty message, `409 quick_fix_unavailable` when the job has no commit to measure the fix against |
 | `POST api/jobs/<ws>/<ticket>/last-review-send` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.sendLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): `409 review_changed` when the job shows no comments of a last review at that iteration (it moved on or never had one, or shows another iteration's: the page is older than the job and is to be reloaded); `400 invalid_content` for no ids, an id not shown now (sent, dismissed, unknown, any id of a failed run, which shows none) or given twice, and for a message over 4,000 characters; else `say` with the stored texts of those comments as one message (section Jobs, **The last review**) and its result and refusals; the ids are recorded sent once `say` answered, and while it runs `last-review-send.json` in the job directory names the message, so the job's runner refuses it with `409 invalid_state` when another message moved the job out of its waiting state or to another iteration first; the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/last-review-dismiss` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.dismissLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): the refusals of `last-review-send` but the length; records the ids dismissed, so they are no longer shown; result `{dismissed}` (the number of ids recorded); the pages get the job again |
-| `POST api/jobs/<ws>/<ticket>/retry` | `{}` | `Execution.retryMr(ws, ticket)` (`sf retry`, SF-087): MR preparation runs again without a new review; result `{state, iteration, branch}`; on `mr_push_failed` it is `approve` without `as_is` and its result; `409 invalid_state` unless the job is `needs_human` with one of `MR_RETRY_CODES`, its worktree, no prepared commit and no conflict turn; answered by the job's runner, so `500 runner_failed` or `500 runner_timeout` can come back |
+| `POST api/jobs/<ws>/<ticket>/retry` | `{"confirm"?: string}` (the ticket on the remote port) | `Execution.retryMr(ws, ticket)` (`sf retry`): MR preparation again without a new review. After `mr_push_failed` use Approve with the full commit OID (`push_approval_required`). Ordinary Retry needs `needs_human` with an eligible code, an existing worktree, the required verdict or override, and no prepared commit, unreviewed change or interrupted hand-over. Guarded and quality-floor retries have their own checks. The runner returns `{state, iteration, branch}`, `500 runner_failed` or `500 runner_timeout`. |
 | `POST api/jobs/<ws>/<ticket>/review` | `{}` | `Execution.retryReview(ws, ticket)` (`sf review`): the failed review of the last iteration runs again; result `{state, iteration}`; `409 invalid_state` unless the job is `needs_human` with `review_failed`, `409 review_off` with `SF_REVIEW=off`; answered by the job's runner, so `500 runner_failed` or `500 runner_timeout` can come back |
 | `POST api/jobs/<ws>/<ticket>/settle` | `{"id": string, "decision": "accept" \| "fix", "note"?: string}` | `Execution.settle(ws, ticket, id, decision, note)` (`sf settle`, SF-052): the settlement of an escalated or contested ledger entry; result `{state, id, status, waiting}`; `409 invalid_state` unless the job is `needs_human` and the entry escalated or contested; `400 invalid_content` for a bad id, decision or note; `500 ledger_invalid` when `ledger.json` cannot be read; answered by the job's runner |
-| `POST api/jobs/<ws>/<ticket>/simplify` | `{}` | `Execution.simplify(ws, ticket)` (`sf simplify`, SF-055): the Fix section "Simplify" with the suggestions of the simplification pass and their ledger entries, then the next iteration; result `{state, iteration, check_after_minutes}`; `409 invalid_state` unless the job is `needs_human` with `simplify_offered` (and never a second time); `409 worktree_missing`; answered by the job's runner, so `500 runner_failed` or `500 runner_timeout` can come back |
-| `POST api/jobs/<ws>/<ticket>/accept` | `{}` | `Execution.acceptGate(ws, ticket)` (`sf accept`, SF-047): the override of the stopped gate, then MR preparation; result `{state, iteration, branch}`; `409 invalid_state` with the reason unless the job is `needs_human` with `gate_rounds`, `gate_budget`, `gate_failed`, `review_churn`, `review_disputed`, `iteration_limit` (SF-115) or `simplify_offered` (Skip, SF-055) and a clean Claude review of the last iteration (none needed at `iteration_limit`, nor for a job without the Claude review, SF-131); the MR preparation's refusals (`409 worktree_missing`, `409 turn_running`); answered by the job's runner, so `500 runner_failed` or `500 runner_timeout` can come back |
-| `POST api/jobs/<ws>/<ticket>/mr-create` | `{}` | `Execution.createMergeRequest(ws, ticket)` (`sf mr create`, SF-048): result `{state, branch, title?, link?, mr?: {host, number, url, state, reused}, error?}`; from `ready_for_human_review` it waits for the job's runner like approve; `409` for `invalid_state`, `runner_active`, `mr_token_missing`, `mr_host_unsupported`, `mr_text_missing`; `502` for `mr_auth_failed`, `mr_host_error`, `mr_host_unreachable` |
+| `POST api/jobs/<ws>/<ticket>/accept` | `{}` | `Execution.acceptGate(ws, ticket)` (`sf accept`): overrides an eligible stop and prepares the MR. Accept needs a clean Claude verdict if Claude reviewed, except at `iteration_limit`. It can cover proved test or e2e failures. Unavailable checks cannot be accepted. Skip uses this route at `simplify_offered`. Result `{state, iteration, branch}`. Refusals include `409 invalid_state`, `409 worktree_missing` and `409 turn_running`. The runner can return `500 runner_failed` or `500 runner_timeout`. |
+| `POST api/jobs/<ws>/<ticket>/mr-create` | `{"run"?: string, "commit"?: string, "confirm"?: string}` | `Execution.createMergeRequest(ws, ticket)` (`sf mr create`, SF-048): result `{state, branch, title?, link?, mr?: {host, number, url, state, reused}, error?}`; a push requires the run and full commit OID and waits for the runner like approve. An already pushed job needs no push approval. On the remote port, `confirm` must match the ticket. `409` for `invalid_state`, `runner_active`, `mr_token_missing`, `mr_host_unsupported`, `mr_text_missing`; `502` for `mr_auth_failed`, `mr_host_error`, `mr_host_unreachable` |
 | `POST api/jobs/<ws>/<ticket>/mr-save` | `{"title": string, "body": string, "branch"?: string, "base"?: string}` | `Execution.saveMr(ws, ticket, input)` (SF-080): the MR text saved, the prepared commit's message rewritten, the branch renamed and the base changed when given and different; result `{state, branch, base, edited, prepared_commit}`; `400 mr_text_invalid`, `409` for `invalid_state`, `runner_active`, `branch_changed`, `branch_locked`, `base_unrelated`, `mr_text_missing`; its body may be up to 6 × 64 KiB + 1 KiB (an MR text of 64 KiB, escaped); the pages that show the job get its detail |
 | `POST api/jobs/<ws>/<ticket>/mr-reset` | `{}` | `Execution.resetMr(ws, ticket)` (SF-080): the factory's text back and the commit message with it; result as `mr-save`; `409 invalid_state` "The MR text is already the factory's." |
 | `POST api/jobs/<ws>/<ticket>/handover`, `.../takeback`, `.../handed-done` | `{}` | `Execution.handover`, `takeback`, `handedDone` (`sf handover`, `sf takeback`, `sf handed-done`, SF-073); `409` for `invalid_state`, `runner_active` and the hand-over's codes (section Hand-over to your checkout). `GET api/jobs/<ws>/<ticket>` of a `handed_over` job also starts `Execution.checkHandedOver` (at most once a minute), whose push reaches the page through the job's events |
@@ -7372,8 +7263,8 @@ end), in a browser:
    changes, and Merge request lists the Codex items not applied.
 19. Simplification (a fake simplification pass scripted to suggest something): the stop block says
    "Your decision" with each suggestion (its path, what, why and the lines it saves) and no error
-   marker anywhere; the composer offers Simplify and Skip, each with its confirmation listing the
-   suggestions. An escalated finding (a fake Implementer that escalates) shows its question, a
+   marker anywhere. The composer offers Skip. An escalated finding (a fake Implementer that
+   escalates) shows its question, a
    note field and *Accept risk* / *Must fix*: a click settles it at once and the entry then shows
    the decision.
 
@@ -7850,7 +7741,8 @@ it); it is read at each preparation. The optional `test_merged` (SF-349: `true` 
 is `false`, any other value makes the file invalid): once the target has moved since the job's
 base, the test command runs on the reviewed change merged into the target, in a new worktree, so
 it must install or link its dependencies itself (section MR preparation, the test step, On the
-merge); edit the file to set it (the Edit keeps it); it is read at each run. The optional `e2e_command` (SF-326: as `test_command`) is the
+merge). The tests binding's frozen `settings.merged` can override the registry value, which is read
+at each run. Edit the registry file to set it. The optional `e2e_command` (SF-326: as `test_command`) is the
 command the factory runs after the test command (without one, on its own), one run at a time on
 the machine, in the same sandbox (section MR preparation, the e2e step); without it nothing runs. The optional `e2e_ports`
 (1 to 8 distinct ports from 1024 to 65535, only with `e2e_command`; anything else makes the file
@@ -7858,20 +7750,17 @@ invalid) are the ports of the host's `127.0.0.1` that run may reach, for example
 `"e2e_ports": [8080, 4200]`; without it the run reaches no port. The command gets
 `E2E_CHANGED_FILES` (a file of the changed paths, one per line) and `E2E_BASE_COMMIT`, names its
 failing tests on lines that begin with `E2E-FAILED: ` (at most 50 are kept), and says with exit 126
-or 127 that it cannot run (`e2e_unavailable`, on the workflow engine `command_unavailable`, never a
-Fix), and why on a line that begins with `E2E-CANNOT-RUN: `. Edit the file to set both
-(`sf workspace add` and the dashboard's form do not show them; the Edit keeps them); they are read
-at each preparation. The optional `auto_queue` (SF-234: `true` or `false`, absent is
-`false`, any other value makes the file invalid) puts a ticket whose plan is ready into the run
-queue by itself (section Run queue, Queued by itself); edit the file to set it (the Edit keeps it);
+or 127 that it cannot run (`command_unavailable`, never a Fix), and why on a line that begins with
+`E2E-CANNOT-RUN: `. Edit the file to set both (`sf workspace add` and the dashboard's form do not
+show them; the Edit keeps them); they are read at each preparation. The optional `auto_queue`
+(SF-234: `true` or `false`, absent is `false`, any other value makes the file invalid) puts a ticket
+whose plan is ready into the run queue by itself (section Run queue, Queued by itself); edit the file to set it (the Edit keeps it);
 it is read each time a check ends. The optional `last_review_skill` (SF-309: an absolute path; a
 value that is not one makes the file invalid, and the registry checks only that) names the folder
-of the review skill the last review follows before every commit of an MR preparation of the review
-loop (section Jobs, The last review), where the workflow gives the step `last_review` no list; a list
-there wins over it, and without either no last review runs. The key will go: `sf serve` warns at its
-start of each workspace that has it, and `steps.last_review.skills` in the workflow file replaces it. A folder without a regular
-`SKILL.md`, or one too large or unreadable, gives a failed last review, which runs once more and
-then stops the job with `last_review_failed`, never an invalid file. Edit the
+of the skill the last review follows when the step has no skills list (section Jobs, The last
+review). Prefer `steps.last_review.skills` in the workflow file. `sf serve` warns at startup about
+workspaces still using the key. An unreadable or oversized folder, or one without a regular
+`SKILL.md`, fails the review. Edit the
 file to set it (`sf workspace add` and the dashboard's form do not show it; the Edit keeps it);
 `sf workspace list` shows it; it is read at each run. The
 optional `issue_import` (`{on, prefixes, site, hook}`, section Issue import) lets the factory

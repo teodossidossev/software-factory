@@ -25,9 +25,9 @@ fast-forward (`install_not_clean`, `install_not_on_main`, `install_diverged`) be
 job. Then it writes the `updating` marker and drains: while the marker exists `sf serve` refuses
 every command and dashboard action that changes something (`update_in_progress`; Pause, the merge
 request's status and the reads still answer), and the run queue, the automatic Task checks, the plan
-revisions and the hand-over after `config_locked` wait. It pauses every job in `working` or `awaiting_review`, and on
-the workflow engine one in `preparing_mr`, except while its commit is made or it is handed over
-(then it asks again until it can). A job it could not pause is named, with the state it reached. It
+revisions and the hand-over after `config_locked` wait. The drain asks jobs in `working`,
+`awaiting_review` and `preparing_mr` to pause. It repeats refused requests while it waits.
+A job it could not pause is named with the state it reached. It
 waits until every job is idle and no runner is left, then pulls, runs `npm ci` when the lockfile changed, builds and typechecks, with
 the output in `update.log` in the state directory. A failed step resets the install to the commit
 it started from, rebuilds it and resumes the paused jobs on the old code (`update_failed`). A good
@@ -437,7 +437,7 @@ Use `tailscale serve`, never `tailscale funnel`: Funnel puts the address on the 
 | `systemd_unavailable` | no systemd user services on this machine | run `sf serve` (`npm run serve`) as before |
 | `socket_path_too_long` | `SF_STATE_DIR` is too deep for a Unix socket (107 bytes) | use a shorter state directory |
 | `sf serve` refuses to start with `registry_invalid` or `queue_invalid` | `workspaces.json` or `queue.json` has a key or value the strict parser does not accept | fix the file by the message (see [Configuration](configuration.md#the-workspace-registry-workspacesjson)) |
-| `sf` commands stop with `invalid_env_file` | a line in `secrets.env` or `machine.env` is not `KEY=VALUE`, or an old `auth.env` is still in the settings folder | fix that line; or move the lines of `auth.env` to the two files, then delete it ([Configuration](configuration.md#the-settings-files-secretsenv-machineenv)) |
+| `sf` commands stop with `invalid_env_file` | a line in `secrets.env` or `machine.env` is not `KEY=VALUE`, or default loading found an old `auth.env` in the settings folder | fix that line; or move the lines of `auth.env` to the two files, then delete it ([Configuration](configuration.md#the-settings-files-secretsenv-machineenv)) |
 | the dashboard says 404 / the bookmark stopped working | wrong or rotated token, or another port; a bookmark of `/` after `sf dashboard --rotate` (the cookie belongs to the old token) or after the browser dropped the cookie | `sf dashboard` prints the current URL: open it once, and `/` works again; `sf dashboard --rotate` makes a new token at the next `sf serve` start |
 | a 403 on the phone, and `dashboard: refused a request on the remote port from login none` in `sf serve`'s log | the request came without a Tailscale login: from a tagged device, through Funnel, or not through `tailscale serve` | open it from a device logged in as you, through `tailscale serve` (not Funnel) |
 | a 403 on the phone, the log naming your login | the login is not in `SF_DASHBOARD_REMOTE_LOGINS` | add it as the log shows it, restart `sf serve` |

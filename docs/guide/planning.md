@@ -379,7 +379,7 @@ steps:
 
 A change takes effect without a restart: the planning settings the next time they are read (the
 planner's skills in a planning copy at its next `sf planner setup`), the steps and the limits with the
-next job started on the workflow engine. A running job keeps the ones it started with. The Workflow
+next job started. A running job keeps the ones it started with. The Workflow
 page names the file each value comes from. A mistake in the shared file stops
 every workspace that uses it. The page checks each of them before it saves. After a change by hand,
 check them with `sf workflow validate <workspace>`. It checks the file as the start of a job does, with
@@ -470,8 +470,8 @@ steps:
     findings: comments
 ```
 
-The step runs only on the workflow engine, and not while the reviews are off (`SF_REVIEW=off`). It
-comes in addition to the reviews and replaces none of them. If it fails, the job stops at
+The step runs while the reviews are on (`SF_REVIEW=off` skips it). It comes in addition to the
+reviews and replaces none of them. If it fails, the job stops at
 `review_failed` ([When a job stops](when-a-job-stops.md#errors-of-the-reviewers)).
 
 Not possible yet: a second step after Implement (name both skills in one step instead); a step at another
@@ -515,7 +515,7 @@ without a restart. While it is missing, `sf workflow validate` and the Stream of
 Task's) and `{link}` (the pull request's address; nothing when it knows none). Give each message an `id`
 of its own to send several; they go out in the file's order.
 
-A message goes out when the merged job goes to the archive, on both engines:
+A message goes out when the merged job goes to the archive:
 
 - At once after an automatic landing and after **Merged — archive**.
 - At most ten minutes after any other merge, with the **Merge** button or at your Git host, because the
@@ -613,8 +613,7 @@ A text must then have:
   `## Testing` a line that claims a check by hand as done is refused, as in the factory's form.
 
 The Merge request screen, Save and the push check the text against the same form. A job keeps the form it
-started with, so a change of the file counts from the next job on. The form holds on the workflow engine; a
-job on the classic engine has the factory's.
+started with, so a change of the file counts from the next job on.
 
 ## 4. Writing the Task file by hand
 

@@ -29,7 +29,16 @@ async function lines(path: string): Promise<Array<Record<string, any>>> {
   return (await readFile(path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
 }
 
-const rowsOf = async (env: Env, ticket: string): Promise<DecisionRow[]> => (await lines(join(jobDir(env, ticket), DECISIONS_FILE))) as DecisionRow[];
+// The ticket's rows once the one of the job's present state is there: job.json shows a state before its event and its row are written.
+async function rowsOf(env: Env, ticket: string): Promise<DecisionRow[]> {
+  let rows: DecisionRow[] = [];
+  await until(`the row of ${ticket}'s present state`, async () => {
+    const job = await new JobStore(env.state).read('app', ticket);
+    rows = (await lines(join(jobDir(env, ticket), DECISIONS_FILE))) as DecisionRow[];
+    return rows.at(-1)?.to === job?.state;
+  });
+  return rows;
+}
 // The review round captures of the ticket's iteration n, oldest first, each with its job-relative path.
 async function roundsOf(env: Env, ticket: string, n: number): Promise<Array<{ path: string; capture: ReviewRoundInputV1 }>> {
   const dir = `iterations/${String(n).padStart(3, '0')}`;

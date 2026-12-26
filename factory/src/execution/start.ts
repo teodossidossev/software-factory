@@ -1,7 +1,8 @@
 // Claims and launches jobs, restarts them, and recovers interrupted work at serve startup.
-// Hold the operation lock through validation and claim. Create the worktree under the Git lock.
+// Hold the operation lock through validation and claim. Create the worktree and save its base commit
+// under the operation lock and, inside it, the Git lock.
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, writeImages } from '../attachments.js';
@@ -13,7 +14,7 @@ import { recoverInterrupted } from '../implementer-results.js';
 import { claudeReviewDecision, fixSessionDecision, planningDir } from '../config.js';
 import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js';
 import { startBranch, taskContinues } from '../continues.js';
-import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, oldRun, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
+import { checkTransition, claudeReviews, type Handover, type Job, type JobState, madeWorktree, now, oldRun, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
 import { type Carried, carryKept, type Kept } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
@@ -33,7 +34,7 @@ import { WorkflowError } from '../workflow.js';
 import { claimsDesign, DesignFreeze, touchesDesign } from '../workflow-principles.js';
 import { designSnapshotBytes, parseSnapshot, prepareWorkflowSnapshot, reviewsOff, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { publishStartWarnings } from '../workflow-warnings.js';
-import { addWorktree, removeOwnWorktree } from '../worktree.js';
+import { addWorktree, checkRetirable, updateSubmodules } from '../worktree.js';
 import { checkRoutingNow } from '../workspace-engine.js';
 import { ClaimBudgets, publishClaimNote } from './workflow-budget.js';
 import { type JobStorePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort } from './ports.js';
@@ -57,6 +58,8 @@ import type { BuildsOnStart, Plan } from './start-plan.js';
 interface Claimed {
   workspace: Workspace;
   ticket: string;
+  // The created_at of the claim's job tells it from a later job of the ticket.
+  created: string;
   base: string;
   continues: string | null;
   buildsOn: BuildsOnStart;
@@ -224,7 +227,7 @@ export class StartPart {
   }
 
   async #cutStart(job: Job): Promise<void> {
-    await this.#store.transition(job, 'failed', 'recover', { code: 'serve_restarted', message: 'sf serve restarted while the job was starting.' });
+    await this.#store.transition({ ...job, worktree: madeWorktree(job) ? job.worktree : null }, 'failed', 'recover', { code: 'serve_restarted', message: 'sf serve restarted while the job was starting.' });
   }
 
   // Quick fixes can resume with reviews off. A gate-only round can resume if it has no gate
@@ -237,7 +240,7 @@ export class StartPart {
     return claudeReviews(job) || gate === undefined || 'verdict' in gate;
   }
 
-  // Serialize claims under the operation lock, then create the worktree under the Git lock.
+  // Serialize claims under the operation lock, then launch.
   // Check approval, the landing fence and any queue slot before archiving the previous run.
   async start(workspaceName: string, ticket: string, { queued = false }: { queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
     const claimed = await this.#locks.locked(async () => {
@@ -366,48 +369,57 @@ export class StartPart {
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
       job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(frozen),
     });
-    return { workspace, ticket, base, continues, buildsOn, branch, worktree, images };
+    return { workspace, ticket, created, base, continues, buildsOn, branch, worktree, images };
   }
 
   // Keep the saved files if launch fails or a file cannot be carried over.
   async #launch(claimed: Claimed, { kept, earlierBase = null, queued = false, blocked }: { kept?: Kept; earlierBase?: string | null; queued?: boolean; blocked?: FactoryError } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
     const { workspace, ticket, base, continues, buildsOn, branch, worktree } = claimed;
+    const checkout = workspace.workCheckout;
     const keptNote = kept !== undefined && kept.paths.length > 0 ? ` The files kept from the previous job are in ${kept.dir}.` : '';
-    let carried: Carried | undefined;
-    let baseCommit: string;
-    try {
-      if (blocked !== undefined) {
-        throw blocked;
+    // This claim's job while it starts. Whenever the operation lock is free it can end, and the ticket can get a new job.
+    const own = async (): Promise<Job | undefined> => {
+      const job = await this.#store.jobs.read(workspace.name, ticket);
+      return job?.state === 'starting' && job.created_at === claimed.created ? job : undefined;
+    };
+    const ownOrEnded = async (): Promise<Job> => {
+      const job = await own();
+      if (job === undefined) {
+        throw new FactoryError('job_ended', `The job for ${workspace.name}/${ticket} ended while it was starting.`);
       }
-      baseCommit = await this.#locks.gitLocked(workspace.name, () => this.#createWorktree(workspace.workCheckout, base, continues, buildsOn.commit, branch, worktree));
-    } catch (error) {
+      return job;
+    };
+    // Hold the operation lock. The job keeps its path only when its record says that it made the worktree.
+    const fail = async (error: unknown): Promise<never> => {
       const failure = error instanceof FactoryError ? error : new FactoryError('start_failed', 'Git failed while creating the worktree.');
-      await this.#locks.locked(async () => {
-        const job = await this.#store.jobs.read(workspace.name, ticket);
-        if (job !== undefined && job.state === 'starting') {
-          if (queued && failure.code === 'fetch_failed') {
-            // The fetch failed before worktree creation. Remove the claim so the queue can retry.
-            await rm(this.#store.jobs.dir(workspace.name, ticket), { recursive: true, force: true });
-            return;
-          }
-          await this.#store.transition({ ...job, worktree: null }, 'failed', 'launch', { code: failure.code, message: `${failure.message}${keptNote}` });
-        }
-      });
-      throw new FactoryError(failure.code, `${failure.message}${keptNote}`);
-    }
-    const result = await this.#locks.locked(async () => {
-      let job = await this.#store.jobs.read(workspace.name, ticket);
-      if (job === undefined || job.state !== 'starting') {
-        // Remove only this worktree registration. Even a Git lock error leaves job_ended intact.
-        const failure = await this.#locks.gitLocked(workspace.name, () => removeOwnWorktree(workspace.workCheckout, worktree))
-          .catch((error: unknown) => `the Git lock around removing the worktree failed: ${error instanceof Error ? error.message : String(error)}`);
-        if (failure !== undefined) {
-          console.error(`${workspace.name}/${ticket}: ${failure}`);
-        }
-        throw new FactoryError('job_ended', `The job for ${workspace.name}/${ticket} ended while it was starting.${keptNote}`);
+      const job = await own();
+      if (job !== undefined && queued && failure.code === 'fetch_failed') {
+        // The fetch failed before worktree creation. Remove the claim so the queue can retry.
+        await rm(this.#store.jobs.dir(workspace.name, ticket), { recursive: true, force: true });
+      } else if (job !== undefined) {
+        await this.#store.transition({ ...job, worktree: madeWorktree(job) ? job.worktree : null }, 'failed', 'launch', { code: failure.code, message: `${failure.message}${keptNote}` });
       }
-      job = { ...job, base_commit: baseCommit };
-      await this.#store.jobs.write(job);
+      throw new FactoryError(failure.code, `${failure.message}${keptNote}`);
+    };
+    const failLocked = (error: unknown): Promise<never> => this.#locks.locked(() => fail(error));
+    const baseCommit = await (blocked !== undefined ? failLocked(blocked)
+      : this.#locks.gitLocked(workspace.name, () => this.#baseCommit(checkout, base, continues, buildsOn.commit, branch)).catch(failLocked));
+    // Nothing can end the job between Git's work and the save. A failure is recorded before the
+    // operation lock goes, so whoever waits for it finds a true record.
+    await this.#locks.locked(() => this.#locks.gitLocked(workspace.name, async () => {
+      const job = await ownOrEnded();
+      await this.#createWorktree(checkout, branch, worktree, baseCommit);
+      await this.#store.jobs.write({ ...job, base_commit: baseCommit }).catch((error: unknown) => {
+        throw new FactoryError('start_failed', `The worktree was made, but the job could not be saved: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }).catch(fail));
+    await this.#locks.gitLocked(workspace.name, async () => {
+      await ownOrEnded();
+      await updateSubmodules(worktree);
+    }).catch(failLocked);
+    let carried: Carried | undefined;
+    const result = await this.#locks.locked(async () => {
+      let job = await ownOrEnded().catch(fail);
       try {
         await this.#storeJobRules(workspace, ticket, baseCommit);
       } catch (error) {
@@ -474,7 +486,7 @@ export class StartPart {
   }
 
   // A prepared builds-on commit takes precedence over continues and base, with no fetch.
-  async #createWorktree(checkout: string, base: string, continues: string | null, buildsOnCommit: string | null, branch: string, path: string): Promise<string> {
+  async #baseCommit(checkout: string, base: string, continues: string | null, buildsOnCommit: string | null, branch: string): Promise<string> {
     const valid = async (name: string): Promise<boolean> => !name.startsWith('-') && (await runGit(checkout, ['check-ref-format', '--branch', name])).code === 0;
     if (!(await valid(base))) {
       throw new FactoryError('base_not_found', `The base "${base}" is not a valid branch name.`);
@@ -483,13 +495,15 @@ export class StartPart {
       throw new FactoryError('invalid_ticket', `"${branch}" is not a valid branch name.`);
     }
     const { commit } = buildsOnCommit !== null ? await buildsOnTarget(checkout, { ref: buildsOnCommit, commit: buildsOnCommit }) : await resolveTarget(checkout, await startBranch(checkout, base, continues));
+    return commit;
+  }
+
+  async #createWorktree(checkout: string, branch: string, path: string, commit: string): Promise<void> {
     if ((await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0) {
       throw new FactoryError('branch_exists', `The branch ${branch} already exists in the checkout.`);
     }
-    await mkdir(join(path, '..'), { recursive: true, mode: 0o700 });
     // A fetch outside the factory can move the ref before worktree creation. Use the commit.
     await addWorktree(checkout, path, branch, { create: true, ref: commit });
-    return commit;
   }
 
   // Save the copy the Implementer receives as task.md for later prompt diffs.
@@ -579,6 +593,7 @@ export class StartPart {
       const hooked = await this.#snapshot(workspace, plan, designs);
       await verifyClaimHooks(hooked);
       const approved = await this.#approval(workspace, ticket, plan);
+      const worktree = old.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket);
       const branchCheck = async (): Promise<boolean> => {
         // At a design hold, count from the tip only if the checkpoint proves the factory made it.
         const oldExists = await restartableBranch(checkout, await restartedFrom(this.#store.jobs, old, checkout));
@@ -587,11 +602,14 @@ export class StartPart {
         }
         return oldExists;
       };
-      await this.#locks.gitLocked(workspaceName, branchCheck);
+      await this.#locks.gitLocked(workspaceName, async () => {
+        await (madeWorktree(old) ? undefined : checkRetirable(checkout, worktree, false));
+        await branchCheck();
+      });
       const created = now(); // Also the end of the calibration window.
       await this.#peers.control.endSession(workspaceName, ticket);
       const done = await retireAndClaim({
-        ports: { store: this.#store, locks: this.#locks, settings: this.#settings }, old, checkout, worktree: old.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket), keepFiles, checkRouting, branchCheck,
+        ports: { store: this.#store, locks: this.#locks, settings: this.#settings }, old, checkout, worktree, keepFiles, checkRouting, branchCheck,
         // Recheck admission but claim the bytes whose hooks were verified, with the frozen budget.
         prepare: () => this.#snapshot(workspace, plan, designs).then(() => this.#budgets.prepare(hooked, workspaceName, plan.points, created)),
         claimWith: async (snapshot) => ({ ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, snapshot, created, designs)), ...approved }),

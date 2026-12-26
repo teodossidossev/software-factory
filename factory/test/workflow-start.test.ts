@@ -2046,68 +2046,73 @@ test('retirement: an old worktree directory Git does not know is refused (restar
   }
 });
 
-test('retirement: a Restart whose new job is aborted while its worktree is made removes only that worktree (job_ended); an unrelated stale registration is never pruned', TIMEOUT, async () => {
+test('retirement: an abort of a Restart\'s new job, with and without a discard, waits while Git makes the worktree and finds a job that made it; the Restart ends job_ended naming the kept files; an unrelated stale registration stays without a discard', TIMEOUT, async () => {
   const w = await world('wf-retire-launch-ended');
   try {
-    const old = await abortedJob(w, 'V-19');
+    const registered = (path: string): boolean => git(w.repo, 'worktree', 'list', '--porcelain').split('\n').includes(`worktree ${path}`);
     const unrelated = join(w.env.home, 'unrelated');
     git(w.repo, 'worktree', 'add', '-q', '--detach', unrelated);
     await rm(unrelated, { recursive: true, force: true });
-    const refusal = refusalOf(await pausedRestart(w, 'V-19', false, 'add', async () => {
-      await w.execution.abort('app', 'V-19', false);
-    }));
-    assert.equal(refusal.code, 'job_ended', refusal.message);
-    assert.equal(await exists(old.worktree!), false);
-    const list = git(w.repo, 'worktree', 'list', '--porcelain');
-    assert.match(list, new RegExp(`^worktree ${unrelated}$`, 'm'));
-    assert.doesNotMatch(list, new RegExp(`^worktree ${old.worktree}$`, 'm'));
-  } finally {
-    await shutdown(w);
-  }
-});
-
-test('retirement: a Restart --keep-files whose new job is aborted while its worktree is made, the Git lock of that worktree\'s removal not taken or not released, still ends job_ended naming the kept files; the lock failure is logged', TIMEOUT, async () => {
-  const w = await world('wf-retire-launch-ended-lock');
-  const logged = mock.method(console, 'error', () => undefined);
-  let failing: ReturnType<typeof mock.method> | undefined;
-  try {
-    for (const [ticket, phase] of [['V-35', 'taken'], ['V-36', 'released']] as const) {
-      const old = await abortedJob(w, ticket);
-      await writeFile(join(old.worktree!, 'kept.txt'), 'kept\n');
-      const original = Core.prototype.gitLocked;
+    // The discard second: with a removal Git prunes the registrations without a folder.
+    for (const [ticket, discard] of [['V-19', false], ['V-35', true]] as const) {
+      const { branch, worktree } = await abortedJob(w, ticket);
+      await writeFile(join(worktree!, 'kept.txt'), 'kept\n');
+      let settled = false;
+      let abort: ReturnType<Execution['abort']> | undefined;
       const refusal = refusalOf(await pausedRestart(w, ticket, true, 'add', async () => {
-        await w.execution.abort('app', ticket, false);
-        // The next Git lock is the removal's of the worktree the launch made: it fails once, the later ones run.
-        let calls = 0;
-        failing = mock.method(Core.prototype, 'gitLocked', async function (this: Core, workspace: string, work: () => Promise<unknown>) {
-          calls += 1;
-          if (calls === 1 && phase === 'taken') {
-            throw new Error('the Git lock could not be taken');
-          }
-          const result = await original.call(this, workspace, work);
-          if (calls === 1) {
-            throw new Error('the Git lock could not be released');
-          }
-          return result;
+        abort = w.execution.abort('app', ticket, discard);
+        void abort.catch(() => undefined).finally(() => {
+          settled = true;
         });
+        await new Promise((done) => setTimeout(done, 300));
+        assert.equal(settled, false, 'the abort did not wait for the worktree');
       }));
-      failing!.mock.restore();
+      assert.deepEqual(await abort, { state: 'aborted', branch, discarded: discard, worktree: discard ? null : worktree });
+      assert.equal((await w.jobs.read('app', ticket))!.worktree, discard ? null : worktree);
+      assert.deepEqual([await exists(worktree!), registered(worktree!), git(w.repo, 'branch', '--list', branch) !== ''], [!discard, !discard, !discard], ticket);
       assert.equal(refusal.code, 'job_ended', refusal.message);
       const found = new RegExp(`^The job for app/${ticket} ended while it was starting\\. The files kept from the previous job are in (\\S+)\\.$`).exec(refusal.message);
       assert.ok(found !== null, refusal.message);
       assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
-      assert.ok(logged.mock.calls.some((each) => String(each.arguments[0]) === `app/${ticket}: the Git lock around removing the worktree failed: the Git lock could not be ${phase}`));
-      // A lock not taken removed nothing; one not released removed the worktree first.
-      assert.equal(await exists(old.worktree!), phase === 'taken');
+      if (!discard) {
+        assert.equal(registered(unrelated), true);
+      }
     }
   } finally {
-    failing?.mock.restore();
-    logged.mock.restore();
     await shutdown(w);
   }
 });
 
-test('removing a launch\'s own worktree whose directory is gone leaves a locked registration in place with a warning; an unlocked one goes', TIMEOUT, async () => {
+test('retirement: what stands at the place of a job that made nothing stays: what Git made before it failed, also after a Reset, and a worktree of the user\'s that came there during the last look of a Restart at the branch (restart_failed)', TIMEOUT, async () => {
+  const w = await world('wf-retire-made-nothing');
+  try {
+    const place = (ticket: string): string => join(w.config.worktreeRoot, 'app', ticket);
+    const headOf = (path: string): string => git(path, 'rev-parse', '--abbrev-ref', 'HEAD').trim();
+    await putTask(w, 'V-45');
+    await trapped(w, { failAfter: 'add' }, () => assert.rejects(w.execution.start('app', 'V-45'), { code: 'start_failed', message: 'git worktree add failed: git trap: add failed after its change' }));
+    const cut = (await w.jobs.read('app', 'V-45'))!;
+    assert.deepEqual([cut.state, cut.base_commit, cut.worktree, headOf(place('V-45'))], ['failed', null, null, cut.branch]);
+    assert.equal((await w.execution.reset('app', 'V-45')).nothing_made, true);
+    assert.equal(headOf(place('V-45')), cut.branch);
+
+    await putTask(w, 'V-46');
+    await trapped(w, { fail: 'add' }, () => assert.rejects(w.execution.start('app', 'V-46'), { code: 'start_failed' }));
+    const failed = await w.jobs.read('app', 'V-46');
+    const mine = place('V-46');
+    // The branch check's second call is the one under the retirement's Git lock.
+    const refusal = refusalOf(await pausedRestart(w, 'V-46', false, 'verify', async () => {
+      git(w.repo, 'worktree', 'add', '-q', '-b', 'mine', mine);
+      await writeFile(join(mine, 'mine.txt'), 'mine\n');
+    }, { nth: 2 }));
+    assert.deepEqual(refusal, { code: 'restart_failed', message: `The restart was refused: the worktree ${mine} exists, but the job never created it; take it away first, with git worktree remove, or by hand when Git does not list it. Nothing was changed.` });
+    assert.deepEqual(await w.jobs.read('app', 'V-46'), failed);
+    assert.deepEqual([await readFile(join(mine, 'mine.txt'), 'utf8'), headOf(mine)], ['mine\n', 'mine']);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('removing a job\'s own worktree whose directory is gone leaves a locked registration in place with a warning; an unlocked one goes', TIMEOUT, async () => {
   const w = await world('wf-remove-own-locked');
   try {
     const gone = join(w.env.home, 'gone');
@@ -2514,7 +2519,8 @@ test('retirement: a discard whose Git lock fails to release and cannot be freed 
     assert.ok(found !== null, refusal.message);
     assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
     const job = (await w.jobs.read('app', 'V-39'))!;
-    assert.deepEqual([job.state, job.error?.code], ['failed', 'start_failed']);
+    // No worktree of its own: whatever comes to stand there is not this job's.
+    assert.deepEqual([job.state, job.error?.code, job.worktree], ['failed', 'start_failed', null]);
     // As the message says: the file is still there, naming this process.
     assert.equal((await readFile(lock!.file, 'utf8')).split(' ')[0]!.trim(), String(process.pid));
   } finally {
@@ -2601,7 +2607,7 @@ test('retirement: a discard whose Git lock taking fails after making the lock fi
     assert.ok(found !== null, refusal.message);
     assert.equal(await readFile(join(found[1]!, 'kept.txt'), 'utf8'), 'kept\n');
     const job = (await w.jobs.read('app', 'V-41'))!;
-    assert.deepEqual([job.state, job.error?.code], ['failed', 'start_failed']);
+    assert.deepEqual([job.state, job.error?.code, job.worktree], ['failed', 'start_failed', null]);
     assert.equal((await readFile(taking.file, 'utf8')).split(' ')[0]!.trim(), String(process.pid));
   } finally {
     // The lock file left is removed so the world's shutdown does not wait on it.

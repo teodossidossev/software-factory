@@ -26,8 +26,37 @@ export async function registeredWorktrees(checkout: string): Promise<string[]> {
   return result.stdout.toString('utf8').split('\n').filter((line) => line.startsWith('worktree ')).map((line) => line.slice('worktree '.length));
 }
 
+// The real path of a folder, also when it or folders above it are gone.
+async function realFolder(path: string): Promise<string> {
+  const real = await realpath(path).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? null : Promise.reject(error)));
+  if (real !== null) {
+    return real;
+  }
+  if ((await lstatOrNull(path)) !== null) {
+    throw new Error(`${path} is a link that leads nowhere`);
+  }
+  return join(await realFolder(dirname(path)), basename(path));
+}
+
+// Whether anything stands at the path: a folder, a file, a link, or a registration, which Git keeps
+// when the folder is gone. Throws when that cannot be told, so an error never reads as a free place.
+async function standsAt(checkout: string, path: string): Promise<boolean> {
+  const real = join(await realFolder(dirname(path)), basename(path));
+  return (await lstatOrNull(path)) !== null || (await registrations(checkout)).some((entry) => entry.path === path || entry.path === real);
+}
+
+// With create, the parent folder is made and the submodules are left to the caller, which fetches
+// them once the job is recorded as the owner. Without it, a job's own worktree comes back whole.
 export async function addWorktree(checkout: string, path: string, branch: string, options: { create: true; ref: string } | { create: false }): Promise<void> {
-  if ((await exists(path)) || (await registeredWorktrees(checkout)).includes(path)) {
+  if (options.create) {
+    const taken = await standsAt(checkout, path).catch((error: unknown) => {
+      throw new FactoryError('start_failed', `What stands at ${path} could not be looked at: ${message(error)}`);
+    });
+    if (taken) {
+      throw new FactoryError('worktree_exists', `A worktree directory or registration already exists for ${branch}. Look at its files, then take it away: with git worktree remove, or by hand when Git does not list it.`);
+    }
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  } else if ((await exists(path)) || (await registeredWorktrees(checkout)).includes(path)) {
     throw new FactoryError('worktree_exists', `A worktree directory or registration already exists for ${branch}; sf reset the ticket removes it.`);
   }
   const args = options.create ? ['worktree', 'add', '--no-track', '-b', branch, path, options.ref] : ['worktree', 'add', path, branch];
@@ -35,7 +64,9 @@ export async function addWorktree(checkout: string, path: string, branch: string
   if (result.code !== 0) {
     throw new FactoryError('start_failed', `git worktree add failed: ${result.stderr.trim().slice(0, 500)}`);
   }
-  await updateSubmodules(path);
+  if (!options.create) {
+    await updateSubmodules(path);
+  }
 }
 
 export async function addDetachedWorktree(checkout: string, path: string, commit: string): Promise<void> {
@@ -46,7 +77,7 @@ export async function addDetachedWorktree(checkout: string, path: string, commit
   await updateSubmodules(path);
 }
 
-async function updateSubmodules(path: string): Promise<void> {
+export async function updateSubmodules(path: string): Promise<void> {
   if (await exists(join(path, '.gitmodules'))) {
     const submodules = await runGit(path, ['submodule', 'update', '--init', '--recursive'], 1024 * 1024, SUBMODULE_TIMEOUT_MS);
     if (submodules.code !== 0) {
@@ -385,16 +416,20 @@ const refusal = (why: string): RetirementError => new RetirementError(`The resta
 // Use only for checks that change nothing. Unexpected errors report that the old run is intact.
 const untouched = <T>(work: () => Promise<T>): Promise<T> => work().catch((error: unknown) => Promise.reject(error instanceof RetirementError ? error : refusal(`inspecting the old worktree failed: ${message(error)}`)));
 
-async function inspectOldWorktree(checkout: string, path: string, branch: string | null): Promise<{ own: Registration | undefined; info: Stats | null }> {
+// A job that made nothing has no old worktree: anything at the path refuses, and none is returned.
+async function inspectOldWorktree(checkout: string, path: string, branch: string | null, made: boolean): Promise<{ own: Registration | undefined; info: Stats | null }> {
+  if (!made && (await standsAt(checkout, path))) {
+    throw refusal(`the worktree ${path} exists, but the job never created it; take it away first, with git worktree remove, or by hand when Git does not list it`);
+  }
   const list = await registrations(checkout);
-  const own = await registrationAt(list, path);
+  const own = made ? await registrationAt(list, path) : undefined;
   if (branch !== null && list.some((entry) => entry !== own && entry.branch === `refs/heads/${branch}`)) {
     throw refusal(`the branch ${branch} is checked out in another checkout; switch that checkout off it first`);
   }
   if (own !== undefined && own.locked !== null) {
     throw refusal(`the old worktree's registration is locked${own.locked === '' ? '' : ` (${own.locked})`}; unlock it first`);
   }
-  const info = await lstatOrNull(path);
+  const info = made ? await lstatOrNull(path) : null;
   if (info !== null && !info.isDirectory()) {
     throw refusal('the old worktree path is not a directory');
   }
@@ -405,17 +440,19 @@ async function inspectOldWorktree(checkout: string, path: string, branch: string
 }
 
 // Hold the workspace's Git lock. Check the directory and registration before staging kept files.
-export async function checkRetirable(checkout: string, path: string): Promise<void> {
-  await untouched(() => inspectOldWorktree(checkout, path, null));
+// Pass made false for a job that made no worktree: whatever stands at the path then refuses.
+export async function checkRetirable(checkout: string, path: string, made = true): Promise<void> {
+  await untouched(() => inspectOldWorktree(checkout, path, null, made));
 }
 
 // Hold the workspace's Git lock. Pass null for branch when its ref is absent.
 // Pass the old branch name to catch another checkout using it even when the ref is absent.
+// Pass made as to checkRetirable.
 // Lock before moving so Git keeps the registration. A failure during retirement triggers restore.
-export async function retireWorktree(checkout: string, path: string, branch: string | null, workspace: string, ticket: string, name: string | null = branch): Promise<RetiredWorktree> {
+export async function retireWorktree(checkout: string, path: string, branch: string | null, workspace: string, ticket: string, name: string | null = branch, made = true): Promise<RetiredWorktree> {
   const nonce = randomBytes(4).toString('hex');
   const { retired, own, retarget } = await untouched(async () => {
-    const { own, info } = await inspectOldWorktree(checkout, path, name);
+    const { own, info } = await inspectOldWorktree(checkout, path, name, made);
     const held = info === null ? null : join(dirname(path), `.retired-${ticket}-${nonce}`);
     const backup = `sf-retired/${workspace}/${ticket}-${nonce}`;
     const tip = branch === null ? null : await tipOf(checkout, branch);

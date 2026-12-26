@@ -572,7 +572,7 @@ test('parallel jobs: three jobs of a workspace run at once in their own worktree
   }
   assert.notEqual((await jobs.read('app', 'P-4'))!.state, 'failed');
   assert.match((await runCli(env, ['queue', 'list'])).stdout, /\nqueue: empty\n$/);
-  // A stale worktree directory of a ticket makes the next start worktree_exists; reset removes it.
+  // A stale worktree directory of a ticket makes the next start worktree_exists. That start made nothing, so its reset leaves the directory.
   assert.equal((await runCli(env, ['reset', 'app', 'P-3'])).code, 0);
   assert.equal((await runCli(env, ['abort', 'app', 'P-2'])).code, 0);
   await assert.rejects(stat(worktree('P-3')), { code: 'ENOENT' });
@@ -581,6 +581,11 @@ test('parallel jobs: three jobs of a workspace run at once in their own worktree
   const stale = await refused(served, 'start', { workspace: 'app', ticket: 'P-3' });
   assert.equal(stale.code, 'worktree_exists');
   assert.equal((await call(served, 'check', { workspace: 'app', ticket: 'P-3' })).state, 'failed');
+  await new Promise((resolve) => setTimeout(resolve, 1_000)); // The name of an archive holds its second.
+  const left = await runCli(env, ['reset', 'app', 'P-3']);
+  assert.equal(left.code, 0, left.stderr);
+  assert.match(left.stdout, /^nothing_made: true\nThe job had made no worktree and no branch; what stands in their place is untouched\.$/m);
+  assert.ok((await stat(worktree('P-3'))).isDirectory());
   await rm(worktree('P-3'), { recursive: true });
   await stop(served);
 });

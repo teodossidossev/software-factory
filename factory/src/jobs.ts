@@ -299,6 +299,11 @@ export type Job = z.output<typeof jobSchema>;
 // Only a pin in job.json marks a workflow run as old (ADR 0006, Pins).
 export const oldRun = (job: Pick<Job, 'engine' | 'workflow_superseded'>): boolean => job.engine !== 'workflow' || job.workflow_superseded !== undefined;
 
+// Start makes the worktree and the branch and saves the base commit in one step. Without a base
+// commit nothing proves that the job made them: it counts as having made nothing, and what stands
+// in their place may be somebody's.
+export const madeWorktree = (job: Pick<Job, 'base_commit'>): boolean => job.base_commit !== null;
+
 export type JobMr = NonNullable<Job['mr']>;
 
 export const sameMr = (a: Pick<JobMr, 'host' | 'number' | 'url'>, b: Pick<JobMr, 'host' | 'number' | 'url'>): boolean =>

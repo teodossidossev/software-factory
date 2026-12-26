@@ -14,6 +14,7 @@ import { DEFAULT_PAGE_BYTES } from './repo-files.js';
 import { factoryPrompt } from './prompts.js';
 import { DENIED_TOOLS } from './rules.js';
 import { endSession } from './session.js';
+import type { Aborted } from './execution/abort-job.js';
 import { ControlPart } from './execution/control.js';
 import { type Confirmation, type ConfirmActor, confirmScreenshots } from './execution/visual-confirm.js';
 import { markLanded } from './execution/archive.js';
@@ -470,7 +471,7 @@ export class Execution implements RunnerWork {
     return this.#parts.control.exclusive(work);
   }
 
-  abort(workspaceName: string, ticket: string, discard: boolean): Promise<{ state: JobState; branch: string; discarded: boolean; worktree: string | null; error?: { code: string; message: string } }> {
+  abort(workspaceName: string, ticket: string, discard: boolean): Promise<Aborted> {
     return this.#parts.control.abort(workspaceName, ticket, discard);
   }
 

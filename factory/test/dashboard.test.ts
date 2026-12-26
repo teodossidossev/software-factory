@@ -167,8 +167,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // its form, workflow-form.js, right after workflow-editor.js, then the settings file's view,
     // workflow-yaml.js, a step of the user's own on it, workflow-step.js, and the comparison of the
     // workspaces, workflow-compare.js; the Stream's test runs,
-    // test-entries.js, right after job-screens.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // test-entries.js, right after job-screens.js; the words of the messages after the merge,
+    // landing-messages.js, right before job-delivery.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -4170,6 +4171,28 @@ test('dashboard: GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> answers
     await writeLanding(state, landingId(record.key), { ...record, archive_dir: 'jobs/app/T-7.20260101T000000Z' });
     assert.equal(((await read(ask)).body as ArchivedMrView).delivery.mode, 'manual');
     await writeLanding(state, landingId(record.key), { ...record, status: 'finished', result: { code: 'updated', reason: 'Updated.' } });
+
+    // The run's messages after the merge: none without a record or for another run's, "broken" for one that is no
+    // JSON or has a next try later than a date can be, all else as before; else each with its time and text, and with no name of an address.
+    const plain = await read(ask);
+    const kept = join(jobs.dir('app', name), 'landing-messages.json');
+    const messages = [
+      { step: 'tell_team', to: 'SF_TEAM_SECRET', text: 'T-7 is merged', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', status: 'sent', reason: null },
+      { step: 'tell_boss', to: 'SF_BOSS_SECRET', text: 'Merged', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', status: 'pending', reason: 'SF_BOSS_SECRET has no https address in auth.env.' },
+    ];
+    await writeFile(kept, JSON.stringify({ version: 1, created_at: '2026-11-01T10:00:00.000Z', messages }));
+    assert.deepEqual([await read(ask), 'messages' in (plain.body as ArchivedMrView)], [plain, false]);
+    for (const broken of ['{not json', JSON.stringify({ version: 1, created_at: run, messages: [{ ...messages[1], attempted_at: '+275760-09-13T00:00:00.000Z' }] })]) {
+      await writeFile(kept, broken);
+      assert.deepEqual(await read(ask), { status: 200, body: { ...(plain.body as ArchivedMrView), messages: 'broken' } });
+    }
+    await writeFile(kept, JSON.stringify({ version: 1, created_at: run, messages }));
+    const told = await read(ask);
+    assert.deepEqual(told, { status: 200, body: { ...(plain.body as ArchivedMrView), messages: [
+      { step: 'tell_team', status: 'sent', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', next_at: null, reason: null, text: 'T-7 is merged' },
+      { step: 'tell_boss', status: 'pending', attempts: 1, attempted_at: '2026-11-02T12:20:00.000Z', next_at: '2026-11-02T12:25:00.000Z', reason: 'No https address is set in auth.env.', text: 'Merged' },
+    ] } });
+    assert.doesNotMatch(JSON.stringify(told), /SF_\w+_SECRET/);
 
     // A newer live run of the ticket changes nothing of the archived answer.
     const before = await read(ask);

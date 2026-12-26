@@ -4,8 +4,8 @@
 // text"; "Before you push"; the one main action (Open merge request, or Push branch only without a
 // Git host) confirmed on the screen after a successful save, Push it as it is, the hand-over to the
 // IDE; a pushed job's merge request read at once and every 30 seconds, Merge… and the Archive after
-// it; an automatic landing's read-only text and rail; an archived run's page. Script checks, not
-// browser acceptance.
+// it; an automatic landing's read-only text and rail; an archived run's page, with its messages after
+// the merge (web/landing-messages.ts). Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { POST_ROUTES, type RouteName } from '../src/dashboard-routes.js';
@@ -921,6 +921,170 @@ test('mr page: an archived run\'s merge request opens at #archive/<ws>/<ticket>/
   shown.querySelector('[data-back]')!.click();
   await page.flush();
   assert.deepEqual([shown.hidden, page.location.hash], [true, '#board']);
+});
+
+// ---------- The messages of an archived run ----------
+
+// The browser's clock, which the test turns on; a time of its day, or of one before, in the browser's zone.
+const local = (hour: number, minute: number, daysAgo = 0): string => new Date(2026, 10, 5 - daysAgo, hour, minute).toISOString();
+const clockOf = (clock: { now: string }): DateConstructor => class extends Date {
+  constructor(...given: unknown[]) {
+    super(...(given.length === 0 ? [clock.now] : given) as [string]);
+  }
+
+  static override now(): number {
+    return Date.parse(clock.now);
+  }
+} as DateConstructor;
+const told = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({ step: 'tell_team', status: 'pending', attempts: 0, attempted_at: null, next_at: null, reason: null, text: 'T-1 is merged', ...extra });
+
+// An archived run's page whose answers are answer's at the moment, at clock.now; lines: the text of each
+// message's line, with its colour's class.
+async function openArchived(answer: { messages?: unknown; mr?: unknown; update?: boolean }, clock = { now: local(12, 21) }) {
+  const path = `api/jobs/app/T-1/archived-mr?run=${encodeURIComponent(RUN)}`;
+  const view = () => ({
+    workspace: 'app', ticket: 'T-1', created_at: RUN, branch: 'T-1-demo', base: 'main', notes: '', text: `${TITLE}\n\n${BODY}`, mr: answer.mr === undefined ? { host: 'github', number: 7, url: URL_1, state: 'merged' } : answer.mr,
+    delivery: delivery({ update_pending: answer.update === true }), ...(answer.messages === undefined ? {} : { messages: answer.messages }),
+  });
+  const page = await loadPage(STATIC_DIR, (asked) => (asked === 'api/jobs' ? { jobs: [] } : asked === path ? view() : undefined), undefined, { Date: clockOf(clock) });
+  page.location.hash = `#archive/app/T-1/${encodeURIComponent(RUN)}/mr`;
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  const shown = page.$('archived-mr');
+  const card = (title: string): FakeElement | undefined => shown.querySelectorAll('.card2').find((node) => node.querySelector('h3')!.textContent === title);
+  const lines = (title = 'Merge request'): string[] => (card(title)?.querySelectorAll('.mr-host') ?? []).map((node) => `${(node.children[0] as FakeElement).className}|${node.children[0]!.textContent}`);
+  // The read of the timer that is due, whose number of timers it answers.
+  const turn = async (): Promise<number> => {
+    const fired = page.tick(5_000);
+    await page.flush();
+    return fired;
+  };
+  return { page, shown, card, lines, turn, reads: () => gets(page, path).length };
+}
+
+test('mr page: an archived run\'s messages stand at the end of its card "Merge request", each in words: when it was sent and at which try, why not and when next, or why not and how often it was tried', async () => {
+  const at = local(12, 20);
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ status: 'sent', attempts: 1, attempted_at: at }, '|Tell team: sent today at 12:20.'],
+    [{ status: 'sent', attempts: 2, attempted_at: at }, '|Tell team: sent today at 12:20, at the second try.'],
+    [{ status: 'sent', attempts: 3, attempted_at: at }, '|Tell team: sent today at 12:20, at the third try.'],
+    [{ status: 'sent', attempts: 1, attempted_at: local(9, 5, 1) }, '|Tell team: sent 2026-11-04 at 09:05.'],
+    [{ status: 'sent' }, '|Tell team: sent.'],
+    [{}, '|Tell team: not sent yet.'],
+    [{ attempts: 1, attempted_at: at, next_at: local(12, 25), reason: 'No answer within ten seconds.' }, '|Tell team: not sent yet: No answer within ten seconds. Next try at 12:25.'],
+    [{ attempts: 1, attempted_at: at, next_at: local(12, 25) }, '|Tell team: not sent yet. Next try at 12:25.'],
+    // A time that is over, or is now, is no longer said; nor is there one after the third try.
+    [{ attempts: 1, attempted_at: at, next_at: local(12, 21), reason: 'No answer within ten seconds.' }, '|Tell team: not sent yet: No answer within ten seconds.'],
+    [{ attempts: 3, attempted_at: at, reason: '' }, '|Tell team: not sent yet.'],
+    [{ status: 'failed', attempts: 1, attempted_at: at, reason: 'The address answered 404.' }, 'err-text|Tell team: not sent: The address answered 404. It was tried once.'],
+    [{ status: 'failed', attempts: 2, attempted_at: at, reason: 'The address answered 404: no channel' }, 'err-text|Tell team: not sent: The address answered 404: no channel. It was tried twice.'],
+    [{ status: 'failed', attempts: 3, attempted_at: at, reason: 'The address answered 404: gone!' }, 'err-text|Tell team: not sent: The address answered 404: gone! It was tried three times.'],
+    [{ status: 'failed', attempts: 3, attempted_at: at }, 'err-text|Tell team: not sent. It was tried three times.'],
+    [{ attempts: 3, attempted_at: at, reason: 'The address answered 404: gone!' }, '|Tell team: not sent yet: The address answered 404: gone!'],
+  ];
+  const { card, lines, shown } = await openArchived({ messages: cases.map(([extra]) => told(extra)) });
+  assert.deepEqual(lines(), cases.map(([, words]) => words));
+  // At the end of the card, after the merge request; a fold for those that were sent alone.
+  assert.deepEqual(card('Merge request')!.children.slice(0, 4).map((node) => node.textContent.slice(0, 30)), ['Merge request', '#7, merged', URL_1.slice(0, 30), 'Tell team: sent today at 12:20']);
+  assert.deepEqual(shown.querySelectorAll('.mr-host').map((node) => node.querySelector('details') !== null), cases.map(([{ status }]) => status === 'sent'));
+  assert.equal(card('Messages'), undefined);
+});
+
+test('mr page: the text of a message that was sent is plain text in a closed fold; a run without a merge request has its messages in a card of their own under how it landed, one without messages has no such card, and a record that could not be read is said', async () => {
+  const text = 'T-1 &lt;is&gt; <b>merged</b>\nhttps://github.com/acme/app/pull/1';
+  const messages = [told({ step: 'tell_all_of-them', status: 'sent', attempts: 1, attempted_at: local(12, 20), text })];
+  const byHand = await openArchived({ mr: null, messages });
+  const [fold] = byHand.shown.querySelectorAll('details');
+  assert.deepEqual([byHand.lines('Messages'), fold!.open, fold!.querySelector('summary')!.textContent, fold!.children[1]!.textContent, (fold!.children[1] as FakeElement).children.length], [
+    ['|Tell all of them: sent today at 12:20.'], false, 'The message', text, 1,
+  ]);
+  const titles = ({ shown }: typeof byHand): string[] => shown.querySelectorAll('.card2 h3').map((node) => node.textContent);
+  assert.deepEqual(titles(byHand).slice(-2), ['Landed by hand', 'Messages']);
+  assert.deepEqual(titles(await openArchived({ mr: null })).slice(-2), ['The merge request text', 'Landed by hand']);
+  const broken = 'The record of the messages could not be read: see landing-messages.json in the archived job\'s folder.';
+  for (const [mr, title] of [[undefined, 'Merge request'], [null, 'Messages']] as const) {
+    const opened = await openArchived({ mr, messages: 'broken' });
+    assert.deepEqual([(opened.card(title)!.children.at(-1) as FakeElement).className.split(' ')[0], opened.card(title)!.children.at(-1)!.textContent, await opened.turn()], ['err-text', broken, 0]);
+  }
+});
+
+test('mr page: an archived run is read again every five seconds while the update of the factory or a message is pending, until both are settled; a fold that is open, the focus and the scroll stay', async () => {
+  const clock = { now: local(12, 21) };
+  const sent = told({ step: 'tell_ops', status: 'sent', attempts: 1, attempted_at: local(12, 20) });
+  const waits = told({ attempts: 1, attempted_at: local(12, 20), next_at: local(12, 25), reason: 'No answer within ten seconds.' });
+  const answer: Parameters<typeof openArchived>[0] = { update: true, messages: [sent, waits] };
+  const { page, shown, lines, turn, reads } = await openArchived(answer, clock);
+  const fold = (): FakeElement => shown.querySelector('details')!;
+  fold().open = true;
+  fold().querySelector('summary')!.focus();
+  (shown.querySelector('.form2') as unknown as { scrollTop: number }).scrollTop = 120;
+  const before = fold();
+  assert.deepEqual([await turn(), reads()], [1, 2]);
+  assert.notEqual(fold(), before);
+  assert.deepEqual([fold().open, page.document.activeElement === fold().querySelector('summary'), (shown.querySelector('.form2') as unknown as { scrollTop: number }).scrollTop], [true, true, 120]);
+  // The way back and the merge request's link keep the focus as well.
+  for (const control of ['[data-back]', 'a.mono']) {
+    const old = shown.querySelector(control)!;
+    old.focus();
+    await turn();
+    assert.deepEqual([shown.querySelector(control) !== old, page.document.activeElement === shown.querySelector(control)], [true, true], control);
+  }
+  const from = reads();
+  // The update alone is done, then the time of the next try is over, then the update alone is pending.
+  answer.update = false;
+  assert.deepEqual([await turn(), reads(), lines()[1]], [1, from + 1, '|Tell team: not sent yet: No answer within ten seconds. Next try at 12:25.']);
+  clock.now = local(12, 25);
+  assert.deepEqual([await turn(), reads(), lines()[1]], [1, from + 2, '|Tell team: not sent yet: No answer within ten seconds.']);
+  // In the background nothing is read, not even by the timer that was set in view; back in view the reading
+  // goes on, for the message alone too.
+  const inView = reads();
+  page.document.visibilityState = 'hidden';
+  page.document.dispatch('visibilitychange');
+  await turn();
+  assert.deepEqual([reads(), await turn(), reads()], [inView, 0, inView]);
+  page.document.visibilityState = 'visible';
+  page.document.dispatch('visibilitychange');
+  assert.deepEqual([await turn(), reads(), await turn(), reads()], [1, inView + 1, 1, inView + 2]);
+  answer.update = true;
+  answer.messages = [sent, told({ status: 'failed', attempts: 3, attempted_at: local(12, 40), reason: 'The address answered 404.' })];
+  assert.deepEqual([await turn(), lines()[1]], [1, 'err-text|Tell team: not sent: The address answered 404. It was tried three times.']);
+  answer.update = false;
+  assert.equal(await turn(), 1);
+  const settled = reads();
+  assert.deepEqual([await turn(), reads()], [0, settled]);
+  page.document.dispatch('visibilitychange');
+  await page.flush();
+  assert.equal(reads(), settled);
+});
+
+test('mr page: messages whose IDs are parts of one another keep their folds apart when the page is read again', async () => {
+  const steps = ['tell_team', 'tell_team-summary', 'summary-tell_team', 'summary'];
+  const { page, shown, turn } = await openArchived({ update: true, messages: steps.map((step) => told({ step, status: 'sent', attempts: 1, attempted_at: local(12, 20) })) });
+  const folds = (): FakeElement[] => shown.querySelectorAll('details');
+  const ids = folds().flatMap((fold) => [fold.id, fold.querySelector('summary')!.id]);
+  assert.equal(new Set(ids).size, 2 * steps.length, ids.join(' '));
+  for (const index of steps.keys()) {
+    folds().forEach((fold, at) => {
+      fold.open = at === index;
+    });
+    folds()[index]!.querySelector('summary')!.focus();
+    await turn();
+    assert.deepEqual([folds().map((fold) => fold.open), page.document.activeElement === folds()[index]!.querySelector('summary')], [steps.map((_step, at) => at === index), true], steps[index]);
+  }
+});
+
+test('mr page: the reading of an archived run with a pending message stops when its page closes, also with an answer under way', async () => {
+  const { page, shown, turn, reads } = await openArchived({ messages: [told()] });
+  assert.deepEqual([await turn(), reads()], [1, 2]);
+  assert.equal(page.tick(5_000), 1);
+  shown.querySelector('[data-back]')!.click();
+  await page.flush();
+  assert.deepEqual([shown.hidden, await turn(), reads()], [true, 0, 3]);
+
+  const waiting = await openArchived({ messages: [told()] });
+  waiting.shown.querySelector('[data-back]')!.click();
+  await page.flush();
+  assert.deepEqual([await waiting.turn(), waiting.reads()], [0, 1]);
 });
 
 test('mr client: a landed card of an archived run opens its merge request; one without an archived run opens the archived Task', async () => {

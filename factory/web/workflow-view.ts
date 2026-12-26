@@ -47,7 +47,8 @@ const WF_WORKSPACE_KEY = 'sf-workflow-workspace';
 // "after_job:<id>" for a stage after the job),
 // whether its details are open, the view, Codex's own model and effort of the last answer
 // (nulls without them), what its form offers (null without one), whether each name that a message of its
-// selection gives has an address (none without a message), and the step whose
+// selection gives has an address (none without a message), the last results of each of its messages
+// (undefined: the answer has none), and the step whose
 // details are to open (its key: an address's, or the open one when the page is read with an unsaved
 // draft) until the projection that decides came (wfArrive), whether a Save of another entry changed a
 // file that the one shown goes by since its read began (due: to be read again; reading: that is under
@@ -71,13 +72,14 @@ const wf: {
   codex: WpCodexDefaults;
   form: NonNullable<WorkflowViewPayload['form']> | null;
   addresses: NonNullable<WorkflowViewPayload['addresses']>;
+  lastMessages: WorkflowViewPayload['last_messages'];
   wanted: string | null;
   stale: 'due' | 'reading' | null;
   follow: number;
   off: WfFocus | null;
 } = {
   workspace: null, chosen: undefined, visiting: null, linked: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, view: 'steps', canEdit: false, codex: WP_NO_CODEX,
-  form: null, addresses: {}, wanted: null, stale: null, follow: 0, off: null,
+  form: null, addresses: {}, lastMessages: undefined, wanted: null, stale: null, follow: 0, off: null,
 };
 
 type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
@@ -261,6 +263,7 @@ function wfTake(data: WorkflowViewPayload, drafts: ReadonlySet<EdDraft>): void {
   wf.codex = data.codex_defaults ?? WP_NO_CODEX;
   wf.form = data.form ?? null;
   wf.addresses = data.addresses ?? {};
+  wf.lastMessages = data.last_messages;
   wf.workspace = data.selection?.workspace ?? null;
   if (!wpAll()) {
     wf.before = wf.workspace;

@@ -57,7 +57,10 @@ function cwData(workspace: string): WorkflowViewPayload | null {
     return cw.columns.get(workspace)?.data ?? null;
   }
   return wf.selection === null ? null
-    : { workspaces: wf.workspaces, selection: wf.selection, can_edit_overlay: wf.canEdit, codex_defaults: wf.codex, addresses: wf.addresses, ...(wf.form === null ? {} : { form: wf.form }) };
+    : {
+      workspaces: wf.workspaces, selection: wf.selection, can_edit_overlay: wf.canEdit, codex_defaults: wf.codex, addresses: wf.addresses,
+      ...(wf.lastMessages === undefined ? {} : { last_messages: wf.lastMessages }), ...(wf.form === null ? {} : { form: wf.form }),
+    };
 }
 
 // The page took over an answer of its own. With one workspace there is nothing to compare: the steps
@@ -452,6 +455,7 @@ function cwTurn(workspace: string): void {
   wf.codex = column.data.codex_defaults ?? WP_NO_CODEX;
   wf.form = column.data.form ?? null;
   wf.addresses = column.data.addresses ?? {};
+  wf.lastMessages = column.data.last_messages;
   yamlOpening();
 }
 

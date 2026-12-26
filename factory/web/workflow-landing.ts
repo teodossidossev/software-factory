@@ -4,7 +4,8 @@
 // the template's stages, drawn as the planning's are, and the workspace's messages after the merge, each a
 // row of its own right after Merge in the order of the file. A message says where it goes by the name of
 // a line in auth.env; whether an address stands there comes with the page's read (wf.addresses), and of a
-// name that read did not have, as in a text that is not saved, the page says nothing. Also the details of a
+// name that read did not have, as in a text that is not saved, the page says nothing. Nor does it of the last
+// results (wf.lastMessages) of a message that the read did not have. Also the details of a
 // message, and the words of a stage's that differ from the planning's. The rows have no controls: a message
 // is changed in the YAML. Every string of the answer is set as text. A classic script, loaded in order with
 // defer, sharing the page's globals with the others. This file has no import or export on purpose: the
@@ -67,8 +68,29 @@ const wlMayChange = (stage: WorkflowViewPlanningStage): string => (stage.id === 
 // A message's text, its lines as they are written.
 const wlText = (text: string): HTMLElement => el('p', 'wl-text', text);
 
+// The last results of a message, each with the way to its run's merge request, or that there are none yet;
+// nothing for a message that the page's read has no results field for, as one that is not saved or where the
+// archived jobs could not be listed.
+function wlLast(workspace: string, id: string): HTMLElement[] {
+  const last = wf.lastMessages !== undefined && Object.hasOwn(wf.lastMessages, id) ? wf.lastMessages[id] : undefined;
+  if (last === undefined) {
+    return [];
+  }
+  const now = new Date();
+  const lines = last.map((result) => {
+    const { ticket, run } = result;
+    const link = el('a', '', ticket);
+    link.href = `#${archivedHash({ workspace, ticket, run })}`;
+    link.setAttribute('aria-label', `${ticket}, run started ${localTime(run)}`);
+    const line = el('p');
+    line.append(link, document.createTextNode(` · ${messageStatusWords(result, now)}`));
+    return line;
+  });
+  return [wfPart('Last messages', ...(lines.length === 0 ? [el('p', 'muted fs12', 'None yet: a result shows here after the next merge.')] : lines))];
+}
+
 // The details of a message: when it is sent, its text with a sample of it, where it goes and whether an
-// address is there, what happens when it does not get through, and the file that adds it.
+// address is there, its last results, what happens when it does not get through, and the file that adds it.
 function wlDetails(shown: WfShown, { id, to, text, sample, added_in: file }: WlMessage): HTMLElement[] {
   const purpose = el('p', 'wf-purpose');
   purpose.append(
@@ -81,6 +103,7 @@ function wlDetails(shown: WfShown, { id, to, text, sample, added_in: file }: WlM
     wfPart('Text', wlText(text), el('p', 'muted fs12', 'It knows {ticket}, {title} and {link}.'), el('p', 'muted fs12', 'Like this:'), wlText(sample)),
     wfPart('Sent to', el('p', '', `the address in ${to}, a line of auth.env`), ...(address === undefined ? []
       : [address ? el('p', 'muted fs12', 'The address is set.') : el('p', 'err-text fs12', `auth.env has no https address under ${to}. Until it has one, nothing is sent: add the line.`)])),
+    ...wlLast(shown.workspace, id),
     el('p', '', 'A message that does not get through is tried again after 5 minutes and once more 15 minutes later. Then you are told. The merge stays as it is.'),
     wfFileOrigin(shown, id, file),
   ];

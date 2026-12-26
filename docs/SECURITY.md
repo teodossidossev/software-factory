@@ -25,18 +25,20 @@ too, a failed rename and a crash in between, before and after the rename, a prep
 the job's record names, a rebase, a move onto the base and a conflict that change the tree, a rebased
 commit amended by hand before it is recorded, a commit put on the branch by hand during a rebase or a
 continue that then fails, or during its abort, an uncommitted change under `rebase.autoStash` before a
-rebase, another branch at the prepared commit under `rebase.updateRefs`, a worktree changed while a refused commit is taken back, a branch edited by
-hand before a move or a hand-over and during a hand-over, a hand-over cut off by a crash, the fallback to classic, an approval (`--as-is`
-included) and a combined merge request of a commit, checkpoint or review result changed after the
-pass, a run whose frozen claim was lost or replaced, and a handed-over branch whose saved ref moved.
-Before it: 2026-12-21, the prototype mount of a design claim ("A workflow job's agents run
-guarded" below), by `workflow-start.test.ts` with a stand-in bubblewrap, through a job's runner for
+rebase, another branch at the prepared commit under `rebase.updateRefs`, a worktree changed while
+a refused commit is taken back, a branch edited by hand before a move or a hand-over and during a
+hand-over, a hand-over cut off by a crash, an
+approval (`--as-is` included) and a combined merge request of a commit, checkpoint or review result
+changed after the pass, a run whose frozen claim was lost or replaced, and a handed-over branch
+whose saved ref moved.
+Before it: 2026-12-21, the prototype mount of a design claim ("A job's agents run guarded"
+below), by `workflow-start.test.ts` with a stand-in bubblewrap, through a job's runner for
 Implement, Fix and a resumed turn: the claim's source read without following links and checked
 against its SHA-256, the job's copy read again at each Implement and Fix launch, the private
 read-only copy mounted after every writable bind and removed with the launch, the session's tools
 allowed exactly that file beside the temporary paths they already had, and no provider started,
 nor a result accepted, without the acknowledgement that names it.
-Before it: 2026-12-14, skill selection on workflow jobs ("A workflow job's agents run guarded"
+Before it: 2026-12-14, skill selection for jobs ("A job's agents run guarded"
 below), by its unit tests in a sandbox where bubblewrap cannot start: a job claimed with skill pins
 builds mounts of only its step's pinned skills, as private read-only copies outside the discovery
 folders, hides your installed skills, masks the discovery folders of the worktree and the scratch,
@@ -55,7 +57,7 @@ running job through the dashboard" below). The MCP endpoint lists no `suggest_ch
 it is refused and writes nothing, and `suggestion-send` and `suggestion-dismiss` answer an empty 404
 whatever the method (planner.test.ts, planner-flow.test.ts, smoke.test.ts and
 dashboard-actions.test.ts).
-Before it: 2026-12-14, the workflow agent guards ("A workflow job's agents run guarded" below):
+Before it: 2026-12-14, the workflow agent guards ("A job's agents run guarded" below):
 the role mounts that hide the settings, the state and the provider homes, the single-file write
 grant of the approved Task, the private scratch with read-only host credentials, and the launch
 that fails closed before any provider starts.
@@ -122,14 +124,9 @@ refused), and the factory's test command passed in a sandbox without network on 
     `sed -i` or a shell redirection, so the file guard sees them; running the repository's own
     tools (formatter, code generator, package manager) stays allowed.
   - It cannot run a command outside the sandbox.
-  - The agent's Claude Code itself runs in a bubblewrap wrapper: only its worktree, its temporary
-    folder and Claude Code's own state (`~/.claude/projects` and its other session folders, its
-    login and `~/.claude.json`) are writable, and the worktree's `.git` is not. That host state is
-    writable on a classic claim only; a workflow claim's agents get a private scratch instead
-    ("A workflow job's agents run guarded" below). `/tmp` is an empty
-    folder of the wrapper's own: writable, but nothing of the host's `/tmp` is seen there and
-    nothing written there reaches the host. So a link swapped in between the file guard's check and
-    the write cannot send the write out of the worktree.
+  - The agent's Claude Code itself runs in a bubblewrap wrapper with a writable worktree and
+    private scratch ("A job's agents run guarded" below). The worktree's `.git` is read-only.
+    The wrapper has a private `/tmp` with the session's writable temporary paths mounted in it.
     Its skills are chosen in the workflow's YAML alone: of the skills installed in `~/.agents/skills`, each
     step uses the ones of its `skills` list, the factory's own in the template (`implement`, `tdd`,
     `code-review`, `grilling` for the Implementer) or the one that your settings files or the Task's
@@ -159,9 +156,8 @@ refused), and the factory's test command passed in a sandbox without network on 
     installed skill's `SKILL.md` and refuses any other name or path. The file
     guard lets only this session read that folder, by the path given; every other session, and a
     write by any session, is refused there.
-    Without `bwrap` a job's turn stops; it never runs unwrapped. `SF_SANDBOX=off` turns the
-    wrapper off with the rest of the sandbox, which opens the link swap again, on a classic claim
-    only: a workflow claim's agents refuse to start without it.
+    Without `bwrap` a job's turn stops; it never runs unwrapped. The agents also refuse to start
+    with `SF_SANDBOX=off`.
 - **The coordinator's skills are only read.** The Coordinator column of Settings' Skills section
   and of `sf skills` shows the skills of your own Claude Code session in the checkout
   of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by default), from Claude Code's
@@ -178,7 +174,7 @@ refused), and the factory's test command passed in a sandbox without network on 
   tests run in a sandbox without network before the MR text is written; a failure sends the job
   back to fix it. The test run cannot change the worktree's `.git`, and a run that changes
   `.claude`, `.mcp.json` or `.codex` fails; so does one where any of them is a link, before it
-  starts. The merge runs them again, in the same sandbox, on the change merged into the base as
+  starts. The merge runs them again in the offline command sandbox, on the change merged into the base as
   it is now; a conflict or a failure refuses the merge, and nothing is merged. A workspace whose
   own workflow file says `run_on: github` runs the first of the two on GitHub's machines instead:
   with the network, without a secret, with a token that may only read the repository. A change that
@@ -189,21 +185,19 @@ refused), and the factory's test command passed in a sandbox without network on 
   factory's own forwarder and bridge, and no other service, socket or host. One e2e
   run at a time runs on the machine (a host-wide lock, which a script takes too with `flock`), so
   two of the factory's runs never use a backend at the same time.
-- **A workflow job's commands run guarded.** On a workflow claim, the test and e2e commands that run
-  on this machine (all but a test run on GitHub's machines) run in the same sandbox with the workflow guard on top, built for the folder the command actually runs
-  in (the worktree, or the detached worktree of a run on the merge): the run keeps its private `/tmp`
-  and gets a private scratch folder at its own path, the settings, the state and the provider homes are hidden wherever a writable folder
-  would show them, and the worktree's workflow files, selected skills, `.git` and agent
-  configuration are read-only. The command writes only its worktree and the e2e artifact folder. A
-  command whose binding maps a credential, names a lock, or declares ports other than exactly the
-  workspace's `e2e_ports` does not start; neither does one on a host without Linux or `bwrap`, one
-  where a watched path is a link (a dangling one too), one whose guard could not be built, or one
-  whose sandbox does not confirm its start, even with `SF_SANDBOX=off`. The stop says only that the
-  sandbox could not start, never a path or a diagnostic. A protected file that changed by the run's
-  end, also after a cancellation, stops the job for you. On the classic engine a Move's test after its
-  rebase keeps the classic sandbox; on the workflow engine a Move's tests run as any other. Its builtin steps (Clean, the evidence check, the commit and the hand-over) run
-  only as registered handlers with the capabilities they declare and checked inputs; a refused one
-  stops the job before it is entered. A push sends only the exact commit of the run you approved in
+- **A job's commands run guarded.** Local tests and e2e runs in MR preparation use the workflow
+  guard over the command sandbox, built for the worktree the command runs in. The guard hides
+  settings, state and provider homes wherever a writable folder would expose them. Workflow
+  files, selected skills, `.git` and agent configuration are read-only. Writes go to the worktree, private scratch and `/tmp`, and any e2e
+  artifact folder. A binding that maps a credential or names a lock is refused. A nonempty port
+  list is allowed only for e2e and must match its resolved ports. A command also cannot start
+  without Linux or `bwrap`, with a linked watched path (even a dangling link), or when its guard
+  cannot be built or its sandbox cannot confirm its start, even with `SF_SANDBOX=off`. The start
+  refusal shows no paths or diagnostics. A protected file changed by the command stops the job
+  while that attempt still owns preparation, even after cancellation. A Move's tests run as any
+  other. Bound builtins (Clean, the evidence check, Commit and hand-over) check their handler,
+  capabilities and inputs. A verified workflow without the step can use the native operation.
+  A push sends only the exact commit of the run you approved in
   the request (the dashboard sends what its page showed; `sf approve --commit`), or, for the
   automatic landing, the commit it verified under your standing delegation; anything else is
   refused before the send (`push_approval_required`).
@@ -289,11 +283,11 @@ refused), and the factory's test command passed in a sandbox without network on 
   factory's commit would have: the worktree's change built in a temporary index, without
   `.software-factory/` (the MR text, the steps checklist). MR preparation stages the worktree's
   change and commits it only when its tree is the one the reviewed iteration recorded, whichever
-  way the job got there (a clean verdict, your Accept or Skip, Retry). When the test run, the MR
-  text turn or anything else changed a file of the change after that review, nothing is
-  committed: the worktree as it is goes back to review as a new iteration, whose Report names the
-  changed paths. The comparison is of the commit before its rebase; a rebase conflict's
-  resolution goes back to review as before.
+  way the job got there (a clean verdict, Accept, Skip or Retry). A changed worktree first goes
+  back to review as a new iteration, whose Report names the paths. A repeat stops with
+  `unreviewed_change`. The comparison is of the commit before rebase. If the worktree can move
+  to the target, a rebase conflict becomes a reviewed `Conflict` Fix. Otherwise it stops with
+  `mr_conflict`.
 - **A design claim delivers only the tree its design review passed.** A Task that claims a redesign
   or nontrivial work without a waiver starts only on a workflow whose every delivery route holds an
   enabled design review with a fresh session, where the run can start it. The review's pass is kept
@@ -303,10 +297,10 @@ refused), and the factory's test command passed in a sandbox without network on 
   it, so another branch, a commit by hand and the factory's own commit amended by hand are left
   untouched, also when they come while it commits, rebases or hands over. It checks after the rebase that the commit still
   holds the tree; the commit's id is then kept, and the hand-over and every push read the proof
-  again and deliver only that commit, by its id, `--as-is` included. A Save or Reset of the MR text,
-  and on the classic engine a move onto the base, take the proof along only from that commit to the one
-  they make of it, while the tree stays the same. On the workflow engine a move also starts only from
-  that commit, and its preparation has a design review and a proof of its own. Findings, no judgment, or records that are missing, another run's or
+  again and deliver only that commit, by its id, `--as-is` included. A Save or Reset of the MR text
+  takes the proof along only from that commit to the one it makes of it, while the tree stays the
+  same. A move also starts only from that commit, and its preparation has a design review and a
+  proof of its own. Findings, no judgment, or records that are missing, another run's or
   unreadable stop the delivery; a job stopped so takes only Restart or Abort. The Task file as it is
   now never says that no proof is needed. The proof lies in the factory's state folder, which the agents' sandbox hides;
   it guards against a skipped or outdated review, not against someone who can write that folder.
@@ -325,21 +319,17 @@ refused), and the factory's test command passed in a sandbox without network on 
   security-relevant, in `SF_GATE_FULL_PATHS` or an agents' instructions file is reviewed whole and
   gates the round at level full; a marked path whose mark changed since the clean round is judged
   again, by the reviewers, `sf accept` and MR preparation alike. A delta exists only on the clean
-  round's base: once the base moved (a rebase of MR preparation, whose conflict turn could undo a
-  change of the target, or one made outside the job), the round is reviewed and gated whole. The one
+  round's base: once the base moved, the round is reviewed and gated whole. The one
   exception is a worktree that the factory itself put onto the target by a merge without a conflict,
   before the Fix of a test run that failed on that merge: the delta is then measured from the merge's
   tree, so it holds everything the Fix changed, a change of the target that it undid included. The
   round after a conflict is reviewed and gated whole.
-- **The Codex gate runs in a read-denying wrapper.** It sees no secrets and no other jobs. Secrets
-  in its findings are masked. The wrapper refuses new Unix sockets, so the gate cannot reach your
-  X server, session bus or other local services through one. On a classic claim it shares your
-  `CODEX_HOME`, writable; on a workflow claim it runs in the guarded wrapper below.
-- **The Codex check of a plan runs in the same wrapper.** With `SF_TASK_CHECK_CODEX=auto`, Codex
-  reads the Task file (in its prompt), its images and the check's own checkout of the
-  repository, read-only, in the gate's wrapper, which also hides the checkout's
-  `.software-factory/` folder (the other Task files and MR texts); the Task file and the
-  repository's code go to OpenAI, as the gate's material does.
+- **The Codex gate runs in a read-denying wrapper.** It can read its own credentials and
+  settings. Secrets in its findings are masked. The wrapper refuses new Unix sockets, so the gate cannot reach your
+  X server, session bus or other local services through one. It runs in the guarded wrapper below.
+- **The Codex check of a plan has a separate read-only wrapper.** With `SF_TASK_CHECK_CODEX=auto`,
+  Codex reads the Task file in its prompt, its images and the check's own checkout. The wrapper
+  hides the checkout's `.software-factory/` folder. As with the gate, the Task and code go to OpenAI.
 - **The workflow arbiter sees only its request.** The arbiter that answers a workflow decision for
   you runs one fresh session in bubblewrap, behind the gate's socket filter. It can read exactly
   this, all read-only except the scratch folder:
@@ -378,17 +368,17 @@ refused), and the factory's test command passed in a sandbox without network on 
   `software-factory` workspace it only proposes. In that workspace it may accept a risk only under
   your standing delegation (ADR 0006), never over a failing build or test. Each waived finding is
   recorded and you are notified; `sf settle <workspace> <ticket> <id> fix` reopens it.
-- **A workflow job's agents run guarded, or not at all.** On a workflow claim (and its rollback to
-  the classic engine), every agent step (the Implementer's turns, the MR text, the rebase's
-  conflict turn, the Claude review, the Codex gate, Simplify and the last review) runs in its own
-  bubblewrap wrapper, built by role:
+- **A job's agents run guarded, or not at all.** Every agent step (the Implementer's turns, the MR
+  text, the Claude review, the Codex gate, Simplify and the last review) runs in its own bubblewrap
+  wrapper, built by role:
   - the system read-only and a private `/tmp`; the factory's settings folder, its
     state folder (job records, snapshots, other jobs) and the provider homes (`~/.claude`,
     `~/.codex`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and the real folders their links lead to)
-    hidden, and every path the job's classic sessions are denied reading (your other credentials,
+    hidden, and every path the job's sessions are denied reading (your other credentials,
     other checkouts, the worktree's `.env` files) hidden too;
-  - the worktree writable for the Implementer, the MR text and the rebase, read-only for the
-    review, the gate, Simplify and the last review; its `factory/workflows/`, every selected skill
+  - the worktree writable for the Implementer, the MR text and the automatic landing's
+    merge conflict turn, read-only for the review, the gate, Simplify and the last review; its
+    `factory/workflows/`, every selected skill
     inside it, its `.git`, its agent configuration and the job's write denials read-only again;
   - the selected skills restored read-only, pinned by their real path when the launch is built, over
     an empty read-only folder: a skill an earlier turn left in the shared scratch is not seen;
@@ -429,15 +419,14 @@ refused), and the factory's test command passed in a sandbox without network on 
   attempt's private folder, read back only as a bounded regular file of one link. A launch that
   cannot be built safely, or whose wrapper does not acknowledge its mounts first, starts no
   provider and fails closed: a `sandbox_unavailable` decision request (Retry or Stop) proved by its
-  refusal record, or the native stop. `SF_SANDBOX=off` does not open it: a workflow agent refuses
-  (`sandbox_disabled`). The only writes outside the worktree are its write grant: a workflow
-  claim of the exact approved Task text may write the existing workflow or selected skill files
-  its `## Files` section names, one file each, never their siblings.
+  refusal record, or the native stop. `SF_SANDBOX=off` does not open it: an agent refuses
+  (`sandbox_disabled`). An approved Task's `## Files` section can grant writes to named
+  existing workflow or skill files inside the protected worktree folders.
 - **A handed-over checkout's preview runs without network.** A workspace turns it on in its own
-  overlay in the settings folder (a workflow job's `steps.handover.preview`, frozen with the job);
-  the command is a shell binding of that overlay with no credentials. `sf serve` starts it once per
-  hand-over, only for a workflow job whose hand-over finished, and only while the checkout still
-  proves it: the receipt the hand-over wrote under the Git lock (the checkout's digest, the
+  overlay in the settings folder (`steps.handover.preview`, frozen with the job).
+  The command is a shell binding with no credentials. Each `sf serve` process starts it at most
+  once per finished workflow hand-over, and only while the checkout still proves it: the receipt the hand-over wrote
+  under the Git lock (the checkout's digest, the
   hand-over's time and commit), the branch checked out and `refs/factory/<ticket>` at its commit.
   A branch switch, a lost receipt, Take back, Ask for changes, the push, Abort or the job's removal
   stops it. The command runs in bubblewrap: the system and the checkout read-only, a private
@@ -456,15 +445,12 @@ refused), and the factory's test command passed in a sandbox without network on 
   from the factory's own copy in the job's directory, written each time the factory puts the Task
   file into the worktree; a contest's `§section` is checked against the same copy. The worktree's
   `.software-factory/<ticket>.md`, which the Implementer can write, is not what they read.
-- **The last review is read-only and advisory.** It runs as the Claude review does (read tools
-  only, the path denials, no user settings, memory or MCP server), its comments are redacted, it
-  changes nothing, and nothing it writes reaches the MR text. Where the job has a last review (the
-  workflow's settings files give the step `last_review` a skill and leave it on; without a list there, the
-  workspace has a `last_review_skill`, and on the workflow engine the files leave the step on), which no
-  Task can switch on or off, every iteration of the review loop passes the last review before
-  its commit: none is committed, and so none is handed over or pushed, unless that review ran and
-  succeeded; a run that fails runs once more, and a second failure stops the job before the commit
-  (`last_review_failed`). A quick fix after it is bounded (`SF_QUICK_FIX_MAX_LINES`,
+- **The last review is read-only.** It has read tools and path denials. Its redacted
+  comments stay out of the MR text. A workflow with `last_review_comments` can hold delivery for
+  a decision on them. If normal preparation reaches an enabled, configured last review, it must
+  pass before Commit. A quick fix judged small skips it. An ordinary failure retries once if the
+  run is still admitted. A second failure stops preparation with `last_review_failed`. A quick fix
+  after it is bounded (`SF_QUICK_FIX_MAX_LINES`,
   `SF_QUICK_FIX_MAX_FILES`, no sensitive path) and not reviewed again. A workspace's own step after
   Implement (`action: skill` in its workflow file) runs with the same rights: it reads with the same
   tools and denials and changes nothing, its answer is redacted, and only its comments that ask for a

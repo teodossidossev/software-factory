@@ -23,7 +23,6 @@ bindings:
   file `_shared.yaml` cannot set it.
 - `here`, or no line, runs the tests on this machine.
 - A job that has started keeps the setting it started with.
-- It needs the workflow engine: a job on the classic engine tests on this machine.
 - The origin must be on `github.com`, and the repository must have the workflow file.
 
 ## What happens then
@@ -33,8 +32,8 @@ tests there, whatever its workspace. The waiting job's Stream says `tests: waits
 on GitHub first`. The jobs that wait have no order among themselves.
 [`SF_TEST_LANE=off`](configuration.md#limits) turns the turns off.
 
-At MR preparation the factory makes the change a commit, on the merge with the target where the
-workspace has [`test_merged`](configuration.md#the-workspace-registry-workspacesjson). It pushes the
+At MR preparation the factory makes the change a commit, on the merge with the target when merged
+testing is on (see [`test_merged`](configuration.md#the-workspace-registry-workspacesjson)). It pushes the
 commit to a branch `sf-tests/<ticket>-<12 digits>`, waits for the run `Whole test`, takes its result
 and deletes the branch. Meanwhile the test lane of this machine stays free. Then the next job has its
 turn. In a workspace that lands its jobs by itself and tests on the merge, that job first waits for the

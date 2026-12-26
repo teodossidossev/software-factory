@@ -78,9 +78,8 @@ plan ─► write_task ─► Task check ─► user: Start ─► iteration ─
                                         └────────── Fix N ◄────────┘ findings of either
 ```
 
-The Claude review runs only on tickets that ask for it (`review: claude`, below), unless the user
-set `SF_CLAUDE_REVIEW=always`; otherwise the Codex gate is the only reviewer. With the gate off
-(`SF_GATE=off`, or no Codex found) the Claude review reviews every ticket alone.
+The Task's `review:` decides first, then the workflow's `reviews.claude_review`, then
+`SF_CLAUDE_REVIEW` (`ticket` by default). With the gate off, Claude reviews when enabled.
 
 Limits: the run queue starts its tickets while fewer than its limit `max_running` of jobs run in
 every workspace together (1-20, the user sets it; `SF_MAX_JOBS`, default 3, is only its default); a
@@ -112,17 +111,17 @@ touches and their direct callers as context; the rest of the change counts as ac
 path that is security-relevant is reviewed whole and gated at level full, and a light delta after
 the hand-over is gated at least once.
 At Clean, when the workspace has a test command, the factory first runs it itself on the reviewed
-worktree (in a workspace with `test_merged`, on the reviewed change merged into the target branch
-as it is then, so a failure may come from what the target brought; the Fix says so), in a sandbox
+worktree. With merged testing on, it tests the reviewed change merged into the target branch.
+The Fix says where it ran. The test runs in a sandbox
 without network: a failure becomes the next `## Fix N: Tests` (with the
 command and the end of its output) and a new iteration, at most twice per job, and then the job
 stops for the user; a Tests Fix does not count toward `SF_MAX_ITERATIONS`. After a failed run on that
-merge, on the workflow engine, the worktree then stands on the target with the change merged in,
+merge, the worktree then stands on the target with the change merged in,
 uncommitted, whenever the factory can move it; the Fix says where it stands. A merge that conflicts
 is there the next `## Fix N: Conflict`, without a test run: the worktree stands on the target with
 Git's conflict markers in the files, the Implementer resolves them, and the round counts toward no
-limit of Fix rounds. Where the worktree cannot move, the tests run on it and the rebase before the commit meets
-the conflict. Where the workspace's
+limit of Fix rounds. If the worktree cannot move, tests run there and the conflict at Commit
+stops the job. Where the workspace's
 workflow file says `run_on: github`, that run goes to GitHub's machines over a temporary branch, and
 stays here when GitHub gives no result; the Fix says where it ran. When the workspace
 has an e2e command, the factory runs it after the test command (when there is one), in the same
@@ -132,9 +131,8 @@ of its output), at most twice per job, and then the job stops for the user; an E
 count toward `SF_MAX_ITERATIONS` either. Then the Implementer writes the merge request text, the
 factory adds the results of both in words, without the commands, as `### Checks` at the end of
 `## Testing` (with a template of the workspace's own, in the section that its line `{checks}` marks, or
-nowhere without that line), and commits and rebases. It commits only the change the reviewers saw: when
-the worktree no longer matches the reviewed iteration (the test run, the e2e run or the MR text turn changed a file of the change), nothing
-is committed and the worktree goes back to review as a new iteration. The user approves the push
+nowhere without that line), and commits and rebases. If the worktree differs from the reviewed
+iteration, it goes back to review. A repeat stops with `unreviewed_change`. The user approves the push
 on the dashboard or in the terminal, and may have the factory open and merge the merge request on
 the Git host.
 
@@ -226,8 +224,8 @@ left it, locally, with nothing pushed, so each part's Patch and reviews show its
 alone; it refuses to push a part before the part it builds on is merged, so a reviewer never sees
 a merge request whose base is not merged yet. Once a part is merged, the factory moves the next
 part onto the base by itself (its own commit replayed, the workspace's test command run; a
-conflict goes to the conflict turn and back to review) and tells the user it is ready to submit;
-a part still built on the part before it is never pushed.
+conflict goes to a reviewed Fix if the worktree can move, or stops the job) and tells the user when it is ready to submit.
+A part still built on the part before it is never pushed.
 
 ## Task file format
 
@@ -321,8 +319,8 @@ commit of that ticket, or none (its job is changed again), makes this part's che
 `review:` says who reviews the ticket's iterations. `review: claude` adds the Claude review beside
 the Codex gate, in the same round: give it to risky tickets (authentication, the sandbox, the state format, and
 product tickets the user names). `review: codex` has the gate alone even when the user set
-`SF_CLAUDE_REVIEW=always`. Without the key the user's setting decides (by default the gate alone).
-Any other value is ignored. It is read once, at Start.
+`SF_CLAUDE_REVIEW=always` when the gate is on. Without a recognised value, the workflow's
+`reviews.claude_review` comes before the user's setting. Read once at Start.
 
 `important: true` marks a ticket the user calls important: none of the three loop limits
 (`SF_MAX_ITERATIONS`, `SF_GATE_MAX_ROUNDS`, the gate's token budget) stops its job; churn,
@@ -496,15 +494,13 @@ with every iteration. The Context owner does not review.
 - Commits are made only in MR preparation, which runs at Clean (the reviewers' clean verdict),
   and only by the factory. The Implementer writes the MR text; the factory makes the one commit
   from it: the title is the header, the whole MR body is the body. Iterations commit nothing.
-  The commit holds the reviewed iteration's files and nothing else: a file of the change that
-  the test run, the e2e run or the MR text turn changes after the review is not committed; the
-  worktree goes back to the reviewers as a new iteration.
+  If the worktree differs from the reviewed iteration, it goes back to the reviewers as a new
+  iteration. A repeat stops with `unreviewed_change`.
   The user's approve pushes the prepared commit.
-- Before the first push, the factory always rebases onto the target branch in MR preparation, so the merge request can
-  be fast-forwarded. On a conflict the Implementer resolves the listed files by editing them
-  (and other files only as far as the merge needs them to build and pass), keeping the reviewed
-  behaviour, and runs no Git command; the factory stages every change and the resolved change
-  goes back to the reviewers before the push.
+- Before the first push, the factory rebases onto the target branch in MR preparation. If it can
+  move the worktree to the target, it sends a `Conflict` Fix. Edit the listed files and any needed
+  to build and pass. Keep the reviewed behaviour and run no Git commands. The factory stages
+  the resolution and sends it to review. If the worktree cannot move, the job stops with `mr_conflict`.
 - The factory pushes `origin <branch>` once its checks pass. Nobody else pushes, except the user,
   who may push a branch the factory handed over to their checkout. The user opens the merge
   request, or has the factory open it on GitHub or GitLab (`sf mr create`, the dashboard's Create

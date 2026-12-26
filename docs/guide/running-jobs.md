@@ -96,12 +96,12 @@ when the branch exists already (`branch_exists`), a worktree of the ticket is le
    **The last review**: where the workflow file [names a skill for it](configuration.md#the-agents-skills)
    or, without a list there, the workspace has a `last_review_skill`, before MR preparation commits, a
    read-only Claude session reviews the clean change the way your skill says and leaves comments,
-   each on a file and line. MR preparation commits only after it succeeded, and a second failed run
-   stops the job (`last_review_failed`); MR preparation commits once it ended. Its comments
-   wait in the panel at the top of the job's Stream ([Review and merge](review-and-merge.md#the-last-reviews-comments)).
+   each on a file and line. If preparation reaches this step, it waits for the review to pass.
+   A second ordinary failure stops the job (`last_review_failed`). Its comments appear at the top
+   of the Stream ([Review and merge](review-and-merge.md#the-last-reviews-comments)).
 8. **MR preparation** (`preparing_mr`): the Implementer writes the MR text; the factory checks it,
-   commits the whole change as one commit with it as the message, and rebases onto the base (a
-   conflict goes to the Implementer, and the resolved change back to review).
+   commits the change with it as the message and rebases onto the base. A rebase conflict goes
+   to a reviewed `Conflict` Fix if the worktree can move to the target. Otherwise the job stops with `mr_conflict`.
 9. **Ready**: the factory hands the job over to your checkout (`handed_over`), or leaves it in
    `ready_for_human_review`; you are notified. The notification names the last review's comments
    ("last review: 3 comments", or "last review failed"). See [Review and merge](review-and-merge.md).
@@ -182,13 +182,9 @@ Type in the composer and press **Send** (Ctrl+Enter), or:
 sf say my-app APP-12 "Use the date helper in src/util/date.ts instead of a new one."
 ```
 
-- In `working` on the workflow engine, it goes into the turn that runs: the Implementer reads it after
-  the command it runs now, and nothing is stopped. To stop the Implementer at once, pause the job
-  (`sf pause my-app APP-12`). On the classic engine the message waits in the session and becomes the
-  next turn.
-- In `awaiting_review` on the workflow engine, the page has no Send: send the message when the
-  reviews end. On the classic engine it starts a new turn right away, instead of the verdict; that
-  turn's iteration is reviewed and counted as in the next bullet.
+- In `working`, Send queues the message without stopping the agent. The current turn takes it
+  if it can. Otherwise the next working turn takes it. To stop the turn, use Pause (`sf pause my-app APP-12`).
+- In `awaiting_review`, the page has no Send. When reviews are on, wait for them to end.
 - In `needs_human` or `ready_for_human_review`, it starts a new turn right away
   (from `ready_for_human_review` the worktree is opened again from the branch, and the prepared
   commit is dropped: the change goes through review and Clean again). Its iteration is reviewed like
@@ -209,7 +205,7 @@ sf say my-app APP-12 "Use the date helper in src/util/date.ts instead of a new o
 
 | Action | Button | Command | Takes | What it does |
 | --- | --- | --- | --- | --- |
-| Pause | Pause | `sf pause my-app APP-12` | `working`, `awaiting_review` | Stops the turn, review or gate at once (an interrupted review round is thrown away, never a verdict). Worktree, branch, session, iterations and ledger stay. A paused job does not count as running. On the workflow engine a job in `preparing_mr` is paused too, except while its commit is made or it is handed over. |
+| Pause | Pause | `sf pause my-app APP-12` | `working`, `awaiting_review`, `preparing_mr` | Stops the turn, review or gate at once (an interrupted review round is thrown away, never a verdict). Worktree, branch, session, iterations and ledger stay. A paused job does not count as running. In `preparing_mr`, use Job ▾. Pause works only where preparation can resume. |
 | Resume | Resume | `sf resume my-app APP-12 [message…]` | `paused`, `waiting_limit` | Goes on where it stopped: the same session continues the turn (with your message, or "Continue where you stopped."), or the interrupted review round runs again (a message is refused then). A Task file you changed while paused goes to the Implementer as its diff and to the reviewers as the new file. MR preparation goes on at the step that was cut off, without a message and with the Task file it had. |
 | Restart | Restart… (with *Keep the files*) | `sf restart my-app APP-12 [--keep-files]` | `paused`, `waiting_limit`, `aborted`, `failed`, `needs_human` | A new job from the current Task file on a fresh worktree and branch; the old job is archived. Its branch is deleted only when it has no commits and was never pushed, else the restart is refused (`restart_refused`). `--keep-files` copies the old worktree's changed files into the new one first. |
 | Abort | Abort… (with *Also discard*) | `sf abort my-app APP-12 [--discard]` | every state that has not ended | Ends the job (`aborted`). The branch and the worktree stay (its path is printed); `--discard` removes both. On a handed-over job only without `--discard`: your checkout stays as it is. |

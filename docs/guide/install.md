@@ -248,7 +248,7 @@ with `sf watch` or the job's Stream).
      review and the Codex gate each gave a verdict, the MR text passes the MR rules, the branch is
      on `origin` at the prepared commit, and the dashboard answered with its token. The last line
      is `smoke: PASS, cost <USD>, gate <N> tokens`; exit code 0. With `SF_SANDBOX=off` the smoke
-     fails at the Implementer turn with `sandbox_unavailable`: the job's engine starts no agent
+     fails at the Implementer turn with `sandbox_unavailable`: the factory starts no agent
      without the sandbox.
    - **FAIL** names the step and the reason (`smoke: FAIL (<n> of 12 steps), …`, exit 1); the later
      steps are skipped, Cleanup always runs. A missing Codex fails the gate step but the run goes

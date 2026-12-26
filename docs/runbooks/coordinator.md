@@ -56,19 +56,22 @@ rule changes, change it here, through a pull request like any other change.
   `lands_after` ticket of another workspace, at most 1,200 words) starts without a plan check;
   every other one is checked by itself after its write, and you fix what the check finds before
   Start. Check on the board or `sf check-task <ws> <ticket>` runs one in any case.
-- **Task drafts by Codex (since 2026-12-07).** For a ticket that needs a plan check, Codex does the
-  reading and the first draft, and the coordinator decides:
-  1. A read-only code map: `codex exec --sandbox read-only -C <checkout> --ephemeral
-     -m gpt-6.2-sol -c model_reasoning_effort=high -o <report> "<prompt>"`, in the background. Read
-     only the report. Ask for English.
-  2. Settle the open decisions with the user and write them into a brief, with "trace the code
-     before you write".
-  3. Codex drafts the Task in a `git archive` export of the base (`--sandbox workspace-write
-     --skip-git-repo-check -C <export>`), never in the checkout.
-  4. Read the draft, copy it to `.software-factory/`, run one `sf check-task`. Codex revises from a
-     file with the findings and your decisions on them.
-  In a trial of four writers on one brief, `gpt-6.2-sol` had 1 major at the first check in 5 minutes
-  of writing, a Claude subagent 3 in 29 minutes, and the Terra model 1 blocker and 5 majors.
+- **Drafts and first checks on Codex.** Codex reads the code, writes the draft, compares it with the
+  code and checks it first; you decide, and you read what it wrote.
+  1. A brief holds the settled decisions and the files to start from, with "trace the code before you
+     write". Codex runs in a worktree or an export of the base, never in the checkout. Settle open
+     decisions with the user before the draft.
+  2. Before the text goes into `.software-factory/`: its form, its scope and its quoted test titles by
+     script, then the factory's own plan-check prompt on Codex, about a minute. Correct what it finds
+     there, so that the official check runs once.
+  3. After two official checks that are not ready, put the open findings to the user.
+- **A prepared change for a large or mechanical Task.** Codex writes it in a worktree of yours on
+  today's main; you run its tests, and the whole suite once on GitHub. The Task's text does not name
+  it. When the job has started, send it the commit's id, with your answers to the plan check's
+  nits: the job reads the commit with `git show`, checks it and makes its own edits. Never tell it to
+  apply the commit in one go. On 2026-12-26 two such Tasks landed about half an hour after their
+  start, without a Fix. For Tasks that build on each other, keep the prepared changes as a chain of
+  commits and move it onto main right after each landing.
 - **Reviewers.** The Codex gate reviews every ticket. The Claude review runs only on tickets with
   `review: claude` in the front matter (`SF_CLAUDE_REVIEW=ticket`): give it to every change of the
   workflow engine, authentication, the sandbox or the state format, and to the product tickets the
@@ -125,7 +128,7 @@ rule changes, change it here, through a pull request like any other change.
     (`batch <selector> <answer> <answered_at>`), close the question with
     `sf coordinator answered <id>`. `decision_batch_stale` means the proposals changed: list them
     again, display the new ones and ask anew; never resend the old answer.
-  - Proposed points (a workflow workspace, a Task without `points:`): wait until `task_check`
+  - Proposed points (a Task without `points:`): wait until `task_check`
     reports neither `running` nor `pending`. Show the user its `points_proposal`: the proposed
     value (or the split advice) and the reason. For a numeric proposal, take both digests from it:
     `points_proposal.sha256` (the Task file's own sha256, not the top-level `sha256`) and
@@ -145,7 +148,7 @@ rule changes, change it here, through a pull request like any other change.
     what waits for the user, what stopped and why), then start it again. When it exits 1 (sf serve
     stopped, is updating or did not answer), start it again once `sf info` answers. A "status?" in
     the chat still gets its answer in the chat.
-- How many jobs run at once is the user's decision (`sf queue limit N`): three, and five while the
+- How many jobs run at once is the user's decision (`sf queue limit N`): three, and more while the
   holiday offer runs (until 2027-01-04).
 - The run queue starts tickets by itself (`sf queue add <ws> <ticket>`, `sf queue list`,
   `sf queue limit N`); it starts a ticket only when its plan check says ready or is not needed
@@ -154,9 +157,9 @@ rule changes, change it here, through a pull request like any other change.
   the merge, the branch's deletion and the archive of its job and Task file. While a landing's check
   runs, merge nothing else: the check would have to run again. By hand, when a landing stopped:
   1. Do not edit its `mr.md`: the push must carry exactly the prepared commit's message (SF-080).
-  2. `sf mr create software-factory <ticket> --commit <prepared commit, the full OID>` (a job of the
-     workflow engine pushes only with it), then `sf mr merge software-factory <ticket>`. When the job
-     stopped because the prepared change differs from the reviewed one, read that difference first.
+  2. `sf mr create software-factory <ticket> --commit <prepared commit, the full OID>` (the job pushes only
+     with it), then `sf mr merge software-factory <ticket>`. When the job stopped because the
+     prepared change differs from the reviewed one, read that difference first.
      The merge runs the whole tests on the merge, unless the job already passed them on the same
      tree.
   3. Only after the merge succeeded: `sf handed-done software-factory <ticket> --merged`. It closes
@@ -177,13 +180,12 @@ rule changes, change it here, through a pull request like any other change.
 - Add a new key to `workspaces.json` or a settings file only when no job that started before the install
   update is still running: a runner keeps the code it started with, and an unknown key stops it.
   Check it before the edit: every `cli.js run` process in `ps -eo pid,lstart,args` started after
-  the update. `sf update` drains by pausing and resuming the jobs, those of the workflow engine in
-  MR preparation included (since SF-520). It does not wait for a landing's own check: the restart
-  cuts that off, and the landing begins it again.
+  the update. `sf update` asks working, reviewing and preparing jobs to pause. It repeats refused
+  requests while it waits and resumes the jobs it paused. A landing's own check is cut off at
+  restart and the landing begins it again.
 - **A landed fix is not in force until it is installed.** Before you answer a decision, send a
   message or press Go on, read what the installed version does
-  (`git -C ~/.local/lib/software-factory log -1`): on 2026-12-23 an answer moved a job to the classic
-  engine although the repair was already on main. Install a fix for lost time at once.
+  (`git -C ~/.local/lib/software-factory log -1`). Install a fix for lost time at once.
 - A merge check that fails on main (a conflict, or the test command on the merge, twice) goes back to
   the job's own Implementer by itself: a conflict turn or a Fix, the reviews, the tests, and the
   same merge request (SF-499-3). Leave it alone. Only when that recovery is refused
@@ -202,12 +204,11 @@ rule changes, change it here, through a pull request like any other change.
 - When a job stops (`needs_human`), read the reason first. A gate that keeps finding ever narrower
   items is churn: send the one item worth fixing as a message, then Accept; do not pay for more
   rounds. A turn that hits the turn limit while making progress is resumed with a message.
-- **To tell a working job something,** send it: `sf say <ws> <ticket> "<message>"`. On the workflow
-  engine the message goes into the turn that runs, and nothing is stopped; during a review round wait
-  for its end. When the Task file changes too, pause the job, wait for `paused`, change the file, then
+- **To tell a working job something,** use `sf say <ws> <ticket> "<message>"`. The current turn
+  takes it if it can, otherwise the next turn does. During a review, wait for its end. When the
+  Task file changes too, pause the job, wait for `paused`, change the file, then
   `sf resume <ws> <ticket> "<message>"`: the change goes to the Implementer as a diff and to the
-  reviewers as the new file. After every command at a stop, read
-  `workflow_superseded` in the job's `job.json`: it says when a job moved to the classic engine.
+  reviewers as the new file.
 - **When the same kind of finding comes back, look at the Task first.** A rule that is too strict or
   that contradicts itself makes the rounds; change the rule and say so in the message.
 - **Follow through, above all with a deadline.** Every job sent off (`sf say`, `sf queue add`, a
@@ -275,6 +276,10 @@ the user asks; never discard their files.
 
 - Keep the coordinator's context lean: background watchers instead of polling, short summaries,
   few screenshots (prefer page text and JavaScript checks), short chat updates.
+- Every reply reads the whole chat again, so a command that only looks at a state is the most
+  expensive kind. Wait in a background command that ends at the change, join independent looks in one
+  reply, write long output to a file and read the part you need. On 2026-12-26 one command in five
+  was such a look, and one long output in six was half of all the text read.
 - `SF_MAX_TURNS=300` is set in `machine.env` (2026-11-05): big tickets need more than 150 steps.
 
 ## The user's preferences for the dashboard

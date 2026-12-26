@@ -11,10 +11,9 @@ a notification, and the job is either **handed over** to your checkout (`handed_
 
 ## The last review's comments
 
-Where the workflow file [names a skill for the last review](configuration.md#the-agents-skills) or, without
-a list there, the workspace has a [`last_review_skill`](configuration.md#the-workspace-registry-workspacesjson),
-a last, advisory review reads the clean change the way your skill says and leaves comments, each on
-a file and line, and one note.
+When preparation reaches an enabled [last review](configuration.md#the-agents-skills), it reads
+the clean change and leaves a note and comments on files and lines. The comments are advisory by
+default. A workflow with `last_review_comments` can hold delivery while you decide what to fix.
 
 - **Where they wait.** While the job waits for you at the iteration it reviewed, its comments are
   in the panel at the top of the job's Stream: the note first, then the comments grouped by kind
@@ -27,9 +26,8 @@ a file and line, and one note.
   follow: a turn, then the reviews.
 - **Dismiss** (one, or **Dismiss all**) drops them; nothing is sent.
 - Nothing of the last review goes into the MR text.
-- A last review that failed or ran out of time shows as such in the panel, without buttons. It ran
-  twice: the second failure stopped the job with `last_review_failed` before the commit; Retry runs
-  it again.
+- A failed last review appears without comment buttons. At `last_review_failed`, Retry runs the
+  step again.
 
 ## 1. The hand-over to your checkout
 
@@ -80,8 +78,8 @@ It is read when the job is ready, so a change applies to running jobs too.
 | --- | --- | --- | --- |
 | push it yourself | *I opened the MR myself* (after your push) | `sf handed-done my-app APP-12` | Commit (edit the message as you like), push from your IDE, open the merge request on the host. The factory marks the job `pushed` once `origin` has the branch with a commit that descends from the base; the job's page also notices your push by itself (it asks `origin` at most once a minute). Refused with `not_pushed` until then. |
 | say you merged it | **Merged — archive** (on the card and in the job's panel; also on a pushed job's Done card and page) | `sf handed-done my-app APP-12 --merged` | You merged the changes, any way: a merge request on the host, another branch name, straight into the main branch; the branch may already be deleted. Press it twice: the first click arms it ("Click again to archive"), a second click within 4 seconds runs it. The job is marked merged and archived in one step, without the factory asking `origin` or the host: the commit template and the prefilled message go from your checkout as after a push, the worktree goes and the Task file moves to the archive. Your branch, commits and edits stay, and no branch is deleted anywhere. From another device the same two clicks confirm it; no ticket is typed. |
-| let the factory push | **Approve…** | `sf approve my-app APP-12` | Without a commit of yours, the factory pushes its own commit and moves your branch to it ("Pushed the factory's commit …"); your uncommitted edits stay local and are not pushed. With your own commits on top of the base, it pushes the branch as it is ("Pushed your commit …"). |
-| have the factory push and open the MR | **Create merge request** | `sf mr create my-app APP-12` | The push, then the merge request on GitHub or GitLab (below). |
+| let the factory push | **Approve…** | `sf approve my-app APP-12 --commit <full OID>` | Without a commit of yours, the factory pushes its own commit and moves your branch to it ("Pushed the factory's commit …"); your uncommitted edits stay local and are not pushed. With your own commits on top of the base, it pushes the branch as it is ("Pushed your commit …"). |
+| have the factory push and open the MR | **Create merge request** | `sf mr create my-app APP-12 --commit <full OID>` | The push, then the merge request on GitHub or GitLab (below). |
 | ask the Implementer for changes | **Ask for changes** (the composer's Send) | `sf say my-app APP-12 "<message>"` | Your edits go back into the job (below), and a new turn starts. |
 | have a small fix made quickly | **Quick fix** (beside Send on a ready job; beside Ask for changes in the hand-over panel) | `sf quickfix my-app APP-12 "<message>"` | Ask for changes, one turn, then MR preparation with no review round while the change stays small; the job comes back to your checkout (Quick fix, below). |
 | give the job back to the factory | **Take it back** | `sf takeback my-app APP-12` | Your checkout returns to the branch it was on, the job goes back to `ready_for_human_review` with its worktree. Only while your checkout is as the factory left it (`takeback_changed` otherwise). |
@@ -137,22 +135,20 @@ the lines under `Not checked:` and the checks of the MR rules. The bar has:
   workspace's host has no token);
 - *Save* (Ctrl+S) and *Reset to factory text* for the MR text.
 
-Every Approve and Create merge request from the dashboard carries the job's run and the full
-prepared commit the page shows. A job on the workflow engine pushes only that commit of that run:
-a push without them, or after the job or its commit changed, is refused with
-`push_approval_required` before anything is sent. This includes a tip you pushed as it is, and
-your own commits on a handed-over branch. Approve that exact commit in the terminal with
-`sf approve --commit <full OID>`; the refusal names the commit. A classic job pushes as before. The
-automatic landing's push is approved by your standing delegation: it sends the run and the
-prepared commit it verified.
+When the dashboard pushes, it sends the job's run and the full OID of the commit you chose.
+That may be the prepared commit, an edited tip or your own commit on a handed-over branch.
+From another device, you also confirm the ticket. Opening an MR for an already pushed branch
+needs no push approval. A missing or stale approval is refused with `push_approval_required`.
+Approve the exact commit in the terminal with
+`sf approve --commit <full OID>`; the refusal names the commit. The automatic landing's push is
+approved by your standing delegation: it sends the run and the prepared commit it verified.
 
 **The commands:**
 
 ```sh
-sf approve my-app APP-12            # push the branch prepared at Clean
-sf approve my-app APP-12 --as-is    # push a branch tip you changed by hand
-sf approve my-app APP-12 --commit <full commit OID>   # approve the exact commit pushed (a workflow job pushes only with it)
-sf mr create my-app APP-12          # open the merge request (from ready_for_human_review: push first; --commit as sf approve's)
+sf approve my-app APP-12 --commit <full commit OID>           # push the branch prepared at Clean
+sf approve my-app APP-12 --as-is --commit <full commit OID>   # push a tip you changed by hand
+sf mr create my-app APP-12 --commit <full commit OID>         # push and open the merge request
 sf mr status my-app APP-12          # open, merged or closed, mergeable or why not, the checks (finds one you opened yourself)
 sf mr merge my-app APP-12           # merge it through the host's API (a merge commit)
 ```
@@ -206,7 +202,8 @@ headings of its own, a workspace says where that part stands, or leaves it out. 
 words:
 
 - "Tests: passed in 1 min 15 s."
-- "End-to-end tests: failed." or "Tests: could not run.", when you accepted that.
+- "End-to-end tests: failed.", when you accepted that.
+- "Tests: could not run.", in an earlier run's MR text.
 - "Tests: passed in 14 min 58 s in an earlier run on the same tree; not run again.", for a result taken
   over from an earlier run of the job on the same files.
 

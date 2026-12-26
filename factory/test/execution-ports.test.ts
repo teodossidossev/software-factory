@@ -41,7 +41,7 @@ import { questionResult, recordImplementerResult } from '../src/implementer-resu
 import { exists } from '../src/execution/shared.js';
 import { jobActions, stopFields, WORKFLOW_COMMAND_SANDBOX_STOP } from '../src/stops.js';
 import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
-import type { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { positionOf, type WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { continueCommandChecks, retriedCheck } from '../src/execution/workflow-command-adapters.js';
 import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
@@ -194,7 +194,7 @@ test('the dispatch refuses a command its workflow\'s side has no route for, what
     for (const [request, name] of requests) {
       const { classic, side, calls } = routed();
       const dispatch = (select: typeof workflowAll, extra: Partial<Job> = {}): WorkflowDispatch =>
-        new WorkflowDispatch(classic, side, select, async () => job('R-1', { state, ...extra }), async () => assert.fail('the run is not pinned'));
+        new WorkflowDispatch(classic, side, select, async () => job('R-1', { state, ...extra }), async () => assert.fail('nothing is continued'));
       await assert.rejects(dispatch(workflowAll).apply(request), { code: 'invalid_state', message: `The workflow engine has no route for ${name} here. Nothing was changed. ${request.kind === 'say' ? message : other}`.trimEnd() });
       assert.deepEqual(calls.splice(0).filter((call) => !call.startsWith('workflow:')), []);
       for (const before of [dispatch(jobEngine), dispatch(workflowAll, { workflow_superseded: 'move' })]) {
@@ -206,7 +206,7 @@ test('the dispatch refuses a command its workflow\'s side has no route for, what
   const { classic, side, calls } = routed();
   const meanwhile = (left: Partial<Job>): WorkflowDispatch => {
     let current = job('R-1', { state: 'needs_human' });
-    return new WorkflowDispatch(classic, { ...side, command: async () => ((current = job('R-1', left)), { kind: 'fallback' }) }, workflowAll, async () => current, async () => assert.fail('the run is not pinned'));
+    return new WorkflowDispatch(classic, { ...side, command: async () => ((current = job('R-1', left)), { kind: 'fallback' }) }, workflowAll, async () => current, async () => assert.fail('nothing is continued'));
   };
   await assert.rejects(meanwhile({ state: 'awaiting_review' }).apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: `The workflow engine has no route for a message here. Nothing was changed. ${wait}` });
   assert.deepEqual(await meanwhile({ state: 'needs_human', workflow_superseded: 'delivery' }).apply({ kind: 'retry' }), { classic: 'retry' });
@@ -242,13 +242,13 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
     'workflow:limitReset', 'workflow:recover',
   ]);
   // A declared command's decision is the reply: the classic command never runs. A stock edge's
-  // continuation runs the classic handler as its adapter, with its key and the request's ID, never pinned.
+  // continuation runs the classic handler as its adapter, with its key and the request's ID.
   const decided = routed('decided');
   assert.deepEqual(await new WorkflowDispatch(decided.classic, decided.side, workflowAll, async () => job('R-1')).apply({ kind: 'retry' }), { decided: 'retry' });
   const continued = routed('continue');
   const adapters: string[] = [];
   const dispatch = new WorkflowDispatch(continued.classic, continued.side, workflowAll, async () => job('R-1', { state: 'needs_human' }),
-    async () => assert.fail('a continuation is never pinned'), async (_job, key, work) => (adapters.push(key), work()));
+    async (_job, key, work) => (adapters.push(key), work()));
   assert.deepEqual(await dispatch.apply({ kind: 'accept' }, 'request-1'), { classic: 'accept' });
   assert.deepEqual([decided.calls, continued.calls, adapters], [['workflow:command:retry'], ['workflow:command:accept:request-1', 'classic:accept'], ['command:accept:request-1']]);
   // A job that is gone is classic's to refuse.
@@ -257,16 +257,16 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
   assert.deepEqual(gone.calls, ['classic:review']);
 });
 
-test('the dispatch asks the workflow\'s side for the key of a part\'s move first and runs the classic handler under it, never pinned; its refusal runs nothing; a classic and a pinned run go straight to the classic handler', async () => {
+test('the dispatch asks the workflow\'s side for the key of a part\'s move first and runs the classic handler under it; its refusal runs nothing; a classic and a pinned run go straight to the classic handler', async () => {
   const ready = { state: 'ready_for_human_review' } as const;
   const { classic, side, calls } = routed();
-  const under: WorkflowDispatch = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1', ready), async () => assert.fail('a move is never pinned'),
+  const under: WorkflowDispatch = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1', ready),
     async (_job, key, work) => (calls.push(`continue:${key}`), work()));
   assert.deepEqual([await under.apply({ kind: 'move' }), calls.splice(0)], [{ classic: 'move' }, ['workflow:move', 'continue:command:clean:attempt-1', 'classic:move']]);
   const refusal = new FactoryError('invalid_state', 'no');
-  await assert.rejects(new WorkflowDispatch(classic, { ...side, move: () => Promise.reject(refusal) }, workflowAll, async () => job('R-1', ready), undefined, async () => assert.fail('nothing is continued')).apply({ kind: 'move' }), refusal);
+  await assert.rejects(new WorkflowDispatch(classic, { ...side, move: () => Promise.reject(refusal) }, workflowAll, async () => job('R-1', ready), async () => assert.fail('nothing is continued')).apply({ kind: 'move' }), refusal);
   for (const [select, extra] of [[jobEngine, {}], [workflowAll, { workflow_superseded: 'move' }]] as const) {
-    const straight = new WorkflowDispatch(classic, side, select, async () => job('R-1', { ...ready, ...extra }), async () => assert.fail('the run is not pinned'), async () => assert.fail('nothing is continued'));
+    const straight = new WorkflowDispatch(classic, side, select, async () => job('R-1', { ...ready, ...extra }), async () => assert.fail('nothing is continued'));
     assert.deepEqual([await straight.apply({ kind: 'move' }), calls.splice(0)], [{ classic: 'move' }, ['classic:move']]);
   }
 });
@@ -282,7 +282,7 @@ test('the dispatch hands a message to a working job on the workflow engine to te
     side.command = async (...args) => (move(), evaluated(...args));
     side.reconcile = async (request) => (calls.push(`workflow:reconcile:${request?.kind}`), Promise.reject(new Error('The checkpoint cannot be read.')));
     const tellWorking = async ({ id, message }: { id: string; message: string }) => (calls.push(`classic:tellWorking:${id}:${message}`), move(), answers.shift());
-    return { calls, dispatch: new WorkflowDispatch({ ...classic, tellWorking }, side, select, async () => job('R-1', jobs[0]), async () => assert.fail('the run is not pinned'), async (_job, _key, work) => work()) };
+    return { calls, dispatch: new WorkflowDispatch({ ...classic, tellWorking }, side, select, async () => job('R-1', jobs[0]), async (_job, _key, work) => work()) };
   };
   const told = { state: 'working', queued: false } as const;
   const asked = 'classic:tellWorking:q-1:Name the reader.';
@@ -314,7 +314,7 @@ test('the dispatch hands a message to a working job on the workflow engine to te
   }
 });
 
-test('the dispatch hands a decision answer to the workflow\'s side alone: a classic run refuses it; a classic-route continuation takes the workflow\'s own command route, never pinned, and is then carried out; one it misses is refused, the job back at its decision stop', async () => {
+test('the dispatch hands a decision answer to the workflow\'s side alone: a classic run refuses it; a classic-route continuation takes the workflow\'s own command route and is then carried out; one it misses is refused, the job back at its decision stop', async () => {
   const answer = { kind: 'resolve_decision' as const, request: 'a'.repeat(64), head: null, action: 'stop', payload: null, reason: 'r', actor: 'user' as const };
   const flow = routed();
   assert.deepEqual(await new WorkflowDispatch(flow.classic, flow.side, workflowAll, async () => job('D-1', { state: 'needs_human' })).apply(answer), { request_id: '', resolution_id: '', state: 'aborted' });
@@ -326,42 +326,42 @@ test('the dispatch hands a decision answer to the workflow\'s side alone: a clas
     assert.deepEqual(classic.calls, []);
   }
   // A classic-route continuation (carried: what its resolution leaves) through a side whose command
-  // comes to route: the calls, the pins and the adapters' keys.
+  // comes to route: the calls and the adapters' keys.
   type Carried = NonNullable<Awaited<ReturnType<WorkflowSide['resolveDecision']>>['classic']>;
-  const carriedOut = async (route: Parameters<typeof routed>[0], carried: Partial<Carried> = {}, change: (made: ReturnType<typeof routed>) => void = () => undefined): Promise<{ reply: unknown; calls: string[]; pins: string[]; adapters: string[] }> => {
+  const carriedOut = async (route: Parameters<typeof routed>[0], carried: Partial<Carried> = {}, change: (made: ReturnType<typeof routed>) => void = () => undefined): Promise<{ reply: unknown; calls: string[]; adapters: string[] }> => {
     const made = routed(route);
     made.side.resolveDecision = async () => (made.calls.push('workflow:resolveDecision'), { result: { request_id: 'r', resolution_id: 's', state: 'needs_human' }, classic: { key: 'decision:s', kind: 'accept', ...carried } });
     change(made);
-    const pins: string[] = [];
     const adapters: string[] = [];
-    const dispatch = new WorkflowDispatch(made.classic, made.side, workflowAll, async () => job('D-1', { state: 'needs_human' }), async (_job, kind, work) => (pins.push(kind), work()), async (_job, key, work) => (adapters.push(key), work()));
+    const dispatch = new WorkflowDispatch(made.classic, made.side, workflowAll, async () => job('D-1', { state: 'needs_human' }), async (_job, key, work) => (adapters.push(key), work()));
     const reply = await dispatch.apply(answer).catch((error: unknown) => (error instanceof FactoryError ? `${error.code}: ${error.message}` : Promise.reject(error)));
-    return { reply, calls: made.calls, pins, adapters };
+    return { reply, calls: made.calls, adapters };
   };
   const receipt = { request_id: 'r', resolution_id: 's', state: 'needs_human' };
   const continued = `workflow:classicContinued:${answer.request}:decision:s`;
   const refused = `workflow:classicRefused:${answer.request}`;
   const refusal = (name: string): string => `invalid_state: The workflow engine has no route for ${name} here. Nothing was changed. Choose another answer, or start again with the files: sf abort app D-1, then sf restart app D-1 --keep-files.`;
   // Routed: a stock edge's native command as its continuation's adapter, a declared decision's outcome alone.
-  assert.deepEqual(await carriedOut('continue'), { reply: receipt, calls: ['workflow:resolveDecision', 'workflow:command:accept', 'classic:accept', continued], pins: [], adapters: ['command:accept:undefined'] });
-  assert.deepEqual(await carriedOut('decided'), { reply: receipt, calls: ['workflow:resolveDecision', 'workflow:command:accept', continued], pins: [], adapters: [] });
+  assert.deepEqual(await carriedOut('continue'), { reply: receipt, calls: ['workflow:resolveDecision', 'workflow:command:accept', 'classic:accept', continued], adapters: ['command:accept:undefined'] });
+  // A Retry's too, an opted-in e2e step's among them.
+  assert.deepEqual(await carriedOut('continue', { kind: 'retry' }), { reply: receipt, calls: ['workflow:resolveDecision', 'workflow:command:retry', 'classic:retry', continued], adapters: ['command:retry:undefined'] });
+  assert.deepEqual(await carriedOut('decided'), { reply: receipt, calls: ['workflow:resolveDecision', 'workflow:command:accept', continued], adapters: [] });
   // A miss is refused, the native command never run.
   for (const [kind, name] of [['accept', 'Accept'], ['simplify', 'Simplify'], ['retry', 'Retry']] as const) {
-    assert.deepEqual(await carriedOut('fallback', { kind }), { reply: refusal(name), calls: ['workflow:resolveDecision', `workflow:command:${kind}`, refused], pins: [], adapters: [] });
+    assert.deepEqual(await carriedOut('fallback', { kind }), { reply: refusal(name), calls: ['workflow:resolveDecision', `workflow:command:${kind}`, refused], adapters: [] });
   }
-  // On a run pinned to classic before (native), the native command goes on in the answer's journal, no edge looked for; but the
-  // Retry of an opted-in e2e step's request (workflowRetry), which the routed edge alone carries.
-  assert.deepEqual(await carriedOut('continue', { native: true }), { reply: receipt, calls: ['workflow:resolveDecision', 'classic:accept', continued], pins: ['command'], adapters: [] });
-  const opted = (made: ReturnType<typeof routed>): void => void (made.side.workflowRetry = async () => true);
-  assert.deepEqual((await carriedOut('continue', { kind: 'retry', native: true }, opted)).adapters, ['command:retry:undefined']);
-  assert.deepEqual(await carriedOut('fallback', { kind: 'retry', native: true }, opted), { reply: refusal('Retry'), calls: ['workflow:resolveDecision', 'workflow:command:retry', refused], pins: [], adapters: [] });
+  // A Retry that runs its held step again (heldStep) is that step's outcome; one that runs Clean again (native) is the classic
+  // handler's; no command is evaluated for either.
+  const heldAs = (held: { state: Job['state'] } | 'native') => (made: ReturnType<typeof routed>): void => void (made.side.heldStep = async () => held);
+  assert.deepEqual(await carriedOut('continue', { kind: 'retry' }, heldAs({ state: 'preparing_mr' })), { reply: { ...receipt, state: 'preparing_mr' }, calls: ['workflow:resolveDecision', continued], adapters: [] });
+  assert.deepEqual(await carriedOut('continue', { kind: 'retry' }, heldAs('native')), { reply: receipt, calls: ['workflow:resolveDecision', 'classic:retry', continued], adapters: [] });
   // A refusal, the command's own checks' (never handed to the native command) or the native command's: the job back
   // at its decision stop (the workflow side's classicRefused), then the reply; never carried out.
   const no = async (): Promise<never> => {
     throw new FactoryError('invalid_state', 'No.');
   };
-  assert.deepEqual(await carriedOut('continue', {}, (made) => void (made.side.command = no)), { reply: 'invalid_state: No.', calls: ['workflow:resolveDecision', refused], pins: [], adapters: [] });
-  assert.deepEqual(await carriedOut('continue', {}, (made) => void (made.classic.apply = no)), { reply: 'invalid_state: No.', calls: ['workflow:resolveDecision', 'workflow:command:accept', refused], pins: [], adapters: ['command:accept:undefined'] });
+  assert.deepEqual(await carriedOut('continue', {}, (made) => void (made.side.command = no)), { reply: 'invalid_state: No.', calls: ['workflow:resolveDecision', refused], adapters: [] });
+  assert.deepEqual(await carriedOut('continue', {}, (made) => void (made.classic.apply = no)), { reply: 'invalid_state: No.', calls: ['workflow:resolveDecision', 'workflow:command:accept', refused], adapters: ['command:accept:undefined'] });
 });
 
 test('MR preparation\'s command steps: a workflow Retry\'s check runs even when its record settles it (an Accept over its unavailable run), the test run fresh (no earlier pass taken over); an ordinary preparation skips a settled check, but runs a stale pass on an older merge', async () => {
@@ -687,8 +687,8 @@ test('a declared command: the owner rechecks the classic guards first; the curso
     await assert.rejects(side.command(proved.current, { kind: 'accept' }, 'accept'), { code: 'invalid_state', message: /^An Accept counts only over a proved failure/u });
     assert.deepEqual(await store.load(), before);
     assert.equal((await jobs.read('app', 'D-1'))!.workflow_decision, undefined);
-    // An undeclared command its guard lets through is the classic handler's; the side pins nothing
-    // (the dispatch pins at the handler's first change).
+    // An undeclared command its guard lets through has no route on the workflow's side: nothing is pinned
+    // (the dispatch refuses it).
     assert.deepEqual(await side.command((await jobs.read('app', 'D-1'))!, { kind: 'review' }, 'review'), { kind: 'fallback' });
     assert.equal((await jobs.read('app', 'D-1'))!.workflow_superseded, undefined);
     assert.deepEqual(guarded, ['D-1:accept', 'D-1:review', 'D-1:accept', 'D-1:accept', 'D-1:review']);
@@ -1468,7 +1468,7 @@ test('a pinned run stays pinned: a later write of the same run without workflow_
   assert.equal((await jobs.read('app', 'K-1'))!.workflow_superseded, undefined);
 });
 
-test('Core\'s pending pin: recorded once, just before work\'s first change of the job\'s files (an event append is none); work that changes nothing leaves the run unpinned', async () => {
+test('Core\'s write hook: a staged stock continuation is applied once, just before its work\'s first change of the job\'s files (an event append is none); work that refuses before any change leaves it unapplied', async () => {
   const { root, jobs, ports } = await workflowPorts(workflowAll);
   const running = job('N-1', { state: 'needs_human', iteration: 1, worktree: '/work/app' });
   await jobs.write(running);
@@ -1478,25 +1478,51 @@ test('Core\'s pending pin: recorded once, just before work\'s first change of th
   try {
     const store = await checkpointStore(ports, running);
     const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
-    await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const start = { stepId: 'implement', attempt: null, iterations: 0, edgeUses: {} };
+    await store.initialize(start, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const attempt = (await store.beginAttempt(start, '2026-11-08T10:00:00.000Z', ['claude'])).position.attempt!;
+    const position = positionOf(await store.completeAttempt({ stepId: 'implement', attempt, status: 'needs_human', findings: [] }, {}));
     const core = new Core({ stateDir: root } as Config, async () => assert.fail('no registry'), () => undefined, '', { runner: { workspace: 'app', ticket: 'N-1' }, engine: workflowAll });
-    await assert.rejects(core.pinOnFirstChange(running, 'command', async () => {
+    const key = `command:retry:${attempt}`;
+    const stage = () => store.stageContinuation(key, {
+      action: 'retry', original_stop: { code: 'tests_unavailable', message: 'm' }, continued_at: null, route: 'workflow', destination_attempt: null,
+      decision: { source: position, findings: [], iterationDelta: 0, kind: 'retry', to: 'implement', rule: { kind: 'edge', edgeId: 'again', edgeIndex: 0 } },
+    });
+    // What the hook finds each time it runs, on Core's own applyInFlight: whether the change that asked for it is there, and the decision applied once it returns.
+    const appliedNow = async (): Promise<string[]> => (await store.load())!.decisions.applied;
+    const hooked: Array<[boolean, string[]]> = [];
+    const ledger = join(jobs.dir('app', 'N-1'), 'ledger.json');
+    const applyInFlight = core.applyInFlight.bind(core);
+    core.applyInFlight = async (scope) => {
+      const written = await exists(ledger);
+      await applyInFlight(scope);
+      hooked.push([written, await appliedNow()]);
+    };
+    await stage();
+    await assert.rejects(core.continueOnFirstChange(running, key, async () => {
       await core.jobs.appendEvent('app', 'N-1', { ts: '2026-11-08T10:00:00.000Z', iteration: 1, type: 'note' } as never);
+      assert.deepEqual([hooked, await appliedNow()], [[], []]);
       throw new FactoryError('invalid_state', 'refused');
     }), { code: 'invalid_state' });
-    assert.equal((await jobs.read('app', 'N-1'))!.workflow_superseded, undefined);
-    assert.equal((await store.load())!.superseded, undefined);
-    // The first change pins; the stale job written after it keeps the pin.
-    await core.pinOnFirstChange(running, 'command', async () => {
+    const refused = (await store.load())!;
+    assert.deepEqual([hooked, refused.decisions, refused.continuations?.[key], positionOf(refused)], [[], { pending: null, last: null, applied: [] }, undefined, position]);
+    // The first change applies it before it is made; the ones after it apply nothing more.
+    await stage();
+    await core.continueOnFirstChange(running, key, async () => {
+      await core.jobs.appendEvent('app', 'N-1', { ts: '2026-11-08T10:00:01.000Z', iteration: 1, type: 'note' } as never);
+      assert.deepEqual([hooked, await appliedNow()], [[], []]);
       await core.jobs.writeLedger('app', 'N-1', []);
-      assert.equal((await jobs.read('app', 'N-1'))!.workflow_superseded, 'command');
+      assert.deepEqual(hooked, [[false, [key]]]);
       await core.jobs.write({ ...running, state: 'needs_human', iteration: 1 });
+      assert.deepEqual(hooked, [[false, [key]], [true, [key]]]);
     });
-    assert.equal((await jobs.read('app', 'N-1'))!.workflow_superseded, 'command');
-    assert.equal((await store.load())!.superseded, 'command');
-    // Once settled, nothing is pending: a later change pins nothing more.
+    const carried = (await store.load())!;
+    assert.notEqual(carried.position.attempt, attempt);
+    assert.deepEqual([carried.decisions.applied, carried.position.stepId, Object.keys(carried.attempts), carried.continuations![key]!.continued_at !== null], [[key], 'implement', [attempt, carried.position.attempt], true]);
+    // Carried out, nothing is in flight: a later change applies nothing.
     await core.jobs.writeLedger('app', 'N-1', []);
-    assert.equal((await store.load())!.superseded, 'command');
+    const after = (await store.load())!;
+    assert.deepEqual([after, after.superseded, (await jobs.read('app', 'N-1'))!.workflow_superseded], [carried, undefined, undefined]);
   } finally {
     await held.held.release();
   }

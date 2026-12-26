@@ -174,9 +174,8 @@ export async function restartRecheck(ports: WorkflowPorts, observed: Job): Promi
   }
 }
 
-// What a hook Stop's continuation never uses: it neither goes on nor publishes a decision.
+// What a hook Stop's continuation never uses: it publishes no decision.
 const NO_GOING_ON: DecisionContinuations = {
-  goOn: () => Promise.reject(new FactoryError('invalid_state', 'A Stop does not go on.')),
   publish: () => Promise.reject(new FactoryError('invalid_state', 'A Stop publishes no decision.')),
 };
 

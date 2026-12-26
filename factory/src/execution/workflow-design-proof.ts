@@ -47,7 +47,7 @@ import type { ClassicPair } from './workflow-dispatch.js';
 import { stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { completeHooked, completion } from './workflow-dispatch-hooks.js';
 import { checkpointStore, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
-import type { ReplayAdapters } from './workflow-dispatch-pickup.js';
+import type { AnswerRoute } from './workflow-dispatch-pickup.js';
 import type { StepOutcome } from './workflow-dispatch-steps.js';
 import { publishHalted } from './workflow-hook-holds.js';
 import { citablePaths, citesOnly, DESIGN_REVIEW, type PrincipleReviewEnd, publishedByReview, runPrincipleReview } from './workflow-principle-review.js';
@@ -362,10 +362,9 @@ export async function resumeHeldReview(ports: WorkflowPorts, job: Job, replay: (
 
 // The replay of a consumed decision's command (the pickup's route, workflow-dispatch-pickup.ts's
 // guardedReplay) with a held Design review's Retry taken as the live dispatch takes it, whoever
-// answered: the review run again on the workflow (resumeHeldReview, replay), never pinned. Any other
-// command goes by its route.
-type ReplayRoute = NonNullable<ReplayAdapters['replayClassic']>;
-export function heldReviewReplay(ports: WorkflowPorts, route: ReplayRoute | undefined, replay: ((job: Job) => Promise<void>) | undefined): ReplayRoute | undefined {
+// answered: the review run again on the workflow (resumeHeldReview, replay). Any other command goes by
+// its route.
+export function heldReviewReplay(ports: WorkflowPorts, route: AnswerRoute | undefined, replay: ((job: Job) => Promise<void>) | undefined): AnswerRoute | undefined {
   return route === undefined || replay === undefined ? route
     : async (job, key, kind) => (kind === 'retry' ? await ports.locks.locked(() => resumeHeldReview(ports, job, replay)) : undefined) ?? route(job, key, kind);
 }

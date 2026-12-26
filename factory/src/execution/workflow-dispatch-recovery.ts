@@ -25,16 +25,15 @@
 // A working job whose applied message is lost stops instead of running its turn again without it
 // (workflow-command.ts's refuseLostSay).
 //
-// The pin: a classic handler that changes a workflow job outside its workflow records, after its guards
-// and before it changes anything, the checkpoint's superseded and mirrors it on job.json
-// (workflow_superseded; at its first change of the job's files, Core.pinOnFirstChange). An automatic
-// landing's recovery, its push and its landing pin nothing (workflow-landing-recovery.ts), nor does a
-// part's move onto its base, which goes back to Clean on the workflow (workflow-command.ts's movePart). A
-// Guard Fix that the MR preparation of such a command selects pins the run itself, before it is written (delivery, pinGuardFix); any other Guard
-// Fix enters the frozen workflow's Fix step and pins nothing (workflow-guard-fix.ts). The run is
-// classic from the pin on, whatever the selector says; nothing unpins it. A message at a stop that
-// misses is no pin: it enters an Implementer step of the frozen workflow (workflow-command.ts), but
-// for the stops with a rule of their own.
+// The pin: the checkpoint's superseded, mirrored on job.json (workflow_superseded). The run is classic
+// from the pin on, whatever the selector says; nothing unpins it. A Guard Fix enters the frozen workflow's
+// Fix step and pins nothing (workflow-guard-fix.ts); on a run pinned in its checkpoint alone it writes the
+// mirror first (pinGuardFix). No command and no decision answer pins: one that no edge takes is refused
+// (workflow-dispatch.ts's noRoute, workflow-decision-continue.ts's noAnswerRoute), and a message at a stop
+// that misses enters an Implementer step of the frozen workflow (workflow-command.ts), but for the stops
+// with a rule of their own. An automatic landing's recovery, its push and its landing pin nothing
+// (workflow-landing-recovery.ts), nor does a part's move onto its base, which goes back to Clean on the
+// workflow (workflow-command.ts's movePart).
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
@@ -50,7 +49,7 @@ import { settleActive } from './workflow-sessions.js';
 import { enterReview, neverSent, ranInSession, toldWhole } from './workflow-guard-fix.js';
 import { evaluateSequential, type CommandKind, type WorkflowDecision } from '../workflow-evaluator.js';
 import { contextOf, recoverWorkflow, sessionUsable } from '../workflow-recovery.js';
-import { baselineRecovery, recoveredE2eStop, replaceUnfinished, workflowRetryOf } from './e2e-baseline.js';
+import { baselineRecovery, recoveredE2eStop, replaceUnfinished } from './e2e-baseline.js';
 import { type BatchRequest, confirmBatch, type Confirmed, replayAtStop, replayConfirmed } from './workflow-confirmation.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
@@ -68,7 +67,6 @@ import {
 import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
 import { hookStopOf } from '../workflow-hook-checkpoint.js';
 import { publishHookStop } from './workflow-hook-holds.js';
-import { withJournal } from './continuation-journal.js';
 import { carriedReplay, guardedReplay, recoveredUntestedStop, repairHeldPin, resumeGuardFix, stoppedUntested } from './workflow-dispatch-pickup.js';
 import { type FrozenLimits, frozenLimit } from './workflow-step-model.js';
 import { visualOutcome } from './workflow-visual.js';
@@ -220,9 +218,8 @@ export class WorkflowRecovery implements WorkflowSide {
   // the classic handler, which takes it): the pickup's first step, and the runner's before each
   // request. Invalid recovery data is the pickup's stop to report (Send refuses on it); any other
   // failure is logged. Then a confirmed batch's Yes a cut left at its stop (replayAtStop), and the consumed decisions a cut left
-  // in their journal, carried on from their saved resolutions (resumeDecisions): also on a run claimed on the workflow engine and
-  // pinned to classic since (its classic route's pin) or aborted (its Stop), whose other continuations are archival. request: the
-  // one the runner is about to judge.
+  // in their journal, carried on from their saved resolutions (resumeDecisions): also on an aborted run (its Stop), whose other
+  // continuations are archival; none on a run pinned to classic. request: the one the runner is about to judge.
   async reconcile(request?: RunnerRequest): Promise<void> {
     const { workspace, ticket } = this.#runnerJob();
     const open = await this.#ports.store.jobs.read(workspace, ticket);
@@ -241,8 +238,15 @@ export class WorkflowRecovery implements WorkflowSide {
     };
     await pickUpContinuations(this.#ports, open, withoutRefused(open, checkpoint), replaying && carriedReplay(checkpoint, restoredReplay(this.#ports, this.#continuations(), replaying)), checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
     await replayAtStop(this.#ports, this.#continuations(), open, { store: stopped.store, checkpoint }, this.#adapters.admit);
-    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, ...[this.#adapters.replayClassic, ...(replaying === undefined ? [] : [answerRoute((job, request, kind) => this.command(job, request, kind), replaying)])]
-      .map((route) => heldReviewReplay(this.#ports, guardedReplay(this.#ports, route, this.#adapters.replayClassic, (job) => this.heldStep(job, { kind: 'retry' })), this.#adapters.replayVisual && ((job) => ((this.#replayed = true), this.#adapters.replayVisual!(job))))));
+    // An answer's command by the route the live dispatch takes; a Retry that took the job off its stop launched its next step here.
+    const { retry, replayVisual } = this.#adapters;
+    const retried = retry && (async () => {
+      const answered = await retry();
+      this.#replayed ||= (await this.#ports.store.jobs.read(workspace, ticket))?.state !== 'needs_human';
+      return answered;
+    });
+    const route = guardedReplay(replaying && answerRoute((job, command, kind) => this.command(job, command, kind), replaying), retried, (job) => this.heldStep(job, { kind: 'retry' }));
+    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, heldReviewReplay(this.#ports, route, replayVisual && ((job) => ((this.#replayed = true), replayVisual(job)))));
     // A run pinned for its Guard Fix whose journal still owes the Fix's turn: sent now, keyed with it.
     await resumeGuardFix(this.#ports, this.#runnerJob(), this.#adapters.resend);
   }
@@ -469,11 +473,6 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // WorkflowSide.workflowRetry: the request's own record in the checkpoint, by workflowRetryRequest (none, or data that cannot be read: false).
-  workflowRetry(job: Job, requestId: string): Promise<boolean> {
-    return workflowRetryOf(this.#ports, job, requestId);
-  }
-
   // Send while the data is invalid refuses (workflow_recovery_invalid), after a pending decision's.
   // Send past the frozen budget refuses too (a cost stop is Stop-only: src/execution/workflow-budget.ts's refuseOverBudget).
   checkSend(job: Job): Promise<void> {
@@ -553,7 +552,7 @@ export class WorkflowRecovery implements WorkflowSide {
     return decisionContinuations(this.#adapters, (current, workflow, id, decision) => this.publish(current, workflow, id, decision), this.#recovering, () => (this.#replayed = true));
   }
 
-  // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing, nor is an answer the native budget stop refused (withoutRefused).
+  // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing, nor is an answer the native budget stop refused, or one left open on a pinned run (withoutRefused).
   async finalize(): Promise<void> {
     const { workspace, ticket } = this.#runnerJob();
     const job = await this.#ports.store.jobs.read(workspace, ticket);
@@ -574,11 +573,6 @@ export class WorkflowRecovery implements WorkflowSide {
   // A held Say's journal binding (src/execution/continuation-effects.ts's sayBindingOf).
   sayBinding(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined> {
     return sayBindingOf(this.#ports, job, id);
-  }
-
-  // A classic route's native command run in its continuation's journal.
-  journal<T>(job: Job, key: string, work: () => Promise<T>): Promise<T> {
-    return withJournal(this.#store.jobs, this.#ports.settings.config.stateDir, job, key, work);
   }
 
   // Go on at a review round's hold (agent-holds.ts's heldRoundGoOn; loaded when asked: agent-holds.ts reads this module).
@@ -619,12 +613,12 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // A classic-route continuation whose native command ran: it and its request carried out, under the lock.
+  // A classic-route continuation whose command ran: it and its request carried out, under the lock.
   classicContinued(job: Job, requestId: string, key: string): Promise<void> {
     return this.#ports.locks.locked(() => classicRouteEnded(this.#ports, job, requestId, key));
   }
 
-  // A classic-route continuation whose native command refused, under the lock (classicRouteEnded).
+  // A classic-route continuation whose command was refused, under the lock (classicRouteEnded).
   classicRefused(job: Job, requestId: string): Promise<void> {
     return this.#ports.locks.locked(() => classicRouteEnded(this.#ports, job, requestId));
   }

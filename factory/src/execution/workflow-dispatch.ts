@@ -30,7 +30,6 @@ import { type RunnerRequest, type RunnerWork, sayScope } from '../runner.js';
 import { canonicalStop, engineActions, type StopAction, type StopCode, STOPS } from '../stops.js';
 import { type CommandKind, COMMAND_KINDS, type StopReason } from '../workflow-evaluator.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import type { Superseded } from '../workflow-checkpoint-schema.js';
 import { isGroup } from '../workflow-schema.js';
 import { place } from '../workflow-graph.js';
 import { type ArbiterGrant, carryingDecisions, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
@@ -46,8 +45,6 @@ import { costStopMessage } from '../workflow-budget.js';
 import { type BatchRequest, classicDecision, type Confirmed } from './workflow-confirmation.js';
 
 export type Engine = 'classic' | 'workflow';
-// Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
-export type PinOnFirstChange = <T>(job: Job, kind: Superseded, work: () => Promise<T>) => Promise<T>;
 // Runs work (the classic handler) as a staged continuation's adapter: its decision applied just
 // before work's first change, the continuation carried out once work ends (Core's).
 export type ContinueOnFirstChange = <T>(job: Job, key: string, work: () => Promise<T>) => Promise<T>;
@@ -287,9 +284,6 @@ export interface WorkflowSide {
   // The move of a finished part onto its base (workflow-command.ts's movePart): the key of the staged continuation that the
   // classic handler carries out as its adapter. A refusal changes nothing.
   move(job: Job): Promise<string>;
-  // Whether a decision request's Retry goes only through the workflow's own edge (command), refused without one, never the pinned classic Retry:
-  // an opted-in e2e step's e2e_unavailable request (src/execution/e2e-baseline.ts's workflowRetryRequest). Absent: none does.
-  workflowRetry?(job: Job, requestId: string): Promise<boolean>;
   // Send while the recovery data is invalid: refused (workflow_recovery_invalid).
   checkSend(job: Job): Promise<void>;
   // The validation on Resume of a paused or parked job; the workflow's own reset request.
@@ -300,9 +294,9 @@ export interface WorkflowSide {
   resolveDecision(job: Job, request: DecisionAnswer, grant?: ArbiterGrant): Promise<Resolved>;
   // The user's answer to a decision batch (src/execution/workflow-confirmation.ts's confirmBatch); absent: no batch is answered.
   confirmDecisionBatch?(job: Job, request: BatchRequest): Promise<Confirmed>;
-  // A classic-route continuation whose native command ran: it and its request carried out (once).
+  // A classic-route continuation whose command ran: it and its request carried out (once).
   classicContinued(job: Job, requestId: string, key: string): Promise<void>;
-  // A classic-route continuation whose native command refused: the job, still at the saved stop on
+  // A classic-route continuation whose command was refused: the job, still at the saved stop on
   // an unpinned run, back at decision_requested (no state event).
   classicRefused(job: Job, requestId: string): Promise<void>;
   // RunnerWork.finalize's: the journaled continuations whose effects all have their proof, finalized; absent: nothing.
@@ -315,12 +309,10 @@ export interface WorkflowSide {
   // Go on or a Retry at an agent's sign-in or sandbox hold (agent-holds.ts's atHeldStep), asked once heldReview said no: the held
   // step runs again on the frozen workflow, the job's state then; undefined at any other stop, where the caller goes on by its
   // own route; absent: never. A Retry at a failed step of MR preparation likewise (workflow-dispatch-pickup.ts's
-  // atPreparationStop): that step runs again; native: Clean runs again, by the classic handler as at a guarded stop, never pinned.
+  // atPreparationStop): that step runs again; native: Clean runs again, by the classic handler as at a guarded stop.
   heldStep?(job: Job, command: HeldCommand): Promise<{ state: JobState } | 'native' | undefined>;
   // A held Say's journal binding (RunnerWork.sayBinding); absent: none.
   sayBinding?(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined>;
-  // Runs a classic route's native command in its continuation's journal; absent: as it is.
-  journal?<T>(job: Job, key: string, work: () => Promise<T>): Promise<T>;
 }
 
 // The classic part's work, and what it does with a message to a job in working on the workflow engine
@@ -336,22 +328,19 @@ export class WorkflowDispatch implements RunnerWork {
   readonly #workflow: WorkflowSide;
   readonly #select: EngineSelector;
   readonly #job: () => Promise<Job | undefined>;
-  readonly #pinOnFirstChange: PinOnFirstChange;
   readonly #continueOnFirstChange: ContinueOnFirstChange;
   readonly #arbiter: WorkflowArbiter | undefined;
 
-  // job: runner mode's job as job.json holds it now (undefined when it is gone); pinOnFirstChange:
-  // Core's, which records the run's pin to classic just before the first change work makes;
-  // continueOnFirstChange: Core's, which applies a staged continuation's decision there; arbiter: the
-  // runner's (src/execution/workflow-arbiter.ts), kicked once a decision request is staged in this
-  // process and after each recovery of a workflow job; none outside a runner.
-  constructor(classic: ClassicWork, workflow: WorkflowSide, select: EngineSelector, job: () => Promise<Job | undefined>, pinOnFirstChange: PinOnFirstChange = (_job, _kind, work) => work(),
+  // job: runner mode's job as job.json holds it now (undefined when it is gone); continueOnFirstChange:
+  // Core's, which applies a staged continuation's decision just before the first change work makes;
+  // arbiter: the runner's (src/execution/workflow-arbiter.ts), kicked once a decision request is staged
+  // in this process and after each recovery of a workflow job; none outside a runner.
+  constructor(classic: ClassicWork, workflow: WorkflowSide, select: EngineSelector, job: () => Promise<Job | undefined>,
     continueOnFirstChange: ContinueOnFirstChange = (_job, _key, work) => work(), arbiter?: WorkflowArbiter) {
     this.#classic = classic;
     this.#workflow = workflow;
     this.#select = select;
     this.#job = job;
-    this.#pinOnFirstChange = pinOnFirstChange;
     this.#continueOnFirstChange = continueOnFirstChange;
     this.#arbiter = arbiter;
     if (arbiter?.jobDir !== undefined) {
@@ -386,24 +375,19 @@ export class WorkflowDispatch implements RunnerWork {
   }
 
   // A resolution carried out: its reply, or for a classic-route continuation (Accept, Skip, Simplify,
-  // Retry the native handler admits) its command, then carried out. Whoever answered, it takes the
-  // frozen workflow's own route (workflow-decision-continue.ts's answerRoute): the command's stock
-  // edge (WorkflowRecovery.command) carries it, its native handler the edge's adapter
-  // (continueOnFirstChange), or its declared decision is the outcome, so the workflow's gates and
-  // quality floor hold delivery. Refused (before any change), the job goes back to its decision stop
-  // and the refusal is the reply. Only on a run pinned to classic before does the native command run.
+  // Retry) its command, then carried out. Whoever answered, it takes the frozen workflow's own route
+  // (workflow-decision-continue.ts's answerRoute): the command's stock edge (WorkflowRecovery.command)
+  // carries it, its native handler the edge's adapter (continueOnFirstChange), or its declared decision
+  // is the outcome, so the workflow's gates and quality floor hold delivery. Refused (before any
+  // change; a command no edge takes among them), the job goes back to its decision stop and the refusal
+  // is the reply.
   async #carryOut(job: Job, answeredId: string, resolved: Resolved): Promise<unknown> {
     if (resolved.classic === undefined) {
       return resolved.result;
     }
     // The request whose command runs: a leading sibling's (carrySiblings), else the answered one.
-    const { key, kind, requestId = answeredId, native = false } = resolved.classic;
+    const { key, kind, requestId = answeredId } = resolved.classic;
     const current = (await this.#job()) ?? job;
-    // The native command of a run pinned to classic before, in its continuation's journal when it has one.
-    const pinned = (): Promise<unknown> => {
-      const run = (): Promise<unknown> => this.#pinOnFirstChange(current, 'command', () => this.#classic.apply({ kind }));
-      return this.#workflow.journal === undefined ? run() : this.#workflow.journal(current, key, run);
-    };
     let answered: unknown;
     carryingDecisions.add(key);
     try {
@@ -413,14 +397,12 @@ export class WorkflowDispatch implements RunnerWork {
       if (held !== undefined && held !== 'native') {
         answered = held;
       } else if (guardedRetryAt(current, { kind }) || review || held === 'native') {
-        // A guarded stop's Retry (workflow-guarded-retry.ts), a held Design review's, or one that runs Clean again (heldStep's native): on the workflow, the user's or the arbiter's, never pinned.
+        // A guarded stop's Retry (workflow-guarded-retry.ts), a held Design review's, or one that runs Clean again (heldStep's native): on the workflow, the user's or the arbiter's.
         answered = await this.#classic.apply({ kind });
       } else {
         const route = answerRoute((at, request, command) => this.#workflow.command(at, request, command),
           (at, routed, request) => this.#continueOnFirstChange(at, routed, () => this.#classic.apply(request)));
-        // A Retry of an opted-in e2e step's e2e_unavailable request never goes natively.
-        const opted = native && kind === 'retry' && (await this.#workflow.workflowRetry?.(current, requestId)) === true;
-        answered = await (native && !opted ? pinned() : route(current, key, kind));
+        answered = await route(current, key, kind);
       }
     } catch (error) {
       await this.#workflow.classicRefused(current, requestId);
@@ -456,7 +438,7 @@ export class WorkflowDispatch implements RunnerWork {
     }
     if (request.kind === 'resolve_decision' || request.kind === 'confirm_decision_batch') {
       // A batch's answer goes to the workflow's side on either engine: an exact repeat of its recorded answer is its receipt on a run
-      // pinned since too (its pickup's going on pinned it after the repeat was queued); anything else there is stale (confirmBatch).
+      // pinned to classic too; anything else there is stale (confirmBatch).
       const batch = request.kind === 'confirm_decision_batch' && this.#workflow.confirmDecisionBatch !== undefined;
       if ((engine !== 'workflow' && !batch) || job === undefined || (request.kind === 'confirm_decision_batch' && !batch)) {
         throw classicDecision(request);
@@ -574,9 +556,9 @@ export class WorkflowDispatch implements RunnerWork {
     return this.#classic.resume();
   }
 
-  // A run claimed on the workflow engine and pinned to classic since has its journaled decisions
-  // reconciled (WorkflowSide.reconcile) before the classic engine goes on: its classic route's pin
-  // or its Stop may have been cut off.
+  // A run claimed on the workflow engine and pinned to classic since is reconciled too
+  // (WorkflowSide.reconcile) before the classic engine goes on: the turn of the Guard Fix that pinned
+  // it may still be owed (resumeGuardFix). Its decision answers stay as they are.
   async recover(): Promise<void> {
     const { engine, job } = await this.#engine();
     if (engine === 'workflow') {

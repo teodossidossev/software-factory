@@ -1,6 +1,5 @@
 // The pins of a workflow job's run to the classic engine (src/execution/workflow-dispatch.ts's header):
 // re-exported by src/execution/workflow-dispatch-recovery.ts, where their callers import them.
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { ownedImplementerSession, releaseAllAgentScratch } from '../agent-scratch.js';
 import { FactoryError } from '../errors.js';
 import type { Job, JobStore } from '../jobs.js';
@@ -19,8 +18,8 @@ import { isDeliveryStep } from './workflow-dispatch-adapters.js';
 // mirror; the job as written. A run already pinned, or not on the workflow engine, is returned as it
 // is; a run with a pending decision request is not pinned (invalid_state). A checkpoint a cut left
 // pinned already (its mirror not written yet) keeps its own kind, which the mirror then carries,
-// without the refusal: the pin is recorded. In a continuation's journal (a classic route's native
-// command, src/execution/continuation-journal.ts) the mirror is its job_write pin. Only in the runner,
+// without the refusal: the pin is recorded. In a continuation's journal (a stock command's,
+// src/execution/continuation-journal.ts) the mirror is its job_write pin. Only in the runner,
 // under the operation lock. verified: the checkpoint a caller that needs the durable pin loaded and
 // checked itself (pinGuardFix); without it, one that cannot be read leaves the mirror alone to pin.
 export async function pinClassic(ports: WorkflowPorts, job: Job, kind: Superseded, verified?: WorkflowCheckpointV1): Promise<Job> {
@@ -60,23 +59,16 @@ export async function sessionReleased(jobs: Pick<JobStore, 'dir'>, job: Job): Pr
     && (await ownedImplementerSession(jobs.dir(job.workspace, job.ticket), job).catch(() => undefined)) !== job.session_id;
 }
 
-// The job ("<workspace>/<ticket>") whose explicit pin is being written in this async context: a
-// classic command fallback's pin still pending for it (Core.pinOnFirstChange) yields to it, so the
-// write that records it is not taken for the fallback's first change.
-const explicitPin = new AsyncLocalStorage<string>();
-
-// Whether an explicit pin of the job is being written here (Core's pending pin yields to it).
-export const pinningExplicitly = (workspace: string, ticket: string): boolean => explicitPin.getStore() === `${workspace}/${ticket}`;
-
-// The Guard Fix MR preparation's worktree scan selected (MrPart.prepareMr), on a workflow run that does
-// not take it on its frozen workflow (workflow-guard-fix.ts's takesGuardFix): the run of a command no edge
-// takes, a Retry at the guard's own stop, whose handler is about to pin it. It is pinned to classic
-// (delivery) before any of the Fix is written or its turn queued, so its turn, its review and the MR
-// preparation after it go the classic way. The pin is pinClassic's on job.json as it is now (the
-// checkpoint's superseded, then the mirror; in a continuation's journal its job_write pin), replayed after a cut without a second record; a pin already recorded for the run, by the
-// checkpoint or the mirror, is kept; a classic command fallback's pending pin yields to it. A run not
-// pinned yet needs its recovery data read and valid (workflow_recovery_invalid otherwise, nothing
-// written): the Fix is never written over a checkpoint left unpinned. The given job with the pin, for the Guard Fix handler. Only in the runner, under the operation lock.
+// The Guard Fix MR preparation's worktree scan selected (MrPart.prepareMr), on a run that does not take it
+// on its frozen workflow (workflow-guard-fix.ts's takesGuardFix: a classic claim's or a pinned run's). A
+// workflow claim's has its pin on job.json before any of the Fix is written or its turn queued, so its turn,
+// its review and the MR preparation after it go the classic way. The pin is pinClassic's (delivery) on job.json as it is now (the
+// checkpoint's superseded, then the mirror; in a continuation's journal its job_write pin), replayed
+// after a cut without a second record; a pin already recorded for the run, by the checkpoint or the
+// mirror, is kept. A run not pinned yet needs its recovery data read and valid
+// (workflow_recovery_invalid otherwise, nothing written): the Fix is never written over a checkpoint
+// left unpinned. The given job with the pin, for the Guard Fix handler. Only in the runner, under the
+// operation lock.
 export async function pinGuardFix(ports: WorkflowPorts, job: Job): Promise<Job> {
   const current = (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
   if (current.created_at !== job.created_at) {
@@ -89,7 +81,7 @@ export async function pinGuardFix(ports: WorkflowPorts, job: Job): Promise<Job> 
       throw new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
     }
   }
-  const pinned = await explicitPin.run(`${job.workspace}/${job.ticket}`, () => pinClassic(ports, current, 'delivery', verified));
+  const pinned = await pinClassic(ports, current, 'delivery', verified);
   return pinned.workflow_superseded === undefined ? job : { ...job, workflow_superseded: pinned.workflow_superseded };
 }
 

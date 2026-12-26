@@ -19,7 +19,7 @@ import type { Config } from '../src/config.js';
 import type { DashboardActions } from '../src/dashboard.js';
 import { POST_ROUTES } from '../src/dashboard-routes.js';
 import { FactoryError } from '../src/errors.js';
-import { Execution, replayClassicRoute } from '../src/execution.js';
+import { Execution } from '../src/execution.js';
 import { HOOK_FAILED } from '../src/workflow-hook-checkpoint.js';
 import { Core } from '../src/execution/core.js';
 import {
@@ -216,7 +216,7 @@ const refusedWith = (code: string, message?: string) => (error: unknown): boolea
 const entry = (id: string, status: LedgerEntry['status']): LedgerEntry => ({
   id, iteration: 1, reviewer: 'claude', severity: 'major', path: 'src/a.ts', problem: `Problem ${id}.`, expected: `Expected ${id}.`, status, response: '', evidence: '', reopened: 0, asked: 1, caused_by: '', dispute: null, settled: null,
 });
-const continuations = { goOn: async () => undefined, publish: async (job: Job) => job };
+const continuations = { publish: async (job: Job) => job };
 const checkpointBytes = (current: World): Promise<Buffer> => readFile(join(current.dir, 'workflow.checkpoint.json'));
 // The job's checkpoint, ledger, job state and event log, byte for byte (null: no such file).
 const jobFiles = (current: World): Promise<Array<Buffer | null>> => Promise.all(['workflow.checkpoint.json', 'ledger.json', 'job.json', 'events.jsonl'].map((name) => readFile(join(current.dir, name)).catch(() => null)));
@@ -507,7 +507,7 @@ test('a settlement below the engine\'s entry points settles every listed entry i
     ]);
     const answer = { request: request.id, head: null, action: 'settle_findings', payload: [{ id: 'R2', choice: 'must_fix' }, { id: 'R1', choice: 'accept_risk' }], reason: 'R1 is rare.', actor: 'user' };
     const went: Job[] = [];
-    const going = { goOn: async () => assert.fail('a declared settlement never goes the classic way'), publish: async (j: Job) => {
+    const going = { publish: async (j: Job) => {
       went.push(j);
       assert.deepEqual((await current.core.jobs.readLedger('app', 'T-1')).map((item) => `${item.id}:${item.status}`), ['R1:accepted_risk', 'R2:user_fix', 'R3:fixed']);
       if (cut && went.length === 1) {
@@ -552,7 +552,7 @@ test('a declared Settle is staged as decision:<resolution> with the consumption,
     const answer = { request: request.id, head: null, action, payload: action === 'settle_findings' ? [{ id: 'R1', choice: 'must_fix' }] : null, reason: 'Go on.', actor: 'user' };
     const published: string[] = [];
     let failing = true;
-    const flaky = { goOn: async () => assert.fail('a declared command never goes the classic way'), publish: async (j: Job, _w: unknown, id: string) => {
+    const flaky = { publish: async (j: Job, _w: unknown, id: string) => {
       published.push(id);
       if (failing) {
         failing = false;
@@ -613,7 +613,7 @@ test('an answer the workflow routes by no edge is refused before anything of it 
     const edge = ANSWERS.find(([each]) => each === other)?.[2];
     const { current, request, job, answer } = await atStopOf(stop, edges({ [command]: 'pass', ...(edge === undefined ? {} : { [edge]: 'findings' }) }));
     const published: string[] = [];
-    const going = { goOn: async () => assert.fail('nothing goes the classic way'), publish: async (j: Job, _w: unknown, id: string) => (published.push(id), j) };
+    const going = { publish: async (j: Job, _w: unknown, id: string) => (published.push(id), j) };
     await asRunner(current.dir, async () => {
       // A pending request blocks the pin itself.
       await assert.rejects(pinClassic(current.ports, job, 'command'), refusedWith('invalid_state', PENDING));
@@ -659,16 +659,15 @@ test('an answer an earlier version consumed with no route on the workflow, its r
     await current.core.jobs.write({ ...(await jobNow(current)), worktree: current.root, error: { code: request.stop_code, message: 'The stop.' } });
     await (action === 'retry' ? reviewed(current, 'clean') : undefined); // what a Retry checks itself
     const ran: string[] = [];
-    const native = replayClassicRoute((job, work) => current.core.pinOnFirstChange(job, 'command', work), (job, key, work) => withJournal(current.core.jobs, current.config.stateDir, job, key, work),
-      async ({ kind }) => (ran.push(kind), current.core.transition(await jobNow(current), 'preparing_mr', 'prepare_mr')));
-    const going = { goOn: async (job: Job) => (ran.push('goOn'), void (await current.core.transition(job, 'working', 'say'))), publish: async () => assert.fail('no edge routes it') };
+    const going = { publish: async (job: Job) => (ran.push('publish'), job) };
+    const retry = async () => (ran.push('retry'), current.core.transition(await jobNow(current), 'preparing_mr', 'prepare_mr'));
     // The pickup, with the errors it caught (it logs them as they are; its other lines are not errors).
     const pickup = async (): Promise<string[]> => {
       const errors: string[] = [];
       const logged = console.error;
       console.error = (error: unknown) => void (error instanceof Error && errors.push(error.message));
       try {
-        await asRunner(current.dir, async () => resumeDecisions(current.ports, going, await jobNow(current), (await store.load())!, native, guardedReplay(current.ports, missedRoute(current), native)));
+        await asRunner(current.dir, async () => resumeDecisions(current.ports, going, await jobNow(current), (await store.load())!, guardedReplay(missedRoute(current), retry)));
       } finally {
         console.error = logged;
       }
@@ -691,6 +690,63 @@ test('an answer an earlier version consumed with no route on the workflow, its r
   }
 });
 
+test('a run pinned to classic takes no decision answer: an Accept is refused through the runner with the pin on job.json (the classic engine\'s words) and with it in the checkpoint alone (decision_request_unknown), nothing recorded; the pickup of an Accept or a Stop consumed before the pin asks no route and writes nothing, twice; Abort ends the job, and the runner\'s finalization and pickup after it leave the answer open', async () => {
+  for (const place of ['job.json', 'the checkpoint alone'] as const) {
+    // The checkpoint's pin put in place as it is: a pending request keeps the engine from writing one.
+    const pinned = async (current: World): Promise<void> => {
+      await asRunner(current.dir, async () => (await checkpointStore(current.ports, current.job)).supersede('command'));
+      await (place === 'job.json' ? current.core.jobs.write({ ...(await jobNow(current)), workflow_superseded: 'command' }) : undefined);
+      assert.equal((await jobNow(current)).workflow_superseded, place === 'job.json' ? 'command' : undefined);
+    };
+    const execution = (current: World, runner: Record<string, unknown> = {}) => new Execution(current.config, async () => ({ name: 'app' }) as Workspace, () => undefined, '', runner);
+    const aborted = async (current: World, label: string): Promise<void> => {
+      assert.equal((await execution(current).abort('app', 'T-1', false)).state, 'aborted', label);
+      assert.equal((await jobNow(current)).state, 'aborted', label);
+    };
+    // The workflow has the Accept's edge: the pin alone refuses the answer.
+    const { current, request, answer } = await atStopOf('caps', edges({ accept: 'findings' }));
+    await pinned(current);
+    const before = await jobFiles(current);
+    const refusal = place === 'job.json' ? refusedWith('invalid_state', 'Decision requests are a workflow job\'s; this job runs on the classic engine.') : refusedWith('decision_request_unknown');
+    await assert.rejects(asRunner(current.dir, () => execution(current, { runner: { workspace: 'app', ticket: 'T-1' } }).apply({ kind: 'resolve_decision', ...answer('accept') })), refusal, place);
+    assert.deepEqual(await jobFiles(current), before, place);
+    assert.deepEqual((await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![request.id]!.resolutions, [], place);
+    await aborted(current, place);
+    for (const action of ['accept', 'stop'] as const) {
+      const label = `${action}, ${place}`;
+      const open = await atStopOf('caps', edges({ accept: 'findings' }));
+      const store = await checkpointStore(open.current.ports, open.current.job);
+      const consumed = await asRunner(open.current.dir, async () => {
+        const { actor, payload, reason } = open.answer(action);
+        const { resolution } = await store.resolveDecisionRequest({ requestId: open.request.id, priorHead: null, action, payload, actor, at: STARTED, reason });
+        await consumeAnswer(open.job, store, (await store.load())!, (await store.snapshot())!.payload.workflow, open.request, action, resolution.id, true);
+        return resolution.id;
+      });
+      await pinned(open.current);
+      const files = await jobFiles(open.current);
+      const asked: string[] = [];
+      const route = async (_job: Job, _key: string, kind: string): Promise<void> => void asked.push(kind);
+      const going = { publish: async (job: Job) => (asked.push('publish'), job) };
+      for (const pickup of ['the first pickup', 'a second pickup']) {
+        await asRunner(open.current.dir, async () => resumeDecisions(open.current.ports, going, await jobNow(open.current), (await store.load())!, route));
+        const { decision_requests, continuations: kept } = (await store.load())!;
+        assert.deepEqual([asked, decision_requests![open.request.id]!.consumed, decision_requests![open.request.id]!.continued, kept![`decision:${consumed}`]!.continued_at], [[], consumed, false, null], `${label}: ${pickup}`);
+        assert.deepEqual(await jobFiles(open.current), files, `${label}: ${pickup}`);
+      }
+      await aborted(open.current, label);
+      // Off its stop, with no effect of it left to prove, the answer still stays open: the runner neither carries it out nor finalizes it.
+      const left = await jobFiles(open.current);
+      const runner = execution(open.current, { runner: { workspace: 'app', ticket: 'T-1' } });
+      for (const [step, run] of [['the finalization', () => runner.finalize()], ['a pickup', () => runner.recover()], ['its finalization', () => runner.finalize()]] as const) {
+        await asRunner(open.current.dir, run);
+        const { decision_requests, continuations: kept } = (await store.load())!;
+        assert.deepEqual([decision_requests![open.request.id]!.continued, kept![`decision:${consumed}`]!.continued_at], [false, null], `${label}, aborted: ${step}`);
+        assert.deepEqual(await jobFiles(open.current), left, `${label}, aborted: ${step}`);
+      }
+    }
+  }
+});
+
 test('pickup: a staged hold cut off before its stop is published with exactly one event before any replay; a consumed settlement left at the stop\'s own code is held again; one its continuation moved on is marked continued', async () => {
   const current = await world();
   await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, capStop, { code: 'iteration_limit', message: 'm' }));
@@ -708,7 +764,7 @@ test('pickup: a staged hold cut off before its stop is published with exactly on
   await dispute.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'escalated')]);
   await proved(dispute, 'implementer');
   const { request, job } = await fixtureRequest(dispute, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'escalated', ledger_ids: ['R1'] }, ['settle_findings', 'rerun_review'], ['R1']);
-  const cut = { goOn: async () => assert.fail('a declared rerun never goes the classic way'), publish: async (): Promise<Job> => {
+  const cut = { publish: async (): Promise<Job> => {
     throw new Error('the runner ended');
   } };
   await asRunner(dispute.dir, () => assert.rejects(resolveDecision(dispute.ports, cut, job, { request: request.id, head: null, action: 'rerun_review', payload: null, reason: 'r', actor: 'user' }), /the runner ended/));
@@ -721,7 +777,7 @@ test('pickup: a staged hold cut off before its stop is published with exactly on
   assert.equal(await asRunner(dispute.dir, () => restoreDecisionHold(dispute.ports, moved, loaded)), false);
   // A journaled continuation is carried out by its pickup's finalization (resumeDecisions), never by the hold's restoration.
   assert.deepEqual((await listDecisions(dispute.ports, moved)).map((each) => each.id), [request.id]);
-  await asRunner(dispute.dir, () => resumeDecisions(dispute.ports, { goOn: async () => undefined, publish: async (j: Job) => j }, moved, loaded));
+  await asRunner(dispute.dir, () => resumeDecisions(dispute.ports, continuations, moved, loaded));
   assert.deepEqual(await listDecisions(dispute.ports, moved), []);
 });
 
@@ -733,7 +789,7 @@ test('after the consumption, before its continuation ran: another answer is hist
   const { request, job } = await fixtureRequest(current, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'escalated', ledger_ids: ['R1'] }, ['settle_findings', 'rerun_review'], ['R1']);
   const published: string[] = [];
   let failing = true;
-  const flaky = { goOn: async () => assert.fail('a declared rerun never goes the classic way'), publish: async (j: Job, _w: unknown, id: string) => {
+  const flaky = { publish: async (j: Job, _w: unknown, id: string) => {
     published.push(id);
     if (failing) {
       failing = false;
@@ -2002,7 +2058,7 @@ test('Retry at the quality floor\'s stop with the tests\' evidence missing runs 
     assert.deepEqual(frozen.transitions.filter((edge) => edge.from.node === 'evidence'), []);
     assert.ok(frozen.transitions.some((edge) => edge.id === 'retry_tests_unavailable' && edge.from.node === 'mr_prep'));
     // With the check unmet (the workspace's test command changed since its run), Retry is refused before
-    // anything changes: never handed to the classic Retry, which would pin the run.
+    // anything changes: never handed to the classic Retry.
     await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: `${command} # changed` } } }, env.config);
     const refused = await runCli(env, ['retry', 'app', 'T-1']);
     assert.notEqual(refused.code, 0);
@@ -2029,6 +2085,84 @@ test('Retry at the quality floor\'s stop with the tests\' evidence missing runs 
     assert.equal(logs.length, 2);
   } finally {
     await stop(served);
+  }
+});
+
+test('a consumed Retry cut at the stop of a workspace with no test command, before Clean ran, is carried out once that has one: the first pickup starts Clean and ends in its test run, the second goes on from there: one Clean, one finalized answer, never pinned', async () => {
+  const env = await newEnv('workflow-clean-retry-pickup', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'workflow-clean-retry-pickup-repo', true);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), ['schema_version: 1', 'extends: classic', 'bindings:', '  decisions:',
+    '    infra: { category_handler: infrastructure_error, mode: human, rule_version: v1, actions: { retry: retry, stop: stop } }', ''].join('\n'));
+  await saveRegistry({ workspaces: { app: { read_checkout: repo } } }, env.config);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const first = await serve(env);
+  try {
+    await call(first, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(first, 'T-1', 'needs_human', 1);
+    await until('the runner of the stopped job to end', async () => !(await exists(lockPath(join(env.state, 'jobs', 'app', 'T-1')))), 60_000);
+  } finally {
+    await stop(first);
+  }
+  const core = new Core({ stateDir: env.state } as Config, async () => assert.fail('no registry'), () => undefined, '', {});
+  const ports = { store: core, locks: core, settings: core };
+  const [dir, stopped] = [core.jobs.dir('app', 'T-1'), (await core.jobs.read('app', 'T-1'))!];
+  const message = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry.';
+  assert.deepEqual(stopped.error, { code: 'tests_unavailable', message });
+  // The stop's request, its Retry consumed, and the runner cut right after it put the job back at the stop the request saved.
+  const store = await checkpointStore(ports, stopped);
+  const { request, consumed } = await asRunner(dir, async () => {
+    const [{ position }, { digest, payload }] = [(await store.load())!, (await store.snapshot())!];
+    const cause: DecisionCause = { kind: 'infrastructure', code: 'tests_unavailable' };
+    const fields = { workspace: 'app', ticket: 'T-1', created_at: stopped.created_at, snapshot_digest: digest, origin: { step_id: position.stepId, attempt: position.attempt, iterations: 0 }, cause };
+    const made: WorkflowDecisionRequestV1 = {
+      schema_version: 1, id: requestId(fields), ...fields, category: 'infrastructure_error', binding: 'infra', mode: 'human', offers: offersFor(payload.workflow.bindings.decisions!.infra!, ['retry', 'stop']), evidence: [],
+      requested_at: stopped.updated_at, stop_code: 'tests_unavailable', stop_message: message,
+    };
+    await store.stageDecisionRequest(made);
+    const held: Job = { ...stopped, error: { code: DECISION_REQUESTED, message: WAITING } };
+    await core.jobs.write(held);
+    const { resolution } = await store.resolveDecisionRequest({ requestId: made.id, priorHead: null, action: 'retry', payload: null, actor: 'user', at: stopped.updated_at, reason: 'It has one.' });
+    assert.equal(await consumeAnswer(held, store, (await store.load())!, payload.workflow, made, 'retry', resolution.id, true), undefined);
+    await withJournal(core.jobs, env.state, held, `decision:${resolution.id}`, () => journaledJobWrite(core.jobs, 'restore_stop', { ...held, error: stopped.error! }));
+    return { request: made.id, consumed: resolution.id };
+  });
+  const attempts = async (step: string): Promise<number> => Object.values((await store.load())!.attempts).filter((attempt) => attempt.stepId === step).length;
+  const cleans = (): Promise<number> => attempts('clean');
+  const events = async () => (await readFile(core.jobs.eventsPath('app', 'T-1'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type?: string; state?: { from: string; to: string } });
+  const retried = async (): Promise<number> => (await events()).filter(({ state }) => state?.from === 'needs_human' && state.to === 'preparing_mr').length;
+  // The one Clean of the answer, the answer finalized once and the run on its workflow.
+  const carriedOnce = async (label: string): Promise<void> => {
+    const [job, { superseded, decision_requests, continuations: kept }] = [(await core.jobs.read('app', 'T-1'))!, (await store.load())!];
+    const { resolutions, consumed: head, continued } = decision_requests![request]!;
+    assert.deepEqual([await cleans(), await retried(), job.workflow_superseded, superseded], [2, 1, undefined, undefined], label);
+    assert.deepEqual([resolutions.map((each) => each.id), head, continued, typeof kept![`decision:${consumed}`]!.continued_at], [[consumed], consumed, true, 'string'], label);
+  };
+  assert.deepEqual([await cleans(), await retried(), (await store.load())!.decision_requests![request]!.continued], [1, 0, false], 'the cut');
+  // The workspace has a test command by then: its first run waits until its runner is killed.
+  const passes = join(env.home, 'tests-pass');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: `if [ -e '${passes}' ]; then echo 'ok 1'; else sleep 60; fi` } } }, env.config);
+  const testsStarted = async (): Promise<number> => (await events()).filter(({ type }) => type === 'tests_started').length;
+  const pickedUp = await serve(env);
+  try {
+    await until('the test run of the first pickup', async () => (await testsStarted()) === 1, 60_000);
+    await until('the answer to be finalized', async () => (await store.load())!.decision_requests![request]!.continued, 60_000);
+    await carriedOnce('the first pickup');
+    process.kill(Number((await readFile(join(dir, 'runner.pid'), 'utf8')).split(/\s/)[0]), 'SIGKILL');
+  } finally {
+    await stop(pickedUp);
+  }
+  await writeFile(passes, '');
+  const again = await serve(env);
+  try {
+    await waitFor(again, 'T-1', 'ready_for_human_review', 1);
+    await carriedOnce('the second pickup');
+    // The first preparation's child, which had no command, then one for each pickup: neither launched its run twice.
+    assert.deepEqual([await testsStarted(), await attempts('tests')], [2, 3], 'the run cut is run again');
+  } finally {
+    await stop(again);
   }
 });
 
@@ -2380,7 +2514,7 @@ test('an e2e Retry on a newer target whose stale tests rerun is killed after wri
 // The last review's triage (test/support/triage-world.ts): what its continuation adapters were asked.
 function triageContinuations(calls: string[]) {
   return {
-    goOn: async () => calls.push('goOn'), publish: async (job: Job) => (calls.push('publish'), job),
+    publish: async (job: Job) => (calls.push('publish'), job),
     triageFix: async (job: Job, content: string, byUser: boolean) => calls.push(`fix ${job.state} ${byUser} ${content}`),
     resumePrecommit: async (job: Job) => calls.push(`precommit ${job.state}`),
   };
@@ -3054,13 +3188,13 @@ test('budget fuse: the pickup does not carry out a consumed answer left unfinish
   const setTotal = (total: number): Promise<unknown> => asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).amend((next) => (Object.assign(next.usage.claude_usd, { total, complete: true }), true)));
   await setTotal(0.5);
   const published: string[] = [];
-  const cut = { goOn: async () => assert.fail('never the classic way'), publish: async (_j: Job, _w: unknown, id: string) => {
+  const cut = { publish: async (_j: Job, _w: unknown, id: string) => {
     published.push(id);
     throw new Error('the runner ended');
   } };
   await asRunner(current.dir, () => assert.rejects(resolveDecision(current.ports, cut, job, { request: request.id, head: null, action: 'rerun_review', payload: null, reason: 'Again.', actor: 'user' }), /the runner ended/));
   await setTotal(1.25); // another settlement took Claude past the cap meanwhile
-  const going = { goOn: async () => assert.fail('never the classic way'), publish: async (j: Job, _w: unknown, id: string) => (published.push(id), j) };
+  const going = { publish: async (j: Job, _w: unknown, id: string) => (published.push(id), j) };
   const loaded = (await asRunner(current.dir, async () => (await checkpointStore(current.ports, job)).load()))!;
   const pickedUp = (await current.core.jobs.read('app', 'T-1'))!;
   await asRunner(current.dir, () => resumeDecisions(current.ports, going, pickedUp, loaded));
@@ -3807,9 +3941,10 @@ async function stopped(current: Proposing): Promise<Proposing> {
 // admit null: none given (an admission off the workflow unproved).
 const freeze = (current: Proposing, admit: Admit | null = admitAll): Promise<void> => asRunner(current.dir, async () => freezeDecisionBatches(current.ports, (await current.core.jobs.read('app', 'T-1'))!, admit ?? undefined));
 const batchesOf = async (current: Proposing) => Object.values((await (await checkpointStore(current.ports, current.job)).load())!.decision_batches ?? {});
+// What an answer's going on was asked: its publication and, at a pickup (adapters), the runner's own Retry.
 const counted = () => {
   const calls: string[] = [];
-  return { calls, goOn: async () => void calls.push('goOn'), publish: async (job: Job) => (calls.push('publish'), job) };
+  return { calls, publish: async (job: Job) => (calls.push('publish'), job), retry: async () => void calls.push('retry') };
 };
 const confirm = (current: Proposing, batch: string, answer: 'yes' | 'no', going = counted(), actor: 'user' = 'user', admit: Admit = admitAll) =>
   asRunner(current.dir, async () => confirmBatch(current.ports, going, (await current.core.jobs.read('app', 'T-1'))!, { kind: 'confirm_decision_batch', batch, answer, actor }, admit));
@@ -4012,7 +4147,7 @@ test('takeover after the commit: a Yes recorded whose carry-out a cut left is re
   assert.equal((await load()).decision_requests![id]!.consumed, null, 'the receipt carries nothing out');
   // The runner's reconcile (before any request, at needs_human too): the member consumed in its journal, then carried out once.
   const going = counted();
-  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: admitAll });
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { retry: going.retry, admit: admitAll });
   await asRunner(current.dir, () => side.reconcile());
   const consumed = (await load()).decision_requests![id]!;
   const key = `decision:${consumed.consumed}`;
@@ -4042,7 +4177,7 @@ test('sf serve\'s start finds the confirmation work a runner left (arbitrationOu
   assert.equal(await outstanding(current), true);
   // The runner it gets: its pickup replays the Yes and carries it out once; nothing is left.
   const going = counted();
-  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: admitAll });
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { retry: going.retry, admit: admitAll });
   await asRunner(current.dir, () => side.reconcile());
   assert.deepEqual([going.calls, await outstanding(current)], [[], false]);
   await tookEdge(current);
@@ -4460,7 +4595,7 @@ test('a batch of a run that is gone: a Restart (another run), a Reset (the job g
 const ROUTED = { facts: ['command_review'], transitions: [{ id: 'reviewed', from: { node: 'implement', status: 'needs_human' }, to: 'fix', when: { fact: 'command_review', equals: true }, cap: 2 }] };
 const runnerOf = (current: Proposing, resolve: (name: string) => Promise<Workspace> = async () => assert.fail('no registry')) =>
   new Execution(current.config, resolve, () => undefined, '', { runner: { workspace: 'app', ticket: 'T-1' } });
-const pickupSide = (current: Proposing, going: ReturnType<typeof counted>) => new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: admitAll });
+const pickupSide = (current: Proposing, going: ReturnType<typeof counted>) => new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { retry: going.retry, admit: admitAll });
 
 test('a Yes cut between a member\'s consumption and its application: the pickup of open continuations leaves its staged continuation to the batch\'s replay, which applies it once; the last member of that set (an earlier version froze it open to a Yes), which has no route after the first one\'s edge, stays unconsumed with its receipt, still listed, its answer refused with the way out; a second pickup changes nothing', async () => {
   const current = await routed([dispute(RERUN), dispute(RERUN)], ROUTED);
@@ -4701,7 +4836,7 @@ test('Answering a follow-up at a native budget stop keeps the existing budget re
   const [followUp] = await made.followUps();
   assert.ok(followUp !== undefined, 'offered with budget room');
   const rerun = { request: followUp.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' };
-  const cut = { goOn: async () => assert.fail('the review edge routes it'), publish: async (): Promise<Job> => {
+  const cut = { publish: async (): Promise<Job> => {
     throw new Error('the runner ended');
   } };
   await assert.rejects(made.answer(rerun, cut), /the runner ended/);
@@ -4742,7 +4877,7 @@ test('An unpublished follow-up rerun is never finalized: applied and cut before 
   const [followUp] = await made.followUps();
   assert.ok(followUp !== undefined);
   const rerun = { request: followUp.request.id, head: null, action: 'rerun', payload: null, reason: 'Go.', actor: 'user' };
-  await assert.rejects(made.answer(rerun, { goOn: async () => assert.fail('the review edge routes it'), publish: async (): Promise<Job> => {
+  await assert.rejects(made.answer(rerun, { publish: async (): Promise<Job> => {
     throw new Error('the runner ended');
   } }), /the runner ended/);
   const key = `decision:${(await made.store.load())!.decision_requests![followUp.request.id]!.consumed}`;
@@ -4846,11 +4981,12 @@ test('the pickup runs a consumed guarded Retry as the dispatch runs it live: on 
     await consumeAnswer(current.job, store, (await store.load())!, (await store.snapshot())!.payload.workflow, request!, 'retry', resolution.id, true);
   });
   const ran: string[] = [];
-  const route = replayClassicRoute((job, work) => current.core.pinOnFirstChange(job, 'command', work), (job, key, work) => withJournal(current.core.jobs, current.config.stateDir, job, key, work),
-    async ({ kind }) => (ran.push(kind), current.core.transition(await jobNow(current), 'preparing_mr', 'prepare_mr')));
-  await asRunner(current.dir, async () => resumeDecisions(current.ports, continuations, await jobNow(current), (await store.load())!, route, guardedReplay(current.ports, missedRoute(current), route)));
-  const [job, checkpoint] = [await jobNow(current), (await store.load())!];
-  assert.deepEqual([ran, job.state, job.workflow_superseded, checkpoint.superseded, checkpoint.decision_requests![request!.id]!.continued], [['retry'], 'preparing_mr', undefined, undefined, true]);
+  const retry = async () => (ran.push('retry'), current.core.transition(await jobNow(current), 'preparing_mr', 'prepare_mr'));
+  for (const pickup of ['the first pickup', 'a second pickup']) {
+    await asRunner(current.dir, async () => resumeDecisions(current.ports, continuations, await jobNow(current), (await store.load())!, guardedReplay(missedRoute(current), retry)));
+    const [job, checkpoint] = [await jobNow(current), (await store.load())!];
+    assert.deepEqual([ran, job.state, job.workflow_superseded, checkpoint.superseded, checkpoint.decision_requests![request!.id]!.continued], [['retry'], 'preparing_mr', undefined, undefined, true], pickup);
+  }
 });
 
 test('an exact repeat of a Yes queued before the pickup carried it out is its receipt through the runner\'s dispatch; another answer is stale; neither changes a byte', async () => {
@@ -5174,7 +5310,7 @@ test('a journaled command a consumed answer issued, left by a cut at the hold an
     });
     const ran: string[] = [];
     const run = (name: string) => async (at: Job): Promise<undefined> => void ran.push(`${name} at ${at.error?.code}`);
-    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { replay: run('replay'), replayClassic: run('native') });
+    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { replay: run('replay'), retry: async () => void ran.push('native') });
     await asRunner(current.dir, () => side.reconcile());
     const [left, job] = [(await store.load())!, await jobNow(current)];
     if (spent < 1) {
@@ -5197,6 +5333,77 @@ test('a journaled command a consumed answer issued, left by a cut at the hold an
   }
 });
 
+// A run pinned to classic with a consumed Retry (answer: its continuation's key) and the stock command it issued (command), both
+// left open by a cut; stop: the command's stop, another one's when no answer issued it. guardFix: the journal that holds the
+// Guard Fix its MR preparation launched, every effect of it proved.
+async function pinnedRetry(mirrored: boolean, { stop, guardFix }: { stop?: string; guardFix?: 'answer' | 'command' } = {}) {
+  const current = await routed([unavailable()]);
+  const [request] = current.requests;
+  const store = await checkpointStore(current.ports, current.job);
+  const command = `command:retry:${request!.origin.attempt}`;
+  const answer = await asRunner(current.dir, async () => {
+    const { resolution } = await store.resolveDecisionRequest({ requestId: request!.id, priorHead: null, action: 'retry', payload: null, reason: 'Again.', actor: 'user', at: STARTED });
+    const [checkpoint, { workflow }] = [(await store.load())!, (await store.snapshot())!.payload];
+    await consumeAnswer(current.job, store, checkpoint, workflow, request!, 'retry', resolution.id, true);
+    const evaluated = evaluateCommand(workflow, positionOf(checkpoint), 'retry', contextOf(checkpoint, Date.now(), undefined));
+    assert.ok(evaluated.kind === 'decision');
+    await store.stageContinuation(command, {
+      action: 'retry', original_stop: { code: stop ?? request!.stop_code, message: 'm' }, continued_at: null, route: 'workflow', decision: evaluated.decision, destination_attempt: null, intent: { iteration: 1, effects: [] },
+    } as ContinuationRecord);
+    await store.applyDecision(command);
+    const key = `decision:${resolution.id}`;
+    for (const [kind, selector] of guardFix === undefined ? [] : [['branch', 'prepare'], ['fix', '1'], ['launch', 'fix']] as const) {
+      await store.recordContinuationEffect(guardFix === 'answer' ? key : command, { kind, selector, input_sha256: canonicalSha256(selector) });
+      await store.markContinuationEffect(guardFix === 'answer' ? key : command, kind, selector);
+    }
+    await store.supersede('command');
+    return key;
+  });
+  await (mirrored ? current.core.jobs.write({ ...(await jobNow(current)), workflow_superseded: 'command' }) : undefined);
+  const ran: string[] = [];
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { replay: async () => void ran.push('replay'), retry: async () => void ran.push('retry') });
+  // Whether the request is carried out, and the answer's and the command's continuations finalized.
+  const closed = async (): Promise<boolean[]> => {
+    const { decision_requests, continuations: kept } = (await store.load())!;
+    return [decision_requests![request!.id]!.continued, kept![answer]!.continued_at !== null, kept![command]!.continued_at !== null];
+  };
+  return { current, side, ran, closed };
+}
+
+test('an answer and the stock command it issued, both left open by a cut on a run pinned to classic: the runner\'s pickup runs no handler and writes nothing, twice, with the pin on job.json or in the checkpoint alone; once an Abort took the job off its stop, neither a finalization nor a pickup finalizes them', async () => {
+  for (const mirrored of [true, false]) {
+    const { current, side, ran, closed } = await pinnedRetry(mirrored);
+    const files = await jobFiles(current);
+    for (const pickup of ['the first pickup', 'a second pickup']) {
+      await asRunner(current.dir, () => side.reconcile());
+      assert.deepEqual([ran, await jobFiles(current)], [[], files], `mirrored: ${mirrored}, ${pickup}`);
+    }
+    await current.core.transition(await jobNow(current), 'aborted', 'abort');
+    const aborted = await jobFiles(current);
+    for (const [step, run] of [['the finalization', () => side.finalize()], ['a pickup', () => side.recover()], ['its finalization', () => side.finalize()]] as const) {
+      await asRunner(current.dir, run);
+      assert.deepEqual([ran, await closed(), await jobFiles(current)], [[], [false, false, false], aborted], `mirrored: ${mirrored}, aborted: ${step}`);
+    }
+  }
+});
+
+test('on a run pinned to classic the runner still finalizes a command that no answer issued, and an answer with its command once a Guard Fix of its MR preparation was launched', async () => {
+  for (const mirrored of [true, false]) {
+    for (const [made, finalized] of [[{ stop: 'e2e_unavailable' }, [false, false, true]], [{ guardFix: 'answer' }, [true, true, true]], [{ guardFix: 'command' }, [true, true, true]]] as const) {
+      // reconciled: the pickup of the open continuations first, which may finalize the command alone.
+      for (const reconciled of [false, true]) {
+        const { current, side, ran, closed } = await pinnedRetry(mirrored, made);
+        await current.core.transition(await jobNow(current), 'aborted', 'abort');
+        await asRunner(current.dir, async () => {
+          await (reconciled ? side.reconcile() : undefined);
+          await side.finalize();
+        });
+        assert.deepEqual([ran, await closed()], [[], finalized], `mirrored: ${mirrored}, reconciled: ${reconciled}, ${JSON.stringify(made)}`);
+      }
+    }
+  }
+});
+
 test('a consumed answer cut before its command ran and picked up past the budget with cap_reached unbound: the native budget stop stays, no handler runs, and neither the answer\'s journal nor its command\'s is finalized, by the pickup, a later pickup or the runner\'s finalization; an answer whose command had moved the job on before that stop is finalized', async () => {
   // The answer given through the runner's side up to its restored stop (or only consumed: at the hold), then what of its command was
   // written: nothing, its declared decision staged or applied and not published, its stock journal staged or applied. held: the hold
@@ -5215,7 +5422,7 @@ test('a consumed answer cut before its command ran and picked up past the budget
     const key = `command:retry:${request!.origin.attempt}`;
     const ran: string[] = [];
     const run = (name: string) => async (job: Job): Promise<undefined> => void ran.push(`${name} at ${job.error?.code}`);
-    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { replay: run('replay'), replayClassic: run('native') });
+    const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { replay: run('replay'), retry: async () => void ran.push('native') });
     await asRunner(current.dir, async () => {
       await store.completeAttempt({ stepId: 'implement', attempt: (await store.load())!.position.attempt!, status: 'needs_human', findings: [] }, {});
       const { workflow } = (await store.snapshot())!.payload;
@@ -5328,7 +5535,7 @@ test('a batched Accept runs the native Accept\'s own checks before its Yes is re
   await asRunner(current.dir, () => store.answerDecisionBatch(batch!.id, 'yes', STARTED));
   const committed = (await store.load())!;
   const going = counted();
-  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: runner.admission });
+  const side = new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { retry: going.retry, admit: runner.admission });
   await asRunner(current.dir, () => side.reconcile());
   const left = (await store.load())!;
   assert.deepEqual([await memberState(current, batch!.id), left.position, left.counters, left.continuations ?? {}, going.calls], [{ receipt: 'yes', consumed: false, resolutions: 1 }, committed.position, committed.counters, committed.continuations ?? {}, []]);
@@ -5370,7 +5577,7 @@ const goingOnAdmitted = async (current: Proposing, ledger: LedgerEntry[], resolv
   runnerOf(current, resolve).admission({ ...(await jobNow(current)), error: { code: 'escalated', message: 'm' } }, { kind: 'go_on', ledger });
 
 test('takeover after a committed Yes admits its last continuation again before consuming it, at either pickup (reconcile, recover): a Retry whose review is no longer clean, a rerun that brings the stock round again whose worktree is gone, stay unconsumed with their receipt; admitted again, carried out once', async () => {
-  const side = (current: Proposing, going: ReturnType<typeof counted>) => new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { goOn: going.goOn, admit: runnerOf(current).admission });
+  const side = (current: Proposing, going: ReturnType<typeof counted>) => new WorkflowRecovery(current.ports, () => ({ workspace: 'app', ticket: 'T-1' }), async () => undefined, () => undefined, { retry: going.retry, admit: runnerOf(current).admission });
   const committed = async (current: Proposing): Promise<string> => {
     await freeze(current);
     const [batch] = await batchesOf(current);
@@ -5747,7 +5954,7 @@ test('a held native answer takes the workflow\'s Retry edge, never pinned, which
   const reverse = await routed([unavailable(), settleOne('R1')], BOTH_ROUTED);
   const [userRetry, arbiterSettles] = reverse.requests;
   const held = await recordOnly(reverse, userRetry!, 'retry', null);
-  assert.deepEqual(await arbiterAnswers(reverse, settles(arbiterSettles!)), { native: [], pins: [] });
+  assert.deepEqual(await arbiterAnswers(reverse, settles(arbiterSettles!)), []);
   await tookEdge(reverse);
   const led = (await (await checkpointStore(reverse.ports, reverse.job)).load())!;
   const retriedEntry = led.decision_requests![userRetry!.id]!;
@@ -5853,19 +6060,18 @@ test('a follow-up\'s rerun an earlier version consumed with no route, its runner
 });
 
 // The arbiter's answer carried out by the runner's own dispatch, as its arbitration resolves it (the
-// callback the dispatch kicks it with): the native commands run and the pins they were given.
-async function arbiterAnswers(current: Proposing, answer: Omit<Parameters<typeof resolveDecision>[3], 'actor'>): Promise<{ native: string[]; pins: string[] }> {
+// callback the dispatch kicks it with): the native commands run.
+async function arbiterAnswers(current: Proposing, answer: Omit<Parameters<typeof resolveDecision>[3], 'actor'>): Promise<string[]> {
   let resolve: Parameters<WorkflowArbiter['kick']>[1] | undefined;
   const arbiter = { kick: (_job: unknown, given: typeof resolve) => void (resolve = given) } as unknown as WorkflowArbiter;
   const native: string[] = [];
-  const pins: string[] = [];
   const classic = { idle: true, apply: async ({ kind }: { kind: string }) => void native.push(kind), resume: async () => undefined, recover: async () => undefined, stop: async () => undefined };
-  const dispatch = new WorkflowDispatch(classic, pickupSide(current, counted()), jobEngine, () => jobNow(current), async (_job, kind, work) => (pins.push(kind), work()), async () => assert.fail('no stock edge here'), arbiter);
+  const dispatch = new WorkflowDispatch(classic, pickupSide(current, counted()), jobEngine, () => jobNow(current), async () => assert.fail('no stock edge here'), arbiter);
   await asRunner(current.dir, async () => {
     await dispatch.recover();
     await resolve!({ ...answer, actor: 'arbiter' }, { recheck: async () => undefined, alongside: () => undefined });
   });
-  return { native, pins };
+  return native;
 }
 
 test('a batch that mixes a rerun with a settlement is frozen manual, in either request-ID order and with distinct declared routes (a ledger entry asked below the current iteration): the review asked for would not run; Yes is stale with no byte changed', async () => {

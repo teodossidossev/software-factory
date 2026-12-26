@@ -45,10 +45,9 @@
 //   hand-over effect records, or the end of the flow; handover: its outcome.
 // A change that no reviewer saw, published at Commit, goes back to the review round outside the gate (backToReview).
 // A commit or a hand-over that did not succeed ends its attempt, and nothing is decided on it (ADR 0006's delivery
-// exception): its classic outcome stands, and the run goes on from there (gate). A job not on the workflow engine, a pinned
-// run and one a missed command's classic handler is about to pin (Core.pinOnFirstChange) let the
-// classic continuation run unchanged. A boundary whose decision was applied but whose continuation
-// was cut off follows that decision again (never deciding twice), and a step the boundary passes
+// exception): its classic outcome stands, and the run goes on from there (gate). A job not on the workflow engine and
+// a pinned run let the classic continuation run unchanged. A boundary whose decision was applied but whose
+// continuation was cut off follows that decision again (never deciding twice), and a step the boundary passes
 // through (Clean, the simplification pass, the last review, the evidence check) left active by a
 // cut-off gate is completed where it stands. Any other cursor that is not at the step that ended
 // stops the job (workflow_recovery_invalid).
@@ -155,25 +154,19 @@ const usageKeys = usageKeysOf;
 
 export class WorkflowSteps {
   readonly #ports: WorkflowPorts;
-
-  readonly #pinPending: (job: Job) => boolean;
   // The decision each job's gate applied, waiting for the state change that publishes it.
   readonly #marks = new Map<string, { createdAt: string; id: string }>();
 
-  // pinPending: whether the job's run is about to be pinned to classic (Core.pinOnFirstChange: an
-  // missed command's classic handler runs).
-  constructor(ports: WorkflowPorts, pinPending: (job: Job) => boolean = () => false) {
+  constructor(ports: WorkflowPorts) {
     this.#ports = ports;
-    this.#pinPending = pinPending;
   }
 
   // The gate at a classic boundary (the file's header), in the runner under the operation lock, with
   // the job as the classic step left it.
   async gate(job: Job, boundary: Boundary, outcome: StepOutcome, stop: ClassicStop = {}): Promise<GateAnswer> {
     const go: GateAnswer = { go: true, job };
-    // A pinned run, or one a missed command's classic handler is about to pin (its first change
-    // records the pin), is the classic engine's: the classic continuation runs.
-    if (job.workflow_superseded !== undefined || this.#pinPending(job) || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+    // A pinned run is the classic engine's: the classic continuation runs.
+    if (job.workflow_superseded !== undefined || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
       return go;
     }
     // A stock command's handler at its first gate with no change made yet (a Retry's preparation): its
@@ -444,7 +437,7 @@ export class WorkflowSteps {
   // session its scratch owns (null: none); undefined for a job not on the workflow engine, a pinned run
   // or no current checkpoint (the launch uses its own settings).
   async #agentRun(job: Job): Promise<{ workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1; owned: string | null } | undefined> {
-    if (job.workflow_superseded !== undefined || this.#pinPending(job) || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+    if (job.workflow_superseded !== undefined || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
       return undefined;
     }
     const recovery = await validateRecovery(this.#ports, job).catch(() => undefined);
@@ -488,12 +481,12 @@ export class WorkflowSteps {
 
   // Whether the job's Guard Fix goes on its frozen workflow (src/execution/workflow-guard-fix.ts's admission, its refusal thrown).
   takesGuardFix(job: Job): Promise<boolean> {
-    return takesGuardFix(this.#ports, job, this.#pinPending(job));
+    return takesGuardFix(this.#ports, job);
   }
 
   // The saved Guard Fix's entry into its step (enterGuardFix there), its decision published with the job's change to working; nothing for any other run.
   async enterGuardFix(job: Job): Promise<void> {
-    const id = await enterGuardFix(this.#ports, job, this.#pinPending(job));
+    const id = await enterGuardFix(this.#ports, job);
     if (id !== undefined) this.markDecision(job, id);
   }
 

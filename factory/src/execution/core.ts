@@ -24,10 +24,7 @@ import { TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import type { Retired, StateListener } from './dto.js';
 import type { JobScope, JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import type { ExecutionOptions, Live, RunningReview } from './shared.js';
-import type { Superseded } from '../workflow-checkpoint-schema.js';
 import { continuationScope, type EngineSelector, jobEngine } from './workflow-dispatch.js';
-import { pinClassic } from './workflow-dispatch-recovery.js';
-import { pinningExplicitly } from './workflow-pin.js';
 import { refusePendingDecision } from './workflow-decisions.js';
 import { applyContinuation, settleContinuation, unreconciled } from './workflow-continuations.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
@@ -82,9 +79,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   readonly steps: WorkflowSteps;
   // Runner mode: stop() was called; nothing new starts.
   #stopping = false;
-  // The pins to classic waiting for a job's first change (pinOnFirstChange), by "<workspace>/<ticket>".
-  readonly #pendingPins = new Map<string, { kind: Superseded; createdAt: string }>();
-  // The stock continuations waiting for their classic handler's first change (continueOnFirstChange).
+  // The stock continuations waiting for their classic handler's first change (continueOnFirstChange), by "<workspace>/<ticket>".
   readonly #pendingContinuations = new Map<string, { key: string; createdAt: string; applied: boolean }>();
   // The hand-over part's clearAfter, set by src/execution.ts once it has built the part (the
   // Core↔handover pair); afterSession throws before.
@@ -111,24 +106,8 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     // whatever the selector says.
     const select = options.engine;
     this.engine = select === undefined ? jobEngine : (job) => (select(job) === 'workflow' && existsSync(join(this.jobs.dir(job.workspace, job.ticket), SNAPSHOT_FILE)) ? 'workflow' : 'classic');
-    this.jobs.setBeforeChange((workspace, ticket) => this.#applyPendingPin(workspace, ticket));
-    this.steps = new WorkflowSteps({ store: this, locks: this, settings: this }, (job) => this.#pendingPins.get(`${job.workspace}/${job.ticket}`)?.createdAt === job.created_at);
-  }
-
-  // Runs work (a classic handler of a workflow job) with the run's pin to classic pending: recorded
-  // (pinClassic) just before the first change work makes to the job's files, so a handler that
-  // refuses before any change leaves the run on the workflow; dropped once work settles.
-  async pinOnFirstChange<T>(job: Job, kind: Superseded, work: () => Promise<T>): Promise<T> {
-    const key = `${job.workspace}/${job.ticket}`;
-    const pending = { kind, createdAt: job.created_at };
-    this.#pendingPins.set(key, pending);
-    try {
-      return await work();
-    } finally {
-      if (this.#pendingPins.get(key) === pending) {
-        this.#pendingPins.delete(key);
-      }
-    }
+    this.jobs.setBeforeChange((workspace, ticket) => this.applyInFlight({ workspace, ticket }));
+    this.steps = new WorkflowSteps({ store: this, locks: this, settings: this });
   }
 
   // Runs work (the classic handler of a stock command edge) as the staged continuation's adapter: its
@@ -154,27 +133,6 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
       if (this.#pendingContinuations.get(id) === pending) {
         this.#pendingContinuations.delete(id);
       }
-    }
-  }
-
-  // The job's pending pin, recorded once before its first change (JobStore's beforeChange); only
-  // for the run it was set for. A pending continuation is applied the same way. An explicit pin being
-  // written for the job in this turn of the lock (workflow-pin.ts's pinGuardFix, the run still
-  // unpinned when it began) takes the pending one's place: dropped, never recorded over it.
-  async #applyPendingPin(workspace: string, ticket: string): Promise<void> {
-    const key = `${workspace}/${ticket}`;
-    await this.applyInFlight({ workspace, ticket });
-    const pending = this.#pendingPins.get(key);
-    if (pending === undefined) {
-      return;
-    }
-    this.#pendingPins.delete(key);
-    if (pinningExplicitly(workspace, ticket)) {
-      return;
-    }
-    const job = await this.jobs.read(workspace, ticket);
-    if (job !== undefined && job.created_at === pending.createdAt) {
-      await pinClassic({ store: this, locks: this, settings: this }, job, pending.kind);
     }
   }
 

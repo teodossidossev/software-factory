@@ -6,7 +6,7 @@ import { type BigIntStats, lstatSync, readFileSync } from 'node:fs';
 import { link, lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { FactoryError } from '../errors.js';
-import type { Job } from '../jobs.js';
+import { type Job, madeWorktree } from '../jobs.js';
 import { checkRetirable, discardRetiredWorktree, holdLocations, restoreRetiredWorktree, RetirementError, type RetiredWorktree, retireWorktree } from '../worktree.js';
 import { archiveWithFindings } from './archive.js';
 import { type Kept, saveKept } from './kept-files.js';
@@ -106,7 +106,7 @@ export async function retireAndClaim<T>(input: RetireAndClaimInput<T>): Promise<
     // Record the hold before lock release so a release error can report its locations.
     let held: RetiredWorktree | undefined;
     await gitLockedOwn(ports.locks, workspace, label, async () => {
-      held = await retireWorktree(input.checkout, worktree, (await input.branchCheck()) ? old.branch : null, workspace, ticket, old.branch);
+      held = await retireWorktree(input.checkout, worktree, (await input.branchCheck()) ? old.branch : null, workspace, ticket, old.branch, madeWorktree(old));
     }).catch(async (error: unknown) => {
       if (held !== undefined) {
         notPutBack = true;

@@ -6,16 +6,19 @@
 // The fake Claude Code is the Implementer of a started job; every test aborts its live jobs at
 // the end, and node:test's timeout bounds a deadlock.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { answerLines, COMMANDS } from '../src/commands.js';
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { type ExclusiveScope, Execution } from '../src/execution.js';
+import { Core } from '../src/execution/core.js';
 import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { resolveWorkspace } from '../src/registry.js';
 import { runnerLauncher } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
+import { addWorktree } from '../src/worktree.js';
 import { type Env, FAKE, git, newEnv, newRepo, processEnv, putTask, script } from './support/harness.js';
 
 const TIMEOUT = { timeout: 60_000 };
@@ -143,7 +146,7 @@ async function holdLock(execution: Execution): Promise<{ release: () => void; do
 
 function finished(ticket: string, state: Job['state'], sessionId: string): Job {
   return {
-    workspace: 'app', ticket, branch: `${ticket}-old`, base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
+    workspace: 'app', ticket, branch: `${ticket}-old`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: 'a'.repeat(40), target_commit: null, worktree: null, prepared_commit: null,
     mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state, iteration: 1, session_id: sessionId, mr: null, created_at: '2026-11-03T10:00:00.000Z', updated_at: '2026-11-03T10:00:00.000Z',
   };
 }
@@ -624,6 +627,283 @@ test('a scoped retirement that fails is never a silent success and never an unha
       gate.release();
     }
     process.off('unhandledRejection', onUnhandled);
+    await shutdown(w);
+  }
+});
+
+test('a start that was refused, cut or failed before it saved its base commit made nothing: whatever stands in the place of its worktree and its branch stays, and Restart is refused; with a base commit both are the job\'s', { timeout: 120_000 }, async (t) => {
+  const w = await world('nothing-made');
+  const NOTHING_MADE = 'The job had made no worktree and no branch; what stands in their place is untouched.';
+  const place = (ticket: string): string => join(w.state, 'worktrees', 'app', ticket);
+  const registered = (path: string): boolean => git(w.repo, 'worktree', 'list', '--porcelain').split('\n').includes(`worktree ${path}`);
+  const branchThere = (branch: string): boolean => git(w.repo, 'for-each-ref', `refs/heads/${branch}`) !== '';
+  const head = (): string => git(w.repo, 'rev-parse', 'HEAD').trim();
+  const record = async (ticket: string): Promise<Job> => (await w.jobs.read('app', ticket))!;
+  // The user's own worktree at the path, on the user's branch, with a file and an empty read-only one as an
+  // agent's sandbox leaves it: the end of a job cleans such a file out of the job's worktree.
+  const usersWorktree = async (path: string, branch: string): Promise<void> => {
+    git(w.repo, 'worktree', 'add', '-q', '-b', branch, path);
+    await writeFile(join(path, 'mine.txt'), 'mine\n');
+    await writeFile(join(path, '.bashrc'), '', { mode: 0o444 });
+  };
+  const assertUntouched = async (path: string, branch: string): Promise<void> => {
+    assert.deepEqual([await readFile(join(path, 'mine.txt'), 'utf8'), await readFile(join(path, '.bashrc'), 'utf8'), registered(path), git(path, 'rev-parse', '--abbrev-ref', 'HEAD').trim()], ['mine\n', '', true, branch], path);
+  };
+  const restartRefusal = (ticket: string): { code: string; message: string } => ({
+    code: 'restart_failed',
+    message: `The restart was refused: the worktree ${place(ticket)} exists, but the job never created it; take it away first, with git worktree remove, or by hand when Git does not list it. Nothing was changed.`,
+  });
+  // A Start and a Restart of the ticket, both refused for what stands at the place.
+  const refused = async (ticket: string): Promise<Job> => {
+    const branch = `${ticket}-job-${ticket.toLowerCase()}`;
+    await putTask(w.env, w.repo, ticket, `Job ${ticket}`);
+    await assert.rejects(w.execution.start('app', ticket), {
+      code: 'worktree_exists', message: `A worktree directory or registration already exists for ${branch}. Look at its files, then take it away: with git worktree remove, or by hand when Git does not list it.`,
+    });
+    const job = await record(ticket);
+    assert.deepEqual([job.state, job.branch, job.base_commit, job.worktree], ['failed', branch, null, null]);
+    await assert.rejects(w.execution.restart('app', ticket), restartRefusal(ticket));
+    assert.deepEqual(await record(ticket), job);
+    return job;
+  };
+  const starting = (ticket: string): Job => ({ ...finished(ticket, 'starting', 'none'), base_commit: null, session_id: null, iteration: 0, branch: `${ticket}-job`, worktree: place(ticket) });
+  try {
+    await t.test('after a refused start: Reset, the job page\'s Archive, Archive and Delete of the ticket', async () => {
+      const retire: Record<string, () => Promise<unknown>> = {
+        'T-1': async () => (await w.execution.reset('app', 'T-1')).nothing_made,
+        'T-2': async () => (await w.execution.archiveFinished('app', 'T-2')).nothing_made,
+        'T-3': async () => (await w.setup.archiveTicket('app', 'T-3')).retired?.nothing_made,
+        'T-4': async () => (await w.setup.deleteTicket('app', 'T-4')).jobArchived,
+      };
+      for (const [ticket, retired] of Object.entries(retire)) {
+        await usersWorktree(place(ticket), `mine-${ticket}`);
+        const job = await refused(ticket);
+        // With a branch of the job's name there too, the worktree is still what the refusal names.
+        git(w.repo, 'branch', job.branch);
+        await assert.rejects(w.execution.restart('app', ticket), restartRefusal(ticket));
+        assert.equal(await retired(), true, ticket);
+        assert.equal(await w.jobs.read('app', ticket), undefined);
+        await assertUntouched(place(ticket), `mine-${ticket}`);
+        assert.equal(branchThere(job.branch), true, ticket);
+      }
+    });
+
+    await t.test('an abort of a job that starts, with and without a discard', async () => {
+      await usersWorktree(place('T-5'), 'mine-T-5');
+      await usersWorktree(place('T-6'), 'mine-T-6');
+      // The user's own Git work there does not refuse the discard.
+      const lock = join(w.repo, '.git', 'worktrees', 'T-5', 'index.lock');
+      await writeFile(lock, '');
+      // At the last one's place stands nothing; only the branch does.
+      for (const [ticket, discard] of [['T-5', true], ['T-6', false], ['T-7', true]] as const) {
+        git(w.repo, 'branch', `${ticket}-job`);
+        await w.jobs.write(starting(ticket));
+        const aborted = await w.execution.abort('app', ticket, discard);
+        assert.deepEqual(aborted, { state: 'aborted', branch: `${ticket}-job`, discarded: false, worktree: null, nothing_made: true });
+        assert.deepEqual(answerLines(COMMANDS.abort, { ...aborted }, { discard }).lines.filter((line) => !/^[a-z_]+: /.test(line)), [NOTHING_MADE]);
+        assert.deepEqual([(await record(ticket)).worktree, branchThere(`${ticket}-job`)], [null, true], ticket);
+      }
+      assert.equal(await exists(lock), true);
+      await assertUntouched(place('T-5'), 'mine-T-5');
+      await assertUntouched(place('T-6'), 'mine-T-6');
+    });
+
+    await t.test('a start that sf serve cut before the save', async () => {
+      await usersWorktree(place('T-8'), 'mine-T-8');
+      await putTask(w.env, w.repo, 'T-8', 'Job T-8');
+      await w.jobs.write(starting('T-8'));
+      await w.execution.recover();
+      const cut = await record('T-8');
+      assert.deepEqual([cut.state, cut.error?.code, cut.worktree], ['failed', 'serve_restarted', null]);
+      await assert.rejects(w.execution.restart('app', 'T-8'), restartRefusal('T-8'));
+      const reset = await w.execution.reset('app', 'T-8');
+      assert.deepEqual(answerLines(COMMANDS.reset, { ...reset }, {}).lines.slice(-2), ['nothing_made: true', NOTHING_MADE]);
+      await assertUntouched(place('T-8'), 'mine-T-8');
+    });
+
+    await t.test('a file, a link that leads nowhere and a registration without its folder are no free place', async () => {
+      await writeFile(place('T-9'), 'mine\n');
+      await refused('T-9');
+      assert.equal((await w.execution.reset('app', 'T-9')).nothing_made, true);
+      assert.equal(await readFile(place('T-9'), 'utf8'), 'mine\n');
+
+      const never = join(w.state, 'never');
+      await symlink(never, place('T-10'));
+      await refused('T-10');
+      assert.equal((await w.execution.reset('app', 'T-10')).nothing_made, true);
+      assert.equal(await readlink(place('T-10')), never);
+
+      git(w.repo, 'worktree', 'add', '-q', '-b', 'mine-T-11', place('T-11'));
+      await rm(place('T-11'), { recursive: true });
+      await refused('T-11');
+      assert.equal((await w.execution.reset('app', 'T-11')).nothing_made, true);
+      assert.equal(registered(place('T-11')), true);
+
+      // The same registration by another spelling of its path, and one with the folder on the way gone as well.
+      const linked = join(w.state, 'linked');
+      await symlink(join(w.state, 'worktrees'), linked);
+      git(w.repo, 'worktree', 'add', '-q', '--detach', join(w.state, 'worktrees', 'gone', 'T-12'));
+      await rm(join(w.state, 'worktrees', 'gone'), { recursive: true });
+      for (const path of [join(linked, 'app', 'T-11'), join(linked, 'gone', 'T-12')]) {
+        await assert.rejects(addWorktree(w.repo, path, 'new', { create: true, ref: 'HEAD' }), hasCode('worktree_exists'), path);
+      }
+      assert.equal(await exists(join(w.state, 'worktrees', 'gone')), false);
+    });
+
+    await t.test('a place that cannot be looked at is no free one', async () => {
+      const [loop, nowhere] = [join(w.state, 'loop'), join(w.state, 'nowhere')];
+      await symlink(loop, loop);
+      await symlink(join(w.state, 'never'), nowhere);
+      for (const [checkout, path] of [[w.state, place('T-13')], [w.repo, join(loop, 'T-13')], [w.repo, join(nowhere, 'T-13')]] as const) {
+        await assert.rejects(addWorktree(checkout, path, 'new', { create: true, ref: 'HEAD' }), (error: unknown) => {
+          assert.ok(error instanceof FactoryError);
+          assert.equal(error.code, 'start_failed');
+          assert.ok(error.message.startsWith(`What stands at ${path} could not be looked at: `), error.message);
+          return true;
+        });
+      }
+      assert.equal(branchThere('new'), false);
+
+      // A Restart whose place lies behind a link that leads nowhere for now, the user's worktree still there.
+      const [shelf, disk] = [join(w.state, 'shelf'), join(w.state, 'disk')];
+      await mkdir(disk);
+      await symlink(disk, shelf);
+      await usersWorktree(join(disk, 'T-13'), 'mine-T-13');
+      await putTask(w.env, w.repo, 'T-13', 'Job T-13');
+      await w.jobs.write({ ...starting('T-13'), state: 'failed', worktree: join(shelf, 'T-13') });
+      git(w.repo, 'branch', 'T-13-job');
+      const [job, tip] = [await record('T-13'), git(w.repo, 'rev-parse', 'T-13-job')];
+      await rename(disk, `${disk}.away`);
+      await assert.rejects(w.execution.restart('app', 'T-13'), {
+        code: 'restart_failed', message: `The restart was refused: inspecting the old worktree failed: ${shelf} is a link that leads nowhere. Nothing was changed.`,
+      });
+      await rename(`${disk}.away`, disk);
+      assert.deepEqual([await record('T-13'), git(w.repo, 'rev-parse', 'T-13-job')], [job, tip]);
+      await assertUntouched(join(disk, 'T-13'), 'mine-T-13');
+    });
+
+    await t.test('with the workspace\'s checkout gone, the answer has both facts and Reset prints the sentence of the checkout', async () => {
+      await w.jobs.write({ ...starting('T-14'), state: 'failed' });
+      await rename(w.repo, `${w.repo}.away`);
+      const reset = await w.execution.reset('app', 'T-14').finally(() => rename(`${w.repo}.away`, w.repo));
+      assert.deepEqual([reset.checkout, reset.nothing_made], ['unavailable', true]);
+      assert.deepEqual(answerLines(COMMANDS.reset, { ...reset }, {}).lines.filter((line) => !/^[a-z_]+: /.test(line)), ['The workspace is not registered (or its checkout is gone): only the job record was archived; nothing in Git was touched.']);
+    });
+
+    // From here on worktrees are removed, and with each removal Git prunes the registrations without a folder.
+    await t.test('a start that sf serve cut after the save made its worktree, and Reset removes it', async () => {
+      git(w.repo, 'worktree', 'add', '-q', '-b', 'T-15-job', place('T-15'));
+      await w.jobs.write({ ...starting('T-15'), base_commit: head() });
+      await w.execution.recover();
+      assert.deepEqual([(await record('T-15')).state, (await record('T-15')).worktree], ['failed', place('T-15')]);
+      assert.equal((await w.execution.reset('app', 'T-15')).nothing_made, undefined);
+      assert.deepEqual([await exists(place('T-15')), registered(place('T-15')), branchThere('T-15-job')], [false, false, true]);
+    });
+
+    const { gitLocked } = Core.prototype;
+    for (const [ticket, code] of [['T-16', 'job_ended'], ['T-17', 'fetch_failed']] as const) {
+      await t.test(`a job aborted and reset, with a new one in its place, before its start goes on from the look for the base commit: ${code}, and the new job is left alone`, async (part) => {
+        await putTask(w.env, w.repo, ticket, `Job ${ticket}`);
+        const [secondLooked, goOn] = [deferred(), deferred()];
+        let second: ReturnType<Execution['start']> | undefined;
+        // Only the look for the base commit answers a text. The Git lock is free again when the test acts.
+        part.mock.method(Core.prototype, 'gitLocked', async function (this: Core, workspace: string, work: () => Promise<unknown>) {
+          const result = await gitLocked.call(this, workspace, work);
+          if (typeof result !== 'string') {
+            return result;
+          }
+          if (second !== undefined) {
+            secondLooked.resolve();
+            await goOn.promise;
+            return result;
+          }
+          assert.equal((await w.execution.abort('app', ticket, false)).nothing_made, true);
+          await w.execution.reset('app', ticket);
+          second = w.execution.start('app', ticket);
+          await secondLooked.promise;
+          return code === 'job_ended' ? result : Promise.reject(new FactoryError(code, 'no network'));
+        });
+        // The queue's start would take its claim back after a failed fetch.
+        await assert.rejects(w.execution.start('app', ticket, { queued: code === 'fetch_failed' }), hasCode(code));
+        const job = await record(ticket);
+        assert.deepEqual([job.state, job.worktree, job.base_commit, await exists(place(ticket)), registered(place(ticket))], ['starting', place(ticket), null, false, false]);
+        goOn.resolve();
+        await second;
+        const started = await assertAlive(w, ticket, job.branch);
+        assert.deepEqual([started.created_at, started.worktree, started.base_commit], [job.created_at, place(ticket), head()]);
+      });
+    }
+
+    await t.test('a Git lock not released after the step fails the job, which has its worktree; a discard that waited is refused', async (part) => {
+      let discarding: Promise<unknown> | undefined;
+      part.mock.method(Core.prototype, 'gitLocked', async function (this: Core, workspace: string, work: () => Promise<unknown>) {
+        const result = await gitLocked.call(this, workspace, work);
+        if (!(await exists(place('T-18')))) {
+          return result;
+        }
+        discarding = w.execution.abort('app', 'T-18', true).then(() => undefined, (error: unknown) => error);
+        throw new Error('the lock could not be released');
+      });
+      await putTask(w.env, w.repo, 'T-18', 'Job T-18');
+      await assert.rejects(w.execution.start('app', 'T-18'), { code: 'start_failed', message: 'Git failed while creating the worktree.' });
+      assert.ok(hasCode('invalid_state')(await discarding));
+      const job = await record('T-18');
+      assert.deepEqual([job.state, job.worktree, job.base_commit, registered(place('T-18'))], ['failed', place('T-18'), head(), true]);
+    });
+
+    await t.test('a failed start whose event cannot be written ends with that error, and the record counts', async (part) => {
+      const { appendEvent } = JobStore.prototype;
+      part.mock.method(JobStore.prototype, 'appendEvent', function (this: JobStore, ...[workspace, ticket, event]: Parameters<JobStore['appendEvent']>) {
+        return 'state' in event && typeof event.state === 'object' && event.state.to === 'failed' ? Promise.reject(new Error('no space left')) : appendEvent.call(this, workspace, ticket, event);
+      });
+      await putTask(w.env, w.repo, 'T-19', 'Job T-19', 'no-such-base');
+      await assert.rejects(w.execution.start('app', 'T-19'), /^Error: no space left$/);
+      const job = await record('T-19');
+      assert.deepEqual([job.state, job.error?.code, job.worktree, job.base_commit], ['failed', 'base_not_found', null, null]);
+    });
+
+    const { write } = JobStore.prototype;
+    const unsaved = { code: 'start_failed', message: 'The worktree was made, but the job could not be saved: no space left' };
+    await t.test('a base commit that was not saved: nobody says that the worktree is the job\'s, and Reset leaves it', async (part) => {
+      part.mock.method(JobStore.prototype, 'write', function (this: JobStore, job: Job) {
+        return job.base_commit !== null ? Promise.reject(new Error('no space left')) : write.call(this, job);
+      });
+      await putTask(w.env, w.repo, 'T-20', 'Job T-20');
+      await assert.rejects(w.execution.start('app', 'T-20'), unsaved);
+      const job = await record('T-20');
+      assert.deepEqual([job.state, job.worktree, job.base_commit, job.error], ['failed', null, null, unsaved]);
+      assert.equal((await w.execution.reset('app', 'T-20')).nothing_made, true);
+      assert.deepEqual([await exists(place('T-20')), registered(place('T-20')), branchThere(job.branch)], [true, true, true]);
+    });
+
+    await t.test('a save that fails after it wrote the record: the job has its worktree, and Reset removes it', async (part) => {
+      part.mock.method(JobStore.prototype, 'write', async function (this: JobStore, job: Job) {
+        await write.call(this, job);
+        if (job.base_commit !== null && job.state === 'starting') {
+          throw new Error('no space left');
+        }
+      });
+      await putTask(w.env, w.repo, 'T-21', 'Job T-21');
+      await assert.rejects(w.execution.start('app', 'T-21'), unsaved);
+      const job = await record('T-21');
+      assert.deepEqual([job.state, job.worktree, job.base_commit, job.error], ['failed', place('T-21'), head(), unsaved]);
+      assert.equal((await w.execution.reset('app', 'T-21')).nothing_made, undefined);
+      assert.deepEqual([await exists(place('T-21')), registered(place('T-21'))], [false, false]);
+    });
+
+    await t.test('a submodule that cannot be fetched fails a job that has its worktree, and Reset removes it', async () => {
+      await writeFile(join(w.repo, '.gitmodules'), `[submodule "lib"]\n\tpath = lib\n\turl = ${join(w.state, 'no-such-repository')}\n`);
+      git(w.repo, 'add', '.gitmodules');
+      git(w.repo, 'update-index', '--add', '--cacheinfo', `160000,${head()},lib`);
+      git(w.repo, 'commit', '-q', '-m', 'a submodule nobody has');
+      await putTask(w.env, w.repo, 'T-22', 'Job T-22');
+      await assert.rejects(w.execution.start('app', 'T-22'), { code: 'start_failed', message: /^git submodule update failed: / });
+      const job = await record('T-22');
+      assert.deepEqual([job.state, job.worktree, job.base_commit, registered(place('T-22'))], ['failed', place('T-22'), head(), true]);
+      assert.equal((await w.execution.reset('app', 'T-22')).nothing_made, undefined);
+      assert.deepEqual([await exists(place('T-22')), registered(place('T-22')), branchThere(job.branch)], [false, false, true]);
+    });
+  } finally {
     await shutdown(w);
   }
 });

@@ -6,7 +6,7 @@ import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
 import { recoverInterrupted } from '../implementer-results.js';
-import { claudeReviews, type Job, type JobState, now, oldRun, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
+import { claudeReviews, type Job, type JobState, madeWorktree, now, oldRun, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
 import { SIMPLIFIER } from '../ledger.js';
 import { factoryPrompt } from '../prompts.js';
 import { DENIED_TOOLS } from '../rules.js';
@@ -489,7 +489,8 @@ export class ControlPart {
 
   // Read the job under the lock used to retire it. Pass the owning landing's ID to retire
   // a ticket held by automatic landing.
-  // A worktree removal failure is logged and the job is archived anyway.
+  // A worktree removal failure is logged and the job is archived anyway. What stands at the place
+  // of a job that made no worktree is left.
   async #retire(job: Job, landingId?: string): Promise<Retired> {
     await checkLandingFence(this.#settings.config.stateDir, job.workspace, job.ticket, landingId);
     const { workspace: workspaceName, ticket } = job;
@@ -502,7 +503,8 @@ export class ControlPart {
     };
     const workspace: Workspace | undefined = this.#sessions.live.get(key)?.workspace ?? (await this.#settings.resolve(workspaceName).catch(unregistered));
     await this.endSession(workspaceName, ticket);
-    if (workspace !== undefined) {
+    const made = madeWorktree(job);
+    if (workspace !== undefined && made) {
       const checkout = workspace.workCheckout;
       const worktree = job.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket);
       const failure = await this.#locks.gitLocked(workspaceName, () => removeWorktree(checkout, worktree));
@@ -511,7 +513,7 @@ export class ControlPart {
       }
     }
     const archived = await archiveWithFindings(this.#store, job);
-    return { archived: `jobs/${workspaceName}/${archived}`, branch: job.branch, ...(workspace === undefined ? { checkout: 'unavailable' as const } : {}) };
+    return { archived: `jobs/${workspaceName}/${archived}`, branch: job.branch, ...(workspace === undefined ? { checkout: 'unavailable' as const } : {}), ...(made ? {} : { nothing_made: true as const }) };
   }
 
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {

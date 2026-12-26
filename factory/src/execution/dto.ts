@@ -120,6 +120,9 @@ export interface Retired {
   // Set for a workflow that ended without a delivery. Archive leaves any remaining worktree and branch.
   completed?: true;
   completion_note?: string;
+  // The job counts as having made no worktree and no branch (madeWorktree in jobs.ts). What stands
+  // in their place was left.
+  nothing_made?: true;
 }
 
 // New calls are accepted until the callback settles. The lock stays held until all

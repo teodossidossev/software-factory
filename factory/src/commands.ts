@@ -611,6 +611,18 @@ function threadLines(result: Result): string[] {
   ]);
 }
 
+const NOTHING_MADE = 'The job had made no worktree and no branch; what stands in their place is untouched.';
+
+function abortedLines(result: Result, flags: Flags): string[] {
+  if (result.error !== undefined) {
+    return [];
+  }
+  if (result.nothing_made === true) {
+    return [NOTHING_MADE];
+  }
+  return flags.discard === true ? [] : [result.worktree === null ? 'The branch is left as it is.' : `The branch and its worktree are left as they are: ${String(result.worktree)}`];
+}
+
 const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.queueList, (result) => ({ lines: queueLines(result as unknown as QueueView), failed: false })],
   [COMMANDS.approve, approved],
@@ -626,15 +638,7 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   ...COORDINATOR_ANSWERS,
   ...NORMS_ANSWERS, ...CHECKS_ANSWERS, ...VISION_ANSWERS, ...FINDINGS_ANSWERS,
   ...WORKLOG_ANSWERS,
-  [COMMANDS.abort, (result, flags) => ({
-    lines: [
-      ...resultLines(result),
-      ...(result.error === undefined && flags.discard !== true
-        ? [result.worktree === null ? 'The branch is left as it is.' : `The branch and its worktree are left as they are: ${String(result.worktree)}`]
-        : []),
-    ],
-    failed: result.error !== undefined,
-  })],
+  [COMMANDS.abort, (result, flags) => ({ lines: [...resultLines(result), ...abortedLines(result, flags)], failed: result.error !== undefined })],
   [COMMANDS.restart, (result) => ({
     lines: [...resultLines(result), result.branch_deleted === null ? 'The old job is archived; it had no branch to delete.' : 'The old job is archived and its branch deleted (no commits, never pushed).'],
     failed: false,
@@ -642,7 +646,7 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.reset, (result) => ({
     lines: [...resultLines(result), result.completed === true ? 'The completed workflow was archived.'
       : result.checkout === 'unavailable' ? 'The workspace is not registered (or its checkout is gone): only the job record was archived; nothing in Git was touched.'
-        : 'The worktree is removed; the branch is untouched.'],
+        : result.nothing_made === true ? NOTHING_MADE : 'The worktree is removed; the branch is untouched.'],
     failed: false,
   })],
 ]);

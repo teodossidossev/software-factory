@@ -288,7 +288,32 @@ export function lastReviewPrompt(input: LastReviewInput): string {
 
 export type OwnStepInput = LastReviewInput & { step: string; fix: boolean; method: { text: string; omitted: string[] } };
 
+// Iteration 0 is the tree before the first change: no patch, no message and nobody to fix a comment.
+function earlyStepPrompt(input: OwnStepInput): string {
+  const { ticket, step, method } = input;
+  const bare = method.text === '' && method.omitted.length === 0;
+  return [
+    `Step ${step} of ticket ${ticket}. No change has been made for this ticket. You read; you change nothing.`,
+    'The current directory is the job\'s worktree. Your tools are Read, Grep and Glob; nothing else is available.',
+    bare ? 'Read what the Task below asks for and report what you find.' : 'Do for the Task below what the method below says: each <skill> block is one skill of this step.',
+    'Every comment, of each kind, stays on the job\'s page for the user.',
+    `At most ${MAX_COMMENTS} comments are kept: write the most important first.`,
+    `- Do not spawn sub-agents and ask nothing.${bare ? '' : ' Where the method says to run a command or to read a diff, read the files instead.'}`,
+    '- Each comment: the path, the line of the file (1 for the whole file), the text, and its kind: change (something to change), question, follow_up (worth a later ticket).',
+    '- summary: the result of this step. No comment is a good answer when nothing stands out.',
+    '- Answer only with the output schema.',
+    '',
+    ...(bare ? [] : ['<review_method>', method.text.trimEnd(), ...omittedLines(method.omitted), '</review_method>', '']),
+    `<task_file path="${TASK_DIR}/${ticket}.md">`,
+    input.task.trimEnd(),
+    '</task_file>',
+  ].join('\n');
+}
+
 export function ownStepPrompt(input: OwnStepInput): string {
+  if (input.iteration === 0) {
+    return earlyStepPrompt(input);
+  }
   return readingPrompt(input, {
     opening: `Step ${input.step} of ticket ${input.ticket}, iteration ${input.iteration}: the Implementer has just ended this version and no reviewer has read it yet. You read; you change nothing.`,
     moving: 'Take',

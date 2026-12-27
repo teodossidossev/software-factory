@@ -233,6 +233,10 @@ export async function appendRequestEvent(ports: WorkflowPorts, job: Job, entry: 
 // An inconclusive E2E comparison without proof keeps its stop and skips native classification.
 // The caller uses the original stop when this returns undefined, including on republication.
 export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, error: ClassicPair, given?: Classified): Promise<ClassicPair | undefined> {
+  // What a request offers needs a change or an Implementer, and before the first change there is neither.
+  if (job.state === 'running_step' || job.paused?.from === 'running_step') {
+    return undefined;
+  }
   const counted = COUNTED_CAPS.includes(decision.reason.code);
   if (!counted && given === undefined && !(NATIVE_CODES as readonly string[]).includes(error.code)) {
     return undefined;

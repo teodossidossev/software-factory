@@ -30,7 +30,8 @@ import { pickUpAgentScratch, releaseAllAgentScratch } from '../agent-scratch.js'
 import { claimWriteGrant } from '../protected-paths.js';
 import { rulesBudget } from '../task-check-settings.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, taskFixSession, taskImportant, taskPoints, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
-import { WorkflowError } from '../workflow.js';
+import { type EffectiveWorkflow, WorkflowError } from '../workflow.js';
+import { ownSequence } from '../workflow-graph.js';
 import { claimsDesign, DesignFreeze, touchesDesign } from '../workflow-principles.js';
 import { designSnapshotBytes, parseSnapshot, prepareWorkflowSnapshot, reviewsOff, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { publishStartWarnings } from '../workflow-warnings.js';
@@ -46,7 +47,7 @@ import { branchName, lstatOrMissing, ownTaskDir, restartableBranch } from './sha
 import { verifyClaimHooks } from './workflow-hooks.js';
 import { discardRestartHold, retireAndClaim } from './restart-retirement.js';
 import { classicRunGone } from './workflow-dispatch.js';
-import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
+import { servePickup, stopInvalidRecovery, workflowReplay } from './workflow-dispatch-recovery.js';
 import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-arbiter.js';
 import { checkLandingFence } from './auto-land.js';
 import type { LandingRecovery } from './auto-land-recovery.js';
@@ -67,6 +68,7 @@ interface Claimed {
   worktree: string;
   // Resolved from the Task text at claim time.
   images: ResolvedImage[];
+  workflow: EffectiveWorkflow; // As the job's snapshot froze it.
   // Required approval or a design claim pins the Task text for launch.
   approved?: string;
   admitted?: string; // Use this checked Task text if the checkout adds a design claim.
@@ -144,7 +146,7 @@ export class StartPart {
           await runners.ensure(job.workspace, job.ticket).catch((error: unknown) => console.error(error));
           continue;
         }
-        if (['awaiting_review', 'working', 'preparing_mr'].includes(job.state) && (job.handover === undefined || job.handover.step === null) && (await runners.owner(job.workspace, job.ticket)) === undefined) {
+        if (['awaiting_review', 'working', 'running_step', 'preparing_mr'].includes(job.state) && (job.handover === undefined || job.handover.step === null) && (await runners.owner(job.workspace, job.ticket)) === undefined) {
           await (async () => {
             const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
             const picked = await pickUpAgentScratch(this.#store.jobs.dir(job.workspace, job.ticket), job).then(() => servePickup(ports, job, false));
@@ -180,7 +182,7 @@ export class StartPart {
       }
       return;
     }
-    if (['working', 'preparing_mr', 'awaiting_review'].includes(job.state) && owned) {
+    if (['working', 'running_step', 'preparing_mr', 'awaiting_review'].includes(job.state) && owned) {
       return;
     }
     if ((await runners.owner(job.workspace, job.ticket)) === undefined) {
@@ -195,8 +197,10 @@ export class StartPart {
       if (startRunners && (await this.resumable(job))) {
         await runners.ensure(job.workspace, job.ticket);
       }
-    } else if ((job.state === 'working' || job.state === 'preparing_mr') && (await workflowReplay({ store: this.#store, locks: this.#locks, settings: this.#settings }, job))) {
+    } else if ((job.state === 'working' || job.state === 'running_step' || job.state === 'preparing_mr') && (await workflowReplay({ store: this.#store, locks: this.#locks, settings: this.#settings }, job))) {
       await (startRunners ? runners.ensure(job.workspace, job.ticket) : undefined);
+    } else if (job.state === 'running_step') {
+      await stopInvalidRecovery({ store: this.#store, locks: this.#locks, settings: this.#settings }, job);
     } else if (job.state === 'working' && job.landing_recovery !== undefined && job.landing_recovery.fix_parent_sha === null) {
       await this.#peers.control.recovery.orphaned(job);
     } else if (job.state === 'working') {
@@ -218,7 +222,7 @@ export class StartPart {
     }
     if (job.handover !== undefined && job.handover.step !== null) {
       await this.#peers.handover.repairHandover(job, job.handover).catch((error: unknown) => console.error(error));
-    } else if (job.state === 'working' || job.state === 'awaiting_review' || job.state === 'preparing_mr') {
+    } else if (job.state === 'working' || job.state === 'running_step' || job.state === 'awaiting_review' || job.state === 'preparing_mr') {
       await this.#store.transition(job, 'needs_human', 'recover', { code: 'serve_restarted', message: classicRunGone(job).message });
     } else if (job.state === 'starting') {
       await this.#cutStart(job);
@@ -253,6 +257,10 @@ export class StartPart {
       const existing = await this.#store.jobs.read(workspace.name, ticket);
       if (existing !== undefined && !TERMINAL_STATES.includes(existing.state)) {
         throw new FactoryError('job_exists', `The job for ${workspace.name}/${ticket} is ${existing.state}.`);
+      }
+      if (existing?.state === 'completed' && existing.completion_note !== undefined) {
+        // The note is the only record of what stayed. A new claim would archive it unread.
+        throw new FactoryError('worktree_exists', `${existing.completion_note} Run sf reset to archive the completed workflow before starting again.`);
       }
       await checkLandingFence(this.#settings.config.stateDir, workspace.name, ticket, undefined, 'job_exists');
       // Check design admission first so a malformed claim or unapproved waiver gets its own error.
@@ -369,7 +377,7 @@ export class StartPart {
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
       job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(frozen),
     });
-    return { workspace, ticket, created, base, continues, buildsOn, branch, worktree, images };
+    return { workspace, ticket, created, base, continues, buildsOn, branch, worktree, images, workflow: frozen };
   }
 
   // Keep the saved files if launch fails or a file cannot be carried over.
@@ -436,11 +444,18 @@ export class StartPart {
       job = { ...job, findings_checklist: findings === '' ? null : createHash('sha256').update(findings, 'utf8').digest('hex') };
       // Retirement saves files only when it has a base commit, so kept implies earlierBase.
       carried = kept === undefined ? undefined : await carryKept(kept, worktree, { from: earlierBase!, to: baseCommit, tmpRoot: join(this.#settings.config.stateDir, 'tmp') }, `${workspace.name}/${ticket}`);
-      job = await this.storeImages(job, claimed.images);
+      // The workspace's own steps only read, and their worktree stays clean for the end.
+      const reading = ownSequence(claimed.workflow);
+      job = await this.storeImages(job, claimed.images, !reading);
       // In advisory mode, use the admitted text if a checkout edit adds a design claim
       // that the frozen snapshot does not cover.
       const text = claimed.approved ?? (await readFile(join(workspace.workCheckout, TASK_DIR, `${ticket}.md`), 'utf8').then((now) => (touchesDesign(now) ? claimed.admitted : now)));
       const notes = text === undefined ? '' : await storeCheckNotes(this.#store.jobs, this.#settings.config.stateDir, workspace, job, text);
+      if (reading) {
+        job = await this.#store.transition(await this.syncTask(workspace, job, text, false), 'running_step', 'launch');
+        await this.#runner.serveRunners().ensure(workspace.name, ticket); // Its pickup enters the workflow.
+        return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };
+      }
       job = await this.#store.transition(await this.syncTask(workspace, job, text), 'working', 'launch');
       const prompt = factoryPrompt(firstPrompt(ticket, carried?.written ?? [], turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket)), 'implement'), findings, carried, notes), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
@@ -506,9 +521,10 @@ export class StartPart {
     await addWorktree(checkout, path, branch, { create: true, ref: commit });
   }
 
-  // Save the copy the Implementer receives as task.md for later prompt diffs.
-  async syncTask(workspace: Workspace, job: Job, text?: string): Promise<Job> {
-    const content = await this.copyTask(workspace, job, text);
+  // Save the copy the Implementer receives as task.md for later prompt diffs. With toWorktree false
+  // only the job's own copies are made, as before the first change, when nobody works in the worktree.
+  async syncTask(workspace: Workspace, job: Job, text?: string, toWorktree = true): Promise<Job> {
+    const content = await this.copyTask(workspace, job, text, toWorktree);
     if (content === undefined) {
       return job;
     }
@@ -529,12 +545,18 @@ export class StartPart {
   }
 
   // Keep the last Task given to the Implementer in task.md as the baseline for its next prompt.
-  async copyTask(workspace: Workspace, job: Job, text?: string): Promise<string | undefined> {
+  async copyTask(workspace: Workspace, job: Job, text?: string, toWorktree = true): Promise<string | undefined> {
     if (job.worktree === null) {
       return undefined;
     }
     const content = text !== undefined ? Buffer.from(text, 'utf8') : await readFile(join(workspace.workCheckout, TASK_DIR, `${job.ticket}.md`));
-    const path = join(await ownTaskDir(job.worktree), `${job.ticket}.md`);
+    await (toWorktree ? this.#worktreeTask(job.worktree, job.ticket, content) : undefined);
+    await this.#store.jobs.writeReviewTask(job.workspace, job.ticket, content);
+    return content.toString('utf8');
+  }
+
+  async #worktreeTask(worktree: string, ticket: string, content: Buffer): Promise<void> {
+    const path = join(await ownTaskDir(worktree), `${ticket}.md`);
     const info = await lstatOrMissing(path);
     if (info !== undefined && !info.isFile()) {
       console.error(`replaced ${path}: it was not a file`);
@@ -543,17 +565,15 @@ export class StartPart {
       }
     }
     await writeFileAtomic(path, content, 0o644);
-    await this.#store.jobs.writeReviewTask(job.workspace, job.ticket, content);
-    return content.toString('utf8');
   }
 
   // Agents receive images from the job directory. The worktree copy stays out of Git.
-  async storeImages(job: Job, images: ResolvedImage[]): Promise<Job> {
+  async storeImages(job: Job, images: ResolvedImage[], toWorktree = true): Promise<Job> {
     const { workspace, ticket } = job;
     if (images.length === 0 && job.attachments === undefined) {
       return job;
     }
-    const dirs = [this.#store.jobs.attachmentsDir(workspace, ticket), ...(job.worktree !== null ? [join(await ownTaskDir(job.worktree), ticket)] : [])];
+    const dirs = [this.#store.jobs.attachmentsDir(workspace, ticket), ...(job.worktree !== null && toWorktree ? [join(await ownTaskDir(job.worktree), ticket)] : [])];
     for (const dir of dirs) {
       await (images.length > 0 ? writeImages(dir, images) : rm(dir, { recursive: true, force: true }));
     }

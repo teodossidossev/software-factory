@@ -8,7 +8,7 @@ import { FactoryError } from './errors.js';
 import type { CodexRunSettings } from './gate.js';
 import { GATE_LEVELS } from './gate-level.js';
 import { type FixAddress, fixLedgerPath, fixPath, type FixStage, fixStageSchema, FIX_VISIBILITIES, LEGACY_INDEX_PATH, type LegacyFixIndex, legacyFixIndexSchema, parseJobJson, readJobFile, writeJobFile } from './fix-history.js';
-import type { EventRecord } from './job-events.js';
+import { type EventRecord, tailLines } from './job-events.js';
 import type { LastReviewRecord, SkillCopy } from './last-review.js';
 import { type LedgerEntry, ledgerSchema } from './ledger.js';
 import { mergeTime } from './merge-time.js';
@@ -64,7 +64,7 @@ export { LIMIT_RETRY_MS } from './usage-limit.js';
 export const JOB_ACTIONS = [
   'create', 'launch', 'recover', 'repair_handover', 'publish', 'mr_turn_end', 'review_retry', 'go_on', 'verdict', 'prepare_mr',
   'tests', 'mr_retry', 'ready', 'move', 'hand_over', 'take_back', 'push', 'pushed_by_user', 'marked_done', 'abort', 'pause', 'resume', 'park',
-  'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix', 'recover_landing',
+  'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix', 'recover_landing', 'stop_step', 'retry_step', 'complete',
 ] as const;
 export type JobAction = (typeof JOB_ACTIONS)[number];
 
@@ -81,8 +81,8 @@ function rows(action: JobAction, from: readonly (JobState | null)[], to: readonl
 
 export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('create', [null], ['starting']),
-  ...rows('launch', ['starting'], ['working', 'failed']),
-  ...rows('recover', ['working', 'preparing_mr'], ['needs_human']),
+  ...rows('launch', ['starting'], ['working', 'running_step', 'failed']),
+  ...rows('recover', ['working', 'running_step', 'preparing_mr'], ['needs_human']),
   // Invalid workflow recovery data can stop a job even while it waits for the user.
   ...rows('recover', ['awaiting_review', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over'], ['needs_human']),
   ...rows('recover', ['starting'], ['failed']),
@@ -91,6 +91,10 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   // from its snapshot and stops for the user.
   ...rows('repair_handover', JOB_STATES.filter((state) => !['starting', 'failed', 'pushed', 'completed'].includes(state)), ['needs_human']),
   ...rows('repair_handover', ['needs_human', 'ready_for_human_review', 'preparing_mr', 'aborted'], ['ready_for_human_review']),
+  // Before the first change the workspace's own steps run in running_step until the workflow is over.
+  ...rows('stop_step', ['running_step'], ['needs_human']),
+  ...rows('retry_step', ['needs_human'], ['running_step']),
+  ...rows('complete', ['running_step'], ['completed']),
   ...rows('publish', ['working'], ['awaiting_review', 'needs_human']),
   ...rows('mr_turn_end', ['preparing_mr'], ['awaiting_review', 'needs_human']),
   ...rows('mr_turn_end', ['working'], ['needs_human']),
@@ -112,10 +116,10 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('marked_done', ['handed_over', 'ready_for_human_review'], ['pushed']),
   ...rows('abort', JOB_STATES.filter((state) => !TERMINAL_STATES.includes(state)), ['aborted']),
   // If MR preparation ceases to be replayable during Pause, stop for the user.
-  ...rows('pause', ['working', 'awaiting_review', 'preparing_mr'], ['paused']),
+  ...rows('pause', ['working', 'running_step', 'awaiting_review', 'preparing_mr'], ['paused']),
   ...rows('pause', ['preparing_mr'], ['needs_human']),
-  ...rows('resume', ['paused', 'waiting_limit'], ['working', 'awaiting_review', 'preparing_mr']),
-  ...rows('park', ['working', 'awaiting_review', 'preparing_mr'], ['waiting_limit']),
+  ...rows('resume', ['paused', 'waiting_limit'], ['working', 'running_step', 'awaiting_review', 'preparing_mr']),
+  ...rows('park', ['working', 'running_step', 'awaiting_review', 'preparing_mr'], ['waiting_limit']),
   ...rows('limit_reset', ['waiting_limit'], ['needs_human']),
   ...rows('fix', ['awaiting_review', 'needs_human', 'ready_for_human_review'], ['working', 'needs_human']),
   ...rows('say', ['awaiting_review', 'needs_human', 'ready_for_human_review', 'handed_over'], ['working']),
@@ -674,6 +678,16 @@ export class JobStore {
 
   async appendEvent(workspace: string, ticket: string, record: EventRecord): Promise<void> {
     await appendFile(this.eventsPath(workspace, ticket), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  }
+
+  // A process that died while it appended leaves a last line without its newline. End it, or the
+  // next event joins it and neither can be read.
+  // A one-byte tail of a longer log yields a line only for a newline.
+  async endTornEvent(workspace: string, ticket: string): Promise<void> {
+    const path = this.eventsPath(workspace, ticket);
+    if ((await tailLines(path, 1)).length === 0) {
+      await appendFile(path, '\n', { mode: 0o600 });
+    }
   }
 
   async writeIteration(workspace: string, ticket: string, iteration: Iteration): Promise<void> {

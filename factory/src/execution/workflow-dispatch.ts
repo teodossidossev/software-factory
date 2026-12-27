@@ -119,8 +119,10 @@ const rounds = (count: number): string => (count === 1 ? 'round' : 'rounds');
 const REVIEW_LIMIT_GOES_ON = 'The findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.';
 
 // Prefer the step's error for needs_human or unhandled results.
-// Use its limit message for capped review, test or E2E Fix edges.
-export function workflowStop(reason: StopReason, at: string, classic?: ClassicPair, failedMessage?: string): WorkflowStop {
+// Use its limit message for capped review, test or E2E Fix edges. early means that the job stands
+// before its first change: an edge of such a name is the workspace's own there, and no review, test
+// or Fix belongs to it.
+export function workflowStop(reason: StopReason, at: string, classic?: ClassicPair, failedMessage?: string, early = false): WorkflowStop {
   switch (reason.code) {
     case 'result_mismatch':
       return stopOf({ code: 'workflow_result_mismatch', message: 'Workflow result does not match the current attempt.' }, 'other');
@@ -135,11 +137,11 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
         ? { kind: 'hold', state: 'awaiting_review', actions: [CLEAN] }
         : stopOf({ code: 'workflow_human_step', message: 'The workflow is waiting for your decision.' }, 'other');
     case 'edge_cap': {
-      if (reason.edgeId === 'review_fix') {
+      if (reason.edgeId === 'review_fix' && !early) {
         return stopOf({ code: 'iteration_limit', message: failedMessage ?? `The reviews sent this job ${reason.cap} Fix ${rounds(reason.cap)}, the most it gets.\n${REVIEW_LIMIT_GOES_ON}` }, 'iteration_limit');
       }
       const limit = `Workflow edge ${reason.edgeId} reached limit ${reason.cap}.`;
-      if (reason.edgeId === 'tests_fix' || reason.edgeId === 'e2e_fix') {
+      if (!early && (reason.edgeId === 'tests_fix' || reason.edgeId === 'e2e_fix')) {
         const code = reason.edgeId === 'tests_fix' ? 'tests_failed' : 'e2e_failed';
         return stopOf({ code, message: failedMessage ?? limit }, code);
       }
@@ -148,7 +150,7 @@ export function workflowStop(reason: StopReason, at: string, classic?: ClassicPa
     case 'iteration_cap': {
       // The job-wide limit counts all automatic loop iterations, so name no kind of round.
       const limit = `This job reached its limit of ${reason.cap} ${rounds(reason.cap)}.`;
-      return stopOf({ code: 'iteration_limit', message: reason.edgeId === 'review_fix' ? `${limit}\n${REVIEW_LIMIT_GOES_ON}` : limit }, 'iteration_limit');
+      return stopOf({ code: 'iteration_limit', message: reason.edgeId === 'review_fix' && !early ? `${limit}\n${REVIEW_LIMIT_GOES_ON}` : limit }, 'iteration_limit');
     }
     case 'unresolved_edge_cap':
       return stopOf({ code: 'workflow_unresolved_edge_cap', message: `Workflow edge ${reason.edgeId} has no resolved limit.` }, 'other');
@@ -213,7 +215,7 @@ export function phaseMove(from: JobState, to: Phase | undefined): { to: JobState
 }
 
 export function stopAction(from: JobState): JobAction | undefined {
-  return ({ working: 'publish', awaiting_review: 'verdict', preparing_mr: 'mr_turn_end' } as Partial<Record<JobState, JobAction>>)[from];
+  return ({ working: 'publish', running_step: 'stop_step', awaiting_review: 'verdict', preparing_mr: 'mr_turn_end' } as Partial<Record<JobState, JobAction>>)[from];
 }
 
 export function commandOf(request: RunnerRequest): CommandKind | undefined {
@@ -249,6 +251,8 @@ export interface WorkflowSide {
   // Check for a held Design review first.
   heldStep?(job: Job, command: HeldCommand): Promise<{ state: JobState } | 'native' | undefined>;
   sayBinding?(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined>;
+  // Refuses what a workflow step before the first change does not take. True means its Retry.
+  stepRequest?(job: Job, request: RunnerRequest): Promise<boolean>;
 }
 
 // tellWorking returns undefined if the job left working before taking the message.
@@ -353,6 +357,9 @@ export class WorkflowDispatch implements RunnerWork {
       return this.#gone(request);
     }
     refuseOldRun(job);
+    if ((await this.#workflow.stepRequest?.(job, request)) === true) {
+      return this.#classic.apply(request);
+    }
     // A missing or corrupt pinned skill requires Restart or Abort.
     if (skillHeld(job)) {
       throw skillHeldRefusal();

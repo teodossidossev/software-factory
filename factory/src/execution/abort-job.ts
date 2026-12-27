@@ -23,12 +23,16 @@ export interface AbortDeps {
 // nothing_made has the meaning it has in Retired (dto.ts).
 export type Aborted = { state: JobState; branch: string; discarded: boolean; worktree: string | null; nothing_made?: true; error?: { code: string; message: string } };
 
+function refuseEnded(job: Job): void {
+  if (TERMINAL_STATES.includes(job.state)) {
+    throw new FactoryError('invalid_state', `The job is already ${job.state}.`);
+  }
+}
+
 export function abortJob(deps: AbortDeps, workspaceName: string, ticket: string, discard: boolean): Promise<Aborted> {
   return deps.locks.locked(async () => {
     const found = await deps.store.job(workspaceName, ticket);
-    if (TERMINAL_STATES.includes(found.state)) {
-      throw new FactoryError('invalid_state', `The job is already ${found.state}.`);
-    }
+    refuseEnded(found);
     if (discard) {
       checkNotInCheckout(found);
     }
@@ -44,8 +48,10 @@ export function abortJob(deps: AbortDeps, workspaceName: string, ticket: string,
       throw new FactoryError('rebase_in_progress', 'A rebase or a Git lock is in progress in the worktree; discard would lose it. Finish or abort it first, or abort without --discard.');
     }
     await deps.endSession(workspaceName, ticket);
-    // The runner may have handed over the job while draining. Recheck before discard.
+    // The runner may have handed over the job or completed its workflow while draining. Recheck
+    // before anything is touched.
     let job = await deps.store.job(workspaceName, ticket);
+    refuseEnded(job);
     if (discard) {
       checkNotInCheckout(job);
     }

@@ -506,6 +506,19 @@ function before(flow: Group, { ancestors, path }: Placed): { node: Node; path: P
   return ancestors.length === 2 && flow.kind === 'sequential' && index > 0 ? { node: flow.children[index - 1]!, path: ['flow', 'children', index - 1] } : undefined;
 }
 
+// The check of the reviews at Start, the costs and the pages know the factory's agent steps by these
+// IDs. design_review takes no skills, so SKILL_STEPS does not list it.
+const AGENT_STEPS: ReadonlySet<string> = new Set([...SKILL_STEPS.filter((id) => id !== OWN_STEP_HANDLER), 'design_review']);
+
+// Whether every step is the workspace's own, in sequential groups that each have a child. Only the
+// structure counts: a step that is off or skipped is one of them too.
+export function ownSequence({ flow, bindings }: Pick<Template, 'flow' | 'bindings'>): boolean {
+  const own = (node: Node): boolean => (isGroup(node)
+    ? node.kind === 'sequential' && node.children.length > 0 && node.children.every(own)
+    : handlerIn(bindings.actions, node.action) === OWN_STEP_HANDLER);
+  return own(flow);
+}
+
 export function ownStep(workflow: Pick<Template, 'flow' | 'bindings'>): { step: Step; path: Path } | undefined {
   const found = place(workflow.flow).find((placed) => handlerOf(workflow, placed.node) === OWN_STEP_HANDLER && handlerOf(workflow, before(workflow.flow, placed)?.node) === 'implement');
   return found === undefined ? undefined : { step: found.node as Step, path: found.path };
@@ -523,6 +536,7 @@ const NOT_ON_OWN_STEP = {
 export function ownStepProblems(workflow: Template): Problem[] {
   const { executors = {} } = workflow.bindings;
   const standing = ownStep(workflow)?.step;
+  const sequence = ownSequence(workflow);
   return place(workflow.flow).flatMap((placed): Problem[] => {
     const step = placed.node;
     if (isGroup(step)) {
@@ -542,7 +556,10 @@ export function ownStepProblems(workflow: Template): Problem[] {
     if ((step.skills ?? []).length === 0) {
       problems.push({ path: at('skills'), message: 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].', alternatives: [at('action')] });
     }
-    if (step !== standing) {
+    if (sequence && AGENT_STEPS.has(step.id)) {
+      problems.push({ path: at('id'), message: `The factory has a step of its own with the ID ${step.id}. Give this step another ID.` });
+    }
+    if (!sequence && step !== standing) {
       const previous = before(workflow.flow, placed);
       const after = handlerOf(workflow, previous?.node);
       problems.push(after === OWN_STEP_HANDLER || after === 'implement'

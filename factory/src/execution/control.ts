@@ -30,7 +30,8 @@ import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { classicRunGone, refuseOldRun } from './workflow-dispatch.js';
-import { workflowReplay } from './workflow-dispatch-recovery.js';
+import { validateRecovery, workflowReplay } from './workflow-dispatch-recovery.js';
+import { atEarlyOwnStep, checkStepRequest, checkStepWorktree, workflowOver } from './workflow-step-control.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { checkMrWorktree } from './mr-limit.js';
 import { refuseDesignHold } from './workflow-design-proof.js';
@@ -81,8 +82,8 @@ export interface ControlStart {
   recordTask(job: Job, content: string): Promise<Job>;
   removePlaceholders(cwd: string): Promise<string[]>;
   resumable(job: Job): Promise<boolean>;
-  storeImages(job: Job, images: ResolvedImage[]): Promise<Job>;
-  syncTask(workspace: Workspace, job: Job): Promise<Job>;
+  storeImages(job: Job, images: ResolvedImage[], toWorktree?: boolean): Promise<Job>;
+  syncTask(workspace: Workspace, job: Job, text?: string, toWorktree?: boolean): Promise<Job>;
 }
 
 export interface ControlTurns {
@@ -216,11 +217,14 @@ export class ControlPart {
         const next = await this.#store.transition(job, 'needs_human', 'pause', cutPreparation(job, 'mr_interrupted'));
         return { state: next.state, branch: next.branch, step: null };
       }
-      if (job.state !== 'working' && job.state !== 'awaiting_review' && job.state !== 'preparing_mr') {
+      if (job.state !== 'working' && job.state !== 'running_step' && job.state !== 'awaiting_review' && job.state !== 'preparing_mr') {
         return { state: job.state, branch: job.branch, step: null };
       }
       const from = job.state;
       const iteration = from === 'working' ? job.iteration + 1 : job.iteration;
+      if (from === 'running_step') {
+        await this.#store.jobs.endTornEvent(workspaceName, ticket); // The runner may have died in the write of a step's event.
+      }
       if (job.worktree !== null && (await exists(job.worktree))) {
         await this.clean(job, iteration, job.worktree);
       }
@@ -243,7 +247,7 @@ export class ControlPart {
   // Capture review evidence before logging the interruption. The park decision cites that
   // evidence and any job-relative turn result. The interruption records no verdict.
   async park(job: Job, step: PauseStep, limit: UsageLimit, options: { at?: string; result?: string; evidence?: ParkEvidence } = {}): Promise<void> {
-    const from = job.state === 'working' || job.state === 'preparing_mr' ? job.state : 'awaiting_review' as const;
+    const from = job.state === 'working' || job.state === 'running_step' || job.state === 'preparing_mr' ? job.state : 'awaiting_review' as const;
     const iteration = from === 'working' ? job.iteration + 1 : job.iteration;
     const at = options.at ?? now();
     const resolved: ResolvedLimit = resolveParkLimit(limit, at);
@@ -289,6 +293,7 @@ export class ControlPart {
   async #interruptedStep(job: Job): Promise<PauseStep | null> {
     const { workspace, ticket, iteration } = job;
     if (job.state === 'working') return 'turn';
+    if (job.state === 'running_step') return 'workflow_step';
     if (iteration === 0) return null;
     const gate = await this.#store.jobs.readGate(workspace, ticket, iteration);
     if (!claudeReviews(job)) {
@@ -331,6 +336,7 @@ export class ControlPart {
     }
     if (message.includes('\0')) throw new FactoryError('invalid_content', 'The message must be text.');
     if (message.trim() !== '' && job.paused?.from !== 'working') {
+      if (job.paused?.from === 'running_step') throw new FactoryError('invalid_content', 'Resume this step without a message.');
       throw new FactoryError('invalid_content', job.paused?.from === 'preparing_mr' ? 'MR preparation resumes without a message. Run sf resume without a message.'
         : `The job was paused ${job.paused?.step != null ? `during the ${job.paused.step}, which runs again` : 'awaiting review'} on Resume; Resume takes no message then. Resume without one, then send it with sf say.`);
     }
@@ -341,9 +347,21 @@ export class ControlPart {
       const job = await this.#store.job(workspaceName, ticket);
       this.#checkResume(job, message);
       const preparing = job.paused?.from === 'preparing_mr';
+      const early = job.paused?.from === 'running_step';
+      // The walk can follow a saved answer to a stop or to the end at once, so answer with what it left.
+      const walkOn = async (at: Job): Promise<Job> => {
+        await this.#peers.reviews.startReview(await this.#store.transition(at, 'running_step', 'resume'));
+        return this.#store.job(workspaceName, ticket);
+      };
+      if (early && (await workflowOver(this.#store.jobs, job))) {
+        // Only the job's end is left. It reads neither the Task nor its images, and the worktree may be gone.
+        const { state, iteration } = await walkOn(job);
+        return { state, iteration, step: job.paused!.step, task_changed: false };
+      }
       if (job.worktree === null || !(await exists(job.worktree))) {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf restart the ticket.`);
       }
+      await (early ? checkStepWorktree(job, job.worktree) : undefined);
       const workspace = await this.#settings.resolve(workspaceName);
       const pause = job.paused ?? { from: 'working' as const, step: 'turn' as const };
       // MR preparation keeps its saved Task and images. Validate the worktree before any writes.
@@ -359,7 +377,7 @@ export class ControlPart {
       }
       let current = job;
       if (imagesChanged !== undefined) {
-        current = await this.#peers.start.storeImages(job, images);
+        current = await this.#peers.start.storeImages(job, images, !early);
       }
       let next: Job;
       if (pause.from === 'working') {
@@ -375,6 +393,8 @@ export class ControlPart {
       } else if (preparing) {
         // Replay starts from the workflow cursor after this lock is released.
         next = await this.#store.transition(job, 'preparing_mr', 'resume');
+      } else if (early) {
+        next = await walkOn(await this.#peers.start.syncTask(workspace, current, undefined, false));
       } else {
         // Refresh review-task.md but keep task.md as the Implementer's baseline for its next diff.
         const content = await this.#peers.start.copyTask(workspace, current);
@@ -490,10 +510,10 @@ export class ControlPart {
   // Read the job under the lock used to retire it. Pass the owning landing's ID to retire
   // a ticket held by automatic landing.
   // A worktree removal failure is logged and the job is archived anyway. What stands at the place
-  // of a job that made no worktree is left.
-  async #retire(job: Job, landingId?: string): Promise<Retired> {
-    await checkLandingFence(this.#settings.config.stateDir, job.workspace, job.ticket, landingId);
-    const { workspace: workspaceName, ticket } = job;
+  // of a job that made no worktree is left, and so is what a completed workflow kept.
+  async #retire(found: Job, landingId?: string): Promise<Retired> {
+    await checkLandingFence(this.#settings.config.stateDir, found.workspace, found.ticket, landingId);
+    const { workspace: workspaceName, ticket } = found;
     const key = `${workspaceName}/${ticket}`;
     const unregistered = (error: unknown): undefined => {
       if (error instanceof FactoryError && (error.code === 'workspace_not_found' || error.code === 'workspace_invalid')) {
@@ -503,8 +523,11 @@ export class ControlPart {
     };
     const workspace: Workspace | undefined = this.#sessions.live.get(key)?.workspace ?? (await this.#settings.resolve(workspaceName).catch(unregistered));
     await this.endSession(workspaceName, ticket);
+    // The runner may have completed the workflow while it ended.
+    const job = await this.#store.job(workspaceName, ticket);
     const made = madeWorktree(job);
-    if (workspace !== undefined && made) {
+    const completed = job.state === 'completed';
+    if (workspace !== undefined && made && !completed) {
       const checkout = workspace.workCheckout;
       const worktree = job.worktree ?? this.#peers.handover.worktreePath(workspaceName, ticket);
       const failure = await this.#locks.gitLocked(workspaceName, () => removeWorktree(checkout, worktree));
@@ -513,11 +536,38 @@ export class ControlPart {
       }
     }
     const archived = await archiveWithFindings(this.#store, job);
-    return { archived: `jobs/${workspaceName}/${archived}`, branch: job.branch, ...(workspace === undefined ? { checkout: 'unavailable' as const } : {}), ...(made ? {} : { nothing_made: true as const }) };
+    return { archived: `jobs/${workspaceName}/${archived}`, branch: job.branch, ...(workspace === undefined ? { checkout: 'unavailable' as const } : {}), ...(made ? {} : { nothing_made: true as const }),
+      ...(completed ? { completed, ...(job.completion_note !== undefined ? { completion_note: job.completion_note } : {}) } : {}) };
   }
 
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
-    return queueRequest({ locks: this.#locks, store: this.#store, runner: this.#runner, check: (job) => this.#check(job, request) }, { workspace: workspaceName, ticket }, request);
+    const check = async (job: Job): Promise<void> => {
+      if (!(await checkStepRequest(this.#store.jobs, job, request))) this.#check(job, request);
+    };
+    return queueRequest({ locks: this.#locks, store: this.#store, runner: this.#runner, check }, { workspace: workspaceName, ticket }, request);
+  }
+
+  // Retry before the first change. A result whose decision led nowhere gets a new visit of its
+  // step, which the checkpoint has before the job leaves its stop. Any other saved result is
+  // followed, and a step without one runs again. An edge of the template for a command is not asked.
+  #retryStep(workspace: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
+    return lockedJob(this.#locks, { workspace, ticket }, async () => {
+      const job = await this.#store.job(workspace, ticket);
+      if (!(await checkStepRequest(this.#store.jobs, job, { kind: 'retry' }))) {
+        throw new FactoryError('invalid_state', `The job is not at a step before its first change; it is ${job.state}.`);
+      }
+      const { store, checkpoint } = await validateRecovery({ store: this.#store, locks: this.#locks, settings: this.#settings }, job);
+      await (checkpoint === undefined ? undefined : store.amend((next) => {
+        const { position, decisions: { last } } = next;
+        if (position.attempt === null || last?.decision.kind !== 'needs_human' || last.decision.reason.code !== 'unhandled_result' || last.decision.source.attempt !== position.attempt) return false;
+        position.attempt = null;
+        delete next.results[position.stepId];
+        return true;
+      }));
+      await this.#peers.reviews.startReview(await this.#store.transition(job, 'running_step', 'retry_step'));
+      const { state, iteration, branch } = await this.#store.job(workspace, ticket);
+      return { state, iteration, branch };
+    });
   }
 
   checkRequest(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
@@ -572,8 +622,11 @@ export class ControlPart {
     }
   }
 
-  apply(request: RunnerRequest): Promise<unknown> {
+  async apply(request: RunnerRequest): Promise<unknown> {
     const { workspace, ticket } = this.#runner.runnerJob();
+    if (request.kind === 'retry' && (await atEarlyOwnStep(this.#store.jobs, await this.#store.job(workspace, ticket)))) {
+      return this.#retryStep(workspace, ticket);
+    }
     switch (request.kind) {
       case 'turn':
         return this.#locks.locked(async () => {

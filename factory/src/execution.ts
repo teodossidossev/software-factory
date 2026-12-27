@@ -89,7 +89,7 @@ export class Execution implements RunnerWork {
       get mr() { return late('mr'); },
       status,
     });
-    const reviews = new ReviewsPart(store, locks, sessions, runner, settings, stop, {
+    const reviews = new ReviewsPart(store, locks, sessions, runner, core, stop, {
       get control() { return late('control'); },
       get mr() { return late('mr'); },
       status,
@@ -170,6 +170,7 @@ export class Execution implements RunnerWork {
       await (request.kind === 'go_on' ? turns.admitGoOn(job, request.ledger) : request.kind === 'triage_fix' ? turns.admitFix(job, request.step) : request.kind === 'retry' ? mr.admitRetry(job) : request.kind === 'accept' ? reviews.admitAccept(job) : control.checkRequest(job, request));
     };
     const adapters = {
+      walk: (job: Job) => reviews.startReview(job),
       resend,
       admit,
       settleFix: (job: Job, content: string, ledger: LedgerEntry[], round?: RoundFix) => (round === undefined ? turns.fix(job, content, { ledger, fromStop: true, byUser: true }, { by: { command: 'settle', actor: 'user' } })

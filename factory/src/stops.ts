@@ -248,7 +248,7 @@ function stopRowOf(job: Job, now: Date): HeldStop | null {
 
 // Before the first published change no Implementer can be told to go on. These stops run the step
 // again and every other one restarts the job. A pending decision keeps its row.
-const EARLY_RETRY_STOPS: readonly StopCode[] = ['own_step_failed', 'workflow_auth_refresh_required', 'sandbox_unavailable'];
+export const EARLY_RETRY_STOPS: readonly StopCode[] = ['own_step_failed', 'workflow_auth_refresh_required', 'sandbox_unavailable'];
 
 function heldActions({ code, row }: HeldStop, facts: JobFacts): readonly StopAction[] {
   if (facts.earlyStep === true && code !== DECISION_REQUESTED) {

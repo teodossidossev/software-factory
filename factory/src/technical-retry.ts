@@ -4,7 +4,6 @@
 // Identify a stop by its state event time because settlement can change job.json's updated_at.
 import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
-import { appendFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Config } from './config.js';
@@ -12,6 +11,7 @@ import { FactoryError } from './errors.js';
 import type { Execution } from './execution.js';
 import { GO_ON_MESSAGE } from './execution/agent-holds.js';
 import { LOGIN_EXHAUSTED_MESSAGE } from './execution/implementer-adapter.js';
+import { STEP_AUTH_INSTRUCTION, WORKFLOW_AUTH_REFRESH_REQUIRED } from './execution/workflow-agent-launch.js';
 import { isNoTestCommand } from './execution/workflow-dispatch-pickup.js';
 import { frozenRun } from './execution/workflow-step-model.js';
 import { type EventRecord, tailLines } from './job-events.js';
@@ -36,7 +36,7 @@ type Notifier = ReturnType<typeof stateNotifier>;
 export const RETRIED_STOPS: Readonly<Record<string, RetryCommand>> = {
   session_failed: 'go_on', turn_failed: 'go_on', workflow_auth_refresh_required: 'go_on',
   tests_unavailable: 'retry', e2e_unavailable: 'retry', fetch_failed: 'retry', last_review_failed: 'retry', dashboard_screenshots_missing: 'retry', workflow_floor_unmet: 'retry',
-  review_failed: 'review',
+  own_step_failed: 'retry', review_failed: 'review',
 };
 
 type Stopped = Pick<Job, 'state'> & { error: NonNullable<Job['error']> };
@@ -50,6 +50,10 @@ export function retryCommand(job: Pick<Job, 'state' | 'error'>, now: Date): Retr
   const { code, message } = job.error;
   if (usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || isNoTestCommand(message)) {
     return undefined;
+  }
+  // A workflow step before the first change takes no message. Only its message tells this sign-in apart.
+  if (code === WORKFLOW_AUTH_REFRESH_REQUIRED && message === STEP_AUTH_INSTRUCTION) {
+    return 'retry';
   }
   return code === 'workflow_floor_unmet' && !message.includes('sf retry') ? undefined : RETRIED_STOPS[code];
 }
@@ -129,7 +133,7 @@ export async function technicalRetryNote(jobs: Pick<JobStore, 'eventsPath'>, job
   return technicalRetryText(row.outcome === 'planned' && Date.parse(row.at) <= now.getTime() ? { ...row, outcome: 'started' } : row);
 }
 
-const PHASES: readonly unknown[] = ['working', 'awaiting_review', 'preparing_mr'];
+const PHASES: readonly unknown[] = ['running_step', 'working', 'awaiting_review', 'preparing_mr'];
 const STOPPED: readonly string[] = ['needs_human', 'paused', 'waiting_limit'];
 
 interface SeenStop { stop: string; code: string | undefined; phase: string | undefined; first: RetryRow['outcome'] | undefined; last: RetryRow['outcome'] | undefined }
@@ -183,13 +187,8 @@ async function attemptsAllowed(jobs: JobStore, config: Config, job: Job): Promis
   return run === undefined ? 0 : technicalRetries(run.workflow.limits);
 }
 
-// End a torn last line before appending or the new retry row would be unreadable too.
-// A one-byte tail of a longer log yields a line only for a newline.
 async function appendRow(jobs: JobStore, job: Job, now: Date, row: RetryStep): Promise<void> {
-  const path = jobs.eventsPath(job.workspace, job.ticket);
-  if ((await tailLines(path, 1)).length === 0) {
-    await appendFile(path, '\n', { mode: 0o600 });
-  }
+  await jobs.endTornEvent(job.workspace, job.ticket);
   await jobs.appendEvent(job.workspace, job.ticket, { ts: now.toISOString(), iteration: job.iteration, type: 'technical_retry', ...row });
 }
 

@@ -76,6 +76,8 @@ const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixtur
 // The shared pages: the preparing job's page (S6) too, as app.css wraps its strip's Cypress note, and
 // every Merge request screen, so a change of factory/static/ shows each.
 const SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
+// The pages of Settings, in the order of its menu. Workflows, its other page, is #workflow.
+const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'];
 const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
 const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
@@ -98,14 +100,13 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The comparison has the words of the rows, and a panel of the details once a cell is open.
     ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare']], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
-    // The Digest page's words and Copy and the Morning digest's controls on Settings share one
-    // script; the Digest's cards and footer have their own.
-    ['digest-brief.ts', ['#digest', '#settings']], ['digest-cards.ts', ['#digest']],
-    // Settings: its own script, whose index counts the skills in use too, and the skills', which draws
-    // the Skills section; setup.ts and worklog.ts keep New ticket and Worklog; worklog.ts draws the
-    // Digest's Worklog row too.
-    ['settings.ts', ['#settings', '#settings/skills']], ['skills.ts', ['#settings/skills']],
-    ['worklog.ts', ['#digest', '#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['ticket-images.ts', ['#fixture/SF-4/ticket', '#new-ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
+    // The Digest page's words and Copy and the controls of Digest settings share one script; the
+    // Digest's cards and footer have their own.
+    ['digest-brief.ts', ['#digest', '#settings/digest']], ['digest-cards.ts', ['#digest']],
+    // The pages of Settings: the script that shows them, and the skills', which draws the page Skills;
+    // setup.ts and worklog.ts keep New ticket and Worklog; worklog.ts draws the Digest's Worklog row too.
+    ['settings.ts', SETTINGS], ['skills.ts', ['#settings/skills']],
+    ['worklog.ts', ['#digest', '#settings/worklog', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['ticket-images.ts', ['#fixture/SF-4/ticket', '#new-ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings/workspaces', '#settings/digest', '#new-ticket']],
     // New ticket's form, and a ticket's plan with its source.
     ['planning-source.ts', ['#fixture/SF-4/ticket', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
@@ -143,7 +144,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   }
   // A change of the scripts that open the pages under the top bar shows every kind of page.
   const pages = ['header', 'routing', 'home', 'job-page', 'planning-source', 'reports', 'goals', 'worklog', 'settings'].map((name) => `factory/web/${name}.ts`);
-  const kinds = ['#home', '#board', J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#goals', '#stats', '#digest', '#worklog', '#workflow', '#settings', '#new-ticket'];
+  const kinds = ['#home', '#board', J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#goals', '#stats', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
   assert.deepEqual(kinds.filter((hash) => !dashboardHashesOf(pages).includes(hash)), []);
   // Each page once, in PAGES order, whatever the order of the files.
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
@@ -152,8 +153,13 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's row has its Edit.
   assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
     [false, true, { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' }]);
-  // Its Skills section right after it, ready once Used by has the lines of the fixture's two skills in use.
-  assert.deepEqual([ALL.indexOf('#settings/skills') === ALL.indexOf('#settings') + 1, PAGES.get('#settings/skills')], [true, { selector: '#set-skills .sk-use', text: 'fixture', min: 2 }]);
+  // Its pages right after it, in the menu's order: Workspaces ready with the fixture workspace's Edit,
+  // Skills with the lines of the fixture's two skills in use, the two forms once a saved value fills them.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#settings') + 1, ALL.indexOf('#settings') + 5), SETTINGS);
+  assert.deepEqual(SETTINGS.map((hash) => PAGES.get(hash)), [
+    { selector: '#set-workspaces [data-workspace="fixture"] [data-ws-edit]' }, { selector: '#set-skills .sk-use', text: 'fixture', min: 2 },
+    { selector: '#set-digest #digest-at', value: true }, { selector: '#set-worklog #worklog-hours', value: true },
+  ]);
 });
 
 test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts and planning-source.ts the shared pages', () => {
@@ -312,7 +318,7 @@ const resultFile = (dir: string, iteration: number, attempt: string): string => 
 
 test('a legacy capture (no recorded labels) of digest-brief.ts is checked against #digest alone, its mapping from before Settings: it verifies, and selecting its labels does not throw', async () => {
   assert.deepEqual(dashboardHashes(['factory/web/digest-brief.ts'], LEGACY_MAPPING), ['#digest']);
-  assert.deepEqual(dashboardHashesOf(['factory/web/digest-brief.ts']), ['#digest', '#settings']);
+  assert.deepEqual(dashboardHashesOf(['factory/web/digest-brief.ts']), ['#digest', '#settings/digest']);
   const { jobs, job } = await jobWith('legacy-digest', 1, ['factory/web/digest-brief.ts']);
   const dir = jobs.dir(job.workspace, job.ticket);
   const labels = dashboardLabels(['#digest']);
@@ -719,7 +725,8 @@ test('with the real browser (through a pass-through bwrap): every page of this c
   // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
-  // Every file WEB_PAGES names: every page. In two captures of half the files each, because the pictures
+  // Every file WEB_PAGES names: every page but #settings, which only the mapping of a result without
+  // labels reads. In two captures of half the files each, because the pictures
   // of every page together can be more than one capture's answer holds; a page of both halves is in both.
   const paths = Object.keys(INSTALLED_MAPPING.WEB_PAGES).map((name) => `factory/web/${name}`);
   const half = Math.ceil(paths.length / 2);
@@ -734,7 +741,7 @@ test('with the real browser (through a pass-through bwrap): every page of this c
     }
     assert.deepEqual(await scratchLeft(tmp), []);
   }
-  assert.deepEqual([...taken].sort(), dashboardLabels(ALL).sort());
+  assert.deepEqual([...taken].sort(), dashboardLabels(ALL.filter((hash) => hash !== '#settings')).sort());
 });
 
 // A test-only page script: api/workflows answered as an older projection, its step nodes without

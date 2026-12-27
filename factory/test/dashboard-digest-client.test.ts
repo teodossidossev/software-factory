@@ -196,10 +196,10 @@ async function copy(page: Page, copied: string[], app = 'shop'): Promise<string>
   return copied.at(-1)!;
 }
 
-test('digest client: the header: the local day, the period it covers, made at and a known cost; the switch, Earlier digests and a secondary Generate now on the right; both tabs', async () => {
+test('digest client: the header: the local day, the period it covers, made at and a known cost; the switch, Earlier digests, a secondary Generate now and the link to Digest settings on the right; both tabs', async () => {
   const { page } = await openDigest(record());
   const head = digest(page).querySelector('.jhead')!;
-  assert.equal(head.querySelector('.title')!.textContent, 'Morning digest');
+  assert.deepEqual([head.querySelector('h2')!.textContent, digest(page).getAttribute('aria-label')], ['Digest', 'Digest']);
   // Both (the default): the Bulgarian line and the cost, then the English line, muted, below.
   const english = 'Monday 9 November · covers Friday 6 November 08:00 to Monday 9 November 07:00 · made at 07:02';
   const bulgarian = 'понеделник, 9 ноември · обхваща петък, 6 ноември 08:00 до понеделник, 9 ноември 07:00 · съставен в 07:02';
@@ -214,7 +214,8 @@ test('digest client: the header: the local day, the period it covers, made at an
   const german = await openDigest(record({ language: 'Deutsch' }));
   assert.deepEqual(line(digest(german.page).querySelector('.jhead')!), [`dg-period: ${english}`, 'dg-cost: $0.20']);
   const tools = head.querySelector('.tools')!;
-  assert.deepEqual(tools.children.map((node) => classOf(node as FakeElement)), ['dg-lang seg2', 'dg-pick', 'btn']);
+  assert.deepEqual(tools.children.map((node) => classOf(node as FakeElement)), ['dg-lang seg2', 'dg-pick', 'btn', 'linkish']);
+  assert.deepEqual([tools.querySelector('a')!.textContent, tools.querySelector('a')!.href], ['Digest settings', '#settings/digest']);
   assert.equal(tools.querySelector('[data-dg="generate"]')!.textContent, 'Generate now');
   assert.deepEqual(texts(langButtons(page)), ['Bulgarian', 'English', 'Both']);
   assert.deepEqual(tabs(page), ['Обзор · Brief', 'Хранилища · Repositories']);
@@ -484,7 +485,7 @@ test('digest client: an older record: its plain and {text, en} texts as they are
 test('digest client: a digest with neither a card nor a colleague\'s landing says what is missing and where to turn it on', async () => {
   const { page } = await openDigest(record({ output: null, in_progress: [], workspaces: [workspace('api', 'shop', { git: git([]) })], daily_sources: [] }));
   const empty = digest(page).querySelector('.dg-brief .dg-empty')!;
-  assert.match(empty.textContent, /^No daily in this digest: no workspace has My daily on \(Settings → Morning digest\)/);
+  assert.match(empty.textContent, /^No daily in this digest: no workspace has My daily on \(Digest settings\)/);
   assert.equal(empty.querySelector('a')!.getAttribute('href') ?? empty.querySelector('a')!.href, '#settings/digest');
 });
 
@@ -550,14 +551,23 @@ test('digest client: the footer: unreadable settings give the link only; no time
   assert.equal(foot((await openDigest(english, { now: '2026-11-15T09:00:00.000Z' })).page), 'Next digest: Monday 16 November at 08:30 (weekdays). Change the time in Settings');
   // A time exactly now is not after it: the next one.
   assert.equal(foot((await openDigest(english, { now: '2026-11-09T06:30:00.000Z' })).page), 'Next digest: Monday 9 November at 10:45 (weekdays). Change the time in Settings');
-  // With no digest yet, the empty card links to Settings → Morning digest too.
+  // With no digest yet, the empty card links to Digest settings too.
   const empty = await openDigest(english, { digests: [] });
   const emptyLink = digest(empty.page).querySelector('.dg-empty a')!;
-  assert.deepEqual([emptyLink.textContent, emptyLink.getAttribute('href') ?? emptyLink.href], ['Settings → Morning digest', '#settings/digest']);
+  assert.deepEqual([emptyLink.textContent, emptyLink.getAttribute('href') ?? emptyLink.href], ['Digest settings', '#settings/digest']);
   empty.page.location.hash = '#settings/digest';
   empty.page.window.dispatch('hashchange');
   await empty.page.flush();
-  assert.deepEqual([empty.page.$('settings').hidden, empty.page.$('digest').hidden, empty.page.$('set-digest').scrolledIntoView > 0], [false, true, true]);
+  assert.deepEqual([empty.page.$('settings').hidden, empty.page.$('digest').hidden, empty.page.$('set-digest').hidden], [false, true, false]);
+});
+
+test('digest client: the Repositories tab of a digest that follows no workspace says so and links to Digest settings', async () => {
+  const { page } = await openDigest(record({ workspaces: [workspace('api', 'shop', { track: false })] }));
+  tab(page, 1).click();
+  await page.flush();
+  const line = digest(page).querySelectorAll('.dg-empty p').find((node) => node.textContent.startsWith('No workspace'))!;
+  assert.equal(line.textContent, 'No workspace is followed in this digest. Follow one in Digest settings.');
+  assert.deepEqual(line.querySelectorAll('a').map((node) => [node.textContent, node.href]), [['Digest settings', '#settings/digest']]);
 });
 
 test('digest client: the Repositories tab: its headings and the model texts through the switch', async () => {

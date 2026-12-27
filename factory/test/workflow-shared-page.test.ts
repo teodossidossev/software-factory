@@ -1110,7 +1110,7 @@ test('an answer to a choice that comes after the page was left or after another 
       select.dispatch('change');
     };
     for (const leave of [
-      () => root(page).querySelector('[data-back]')!.click(), () => pickWorkspace('beta'), () => named(page, 'yaml')!.click(),
+      () => page.$('open-board').click(), () => pickWorkspace('beta'), () => named(page, 'yaml')!.click(),
     ]) {
       pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
       const read = await form.next();
@@ -1137,7 +1137,7 @@ test('an answer to a choice that comes after the page was left or after another 
     const lines = barLines(page);
     assert.equal(lines.length, 1);
     // Left and opened again: the file's values without controls until the draft's check passed.
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     page.location.hash = '#workflow/implement';
     page.window.dispatch('hashchange');
     await form.pass(await form.next());
@@ -1205,7 +1205,7 @@ test('a file that changed before Save, and a Save without an answer: the draft i
     await form.settle();
     assert.deepEqual([barShown(page), focused(page)], [false, 'workspace']);
 
-    // A read that fails takes the steps away and says so; the focus then waits on Back.
+    // A read that fails takes the steps away and says so; the focus then waits on the page's title.
     pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
     await form.settle();
     await site.put(COMMON, theirs);
@@ -1213,7 +1213,7 @@ test('a file that changed before Save, and a Save without an answer: the draft i
     await form.pass(await form.next());
     (await form.next()).fail('cut');
     await page.flush();
-    assert.deepEqual([root(page).querySelector('.wf-body')!.textContent, focused(page), barShown(page)], ['The workflow could not be read (cut).Retry', 'back', false]);
+    assert.deepEqual([root(page).querySelector('.wf-body')!.textContent, focused(page), barShown(page)], ['The workflow could not be read (cut).Retry', 'title', false]);
     named(page, 'retry')!.click();
     await form.settle();
     select(page, 'implement');
@@ -1244,7 +1244,7 @@ test('the last change taken back, and the page\'s read then never answers: after
     page.tick(60_000);
     await page.flush();
     const says = 'The workflow could not be read (no answer within 60 s).Retry';
-    assert.deepEqual([root(page).querySelector('.wf-body')!.textContent, focused(page), barShown(page)], [says, 'back', false]);
+    assert.deepEqual([root(page).querySelector('.wf-body')!.textContent, focused(page), barShown(page)], [says, 'title', false]);
     // Its answer after all is late: it changes nothing.
     await form.pass(stalled);
     assert.equal(root(page).querySelector('.wf-body')!.textContent, says);
@@ -1274,7 +1274,7 @@ test('the file changed while the page was away, and the draft\'s last change tak
     const away = async (level: string): Promise<void> => {
       pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
       await form.settle();
-      root(page).querySelector('[data-back]')!.click();
+      page.$('open-board').click();
       await site.put(undefined, effort(level));
       page.location.hash = '#workflow/implement';
       page.window.dispatch('hashchange');
@@ -1369,7 +1369,7 @@ test('the draft\'s original text typed again after the page read a changed file:
     // A choice, the file changed while the page was away, and the original text typed again.
     pickOf(page, IMPLEMENT_EFFORT, 'low')!.click();
     await form.settle();
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await site.put(undefined, theirs);
     await reopen();
     await edit();
@@ -1378,7 +1378,7 @@ test('the draft\'s original text typed again after the page read a changed file:
 
     // The page left with the text open and no change in it.
     await edit();
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await site.put(undefined, theirs);
     await reopen();
     await edit();
@@ -1421,7 +1421,7 @@ test('the bar compares with the file as last read, whoever read it: a choice tha
     const form = await openForm(site, '#workflow/implement');
     const { page } = form;
     const reopen = async (): Promise<void> => {
-      root(page).querySelector('[data-back]')!.click();
+      page.$('open-board').click();
       page.location.hash = '#workflow/implement';
       page.window.dispatch('hashchange');
       await form.settle();
@@ -1522,7 +1522,7 @@ test('the check of the text as read, answered after a later one: the bar and the
     // The page reads "high" again, and that is typed over the file's "medium".
     await site.put(undefined, effort('high'));
     named(page, 'undo')!.click();
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     page.location.hash = '#workflow/implement';
     page.window.dispatch('hashchange');
     await form.settle();
@@ -1755,7 +1755,7 @@ test('the page left and opened again while a Save is under way: the controls wai
     const form = await openForm(site, '#workflow/implement');
     const { page } = form;
     const reopen = async (): Promise<void> => {
-      root(page).querySelector('[data-back]')!.click();
+      page.$('open-board').click();
       page.location.hash = '#workflow/implement';
       page.window.dispatch('hashchange');
       await form.settle();
@@ -1801,7 +1801,7 @@ test('the page left and opened again while a Save is under way: the controls wai
         await form.settle();
       }
       const third = await save();
-      root(page).querySelector('[data-back]')!.click();
+      page.$('open-board').click();
       page.location.hash = '#workflow?view=yaml';
       page.window.dispatch('hashchange');
       await form.pass(await form.next());
@@ -1834,7 +1834,7 @@ test('the shared file changed while a draft waits: once the page is read again t
     const line = 'Implement, Effort: high · from the shared settings → low · set for this workspace';
     assert.deepEqual(barLines(page), [line]);
     await site.put(COMMON.replace('claude-opus-5-6[1m]', 'claude-opus-5-5'));
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     page.location.hash = '#workflow/implement';
     page.window.dispatch('hashchange');
     await form.settle();
@@ -1929,7 +1929,7 @@ test('a workspace whose saved file is not valid, repaired in YAML: the panel the
     named(page, 'steps')!.click();
     const planned = ['Implement, Model: own · set for this workspace → other · set for this workspace', 'Plan revision, Codex effort: Codex default → high · set for this workspace'];
     assert.deepEqual([...barLines(page)].sort(), planned);
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await site.put(undefined, `${HEAD}nope: 1\n`);
     page.location.hash = '#workflow';
     page.window.dispatch('hashchange');
@@ -1982,7 +1982,7 @@ test('a step that only the unsaved draft has: its address, and the page opened a
     const { page } = form;
     const heading = (): string => root(page).querySelector('.wf-inspector h3')!.textContent;
     const reopen = async (hash: string): Promise<FetchRequest> => {
-      root(page).querySelector('[data-back]')!.click();
+      page.$('open-board').click();
       page.location.hash = hash;
       page.window.dispatch('hashchange');
       await form.pass(await form.next());
@@ -2017,7 +2017,7 @@ test('a step that only the unsaved draft has: its address, and the page opened a
     assert.deepEqual([heading(), barSays(page)], ['Where you act', 'The draft could not be checked (cut).']);
 
     // A step both have is open at once, and closed before the answer it stays closed.
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     page.location.hash = '#workflow/implement';
     page.window.dispatch('hashchange');
     await form.pass(await form.next());
@@ -2029,7 +2029,7 @@ test('a step that only the unsaved draft has: its address, and the page opened a
     // A Save under way when the page was left, answered before the check: its answer decides.
     named(page, 'save')!.click();
     const save = await form.next();
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     page.location.hash = '#workflow/polish';
     page.window.dispatch('hashchange');
     await form.pass(await form.next());
@@ -3281,7 +3281,7 @@ test('a workspace\'s changes from before the first shared file, undone, typed ba
             await form.settle();
           }
           named(page, 'retry')!.click();
-          assert.equal(focused(page), 'back', name);
+          assert.equal(focused(page), 'title', name);
           read = await form.next();
           await untouched(READING);
         }
@@ -3489,7 +3489,7 @@ test('the first shared Save ends while the read of the workspace failed in YAML:
   });
 });
 
-test('from one workspace to all and back by the pair, at a step and at the plan check: the same details there, the focus on Back while the page is read and then on the step\'s name; an entry that lacks the step selects nothing; none at the workspace\'s own step, after the page was loaded anew and for somebody who cannot edit; beside the text as in the steps', async () => {
+test('from one workspace to all and back by the pair, at a step and at the plan check: the same details there, the focus on the title while the page is read and then on the step\'s name; an entry that lacks the step selects nothing; none at the workspace\'s own step, after the page was loaded anew and for somebody who cannot edit; beside the text as in the steps', async () => {
   await withSite(async (site) => {
     const polish = (base: string, id: string): string => file(base, { insert_after: [adds(id, 'clean')] });
     await site.put(polish('classic', 'common'), polish('classic', 'tidy'));
@@ -3502,7 +3502,7 @@ test('from one workspace to all and back by the pair, at a step and at the plan 
         other(page).focus();
         other(page).click();
         const read = await form.next();
-        assert.deepEqual([read.path, focused(page), root(page).querySelector('.wf-body')!.textContent], [`api/workflows?workspace=${asked}`, 'back', 'Loading the workflow…']);
+        assert.deepEqual([read.path, focused(page), root(page).querySelector('.wf-body')!.textContent], [`api/workflows?workspace=${asked}`, 'title', 'Loading the workflow…']);
         await form.pass(read);
         assert.deepEqual([heading(page), pair(page), focusedStep(page), pickers(page).value], [title, after, key, asked]);
       }
@@ -3522,7 +3522,7 @@ test('from one workspace to all and back by the pair, at a step and at the plan 
     assert.deepEqual(pair(page), ['Only app', 'All workspaces*']);
     other(page).click();
     await form.settle();
-    assert.deepEqual([heading(page), focused(page)], ['Where you act', 'back']);
+    assert.deepEqual([heading(page), focused(page)], ['Where you act', 'title']);
     // Where the person moved the focus meanwhile it stays.
     select(page, 'implement');
     other(page).click();
@@ -3618,7 +3618,7 @@ test('a step that only the unsaved draft of the other entry has: the pair waits 
     assert.deepEqual(pair(page), ['Only app · not saved', 'All workspaces*']);
     other(page).click();
     await form.pass(await form.next());
-    assert.deepEqual([heading(page), focused(page)], ['Where you act', 'back']);
+    assert.deepEqual([heading(page), focused(page)], ['Where you act', 'title']);
     await form.settle();
     assert.deepEqual([heading(page), focusedStep(page)], ['Polish', 'polish']);
   });
@@ -3739,7 +3739,7 @@ test('a value that would break a workspace is refused by its name beside the con
     await form.settle();
     assert.deepEqual([status(page), lineAt(page), focused(page), page.requests.length], [`Not saved. ${says}`, 7, 'text', asked]);
     // The page opened again shows that draft's state in the bar.
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     page.location.hash = '#workflow/_shared';
     page.window.dispatch('hashchange');
     await form.settle();
@@ -4421,7 +4421,7 @@ test('All workspaces in YAML, without a file and with one: its sentences, the te
   });
 });
 
-test('"Change it for" in YAML opens the other file at the same step, with the focus on Back while it is read and then in the text; a file without the step has the cursor at the top and the step beside it; each is a history entry', async () => {
+test('"Change it for" in YAML opens the other file at the same step, with the focus on the title while it is read and then in the text; a file without the step has the cursor at the top and the step beside it; each is a history entry', async () => {
   await withSite(async (site) => {
     await site.put(effort('high'), EVERY);
     const form = await openForm(site);
@@ -4432,9 +4432,9 @@ test('"Change it for" in YAML opens the other file at the same step, with the fo
       other(page).focus();
       other(page).click();
       const read = await form.next();
-      assert.equal(focused(page), 'back');
+      assert.equal(focused(page), 'title');
       await form.pass(read);
-      assert.equal(focused(page), 'back', 'while the file is read');
+      assert.equal(focused(page), 'title', 'while the file is read');
       await form.settle();
     };
     await go();
@@ -4551,7 +4551,7 @@ test('an error with a line: the mark on it, the panel, the bar; the steps show t
     enter(page, 'app');
     await form.settle();
     assert.deepEqual([wrong(), lineAt(page), status(page)], [errors, 7, said]);
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     page.location.hash = '#workflow?ws=app&view=yaml';
     page.window.dispatch('hashchange');
     await form.settle();
@@ -4651,7 +4651,7 @@ test('Save pressed while the text is still to be checked: it waits, and writes e
       if (way === 'workspace') {
         enter(page, 'docs');
       } else {
-        root(page).querySelector('[data-back]')!.click();
+        page.$('open-board').click();
       }
       await form.pass(check);
       await form.settle();
@@ -4730,7 +4730,7 @@ test('"Undo all" and "Bring them back" in either view, with an error too: at onc
         implement();
         await pick(form, IMPLEMENT_EFFORT, 'high');
         undo();
-        root(page).querySelector('[data-back]')!.click();
+        page.$('open-board').click();
         page.location.hash = '#workflow?ws=app';
         page.window.dispatch('hashchange');
         await form.settle();
@@ -4810,7 +4810,7 @@ test('every read of the file that fails, whatever it was made for, says so with 
       return fileRead(form);
     } },
     { name: 'the page opened at the view\'s address', files: [undefined, own], shows: null, then: own, start: async ({ page, ...form }) => {
-      root(page).querySelector('[data-back]')!.click();
+      page.$('open-board').click();
       page.location.hash = '#workflow?ws=app&view=yaml';
       page.window.dispatch('hashchange');
       return fileRead({ page, ...form });
@@ -4926,7 +4926,7 @@ test('every read of the file that fails, whatever it was made for, says so with 
           assert.ok(controls().length > 0, name);
         }
         named(page, 'retry')!.click();
-        assert.equal(focused(page), 'back', name);
+        assert.equal(focused(page), 'title', name);
         request = await form.next();
         assert.ok(request.method === 'GET' && request.path.endsWith('/workflow-overlay'), `${name}: ${request.method} ${request.path}`);
         await held(reading, false);
@@ -5447,18 +5447,18 @@ test('"Bring it back" ends with the next change, another workspace and the page 
       assert.deepEqual([barLines(page), await ownText(site)], [['Added: Tdd'], now]);
       await clickNamed(form, 'save');
       assert.equal(await ownText(site), back);
-      root(page).querySelector('[data-back]')!.click();
+      page.$('open-board').click();
     }
     await removed();
     await site.put(undefined, `# by hand\n${HEAD}# by hand\n`);
     await clickNamed(form, 'step:back');
     assert.deepEqual([inBar(page), focused(page), await ownText(site)], [['Tdd is removed.', 'Not brought back. The file has another text since the step was removed.'], 'bar', `# by hand\n${HEAD}# by hand\n`]);
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await removed();
     await choose(form, IMPLEMENT_EFFORT, 'max');
     assert.deepEqual(barButtons(page), ['Save', 'Undo all']);
     await clickNamed(form, 'undo');
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await removed();
     enter(page, 'beta');
     await form.settle();
@@ -5466,9 +5466,9 @@ test('"Bring it back" ends with the next change, another workspace and the page 
     await form.settle();
     assert.equal(barShown(page), false);
     await site.put(undefined, withTdd(HEAD));
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await removed();
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     page.location.hash = '#workflow';
     page.window.dispatch('hashchange');
     await form.settle();

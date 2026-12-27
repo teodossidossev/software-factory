@@ -1,9 +1,9 @@
-// The Skills section of Settings in skills.js, run under node:vm against the fake page of
+// The page Skills of Settings in skills.js, run under node:vm against the fake page of
 // test/support/fake-dom.ts: #settings/skills, the old #skills and Settings from the top bar read it; the
 // rows from a fake api/skills with the steps that use each skill, by workspace, each step a link to the
 // Workflow page, and the coordinator's state as text; no box, and no request but reads; the workspaces
 // not counted, how a list is changed, the coordinator's line and the listed skills that are not
-// installed; the filters by words and by use, with the focus kept; the count in Settings' index; a
+// installed; the filters by words and by use, with the focus kept; the count in the menu Settings; a
 // skill's SKILL.md in the side panel as text (a <script> stays text), Close and Escape; the other pages
 // hiding Settings. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
@@ -95,13 +95,13 @@ const CHANGE = 'To change a step\'s skills, open the step from this table and ch
   + 'A change counts for the jobs, plan checks and plan revisions that start after it, for ChatGPT at its next request, and for the planner in Claude Code from the next sf planner setup.';
 const COORDINATOR = 'Coordinator: what Claude Code has on in the software-factory checkout. Change it there with /skills.';
 
-test('skills client: the old #skills is Settings\' Skills section in the same history entry and reads api/skills; a row per skill with the steps that use it, one line per entry, and the coordinator\'s state as text; no box, nothing sent; the page select opens it too', async () => {
+test('skills client: the old #skills is the page Skills of Settings in the same history entry and reads api/skills; a row per skill with the steps that use it, one line per entry, and the coordinator\'s state as text; no box, nothing sent; the page select opens it too', async () => {
   const page = await openPage('#skills');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash, page.pushed.includes('#skills')], [false, true, '#settings/skills', false]);
   assert.deepEqual(page.document.querySelectorAll('#skills').length, 0);
-  assert.deepEqual(reads(page).length, 1);
-  assert.match(root(page).textContent, /Loading the skills…/);
-  assert.equal(page.$('set-n-skills').textContent, '');
+  assert.deepEqual([reads(page).length, page.document.activeElement], [1, page.$('set-skills-title')]);
+  assert.match(section(page).textContent, /Loading the skills…/);
+  assert.equal(page.$('menu-skills').textContent, 'Loading…');
   reads(page)[0]!.respond(200, payload());
   await page.flush();
 
@@ -117,10 +117,10 @@ test('skills client: the old #skills is Settings\' Skills section in the same hi
   assert.deepEqual([description.textContent, description.getAttribute('title')], ['Review the changes since a fixed point.', 'Review the changes since a fixed point.\nAlong two axes.']);
   assert.equal(first.querySelector('.sk-meta.muted')!.textContent, 'mattpocock/skills · 2026-11-10');
   assert.equal(rows(page)[2]!.querySelector('.sk-desc'), null);
-  assert.equal(page.$('set-skills').querySelector('.set-sec-lede')!.textContent, 'The skills installed on this machine. A step\'s skills are chosen in the workflow\'s YAML and shown on the Workflow page.');
-  assert.equal(page.$('set-skills').querySelector('.set-sec-lede a')!.getAttribute('href'), '#workflow');
+  assert.equal(page.$('set-skills').querySelector('.set-note')!.textContent, 'A step\'s skills are chosen in its workflow\'s YAML and shown on Workflows.');
+  assert.equal(page.$('set-skills').querySelector('.set-note a')!.getAttribute('href'), '#workflow');
   assert.deepEqual(paragraphs(page), [CHANGE, COORDINATOR]);
-  assert.equal(page.$('set-n-skills').textContent, '2 in use');
+  assert.equal(page.$('menu-skills').textContent, '2 in use');
   // Nothing to switch: no box, and nothing but reads went out.
   assert.equal(page.$('set-skills').querySelectorAll('input[type="checkbox"]').length, 0);
   assert.deepEqual(page.requests.filter(({ method }) => method !== 'GET'), []);
@@ -134,7 +134,7 @@ test('skills client: the old #skills is Settings\' Skills section in the same hi
   pages.value = 'settings/skills';
   pages.dispatch('change');
   await board.flush();
-  assert.deepEqual([root(board).hidden, board.location.hash, pages.value, board.document.activeElement, board.$('set-skills').scrolledIntoView > 0, reads(board).length], [false, '#settings/skills', 'settings/skills', pages, true, 1]);
+  assert.deepEqual([root(board).hidden, board.location.hash, pages.value, board.document.activeElement, board.$('set-skills').hidden, reads(board).length], [false, '#settings/skills', 'settings/skills', pages, false, 1]);
   // Refresh reads them again; an answer to the read before it is dropped, and the count is the last one's.
   board.$('skills-refresh').click();
   assert.equal(reads(board).length, 2);
@@ -142,7 +142,35 @@ test('skills client: the old #skills is Settings\' Skills section in the same hi
   await board.flush();
   reads(board)[0]!.respond(200, payload());
   await board.flush();
-  assert.deepEqual([rows(board).length, board.$('set-n-skills').textContent], [1, '1 in use']);
+  assert.deepEqual([rows(board).length, board.$('menu-skills').textContent], [1, '1 in use']);
+});
+
+test('skills client: the skills are read each time Skills opens, from another page of Settings and from any other one, and by no other page of Settings; its own entry again reads nothing', async () => {
+  const page = await openPage('#settings/workspaces');
+  const go = async (hash: string): Promise<number> => {
+    page.location.hash = hash;
+    page.window.dispatch('hashchange');
+    await page.flush();
+    return reads(page).length;
+  };
+  assert.equal(reads(page).length, 0);
+  assert.deepEqual([await go('#settings/digest'), await go('#settings/worklog')], [0, 0]);
+  assert.equal(await go('#settings/skills'), 1);
+  reads(page)[0]!.respond(200, payload());
+  await page.flush();
+  assert.deepEqual([await go('#settings/workspaces'), await go('#settings/skills')], [1, 2]);
+  // The skills of the last read show while the page reads them again.
+  assert.equal(rows(page).length, 4);
+  page.$('open-settings').click();
+  page.$('menu-skills').closest('a')!.click();
+  await page.flush();
+  assert.equal(reads(page).length, 2);
+  assert.deepEqual([await go('#stats'), await go('#settings/skills')], [2, 3]);
+  // A read that fails leaves them too, and says so.
+  reads(page)[2]!.respond(500, '');
+  await page.flush();
+  assert.equal(rows(page).length, 4);
+  assert.match(section(page).textContent, /The skills could not be read \(api\/skills: HTTP 500\)\./);
 });
 
 test('skills client: the menu Settings reads the skills for its line when no read brought them, once at a time and again after a failed one; Skills chosen before the answer reads them once more, and the last answer counts', async () => {
@@ -162,12 +190,12 @@ test('skills client: the menu Settings reads the skills for its line when no rea
   toggle();
   assert.equal(reads(page).length, 2);
   page.$('menu-skills').closest('a')!.click();
-  assert.deepEqual([page.location.hash, page.$('settings-menu').hidden, page.document.activeElement, reads(page).length], ['#settings/skills', true, page.$('open-settings'), 3]);
+  assert.deepEqual([page.location.hash, page.$('settings-menu').hidden, page.document.activeElement, reads(page).length], ['#settings/skills', true, page.$('set-skills-title'), 3]);
   reads(page)[2]!.respond(200, payload({ skills: payload().skills.slice(0, 1) }));
   await page.flush();
   reads(page)[1]!.respond(200, payload());
   await page.flush();
-  assert.deepEqual([line(), page.$('set-n-skills').textContent], ['1 in use', '1 in use']);
+  assert.deepEqual([line(), rows(page).length], ['1 in use', 1]);
   // Read once, the menu reads nothing more, and a failed read of the page leaves its line.
   toggle();
   toggle();
@@ -178,25 +206,113 @@ test('skills client: the menu Settings reads the skills for its line when no rea
   assert.equal(line(), '1 in use');
 });
 
-test('skills client: another part of Settings, by the menu, the select, the index or the address, closes the panel of a SKILL.md and drops its read', async () => {
+test('skills client: a read under way after a failed one says that the skills load, in place of the failure and its Retry: when Skills opens after the menu\'s failed read, and after Retry, whose focus waits on the heading; the menu\'s line and the last rows stay', async () => {
+  const page = await openPage('');
+  const line = (): string => page.$('menu-skills').textContent;
+  const retry = (): FakeElement | null => section(page).querySelector('[data-sk="retry"]');
+  const said = (): string => section(page).textContent;
+  const fail = async (index: number): Promise<void> => {
+    reads(page)[index]!.respond(500, '');
+    await page.flush();
+  };
+  const failure = 'The skills could not be read (api/skills: HTTP 500).Retry';
+  const press = (): void => {
+    retry()!.focus();
+    retry()!.click();
+  };
+  page.$('open-settings').click();
+  await fail(0);
+  assert.equal(line(), 'Could not be read');
+  page.$('menu-skills').closest('a')!.click();
+  assert.deepEqual([page.location.hash, reads(page).length, said(), line()], ['#settings/skills', 2, 'Loading the skills…', 'Could not be read']);
+  await fail(1);
+  assert.deepEqual([said(), page.document.activeElement], [failure, page.$('set-skills-title')]);
+
+  // Retry waits in the same way. Its next failure brings the button and its focus back.
+  press();
+  assert.deepEqual([reads(page).length, said(), line(), page.document.activeElement], [3, 'Loading the skills…', 'Could not be read', page.$('set-skills-title')]);
+  await fail(2);
+  assert.deepEqual([said(), page.document.activeElement], [failure, retry()]);
+  // A focus that moved elsewhere meanwhile stays there.
+  press();
+  page.$('skills-refresh').focus();
+  await fail(3);
+  assert.deepEqual([said(), page.document.activeElement], [failure, page.$('skills-refresh')]);
+
+  // An answer to a read before the last one leaves the page waiting.
+  press();
+  page.$('skills-refresh').click();
+  await fail(4);
+  assert.equal(said(), 'Loading the skills…');
+  reads(page)[5]!.respond(200, payload());
+  await page.flush();
+  assert.deepEqual([rows(page).length, retry(), said().includes('Loading'), line()], [4, null, false, '2 in use']);
+
+  // With rows from a read before, they stay under the failure and while Retry waits.
+  page.$('skills-refresh').click();
+  await fail(6);
+  assert.deepEqual([rows(page).length, retry() !== null], [4, true]);
+  press();
+  assert.deepEqual([rows(page).length, retry(), paragraphs(page)[0], line()], [4, null, 'Loading the skills…', '2 in use']);
+  reads(page)[7]!.respond(200, payload());
+  await page.flush();
+  assert.deepEqual([rows(page).length, paragraphs(page)[0], page.document.activeElement], [4, CHANGE, page.$('set-skills-title')]);
+
+  // Left during Retry and opened again, the page keeps the focus on its heading when Retry's answer comes last.
+  page.$('skills-refresh').click();
+  await fail(8);
+  press();
+  for (const hash of ['#settings/workspaces', '#settings/skills']) {
+    page.location.hash = hash;
+    page.window.dispatch('hashchange');
+    await page.flush();
+  }
+  await fail(10);
+  await fail(9);
+  assert.deepEqual([retry() !== null, page.document.activeElement], [true, page.$('set-skills-title')]);
+
+  // Closing a SKILL.md gives the focus straight to the skill's name, without the heading, which would scroll the list.
+  root(page).querySelector('[data-sk-open="tdd"]')!.click();
+  let headed = 0;
+  const title = page.$('set-skills-title');
+  const focus = title.focus.bind(title);
+  title.focus = () => {
+    headed += 1;
+    focus();
+  };
+  root(page).querySelector('[data-sk="close"]')!.click();
+  assert.deepEqual([headed, page.document.activeElement], [0, root(page).querySelector('[data-sk-open="tdd"]')]);
+});
+
+test('skills client: another page, of Settings or not, by the menu, the select, the bar or the address, closes the panel of a SKILL.md and drops its read', async () => {
   const page = await openSkills();
   const panel = (): FakeElement | null => root(page).querySelector('.sk-panel');
   const ways: Array<[string, () => void]> = [
     ['#settings/workspaces', () => { page.$('open-settings').click(); page.$('menu-workspaces').closest('a')!.click(); }],
     ['#settings/worklog', () => { page.$('page-select').value = 'settings/worklog'; page.$('page-select').dispatch('change'); }],
-    ['#settings/digest', () => page.$('settings-index').querySelector('[data-set-index="digest"]')!.dispatch('click', { button: 0 })],
-    ['#settings/skills', () => { page.location.hash = '#settings/skills'; page.window.dispatch('hashchange'); }],
+    ['#settings/digest', () => { page.location.hash = '#settings/digest'; page.window.dispatch('hashchange'); }],
+    ['#stats', () => page.$('open-stats').click()],
+    ['#workflow', () => { page.location.hash = '#workflow'; page.window.dispatch('hashchange'); }],
   ];
   for (const [index, [hash, choose]] of ways.entries()) {
+    page.location.hash = '#settings/skills';
+    page.window.dispatch('hashchange');
+    await page.flush();
+    assert.equal(panel(), null, hash);
     root(page).querySelector('[data-sk-open="grilling"]')!.click();
     await page.flush();
     assert.notEqual(panel(), null, hash);
     choose();
-    assert.deepEqual([page.location.hash, panel()], [hash, null]);
+    const closed = (): boolean => root(page).hidden || panel() === null;
+    assert.deepEqual([page.location.hash, closed()], [hash, true]);
     textReads(page)[index]!.respond(200, { name: 'grilling', text: 'late', truncated: false });
     await page.flush();
-    assert.equal(panel(), null, hash);
+    assert.equal(closed(), true, hash);
   }
+  page.location.hash = '#settings/skills';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.equal(panel(), null, 'opened again');
 });
 
 test('skills client: a step\'s name leads to the step in the workspace last chosen on the Workflow page where the entry has it, else in the entry\'s first; its accessible name says which; the steps of a workspace called plan are text', async () => {
@@ -238,7 +354,7 @@ test('skills client: a step\'s name leads to the step in the workspace last chos
 
 test('skills client: above the table the workspaces not counted, each a link; under it the listed skills that are not installed, with their steps', async () => {
   const one = await openSkills(payload({ unread: ['api'] }));
-  assert.equal(paragraphs(one)[0], 'Not counted here: api. Its workflow has a problem, which the Workflow page shows.');
+  assert.equal(paragraphs(one)[0], 'Not counted here: api. Its workflow has a problem, which Workflows shows.');
   assert.deepEqual(links(section(one).querySelector('.sk-unread')!), [['api', '#workflow/api:implement', 'Implement, in the workflow of api']]);
   assert.equal(section(one).querySelector('.sk-missing'), null);
 
@@ -250,7 +366,7 @@ test('skills client: above the table the workspaces not counted, each a link; un
     ],
   }));
   assert.deepEqual(paragraphs(page), [
-    'Not counted here: api, web. Their workflows have a problem, which the Workflow page shows.', CHANGE, COORDINATOR, 'Not installed, so the steps go without them (npx skills add <source> installs one):',
+    'Not counted here: api, web. Their workflows have a problem, which Workflows shows.', CHANGE, COORDINATOR, 'Not installed, so the steps go without them (npx skills add <source> installs one):',
   ]);
   assert.deepEqual(section(page).querySelectorAll('.sk-missing li').map((node) => node.textContent), ['prototype · Planner session · all workspaces', 'resolving · Fix · app; Implement, Merge request text · web']);
   assert.deepEqual(links(section(page).querySelector('.sk-missing')!)[0], ['Planner session', '#workflow/api:plan:planner_session', 'Planner session, in the workflow of api']);
@@ -305,7 +421,7 @@ test('skills client: the filter by words and the one by use hide the rows togeth
   assert.equal(page.document.activeElement, link());
 
   const none = await openSkills(payload({ skills: [], missing: [{ name: 'tdd', used_by: [use([inJob('fix')], ['app'])] }] }));
-  assert.deepEqual([paragraphs(none)[0], none.$('set-n-skills').textContent], ['No skills installed: npx skills add <source> installs one.', '0 in use']);
+  assert.deepEqual([paragraphs(none)[0], none.$('menu-skills').textContent], ['No skills installed: npx skills add <source> installs one.', '0 in use']);
   assert.deepEqual([section(none).querySelector('.sk-filters'), section(none).querySelector('.sk-missing')!.textContent], [null, 'tdd · Fix · app']);
 });
 
@@ -350,7 +466,7 @@ test('skills client: a failed read with Retry; the board, job, ticket, digest an
   reads(page)[0]!.respond(500, '');
   await page.flush();
   assert.match(root(page).textContent, /The skills could not be read \(api\/skills: HTTP 500\)\.Retry/);
-  assert.equal(page.$('set-n-skills').textContent, '');
+  assert.equal(page.$('menu-skills').textContent, 'Could not be read');
   root(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
   await page.flush();
   reads(page)[1]!.respond(200, payload());

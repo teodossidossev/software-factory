@@ -195,7 +195,11 @@ const focus = (fx: Fixture): Promise<string> => fx.page.evaluate(() => {
   const node = document.activeElement;
   return node === null ? '' : node.id !== '' ? node.id : node.tagName === 'H2' ? `h2 ${node.textContent}` : node.tagName;
 });
-const HEADINGS: Readonly<Record<string, string>> = { goals: 'h2 How the factory is doing', stats: 'h2 Stats', digest: 'h2 Morning digest', worklog: 'h2 Worklog' };
+const HEADINGS: Readonly<Record<string, string>> = { goals: 'h2 How the factory is doing', stats: 'h2 Stats', digest: 'h2 Digest', worklog: 'h2 Worklog' };
+// The pages of the menu Settings, with the heading that has the focus when each opens.
+const SETTINGS_HEADINGS: Readonly<Record<string, string>> = {
+  'settings/workspaces': 'set-workspaces-title', workflow: 'h2 Workflows', 'settings/skills': 'set-skills-title', 'settings/digest': 'set-digest-title', 'settings/worklog': 'set-worklog-title',
+};
 const DRAWN: Readonly<Record<string, string>> = { goals: '#goals .gl-tiles', stats: '#stats .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-table' };
 const menuItem = (fx: Fixture, part: string) => fx.page.locator('#settings-menu').getByRole('menuitem', { name: part });
 async function openPart(fx: Fixture, part: string): Promise<void> {
@@ -213,12 +217,13 @@ const barEnd = (fx: Fixture): Promise<number> => fx.page.locator('#topbar').eval
 // Every kind of page by its address: the element that shows it, and the entry marked.
 const EVERY_PAGE: ReadonlyArray<readonly [string, string, string]> = [
   ['home', '#board', 'open-home'], ['board', '#board', 'open-board'], ['goals', '#goals', 'open-goals'], ['stats', '#stats', 'open-stats'], ['digest', '#digest', 'open-digest'], ['worklog', '#worklog', 'open-worklog'],
-  ['workflow', '#workflow', 'open-settings'], ['settings', '#settings', 'open-settings'], ['settings/digest', '#settings', 'open-settings'], ['new-ticket', '#new-ticket', 'open-new-ticket'],
+  ['workflow', '#workflow', 'open-settings'], ['settings/workspaces', '#settings', 'open-settings'], ['settings/skills', '#settings', 'open-settings'], ['settings/digest', '#settings', 'open-settings'], ['settings/worklog', '#settings', 'open-settings'],
+  ['new-ticket', '#new-ticket', 'open-new-ticket'],
   [`${WS}/${JOBS.ready}`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/changes`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/mr`, '#job', 'open-board'],
   [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket', 'open-board'], [`archive/${WS}/${JOBS.pushed}/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`, '#archived-mr', 'open-board'],
 ];
 
-browserTest('top bar: every page opened by its address, then by Back and Forward, has the same bar above it with its entry marked and nothing of the page under it; Goals, Stats, Digest and Worklog have the focus on their heading before their data arrive and after', async (fx) => {
+browserTest('top bar: every page opened by its address, then by Back and Forward, has the same bar above it with its entry marked and nothing of the page under it; the pages of Settings have the focus on their heading, Goals, Stats, Digest and Worklog before their data arrive and after', async (fx) => {
   const reads = await fixtureData(fx);
   await fx.open('home');
   await fx.page.locator('#open-worklog').waitFor();
@@ -233,8 +238,9 @@ browserTest('top bar: every page opened by its address, then by Back and Forward
     assert.deepEqual(await fx.page.locator('#topbar [aria-current="page"]').evaluateAll((nodes) => nodes.map((node) => node.id)), [entry], at);
     assert.equal(await fx.page.evaluate(() => document.getElementById('topbar') === (window as unknown as { firstBar: Element }).firstBar), true, at);
     assert.deepEqual([await topOf(fx, page) === await barEnd(fx), await onTop(fx, `#${entry}`), await onTop(fx, '.topbar .brand')], [true, true, true], at);
-    if (HEADINGS[address] !== undefined) {
-      await eventually(() => focus(fx), HEADINGS[address]!);
+    const heading = HEADINGS[address] ?? SETTINGS_HEADINGS[address];
+    if (heading !== undefined) {
+      await eventually(() => focus(fx), heading);
     }
   };
   for (const [index, [address]] of EVERY_PAGE.entries()) {
@@ -535,7 +541,7 @@ browserTest('top bar: a begun New ticket asks before the bar, the menu Settings 
     }
     for (let step = 0; step < 12; step += 1) {
       await fx.page.keyboard.press('Shift+Tab');
-      assert.equal(await fx.page.evaluate(() => document.activeElement?.closest('#topbar, #skip') === null), true, at);
+      assert.equal(await fx.page.evaluate(() => document.activeElement?.closest('#topbar, #skip, #new-ticket') === null), true, at);
     }
     assert.deepEqual([hash(fx), await fx.page.locator(stays).isVisible(), await fx.page.locator('#settings-menu').isHidden()], [was[0], true, true], at);
   };
@@ -643,24 +649,25 @@ browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the
   await fx.page.keyboard.press('Escape');
   assert.deepEqual([await health.isHidden(), await at(), hash(fx)], [true, 'health-light', '#board']);
 
-  // Enter follows the item, and so does Space; the focus is on the menu's button.
-  for (const [key, down, to] of [['Enter', 2, '#settings/skills'], [' ', 3, '#settings/digest']] as const) {
+  // Enter follows the item, and so does Space; the focus is on the page's heading.
+  for (const [key, down, to, heading] of [['Enter', 2, '#settings/skills', 'set-skills-title'], [' ', 3, '#settings/digest', 'set-digest-title']] as const) {
     await button.focus();
     await fx.page.keyboard.press('ArrowDown');
     for (let step = 0; step < down; step += 1) {
       await fx.page.keyboard.press('ArrowDown');
     }
     await fx.page.keyboard.press(key);
-    await eventually(async () => [hash(fx), await at(), await menu.isHidden()], [to, 'open-settings', true]);
+    await eventually(async () => [hash(fx), await at(), await menu.isHidden()], [to, heading, true]);
   }
-  // Scrolled away from the part in the address, a click on it leads back to its start.
-  const part = (): Promise<boolean> => fx.page.locator('#set-digest').evaluate((node) => Math.abs(node.getBoundingClientRect().top - document.getElementById('settings-scroll')!.getBoundingClientRect().top) < 40);
-  await eventually(part, true);
+  // Scrolled down in the open page, a click on its entry leads back to its start.
+  await fx.page.setViewportSize({ width: 1280, height: 300 });
+  const top = (): Promise<boolean> => fx.page.locator('#settings-scroll').evaluate((node) => node.scrollTop === 0);
+  assert.equal(await top(), true);
   await fx.page.locator('#settings-scroll').hover();
-  await fx.page.mouse.wheel(0, -5000);
-  await eventually(part, false);
+  await fx.page.mouse.wheel(0, 5000);
+  await eventually(top, false);
   await openPart(fx, 'Digest settings');
-  await eventually(part, true);
+  await eventually(top, true);
   assert.equal(hash(fx), '#settings/digest');
 
   // The selects keep their options and the focus over a minute's redraw.
@@ -766,23 +773,21 @@ browserTest('top bar: the menu Settings and the panel about the factory\'s healt
   await eventually(async () => hash(fx), '#goals');
 });
 
-browserTest('top bar: Settings is one page under it, whose Workflow link opens the Workflow page; Home shows Needs you', async (fx) => {
+browserTest('top bar: each entry of the menu Settings opens its page with the focus on the heading, and the bar\'s Board leads back; Home shows Needs you', async (fx) => {
   await fx.open();
   await card(fx, JOBS.working).waitFor();
-  // Its Skills section embedded, with the skills read; Workflow the last section.
-  await openPart(fx, 'Workspaces');
-  await fx.page.locator('#settings').waitFor();
-  assert.equal(hash(fx), '#settings/workspaces');
-  assert.deepEqual([await fx.page.locator('#settings-title').innerText(), await fx.page.locator('#open-settings').getAttribute('aria-current'), await fx.page.locator('#drawer').isHidden()], ['Settings', 'page', true]);
-  assert.deepEqual(await fx.page.locator('#settings .set-sec h3').allInnerTexts(), ['Workspaces', 'Morning digest', 'Worklog', 'Skills', 'Workflow']);
-  await fx.page.locator('#set-skills .sk-table, #set-skills .sk-body p').first().waitFor();
-  assert.equal(await fx.page.locator('#skills').count(), 0);
-  await fx.page.locator('#settings-open-workflow').click();
-  await fx.page.locator('#workflow').waitFor();
-  assert.equal(hash(fx), '#workflow');
-  assert.equal(await fx.page.locator('#settings').isHidden(), true);
-  await fx.page.locator('#workflow [data-back]').click();
-  await fx.page.locator('#cols').waitFor();
+  for (const [name, address, page] of [
+    ['Workspaces', 'settings/workspaces', '#set-workspaces'], ['Workflows', 'workflow', '#workflow'], ['Skills', 'settings/skills', '#set-skills'], ['Digest settings', 'settings/digest', '#set-digest'], ['Worklog settings', 'settings/worklog', '#set-worklog'],
+  ] as const) {
+    await openPart(fx, name);
+    await fx.page.locator(page).waitFor();
+    await eventually(async () => [hash(fx), await focus(fx)], [`#${address}`, SETTINGS_HEADINGS[address]!]);
+    assert.deepEqual([await fx.page.locator(`${page} h2`).first().innerText(), await fx.page.locator('#open-settings').getAttribute('aria-current'), await fx.page.locator('#drawer').isHidden(), await fx.page.title()], [name, 'page', true, `(3) ${name} · Software Factory`]);
+    assert.equal(await fx.page.locator(`${page} [data-back]`).count(), 0);
+    await fx.page.locator('#open-board').click();
+    await fx.page.locator('#cols').waitFor();
+    assert.deepEqual([hash(fx), await fx.page.locator('#settings').isHidden(), await fx.page.locator('#workflow').isHidden()], ['#board', true, true]);
+  }
   // Home: marked as the page shown, its headline counts the three waiting jobs.
   await fx.page.locator('#open-home').click();
   await fx.page.locator('#home').waitFor();
@@ -893,6 +898,34 @@ browserTest('board: New ticket opens as its page from the filtered board and fit
   await fx.page.locator('#nt-keep').click();
   await eventually(async () => hash(fx), '#new-ticket');
   assert.equal(await fx.page.evaluate(() => history.length), later);
+  // Two steps back while the question stands: Keep editing returns over both, Discard opens the entry
+  // that was reached last; the entries stay as they were.
+  await fx.page.locator('#ticket-request').fill('');
+  await fx.open('goals');
+  await fx.open('stats');
+  await openPage();
+  await fx.page.locator('#ticket-request').fill('Words');
+  const all = await fx.page.evaluate(() => history.length);
+  for (const answer of ['#nt-discard-ok', '#nt-keep']) {
+    await fx.page.goBack();
+    await eventually(held, true);
+    await fx.page.goBack();
+    await eventually(async () => hash(fx), '#goals');
+    assert.deepEqual([await held(), await fx.page.locator('#new-ticket').isVisible()], [true, true], answer);
+    await fx.page.locator(answer).click();
+    if (answer === '#nt-discard-ok') {
+      await fx.page.locator('#goals').waitFor();
+      assert.deepEqual([hash(fx), await fx.page.locator('#new-ticket').isHidden(), await fx.page.evaluate(() => history.length)], ['#goals', true, all]);
+      await fx.page.goForward();
+      await fx.page.locator('#stats').waitFor();
+      await fx.page.goForward();
+      await fx.page.locator('#new-ticket').waitFor();
+      assert.equal(await fx.page.locator('#ticket-request').inputValue(), '');
+      await fx.page.locator('#ticket-request').fill('Words');
+    }
+  }
+  await eventually(async () => hash(fx), '#new-ticket');
+  assert.deepEqual([await held(), await fx.page.locator('#ticket-request').inputValue(), await fx.page.evaluate(() => history.length)], [false, 'Words', all]);
   // A closing tab with the draft asks first; dismissed, the page and the draft stay.
   const dialogs: string[] = [];
   fx.page.once('dialog', (dialog) => {

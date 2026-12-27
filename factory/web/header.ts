@@ -21,10 +21,11 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   'settings/worklog': () => openSettings('worklog'),
 };
 
-// A page's name in the browser's tab, by its screen. A job, a plan and an archived merge request have
-// their ticket's.
+// A page's name in the browser's tab, by its screen, for one of Settings by its address. A job, a plan
+// and an archived merge request have their ticket's.
 const PAGE_NAMES: Readonly<Record<string, string>> = {
-  home: 'Home', board: 'Board', goals: 'Goals', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', settings: 'Settings', workflow: 'Workflows', 'new-ticket': 'New ticket',
+  home: 'Home', board: 'Board', goals: 'Goals', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflow: 'Workflows', 'new-ticket': 'New ticket',
+  'settings/workspaces': 'Workspaces', 'settings/skills': 'Skills', 'settings/digest': 'Digest settings', 'settings/worklog': 'Worklog settings',
 };
 const ENTRY_OF: Readonly<Record<string, string>> = {
   home: 'open-home', board: 'open-board', goals: 'open-goals', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
@@ -114,13 +115,10 @@ function placeShown(): PlaceShown {
     return { entry: 'board', value: '', line: `Board › ${ticket}`, name: ticket };
   }
   const { screen } = ui;
-  const name = PAGE_NAMES[screen] ?? '';
-  if (screen === 'settings') {
-    const address = settingsHash();
-    return { entry: 'settings', value: Object.hasOwn(PAGE_OPEN, address) ? address : '', line: name, name };
-  }
-  if (screen === 'workflow') {
-    return { entry: 'settings', value: screen, line: name, name };
+  const address = screen === 'settings' ? settingsHash() : screen;
+  const name = PAGE_NAMES[address] ?? '';
+  if (screen === 'settings' || screen === 'workflow') {
+    return { entry: 'settings', value: address, line: name, name };
   }
   // The Worklog page can be open while its entry is not there.
   if (screen === 'new-ticket' || (screen === 'worklog' && !wlOn())) {
@@ -137,16 +135,19 @@ function renderTitle(): void {
   }
 }
 
-// While a question wants its answer first, the bar and the skip link take no click and no key.
+// While a question wants its answer first, the bar and the skip link take no click and no key. The
+// question about leaving holds the page with the form too, so that nothing changes the draft behind it.
 const questionOpen = (): boolean => nt.ask !== null || state.ticketConfirm !== null;
 
-let screenMarked: string | null = null;
+// The element of the open page. Each page of Settings has its own inside #settings.
+const pageId = (): string => (ui.screen === 'settings' ? `set-${stg.page}` : ui.screen);
+let pageMarked: string | null = null;
 
 // The bar after a change of page, and wherever a redraw can change what it says about the page.
 function renderPlace(): void {
   const place = placeShown();
-  if (screenMarked !== ui.screen) {
-    screenMarked = ui.screen;
+  if (pageMarked !== pageId()) {
+    pageMarked = pageId();
     closeSettingsMenu(byId('settings-menu').contains(document.activeElement));
   }
   for (const [entry, id] of Object.entries(ENTRY_OF)) {
@@ -166,6 +167,9 @@ function renderPlace(): void {
   byId('workspace-filter').hidden = (state.workspaces ?? []).length === 0 || !FILTERED_PAGES.includes(ui.screen);
   for (const id of ['topbar', 'skip']) {
     setAttr(byId(id), 'inert', questionOpen() ? '' : null);
+  }
+  for (const id of ['settings', 'new-ticket']) {
+    setAttr(byId(id), 'inert', nt.ask !== null ? '' : null);
   }
   if (!barWatched) {
     measureBar();
@@ -219,19 +223,25 @@ function dropWantedFocus(): void {
   }
 }
 
-// from is what was clicked or chosen: "Keep editing" of a begun New ticket form goes back to it. With
-// stays, it has the focus on the new page too, except on Workflows, which takes it.
+// from is what was clicked or chosen: "Keep editing" goes back to it. With stays, it has the focus on
+// the new page too, except on Workflows, which takes it. The page of Settings that is open already is
+// not left by its own entry, so nothing asks.
 function choosePage(page: string, from: HTMLElement, stays: boolean): void {
   const open = PAGE_OPEN[page];
   if (open === undefined) {
     return;
   }
-  ntGuard(() => {
+  const go = (): void => {
     open();
     if (stays && page !== 'workflow') {
       from.focus();
     }
-  }, from);
+  };
+  if (ui.screen === 'settings' && page === settingsHash()) {
+    go();
+  } else {
+    ntGuard(go, from);
+  }
 }
 
 function onBarClick(event: MouseEvent): void {
@@ -242,13 +252,13 @@ function onBarClick(event: MouseEvent): void {
   event.preventDefault();
   if (byId('settings-menu').contains(link)) {
     closeSettingsMenu(true);
-    choosePage(link.dataset.page ?? '', byId('open-settings'), true);
+    choosePage(link.dataset.page ?? '', byId('open-settings'), false);
   } else {
     choosePage(link.dataset.page ?? '', link, false);
   }
 }
 
-// The select shows the open page again before ntGuard asks, in case the user keeps editing. The focus
+// The select shows the open page again before the question, in case the user keeps editing. The focus
 // stays on it, because a browser can report an arrow key in it as a choice.
 function onPageChosen(): void {
   const pages = byIdAs('page-select', 'select');
@@ -263,7 +273,7 @@ function skipToContent(event: MouseEvent): void {
     return;
   }
   event.preventDefault();
-  const page = byId(ui.job !== null ? 'jhead' : ui.screen === 'archive-mr' ? 'archived-mr' : ui.screen === 'board' ? 'cols' : ui.screen);
+  const page = byId(ui.job !== null ? 'jhead' : ui.screen === 'archive-mr' ? 'archived-mr' : ui.screen === 'board' ? 'cols' : pageId());
   const start = page.querySelector<HTMLElement>('.crumbs .back') ?? page.querySelector<HTMLElement>('h2');
   if (start !== null && !isTag(start, 'button') && !start.hasAttribute('tabindex')) {
     start.setAttribute('tabindex', '-1');
@@ -274,11 +284,11 @@ function skipToContent(event: MouseEvent): void {
 // Where a page of one heading has the focus when it opens. An address that is typed or opened names
 // the page's own element, and the browser goes there with the next frame, which takes the focus off
 // the heading: it comes back then.
-function focusHeading(page: 'goals' | 'digest' | 'worklog' | 'stats'): void {
+function focusHeading(page: 'goals' | 'digest' | 'worklog' | 'stats' | 'workflow' | `set-${SettingsPage}`): void {
   const heading = (): HTMLElement | null => byId(page).querySelector<HTMLElement>('h2');
   heading()?.focus();
   requestAnimationFrame(() => {
-    if (ui.screen === page && document.activeElement === document.body) {
+    if (pageId() === page && document.activeElement === document.body) {
       heading()?.focus();
     }
   });

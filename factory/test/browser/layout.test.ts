@@ -104,18 +104,12 @@ browserTest('narrow width: at 390 x 844 the job page has no horizontal scroll an
   assert.ok(scrollWidth <= innerWidth, `scrollWidth ${scrollWidth} > innerWidth ${innerWidth}`);
 });
 
-// The head whose back button is its direct child (Workflow) at 320, 375, 767, 1440 and 2000 px: the
-// button as wide as its label (under 200 px, the label inside it), the title at most 40 px after it,
-// the tools inside the window and the head not scrolling sideways. On the three narrow ones the tools
-// stand on a line of their own, below the button.
-// The page, and what its head shows once it is drawn.
-const BACK_HEADS = [
-  ['workflow', '#workflow .jhead [data-wf="yaml"]'],
-] as const;
-// The heads of a title and tools alone: both stay inside the window.
+// The heads of a title and tools alone, each page with what its head shows once it is drawn: both stay
+// inside the window.
 const PLAIN_HEADS = [
   ['digest', '#digest .jhead .dg-lang'],
   ['worklog', '#worklog .jhead .title'],
+  ['workflow', '#workflow .jhead [data-wf="yaml"]'],
 ] as const;
 // A digest in two languages: its head has the widest tools, the language switch, the earlier
 // digests and Generate now.
@@ -131,7 +125,7 @@ const DIGEST: DigestRecord = {
   cost_usd: 0.31, error: null, notes: [], counts: { landed: 0, live_branches: 0, impact: 0 }, in_progress: [],
 };
 
-browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the tools of Digest and Worklog stay in the window; on Workflow the back button keeps its width, the title follows it and the tools stay in the window', async (fx) => {
+browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the tools of Digest, Worklog and Workflows stay in the window', async (fx) => {
   fx.digests.records.push(DIGEST);
   for (const width of [320, 375, 767, 1440, 2000] as const) {
     await fx.page.setViewportSize({ width, height: 900 });
@@ -147,33 +141,6 @@ browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the to
         return { parts, buttons: node.querySelectorAll('.back').length, over: node.scrollWidth - node.clientWidth };
       }, name);
       assert.deepEqual([head.buttons, head.over, head.parts.filter(({ left, right }) => left < 0 || right > width)], [0, 0, []], `#${name} at ${width} px: ${JSON.stringify(head.parts)}`);
-    }
-    for (const [name, drawn] of BACK_HEADS) {
-      await fx.open(name);
-      await fx.page.locator(drawn).waitFor();
-      const head = await fx.page.evaluate((id) => {
-        const node = document.querySelector<HTMLElement>(`#${id} .jhead`)!;
-        const box = (selector: string): { left: number; right: number; top: number; bottom: number; width: number } => {
-          const rect = node.querySelector(selector)!.getBoundingClientRect();
-          return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width };
-        };
-        const back = node.querySelector<HTMLElement>(':scope > .back')!;
-        return {
-          back: { ...box(':scope > .back'), scrollWidth: back.scrollWidth, clientWidth: back.clientWidth },
-          title: box(':scope > .t1'), tools: box(':scope > .tools'),
-          scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, innerWidth,
-        };
-      }, name);
-      const at = `#${name} at ${width} px`;
-      assert.ok(head.back.width < 200, `${at}: the back button is ${head.back.width} px wide`);
-      assert.ok(head.back.scrollWidth <= head.back.clientWidth, `${at}: the back button's label is ${head.back.scrollWidth} px wide, the button ${head.back.clientWidth}`);
-      if (width < 768) {
-        assert.ok(head.tools.top >= head.back.bottom, `${at}: the tools start at ${head.tools.top}, above the button's lower edge ${head.back.bottom}`);
-      }
-      assert.ok(head.title.left >= head.back.right, `${at}: the title starts at ${head.title.left}, before the button's right edge ${head.back.right}`);
-      assert.ok(head.title.left - head.back.right <= 40, `${at}: the title starts ${head.title.left - head.back.right} px after the button`);
-      assert.ok(head.tools.right <= head.innerWidth, `${at}: the tools end at ${head.tools.right}, past the window's ${head.innerWidth}`);
-      assert.ok(head.scrollWidth <= head.clientWidth, `${at}: the head's scrollWidth ${head.scrollWidth} > clientWidth ${head.clientWidth}`);
     }
   }
 });

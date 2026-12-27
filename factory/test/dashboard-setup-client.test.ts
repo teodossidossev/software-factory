@@ -1,7 +1,8 @@
 // Behaviour of the setup in static/setup.js (SF-025, SF-046), run under node:vm against the fake
 // page of test/support/fake-dom.ts: Settings (#settings, SF-429) and New ticket from the header,
-// Settings' index and history, the workspace rows, Add and Edit (When a job is
-// ready, the label, Remove…), the Morning digest section, the new-ticket form, on the planned ticket page
+// the addresses of Settings' pages and what they read, the workspace rows, Add and Edit (When a job is
+// ready, the label, Remove…), Digest settings, the question before a page with unsaved settings is
+// left, the new-ticket form, on the planned ticket page
 // (SF-081) the conversation link (a click, never automatic) and the first message's Copy, an
 // archived Task in the drawer from the board search with its Restore and Delete… (SF-421), and
 // Start now… of a queued ticket on its expanded Waiting row (SF-040, SF-421);
@@ -101,27 +102,23 @@ async function openSettingsPage(page: Page): Promise<void> {
 // The choices of a select: [value, text, disabled].
 const choices = (select: FakeElement): Array<[string, string, boolean]> => select.children.map((option) => [(option as FakeElement).value, (option as FakeElement).textContent, (option as FakeElement).disabled === true]);
 
-test('setup client: the menu Settings opens #settings/workspaces under the top bar with its title, lede and index; the rows, the board hint and New ticket follow the stream; no drawer', async () => {
+test('setup client: the menu Settings opens #settings/workspaces under the top bar with its title and lede; the rows, the menu, the board hint and New ticket follow the stream; no drawer', async () => {
   const empty = await openPage([], [], []);
   assert.equal(empty.$('board-hint').textContent, 'No workspace yet: Settings adds the local checkout of a repository to work in.');
   assert.equal(empty.$('ticket-create').disabled, true);
   await openSettingsPage(empty);
   assert.deepEqual([empty.$('settings').hidden, empty.$('drawer').hidden, empty.location.hash, empty.$('topbar').parentElement!.tagName], [false, true, '#settings/workspaces', 'BODY']);
-  assert.deepEqual([empty.$('open-settings').getAttribute('aria-current'), empty.$('settings-menu').hidden, empty.document.activeElement], ['page', true, empty.$('open-settings')]);
-  assert.deepEqual([empty.$('settings-title').textContent, empty.$('settings').querySelector('.set-lede')!.textContent], ['Settings', 'Manage workspaces, the morning digest, worklog, skills and workflow.']);
+  assert.deepEqual([empty.$('open-settings').getAttribute('aria-current'), empty.$('settings-menu').hidden, empty.document.activeElement], ['page', true, empty.$('set-workspaces-title')]);
+  assert.deepEqual([empty.$('set-workspaces-title').textContent, empty.$('set-workspaces').querySelector('.set-lede')!.textContent], ['Workspaces', 'The repositories the factory works in, each job in a worktree of its own.']);
   assert.equal(empty.$('settings').textContent.includes('What changed'), false);
-  const index = empty.$('settings-index').querySelectorAll('a');
-  assert.deepEqual(index.map((link) => [link.getAttribute('href'), link.children[0]!.textContent]), [
-    ['#settings/workspaces', 'Workspaces'], ['#settings/digest', 'Morning digest'], ['#settings/worklog', 'Worklog'], ['#settings/skills', 'Skills'], ['#settings/workflow', 'Workflow'],
-  ]);
-  assert.equal(empty.document.querySelectorAll('#workspaces-panel, #skills, #open-skills, #open-workflow').length, 0);
-  assert.deepEqual([empty.$('no-workspaces').hidden, empty.$('set-n-workspaces').textContent], [false, '0']);
+  assert.equal(empty.document.querySelectorAll('#workspaces-panel, #skills, #open-skills, #open-workflow, #settings-index, #settings-title').length, 0);
+  assert.deepEqual([empty.$('no-workspaces').hidden, empty.$('workspace-table').hidden, empty.$('workspace-add-open').hidden, empty.$('menu-workspaces').textContent], [false, true, false, 'None yet']);
 
   // A workspace: a row, the count, the hint asks for a ticket; New ticket opens its page.
   const stream = empty.streams.at(-1)!;
   stream.emit('workspaces', { workspaces: [workspace('app')], handoff_default: 'checkout', digest: { times: ['06:25', '12:00'], weekdays_only: true, language: 'English' } });
   await empty.flush();
-  assert.deepEqual([empty.$('no-workspaces').hidden, wsRows(empty).length, empty.$('set-n-workspaces').textContent, empty.$('set-n-digest').textContent], [true, 1, '1', '06:25, 12:00']);
+  assert.deepEqual([empty.$('no-workspaces').hidden, empty.$('workspace-table').hidden, wsRows(empty).length, empty.$('menu-workspaces').textContent, empty.$('menu-digest').textContent], [true, false, 1, '1 workspace', '06:25, 12:00']);
   assert.equal(empty.$('board-hint').textContent, 'No ticket yet: New ticket writes one, and its conversation plans it.');
   empty.$('open-new-ticket').click();
   assert.deepEqual([empty.$('settings').hidden, empty.$('new-ticket').hidden, empty.location.hash], [true, false, '#new-ticket']);
@@ -503,6 +500,8 @@ test('setup client: When a job is ready in Edit: an inherited hand-over shows SF
   editForm(page, 'software-factory').dispatch('submit');
   await page.flush();
   assert.deepEqual([JSON.parse(posts(page)[3]!.body!).handoff, JSON.parse(posts(page)[3]!.body!).auto_land], ['checkout', false]);
+  posts(page)[3]!.respond(200, { ok: true, result: sf({ description: 'The factory.', handoff: 'checkout', color: 'blue' }) });
+  await page.flush();
 
   // Another device: Land it on its own stays off unless it is the current choice.
   const far = await openPage([], [], []);
@@ -549,7 +548,7 @@ test('setup client: Remove… asks, naming the registration only, then posts onc
   assert.equal(wsRow(page, 'app').querySelector('form'), null);
 });
 
-test('setup client: the Morning digest section saves its times, weekdays, language and what it follows with one Save: the keys changed only, each workspace changed by its Edit; a failure keeps what was typed', async () => {
+test('setup client: Digest settings saves its times, weekdays, language and what it follows with one Save: the keys changed only, each workspace changed by its Edit; a failure keeps what was typed', async () => {
   const page = await openPage([], [], []);
   const stream = page.streams.at(-1)!;
   const rows = [row103('app', { app: 'shop', digest: { track: true, my_work: false } }), row103('web')];
@@ -600,7 +599,7 @@ test('setup client: the Morning digest section saves its times, weekdays, langua
   // The failed workspace keeps what was typed; the saved settings show as stored.
   stream.emit('workspaces', { workspaces: rows, handoff_default: 'checkout', digest: { times: ['06:25', '13:15'], weekdays_only: true, language: 'Deutsch' } });
   await page.flush();
-  assert.deepEqual([page.$('digest-at').value, follow('web:app').value, follow('web:my_work').checked, page.$('set-n-digest').textContent], ['06:25, 13:15', 'shop', true, '06:25, 13:15']);
+  assert.deepEqual([page.$('digest-at').value, follow('web:app').value, follow('web:my_work').checked, page.$('menu-digest').textContent], ['06:25, 13:15', 'shop', true, '06:25, 13:15']);
   page.$('digest-form').dispatch('submit');
   await page.flush();
   assert.equal(posts(page)[2]!.path, 'api/workspaces/web/edit');
@@ -689,46 +688,822 @@ test('setup client: each digest switch carries its name in a label, shown on nar
   assert.deepEqual(boxes.map((box) => [box.querySelector('label input')?.dataset.follow, box.querySelector('label .set-follow-word')?.textContent]), [['app:track', 'Its main branch'], ['app:my_work', 'My daily']]);
 });
 
-test('setup client: Settings\' index: a click is a new history entry and scrolls to its section; #settings/<section> opens there, Back and Forward too; the old #skills becomes #settings/skills in the same entry; scrolling moves only the highlight', async () => {
-  const page = await openPage([], [workspace('app')], []);
-  await openSettingsPage(page);
-  assert.deepEqual([page.location.hash, page.pushed.at(-1)], ['#settings/workspaces', '#settings/workspaces']);
-  const link = (section: string): FakeElement => page.$('settings-index').querySelectorAll('a').find((node) => node.dataset.setIndex === section)!;
-  const event = link('digest').dispatch('click', { button: 0 });
-  assert.equal(event.defaultPrevented, true);
-  assert.deepEqual([page.location.hash, page.pushed.at(-1), page.$('set-digest').scrolledIntoView, link('digest').getAttribute('aria-current')], ['#settings/digest', '#settings/digest', 1, 'true']);
-  assert.equal(link('workspaces').getAttribute('aria-current'), null);
-  // Back: the hash changes, the section is scrolled to, no new entry.
-  const pushed = page.pushed.length;
-  page.location.hash = '#settings/skills';
+// The pages of Settings: each with its name and the line under it.
+const SETTINGS_NAMES: ReadonlyArray<readonly [string, string, string]> = [
+  ['workspaces', 'Workspaces', 'The repositories the factory works in, each job in a worktree of its own.'],
+  ['skills', 'Skills', 'The skills the factory\'s agents read, and where each of them is used.'],
+  ['digest', 'Digest settings', 'When the digest is made, in which language, and what it follows.'],
+  ['worklog', 'Worklog settings', 'Whether each working day\'s worklog is proposed, and how long a day is.'],
+];
+// The page of Settings that shows alone, or null.
+const settingsPart = (page: Page): string | null => {
+  const shown = page.$('settings').hidden ? [] : SETTINGS_NAMES.map(([part]) => part).filter((part) => !page.$(`set-${part}`).hidden);
+  assert.ok(shown.length <= 1, `one page at a time: ${shown.join(', ')}`);
+  return shown[0] ?? null;
+};
+const hashTo = async (page: Page, hash: string): Promise<void> => {
+  page.location.hash = hash;
   page.window.dispatch('hashchange');
   await page.flush();
-  assert.deepEqual([page.$('set-skills').scrolledIntoView, page.pushed.length, link('skills').getAttribute('aria-current')], [1, pushed, 'true']);
-  // A direct entry opens Settings at the section.
-  const direct = await openPage([], [workspace('app')], []);
-  direct.location.hash = '#settings/worklog';
-  direct.window.dispatch('hashchange');
-  await direct.flush();
-  assert.deepEqual([direct.$('settings').hidden, direct.$('set-worklog').scrolledIntoView > 0, direct.location.hash], [false, true, '#settings/worklog']);
-  // An unknown section is no Settings hash.
-  direct.location.hash = '#settings/nope';
-  direct.window.dispatch('hashchange');
-  await direct.flush();
-  assert.equal(direct.$('settings').hidden, true);
-  // #skills: replaced in place.
-  const legacy = await openPage([], [workspace('app')], []);
-  const before = legacy.pushed.length;
-  legacy.location.hash = '#skills';
-  legacy.window.dispatch('hashchange');
-  await legacy.flush();
-  assert.deepEqual([legacy.location.hash, legacy.pushed.length, legacy.$('settings').hidden, legacy.$('set-skills').scrolledIntoView > 0], ['#settings/skills', before, false, true]);
-  // A scroll that puts Worklog at the top highlights it; the hash stays.
-  const boxes: Record<string, number> = { 'settings-scroll': 0, 'set-workspaces': -900, 'set-digest': -500, 'set-worklog': 10, 'set-skills': 400, 'set-workflow': 900 };
-  for (const [id, top] of Object.entries(boxes)) {
-    legacy.$(id).rect = { x: 0, y: top, width: 800, height: 100 };
+};
+const viaMenu = (page: Page, part: string): void => {
+  page.$('open-settings').click();
+  page.$(`menu-${part}`).closest('a')!.click();
+};
+const viaSelect = (page: Page, value: string): void => {
+  page.$('page-select').value = value;
+  page.$('page-select').dispatch('change');
+};
+
+test('setup client: each page of Settings opens by its address, the menu and the page select, alone and from its top, with its name, its line, its mark in both controls and the focus on its heading, on the select for a choice there', async () => {
+  for (const [part, name, lede] of SETTINGS_NAMES) {
+    const ways: Array<[string, (page: Page) => unknown, string]> = [
+      ['address', (page) => hashTo(page, `#settings/${part}`), `set-${part}-title`],
+      ['menu', (page) => viaMenu(page, part), `set-${part}-title`],
+      ['select', (page) => viaSelect(page, `settings/${part}`), 'page-select'],
+    ];
+    for (const [way, open, focus] of ways) {
+      const page = await openPage([], [workspace('app')], []);
+      page.$('settings-scroll').scrollTop = 300;
+      await open(page);
+      await page.flush();
+      const said = `${part} by ${way}`;
+      const section = page.$(`set-${part}`);
+      assert.deepEqual([settingsPart(page), page.location.hash, page.$('settings-scroll').scrollTop], [part, `#settings/${part}`, 0], said);
+      assert.deepEqual([section.querySelectorAll('h2').map((node) => node.textContent), section.querySelector('.set-lede')!.textContent], [[name], lede], said);
+      assert.deepEqual([page.$('open-settings').getAttribute('aria-current'), page.$('settings-menu').querySelectorAll('[aria-current="true"]').map((node) => node.dataset.page), page.$('page-select').value, page.document.title], ['page', [`settings/${part}`], `settings/${part}`, `${name} · Software Factory`], said);
+      assert.equal(page.document.activeElement, page.$(focus), said);
+      // The skip link leads to the heading.
+      page.$('open-goals').focus();
+      page.$('skip').click();
+      assert.equal(page.document.activeElement, page.$(`set-${part}-title`), said);
+    }
   }
-  legacy.$('settings-scroll').dispatch('scroll');
-  assert.deepEqual([legacy.location.hash, legacy.$('settings-index').querySelector('[aria-current]')!.dataset.setIndex], ['#settings/skills', 'worklog']);
+});
+
+test('setup client: the old addresses #settings and #skills are replaced in their history entry; Back and Forward go over the pages of Settings in their order and add no entry; an unknown part is no page of Settings', async () => {
+  for (const [old, part] of [['#settings', 'workspaces'], ['#skills', 'skills']] as const) {
+    const { page, browser } = await withHistory('#board');
+    viaMenu(page, 'digest');
+    page.$('open-goals').click();
+    browser.go(-1);
+    await page.flush();
+    // Typed into the address bar over Digest settings, which drops the entries after it.
+    browser.visit(old);
+    await page.flush();
+    assert.deepEqual([settingsPart(page), browser.hashes(), browser.index()], [part, ['#board', '#settings/digest', `#settings/${part}`], 2], old);
+    browser.go(-1);
+    await page.flush();
+    assert.equal(settingsPart(page), 'digest');
+    browser.go(-1);
+    await page.flush();
+    assert.deepEqual([settingsPart(page), page.$('board').hidden], [null, false]);
+    browser.go(2);
+    await page.flush();
+    assert.deepEqual([settingsPart(page), browser.hashes(), browser.index()], [part, ['#board', '#settings/digest', `#settings/${part}`], 2], old);
+    // The page as the tab opened at the old address.
+    const fresh = await withHistory(old);
+    assert.deepEqual([settingsPart(fresh.page), fresh.browser.hashes()], [part, [`#settings/${part}`]], old);
+  }
+  const { page } = await withHistory('#settings/nope');
+  assert.equal(page.$('settings').hidden, true);
+});
+
+test('setup client: Workspaces and Digest settings say what they wait for and what could not be read; the last values stay, the page reads again by itself', async () => {
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined));
+  page.location.hash = '#settings/workspaces';
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  const stream = page.streams.at(-1)!;
+  const said = (id: string): string => (page.$(id).hidden ? '' : page.$(id).textContent.trim());
+  const workspaces = (): unknown[] => [said('workspaces-loading'), said('workspaces-problem'), page.$('no-workspaces').hidden, page.$('workspace-table').hidden];
+  const digest = (): unknown[] => [said('digest-problem'), said('digest-follows-note'), page.$('digest-follows-table').hidden, page.$('digest-save').disabled];
+  assert.deepEqual(workspaces(), ['Loading the workspaces…', '', true, true]);
+  viaMenu(page, 'digest');
+  assert.deepEqual(digest(), ['Loading digest settings…', 'Loading the workspaces…', true, true]);
+  // The first read fails.
+  stream.emit('open');
+  stream.emit('dashboard-load-error', { kind: 'workspaces' });
+  await page.flush();
+  assert.deepEqual(digest(), ['The digest\'s schedule could not be read. Save is off until the schedule can be read; the page reads it again by itself.', 'The workspaces could not be read. The page reads them again by itself.', true, true]);
+  viaMenu(page, 'workspaces');
+  assert.deepEqual(workspaces(), ['', 'The workspaces could not be read. The page reads them again by itself.', true, true]);
+  // Read: none registered. The schedule shows without a workspace.
+  const schedule = { times: ['08:00'], weekdays_only: true, language: 'English' };
+  stream.emit('workspaces', { workspaces: [], digest: schedule });
+  await page.flush();
+  assert.deepEqual(workspaces(), ['', '', false, true]);
+  viaMenu(page, 'digest');
+  assert.deepEqual([...digest(), page.$('digest-at').value], ['', 'There are no workspaces to follow. Add one on Workspaces.', true, false, '08:00']);
+  // Read, then a read that fails: what was read last stays and the pages say so.
+  stream.emit('workspaces', { workspaces: [row103('app')], digest: schedule });
+  await page.flush();
+  assert.deepEqual(digest(), ['', '', false, false]);
+  const field = page.$('digest-follows').querySelectorAll('[data-follow]')[0]!;
+  field.focus();
+  field.value = 'sho';
+  field.dispatch('input');
+  stream.emit('dashboard-load-error', { kind: 'workspaces' });
+  await page.flush();
+  const last = 'The workspaces could not be read. These are the last ones that were. The page reads them again by itself.';
+  assert.deepEqual([...digest(), page.$('digest-at').value], ['The digest\'s schedule could not be read. The form keeps what it shows. Save is off until the schedule can be read; the page reads it again by itself.', last, false, true, '08:00']);
+  // The rows are the same ones, so the field that is typed in keeps its focus and its text.
+  assert.deepEqual([page.$('digest-follows').querySelectorAll('[data-follow]')[0] === field, page.document.activeElement === field, field.value], [true, true, 'sho']);
+  field.value = '';
+  field.dispatch('input');
+  viaMenu(page, 'workspaces');
+  assert.deepEqual([...workspaces(), wsRows(page).length], ['', last, true, false, 1]);
+  viaMenu(page, 'digest');
+  assert.equal(digest()[1], last, 'also when the page opens after the failed read');
+  stream.emit('workspaces', { workspaces: [row103('app')], digest: schedule });
+  await page.flush();
+  assert.deepEqual(digest(), ['', '', false, false]);
+  viaMenu(page, 'workspaces');
+  assert.deepEqual(workspaces(), ['', '', true, false]);
+});
+
+// What the question about unsaved settings says, or null while it does not stand.
+const asked = (page: Page): string | null => (page.$('nt-discard').hidden ? null : `${page.$('nt-discard-title').textContent} ${page.$('nt-discard-text').textContent}`);
+const UNSAVED = 'Discard unsaved settings? What you changed on this page is not saved yet.';
+const SCHEDULE = { times: ['08:00'], weekdays_only: true, language: 'English' };
+const typeIn = (field: FakeElement, value: string): void => {
+  field.focus();
+  field.value = value;
+  field.dispatch('input');
+};
+const followField = (page: Page, key: string): FakeElement => page.$('digest-follows').querySelectorAll('[data-follow]').find((node) => node.dataset.follow === key)!;
+// Whether a click on Goals leaves the page at once; what asks is kept with Keep editing.
+const leavesAtOnce = (page: Page): boolean => {
+  const { hash } = page.location;
+  page.$('open-goals').click();
+  if (asked(page) === null) {
+    assert.equal(page.location.hash, '#goals');
+    return true;
+  }
+  assert.equal(asked(page), UNSAVED);
+  page.$('nt-keep').click();
+  assert.deepEqual([asked(page), page.location.hash], [null, hash]);
+  return false;
+};
+// The page of Settings with the workspaces api and web and a schedule, or what extra gives instead.
+async function openPart(part: string, extra: Record<string, unknown> = {}): Promise<{ page: Page; emit: (more?: Record<string, unknown>) => Promise<void> }> {
+  const page = await openPage([], [], []);
+  const data = { workspaces: [row103('api', { description: 'The shop backend.' }), row103('web')], handoff_default: 'checkout', digest: SCHEDULE, ...extra };
+  const emit = async (more: Record<string, unknown> = {}): Promise<void> => {
+    page.streams.at(-1)!.emit('workspaces', { ...data, ...more });
+    await page.flush();
+  };
+  await emit();
+  viaMenu(page, part);
+  await page.flush();
+  return { page, emit };
+}
+
+// The forms that ask, each with one edit and what it shows with and without it.
+const DRAFTS: ReadonlyArray<{ name: string; part: string; edit: (page: Page) => FakeElement; value: (page: Page) => unknown; kept: unknown; dropped: unknown }> = [
+  {
+    name: 'a workspace that is added', part: 'workspaces',
+    edit: (page) => { page.$('workspace-add-open').click(); typeIn(page.$('workspace-path'), '/srv/new'); return page.$('workspace-path'); },
+    value: (page) => (page.$('workspace-form').hidden ? null : page.$('workspace-path').value), kept: '/srv/new', dropped: null,
+  },
+  {
+    name: 'a workspace that is edited', part: 'workspaces',
+    edit: (page) => { named(wsRow(page, 'api'), 'Edit').click(); typeIn(wsf(page, 'api', 'description'), 'Other.'); return wsf(page, 'api', 'description'); },
+    value: (page) => (editForm(page, 'api') === null ? null : wsf(page, 'api', 'description').value), kept: 'Other.', dropped: null,
+  },
+  {
+    name: 'the schedule alone', part: 'digest',
+    edit: (page) => { typeIn(page.$('digest-at'), '09:00'); return page.$('digest-at'); },
+    value: (page) => page.$('digest-at').value, kept: '09:00', dropped: '08:00',
+  },
+  {
+    name: 'what the digest follows alone', part: 'digest',
+    edit: (page) => { const box = followField(page, 'web:track'); box.focus(); box.checked = true; box.dispatch('change'); return box; },
+    value: (page) => followField(page, 'web:track').checked, kept: true, dropped: false,
+  },
+];
+
+for (const draft of DRAFTS) {
+  test(`setup client: unsaved settings, ${draft.name}: every way out asks; Keep editing and Escape keep the page, the address, the draft and the focus, Discard drops the draft and goes on; a reload asks the browser's question`, async () => {
+    const ways: Array<{ name: string; go: (page: Page) => unknown; to: string; back: string | null }> = [
+      { name: 'the bar', go: (page) => page.$('open-goals').click(), to: '#goals', back: 'open-goals' },
+      { name: 'New ticket', go: (page) => page.$('open-new-ticket').click(), to: '#new-ticket', back: 'open-new-ticket' },
+      { name: 'the menu', go: (page) => viaMenu(page, 'skills'), to: '#settings/skills', back: 'open-settings' },
+      { name: 'Workflows of the menu', go: (page) => viaMenu(page, 'workflow'), to: '#workflow', back: 'open-settings' },
+      { name: 'the select', go: (page) => viaSelect(page, 'settings/worklog'), to: '#settings/worklog', back: 'page-select' },
+      { name: 'a typed address', go: (page) => hashTo(page, '#stats'), to: '#stats', back: null },
+      { name: 'Escape', go: (page) => { page.document.activeElement = null; page.key('Escape'); }, to: '#board', back: null },
+    ];
+    for (const way of ways) {
+      const { page } = await openPart(draft.part);
+      const inert = (): boolean[] => ['topbar', 'settings'].map((id) => page.$(id).hasAttribute('inert'));
+      const here = page.location.hash;
+      const field = draft.edit(page);
+      assert.equal(page.window.dispatch('beforeunload', {}).returnValue, '', way.name);
+      for (const answer of ['Keep editing', 'Escape'] as const) {
+        field.focus();
+        await way.go(page);
+        assert.deepEqual([asked(page), page.document.activeElement, settingsPart(page), page.$('page-select').value, inert()], [UNSAVED, page.$('nt-keep'), draft.part, here.slice(1), [true, true]], `${way.name}, ${answer}`);
+        if (answer === 'Escape') {
+          page.key('Escape');
+        } else {
+          page.$('nt-keep').click();
+        }
+        await page.flush();
+        assert.deepEqual([asked(page), page.location.hash, settingsPart(page), draft.value(page), inert()], [null, here, draft.part, draft.kept, [false, false]], `${way.name}, ${answer}`);
+        assert.ok(way.back !== null ? page.document.activeElement === page.$(way.back) : page.$(`set-${draft.part}`).contains(page.document.activeElement), `${way.name}, ${answer}: the focus`);
+      }
+      await way.go(page);
+      page.$('nt-discard-ok').click();
+      await page.flush();
+      assert.deepEqual([asked(page), page.location.hash, page.window.dispatch('beforeunload', {}).returnValue, inert()], [null, way.to, undefined, [false, false]], way.name);
+      viaMenu(page, draft.part);
+      assert.deepEqual([asked(page), settingsPart(page), draft.value(page)], [null, draft.part, draft.dropped], way.name);
+      assert.equal(leavesAtOnce(page), true, way.name);
+      assert.equal(posts(page).length, 0);
+    }
+  });
+}
+
+test('setup client: a plain click on a link of a page with unsaved settings asks before the browser follows it, also from Digest settings to the Digest; a click that opens a new tab, and the entry of the open page, ask nothing', async () => {
+  const { page } = await openPart('digest');
+  typeIn(page.$('digest-at'), '09:00');
+  const link = page.$('settings-open-digest');
+  const plain = { button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
+  for (const modified of [{ ...plain, ctrlKey: true }, { ...plain, metaKey: true }, { ...plain, shiftKey: true }]) {
+    assert.deepEqual([link.dispatch('click', modified).defaultPrevented, asked(page)], [false, null]);
+  }
+  viaMenu(page, 'digest');
+  viaSelect(page, 'settings/digest');
+  assert.deepEqual([asked(page), page.$('digest-at').value], [null, '09:00']);
+  assert.deepEqual([link.dispatch('click', plain).defaultPrevented, asked(page), page.location.hash], [true, UNSAVED, '#settings/digest']);
+  page.$('nt-keep').click();
+  assert.deepEqual([page.document.activeElement, page.$('digest-at').value, page.location.hash], [link, '09:00', '#settings/digest']);
+  link.dispatch('click', plain);
+  page.$('nt-discard-ok').click();
+  assert.equal(page.location.hash, '#digest');
+  page.window.dispatch('hashchange');
+  assert.deepEqual([page.$('digest').hidden, page.$('settings').hidden], [false, true]);
+});
+
+test('setup client: unsaved settings, three entries of the history, two steps back while the question stands: Keep editing returns to the form\'s entry, Discard opens the entry asked for last; neither adds or loses one', async () => {
+  for (const answer of ['nt-keep', 'nt-discard-ok']) {
+    const { page, browser } = await withHistory('#board', { workspaces: [row103('app')], handoff_default: 'checkout', digest: SCHEDULE });
+    page.$('open-goals').click();
+    viaMenu(page, 'digest');
+    page.$('open-stats').click();
+    browser.go(-1);
+    await page.flush();
+    const entries = ['#board', '#goals', '#settings/digest', '#stats'];
+    assert.deepEqual([settingsPart(page), browser.hashes(), browser.index()], ['digest', entries, 2]);
+    typeIn(page.$('digest-at'), '09:00');
+    browser.go(-1);
+    await page.flush();
+    browser.go(-1);
+    await page.flush();
+    assert.deepEqual([asked(page), settingsPart(page), browser.index()], [UNSAVED, 'digest', 0]);
+    page.$(answer).click();
+    await page.flush();
+    const kept = answer === 'nt-keep';
+    assert.deepEqual([asked(page), settingsPart(page), page.$('board').hidden, page.$('digest-at').value, browser.hashes(), browser.index()], [null, kept ? 'digest' : null, kept, kept ? '09:00' : '08:00', entries, kept ? 2 : 0], answer);
+    // Back and Forward go on over the same entries.
+    if (kept) {
+      browser.go(-1);
+      await page.flush();
+      page.$('nt-discard-ok').click();
+      await page.flush();
+      assert.deepEqual([page.$('goals').hidden, browser.hashes(), browser.index()], [false, entries, 1]);
+      browser.go(1);
+    } else {
+      browser.go(2);
+    }
+    await page.flush();
+    assert.deepEqual([settingsPart(page), page.$('digest-at').value, browser.hashes(), browser.index()], ['digest', '08:00', entries, 2], answer);
+  }
+});
+
+// The save or the create that is out when Back asks, and what the form shows once it succeeded.
+for (const { name, open, hash, send, answer, shows } of [
+  {
+    name: 'a workspace\'s Edit is saved', hash: '#settings/workspaces', open: (page: Page) => viaMenu(page, 'workspaces'),
+    send: (page: Page) => {
+      named(wsRow(page, 'app'), 'Edit').click();
+      typeIn(wsf(page, 'app', 'description'), 'Sent.');
+      editForm(page, 'app').dispatch('submit');
+    },
+    answer: (): unknown => ({ ok: true, result: row103('app', { description: 'Sent.' }) }),
+    shows: (page: Page) => (page.$('settings').hidden || editForm(page, 'app') === null ? null : wsf(page, 'app', 'description').value === 'Sent.'),
+  },
+  {
+    name: 'a new ticket is created', hash: '#new-ticket', open: (page: Page) => page.$('open-new-ticket').click(),
+    send: (page: Page) => {
+      fill(page, 'W-1', 'app');
+      page.$('ticket-create').click();
+    },
+    answer: (): unknown => created('app', 'W-1'),
+    shows: (page: Page) => (page.$('new-ticket').hidden ? null : page.$('ticket-title').value === ''),
+  },
+]) {
+  test(`setup client: ${name} between two steps back: the question stands until it is answered; Keep editing returns to the form's entry, Discard opens the entry asked for last`, async () => {
+    for (const button of ['nt-keep', 'nt-discard-ok']) {
+      const { page, browser } = await withHistory('#board', { workspaces: [row103('app')], handoff_default: 'checkout', digest: SCHEDULE });
+      page.$('open-goals').click();
+      open(page);
+      page.$('open-stats').click();
+      browser.go(-1);
+      await page.flush();
+      const entries = ['#board', '#goals', hash, '#stats'];
+      send(page);
+      await page.flush();
+      browser.go(-1);
+      await page.flush();
+      const question = asked(page);
+      assert.notEqual(question, null);
+      posts(page)[0]!.respond(200, answer());
+      await page.flush();
+      assert.deepEqual([asked(page), shows(page), browser.hashes(), browser.index()], [question, true, entries, 1], button);
+      browser.go(-1);
+      await page.flush();
+      assert.deepEqual([asked(page), shows(page), page.$('board').hidden, browser.hashes(), browser.index()], [question, true, true, entries, 0], button);
+      page.$(button).click();
+      await page.flush();
+      const kept = button === 'nt-keep';
+      assert.deepEqual([asked(page), shows(page), page.$('board').hidden, browser.hashes(), browser.index()], [null, kept ? true : null, kept, entries, kept ? 2 : 0], button);
+      // What was saved is no draft: the next step leaves at once.
+      browser.go(kept ? -1 : 1);
+      await page.flush();
+      assert.deepEqual([asked(page), page.$('goals').hidden, browser.hashes(), browser.index()], [null, false, entries, 1], button);
+    }
+  });
+}
+
+test('setup client: unsaved settings, a step away and back to the form\'s own entry while the question stands: Keep editing stays there; Discard opens it without the draft', async () => {
+  for (const answer of ['nt-keep', 'nt-discard-ok']) {
+    const { page, browser } = await withHistory('#board', { workspaces: [row103('app')], handoff_default: 'checkout', digest: SCHEDULE });
+    viaMenu(page, 'digest');
+    typeIn(page.$('digest-at'), '09:00');
+    browser.go(-1);
+    await page.flush();
+    browser.go(1);
+    await page.flush();
+    assert.equal(asked(page), UNSAVED);
+    page.$(answer).click();
+    await page.flush();
+    assert.deepEqual([asked(page), settingsPart(page), page.$('digest-at').value, browser.hashes(), browser.index()], [null, 'digest', answer === 'nt-keep' ? '09:00' : '08:00', ['#board', '#settings/digest'], 1], answer);
+  }
+});
+
+// Typed at the form or after a Back, where the browser drops the form's own entry.
+for (const { name, back, typed, asks, kept, at } of [
+  { name: 'at the form', back: 0, typed: '#digest', asks: ['#board', '#goals', '#settings/digest', '#digest'], kept: ['#board', '#goals', '#settings/digest', '#digest'], at: 2 },
+  { name: 'after one Back', back: 1, typed: '#digest', asks: ['#board', '#goals', '#digest'], kept: ['#board', '#goals', '#digest', '#settings/digest'], at: 3 },
+  { name: 'after two Backs', back: 2, typed: '#digest', asks: ['#board', '#digest'], kept: ['#board', '#digest', '#settings/digest'], at: 2 },
+  { name: 'after one Back, the form\'s own', back: 1, typed: '#settings/digest', asks: ['#board', '#goals', '#settings/digest'], kept: ['#board', '#goals', '#settings/digest'], at: 2 },
+]) {
+  test(`setup client: unsaved settings, an address typed ${name}: Keep editing shows the form's address again, and a later Back asks and returns to it; Discard opens what was typed`, async () => {
+    for (const answer of ['nt-keep', 'nt-discard-ok']) {
+      const { page, browser } = await withHistory('#board', { workspaces: [row103('app')], handoff_default: 'checkout', digest: SCHEDULE });
+      page.$('open-goals').click();
+      viaMenu(page, 'digest');
+      typeIn(page.$('digest-at'), '09:00');
+      for (let step = 0; step < back; step += 1) {
+        browser.go(-1);
+        await page.flush();
+      }
+      browser.visit(typed);
+      await page.flush();
+      assert.deepEqual([asked(page), settingsPart(page), browser.hashes()], [UNSAVED, 'digest', asks], answer);
+      page.$(answer).click();
+      await page.flush();
+      if (answer === 'nt-discard-ok') {
+        assert.deepEqual([asked(page), page.location.hash, page.$('digest').hidden, page.$('digest-at').value, browser.hashes()], [null, typed, typed !== '#digest', '08:00', asks]);
+        continue;
+      }
+      const form = [null, '#settings/digest', 'digest', '09:00', kept, at];
+      const shown = (): unknown[] => [asked(page), page.location.hash, settingsPart(page), page.$('digest-at').value, browser.hashes(), browser.index()];
+      assert.deepEqual(shown(), form);
+      browser.go(-1);
+      await page.flush();
+      assert.equal(asked(page), UNSAVED);
+      page.$('nt-keep').click();
+      await page.flush();
+      assert.deepEqual(shown(), form, 'after a later Back');
+    }
+  });
+}
+
+test('setup client: a workspace form is clean while it shows what it was opened with, also typed back, with another hand-over inherited, or after another session changed the workspace; another form asks before it takes its place; Close, Cancel and Escape in it do not', async () => {
+  const { page, emit } = await openPart('workspaces');
+  const back = (): void => viaMenu(page, 'workspaces');
+  // Untouched: it leaves at once and is still open afterwards.
+  page.$('workspace-add-open').click();
+  assert.equal(leavesAtOnce(page), true);
+  back();
+  assert.equal(page.$('workspace-form').hidden, false);
+  // The hand-over it shows is the factory's until a person chooses: another default is no change.
+  await emit({ handoff_default: 'off' });
+  assert.deepEqual([page.$('workspace-handoff').value, leavesAtOnce(page)], ['off', true]);
+  back();
+  page.$('workspace-handoff').value = 'checkout';
+  page.$('workspace-handoff').dispatch('change');
+  assert.equal(leavesAtOnce(page), false);
+  page.$('workspace-handoff').value = 'off';
+  page.$('workspace-handoff').dispatch('change');
+  assert.equal(leavesAtOnce(page), true, 'chosen back');
+  back();
+  typeIn(page.$('workspace-name'), 'new');
+  assert.equal(leavesAtOnce(page), false);
+  typeIn(page.$('workspace-name'), '');
+  assert.equal(leavesAtOnce(page), true, 'typed back');
+  back();
+  // Another form asks while this one has changes; Keep editing leaves this one.
+  typeIn(page.$('workspace-name'), 'new');
+  named(wsRow(page, 'web'), 'Edit').click();
+  assert.deepEqual([asked(page), page.$('workspace-form').hidden, editForm(page, 'web')], [UNSAVED, false, null]);
+  page.$('nt-keep').click();
+  assert.deepEqual([page.$('workspace-name').value, page.document.activeElement === named(wsRow(page, 'web'), 'Edit')], ['new', true]);
+  named(wsRow(page, 'web'), 'Edit').click();
+  page.$('nt-discard-ok').click();
+  assert.deepEqual([asked(page), page.$('workspace-form').hidden, editForm(page, 'web') !== null, page.document.activeElement === wsf(page, 'web', 'path')], [null, true, true, true]);
+  typeIn(wsf(page, 'web', 'path'), '/srv/other');
+  named(wsRow(page, 'api'), 'Edit').click();
+  assert.equal(asked(page), UNSAVED);
+  page.$('nt-keep').click();
+  page.$('workspace-add-open').click();
+  assert.equal(asked(page), UNSAVED);
+  page.$('nt-discard-ok').click();
+  assert.deepEqual([page.$('workspace-form').hidden, page.$('workspace-name').value, editForm(page, 'web')], [false, '', null]);
+  // Close, Cancel and Escape drop the changes of their own form without a question.
+  for (const [close, open] of [
+    [() => page.$('workspace-add-open').click(), () => page.$('workspace-add-open').click()],
+    [() => page.$('workspace-add-cancel').click(), () => page.$('workspace-add-open').click()],
+    [() => page.$('workspace-name').dispatch('keydown', { key: 'Escape' }), () => page.$('workspace-add-open').click()],
+  ] as const) {
+    typeIn(page.$('workspace-name'), 'new');
+    close();
+    assert.deepEqual([asked(page), page.$('workspace-form').hidden], [null, true]);
+    open();
+    assert.equal(page.$('workspace-name').value, '');
+  }
+  page.$('workspace-add-cancel').click();
+  for (const close of [
+    () => named(wsRow(page, 'api'), 'Close').click(), () => wsf(page, 'api', 'cancel').click(), () => wsf(page, 'api', 'description').dispatch('keydown', { key: 'Escape' }),
+  ]) {
+    named(wsRow(page, 'api'), 'Edit').click();
+    typeIn(wsf(page, 'api', 'description'), 'Other.');
+    close();
+    assert.deepEqual([asked(page), editForm(page, 'api')], [null, null]);
+  }
+  // Another session changes the workspace under an untouched form: it still shows what it was opened with.
+  named(wsRow(page, 'api'), 'Edit').click();
+  await emit({ workspaces: [row103('api', { description: 'By another session.' }), row103('web')] });
+  assert.deepEqual([wsf(page, 'api', 'description').value, leavesAtOnce(page)], ['The shop backend.', true]);
+  back();
+  typeIn(wsf(page, 'api', 'description'), 'Other.');
+  assert.equal(leavesAtOnce(page), false);
+  typeIn(wsf(page, 'api', 'description'), 'The shop backend.');
+  assert.equal(leavesAtOnce(page), true, 'typed back');
+  back();
+  assert.equal(wsf(page, 'api', 'description').value, 'The shop backend.', 'the untouched form is still open');
+  // The workspace is removed while it is edited: its form goes with it, and nothing asks.
+  typeIn(wsf(page, 'api', 'description'), 'Other.');
+  await emit({ workspaces: [row103('web')] });
+  assert.deepEqual([wsRows(page).length, page.$('workspace-list').querySelector('form'), leavesAtOnce(page)], [1, null, true]);
+});
+
+test('setup client: Escape in a workspace form while the question stands answers the question and keeps the form', async () => {
+  const { page } = await openPart('workspaces');
+  for (const [open, field] of [
+    [() => page.$('workspace-add-open').click(), () => page.$('workspace-name')],
+    [() => named(wsRow(page, 'api'), 'Edit').click(), () => wsf(page, 'api', 'description')],
+  ] as const) {
+    open();
+    typeIn(field(), 'Typed');
+    page.$('open-goals').click();
+    assert.equal(asked(page), UNSAVED);
+    field().focus();
+    page.key('Escape');
+    assert.deepEqual([asked(page), field().value, settingsPart(page)], [null, 'Typed', 'workspaces']);
+    page.key('Escape');
+    page.document.activeElement = null;
+    page.$('open-goals').click();
+    if (asked(page) !== null) {
+      page.$('nt-discard-ok').click();
+    }
+    viaMenu(page, 'workspaces');
+  }
+});
+
+test('setup client: a workspace form just saved is clean and still open after its page was left; a failed save keeps the draft; a registration closes Add; Discard closes a form', async () => {
+  const { page } = await openPart('workspaces');
+  const api = { description: 'The shop backend.' };
+  named(wsRow(page, 'api'), 'Edit').click();
+  typeIn(wsf(page, 'api', 'description'), 'Sent.');
+  editForm(page, 'api').dispatch('submit');
+  await page.flush();
+  posts(page)[0]!.respond(500, '');
+  await page.flush();
+  assert.deepEqual([leavesAtOnce(page), wsf(page, 'api', 'description').value], [false, 'Sent.']);
+  editForm(page, 'api').dispatch('submit');
+  await page.flush();
+  posts(page)[1]!.respond(200, { ok: true, result: row103('api', { ...api, description: 'Sent.' }) });
+  await page.flush();
+  assert.equal(leavesAtOnce(page), true);
+  viaMenu(page, 'workspaces');
+  assert.equal(wsf(page, 'api', 'description').value, 'Sent.');
+  // A save that answers after Discard updates the row and does not open the form again.
+  typeIn(wsf(page, 'api', 'description'), 'Late.');
+  editForm(page, 'api').dispatch('submit');
+  await page.flush();
+  page.$('open-goals').click();
+  page.$('nt-discard-ok').click();
+  posts(page)[2]!.respond(200, { ok: true, result: row103('api', { ...api, description: 'Late.' }) });
+  await page.flush();
+  viaMenu(page, 'workspaces');
+  assert.equal(editForm(page, 'api'), null, 'Discard closed the form');
+  named(wsRow(page, 'api'), 'Edit').click();
+  assert.deepEqual([wsf(page, 'api', 'description').value, leavesAtOnce(page)], ['Late.', true]);
+  viaMenu(page, 'workspaces');
+  // A registration closes the Add form that it was sent from, and nothing is left to ask about.
+  page.$('workspace-add-open').click();
+  page.$('workspace-name').value = 'docs';
+  page.$('workspace-path').value = '/srv/docs';
+  page.$('workspace-form').dispatch('submit');
+  await page.flush();
+  posts(page)[3]!.respond(200, { ok: true, result: { name: 'docs', path: '/srv/docs', liveJobs: 0, problem: null } });
+  await page.flush();
+  assert.deepEqual([page.$('workspace-form').hidden, leavesAtOnce(page)], [true, true]);
+});
+
+test('setup client: Digest settings are clean with a value typed back, the same times written another way, an empty saved schedule and after a Save; what Save would refuse is a change', async () => {
+  const { page, emit } = await openPart('digest');
+  const back = (): void => viaMenu(page, 'digest');
+  typeIn(page.$('digest-at'), '08:00, 9');
+  assert.equal(leavesAtOnce(page), false, 'refused by Save');
+  typeIn(page.$('digest-at'), ' 08:00 ,');
+  assert.equal(leavesAtOnce(page), true, 'the same times');
+  back();
+  assert.equal(page.$('digest-at').value, ' 08:00 ,');
+  typeIn(page.$('digest-at'), '08:00');
+  typeIn(followField(page, 'web:app'), 'shop');
+  assert.equal(leavesAtOnce(page), false);
+  typeIn(followField(page, 'web:app'), '');
+  assert.equal(leavesAtOnce(page), true, 'typed back');
+  back();
+  typeIn(page.$('digest-language'), '');
+  assert.equal(leavesAtOnce(page), false);
+  typeIn(page.$('digest-language'), 'Deutsch');
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  posts(page)[0]!.respond(200, { ok: true, result: { ...SCHEDULE, language: 'Deutsch' } });
+  await page.flush();
+  assert.equal(leavesAtOnce(page), true, 'saved');
+  back();
+  assert.equal(page.$('digest-language').value, 'Deutsch');
+  // A saved schedule without a time: Save would refuse it, but it is what was saved.
+  await emit({ digest: { ...SCHEDULE, times: [] } });
+  assert.deepEqual([page.$('digest-at').value, leavesAtOnce(page)], ['', true]);
+  back();
+  typeIn(page.$('digest-at'), '07:00');
+  assert.equal(leavesAtOnce(page), false);
+  typeIn(page.$('digest-at'), '');
+  assert.equal(leavesAtOnce(page), true, 'typed back to none');
+});
+
+test('setup client: what a Digest follows is clean when it was put back after another session changed the workspace; a second changed field, or a later change of the saved one, asks', async () => {
+  const { page, emit } = await openPart('digest');
+  const follow = async (key: string, on: boolean): Promise<void> => {
+    followField(page, key).checked = on;
+    followField(page, key).dispatch('change');
+    await page.flush();
+  };
+  const other = { workspaces: [row103('api', { description: 'The shop backend.' }), row103('web', { app: 'shop', digest: { track: true, my_work: false } })] };
+  await follow('web:track', true);
+  typeIn(followField(page, 'web:app'), 'store');
+  await emit(other);
+  assert.equal(followField(page, 'web:app').value, 'store');
+  typeIn(followField(page, 'web:app'), '');
+  await follow('web:track', false);
+  assert.equal(leavesAtOnce(page), true, 'put back');
+  viaMenu(page, 'digest');
+  // A field changed first after the other session's change starts at what it showed then.
+  await follow('web:my_work', true);
+  assert.equal(leavesAtOnce(page), false);
+  await follow('web:my_work', false);
+  assert.equal(leavesAtOnce(page), true);
+});
+
+test('setup client: typed back to the old values while a Digest Save is out, the times and a workspace are changes: the start of the form is what was saved', async () => {
+  const { page } = await openPart('digest');
+  const start = async (): Promise<void> => {
+    typeIn(page.$('digest-at'), '09:00');
+    typeIn(followField(page, 'web:app'), 'shop');
+    page.$('digest-form').dispatch('submit');
+    await page.flush();
+  };
+  await start();
+  typeIn(page.$('digest-at'), '08:00');
+  posts(page)[0]!.respond(200, { ok: true, result: { ...SCHEDULE, times: ['09:00'] } });
+  await page.flush();
+  typeIn(followField(page, 'web:app'), '');
+  posts(page)[1]!.respond(200, { ok: true, result: row103('web', { app: 'shop' }) });
+  await page.flush();
+  assert.deepEqual([page.$('digest-at').value, followField(page, 'web:app').value], ['08:00', '']);
+  assert.equal(leavesAtOnce(page), false, 'both');
+  typeIn(page.$('digest-at'), '09:00');
+  assert.equal(leavesAtOnce(page), false, 'the workspace alone');
+  typeIn(followField(page, 'web:app'), 'shop');
+  assert.equal(leavesAtOnce(page), true, 'what was saved');
+  viaMenu(page, 'digest');
+  typeIn(page.$('digest-at'), '08:00');
+  assert.equal(leavesAtOnce(page), false, 'the times alone');
+});
+
+test('setup client: a failed read of the workspaces leaves an open Edit form in place with its focus and what was typed', async () => {
+  const { page, emit } = await openPart('workspaces');
+  named(wsRow(page, 'api'), 'Edit').click();
+  const row = wsRow(page, 'api');
+  const field = wsf(page, 'api', 'description');
+  typeIn(field, 'Half a wo');
+  page.streams.at(-1)!.emit('dashboard-load-error', { kind: 'workspaces' });
+  await page.flush();
+  assert.match(page.$('workspaces-problem').textContent, /^The workspaces could not be read\. These are the last ones/);
+  assert.deepEqual([page.$('workspaces-problem').hidden, wsRow(page, 'api') === row, page.document.activeElement === field, field.value], [false, true, true, 'Half a wo']);
+  await emit();
+  assert.deepEqual([page.$('workspaces-problem').hidden, wsf(page, 'api', 'description').value], [true, 'Half a wo']);
+});
+
+test('setup client: a Digest schedule that cannot be read at first: no Save starts, an edit from before the first read asks and Discard drops it for the empty form; the first schedule fills a form without edits and leaves one with edits alone', async () => {
+  const { page, emit } = await openPart('digest', { digest: null });
+  const problem = 'The digest\'s schedule could not be read. Save is off until the schedule can be read; the page reads it again by itself.';
+  const shown = (): unknown[] => [page.$('digest-at').value, page.$('digest-problem').hidden ? '' : page.$('digest-problem').textContent, page.$('digest-save').disabled];
+  assert.deepEqual([...shown(), leavesAtOnce(page)], ['', problem, true, true]);
+  viaMenu(page, 'digest');
+  typeIn(page.$('digest-at'), '09:00');
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([posts(page).length, leavesAtOnce(page)], [0, false]);
+  page.$('open-goals').click();
+  page.$('nt-discard-ok').click();
+  viaMenu(page, 'digest');
+  assert.deepEqual([...shown(), leavesAtOnce(page)], ['', problem, true, true]);
+  viaMenu(page, 'digest');
+  await emit({ digest: SCHEDULE });
+  assert.deepEqual(shown(), ['08:00', '', false]);
+  // The same with an edit: the first schedule leaves it, and Discard brings that schedule.
+  const other = await openPart('digest', { digest: null });
+  typeIn(other.page.$('digest-at'), '09:00');
+  await other.emit({ digest: SCHEDULE });
+  assert.deepEqual([other.page.$('digest-at').value, other.page.$('digest-save').disabled, leavesAtOnce(other.page)], ['09:00', false, false]);
+  other.page.$('open-goals').click();
+  other.page.$('nt-discard-ok').click();
+  viaMenu(other.page, 'digest');
+  assert.equal(other.page.$('digest-at').value, '08:00');
+});
+
+test('setup client: a Digest schedule that can no longer be read: the form keeps the last one, compares with it and gets it back by Discard; a Save under way that succeeds then counts as read, is the start of the form, and Save can start again', async () => {
+  const { page, emit } = await openPart('digest');
+  const problem = 'The digest\'s schedule could not be read. The form keeps what it shows. Save is off until the schedule can be read; the page reads it again by itself.';
+  const shown = (): unknown[] => [page.$('digest-at').value, page.$('digest-problem').hidden ? '' : page.$('digest-problem').textContent, page.$('digest-save').disabled];
+  await emit({ digest: null });
+  assert.deepEqual([...shown(), leavesAtOnce(page)], ['08:00', problem, true, true]);
+  viaMenu(page, 'digest');
+  typeIn(page.$('digest-at'), '09:00');
+  assert.equal(leavesAtOnce(page), false);
+  typeIn(page.$('digest-at'), '08:00');
+  assert.equal(leavesAtOnce(page), true, 'typed back');
+  viaMenu(page, 'digest');
+  typeIn(page.$('digest-at'), '09:00');
+  page.$('open-goals').click();
+  page.$('nt-discard-ok').click();
+  viaMenu(page, 'digest');
+  assert.deepEqual(shown(), ['08:00', problem, true]);
+  // The Save is sent while the schedule can be read, and answers while it cannot.
+  await emit();
+  typeIn(page.$('digest-at'), '10:00');
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  await emit({ digest: null });
+  assert.deepEqual(shown(), ['10:00', problem, true]);
+  posts(page)[0]!.respond(200, { ok: true, result: { ...SCHEDULE, times: ['10:00'] } });
+  await page.flush();
+  assert.match(page.$('digest-status').textContent, /^Saved \d\d:\d\d$/);
+  assert.deepEqual([...shown(), leavesAtOnce(page)], ['10:00', '', false, true]);
+  viaMenu(page, 'digest');
+  typeIn(page.$('digest-at'), '11:00');
+  page.$('open-goals').click();
+  page.$('nt-discard-ok').click();
+  viaMenu(page, 'digest');
+  assert.equal(page.$('digest-at').value, '10:00', 'Discard brings the saved schedule');
+});
+
+test('setup client: Discard during a Digest Save: the schedule on its way is saved, the workspace that waits behind it is not sent, and a new draft typed before the answer stays', async () => {
+  const { page } = await openPart('digest');
+  typeIn(page.$('digest-at'), '09:00');
+  typeIn(followField(page, 'web:app'), 'shop');
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(posts(page).map((request) => request.path), ['api/digest-settings']);
+  page.$('open-goals').click();
+  assert.equal(asked(page), UNSAVED);
+  page.$('nt-discard-ok').click();
+  viaMenu(page, 'digest');
+  assert.deepEqual([page.$('digest-at').value, followField(page, 'web:app').value, page.$('digest-status').textContent], ['08:00', '', '']);
+  typeIn(page.$('digest-language'), 'Deutsch');
+  typeIn(followField(page, 'api:app'), 'store');
+  posts(page)[0]!.respond(200, { ok: true, result: { ...SCHEDULE, times: ['09:00'] } });
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.$('digest-language').value, followField(page, 'api:app').value, followField(page, 'web:app').value, page.$('digest-status').textContent, page.$('menu-digest').textContent], [1, 'Deutsch', 'store', '', '', '09:00']);
+  assert.equal(leavesAtOnce(page), false);
+  page.$('open-goals').click();
+  page.$('nt-discard-ok').click();
+  viaMenu(page, 'digest');
+  assert.deepEqual([page.$('digest-at').value, page.$('digest-language').value, followField(page, 'api:app').value], ['09:00', 'English', ''], 'the saved schedule stands');
+});
+
+test('setup client: a Digest Save that succeeds after Discard is what the new draft compares with: the old values typed again ask, the saved ones are clean, for the schedule and for a workspace', async () => {
+  const { page } = await openPart('digest');
+  // Leaves with Discard while the Save is out, and comes back.
+  const discard = (): void => {
+    page.$('open-goals').click();
+    page.$('nt-discard-ok').click();
+    viaMenu(page, 'digest');
+  };
+  typeIn(page.$('digest-at'), '09:00');
+  typeIn(followField(page, 'web:app'), 'shop');
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  discard();
+  typeIn(page.$('digest-at'), '10:00');
+  posts(page)[0]!.respond(200, { ok: true, result: { ...SCHEDULE, times: ['09:00'] } });
+  await page.flush();
+  assert.deepEqual([page.$('digest-at').value, page.$('digest-status').textContent, posts(page).length, leavesAtOnce(page)], ['10:00', '', 1, false]);
+  typeIn(page.$('digest-at'), '08:00');
+  assert.equal(leavesAtOnce(page), false, 'the times from before the Save');
+  typeIn(page.$('digest-at'), '09:00');
+  assert.equal(leavesAtOnce(page), true, 'the saved times');
+  viaMenu(page, 'digest');
+
+  const track = (on: boolean): void => {
+    followField(page, 'web:track').checked = on;
+    followField(page, 'web:track').dispatch('change');
+  };
+  track(true);
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  assert.equal(posts(page)[1]!.path, 'api/workspaces/web/edit');
+  discard();
+  track(true);
+  track(false);
+  posts(page)[1]!.respond(200, { ok: true, result: row103('web', { digest: { track: true, my_work: false } }) });
+  await page.flush();
+  assert.deepEqual([followField(page, 'web:track').checked, page.$('digest-status').textContent, leavesAtOnce(page)], [false, '', false], 'the workspace as before the Save');
+  track(true);
+  assert.equal(leavesAtOnce(page), true, 'the saved workspace');
+});
+
+test('setup client: Discard of a workspace\'s changes leaves a Digest Save that is still out alone:the workspace that waits behind it is sent, and its page says Saved', async () => {
+  const { page } = await openPart('digest');
+  typeIn(page.$('digest-at'), '09:00');
+  typeIn(followField(page, 'web:app'), 'shop');
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  // Typed back while the Save is out, so the page is left without a question.
+  typeIn(page.$('digest-at'), '08:00');
+  typeIn(followField(page, 'web:app'), '');
+  viaMenu(page, 'workspaces');
+  assert.deepEqual([asked(page), settingsPart(page)], [null, 'workspaces']);
+  named(wsRow(page, 'api'), 'Edit').click();
+  typeIn(wsf(page, 'api', 'description'), 'Other.');
+  viaMenu(page, 'digest');
+  assert.equal(asked(page), UNSAVED);
+  page.$('nt-discard-ok').click();
+  assert.deepEqual([settingsPart(page), page.$('digest-status').textContent], ['digest', 'Saving…']);
+  posts(page)[0]!.respond(200, { ok: true, result: { ...SCHEDULE, times: ['09:00'] } });
+  await page.flush();
+  assert.deepEqual(posts(page).map(({ path, body }) => [path, JSON.parse(body!)]), [['api/digest-settings', { times: ['09:00'] }], ['api/workspaces/web/edit', { app: 'shop' }]]);
+  posts(page)[1]!.respond(200, { ok: true, result: row103('web', { app: 'shop' }) });
+  await page.flush();
+  assert.match(page.$('digest-status').textContent, /^Saved \d\d:\d\d$/);
+  // What was typed back is a change against what was saved.
+  assert.deepEqual([page.$('digest-at').value, followField(page, 'web:app').value, leavesAtOnce(page)], ['08:00', '', false]);
+});
+
+test('setup client: a Digest Save that fails in part keeps what was saved and the edits that failed; Discard goes back to the latest saved values', async () => {
+  const { page } = await openPart('digest');
+  typeIn(page.$('digest-at'), '09:00');
+  typeIn(followField(page, 'web:app'), 'shop');
+  page.$('digest-form').dispatch('submit');
+  await page.flush();
+  posts(page)[0]!.respond(200, { ok: true, result: { ...SCHEDULE, times: ['09:00'] } });
+  await page.flush();
+  posts(page)[1]!.respond(400, { ok: false, error: { code: 'workspace_invalid', message: 'No.' } });
+  await page.flush();
+  assert.deepEqual([page.$('digest-status').textContent, page.$('digest-at').value, followField(page, 'web:app').value, leavesAtOnce(page)], ['Not saved: web: workspace_invalid: No.', '09:00', 'shop', false]);
+  page.$('open-goals').click();
+  page.$('nt-discard-ok').click();
+  viaMenu(page, 'digest');
+  assert.deepEqual([page.$('digest-at').value, followField(page, 'web:app').value, page.$('digest-status').textContent, leavesAtOnce(page)], ['09:00', '', '', true]);
 });
 
 test('setup client: a workspace with a vision has a Vision ↗ link before Edit, in a new tab without the opener; it follows the workspaces event', async () => {
@@ -948,13 +1723,13 @@ test('setup client: #new-ticket opens the page directly and Cancel goes to the f
 
 for (const source of ['planner', 'jira'] as const) {
   const form = source === 'jira' ? 'the form of a workspace that plans in Jira' : 'an ordinary form';
-  test(`setup client: a begun New ticket asks at a link of the bar, an item of the menu Settings and the page select, in ${form}; meanwhile the bar and the skip link are inert; Keep editing puts the focus back on what was chosen, Discard opens it`, async () => {
+  test(`setup client: a begun New ticket asks at a link of the bar, an item of the menu Settings and the page select, in ${form}; meanwhile the bar, the skip link and the form are inert; Keep editing puts the focus back on what was chosen, Discard opens it`, async () => {
     const page = await openPage([], [workspace('app', 0, null, null, { planning_source: source })], []);
     const draft = source === 'jira' ? 'ticket-issue' : 'ticket-title';
-    const inert = (): boolean[] => ['topbar', 'skip'].map((id) => page.$(id).hasAttribute('inert'));
+    const inert = (): boolean[] => ['topbar', 'skip', 'new-ticket'].map((id) => page.$(id).hasAttribute('inert'));
     const ways: Array<{ choose: () => void; back: string; to: string; focus: string | null }> = [
       { choose: () => page.$('open-goals').click(), back: 'open-goals', to: '#goals', focus: null },
-      { choose: () => { page.$('open-settings').click(); page.$('menu-skills').closest('a')!.click(); }, back: 'open-settings', to: '#settings/skills', focus: 'open-settings' },
+      { choose: () => { page.$('open-settings').click(); page.$('menu-skills').closest('a')!.click(); }, back: 'open-settings', to: '#settings/skills', focus: 'set-skills-title' },
       { choose: () => { page.$('page-select').value = 'settings/digest'; page.$('page-select').dispatch('change'); }, back: 'page-select', to: '#settings/digest', focus: 'page-select' },
     ];
     for (const { choose, back, to, focus } of ways) {
@@ -963,14 +1738,14 @@ for (const source of ['planner', 'jira'] as const) {
       page.$(draft).value = 'ABC-1';
       page.$(draft).dispatch('input');
       choose();
-      assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.document.activeElement, inert()], [false, '#new-ticket', page.$('nt-keep'), [true, true]], to);
+      assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.document.activeElement, inert()], [false, '#new-ticket', page.$('nt-keep'), [true, true, true]], to);
       assert.deepEqual([page.$('settings-menu').hidden, page.$('page-select').value, page.$('open-new-ticket').getAttribute('aria-current')], [true, '', 'page'], `${to}: the bar still shows the form`);
       page.$('nt-keep').click();
-      assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.document.activeElement, inert(), page.$(draft).value], [true, '#new-ticket', page.$(back), [false, false], 'ABC-1'], to);
+      assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.document.activeElement, inert(), page.$(draft).value], [true, '#new-ticket', page.$(back), [false, false, false], 'ABC-1'], to);
       choose();
       page.$('nt-discard-ok').click();
       await page.flush();
-      assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden, page.location.hash, inert()], [true, true, to, [false, false]], to);
+      assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden, page.location.hash, inert()], [true, true, to, [false, false, false]], to);
       if (focus !== null) {
         assert.equal(page.document.activeElement, page.$(focus), to);
       }
@@ -999,7 +1774,7 @@ for (const source of ['planner', 'jira'] as const) {
 // A browser's history for the page (the fake page's keeps no entries): the entries with their
 // states, the current one, pushState dropping the entries after it, replaceState without a URL
 // keeping the entry's, and go (Back and Forward) firing hashchange afterwards, as a browser does.
-function browserHistory(): { history: object; open(page: Page, hash: string): void; go(step: number): void; hashes(): string[]; index(): number } {
+function browserHistory(): { history: object; open(page: Page, hash: string): void; go(step: number): void; visit(hash: string): void; hashes(): string[]; index(): number } {
   const entries: Array<{ hash: string; state: unknown }> = [];
   let at = 0;
   let page: Page | null = null;
@@ -1034,9 +1809,28 @@ function browserHistory(): { history: object; open(page: Page, hash: string): vo
       bound.location.hash = hash;
     },
     go,
+    // An address typed into the bar, or a link that the browser follows: a new entry without a state.
+    visit(hash) {
+      entries.splice(at + 1, entries.length, { hash, state: null });
+      go(1);
+    },
     hashes: () => entries.map((entry) => entry.hash),
     index: () => at,
   };
+}
+
+// The page as a tab opens it at the hash, with that history and the workspaces of the first event.
+async function withHistory(hash: string, workspaces: Record<string, unknown> = { workspaces: [workspace('app')] }): Promise<{ page: Page; browser: ReturnType<typeof browserHistory> }> {
+  const browser = browserHistory();
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined), undefined, { history: browser.history });
+  browser.open(page, hash);
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  page.streams.at(-1)!.emit('open');
+  page.streams.at(-1)!.emit('workspaces', workspaces);
+  page.streams.at(-1)!.emit('tickets', { tickets: [] });
+  await page.flush();
+  return { page, browser };
 }
 
 test('setup client: with a draft, Back to the board entry the page loaded at, or to one the search typed into, is held; Keep editing goes forward to the page\'s own entry, the entries after it kept (Fix 7, R9)', async () => {
@@ -3359,11 +4153,11 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
     [{ executor: 'claude', rounds: null }, 'Claude checks its plans. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
     [{ executor: 'claude', rounds: 1 }, 'Claude checks its plans. Codex revises queued plans, up to 1 round. Approval is optional. The queue can start without it.'],
     // The approval is said only as the workflow states it: no approval stage, or a mode it does not name.
-    [{ executor: 'claude', approval: null }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see How a ticket reaches main.'],
-    [{ executor: 'claude', approval: 'strict' }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see How a ticket reaches main.'],
-    [{ executor: 'nobody', approval: 'required' }, 'Who checks its plans is not known here: see How a ticket reaches main. Approval required before Start or Force.'],
-    [{ executor: 'nobody', approval: null }, 'Who checks its plans and whether it needs approval are not known here: see How a ticket reaches main.'],
-    [null, 'Who checks its plans and whether it needs approval are not known here: see How a ticket reaches main.'],
+    [{ executor: 'claude', approval: null }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see Workflows.'],
+    [{ executor: 'claude', approval: 'strict' }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see Workflows.'],
+    [{ executor: 'nobody', approval: 'required' }, 'Who checks its plans is not known here: see Workflows. Approval required before Start or Force.'],
+    [{ executor: 'nobody', approval: null }, 'Who checks its plans and whether it needs approval are not known here: see Workflows.'],
+    [null, 'Who checks its plans and whether it needs approval are not known here: see Workflows.'],
   ];
   for (const [policy, words] of variants) {
     page.$('nt-cancel').click();
@@ -3383,17 +4177,18 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   page.$('open-new-ticket').click();
   reads('web').at(-1)!.respond(200, flowOf('web', { executor: 'claude', approval: null }));
   await page.flush();
-  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see How a ticket reaches main. It starts on its own when a slot is free and the Tasks it needs have landed.');
+  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed.');
   // A read that fails: where to look, for the check and for the approval.
   page.$('nt-cancel').click();
   page.$('open-new-ticket').click();
   reads('web').at(-1)!.fail();
   await page.flush();
-  assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see How a ticket reaches main.');
-  assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see How a ticket reaches main.');
-  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see How a ticket reaches main. It starts on its own when a slot is free and the Tasks it needs have landed.');
-  // The links of What happens next: Workflow, a click away; Workspaces opens Settings at its
-  // Workspaces section, after the discard question when there is a draft.
+  assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see Workflows.');
+  assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see Workflows.');
+  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed.');
+  // The links of What happens next: Workflows, a click away; Workspaces, after the discard question
+  // when there is a draft.
+  assert.deepEqual(['nt-open-workflow', 'nt-open-workspaces'].map((id) => page.$(id).textContent), ['Workflows', 'Workspaces']);
   page.$('nt-open-workflow').click();
   assert.equal(page.location.hash, '#workflow');
   page.$('open-new-ticket').click();
@@ -3402,7 +4197,7 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   page.$('nt-open-workspaces').click();
   assert.deepEqual([page.$('nt-discard').hidden, page.$('settings').hidden], [false, true]);
   page.$('nt-discard-ok').click();
-  assert.deepEqual([page.$('settings').hidden, page.location.hash, page.$('set-workspaces').scrolledIntoView > 0], [false, '#settings/workspaces', true]);
+  assert.deepEqual([page.$('settings').hidden, page.location.hash, page.$('set-workspaces').hidden, page.document.activeElement], [false, '#settings/workspaces', false, page.$('set-workspaces-title')]);
 });
 
 test('setup client: a Jira plan\'s page shows its source with Refresh instead of the conversation; Refresh posts the sha256 shown; unchanged says so; changed reloads; with unsaved edits it keeps them and their version, previews the refreshed file and blocks Save until Reload', async () => {

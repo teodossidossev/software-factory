@@ -183,7 +183,7 @@ browserTest('phone (SF-421): at 360 px the page select lists the six pages and t
     // Each choice opens its page under the bar and leaves the focus on the select, but for Workflows,
     // which takes it.
     for (const [value, page] of [
-      ['home', '#home'], ['goals', '#goals'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#settings'], ['workflow', '#workflow'], ['settings/workspaces', '#settings'],
+      ['home', '#home'], ['goals', '#goals'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflow', '#workflow'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
     ] as const) {
       await select.focus();
       await select.selectOption(value);
@@ -197,18 +197,48 @@ browserTest('phone (SF-421): at 360 px the page select lists the six pages and t
       assert.equal(alone, !['home', 'board', 'stats'].includes(value), value);
       assert.equal((await box(fx, '#page-select')).width > 300, alone, value);
     }
-    // Settings: inside the screen with nothing scrolling sideways, its index a row above the sections.
+    // The pages of Settings: inside the screen with nothing scrolling sideways, the head's action below
+    // the title and its line, and every control in the window.
+    const within = async (selector: string): Promise<void> => {
+      const outside = await fx.page.locator(`${selector} :is(input:not([type="checkbox"]), select, textarea, button, a):visible`).evaluateAll((nodes) => nodes
+        .map((node) => ({ name: node.id || node.textContent, box: node.getBoundingClientRect() })).filter(({ box: { left, right } }) => left < 0 || right > 360).map(({ name }) => name));
+      assert.deepEqual(outside, [], selector);
+    };
     await fx.page.locator('#workspace-list .set-ws-item').first().waitFor();
-    const settings = await box(fx, '#settings .set-wrap');
-    assert.ok(settings.x >= 0 && settings.x + settings.width <= 360, JSON.stringify(settings));
-    assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings .set-wrap', '#settings .set-sec', '#workspace-list', '#digest-follows']), []);
-    // What it follows has no column headings here: each switch shows its name beside it.
-    assert.deepEqual(await fx.page.locator('#digest-follows .set-follow-row').first().locator('.set-follow-switch').evaluateAll((labels) =>
-      labels.map((label) => [label.textContent, (label.querySelector('.set-follow-word') as HTMLElement).getBoundingClientRect().width > 0])), [['Its main branch', true], ['My daily', true]]);
+    for (const [part, action, scrollers] of [
+      ['digest', '#settings-open-digest', ['#digest-form', '#digest-follows']], ['worklog', '#settings-open-worklog', ['#worklog-form']],
+      ['skills', '#skills-refresh', ['#set-skills-body']], ['workspaces', '#workspace-add-open', ['#workspace-list']],
+    ] as const) {
+      await select.selectOption(`settings/${part}`);
+      await fx.page.locator(`#set-${part}`).waitFor();
+      const settings = await box(fx, '#settings .set-wrap');
+      assert.ok(settings.x >= 0 && settings.x + settings.width <= 360, JSON.stringify(settings));
+      assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings .set-wrap', `#set-${part}`, `#set-${part} .set-sec`, ...scrollers]), [], part);
+      const [name, button] = [await box(fx, `#set-${part} .set-name`), await box(fx, action)];
+      assert.ok(button.y >= name.y + name.height, `${part}: ${JSON.stringify([name, button])}`);
+      await within(`#set-${part}`);
+      if (part === 'digest') {
+        // What it follows has no column headings here: each switch shows its name beside it.
+        assert.deepEqual(await fx.page.locator('#digest-follows .set-follow-row').first().locator('.set-follow-switch').evaluateAll((labels) =>
+          labels.map((label) => [label.textContent, (label.querySelector('.set-follow-word') as HTMLElement).getBoundingClientRect().width > 0])), [['Its main branch', true], ['My daily', true]]);
+      }
+    }
+    await fx.page.locator('#workspace-add-open').click();
+    await fx.page.locator('#workspace-form').waitFor();
+    assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#workspace-form']), []);
+    await within('#workspace-form');
     await fx.page.locator('#settings .set-ws-item button', { hasText: 'Edit' }).first().click();
     await fx.page.locator('#settings form.ws-edit').waitFor();
     assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings form.ws-edit']), []);
+    await within('#settings form.ws-edit');
     assert.equal(await select.inputValue(), 'settings/workspaces');
+    // A changed form asks at a choice of the select, inside the screen; Keep editing leaves the choice.
+    await fx.page.locator('#settings form.ws-edit').getByLabel('Description', { exact: true }).fill('Other');
+    await select.selectOption('settings/digest');
+    const question = await box(fx, '#nt-discard');
+    assert.ok(question.x >= 0 && question.x + question.width <= 360, JSON.stringify(question));
+    await fx.page.locator('#nt-keep').click();
+    assert.deepEqual([await select.inputValue(), await fx.page.evaluate(() => document.activeElement?.id)], ['settings/workspaces', 'page-select']);
   } finally {
     await saveRegistry(registry, configDir);
   }
@@ -268,7 +298,8 @@ browserTest('top bar: at 1280, 1100, 1099, 768, 767 and 360 px it fits every kin
     await fx.page.goto('about:blank');
     await fx.open('board');
     for (const [address, page] of [
-      ['home', '#board'], ['board', '#board'], ['goals', '#goals'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflow', '#workflow'], ['settings/skills', '#settings'], ['new-ticket', '#new-ticket'],
+      ['home', '#board'], ['board', '#board'], ['goals', '#goals'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflow', '#workflow'],
+      ['settings/workspaces', '#settings'], ['settings/skills', '#settings'], ['settings/digest', '#settings'], ['settings/worklog', '#settings'], ['new-ticket', '#new-ticket'],
       [`${WS}/${JOBS.ready}`, '#job'], [`${WS}/${JOBS.ready}/changes`, '#job'], [`${WS}/${JOBS.ready}/mr`, '#job'], [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket'],
     ] as const) {
       await fx.open(address);

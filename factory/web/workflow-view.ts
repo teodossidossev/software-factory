@@ -70,8 +70,11 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
   yamlOpening();
   wf.wanted = step;
   void loadWorkflowView();
-  byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
+  focusHeading('workflow');
 }
+
+// The heading holds the focus for a control that is not there yet or is gone.
+const wfHeading = (): HTMLElement | null => byId('workflow').querySelector<HTMLElement>('[data-wf="title"]');
 
 // Replace #workflow/<step> or #workflow/<workspace>:<step> with the query form.
 // Reserve plan: for planning stages. The server validates workspace names.
@@ -622,11 +625,11 @@ function renderWorkflow(): void {
     return;
   }
   const page = byId('workflow');
-  const backButton = button('btn back', '← Board ', { back: '', wf: 'back' });
-  backButton.append(el('span', 'kbd', 'Esc'));
-  backButton.setAttribute('title', 'Back to the board (Esc)');
   const t1 = el('div', 't1');
-  t1.append(el('h2', 'title', 'How a ticket reaches main'));
+  const title = el('h2', 'title', 'Workflows');
+  title.setAttribute('tabindex', '-1');
+  title.dataset.wf = 'title';
+  t1.append(title);
   const pick = el('select', 'dg-pick');
   pick.setAttribute('aria-label', 'Workspace');
   pick.dataset.wf = 'workspace';
@@ -659,7 +662,7 @@ function renderWorkflow(): void {
   lede.style.setProperty('overflow-wrap', 'anywhere');
   t2.append(lede);
   const head = el('header', 'jhead');
-  head.append(backButton, t1, tools, t2);
+  head.append(t1, tools, t2);
   const focused = wfFocus();
   if (edOpen() && yamlMounted() && edDraft() !== undefined && wf.selection !== null) {
     page.querySelector('.jhead')?.replaceWith(head);

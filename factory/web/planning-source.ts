@@ -1,5 +1,6 @@
-// planning-source.js, handles the New ticket draft and plans sourced from Jira.
-// History can move while the draft is on screen awaiting a discard decision.
+// planning-source.js, handles the New ticket draft and plans sourced from Jira, and the question
+// before a page with a draft or unsaved settings is left. History can move while that page is on
+// screen awaiting the decision.
 'use strict';
 
 function ticketFormRow(): WorkspaceRow | undefined {
@@ -15,10 +16,11 @@ const ntValue = (id: string): string => byIdAs(id, id === 'ticket-request' ? 'te
 interface NtAsk {
   go: () => void;
   focus: Element | null;
-  // Keep editing moves toward the form's history entry. Zero leaves it in place.
-  // 'push' adds a new form entry if either entry lacks a history mark.
+  // How far Keep editing goes in the history to the form's entry. Zero leaves it in place.
+  // 'push' adds a new form entry: the form's own one is gone, or an entry lacks a history mark.
   step: number | 'push';
 }
+// mark: the history mark of the entry whose page is on screen.
 const nt: { from: string | null; keyEdited: boolean; issue: string; flow: { workspace: string; data: WorkflowViewSelection | 'reading' | 'failed'; reads: number }; ask: NtAsk | null; mark: number | null } = {
   from: null, keyEdited: false, issue: '', flow: { workspace: '', data: 'reading', reads: 0 }, ask: null, mark: null,
 };
@@ -26,17 +28,30 @@ const nt: { from: string | null; keyEdited: boolean; issue: string; flow: { work
 // The last view's hash lets Cancel return there when the URL already says #new-ticket.
 let shownHash: string | null = null;
 
-// History marks let Keep editing tell Back from Forward.
-let navSeq = Date.now();
-const navMark = (): { sfNav: number } => ({ sfNav: (navSeq += 1) });
+// A history mark is the entry's place in the history, so the distance between two entries is the
+// difference of their marks. navAt is the place that was last seen.
+let navAt = (history.length || 1) - 1;
 const historyMark = (): number | null => {
   const mark = fieldOf(history.state, 'sfNav');
   return typeof mark === 'number' ? mark : null;
 };
-function markEntry(): void {
-  if (historyMark() === null && typeof history.state === 'object') {
-    history.replaceState(navMark(), '');
+// The mark for an entry that is pushed now, with the page that is on screen.
+function navMark(): { sfNav: number } {
+  navAt = (historyMark() ?? navAt) + 1;
+  nt.mark = navAt;
+  return { sfNav: navAt };
+}
+// An entry without a mark is new: the browser added it after the one before.
+function markEntry(): number | null {
+  const mark = historyMark();
+  if (mark === null && typeof history.state !== 'object') {
+    return null;
   }
+  navAt = mark ?? navAt + 1;
+  if (mark === null) {
+    history.replaceState({ sfNav: navAt }, '');
+  }
+  return navAt;
 }
 
 function openNewTicket(): void {
@@ -62,8 +77,6 @@ function openNewTicket(): void {
   leavePages();
   byId('new-ticket').hidden = false;
   setHash();
-  markEntry();
-  nt.mark = historyMark();
   nt.flow.workspace = '';
   renderNewTicket();
   ntFirstField().focus();
@@ -105,43 +118,73 @@ function ntHasDraft(): boolean {
 }
 const ntDirty = (): boolean => ui.screen === 'new-ticket' && ntHasDraft();
 
-// A click, a choice or a key that leaves the form goes through here; ntRoute asks for a change of
-// address. from is what was clicked or chosen in the bar.
+// Whether the page on screen asks before it is left, and its address without the "#".
+const ntUnsaved = (): boolean => ntDirty() || settingsUnsaved();
+const ntAddress = (): string => (ui.screen === 'settings' ? settingsHash() : 'new-ticket');
+
+// Whether the page stays until the user answers. A question that stands holds it also when a save that
+// was out has succeeded meanwhile and left nothing unsaved.
+const ntHolds = (): boolean => nt.ask !== null || ntUnsaved();
+
+// A click, a choice, a key or a created ticket's page that leaves the form goes through here; ntRoute
+// asks for a change of address. from is what was clicked or chosen. While a question stands, go is
+// dropped: the question wants its answer first.
 function ntGuard(go: () => void, from: HTMLElement | null = null): void {
-  if (!ntDirty()) {
+  if (!ntHolds()) {
     go();
-    return;
-  }
-  ntAsk(go, 0, from);
-}
-
-// Keep the existing discard question if a create finishes while it is open.
-function ntOpenCreated(key: string): void {
-  if (!ntDirty()) {
-    openTicket(key);
   } else if (nt.ask === null) {
-    ntAsk(() => openTicket(key), 0);
+    ntAsk(go, 0, from);
   }
 }
 
-// Return true to keep the draft on screen while the user decides whether to discard it.
-// Further Back or Forward moves can change the direction Keep editing must go to reach the form.
-function ntRoute(raw: string): boolean {
-  if (ui.screen === 'new-ticket' && raw === 'new-ticket' && nt.ask !== null) {
-    nt.ask.step = 0;
-  }
-  if (ui.screen !== 'new-ticket' || raw === 'new-ticket' || !ntHasDraft()) {
-    markEntry();
+// A link of the page that leaves the form. The browser follows it only after Discard, so that Keep
+// editing has no entry of the history to take back. Returns true when it was handled.
+function ntLink(event: MouseEvent, link: HTMLAnchorElement): boolean {
+  const href = link.getAttribute('href') ?? '';
+  if (!href.startsWith('#') || event.defaultPrevented || browserClick(event) || link.target === '_blank' || ntHere(href.slice(1)) || !ntHolds()) {
     return false;
   }
-  const at = historyMark();
-  const step = at === null || nt.mark === null ? 'push' : at > nt.mark ? -1 : 1;
-  if (nt.ask === null) {
+  event.preventDefault();
+  ntGuard(() => {
+    location.hash = href;
+  }, link);
+  return true;
+}
+
+function ntHere(raw: string): boolean {
+  try {
+    return settingsAddress(decodeURIComponent(raw)) === ntAddress();
+  } catch { // A malformed escape is the address of no form.
+    return false;
+  }
+}
+
+// Return true to keep the form on screen while the user decides whether to discard it.
+// While the question stands, a further Back or Forward changes how far Keep editing goes to the form,
+// and Discard opens the entry that is reached last. That can be another entry of the form's address.
+// An address typed after a Back is a new entry in the place of all that followed, the form's too.
+function ntRoute(raw: string): boolean {
+  const fresh = historyMark() === null;
+  const at = markEntry();
+  if (fresh && at !== null && nt.mark !== null && at <= nt.mark) {
+    nt.mark = null;
+  }
+  const here = ntHere(raw);
+  const step = at !== null && nt.mark !== null ? nt.mark - at : here ? 0 : 'push';
+  const stays = ntHolds() && !here;
+  if (nt.ask !== null) {
+    nt.ask.go = route;
+    nt.ask.step = step;
+    // Between popstate and hashchange the browser takes the focus away as it goes to the new address.
+    if (!byId('nt-discard').contains(document.activeElement)) {
+      byId('nt-keep').focus();
+    }
+  } else if (stays) {
     ntAsk(route, step);
   } else {
-    nt.ask.step = step;
+    nt.mark = at;
   }
-  return true;
+  return stays;
 }
 
 // The browser's Back can ask while a menu of the bar is open. It closes first, so Escape answers the
@@ -150,6 +193,9 @@ function ntAsk(go: () => void, step: NtAsk['step'], from: HTMLElement | null = n
   closeHealth(false);
   closeSettingsMenu(byId('settings-menu').contains(document.activeElement));
   nt.ask = { go, focus: from ?? document.activeElement, step };
+  const ticket = ui.screen === 'new-ticket';
+  byId('nt-discard-title').textContent = ticket ? 'Discard this ticket?' : 'Discard unsaved settings?';
+  byId('nt-discard-text').textContent = ticket ? 'What you typed and the screenshots are not saved anywhere yet.' : 'What you changed on this page is not saved yet.';
   byId('nt-discard').hidden = false;
   renderPlace();
   byId('nt-keep').focus();
@@ -162,7 +208,7 @@ function closeNtAsk(): void {
 }
 
 // A window that became narrow or a changed form can hide what had the focus.
-const ntInSight = (node: Element | null): node is HTMLElement => node !== null && 'focus' in node && node.closest('#new-ticket, #topbar') !== null
+const ntInSight = (node: Element | null): node is HTMLElement => node !== null && 'focus' in node && node.closest('#new-ticket, #settings, #topbar') !== null
   && node.closest('[hidden]') === null && (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
 
 function ntKeep(): void {
@@ -171,12 +217,15 @@ function ntKeep(): void {
     return;
   }
   closeNtAsk();
-  (ntInSight(ask.focus) ? ask.focus : ntFirstField()).focus();
+  const from = ask.focus !== null && hasDataset(ask.focus) ? settingsControl(ask.focus) : ask.focus;
+  (ntInSight(from) && !isDisabled(from) ? from : ui.screen === 'settings' ? settingsFirstField() : ntFirstField()).focus();
   if (ask.step === 'push') {
-    history.pushState(navMark(), '', '#new-ticket');
-    nt.mark = historyMark();
+    history.pushState(navMark(), '', `#${ntAddress()}`);
   } else if (ask.step !== 0) {
     history.go(ask.step);
+  } else {
+    // The entry in place is the form's, also when it is another one than the form was opened at.
+    nt.mark = historyMark();
   }
 }
 
@@ -187,12 +236,16 @@ function ntDiscard(): void {
     return;
   }
   closeNtAsk();
-  state.ticketSubmits += 1;
-  state.openWhenListed = null;
-  dropTicketFill();
-  discardNewImages();
-  ntClear();
-  setSetupStatus('ticket-status', null);
+  if (ui.screen === 'settings') {
+    discardSettings();
+  } else {
+    state.ticketSubmits += 1;
+    state.openWhenListed = null;
+    dropTicketFill();
+    discardNewImages();
+    ntClear();
+    setSetupStatus('ticket-status', null);
+  }
   ask.go();
 }
 
@@ -443,9 +496,9 @@ function renderNtNext(): void {
   const plan = ntJiraPlan();
   const planner = byIdAs('owner-claude', 'input').checked ? 'Claude' : 'ChatGPT';
   const reading = nt.flow.data === 'reading';
-  const approval = reading ? 'Reading the workspace\'s workflow…' : known ?? 'Whether it needs approval is not known here: see How a ticket reaches main.';
+  const approval = reading ? 'Reading the workspace\'s workflow…' : known ?? 'Whether it needs approval is not known here: see Workflows.';
   const checker = reading ? 'Reading the workspace\'s workflow…'
-    : policy === null ? (known === null ? 'Who checks its plans and whether it needs approval are not known here: see How a ticket reaches main.' : `Who checks its plans is not known here: see How a ticket reaches main. ${known}`)
+    : policy === null ? (known === null ? 'Who checks its plans and whether it needs approval are not known here: see Workflows.' : `Who checks its plans is not known here: see Workflows. ${known}`)
       : policy.automatic ? `${policy.checker} checks its plans. ${policy.revision} ${approval}`
         : `${policy.checker} checks its plans. Automatic checks are off. You can check manually. ${policy.revision} ${approval}`;
   byId('new-ticket-checker').textContent = row === undefined ? '' : checker;
@@ -453,7 +506,7 @@ function renderNtNext(): void {
   const steps: Array<{ title: string; text: string; tokens: WpToken[]; you: boolean }> = [
     plan ? { title: 'The Jira issue is the plan', text: 'Create and check saves the issue as the Task file. Refresh on its page reads it again.', tokens: ['you'], you: true }
       : { title: `You and ${planner} talk it through`, text: `${planner} asks you questions${planner === 'Claude' ? ', may build a prototype,' : ''} then writes the plan.`, tokens: ['you', planner === 'Claude' ? 'claude' : 'chatgpt'], you: true },
-    policy === null ? { title: 'The plan is checked', text: reading ? 'Reading the workspace\'s workflow…' : 'Who checks it is not known here: see How a ticket reaches main.', tokens: ['factory'], you: false }
+    policy === null ? { title: 'The plan is checked', text: reading ? 'Reading the workspace\'s workflow…' : 'Who checks it is not known here: see Workflows.', tokens: ['factory'], you: false }
       : { title: `${policy.checker} checks the plan`, text: policy.automatic ? policy.revision : `Automatic checks are off. You can check manually. ${policy.revision}`, tokens: policy.tokens, you: false },
     { title: 'It waits in the queue', text: `${approval} It starts on its own when a slot is free and the Tasks it needs have landed.`, tokens: ['factory'], you: false },
     { title: 'The factory builds it', text: 'The Implementer writes the change, Claude and Codex review it, and the factory writes the MR text.', tokens: ['impl', 'claude', 'codex'], you: false },
@@ -475,15 +528,15 @@ const WP_ACTOR_NAMES: Readonly<Record<WpToken, string>> = { you: 'You', chatgpt:
 
 // Return true to stop the dashboard's key handler from acting on the same keystroke.
 function ntKey(event: KeyboardEvent, target: HTMLElement | null): boolean {
-  if (ui.screen !== 'new-ticket') {
-    return false;
-  }
   if (nt.ask !== null) {
     if (event.key === 'Escape') {
       event.preventDefault();
       ntKeep();
       return true;
     }
+    return false;
+  }
+  if (ui.screen !== 'new-ticket') {
     return false;
   }
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.altKey && state.drawer === null && state.ticketConfirm === null) {

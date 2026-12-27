@@ -1,8 +1,8 @@
-// The Digest page in a real browser over stored records: the empty state (its link to Settings →
-// Morning digest) and Generate now (polled until the new digest appears); the Brief (the default:
+// The Digest page in a real browser over stored records: the empty state (its link to Digest
+// settings) and Generate now (polled until the new digest appears); the Brief (the default:
 // Waits on you, a card per daily in two columns at 1440 px and stacked at 400 px, Copy for the
-// stand-up, Merged by colleagues, the footer whose link scrolls Settings' Morning digest heading
-// into view); the Repositories tab (one ticket across the app, a card per followed workspace: the
+// stand-up, Merged by colleagues, the links of the head and of the footer, which open Digest
+// settings); the Repositories tab (one ticket across the app, a card per followed workspace: the
 // headline, the effect on my work, what landed with the earlier entries folded, the live branches);
 // a digest whose model call failed; the earlier digests; and narrow widths without horizontal
 // overflow.
@@ -98,9 +98,9 @@ browserTest('digest page: no digest yet; Generate now posts once, polls every 10
   await fx.page.clock.install();
   await fx.open('digest');
   await fx.page.getByText('No digest yet').waitFor();
-  assert.equal(await fx.page.locator('#digest .jhead .title').innerText(), 'Morning digest');
-  // The schedule is set in Settings: the empty state links there.
-  assert.equal(await fx.page.locator('#digest .dg-empty a').getAttribute('href'), '#settings/digest');
+  assert.equal(await fx.page.locator('#digest .jhead .title').innerText(), 'Digest');
+  // The schedule is set in Digest settings: the empty state and the head link there.
+  assert.deepEqual(await fx.page.locator('#digest').getByRole('link', { name: 'Digest settings' }).evaluateAll((links) => links.map((link) => [link.closest('.jhead') !== null, link.getAttribute('href')])), [[true, '#settings/digest'], [false, '#settings/digest']]);
   const request = fx.posted('api/digests/run');
   await fx.page.getByRole('button', { name: 'Generate now' }).click();
   assert.deepEqual((await request).postDataJSON(), {});
@@ -118,7 +118,7 @@ browserTest('digest page: no digest yet; Generate now posts once, polls every 10
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two columns of daily cards, Copy for the stand-up as plain text, Merged by colleagues, and the footer, whose link scrolls Settings\' Morning digest heading into view', async (fx) => {
+browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two columns of daily cards, Copy for the stand-up as plain text, Merged by colleagues, and the links of the footer and the head, which open Digest settings', async (fx) => {
   followed(fx);
   fx.digests.records.push(record('20261106T070000Z-scheduled'));
   await fx.page.setViewportSize({ width: 1440, height: 900 });
@@ -178,11 +178,18 @@ browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two co
   await eventually(async () => new URL(fx.page.url()).hash, '#settings/digest');
   const heading = fx.page.locator('#settings #set-digest-title');
   await heading.waitFor();
-  assert.equal(await heading.innerText(), 'Morning digest');
+  assert.equal(await heading.innerText(), 'Digest settings');
   await eventually(async () => heading.evaluate((node) => {
     const box = node.getBoundingClientRect();
-    return box.top >= 0 && box.bottom <= window.innerHeight;
+    return node === document.activeElement && box.top >= 0 && box.bottom <= window.innerHeight;
   }), true);
+  // The head's link leads there too, and the page's own link back.
+  await fx.page.getByRole('link', { name: 'Open the Digest' }).click();
+  await daily(fx, 'tools').waitFor();
+  assert.equal(await fx.page.locator('#digest .jhead .title').innerText(), 'Digest');
+  await fx.page.locator('#digest .jhead').getByRole('link', { name: 'Digest settings' }).click();
+  await heading.waitFor();
+  assert.equal(new URL(fx.page.url()).hash, '#settings/digest');
   assert.deepEqual(fx.problems, []);
 });
 

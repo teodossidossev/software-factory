@@ -101,6 +101,11 @@ function openStream(): void {
     if (kind === 'jobs' || kind === 'workspaces' || kind === 'tickets') {
       noteLoadFailed([kind]);
       renderBoard();
+      if (kind === 'workspaces') {
+        // The digest's schedule comes with the workspaces.
+        state.wsSettings.digest = null;
+        renderReadFailed();
+      }
     }
   });
   source.addEventListener('error', () => {
@@ -113,6 +118,7 @@ function openStream(): void {
       if (loadLine() !== null) {
         noteLoadFailed();
         renderBoard();
+        renderReadFailed();
       }
     }
   });
@@ -216,17 +222,18 @@ function newTicketSubmission(): number {
 // Ignore a completion after discard, a newer submission, or leaving New ticket.
 // For Create only, return to the previous screen if there's no new draft.
 // For a submission that requests the ticket page, open it when the board lists the ticket.
+// A question about leaving that stands keeps the form, also when the create has emptied it.
 function finishTicketForm(submission: number, planned: string | null): void {
   if (submission !== state.ticketSubmits || ui.screen !== 'new-ticket') {
     return;
   }
   setSetupStatus('ticket-status', null);
   if (planned === null) {
-    if (!ntHasDraft()) {
+    if (!ntHolds()) {
       ntReturn();
     }
   } else if (ticketByKey(planned) !== null) {
-    ntOpenCreated(planned);
+    ntGuard(() => openTicket(planned));
   } else {
     state.openWhenListed = planned;
     setSetupStatus('ticket-status', { level: 'pending', text: `Created ${planned}: its page opens once the board lists it.` });
@@ -234,7 +241,8 @@ function finishTicketForm(submission: number, planned: string | null): void {
 }
 
 // Clear the pending ticket once it's listed. Open its page only from Home, Board or New ticket
-// with no drawer open. If a new draft exists, ntOpenCreated asks before leaving it.
+// with no drawer open. If a new draft exists, ntGuard asks before leaving it.
+// While a question about leaving stands already, the page does not open: the toast named the ticket.
 function openAwaitedTicket(): void {
   const key = state.openWhenListed;
   if (key === null || ticketByKey(key) === null) {
@@ -243,7 +251,7 @@ function openAwaitedTicket(): void {
   state.openWhenListed = null;
   if ((ui.screen === 'board' || ui.screen === 'home' || ui.screen === 'new-ticket') && state.drawer === null) {
     setSetupStatus('ticket-status', null);
-    ntOpenCreated(key);
+    ntGuard(() => openTicket(key));
   }
 }
 
@@ -360,6 +368,8 @@ function fillOutcome(key: string, data: unknown, keep: (estimate: { issue: strin
 
 function init(): void {
   window.addEventListener('hashchange', route);
+  // Between two entries of one address Back and Forward bring no hashchange, only this.
+  window.addEventListener('popstate', () => void ntRoute(location.hash.slice(1)));
 
   document.addEventListener('click', onClick);
   document.addEventListener('keydown', onKey);
@@ -420,6 +430,12 @@ function init(): void {
   byId('as-is').addEventListener('change', renderConfirmButton);
   byId('keep-files').addEventListener('change', renderConfirmButton);
   window.addEventListener('beforeunload', onBeforeUnload);
+  window.addEventListener('beforeunload', (event) => {
+    if (settingsUnsaved()) {
+      event.preventDefault?.();
+      event.returnValue = '';
+    }
+  });
   // Pause delivery polling while the tab is hidden.
   document.addEventListener('visibilitychange', onDeliveryVisibility);
   byId('refresh-button').addEventListener('click', () => {
@@ -430,15 +446,10 @@ function init(): void {
 
   initSettings();
   initNewTicket();
-  // Keep unsaved worklog settings through background refreshes.
   byId('worklog-form').addEventListener('submit', (event) => {
     event.preventDefault();
     void submitWorklogSettings();
   });
-  for (const id of ['worklog-on', 'worklog-command', 'worklog-hours']) {
-    byId(id).addEventListener('input', () => (wl.settingsDirty = true));
-    byId(id).addEventListener('change', () => (wl.settingsDirty = true));
-  }
   byId('ticket-files').addEventListener('change', onChosenFiles);
   byId('ticket-choose').addEventListener('click', () => byIdAs('ticket-files', 'input').click());
   byId('ticket-form').addEventListener('paste', onFormPaste);

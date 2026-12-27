@@ -103,23 +103,27 @@ Appending one is the request for the next Iteration.
 _Avoid_: findings, review request, feedback
 
 **Job**:
-One Ticket being implemented in one Workspace on one Branch. Identified by the Branch name.
+One Ticket being worked on in one Workspace on one Branch: implemented, or taken through the
+Workspace's own workflow steps, which can end without a change. Identified by the Branch name.
 Its allowed state changes are the table `JOB_TRANSITIONS` in `factory/src/jobs.ts`.
 
 **Paused**:
-The state of a Job the User stopped with Pause: nothing of it runs (no Runner, no Implementer turn,
-no Review, no Gate), and it keeps its Worktree, Branch, Implementer session, Iterations, Ledger and
-events. A Review or Gate round it interrupted is thrown away, never a verdict. Resume goes on where
-it stopped: the same session continues the turn, or the interrupted round runs again on the same
-Iteration; a Task file changed meanwhile goes to the Implementer as its diff and to the Reviews as
-the new file. A Paused Job does not count toward the run limit `max_running` of the Queue. Restart replaces it (or an aborted,
-failed or needs_human Job) with a new Job from the current Task file on a fresh Worktree and Branch.
+The state of a Job the User stopped with Pause: nothing of it runs (no Runner, no workflow step, no
+Implementer turn, no Review, no Gate), and it keeps its Worktree, Branch, Implementer session,
+Iterations, Ledger and events. A Review or Gate round it interrupted is thrown away, never a
+verdict. Resume goes on where it stopped: the same session continues the turn, the interrupted round
+runs again on the same Iteration, or a workflow step before the first change runs again unless its
+answer is saved already. A Task
+file changed meanwhile goes to the Implementer as its diff, and to the Reviews and such a step as
+the new file. A Paused Job does not count toward the run limit `max_running` of the Queue. Restart
+replaces it (or an aborted, failed or needs_human Job) with a new Job from the current Task file on
+a fresh Worktree and Branch.
 _Avoid_: suspended, on hold, stopped (for a Paused Job); aborted (that Job has ended)
 
 **Queue**:
 The one order of the planned Tickets of every Workspace that the factory starts by itself, and the
-run limit `max_running`: how many Jobs may run at once (starting, working, awaiting review,
-preparing the MR or Waiting for limits) in every Workspace together; the User sets it, `SF_MAX_JOBS` is only its
+run limit `max_running`: how many Jobs may run at once (starting, working, running a workflow step,
+awaiting review, preparing the MR or Waiting for limits) in every Workspace together; the User sets it, `SF_MAX_JOBS` is only its
 default. When a slot is free, `sf serve` starts the first queued Ticket whose Task check is
 `ready` (or not needed, or forced with Start anyway), whose `lands_after` Tickets are all merged
 and whose `builds_on` Ticket has a prepared commit or is merged; it never starts one twice. The

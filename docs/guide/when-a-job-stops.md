@@ -45,7 +45,7 @@ the sentence, the full finding texts and the factory's raw message.
 | Simplify | none: the command only | `sf simplify my-app APP-12` | One Fix section "Simplify" from the simplification pass's suggestions. The dashboard offers Skip alone. |
 | Push again | Push again | `sf approve my-app APP-12 --commit <full OID>` | The push again, after a failed push. |
 | Restart | Restart… | `sf restart my-app APP-12 [--keep-files]` | A new job from the current Task file on a fresh worktree and branch. |
-| Abort | Abort… | `sf abort my-app APP-12 [--discard]` | Ends the job; the branch and the worktree stay (`--discard` removes both). |
+| Abort | Abort… | `sf abort my-app APP-12 [--discard]` | Ends the job; the branch and the worktree stay (`--discard` removes both, unless the job had not made them yet). A workflow that ends while Abort stops it is completed, and Abort is refused. |
 | Raise a limit | Restart… | edit the workflow limits, then `sf restart my-app APP-12 --keep-files` | Restart to pick up new limits. At a review or gate limit, *Tell it to go on* can start the count again without changing a setting. See [The limits of the reviews](#the-limits-of-the-reviews). |
 
 <a id="technical-failures-the-factory-tries-once-by-itself"></a>
@@ -59,14 +59,15 @@ The stop notification waits while an attempt is pending. Act first to cancel the
 | What the factory does | At these stops |
 | --- | --- |
 | Sends "Go on." | `session_failed`, `turn_failed`, `workflow_auth_refresh_required` (a sign-in failed) |
-| Retry | `tests_unavailable` (but none in a workspace without a test command, where only that setting helps), `e2e_unavailable`, `fetch_failed`, `last_review_failed`, `dashboard_screenshots_missing` (the dashboard's screenshots are not complete), and `workflow_floor_unmet` (a required check is missing) when its message offers `sf retry` |
+| Retry | `own_step_failed`, a sign-in that failed at a workflow step before the first change, `tests_unavailable` (but none in a workspace without a test command, where only that setting helps), `e2e_unavailable`, `fetch_failed`, `last_review_failed`, `dashboard_screenshots_missing` (the dashboard's screenshots are not complete), and `workflow_floor_unmet` (a required check is missing) when its message offers `sf retry` |
 | Retry review | `review_failed` |
 
 Every other stop waits for you at once, and so does one of these when the message is a usage limit
 or when the Claude login could not be renewed.
 
-The Implementer's turn, the review round and the MR preparation each have their own attempt. A phase
-gets a new one after it ended well, or after you moved the job on from a stop yourself.
+The workflow steps before the first change, the Implementer's turn, the review round and the MR
+preparation each have their own attempt. A phase gets a new one after it ended well, or after you
+moved the job on from a stop yourself.
 
 To change the number, set `technical_failure_retries` in the workspace's workflow file
 (`~/.config/software-factory/workflows/<workspace>.yaml`), or for all workspaces at once in the
@@ -132,6 +133,22 @@ limits it started with. Restart the job to take new limits.
 | `tool_stalled` | Command hung · Tell it how | A Bash command of the Implementer hung twice in one chain: open longer than `SF_TOOL_STALL_MIN` (default 10 minutes) with no process of it running, or longer than 65 minutes. After the first hang the factory ended the turn and sent its instruction again, with a note naming the command; the message names the command that hung again. | Tell it how to run that command so it cannot hang (Send), or *Tell it to go on*, or Abort. |
 | `serve_restarted` | Interrupted by a restart | `sf serve` started while the job was `working` and its runner was gone (the machine rebooted, the runner was killed). The session is kept. | *Tell it to go on*, or Restart…. |
 | `branch_in_checkout` | Stopped | A turn was refused because your checkout has the job's branch checked out (or the worktree could not be put back on it). | Switch your checkout to another branch, then Send. |
+
+## Errors of a workflow step before the first change
+
+A workflow can consist of the workspace's own steps alone. It has no Implementer to tell anything: a
+message is refused.
+
+| Code | Card says | What it means | What to do |
+| --- | --- | --- | --- |
+| `own_step_failed` | Workflow step failed · Open the job | The step gave no answer that fits, ended with an error or reached its time limit, or its answer could not be saved, and its workflow names no step to go on with. | Read the message, then Retry (`sf retry`) or Abort…. |
+| `workflow_auth_refresh_required` | Agent sign-in required · Open the job | The agent's sign-in ran out. | Sign in to the agent on this machine, then Retry. |
+| `sandbox_unavailable` | Workflow agent sandbox could not start · Open the job | The step's agent could not start in bubblewrap. The message names the cause. | Fix the cause, then Retry. |
+| any other code | Workflow stopped · Open the job | The workflow used up a limit, its saved records cannot be read, or a skill or a setting that the job saved cannot be used. | Restart… or Abort…. |
+
+The buttons are on the job's page. Retry, and Resume of a paused job, first follow an answer that was
+saved and not followed yet; otherwise the step runs again. Retry gives it the job's own copy of the
+Task file, Resume the Task file as it is then.
 
 ## Errors of the reviewers
 
@@ -210,7 +227,7 @@ column with "last job failed"; its page has Restart… and Archive (which asks f
 | `base_not_found` | The Task file's `base` branch does not exist locally or on `origin`. | Fix `base:` in the Task file, then Start. |
 | `fetch_failed` | `git fetch origin <base>` failed or took over 60 s. | Check the network and credentials, then Start. |
 | `branch_exists` | The branch `<ticket>-<slug>` already exists in your checkout. | Delete or rename that branch (`git branch -D`), or change the title, then Start. |
-| `worktree_exists` | A worktree directory or registration of the ticket is left over. | `sf reset my-app APP-12` removes it, then Start. |
+| `worktree_exists` | A worktree directory or registration stands where the job's would, from an earlier attempt or your own, or a completed workflow of the ticket left something. | Archive a completed job first (`sf reset my-app APP-12`). Then look at the files and take the worktree away (`git worktree remove <path>` in your checkout, with `--force` when you do not need its changes; a folder that Git does not list, by hand), and a branch that stayed (`git branch -D <branch>`), then Start. Reset and Archive leave both, and Restart is refused while they are there. |
 | `invalid_ticket` | The branch name made from the ticket is not valid. | Change the ticket key. |
 | `start_failed` | `git worktree add` or `git submodule update` failed. | Read Git's message; often a stale `.git/config.lock` or a submodule that cannot be fetched ([Troubleshooting](operations.md#troubleshooting)). |
 | `rules_failed` | The coding rules could not be collected or stored (an unreadable rules file). | Fix the file (`sf rules my-app` shows the problem), then Restart…. |

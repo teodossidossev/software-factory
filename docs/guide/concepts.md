@@ -101,6 +101,7 @@ steps that make it.
 stateDiagram-v2
     [*] --> starting: create
     starting --> working: launch
+    starting --> running_step: launch
     starting --> failed: launch, recover
     starting --> aborted: abort
 
@@ -109,6 +110,12 @@ stateDiagram-v2
     working --> paused: pause
     working --> waiting_limit: park
     working --> aborted: abort
+
+    running_step --> completed: complete
+    running_step --> needs_human: stop_step, recover, repair_handover
+    running_step --> paused: pause
+    running_step --> waiting_limit: park
+    running_step --> aborted: abort
 
     awaiting_review --> working: fix, say
     awaiting_review --> needs_human: verdict, fix, repair_handover
@@ -123,15 +130,18 @@ stateDiagram-v2
     needs_human --> needs_human: mr_retry, push, fix, repair_handover
     needs_human --> ready_for_human_review: repair_handover
     needs_human --> pushed: push
+    needs_human --> running_step: retry_step
     needs_human --> aborted: abort
 
     paused --> working: resume
+    paused --> running_step: resume
     paused --> awaiting_review: resume
     paused --> needs_human: repair_handover
     paused --> preparing_mr: resume
     paused --> aborted: abort
 
     waiting_limit --> working: resume
+    waiting_limit --> running_step: resume
     waiting_limit --> awaiting_review: resume
     waiting_limit --> needs_human: limit_reset, repair_handover
     waiting_limit --> aborted: abort
@@ -163,6 +173,7 @@ stateDiagram-v2
     aborted --> ready_for_human_review: repair_handover
 
     pushed --> [*]
+    completed --> [*]
     aborted --> [*]
     failed --> [*]
 ```
@@ -172,15 +183,17 @@ stateDiagram-v2
 never trigger either directly. `move` is the factory moving a part onto its base once the ticket it
 builds on is merged: MR preparation runs again and stops as it always does.
 
-`failed`, `aborted` and `pushed` are terminal: a new job of the ticket may start after them. The
-**running** states, which count against the queue's limit, are `starting`, `working`,
-`awaiting_review`, `preparing_mr` and `waiting_limit` (`RUNNING_STATES`). A paused job and a job
-that waits for you do not count.
+`failed`, `aborted`, `pushed` and `completed` are terminal: a new job of the ticket may start after
+them, after `completed` only when its end left nothing: otherwise archive that job first and take away
+what stayed. The **running** states, which count against the queue's limit, are `starting`, `working`, `running_step`, `awaiting_review`,
+`preparing_mr` and `waiting_limit` (`RUNNING_STATES`). A paused job and a job that waits for you do
+not count.
 
 | State | What it means | Who acts next | Buttons (job page) and commands |
 | --- | --- | --- | --- |
 | `starting` | The job record exists; the factory fetches the base, creates the worktree and the branch and queues the first turn. | The factory | Abort… (`sf abort`) |
 | `working` | The Implementer runs the task, a Fix or your message. | The Implementer | Send (`sf say`, taken by the current turn if it can, otherwise the next), Pause (`sf pause`), Stop… (`sf abort`). |
+| `running_step` | A step of the workspace's own runs before the first published change. There is no Implementer to message. | The step | In Job ▾, Pause (`sf pause`) or Stop… (`sf abort`). |
 | `awaiting_review` | An iteration is published; the Claude review, the Codex gate or the simplification pass runs on it (or nothing runs, with `SF_REVIEW=off`). | The reviewers | Pause (`sf pause`), Abort…. |
 | `preparing_mr` | The Implementer writes the MR text, then the factory commits and rebases. A conflict goes to a reviewed `Conflict` Fix if the worktree can move to the target. Otherwise the job stops with `mr_conflict`. | The Implementer, then the factory | In Job ▾, Pause (`sf pause`, when preparation can resume) or Stop… (`sf abort`). |
 | `needs_human` | Stopped for you, with a code (a decision or an error). | You | Depends on the code: Send, Accept and prepare MR (`sf accept`), Accept risk / Must fix (`sf settle`), Retry review (`sf review`), Retry (`sf retry`), Simplify (`sf simplify`), Push again (`sf approve`), Restart… (`sf restart`), Abort…. See [When a job stops](when-a-job-stops.md). |
@@ -189,6 +202,7 @@ that waits for you do not count.
 | `ready_for_human_review` | Clean, MR text written, one commit on the branch; not handed over (hand-over off or refused). Board: "Ready to push". | You | Hand over to my checkout (`sf handover`) first when the workspace's hand-over is on, else Review the MR and push (the Merge request screen); Ask for a change (the message box: Send is `sf say`, a further fix); More ▾: the other of those two, Approve without review… (`sf approve [--as-is] --commit <full OID>`), Create merge request (`sf mr create --commit <full OID>`), Refresh MR status (`sf mr status`), Discuss the result ↗; Abort… |
 | `handed_over` | The branch is checked out in your checkout with the changes uncommitted. Board: "In your checkout on `<branch>`". | You | Approve… (`sf approve --commit <full OID>`), Ask for changes (`sf say`), I opened the MR myself (`sf handed-done`), Merged — archive (`sf handed-done --merged`), Take it back (`sf takeback`), Create merge request (`sf mr create --commit <full OID>`), Abort… (`sf abort`, without `--discard`) |
 | `pushed` | Done: the branch is on `origin` (pushed by the factory or by you), or you pressed Merged — archive on a handed-over job and its Archive step failed (press it again). Terminal. | You (the merge request) | Create merge request (`sf mr create`), Merge… (`sf mr merge`), Refresh MR status (`sf mr status`), Merged — archive (`sf handed-done --merged`: you merged it; the job is archived without the factory asking `origin`), Archive (`sf reset`). `sf serve` archives it by itself when its merge request is merged on the host or its commit is found on the base. |
+| `completed` | The workflow ended after the workspace's own steps, without a change to deliver. The factory removed the worktree and the branch, or the job's note says what stays and why. Terminal. | You | In Job ▾, Archive… (it puts the Task file away too), or `sf reset` (the Task file stays) |
 | `aborted` | Ended by you; the branch (and, without `--discard`, the worktree) stays. Terminal. | You | Restart… (`sf restart`), Archive (`sf reset`) |
 | `failed` | The job could not start (for example `rules_failed`, a failed worktree creation). Terminal. | You | Restart… (`sf restart`), Archive (`sf reset`) |
 

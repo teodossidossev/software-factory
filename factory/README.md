@@ -235,7 +235,7 @@ Recovery). The systemd unit is unchanged: the service's `sf serve` runs the tunn
 **The laptop stays awake while a job runs** (SF-158, `src/keep-awake.ts`). A suspend stops the
 clock of a job's timers, so a run that slept looked hung for hours. With `SF_KEEP_AWAKE=on` (the
 default) `sf serve` looks at the jobs of every workspace right after it starts and then every 30 s;
-while any job runs (`starting`, `working`, `awaiting_review`, `preparing_mr`, `waiting_limit`) it
+while any job runs (`starting`, `working`, `running_step`, `awaiting_review`, `preparing_mr`, `waiting_limit`) it
 holds one systemd inhibitor, `systemd-inhibit --what=idle:handle-lid-switch --who="Software Factory"
 --why="<n> jobs running" --mode=block sh -c 'read _'` (`<n>`: the count at its start), as its child, and ends it when no job runs
 any more, when the jobs cannot be listed, or when `sf serve` stops. Never two. The child's stdin is a pipe from `sf serve`, so it also
@@ -258,7 +258,9 @@ code 0.
 One line per current job (archived ones excluded), sorted by workspace and ticket: `WORKSPACE`,
 `TICKET`, `STATE`, `ITER` (published iterations), `BRANCH`, `SINCE` (the last state change, in
 local time), `EST_USD`, `ELAPSED` and `ERROR` (the error code; `sf status <workspace> <ticket>`
-prints the message below the table). Both work without `sf serve`; they read the state directory.
+prints the message below the table). Below it a job at a workflow step before its first change has the
+line “Running a workflow step.”, and a completed one “Workflow completed.” with its note. Both work
+without `sf serve`; they read the state directory.
 Both show `dashboard: <the full URL>` (SF-126: `sf serve` prints it with `<token>`) once a
 `sf serve` start made the dashboard token, from that file and `SF_DASHBOARD_PORT`: the list of all
 jobs ends with it, one job has it after its worktree line, before the marked paths. Without a
@@ -280,8 +282,8 @@ token, with an unusable one, or with `SF_DASHBOARD=off`, the line is left out.
   ticket's) and the Codex gate (tokens only) are not in it. A file that cannot be read makes the
   number incomplete; it never fails the command's table.
 - `ELAPSED` is wall-clock time since `created_at` as `HH:MM:SS` (hours go beyond 23), including
-  waiting for review, for the user and for MR preparation. For a job in `pushed`, `aborted` or
-  `failed` it ends at `updated_at` and stops growing; for every other state it ends now.
+  waiting for review, for the user and for MR preparation. For a job in `pushed`, `completed`,
+  `aborted` or `failed` it ends at `updated_at` and stops growing; for every other state it ends now.
 
 ### sf wait
 
@@ -299,9 +301,10 @@ ping never holds up a local look. The wait writes nothing.
 | `stopped <workspace>/<ticket>` | the job is `needs_human`, `aborted` or `failed` | the job's state | its `updated_at` |
 | `stopped any` | the first current job in one of those states, in `sf status` order | the job's state | its `updated_at` |
 | `ready <workspace>/<ticket>` | the job is `ready_for_human_review` or `handed_over` (the checkout hand-over can reach it straight from MR preparation) | the job's state | its `updated_at` |
+| `completed <workspace>/<ticket>` | the current run is `completed`; an archived run does not count | the job's state | its `updated_at` |
 | `landed <workspace>/<ticket>` | the current run, else the newest readable archived one, has a dated landing mark (`merged_on_target`, or `merge_request` with `mr_state` `merged`, whatever its MR fields) or a merge request recorded `merged` | `merged` | the earliest mark's valid `merged_at`, else its `ts` (a tie: the first in the log); with no mark, the MR's valid `merged_at`, else the look's time |
 | `checked <workspace>/<ticket>` | a finished check (`failed` too) of the current Task file, its images and `builds_on` chain as they are now, that still counts | `<verdict> <blockers>/<majors>`, the combined verdict and counts with the Codex check's | its `ended_at` |
-| `idle <workspace>/<ticket>` | the job is `needs_human`, `paused`, `waiting_limit`, `ready_for_human_review`, `handed_over`, `pushed`, `aborted` or `failed`; or it has no current job | the job's state, or `gone` | its `updated_at`, or the look's time for `gone` |
+| `idle <workspace>/<ticket>` | the job is `needs_human`, `paused`, `waiting_limit`, `ready_for_human_review`, `handed_over`, `pushed`, `completed`, `aborted` or `failed`; or it has no current job | the job's state, or `gone` | its `updated_at`, or the look's time for `gone` |
 | `held` | the run queue is held by hand (saved in `queue.json`) or by a job parked on a usage limit, as `sf queue list` shows | `saved` (also when both apply), else `usage_limit` | the look's time |
 | `updated` | no updating marker, before the ping and once it is answered, and `sf serve` answers the ping (its smoke may still run) | `up` | the look's time |
 
@@ -1339,7 +1342,7 @@ In this order:
    still start a runner; the drain pauses that job like any other.
 4. **The drain**, with a running `sf serve` (over its socket, one command per job, as `sf pause`):
    it waits until `serve-busy` lists no running Task check, hand-over or plan revision. It requests
-   Pause for each `working`, `awaiting_review` or `preparing_mr` job, recording it in the marker
+   Pause for each `working`, `running_step`, `awaiting_review` or `preparing_mr` job, recording it in the marker
    before asking. It takes refused requests off the list and asks again at the next look (a job the
    pause did not pause is dropped from the list and named with the state it reached, for example
    `needs_human` with `mr_interrupted` when the pause cut off the start of an MR preparation: `sf
@@ -2212,15 +2215,23 @@ ended. A restart of `sf serve` therefore leaves a working job working.
 
 - `start` reads `.software-factory/<ticket>.md` of the checkout (its `base` and `title`), fetches
   `origin <base>` when `origin` exists (60 s), refuses an existing branch (`branch_exists`) or a
-  leftover worktree directory or registration (`worktree_exists`; `sf reset` of the ticket removes
-  it), runs `git worktree add --no-track -b <ticket>-<slug> <path> <origin/base or base>` and,
-  when `.gitmodules` exists, `git submodule update --init --recursive` in the worktree (120 s).
-  The Task file is copied into the worktree (`.software-factory/<ticket>.md`, the directory
+leftover worktree directory or registration (`worktree_exists`), runs `git worktree add --no-track
+  -b <ticket>-<slug> <path> <the commit of the base>` and, when `.gitmodules` exists, `git submodule
+  update --init --recursive` in the worktree (120 s). The worktree is made and the base commit saved
+  in one step, for which an abort, an Archive and another start wait. A start that ended before that
+  save counts as having made neither branch nor worktree, also when `git worktree add` failed and
+  left something (`start_failed`): `sf reset` and Archive of its job, and `sf abort --discard` while
+  it starts, leave what stands there, and `sf restart` is refused (`restart_failed` for the worktree,
+  `restart_refused` for the branch) until you take them away: with `git worktree remove` (a folder that Git does not list, by hand) and `git branch
+  -D`. The Task file is copied into the worktree (`.software-factory/<ticket>.md`, the directory
   excluded through the shared `info/exclude`), and the first turn `/implement
-  .software-factory/<ticket>.md` runs with the worktree as cwd. A previous job of the ticket in
-  `failed`, `aborted` or `pushed` is archived first; any other state refuses (`job_exists`). The
-  record and the validation are under the job lock, the fetch and the worktree creation under
-  the workspace's Git lock, so a long fetch holds no other job.
+  .software-factory/<ticket>.md` runs with the worktree as cwd. A workflow of the workspace's own steps
+  alone gets no copy in the worktree: its steps read the one in the job's folder, and the job enters
+  `running_step`. A previous job of the ticket in `failed`, `aborted`, `pushed` or `completed` is
+  archived first, a completed one only when it has no note about what its end left (`worktree_exists`
+  otherwise: `sf reset` first); any other state refuses (`job_exists`). The record and the
+  validation are under the job lock, the fetch and the worktree creation under the workspace's Git
+  lock, so a long fetch holds no other job.
 - **Continuing an open merge request** (`src/continues.ts`). A Task file may name
   `continues: <branch>` in its front matter: the source branch of a merge request already open on
   `origin`; `base` stays that merge request's target. `write_task` and `start` refuse it
@@ -3091,9 +3102,10 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `sf accept` can go on to MR preparation. If Claude reviewed, it must be clean except at the Fix
   round limit. `sf settle` settles a ledger finding and `sf simplify` applies offered suggestions.
   Use `sf say` where the stop and workflow offer it.
-  When `sf serve` starts, it leaves `working`, `preparing_mr` and `awaiting_review` jobs with
+  When `sf serve` starts, it leaves `working`, `running_step`, `preparing_mr` and `awaiting_review` jobs with
   live runners alone. Without a live runner it replays recoverable workflow steps and resumes
-  unfinished review rounds where it can. An interrupted turn or MR preparation that cannot be
+  unfinished review rounds where it can. A job in `running_step` goes on from its saved place, also
+  when only its end is left; when that place cannot be read it stops with `workflow_recovery_invalid`. An interrupted turn or MR preparation that cannot be
   replayed usually stops in `needs_human` with `serve_restarted` or `mr_serve_restarted`,
   respectively. An interrupted Start goes to `failed`.
   Old runs follow [The engine of a job](#the-engine-of-a-job).
@@ -3103,19 +3115,27 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   worktree's path is printed (`worktree` in the result). `--discard` removes the worktree
   (`git worktree remove --force`, `git worktree prune`) and the branch (`git branch -D`); a
   failing step leaves `aborted` with `error.code` `discard_failed`. `--discard` is refused
-  (`rebase_in_progress`) while a rebase or a Git lock is in progress in the worktree.
+  (`rebase_in_progress`) while a rebase or a Git lock is in progress in the worktree. For a job
+  whose start had made no worktree yet the result says `nothing_made: true`, with `--discard` or
+  without, and what stands there stays.
 - `sf pause`, `sf resume` and `sf restart`: section Pause, Resume and Restart below.
-- `sf reset` works in every state: it stops the job's runner (ending a live session), removes the worktree and archives the
-  job directory as `start` archives a terminal job. The branch is not touched. When the workspace is
-  no longer registered (or its checkout is gone), only the job record is archived and the result
-  says `checkout: unavailable`; the dashboard's Archive of a finished job behaves the same.
-  That Archive (the job page's: `POST api/jobs/<ws>/<ticket>/archive`,
-  `Execution.archiveFinished`) is for `pushed`, `aborted` and `failed` jobs only (`invalid_state`
-  otherwise). While the ticket's Task file is active it is Setup's ticket archive, which retires
-  the job and moves the Task file (and its MR text and images) to `.software-factory/archive/` in
-  one hold of the execution lock; else it checks the state and retires the job in one hold, so a
-  job that replaced the finished one in the meantime is refused (`invalid_state`), never retired.
-  Neither deletes a branch or a commit.
+- `sf reset` works in every state but `handed_over` and a hand-over that was cut off: it stops the job's runner (ending a live session), removes the
+  worktree and archives the job directory as `start` archives a terminal job. The branch is not
+  touched. The result of a job whose start made no worktree says `nothing_made: true`, and what
+  stands there stays. Of a completed workflow it removes nothing: what its end left stays, and the
+  result says `completed: true` and, when something stays, why (`completion_note`). That end removes
+  the worktree and the branch only when Git reports nothing changed, added, ignored or under way in
+  them, the branch is at the commit that the job started from, and nothing else uses it; a worktree with
+  submodules, or with files that Git was told to overlook, always stays. When the workspace is no longer
+  registered (or its checkout is gone), only the job record is archived and the result says
+  `checkout: unavailable`; the dashboard's Archive of a finished job behaves the same. That Archive
+  (the job page's: `POST api/jobs/<ws>/<ticket>/archive`, `Execution.archiveFinished`) is for
+  `pushed`, `completed`, `aborted` and `failed` jobs only (`invalid_state` otherwise). While the
+  ticket's Task file is active it is Setup's ticket archive, which retires the job and moves the
+  Task file (and its MR text and images) to `.software-factory/archive/` in one hold of the
+  execution lock; else it checks the state and retires the job in one hold, so a job that replaced
+  the finished one in the meantime is refused (`invalid_state`), never retired. Neither deletes a
+  branch or a commit.
 - The pass of merged jobs (`Execution.archiveMergedJobs`, `src/execution/archive.ts`): `sf serve`
   runs it a minute after it starts, then every 10 minutes, one run at a time. It looks at every
   `pushed` job (with any merge request record, or none) and every `handed_over` job with no
@@ -5129,8 +5149,8 @@ such a lock, under the workspace's Git lock, after every Implementer turn, Claud
 and simplification pass of a job, after a job's session is stopped (abort, pause, restart, reset),
 after the last running Task check of the workspace in `sf serve` ends and after `sf check-task`,
 and right before a hand-over or Take it back, but only while no other job of the workspace is in
-`working`, `awaiting_review` or `preparing_mr` (the states in which its Implementer turns and
-reviewers run: their sandboxes may be using it; the open-file check does not see the sandbox's bind
+`working`, `running_step`, `awaiting_review` or `preparing_mr` (the states in which its Implementer turns,
+workflow steps and reviewers run: their sandboxes may be using it; the open-file check does not see the sandbox's bind
 mount). Each removal is the event `sandbox_lock_removed {path}` in the job's log (after a Task
 check, the ticket's job's, if it has one). When a hand-over meets such a lock while another job
 runs, it is refused before anything changes with `config_locked` ("Another job of this workspace is
@@ -5309,7 +5329,7 @@ each runs within 20 s (its requests and commands within 3 s and 10 s), and one t
 | `mcp` | MCP endpoint | the MCP endpoint does not answer an `initialize` with the token (as `sf mcp-url --probe`), or the port or the token is unknown | — |
 | `tunnel` | ChatGPT tunnel | the tunnel client's admin endpoint (`SF_TUNNEL_HEALTH`, default `127.0.0.1:8790`) does not answer `/readyz` with 200, **or** its `/metrics` value `commands_poll_last_successful_timestamp_seconds` is more than 120 s old or missing: a client can be ready on its own side while its connection to OpenAI is dead; the detail gives the age of the last poll | no tunnel profile (`${TUNNEL_CLIENT_PROFILE_DIR:-${XDG_CONFIG_HOME:-~/.config}/tunnel-client}/software-factory.yaml`, as `scripts/sf-tunnel.sh` resolves it) |
 | `tunnel-cli` | Tunnel's sf build | the `sf` that `scripts/sf-tunnel.sh` runs (this package's `bin/sf`) is not built from its sources: a `src/**/*.ts` is newer than `dist/src/cli.js`, or it is missing ("run npm run build in <dir>") | the script is not there |
-| `jobs` | Jobs | a job's test run has run longer than `SF_TEST_TIMEOUT_MS` plus 5 minutes (from its `tests_started` without a `tests` event), or a job in `working`, `awaiting_review` or `preparing_mr` has no live runner a minute after its last state change; each is named | — |
+| `jobs` | Jobs | a job's test run has run longer than `SF_TEST_TIMEOUT_MS` plus 5 minutes (from its `tests_started` without a `tests` event), or a job in `working`, `running_step`, `awaiting_review` or `preparing_mr` has no live runner a minute after its last state change; each is named | — |
 | `queue` | Run queue | the queue is not held (by hand or by a usage limit), not empty, nothing runs, and nothing started for 10 minutes (since `queue.json`'s `last_start`, the newest job's creation or the oldest entry's `queued_at`, the latest of them); the detail names the head and why it waits ("plan not ready: …", the tickets it waits for); an entry waiting for the next try of a start that could not fetch (SF-236) is not stuck: it counts for neither, and a queue of such entries only is ok ("start failed (fetch_failed); next try HH:MM") | — |
 | `remote` | Remote dashboard | the remote listener does not answer on its port, or `tailscale serve status` does not proxy to `127.0.0.1:<port>` | no remote origins (`SF_DASHBOARD_REMOTE_ORIGINS`) |
 | `logins` | Logins | the Claude CLI (`claude auth status`: `SF_CLAUDE`, else the Agent SDK's own binary) or, with the gate on, the Codex CLI (`codex login status`) is not logged in, or a Git host refuses the token a registered workspace's origin uses (one `GET /user` on GitHub, `GET /api/v4/user` on GitLab; the answer's body is never read); the detail names which and what to run | nothing to log in to |
@@ -5497,7 +5517,7 @@ last started a queued ticket, written with the entry's removal before each start
 `queue` reads it); absent before the first start. A missing file is an empty queue; an invalid one stops
 `sf serve` at its start (`queue_invalid`), as an invalid registry does.
 
-- **Running** is `starting`, `working`, `awaiting_review`, `preparing_mr` or `waiting_limit` (a job
+- **Running** is `starting`, `working`, `running_step`, `awaiting_review`, `preparing_mr` or `waiting_limit` (a job
   parked on a usage limit holds its slot, SF-072) (`RUNNING_STATES` in `src/jobs.ts`), whoever
   started the job. A paused job and the jobs that wait for the user
   (`needs_human`, `ready_for_human_review`, `handed_over`) do not count.
@@ -5756,18 +5776,19 @@ column shrinks to its name and 0:
   the usage limit resets" with the queue's rule checked (*Resume parked jobs, then go on with the
   queue*, *Resume parked jobs only*, *Wait for me*); a choice posts `api/queue/rule` at once.
 - **Working**: the jobs the factory works on, each with its step: *Starting* (`starting`),
-  *Implementing* (`working`), *Reviewing* (`awaiting_review`, the Claude review or the Codex gate),
-  *Preparing merge request* (`preparing_mr`), *Waiting for limits* (`waiting_limit`) and
-  *Landing* (a job whose run and revision the factory's automatic landing owns, `landing` of
-  `api/jobs`, whatever its state); then, folded,
-  **Paused**.
+  *Implementing* (`working`), *Running a workflow step* (`running_step`), *Reviewing*
+  (`awaiting_review`, the Claude review or the Codex gate), *Preparing merge request*
+  (`preparing_mr`), *Waiting for limits* (`waiting_limit`) and *Landing* (a job whose run and
+  revision the factory's automatic landing owns, `landing` of `api/jobs`, whatever its state); then,
+  folded, **Paused**.
 - **Needs you**: the stops (`needs_human`), the branches ready for review
   (`ready_for_human_review`), the branches in the user's checkout (`handed_over`) and the plans
   whose planner session waits for the user's answer (the tickets row's `planner_waiting_since`; the
   plan moves here from Waiting), the oldest wait first; then, folded, **Stopped, waiting for restart
-  or archive** (`failed` and `aborted` jobs) and **Pushed, waiting for merge** (`pushed` and not
-  merged). Its count is Home's: the three waiting job states and the waiting plans of every
-  workspace, whatever the filter or the search.
+  or archive** (`failed` and `aborted` jobs), **Completed, waiting for archive** (`completed`
+  workflows) and **Pushed, waiting for merge** (`pushed` and not merged). Its count is Home's: the
+  three waiting job states and the waiting plans of every workspace, whatever the filter or the
+  search.
 - **Landed today**: the pushed jobs whose current run is merged (`merged` of `api/jobs`) and the
   landings of the jobs payload (the last 72 hours) whose merge time is today by the browser's clock,
   one per ticket, the newest first, each with its key, workspace, title and merge time ("undated"
@@ -5780,9 +5801,9 @@ column shrinks to its name and 0:
   that run, else the archived Task in the drawer when the archive has the ticket (with Restore and
   Delete…), else nothing.
 
-A ticket shows in one place only: a queued ticket whose last job failed or aborted only in Waiting
-(its queued row stands for the job), a plan whose planner waits only under Needs you, one with an
-active job only in that job's column. While a job runs and the page is visible the board reads
+A ticket shows in one place only: a queued ticket whose last job failed, aborted or completed only
+in Waiting (its queued row stands for the job), a plan whose planner waits only under Needs you, one
+with an active job only in that job's column. While a job runs and the page is visible the board reads
 `api/jobs` again every 15 s, so the steps and the costs move; while the board is shown and nothing
 runs, every 60 s, so Landed today follows the landings; nothing else is polled. At the browser's
 local midnight it is drawn again, and Landed today starts the new day empty.
@@ -5816,42 +5837,46 @@ button: the job's other actions are on its page. The board is drawn again every 
 focus is on it, so the times move.
 
 - A **Working** card has at the right of its first line what the job's Claude sessions have cost so
-  far (the number of `EST_USD`), only when it is positive ("$1.23 so far" while it runs, "at least $1.23
-  so far" when a part of it is not known: `cost_complete` of `api/jobs` is false; not a charge); under
-  the title a thin progress bar (the steps done of the job's checklist, none without steps), the
-  step in bold and, while it runs, "ready around 14:20–14:45" (`progress` of `api/jobs`); then who
-  acts now and what: "Implementer" with its last tool call (`Read factory/src/jobs.ts`) or the first
-  line of its last text, "Claude review" or, once the Claude verdict of the joint round is stored,
-  "Codex gate" reviewing iteration N, "MR writer" writing the MR text. A job parked on a usage limit
+  far (the number of `EST_USD`), only when it is positive ("$1.23 so far" while it runs, "at least
+  $1.23 so far" when a part of it is not known: `cost_complete` of `api/jobs` is false; not a
+  charge); under the title a thin progress bar (the steps done of the job's checklist, none without
+  steps), the step in bold and, while it runs, "ready around 14:20–14:45" (`progress` of
+  `api/jobs`); then who acts now and what: "Implementer" with its last tool call (`Read
+  factory/src/jobs.ts`) or the first line of its last text, "Factory" running a workflow step before
+  the first change, "Claude review" or, once the Claude verdict of the joint round is stored, "Codex
+  gate" reviewing iteration N, "MR writer" writing the MR text. A job parked on a usage limit
   (SF-072) says "The Claude usage limit resets at 03:00; the job holds its slot.", on an expired
   Claude login "The Claude login expired; the factory retries at 03:00.", and once its reset passed
   under `wait` "The usage limit reset. Open the job to resume." (or "The Claude login retry is due.
   Open the job to resume."). A job being landed says "The factory pushes, merges and archives it by
-  itself." A **Paused** card says "Paused by you during iteration N" (and "Task file changed since
-  the job started" when it did, SF-067) with *Resume*, sent at once (off, with the reason as its
-  title, while it is unavailable).
+  itself." A **Paused** card says "Paused by you during iteration N", or "Paused by you during a
+  workflow step" before the first change (and "Task file changed since the job started" when it did,
+  SF-067) with *Resume*, sent at once (off, with the reason as its title, while it is unavailable).
 - A **Needs you** card has the user's ring dot before the key, the stop code as a tag on a
   `needs_human` job and at the right how long it waits ("waiting 14 min", "Waiting since <time>" as
   its title); under the title what it waits for, in the colour of its kind, and its one primary
   button: on a decision stop the stop's reason ("The Implementer waits for your answer." for
   `implementer_question`) and *Open the decision*, which opens the job's page at the stop block when
   the stop has findings or suggestions to decide, else at the message box; on an error stop its
-  reason in red and *Restart or archive*, at the message box; on `ready_for_human_review` "Reviews
-  are clean and the MR text is written." and *Review* (the job's Merge request screen); on
-  `handed_over` "In your checkout. Review it there and push when you are ready." and *Open the
-  hand-over* (the job's page at the hand-over panel); for a plan whose planner waits, "The planner
-  waits for your answer" and *Open the plan* (the planned ticket's page). The notices that apply go
-  under it: why the automatic hand-over was refused (SF-073), "Task file changed since the job
-  started", SF-069's line about a turn that went on by itself after the turn limit and the last
-  review's "Review: N comments" (section Jobs, The last review).
+  reason in red and *Restart or archive*, at the message box (*Open the job* at a workflow step
+  before the first change, which takes no messages); on `ready_for_human_review` "Reviews are clean
+  and the MR text is written." and *Review* (the job's Merge request screen); on `handed_over` "In
+  your checkout. Review it there and push when you are ready." and *Open the hand-over* (the job's
+  page at the hand-over panel); for a plan whose planner waits, "The planner waits for your answer"
+  and *Open the plan* (the planned ticket's page). The notices that apply go under it: why the
+  automatic hand-over was refused (SF-073), "Task file changed since the job started", SF-069's line
+  about a turn that went on by itself after the turn limit and the last review's "Review: N
+  comments" (section Jobs, The last review).
 - A **Stopped** card says "Failed: <message>" or "Aborted by you. The branch stays." in red, with
-  *Restart or archive* (an outline button) at the job page's message box, where Restart… and
-  Archive are (section Jobs, `sf reset` and Archive: the job leaves the board, its active Task file
-  goes to the archive, the branch stays). A **Pushed** card says "Pushed and waiting for merge", its
-  merge request (`#N state` with the link), "N review comments not sent" while the last review has
-  comments neither sent nor dismissed (`pending_review_comments`), and *Discuss the result* while
-  the planner can discuss it: the ChatGPT link *Discuss the result ↗*, for a ticket Claude Code
-  plans the job's page at the planner block, else *Copy the message for the planner*.
+  *Restart or archive* (an outline button) at the job page's message box, where Restart… and Archive
+  are (section Jobs, `sf reset` and Archive: the job leaves the board, its active Task file goes to
+  the archive, the branch stays). A **Completed** card says "Workflow completed.", names what its
+  end left when it left something, and has *Open the results*, the job's Stream. A **Pushed** card
+  says "Pushed and waiting for merge", its merge request (`#N state` with the link), "N review
+  comments not sent" while the last review has comments neither sent nor dismissed
+  (`pending_review_comments`), and *Discuss the result* while the planner can discuss it: the
+  ChatGPT link *Discuss the result ↗*, for a ticket Claude Code plans the job's page at the planner
+  block, else *Copy the message for the planner*.
 
 The job's last outcome shows under its card. The iteration is numbered from 1 and is the same on
 the card and on the job's page: the one under way while the Implementer works on it (`starting`,
@@ -6264,26 +6289,28 @@ event and no Subscriptions.
 **The job's page (SF-078).** A job opens as a full page, the prototype's (`docs/design/dashboard-v3/`):
 a header, then the Stream with the composer pinned at the bottom.
 
-- **Header**: *← Board* (Escape), the key, the title and, while the job waits on a stop, its code
-  as a tag; the switch **Stream** (`s`), **Changes (N)** (`c`; N is the `files` of `api/jobs`, left
-  out when it is not a number) and **Merge request** (`m`; off with "No MR text yet: written at
-  Clean" until the MR text is written); then the sentence with the state's dot, "Iteration N" (with
-  "(running)" while the Implementer works on it; numbered as on the card), "$X so far"
-  ("$X" once it stopped running; "at least $X so far" and "at least $X" when a part of the cost is not
-  known), "N min elapsed" (since the job's start: to
-  now while it runs, to its last update otherwise) and the branch, a button that copies `git
-  checkout <branch>` (or shows it selected for Ctrl+C when the browser refuses). The sentence: for
-  a stop, the stop table's; else "The Implementer is working on iteration N", "Claude and Codex are
-  reviewing iteration N", "Writing the MR text", "Reviews are clean and the MR text is written.
-  Push when you are happy", "Pushed at 14:05", "Aborted by you. The branch stays"; for a paused job
-  "Paused by you during iteration N" and what Resume and Restart do.
+- **Header**: *Board* or *Home* (Escape), the key, the title and, while the job waits on a stop, its code as
+  a tag; the switch **Stream** (`s`), **Changes N** (`c`; N is the `files` of `api/jobs`, left out
+  when it is not a number) and **Merge request** (`m`; its title says when the text comes until it
+  is written, or that a completed workflow made none); then the state's dot with a short name of the
+  state, "Round N, since <time>" (numbered as on the card), "$X so far" ("$X" once it stopped running; "at
+  least $X so far" and "at least $X" when a part of the cost is not known), "<time> since the start"
+  (of the job: to now while it runs, to its last update otherwise) and the workspace. The title of
+  the state's name and the composer have the whole sentence: for a stop, the stop table's; else "The Implementer is working on iteration N", "Claude
+  and Codex are reviewing iteration N", "Writing the MR text", "Reviews are clean and the MR text is
+  written. Push when you are happy", "Pushed at 14:05", "Aborted by you. The branch stays"; for a
+  paused job "Paused by you during iteration N", or "during a workflow step", and what Resume and
+  Restart do; "Running a workflow step" and "Workflow completed". These two, and a job that is
+  paused, waits or has stopped before its first change, name no iteration and have no strip of
+  stages.
 - **Stream**: one chronological list of the job, from SF-082's entries: the page reads
   `api/jobs/<ws>/<ticket>/stream?from=0`, then each `next` until `end`, and then follows the
   stream's `entries` events from the last `next`; a reconnect resumes at the next line to read, and
-  an entry already shown is never shown twice. A separator comes before each prompt ("Iteration N",
-  with the *Fix N* tag, or "MR preparation"). Each entry has its local time, who (Implementer,
-  Claude review, Codex gate, MR writer, Factory, You, State; left out when the same author goes on)
-  and its body: the Implementer's text (clamped at 8 lines with *Show all N lines*); each tool call
+  an entry already shown is never shown twice. A separator comes before each round ("Round N",
+  with the *Fix N* tag, or "MR preparation"); the workflow steps before the first prompt stand under
+  "Workflow steps". Each entry has its local time, who (Implementer, Claude review, Workflow step
+  before the first change, Codex gate, MR writer, Factory, You, State; left out when the same author
+  goes on) and its body: the Implementer's text (clamped at 8 lines with *Show all N lines*); each tool call
   as one line, its result after it (`Bash npm test → 12 lines`, red when it failed; a click or
   Enter shows its Input and Output; a result joins its call by id, across pages and live, and one
   whose call the page has not seen is dropped); the end of a turn; the user's messages; the
@@ -6295,7 +6322,7 @@ a header, then the Stream with the composer pinned at the bottom.
   `#n`, severity, path, problem and what is expected); the state changes (`from → to`); the end of
   an iteration with its files, *Open these changes* (`c`) and its *Report*; the simplification
   pass's suggestions; the factory's notes. Every path is a link to Changes at that file and
-  iteration. New entries are added at the end; the view follows them only when it was at the
+  iteration, except in the results of a workflow step before the first change. New entries are added at the end; the view follows them only when it was at the
   bottom.
 - **The stop block**: the last `needs_human` state change, while the job waits on it: "Your
   decision" (a decision) or "Stopped" (an error, in red), the reason and the code, the sentence,
@@ -6335,7 +6362,9 @@ a header, then the Stream with the composer pinned at the bottom.
   one), Merge… (an open one), Refresh MR status (always: without a record it finds the open one of
   the branch, SF-200; the found line, or "No open merge request for branch …" alone, shows with the
   status), *Merged — archive* (confirmed in place by a second click) and Archive (it asks first); `aborted`,
-  `failed`: no message box, Restart… and Archive. A confirmation opens inline in the composer, before anything is sent;
+  `failed`: no message box, Restart… and Archive; `completed`: no message box, and Archive… alone in Job ▾; at a
+  workflow step before the first change, whatever its state, no message box. A confirmation opens
+  inline in the composer, before anything is sent;
   under it the outcome line and the warning of an unknown outcome, with *Refresh state* when the
   read after it failed.
 - **Planner block** (SF-208), in the composer right after its sentence (the planner proposes no
@@ -6361,8 +6390,8 @@ a header, then the Stream with the composer pinned at the bottom.
   as IntelliJ shows them; see Changes below.
 - **Merge request** (SF-080): the branch, the base, the MR title and text, editable before the
   push, with the commit message, what the change carries and the checks; see Merge request screen
-  below. Before Clean it says "No MR text yet: written at Clean, after a clean review or your
-  Accept." and the switch's tab is disabled (`m` says why).
+  below. Before Clean it says "No merge request yet" and when the text comes; at a completed
+  workflow it says that there is none.
 
 The old job detail of SF-047 is gone: its pipeline, next-action panel, facts, state history and
 Task, Reviews and Live log tabs are covered by the Stream (the state changes, the verdicts, the
@@ -6372,7 +6401,8 @@ The dashboard's Approve sends the run and full commit OID, like `sf approve --co
 For a tip edited by hand, choose “as it is” (`sf approve --as-is --commit <full OID>`).
 Abort has a discard option (`sf abort --discard`), unchecked each time. Send takes a multiline
 message, and *Tell it to go on* sends “Go on.” if the box is empty. Retry and Retry review
-appear as *Try again* in the composer when available. Retry can prepare the MR again without
+appear as *Try again* in the composer when available; at a workflow step before the first change
+Retry keeps its name, and there is no message box. Retry can prepare the MR again without
 a new review. Accept and prepare MR asks first and names the job and the findings or error
 you are accepting. The merge request (SF-048) has Create merge request
 (`sf mr create`; its confirmation shows the title, the host and the target branch, and from
@@ -6449,8 +6479,8 @@ naming the type, when a type of `web/types.d.ts` has neither.
   reads nothing, board.js passes the count of the landing rows.
 - `board.js`: the board's columns and groups, the search and the landings, workspaces and
   dependencies, the Waiting rows and the queue's moves, the toast.
-- `board-cards.js`: the board's job cards and plan cards (Working, Needs you, Stopped, Pushed) and
-  Start now…'s words.
+- `board-cards.js`: the board's job cards and plan cards (Working, Needs you, Stopped, Completed,
+  Pushed) and Start now…'s words.
 - `routing.js`: the view shown, routing (`leavePages` hides the pages besides the board), the
   delegated click, input, change and key handlers.
 - `home.js`: the two main views (`showMain`, `back`) and the Home (section Home): its groups, the
@@ -6548,7 +6578,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/jobs/<ws>/<ticket>/handover`, `.../takeback`, `.../handed-done` | `{}` | `Execution.handover`, `takeback`, `handedDone` (`sf handover`, `sf takeback`, `sf handed-done`, SF-073); `409` for `invalid_state`, `runner_active` and the hand-over's codes (section Hand-over to your checkout). `GET api/jobs/<ws>/<ticket>` of a `handed_over` job also starts `Execution.checkHandedOver` (at most once a minute), whose push reaches the page through the job's events |
 | `POST api/jobs/<ws>/<ticket>/merged-archive` | `{"confirm"?: string}` | `Execution.markMerged` (`sf handed-done --merged`, Merged — archive): a `handed_over` or `pushed` job marked merged (`merged_on_target`, `how: "user"`) and archived; result `{state, branch, archived, checkout?}`; neither origin nor the host is asked; every page gets the jobs again; `confirm`, when sent, is accepted and ignored on both ports; `409` for `invalid_state` and `runner_active` |
 | `POST api/jobs/<ws>/<ticket>/mr-merge` | `{}` | `Execution.mergeMergeRequest(ws, ticket)` (`sf mr merge`): result `{state, branch, mr, remote_branch}` (`remote_branch`: `{name, outcome: deleted|gone|kept, reason?}`); `409 mr_not_mergeable` with the host's reason, `409 mr_not_open`, `409 mr_check_failed` (the merge check), `409 runner_stopping` (the check was cancelled), and the codes above |
-| `POST api/jobs/<ws>/<ticket>/archive` | `{"confirm"?: string}` | `Execution.archiveFinished(ws, ticket)` (Archive of the job's page): `sf reset` for a `pushed`, `aborted` or `failed` job, its active Task file archived with it (`Setup.archiveTicket`); result `{archived, branch, checkout?}`; `409 invalid_state` for a live job; `confirm`, when sent, is accepted and ignored on both ports; every page gets the jobs again |
+| `POST api/jobs/<ws>/<ticket>/archive` | `{"confirm"?: string}` | `Execution.archiveFinished(ws, ticket)` (Archive of the job's page): `sf reset` for a `pushed`, `completed`, `aborted` or `failed` job, its active Task file archived with it (`Setup.archiveTicket`); result `{archived, branch, checkout?, nothing_made?, completed?, completion_note?}`; `409 invalid_state` for a live job; `confirm`, when sent, is accepted and ignored on both ports; every page gets the jobs again |
 | `POST api/jobs/<ws>/<ticket>/mr-status` | `{}` | `Execution.mergeRequestStatus(ws, ticket)` (`sf mr status`): result `{state, branch, mr, status?: {number, url, state, draft, mergeable, reason?, checks?, merge_commit?}, found?: {count}}` (`found` and a null `mr` without `status` for a job without a record looked up by its branch, SF-200); every page gets the jobs again, and the pages that show the job its detail (a merge request merged or closed on the host shows so at once) |
 | `POST api/workspaces` | `{"name": string, "path": string, "handoff"?: "checkout" \| "off", "color"?: <palette name>, "description"?: string, "app"?: string, "digest"?: {"track": boolean, "my_work": boolean}}` | `Setup.addWorkspace`: the rules of `sf workspace add`; `color` one of `blue`, `teal`, `green`, `olive`, `orange`, `red`, `purple`, `grey` (SF-084), anything else `400 invalid_body`; `description`, `app` and `digest` (SF-103; absent: none, the name, both off); result the workspace row |
 | `POST api/workspaces/<name>/edit` | `{"path": string, "description": string, "app": string, "handoff": "default" \| "checkout" \| "off", "color": "auto" \| <palette name>, "label"?: string, "digest": {"track": boolean, "my_work": boolean}}`, every key required but `label` | `Setup.editWorkspace` (SF-103): the fields replace the entry's (`""` removes description, app and label, `default` the handoff, `auto` the color; an absent `label` keeps the label, a label that is not one line of at most 24 characters is `workspace_invalid` (SF-281); `work_checkout` and `rules_skip` stay); the path checked as Add checks it; a path change while the workspace has a live job `409 workspace_busy`; result the workspace row |
@@ -7422,8 +7452,8 @@ and `in_progress` (SF-210, `inProgressOf` of `src/digest-jobs.ts`): your factory
 `my_work` workspaces not in a terminal state at the run, each `{workspace, app, ticket, title,
 state, stop_code, iteration, since}` (the Task copy's title, else the ticket; the stop's code while
 `needs_human`; `since` the job's `updated_at`), waiting for you first (`needs_human`,
-`ready_for_human_review`, `handed_over`), then running (`starting`, `working`, `awaiting_review`,
-`preparing_mr`), then `paused` and `waiting_limit`, each group oldest first. It is a snapshot,
+`ready_for_human_review`, `handed_over`), then running (`starting`, `working`, `running_step`,
+`awaiting_review`, `preparing_mr`), then `paused` and `waiting_limit`, each group oldest first. It is a snapshot,
 never sent to the model; a record without it reads as none. Records older than 60 days go at the next run.
 `GET api/digests` lists them (newest first, with counts from the Git data of the followed workspaces:
 landed, live branches not landed, and mine needing attention: not landed with shared files or more
@@ -7897,8 +7927,8 @@ A job's lead time (SF-219, `src/lead-time.ts`) is measured from its state change
   seconds), else it runs to now. The times are the log's own strings; an entry whose `ts` is
   not a date is skipped.
 - `seconds`: the time from each state change to the next (or the end) counts for the part of the
-  state changed to, in whole seconds: `working` (`starting`, `working`, `awaiting_review`,
-  `preparing_mr`), `waiting_for_user` (`needs_human`, `ready_for_human_review`), `in_user_hands`
+  state changed to, in whole seconds: `working` (`starting`, `working`, `running_step`,
+  `awaiting_review`, `preparing_mr`), `waiting_for_user` (`needs_human`, `ready_for_human_review`), `in_user_hands`
   (`handed_over`) and `parked` (`paused`, `waiting_limit`); `total` is their sum, so time in a
   state of no part (a name the factory does not know) counts nowhere.
 - `returns`: the changes to `working` right after a change to `ready_for_human_review` or

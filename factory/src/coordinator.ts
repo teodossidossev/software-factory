@@ -1,6 +1,6 @@
 // Stores the coordinator's status, questions and chat link in coordinator.json.
 // sf serve is the writer. It serializes updates and replaces the file atomically.
-// Answered receipts keep ticket and timing data for Goals without retaining question text.
+// Answered receipts keep ticket and timing data for Stats without retaining question text.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
@@ -328,7 +328,7 @@ export const COORDINATOR_COMMANDS = {
   },
   coordinatorAsk: {
     name: 'coordinator ask', args: ['<text...>'], flags: ['--workspace <workspace>', '--ticket <ticket>'],
-    description: `Put a question that waits for the user's answer in the coordinator's state (at most ${MAX_QUESTION_CHARS} characters, ${MAX_QUESTIONS} open; put -- before a text that starts with "-"); prints its id (q1, q2, ...); --workspace and --ticket, together: the ticket it is about (a registered workspace; the Task file may come later), counted on the Goals page once answered`,
+    description: `Put a question that waits for the user's answer in the coordinator's state (at most ${MAX_QUESTION_CHARS} characters, ${MAX_QUESTIONS} open; put -- before a text that starts with "-"); prints its id (q1, q2, ...); --workspace and --ticket, together: the ticket it is about (a registered workspace; the Task file may come later), counted in Stats once answered`,
     run: (_s, words, { workspace, ticket }) => {
       if ((typeof workspace === 'string') !== (typeof ticket === 'string')) {
         throw new FactoryError('bad_request', 'coordinator ask takes --workspace and --ticket together, or neither.');
@@ -338,7 +338,7 @@ export const COORDINATOR_COMMANDS = {
   },
   coordinatorAnswered: {
     name: 'coordinator answered', args: ['<id>'],
-    description: 'Take an answered question off the open ones; a receipt without its text stays (its ticket, when it was asked and answered) for the Goals page',
+    description: 'Take an answered question off the open ones; a receipt without its text stays (its ticket, when it was asked and answered) for Stats',
     run: (_s, [id = '']) => answerQuestion(serveStateDir(), id),
   },
   coordinatorLink: {

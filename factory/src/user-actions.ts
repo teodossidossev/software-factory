@@ -1,4 +1,4 @@
-// Records text-free user_action events for the Goals page. These records only observe actions.
+// Records text-free user_action events for the page Stats. These records only observe actions.
 // Record a Say after its prompt is sent and a Settle after the ledger is written.
 // Recording never throws on an append failure. Log it and try to mark the counts as partial.
 // Journaled events keep a saved record and are deduplicated by their tags on replay.
@@ -21,7 +21,7 @@ export const userActionGapLine = (workspace: string, ticket: string, action: 'sa
   `user actions: ${workspace}/${ticket}: ${action}: the action could not be recorded; it went on all the same`;
 
 export const userActionUnmarkedLine = (workspace: string, ticket: string, action: 'say' | 'settle'): string =>
-  `user actions: ${workspace}/${ticket}: ${action}: the gap could not be marked; the Goals page counts this job's actions as complete`;
+  `user actions: ${workspace}/${ticket}: ${action}: the gap could not be marked; Stats counts this job's actions as complete`;
 
 // Do not follow links when opening the gap file.
 async function markGap(jobs: Appender, workspace: string, ticket: string, action: 'say' | 'settle', ts: string): Promise<void> {

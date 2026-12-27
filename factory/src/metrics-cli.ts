@@ -20,7 +20,7 @@ export async function metrics(args: string[]): Promise<void> {
   console.log(values.json === true ? JSON.stringify(result, null, 2) : metricsLines(result).join('\n'));
 }
 
-// Keep these columns in the same order as the Goals page.
+// Keep these columns in the same order as the table on the page Stats.
 export const BUDGET_COLUMNS = ['Points', 'Provider', 'Unit', 'Observed', 'Measured', 'Measured share', 'Partial', 'Without usable measurements', 'Median', 'Warning', 'Stop', 'Reason'] as const;
 
 const cell = (value: number | string | null): string => (value === null ? '—' : String(value));

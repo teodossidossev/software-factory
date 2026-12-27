@@ -29,6 +29,26 @@ async function box(fx: Fixture, selector: string): Promise<{ x: number; y: numbe
   return found;
 }
 
+// The job's three tabs stand in one row inside the window, and the line under the active one lies on
+// the header's lower edge.
+async function jobTabsFit(fx: Fixture, width: number): Promise<void> {
+  const rows = await fx.page.locator('#jhead').getByRole('tab').evaluateAll((nodes) => nodes.map((node) => {
+    const { top, right, bottom } = node.getBoundingClientRect();
+    return { text: node.textContent!.trim().split(' ')[0], top, right, bottom };
+  }));
+  assert.deepEqual(rows.map(({ text }) => text), ['Stream', 'Changes', 'Merge']);
+  const head = await box(fx, '#jhead');
+  const edge = head.y + head.height;
+  assert.ok(rows.every(({ top, right, bottom }) => top === rows[0]!.top && right <= width && bottom <= edge && edge - bottom <= 2), JSON.stringify({ rows, edge }));
+}
+
+browserTest('phone: at 1280 px a job\'s three tabs stand on the header\'s lower edge', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 800 });
+  await fx.open(`${WS}/${JOBS.ready}/mr`);
+  await eventually(() => fx.page.locator('#mrTitle').inputValue(), MR_TITLE);
+  await jobTabsFit(fx, 1280);
+});
+
 for (const width of [360, 390, 768] as const) {
   browserTest(`phone (SF-119): at ${width} px the board, a stopped job's Stream with its explanation, Changes, Merge request and a planned ticket's page do not scroll sideways`, async (fx) => {
     await fx.page.setViewportSize({ width, height: width === 768 ? 1024 : 800 });
@@ -61,6 +81,12 @@ for (const width of [360, 390, 768] as const) {
     await fx.open(`${WS}/${JOBS.ready}/mr`);
     await eventually(() => fx.page.locator('#mrTitle').inputValue(), MR_TITLE);
     assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#scrMr .form2', '#mrMain', '#mrSide', '#mrActions']), []);
+    await jobTabsFit(fx, width);
+    const tabs = fx.page.locator('#jhead').getByRole('tablist', { name: 'Job screens' });
+    await tabs.getByRole('tab', { name: 'Changes' }).click();
+    await eventually(() => fx.page.locator('#tlist .trow').count(), 3);
+    await tabs.getByRole('tab', { name: 'Merge request' }).click();
+    await eventually(() => fx.page.locator('#mrTitle').inputValue(), MR_TITLE);
     // One column: the side panel under the text, as wide.
     const [text, side] = [await box(fx, '#mrMain'), await box(fx, '#mrSide')];
     assert.ok(side.y >= text.y + text.height, `side under the text: ${text.y}+${text.height} and ${side.y}`);

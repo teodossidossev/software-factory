@@ -56,8 +56,14 @@ Label example:
   keeps its button until the parts of Settings are pages, because its editor puts the focus there.
 - The bar leads to the Board, Stats, Digest, Worklog (while the daily worklog is on) and the menu
   Settings. Settings holds Workspaces, Workflows, Skills, Digest settings and Worklog settings. Each
-  is a page of its own, and its second line in the menu says how it stands now. Home and Goals are
-  going: until the Board and Stats show what they show, they stay in the bar.
+  is a page of its own, and its second line in the menu says how it stands now. Workflows and
+  Workspaces both count the workspaces: each has its workflow. Home and Goals are going: until the
+  Board and Stats show what they show, they stay in the bar.
+- The entry of the open page is marked, also for a page that belongs to it: the Board for a job, a
+  plan and an archived merge request, Settings for every page that its menu holds.
+- A menu opens with Enter, Space, Up and Down. Up and Down move in it, Home and End go to its ends,
+  Escape closes it and gives the focus back, Tab and a click outside close it. It opens on its first
+  entry, with Up on its last, and goes round at both ends.
 - A page has one link in the bar and one name. The name in the bar is the page's title. The
   browser's tab shows the count of what waits for the user, when something does, and then that name:
   "(3) Stats · Software Factory".
@@ -69,12 +75,17 @@ Label example:
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands under Working as "With the coordinator", and is not counted among the things that wait.
-- A page with unsaved changes asks before it is left.
-- After a change of page the focus is on the new page's title. The first tab stop of every page,
-  "Skip to the content", leads there too.
+- A page asks before it is left when unsaved changes would be lost. The texts of a merge request and
+  of a workflow stay until the browser's tab is closed or loaded again, and only that asks.
+- After a change of page the focus is on the new page's title, or on its first crumb where it has
+  crumbs. The link that opened the page can name another place: a card's action, a part of a page. The
+  first tab stop of every page, "Skip to the content", leads to the title or the crumb.
 - Escape closes what is open first: a menu, a panel, a job's view. The last Escape leads to the
-  Board.
+  Board, from the New ticket form to the page where it was opened.
 - Below 1100 px the bar shows the pages as one select, with the parts of Settings as a group in it.
+  A page that is no entry of its own, such as "Board › SF-12" or "New ticket", stands in it as a line
+  that cannot be chosen, so that every entry can.
+- These rules come in the four steps of ADR 0007. What a later step brings stays as it is until then.
 
 ## Board and job view
 

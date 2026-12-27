@@ -16,6 +16,7 @@ import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { OWN_COMMAND_HANDLER, type Step } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { sandboxStopMessage } from './agent-holds.js';
+import { STEP_RESULTS_ENV } from './earlier-results.js';
 import type { SettingsPort } from './ports.js';
 import { denialScope, reviewRedactor } from './review-denials.js';
 import type { ClaudeSettings } from './review-result-hooks.js';
@@ -110,7 +111,7 @@ function refusedStop(reason: CommandRefusalReason | undefined): { code: string; 
 
 type Failed = Pick<Extract<OwnStepOutcome, { ok: false }>, 'message' | 'command' | 'timedOut'>;
 
-export async function runOwnCommand(ports: WorkflowPorts & { settings: SettingsPort }, job: Job, step: Step, shell: string, signal: AbortSignal): Promise<OwnStepEnd> {
+export async function runOwnCommand(ports: WorkflowPorts & { settings: SettingsPort }, job: Job, step: Step, shell: string, signal: AbortSignal, earlier = '[]'): Promise<OwnStepEnd> {
   const { settings } = ports;
   const redactor = await reviewRedactor(settings, job);
   const guard = await commandGuardFor(ports, job, OWN_COMMAND_HANDLER);
@@ -125,7 +126,7 @@ export async function runOwnCommand(ports: WorkflowPorts & { settings: SettingsP
   // Keeps the end of the output as for the evidence of a test run: nothing shows of a line or a
   // private key that began before it.
   const tail = new OutputTail();
-  const run: TestRun = { command: shell, cwd: job.worktree, hidden: [], timeoutMs, signal, onOutput: (chunk) => tail.push(chunk), onFd3: () => void (ran = true) };
+  const run: TestRun = { command: shell, cwd: job.worktree, hidden: [], timeoutMs, signal, extraEnv: { [STEP_RESULTS_ENV]: earlier }, onOutput: (chunk) => tail.push(chunk), onFd3: () => void (ran = true) };
   const denials = await denialScope(settings, job, job.worktree).then(pathDenials).catch((error: unknown) => void console.error(error));
   const result = denials === undefined ? await guard.refuse(run) : await guard.run({ ...run, hidden: denials.sandbox.denyRead }, true);
   const lines = lastLines(logText(tail, redactor)?.text ?? WITHHELD, SHOWN_LINES, MAX_SUMMARY_CHARS);

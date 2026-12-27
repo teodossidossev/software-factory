@@ -25,3 +25,90 @@ export async function latestResults(jobs: JobStore, job: Job, { attempts, result
   }
   return latest;
 }
+
+// What the steps of a workspace's own workflow left for the one that runs next: the latest result of
+// each, oldest first, as the JSON text that a skill reads in its prompt and a command in
+// SF_STEP_RESULTS. The saved texts are redacted already.
+export const STEP_RESULTS_ENV = 'SF_STEP_RESULTS';
+// One variable of the environment can hold 128 KiB.
+export const MAX_STEP_RESULTS_BYTES = 64 * 1024;
+
+// The latest result of a step in the checkpoint, with what its visit saved. Where nothing was saved,
+// or its file cannot be read any more, the step's name and status are left.
+export interface StepLeft { step: string; status: ReviewResult['status']; saved: ReviewResult | undefined }
+
+interface Comment { path: string | null; line: number | null; text: string }
+interface EarlierStep {
+  step: string;
+  status: ReviewResult['status'];
+  exit_code?: number | null;
+  answer?: 'yes' | 'no';
+  error?: string;
+  // null when it found no place, or is lost.
+  summary: string | null;
+  comments: Comment[];
+  comments_left_out?: number;
+}
+
+// Without a "<", no saved word can end the block of the prompt that holds this text.
+const json = (value: unknown): string => JSON.stringify(value).replaceAll('<', '\\u003c');
+
+const bytes = (value: unknown): number => Buffer.byteLength(json(value));
+
+type Texts = Pick<EarlierStep, 'error' | 'summary' | 'comments'>;
+
+// The entry with these of its texts; the comments that are not among them are counted.
+function entryOf({ step, status, saved }: StepLeft, { error, summary, comments }: Texts): EarlierStep {
+  const { exit_code: code, answer, left_out: dropped = 0 } = saved?.own ?? {};
+  const out = dropped + (saved?.findings.length ?? 0) - comments.length;
+  return {
+    step, status, ...(code === undefined ? {} : { exit_code: code }), ...(answer === undefined ? {} : { answer }),
+    ...(error === undefined ? {} : { error }), summary, comments, ...(out === 0 ? {} : { comments_left_out: out }),
+  };
+}
+
+// The entry before its texts. A summary that is no longer than the null in its place, such as an
+// empty one, needs no room and stands from the start.
+function bare(left: StepLeft): EarlierStep {
+  const summary = left.saved?.own?.summary ?? null;
+  return entryOf(left, { summary: bytes(summary) <= bytes(null) ? summary : null, comments: [] });
+}
+
+// The steps come oldest first. The newest ones take the room first, all for their entries and then
+// each for its texts. A text takes the bytes by which its entry grows.
+export function stepResultsText(steps: readonly StepLeft[]): string {
+  // Two brackets, and a comma for each entry but one.
+  let room = MAX_STEP_RESULTS_BYTES - 1;
+  const fits = (size: number): boolean => {
+    if (size > room) {
+      return false;
+    }
+    room -= size;
+    return true;
+  };
+  const newest = steps.toReversed();
+  const over = newest.findIndex((left) => !fits(bytes(bare(left)) + 1));
+  return json(newest.slice(0, over === -1 ? newest.length : over).map((left): EarlierStep => {
+    let entry = bare(left);
+    const add = (text: Partial<Texts>): boolean => {
+      const grown = entryOf(left, { ...entry, ...text });
+      if (!fits(bytes(grown) - bytes(entry))) {
+        return false;
+      }
+      entry = grown;
+      return true;
+    };
+    const { error = null, summary = null } = left.saved?.own ?? {};
+    if (error !== null) {
+      add({ error });
+    }
+    add({ summary });
+    // The first comment without room ends them, so none is missing in between.
+    for (const { path, line, text } of left.saved?.findings ?? []) {
+      if (!add({ comments: [...entry.comments, { path, line, text }] })) {
+        break;
+      }
+    }
+    return entry;
+  }).toReversed());
+}

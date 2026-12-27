@@ -157,6 +157,12 @@ that copies `git checkout <branch>`.
 - **Merge request** (`m`): the branch, the base, the MR title and description, editable before the
   push; available once Clean wrote the MR text ([Review and merge](review-and-merge.md#editing-the-mr-text)).
 
+**A workflow of your own without code** ([A workflow of your own](planning.md#a-workflow-of-your-own))
+has its steps in a row above the Stream: what became of each, how many times it ran, when it runs
+only under a condition, and where a pass or a fail leads. The name of a step brings its latest entry
+in the Stream into view. A long row is folded around the step in place, and **Show all** opens it. The
+card on the Board says which step it is ("Usability is running", "step 1 of 2").
+
 At the bottom, the **composer**: the message box and the actions that apply now (the first one is
 the primary action; one that is off says why when you hover it).
 

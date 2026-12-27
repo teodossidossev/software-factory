@@ -953,6 +953,13 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   runs a command again by itself, not even where `limits.technical_failure_retries` allows it for a
   session; only Retry does. When the sandbox refused it, the command never ran, and Retry runs it
   for the first time.
+- **A person's word on such a command** (`src/execution/own-answer.ts`). At `own_command_unknown` `sf
+  answer`, and It passed and It failed on the page, say how the command ended, and nothing runs again:
+  yes is a pass and no a failure, whose transition for `fail` may lead on; without one the job stops at
+  `own_command_failed`. The words are the step's summary, redacted. The page sends the time of the stop
+  it showed, and an answer to an older one is refused. The visit stays open until the answer is saved:
+  when a runner ends in between, or the save fails, the job stops there again and says so, and a runner
+  that ends after it goes on from the saved answer.
 - **The form of the merge request** (`src/mr-form.ts`). `title` and `template` of the step with the
   handler `mr_text`, and of no other. `title` is one line with the words `{summary}` (once), `{type}`
   and `{ticket}`; `template` is Markdown whose `## ` headings, all of them, in their order and no

@@ -130,7 +130,7 @@ stateDiagram-v2
     needs_human --> needs_human: mr_retry, push, fix, repair_handover
     needs_human --> ready_for_human_review: repair_handover
     needs_human --> pushed: push
-    needs_human --> running_step: retry_step
+    needs_human --> running_step: retry_step, answer_step
     needs_human --> aborted: abort
 
     paused --> working: resume

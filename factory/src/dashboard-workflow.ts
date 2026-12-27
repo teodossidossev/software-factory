@@ -22,7 +22,7 @@ import {
   type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
-import { settingsLabel, SHARED_FILE } from './workflow-source.js';
+import { isOwnFile, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply } from './workspace-engine.js';
 
 export type WorkflowViewGroup = { type: 'group'; id: string; kind: 'sequential' | 'parallel'; join: 'all_pass' | null; parent: string | null };
@@ -185,9 +185,10 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 // YAML line ranges are one-based and inclusive.
 // Check and Save return the workspaces affected by a shared draft in selection.reach.
 // The page's GET returns the reach of saved shared settings in form.reach.
+// own_file is the label of the workspace's own workflow when its settings extend one.
 export type WorkflowViewSelection =
   | {
-    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
+    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean; own_file?: string;
     planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits; job_limits: WorkflowViewJobLimits;
     job_reviews: WorkflowViewJobReviews; settings: WorkflowViewSetting[];
@@ -474,7 +475,8 @@ function diagnosticOf(error: unknown, workspace: string): WorkflowViewDiagnostic
     return { message: UNLOADED, file: null, line: null, column: null, problems: 1 };
   }
   const first = error.diagnostics[0];
-  const file = first === undefined ? null : [settingsLabel(workspace), settingsLabel(SHARED_FILE)].includes(first.file) || TEMPLATE_LABEL.test(first.file) ? first.file : null;
+  const shown = (label: string): boolean => [settingsLabel(workspace), settingsLabel(SHARED_FILE)].includes(label) || isOwnFile(label, workspace) || TEMPLATE_LABEL.test(label);
+  const file = first !== undefined && shown(first.file) ? first.file : null;
   return { message: workspace === SHARED_FILE ? SHARED_INVALID : INVALID, file, line: first?.line ?? null, column: first?.column ?? null, problems: Math.max(1, error.diagnostics.length) };
 }
 
@@ -526,7 +528,7 @@ export function projectWorkflowView(
   );
   const landing = landingOf(workflow.landing, entry, projected.fileOf);
   return {
-    workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined,
+    workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined, ...(loaded.own === true ? { own_file: loaded.template } : {}),
     ...values, ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config), settings: settingsOf(drawn, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }

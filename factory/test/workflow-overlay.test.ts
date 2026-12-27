@@ -1040,3 +1040,33 @@ test('a workspace\'s Save waits while the shared file\'s lock is held and is the
     assert.deepEqual((await readdir(join(root, 'workflows'))).filter((name) => !name.endsWith('.yaml')), []);
   }
 });
+
+// ---------- A draft that extends a workflow of the workspace's own ----------
+
+test('a fault in the workspace\'s own workflow that a draft extends: Preview and Save name that file with its line and column and mark no place in the draft; one of the draft is told at its place there', async () => {
+  const { root, service } = await sharing('ov-own', { app: {} }, { app: STARTER });
+  const own = join(root, 'workflows', 'app', 'readers.yaml');
+  await mkdir(join(own, '..'));
+  const sound = 'schema_version: 1\nid: readers\nflow:\n  id: job\n  kind: sequential\n  children:\n    - {id: first, action: skill, skills: [tdd]}\n';
+  const draft = 'schema_version: 1\nextends: readers\n';
+  for (const [text, message] of [
+    [sound.replace('skills: [tdd]', 'skills: [missing]'), 'workflows/app/readers.yaml:7:43: Skill 1 is not installed (sf skills lists the installed ones).'],
+    [sound.replace('action: skill', 'action: message'), 'workflows/app/readers.yaml:7:19: Use the read-only skill action.'],
+    [sound.replace('id: readers', 'id: other'), 'workflows/app/readers.yaml:2:1: Set id to match the file name without .yaml.'],
+  ] as const) {
+    await writeFile(own, text);
+    assert.deepEqual(await previewWorkflowOverlay('app', draft, service), refused(message));
+    await assert.rejects(saveWorkflowOverlay('app', draft, sha(STARTER), service), refusal('overlay_invalid', message));
+    assert.equal(await textOf(root, 'app'), STARTER);
+  }
+  // A file that cannot be read has no place.
+  await rm(own);
+  await mkdir(own);
+  assert.deepEqual(await previewWorkflowOverlay('app', draft, service), refused('workflows/app/readers.yaml: The workflow file is not a regular file.'));
+  await rm(own, { recursive: true });
+
+  await writeFile(own, sound);
+  assert.deepEqual(await previewWorkflowOverlay('app', `${draft}steps:\n  first: {findings: fix}\n`, service), refused('Use findings: comments. This workflow has no Fix step.', 4, 11));
+  const saved = await saveWorkflowOverlay('app', draft, sha(STARTER), service);
+  assert.deepEqual([saved.sha256, await textOf(root, 'app')], [sha(draft), draft]);
+});

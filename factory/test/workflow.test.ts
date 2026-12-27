@@ -19,10 +19,12 @@
 // Last, the template's landing, the stages after the job,
 // and a workspace's messages after the merge in it (the action message): where they load, each refusal at
 // its line, their absence from the snapshot and the warning of a name without an address.
+// And the workflows that a workspace writes itself (workflows/<workspace>/<id>.yaml): what the short
+// file leaves out, each refusal at its line, unsafe files, sf workflow validate and the page's data.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -31,7 +33,7 @@ import { createHash } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { socketCommand } from '../src/commands.js';
 import { type Config, settingSources } from '../src/config.js';
-import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings, type WorkflowViewConfig } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, projectWorkflowView, readWorkflowView, workflowCheckSettings, type WorkflowViewConfig } from '../src/dashboard-workflow.js';
 import { loadEnvFile } from '../src/env-file.js';
 import type { SkillList } from '../src/planning-skills.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
@@ -316,16 +318,22 @@ test('classic: executors, actions with their settings by source name, commands, 
   assert.deepEqual([TEST_FIX_ROUNDS, E2E_FIX_ROUNDS], [2, 2]);
 });
 
-test('the JSON Schema file is the runtime schema\'s, byte for byte: Draft 2020-12, its $id, a oneOf of template and overlay', async () => {
+test('the JSON Schema file is the runtime schema\'s, byte for byte: Draft 2020-12, its $id, an anyOf of template, overlay and a workspace\'s own workflow', async () => {
   const schema = workflowJsonSchema();
   const file = await readFile(join(PACKAGE, 'workflows', 'workflow-v1.schema.json'), 'utf8');
   assert.equal(file, `${JSON.stringify(schema, null, 2)}\n`, 'workflows/workflow-v1.schema.json is stale: npm run workflow-schema');
   assert.equal(schema.$schema, 'https://json-schema.org/draft/2020-12/schema');
   assert.equal(schema.$id, 'urn:software-factory:workflow:v1');
-  const options = schema.oneOf as { required: string[] }[];
-  assert.equal(options.length, 2);
+  const options = schema.anyOf as { required: string[]; properties: Record<string, { required?: string[] }> }[];
+  assert.equal(options.length, 3);
   assert.deepEqual(options[0]!.required, ['schema_version', 'id', 'bindings', 'limits', 'flow']);
   assert.deepEqual(options[1]!.required, ['schema_version', 'extends']);
+  // The third form: no stages, and neither the bindings nor a core limit nor a step's executor is asked for.
+  assert.deepEqual(options[2]!.required, ['schema_version', 'id', 'flow']);
+  assert.deepEqual(Object.keys(options[0]!.properties).filter((field) => !Object.hasOwn(options[2]!.properties, field)), ['planning', 'landing']);
+  assert.deepEqual([options[0]!.properties.limits!.required, options[2]!.properties.limits!.required], [['iterations', 'cost_usd', 'codex_tokens'], undefined]);
+  const steps = ['node', 'own_node'].map((name) => (schema.$defs as Record<string, { oneOf: { required?: string[] }[] }>)[name]!.oneOf.at(-1)!.required);
+  assert.deepEqual(steps, [['id', 'executor', 'action'], ['id', 'action']]);
   // Facts and every ports list refuse repeats, as the runtime schema does.
   const template = options[0] as unknown as { properties: { facts: { uniqueItems?: boolean } } };
   assert.equal(template.properties.facts.uniqueItems, true);
@@ -341,7 +349,7 @@ test('the JSON Schema file is the runtime schema\'s, byte for byte: Draft 2020-1
     }
   };
   walk(schema);
-  assert.equal(portsLists.length, 3, 'a template step\'s, a patch\'s and an inserted step\'s ports');
+  assert.equal(portsLists.length, 4, 'a template step\'s, a patch\'s, an inserted step\'s and an own workflow\'s step\'s ports');
   for (const ports of portsLists) {
     assert.equal((ports as { uniqueItems?: boolean }).uniqueItems, true);
   }
@@ -932,9 +940,11 @@ test('sf workflow validate reads the environment file first: its SF_REVIEW decid
   const broken = await validated(undefined, { env: 'not a SENTINEL line\n' });
   refusedWith(broken, 'sf: machine.env: Not a KEY=VALUE line: line 1.');
   refusedWith(sf(['workflow', 'validate', 'Bad_Name'], broken.config), 'sf: machine.env: Not a KEY=VALUE line: line 1.');
-  for (const args of [['workflow', 'validate'], ['workflow', 'validate', 'demo', 'extra'], ['workflow', 'check', 'demo']]) {
+  // The form with an ID reads it too.
+  refusedWith(sf(['workflow', 'validate', 'demo', 'quick-look'], broken.config), 'sf: machine.env: Not a KEY=VALUE line: line 1.');
+  for (const args of [['workflow', 'validate'], ['workflow', 'validate', 'demo', 'quick-look', 'extra'], ['workflow', 'check', 'demo']]) {
     const wrong = sf(args, broken.config);
-    assert.deepEqual([wrong.status, wrong.stdout, wrong.stderr.split('\n')[0]], [2, '', 'sf: workflow needs validate <workspace>.'], args.join(' '));
+    assert.deepEqual([wrong.status, wrong.stdout, wrong.stderr.split('\n')[0]], [2, '', 'sf: workflow needs validate <workspace> [<id>].'], args.join(' '));
   }
   refusedWith(await validated(undefined, { extra: { ...REVIEWERS, SF_CLAUDE: 'claude' } }), 'sf: SF_CLAUDE must be an absolute path.');
 });
@@ -948,8 +958,8 @@ test('no word chooses the engine of a workspace or of a job: sf workflow engine,
     .map((entry) => join(entry.parentPath, entry.name)).sort().map(async (path) => [path, await readFile(path, 'utf8')]));
   const before = await files();
   for (const [args, message] of [
-    [['workflow', 'engine', 'app'], 'workflow needs validate <workspace>.'],
-    [['workflow', 'engine', 'app', 'classic'], 'workflow needs validate <workspace>.'],
+    [['workflow', 'engine', 'app'], 'workflow needs validate <workspace> [<id>].'],
+    [['workflow', 'engine', 'app', 'classic'], 'workflow needs validate <workspace> [<id>].'],
     [['start', 'app', 'T-1', '--workflow-canary'], 'start needs <workspace> <ticket>.'],
   ] as const) {
     const result = sf([...args], config, { SF_STATE_DIR: state });
@@ -1859,16 +1869,16 @@ test('sf workflow validate: registry failures name workspaces.json only, exit 1'
 
 test('sf workflow: wrong arguments and invalid names are usage errors with the help, exit 2; sf help lists the command', async () => {
   const config = await registered();
-  for (const args of [['workflow'], ['workflow', 'validate'], ['workflow', 'check', 'demo'], ['workflow', 'validate', 'demo', 'extra'], ['workflow', 'validate', 'Bad_Name'], ['workflow', 'validate', '../demo'], ['workflow', 'validate', '--help']]) {
+  for (const args of [['workflow'], ['workflow', 'validate'], ['workflow', 'check', 'demo'], ['workflow', 'validate', 'demo', 'quick-look', 'extra'], ['workflow', 'validate', 'demo', 'Quick'], ['workflow', 'validate', 'demo', '../quick'], ['workflow', 'validate', 'Bad_Name'], ['workflow', 'validate', '../demo'], ['workflow', 'validate', '--help']]) {
     const result = sf(args, config);
     assert.equal(result.status, 2, args.join(' '));
     assert.equal(result.stdout, '');
-    assert.match(result.stderr, /^sf: (workflow needs validate <workspace>\.|the workspace name must be .+\.)\n\nUsage:\n/, args.join(' '));
-    assert.ok(result.stderr.includes('\n  sf workflow validate <workspace>  '), args.join(' '));
+    assert.match(result.stderr, /^sf: (workflow needs validate <workspace> \[<id>\]\.|the (workspace name|workflow ID) must .+\.)\n\nUsage:\n/, args.join(' '));
+    assert.ok(result.stderr.includes('\n  sf workflow validate <workspace> [<id>]  '), args.join(' '));
   }
   const help = sf(['help'], config);
   assert.equal(help.status, 0);
-  assert.ok(help.stdout.includes('\n  sf workflow validate <workspace>                      Check the workspace\'s workflow'));
+  assert.ok(help.stdout.includes('\n  sf workflow validate <workspace> [<id>]               Check the workspace\'s workflow'));
 });
 
 // A Task file's text with extra front-matter lines.
@@ -1954,14 +1964,17 @@ test('Task input: malformed entries, blank values, repeats, invalid IDs, fields 
   }
 });
 
-test('selection: classic by default, a Task\'s workflow names an installed template, and with an overlay the one it extends', async () => {
+test('selection: classic by default; a Task\'s workflow names an installed template, with the settings\' changes when they extend it; a name that nobody has is refused at the Task\'s field', async () => {
+  const unknown = 'No workflow of this workspace and no template has this name.';
   const bare = await settings();
   assert.equal((await loadWorkflow('demo', bare, taskWorkflow(taskText()))).template, 'classic.yaml');
   assert.equal((await loadWorkflow('demo', bare, taskWorkflow(taskText('workflow: classic')))).template, 'classic.yaml');
-  assert.deepEqual(await failure(async () => loadWorkflow('demo', bare, taskWorkflow(taskText('workflow: missing'), TASK))), [`${TASK}: workflow: Unknown template.`]);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', bare, taskWorkflow(taskText('workflow: missing'), TASK))), [`${TASK}: workflow: ${unknown}`]);
   const overlay = await settings('schema_version: 1\nextends: classic\n');
   assert.equal((await loadWorkflow('demo', overlay, taskWorkflow(taskText('workflow: classic')))).overlay, 'workflows/demo.yaml');
-  assert.deepEqual(await failure(async () => loadWorkflow('demo', overlay, taskWorkflow(taskText('workflow: other'), TASK))), [`${TASK}: workflow: The workflow must be the template the workspace file extends.`]);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', overlay, taskWorkflow(taskText('workflow: other'), TASK))), [`${TASK}: workflow: ${unknown}`]);
+  // The word for the shared settings is no workflow.
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', overlay, taskWorkflow(taskText('workflow: shared'), TASK))), [`${TASK}: workflow: ${unknown}`]);
 });
 
 test('precedence: the template, the overlay, then the Task; each layer checked and listed, a Task without overrides adds none', async () => {
@@ -2446,7 +2459,7 @@ test('a preview on the builtin handover step: its defaults filled in, kept by th
   assert.deepEqual(handoverOf(explicit.workflow).preview, { command: 'preview', port: 1024, readiness_path: '/health/ready', timeout_ms: 120000 });
   // Generated and runtime schemas agree: the overlay's patch has it, a template step does not.
   const schema = workflowJsonSchema();
-  const patchProperties = ((schema.oneOf as Array<{ properties: Record<string, { additionalProperties?: { properties: Record<string, unknown> } }> }>)[1]!.properties.steps!.additionalProperties!.properties);
+  const patchProperties = ((schema.anyOf as Array<{ properties: Record<string, { additionalProperties?: { properties: Record<string, unknown> } }> }>)[1]!.properties.steps!.additionalProperties!.properties);
   assert.deepEqual(Object.keys(patchProperties.preview as { properties: object }).includes('properties'), true);
   assert.deepEqual(Object.keys((patchProperties.preview as { properties: object }).properties), ['command', 'port', 'readiness_path', 'timeout_ms']);
   assert.equal(JSON.stringify((schema.$defs as Record<string, unknown>).node).includes('preview'), false);
@@ -2498,7 +2511,7 @@ test('a preview\'s readiness path has exactly one leading slash and no backslash
   }
   // The generated JSON Schema carries only the pattern's source, no flag. Compiled without a flag (a
   // plain JSON Schema consumer) and with the Unicode flag, it accepts and refuses the same paths as the runtime.
-  const patch = (workflowJsonSchema().oneOf as Array<{ properties: Record<string, { additionalProperties: { properties: Record<string, { properties: Record<string, { pattern?: string }> }> } }> }>)[1]!;
+  const patch = (workflowJsonSchema().anyOf as Array<{ properties: Record<string, { additionalProperties: { properties: Record<string, { properties: Record<string, { pattern?: string }> }> } }> }>)[1]!;
   const source = patch.properties.steps!.additionalProperties.properties.preview!.properties.readiness_path!.pattern!;
   for (const compiled of [new RegExp(source), new RegExp(source, 'u')]) {
     for (const path of accepted) assert.equal(compiled.test(path), true, `/${compiled.flags} ${JSON.stringify(path)}`);
@@ -2565,7 +2578,7 @@ const loadSkills = async (root: string, task?: string, members = installed): Pro
 test('skills: the schema shares one ordered, unique ID list between steps and overlay patches, and the JSON Schema says so', () => {
   const schema = JSON.stringify(workflowJsonSchema());
   const lists = schema.match(/"skills":\{"type":"array","items":\{"type":"string","pattern":"\^\[a-z\]\[a-z0-9_-\]\*\$"\},"uniqueItems":true\}/g) ?? [];
-  assert.equal(lists.length, 10, 'a template step\'s skills and the three of a template\'s planning stage, an overlay patch\'s, an inserted step\'s and the overlay\'s four lists of the planning');
+  assert.equal(lists.length, 11, 'a template step\'s skills and the three of a template\'s planning stage, an overlay patch\'s, an inserted step\'s, the overlay\'s four lists of the planning and an own workflow\'s step\'s');
   assert.ok(PATCH_FIELDS.includes('skills'));
 });
 
@@ -2777,7 +2790,7 @@ test('the budget fuse\'s switch: limits.calibrated_budget defaults to false (cla
     assert.deepEqual(lines.map((line) => line.replace(/^workflows\/demo\.yaml:\d+:\d+: /, '')), ['limits.calibrated_budget: Required field is missing.']);
   }
   // The generated schema: both files' limits take it (optional), the overlay's beside the resolved limits, at least one field in all.
-  const options = workflowJsonSchema().oneOf as Array<{ properties: { limits: { properties: Record<string, { type?: string }>; required?: string[]; additionalProperties?: boolean; minProperties?: number } } }>;
+  const options = workflowJsonSchema().anyOf as Array<{ properties: { limits: { properties: Record<string, { type?: string }>; required?: string[]; additionalProperties?: boolean; minProperties?: number } } }>;
   assert.equal(options[0]!.properties.limits.properties.calibrated_budget!.type, 'boolean');
   assert.ok(!(options[0]!.properties.limits.required ?? []).includes('calibrated_budget'));
   const overlaid = options[1]!.properties.limits;
@@ -2960,9 +2973,9 @@ test('a file\'s quick fix sizes and minutes of a hung command: each alone and wi
       assert.deepEqual(await failure(() => buildWorkflow('mini', own)), [`mini.yaml:${at(own, field)}: limits.${field}: ${message}`], own);
     }
   }
-  const options = workflowJsonSchema().oneOf as Array<{ properties: { limits: { properties: Record<string, unknown> } } }>;
+  const options = workflowJsonSchema().anyOf as Array<{ properties: { limits: { properties: Record<string, unknown> } } }>;
   const bounds = (minimum: number, maximum: number) => ({ type: 'integer', minimum, maximum });
-  assert.deepEqual(options.map(({ properties: { limits } }) => WORK_LIMITS.map((name) => limits.properties[name])), Array(2).fill([bounds(1, 100_000), bounds(1, 100_000), bounds(0, 60)]));
+  assert.deepEqual(options.map(({ properties: { limits } }) => WORK_LIMITS.map((name) => limits.properties[name])), Array(3).fill([bounds(1, 100_000), bounds(1, 100_000), bounds(0, 60)]));
 });
 
 test('a workflow claim freezes the quick fix sizes and the minutes of a hung command, each on its own: the own file\'s, the shared one\'s, an explicit setting (the environment file\'s and 0 too), the template\'s, the factory\'s; a Config without them counts as 30, 2 and 10', async () => {
@@ -3019,8 +3032,8 @@ test('limits.technical_failure_retries: 0 to 3 in a template and in a settings f
   assert.deepEqual([frozen.payload.workflow.limits.technical_failure_retries, frozen.payload.resolved_limits, technicalRetries(frozen.payload.workflow.limits)], [2, LIMIT_NAMES, 2]);
   const { payload } = await claimed(await limitConfig({}));
   assert.deepEqual([Object.hasOwn(payload.workflow.limits, field), technicalRetries(payload.workflow.limits), technicalRetries({ technical_failure_retries: 0 })], [false, 1, 0]);
-  const options = workflowJsonSchema().oneOf as Array<{ properties: { limits: { properties: Record<string, unknown> } } }>;
-  assert.deepEqual(options.map((option) => option.properties.limits.properties[field]), Array(2).fill({ type: 'integer', minimum: 0, maximum: 3, default: 1 }));
+  const options = workflowJsonSchema().anyOf as Array<{ properties: { limits: { properties: Record<string, unknown> } } }>;
+  assert.deepEqual(options.map((option) => option.properties.limits.properties[field]), Array(3).fill({ type: 'integer', minimum: 0, maximum: 3, default: 1 }));
 });
 
 test('resolveLimits: each limit with its source; a limit the template omits takes the factory\'s default, and a Config without sources sets nothing', async () => {
@@ -3294,8 +3307,8 @@ test('the form of the merge request outside the loader: sf workflow validate giv
   const offered = view.nodes.flatMap((node) => (node.type === 'step' ? node.overlay_paths : [])).filter((path) => /\.(?:title|template)$/.test(path));
   assert.deepEqual(offered, ['steps.mr_text.title', 'steps.mr_text.template']);
 
-  // A template's step, a settings file's change of one and the step it inserts.
-  assert.equal(JSON.stringify(workflowJsonSchema()).split('"title":{"type":"string"},"template":{"type":"string"}').length - 1, 3);
+  // A template's step, a settings file's change of one, the step it inserts and an own workflow's step.
+  assert.equal(JSON.stringify(workflowJsonSchema()).split('"title":{"type":"string"},"template":{"type":"string"}').length - 1, 4);
 });
 
 // ---------- A workspace's own step after Implement (the action skill) ----------
@@ -3652,6 +3665,401 @@ test('sf workflow validate warns of a message without an https address in secret
   assert.equal(await said({ extra: { ...REVIEWERS, SF_TEAM_SECRET: good!, SF_BOSS_SECRET: good! } }), `${team}${boss}`);
   // After the warning of a missing test command.
   assert.equal(await said({ entry: { test_command: undefined } }), `warning: ${NO_TEST_COMMAND_WARNING}\n${team}${boss}`);
+});
+
+// ---------- A workspace's own workflow (workflows/<workspace>/<id>.yaml) ----------
+
+const LOOK = `schema_version: 1
+id: quick-look
+flow:
+  id: readers
+  kind: sequential
+  children:
+    - {id: first, action: skill, skills: [code-review]}
+    - {id: second, action: skill, skills: [tdd], when: {result: first, status: pass}}
+`;
+// A group inside the flow, conditions at two places and an edge of each kind.
+const NESTED = `schema_version: 1
+id: quick-look
+flow:
+  id: readers
+  kind: sequential
+  children:
+    - {id: pair, kind: sequential, children: [{id: first, action: skill, skills: [tdd]}, {id: second, action: skill, skills: [tdd]}]}
+    - {id: third, action: skill, skills: [tdd], when: {result: first, status: pass}}
+transitions:
+  - {id: forward, from: {node: first, status: fail}, to: third, when: {result: first, status: fail}}
+  - {id: again, from: {node: third, status: fail}, to: first, cap: 1}
+`;
+const LOOK_FILE = 'workflows/demo/quick-look.yaml';
+const lookTask = taskText('workflow: quick-look');
+const lookMembers = async (): Promise<ReadonlySet<string>> => new Set(['code-review', 'tdd']);
+const STATUS_WORDS = 'Write status: pass or status: fail. A step passes also when it has comments.';
+const FORWARD_WORDS = 'After a pass the workflow only goes forward. Name a later step, or go back on status: fail.';
+const PAUSE_WORDS = 'If this step still fails after the automatic tries, the job pauses for a person. Add a failure transition to send it to another step.';
+const NAME_WORDS = 'Begin the name with a small letter and use small letters, digits, _ and -. The names classic and shared are taken.';
+
+async function putOwn(root: string, text = LOOK, id = 'quick-look'): Promise<string> {
+  const path = join(root, 'workflows', 'demo', `${id}.yaml`);
+  await mkdir(join(path, '..'), { recursive: true });
+  await writeFile(path, text);
+  return path;
+}
+const loadLook = (root: string) => loadWorkflow('demo', root, taskWorkflow(lookTask, TASK), undefined, undefined, lookMembers);
+const freezeLook = async (root: string, config: Config) => parseSnapshot(await prepareWorkflowSnapshot(WORKSPACE, config, lookTask, undefined, root, { members: lookMembers }), 'workflow');
+
+// A registered settings folder with the two skills installed, and sf workflow validate on it: the exit
+// code, the ids of the printed documents, the lines on stderr and the output.
+async function ownWorld(own?: string, entry: Record<string, unknown> = {}): Promise<{ root: string; validate: (id?: string, extra?: Record<string, string>) => { status: number | null; ids: string[]; lines: string[]; stdout: string } }> {
+  const root = await registered(own, JSON.stringify({ workspaces: { demo: { read_checkout: '/nonexistent', ...entry } } }));
+  for (const name of ['tdd', 'code-review']) {
+    await mkdir(join(root, 'agents', 'skills', name), { recursive: true });
+    await writeFile(join(root, 'agents', 'skills', name, 'SKILL.md'), `---\nname: ${name}\n---\n`);
+  }
+  await writeFile(join(root, 'agents', '.skill-lock.json'), JSON.stringify({ version: 3, skills: { tdd: {}, 'code-review': {} } }));
+  return {
+    root, validate: (id, extra = {}) => {
+      const { status, stdout, stderr } = sf(['workflow', 'validate', 'demo', ...(id === undefined ? [] : [id])], root, { ...REVIEWERS, SF_SKILLS_DIR: join(root, 'agents', 'skills'), ...extra });
+      return { status, stdout, lines: stderr.split('\n').slice(0, -1), ids: stdout === '' ? [] : stdout.split(/^---\n/m).map((text) => (parseYaml(text) as { id: string }).id) };
+    },
+  };
+}
+
+test('an own workflow: what the short file leaves out is filled in, and the short file and the whole one that it stands for give the same job; a template leaves out nothing more', async () => {
+  const root = await settings();
+  await putOwn(root);
+  const loaded = await loadLook(root);
+  const { workflow } = loaded;
+  assert.deepEqual([loaded.template, loaded.own, loaded.overlayLimits, workflow.facts, workflow.planning, workflow.landing], [LOOK_FILE, true, undefined, [], undefined, undefined]);
+  assert.deepEqual(workflow.limits, { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: false });
+  assert.deepEqual(workflow.flow.children, [
+    { id: 'first', executor: 'claude', action: 'skill', skills: ['code-review'], findings: 'comments' },
+    { id: 'second', executor: 'claude', action: 'skill', skills: ['tdd'], when: { result: 'first', status: 'pass' }, findings: 'comments' },
+  ]);
+  const { bindings } = (await loadWorkflow('demo', root)).workflow;
+  assert.deepEqual(workflow.bindings, { executors: { claude: bindings.executors!.claude, builtin: bindings.executors!.builtin }, actions: { skill: bindings.actions!.skill, message: bindings.actions!.message } });
+  const config = await limitConfig({});
+  const short = await freezeLook(root, config);
+  await putOwn(root, workflowYaml(workflow));
+  assert.deepEqual(await freezeLook(root, config), short);
+  // Neither a template nor a settings file has the short form.
+  const missing = 'Required field is missing.';
+  assert.deepEqual(failureSync(() => buildWorkflow('quick-look', LOOK)).map((line) => line.replace(/^quick-look\.yaml:\d+:\d+: /, '')), [`bindings: ${missing}`, `limits: ${missing}`, `flow.children.0.executor: ${missing}`, `flow.children.1.executor: ${missing}`]);
+});
+
+test('an own workflow: a binding of the file replaces the one of its name whole and the others stay; it may bind another action to the read-only handler and a decision for a reached cap', async () => {
+  const root = await settings();
+  const { bindings } = (await loadWorkflow('demo', root)).workflow;
+  const text = LOOK.replace('second, action: skill', 'second, action: scan').concat(`bindings:
+  executors: {reader: {kind: agent, handler: claude}}
+  actions:
+    skill: {executor: claude, handler: skill}
+    scan: {executor: reader, handler: skill, settings: {model: SF_MODEL}}
+  decisions: {caps: {category_handler: cap_reached, mode: human, rule_version: v1, actions: {stop: stop}}}
+`);
+  await putOwn(root, text);
+  const { workflow } = await loadLook(root);
+  assert.deepEqual(workflow.bindings, {
+    executors: { claude: bindings.executors!.claude, builtin: bindings.executors!.builtin, reader: { kind: 'agent', handler: 'claude' } },
+    actions: { skill: { executor: 'claude', handler: 'skill' }, message: bindings.actions!.message, scan: { executor: 'reader', handler: 'skill', settings: { model: 'SF_MODEL' } } },
+    decisions: { caps: { category_handler: 'cap_reached', mode: 'human', rule_version: 'v1', actions: { stop: 'stop' } } },
+  });
+  // A step that leaves out its executor has the one of its action.
+  assert.equal(stepOf(workflow, 'second').executor, 'reader');
+  // The rules of a template hold for these bindings, at the file's own line.
+  const wrong = text.replace('category_handler: cap_reached', 'category_handler: nothing');
+  await putOwn(root, wrong);
+  assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}:${at(wrong, 'category_handler')}: bindings.decisions.caps.category_handler: Unknown decision category handler.`]);
+  // The executor that the step leaves out comes from this binding, so the fault stands there.
+  const other = text.replace('scan: {executor: reader', 'scan: {executor: builtin');
+  await putOwn(root, other);
+  assert.ok((await failure(() => loadLook(root))).includes(`${LOOK_FILE}:${at(other, 'executor: builtin')}: bindings.actions.scan.executor: Only Claude runs a step with the action skill: write executor: claude and action: skill.`));
+  // A step that leaves out its executor is refused at the binding of the file that gives it a wrong one.
+  const codex = `${LOOK}bindings: {executors: {claude: {kind: agent, handler: codex}}}\n`;
+  await putOwn(root, codex);
+  const said = await failure(() => loadLook(root));
+  assert.ok(said.includes(`${LOOK_FILE}:${at(codex, 'handler: codex')}: bindings.executors.claude.handler: Only Claude runs a step with the action skill: write executor: claude and action: skill.`), said.join('\n'));
+});
+
+test('an own workflow: a limit that the file writes holds over the environment\'s and is one of the workspace on the page; for one that it leaves out the environment counts, also after the printed file is read again', async () => {
+  const root = await settings();
+  await putOwn(root, `${LOOK}limits: {cost_usd: 3, review_max_turns: 12, implementer_turn_limit_continues: 40}\n`);
+  const config = await limitConfig({ SF_REVIEW_MAX_TURNS: '50', SF_TOOL_STALL_MIN: '15' });
+  const short = await freezeLook(root, config);
+  const { cost_usd, iterations, review_max_turns, tool_stall_minutes, implementer_turn_limit_continues } = short.payload.workflow.limits;
+  // The last is more than a settings file may write.
+  assert.deepEqual([cost_usd, iterations, review_max_turns, tool_stall_minutes, implementer_turn_limit_continues], [3, null, 12, 15, 40]);
+  const { workflow } = await loadLook(root);
+  assert.deepEqual([workflow.limits.review_max_turns, Object.hasOwn(workflow.limits, 'tool_stall_minutes')], [12, false]);
+  await putOwn(root, workflowYaml(workflow));
+  assert.deepEqual(await freezeLook(root, config), short);
+  // A settings file over it: its limits and the file's both hold like the workspace's.
+  await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: quick-look\nlimits: {tool_stall_minutes: 7}\n');
+  const both = await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers);
+  const sources = claimLimits(both, both.workflow.limits, config).filter(({ field }) => ['review_max_turns', 'tool_stall_minutes', 'stalled_gate_rounds'].includes(field));
+  assert.deepEqual(sources.map(({ field, value, source }) => [field, value, source]).sort(), [['review_max_turns', 12, 'overlay'], ['stalled_gate_rounds', 5, 'default'], ['tool_stall_minutes', 7, 'overlay']]);
+});
+
+test('an own workflow: each refusal names the file, the line, the column and the field, and says what to write', async () => {
+  const root = await settings();
+  const edge = (text: string): string => `${LOOK}transitions:\n  - ${text}\n`;
+  const when = (text: string): string => LOOK.replace('{result: first, status: pass}', text);
+  // Each file with the place of its fault in it, the field and the words.
+  const cases: ReadonlyArray<readonly [string, string, string, string]> = [
+    [LOOK.replace('quick-look', 'other'), 'id: other', 'id', 'Set id to match the file name without .yaml.'],
+    [LOOK.replace('id: quick-look\n', 'extends: classic\nid: quick-look\n'), 'extends', 'extends', 'Remove extends. This file defines the whole workflow.'],
+    [LOOK.replace('[tdd]', '[tdd, absent]'), 'absent', 'flow.children.1.skills.1', 'Skill 2 is not installed (sf skills lists the installed ones).'],
+    [edge('{id: go, from: {node: first, status: fail}, to: nowhere}'), 'to: nowhere', 'transitions.0.to', 'The destination does not exist. Name a step or a group of this workflow.'],
+    [edge('{id: go, from: {node: nowhere, status: fail}, to: second}'), 'node: nowhere', 'transitions.0.from.node', 'The source step does not exist. Name a step of this workflow.'],
+    [edge('{id: go, from: {node: readers, status: fail}, to: second}'), 'node: readers', 'transitions.0.from.node', 'The source step does not exist. Name a step of this workflow.'],
+    [when('{result: nowhere, status: pass}'), 'result: nowhere', 'flow.children.1.when.result', 'The result step does not exist. Name a step of this workflow.'],
+    [when('{result: readers, status: pass}'), 'result: readers', 'flow.children.1.when.result', 'The result step does not exist. Name a step of this workflow.'],
+    [when('{result: second, status: pass}'), 'result: second', 'flow.children.1.when.result', 'Use the result of an earlier step.'],
+    [LOOK.replace('[code-review]}', '[code-review], when: {result: second, status: pass}}'), 'result: second', 'flow.children.0.when.result', 'Use the result of an earlier step.'],
+    [`${LOOK}facts: [fix_due]\n`, 'facts', 'facts', 'Remove facts. A condition of this workflow reads the results of its steps.'],
+    [when('{fact: fix_due, equals: true}'), 'fact: fix_due', 'flow.children.1.when.fact', 'Use the result of a step. This workflow has no facts.'],
+    [LOOK.replace('id: first,', 'id: task_check,').replace('result: first', 'result: task_check'), 'id: task_check', 'flow.children.0.id', 'A stage of the factory has this name. Choose another.'],
+    [LOOK.replace('id: readers', 'id: merge'), 'id: merge', 'flow.id', 'A stage of the factory has this name. Choose another.'],
+    [edge('{id: go, from: {node: second, status: pass}, to: first, cap: 1}'), 'to: first', 'transitions.0.to', FORWARD_WORDS],
+    [edge('{id: go, from: {node: second, status: pass}, to: second, cap: 1}'), 'to: second', 'transitions.0.to', FORWARD_WORDS],
+    [edge('{id: go, from: {node: first, status: findings}, to: second}'), 'status: findings', 'transitions.0.from.status', STATUS_WORDS],
+    [when('{result: first, status: needs_human}'), 'status: needs_human', 'flow.children.1.when.status', STATUS_WORDS],
+    [when('{result: first, status: fail, blocking_severity: major}'), 'blocking_severity', 'flow.children.1.when.blocking_severity', 'Remove blocking_severity. A condition of this workflow reads only how a step ended.'],
+    [LOOK.replace('kind: sequential', 'kind: parallel'), 'flow', 'flow', 'Write a sequence with at least one skill step.'],
+    [LOOK.replace(/children:\n[^]*$/, 'children: []\n'), 'flow', 'flow', 'Write a sequence with at least one skill step.'],
+    [LOOK.concat('    - {id: empty, kind: sequential, children: []}\n'), '{id: empty', 'flow.children.2', 'Write a sequence with at least one skill step.'],
+    [LOOK.replace('second, action: skill', 'second, action: nobody'), 'action: nobody', 'flow.children.1.action', 'Use the read-only skill action.'],
+    [LOOK.replace('second, action: skill', 'second, action: message'), 'action: message', 'flow.children.1.action', 'Use the read-only skill action.'],
+    [LOOK.replace('second, action: skill', 'second, findings: fix, action: skill'), 'findings', 'flow.children.1.findings', 'Use findings: comments. This workflow has no Fix step.'],
+    // Rules of the templates that hold here too.
+    [LOOK.replace(', skills: [tdd]', ''), '{id: second', 'flow.children.1.skills', 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].'],
+    [LOOK.replace('second, action: skill', 'second, session: fresh, action: skill'), 'session', 'flow.children.1.session', 'A step with the action skill takes no session: it always runs in a session of its own.'],
+    [LOOK.replace('id: second', 'id: implement'), 'id: implement', 'flow.children.1.id', 'The factory has a step of its own with the ID implement. Give this step another ID.'],
+    [LOOK.concat('planning: {}\n'), 'planning', 'planning', 'Unknown field.'],
+  ];
+  for (const [text, needle, field, message] of cases) {
+    await putOwn(root, text);
+    assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}:${at(text, needle)}: ${field}: ${message}`], text);
+  }
+  await putOwn(root, `${LOOK}limits: "broken\n`);
+  const [syntax, ...more] = await failure(() => loadLook(root));
+  assert.match(syntax!, /^workflows\/demo\/quick-look\.yaml:\d+:\d+: \(root\): Fix the YAML syntax\. Put quotes around text that contains punctuation\.$/);
+  assert.deepEqual(more, []);
+  await putOwn(root, '');
+  assert.deepEqual((await failure(() => loadLook(root))).map((line) => line.replace(/:\d+:\d+/, '')), [`${LOOK_FILE}: (root): Expected object.`]);
+});
+
+test('an own workflow: what the schema refuses, a wrong id and extends come together and first; then all that is no sequence of read-only skill steps; then the rest, also together', async () => {
+  const root = await settings();
+  const said = async (text: string): Promise<string[]> => {
+    await putOwn(root, text);
+    return (await failure(() => loadLook(root))).map((line) => line.replace(/^workflows\/demo\/quick-look\.yaml:\d+:\d+: /, '').split(': ')[0]!);
+  };
+  const last = NESTED.replace('to: third,', 'to: nowhere,').replace('when: {result: first, status: pass}', 'when: {result: third, status: findings}').replace(', cap: 1', '');
+  assert.deepEqual(await said(last), ['flow.children.1.when.result', 'flow.children.1.when.status', 'transitions.0.to', 'transitions.1.cap']);
+  // One step with a stage's name and another action, one with a Fix, and a parallel group beside facts.
+  const foreign = last.replace('second, action: skill', 'merge, action: nobody, findings: fix').replace('pair, kind: sequential', 'pair, kind: parallel').concat('facts: [ready]\n');
+  assert.deepEqual(await said(foreign), ['facts', 'flow.children.0', 'flow.children.0.children.1.id', 'flow.children.0.children.1.action', 'flow.children.0.children.1.findings']);
+  assert.deepEqual(await said(foreign.replace('id: quick-look', 'id: other').replace('flow:', 'extends: classic\nlandings: 1\nflow:')), ['id', 'extends', 'landings']);
+});
+
+test('an own workflow: an edge whose ends stand gets one refusal, the status before the way back on pass before the cap; a missing end, a condition\'s faults at any depth and an ID that stands twice are told each', async () => {
+  const root = await settings();
+  // An edge may lead to a group, and its condition may name the step that it leaves.
+  for (const text of [NESTED, NESTED.replace('to: first, cap: 1', 'to: pair, cap: 1'), NESTED.replace('to: first, cap: 1', 'to: third, cap: 1')]) {
+    await putOwn(root, text);
+    assert.equal((await loadLook(root)).workflow.transitions?.length, 2);
+  }
+  const back = '{node: third, status: fail}, to: first, cap: 1';
+  const cases: ReadonlyArray<readonly [string, ...string[]]> = [
+    [NESTED.replace(back, '{node: third, status: findings}, to: first'), `transitions.1.from.status: ${STATUS_WORDS}`],
+    [NESTED.replace(back, '{node: third, status: pass}, to: third, cap: null'), `transitions.1.to: ${FORWARD_WORDS}`],
+    [NESTED.replace(back, '{node: third, status: pass}, to: pair'), `transitions.1.to: ${FORWARD_WORDS}`],
+    [NESTED.replace(back, '{node: third, status: fail}, to: third'), 'transitions.1.cap: A backward or self transition requires a cap.'],
+    [NESTED.replace(back, '{node: third, status: fail}, to: first, cap: null'), 'transitions.1.cap: Only a command edge may be uncapped (cap: null).'],
+    // A source that is no step: neither its status nor the order of a result is asked.
+    [NESTED.replace('{node: first, status: fail}, to: third, when: {result: first', '{node: pair, status: findings}, to: nowhere, when: {result: third'),
+      'transitions.0.from.node: The source step does not exist. Name a step of this workflow.', 'transitions.0.to: The destination does not exist. Name a step or a group of this workflow.'],
+    [NESTED.replace('to: third, when: {result: first, status: fail}', 'to: third, when: {result: third, status: fail}'), 'transitions.0.when.result: Use the result of an earlier step.'],
+    [NESTED.replace('{result: first, status: pass}', '{all: [{result: first, status: pass}, {any: [{not: {result: third, status: findings, blocking_severity: major}}, {fact: ready, equals: true}, {result: pair, status: pass}]}]}'),
+      'flow.children.1.when.all.1.any.0.not.result: Use the result of an earlier step.', `flow.children.1.when.all.1.any.0.not.status: ${STATUS_WORDS}`,
+      'flow.children.1.when.all.1.any.0.not.blocking_severity: Remove blocking_severity. A condition of this workflow reads only how a step ended.',
+      'flow.children.1.when.all.1.any.1.fact: Use the result of a step. This workflow has no facts.', 'flow.children.1.when.all.1.any.2.result: The result step does not exist. Name a step of this workflow.'],
+    [NESTED.replace('id: again', 'id: forward').replace(', cap: 1', ''), 'transitions.1.id: Duplicate transition ID.', 'transitions.1.cap: A backward or self transition requires a cap.'],
+  ];
+  for (const [text, ...lines] of cases) {
+    await putOwn(root, text);
+    assert.deepEqual((await failure(() => loadLook(root))).map((line) => line.replace(/^workflows\/demo\/quick-look\.yaml:\d+:\d+: /, '')), lines, text);
+  }
+});
+
+test('an own workflow is read as a regular file with one link in a real folder, for a claim and for sf workflow validate; only a file that is not there leads on to the templates', async () => {
+  const { root, validate } = await ownWorld();
+  const target = join(root, 'source.yaml');
+  await writeFile(target, LOOK);
+  const path = await putOwn(root);
+  const folder = join(path, '..');
+  await rm(path);
+  const cases: ReadonlyArray<readonly [() => Promise<unknown>, string]> = [
+    [() => symlink(target, path), 'The workflow file is a symbolic link.'],
+    [() => symlink(join(root, 'nowhere'), path), 'The workflow file is a symbolic link.'],
+    [() => link(target, path), 'The workflow file has more than one link.'],
+    [() => mkdir(path), 'The workflow file is not a regular file.'],
+    [async () => assert.equal(spawnSync('mkfifo', [path]).status, 0), 'The workflow file is not a regular file.'],
+  ];
+  for (const [make, message] of cases) {
+    await make();
+    assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}: (root): ${message}`]);
+    for (const id of [undefined, 'quick-look']) {
+      const { status, stdout, lines } = validate(id);
+      assert.deepEqual([status, stdout, lines.filter((line) => !line.startsWith('warning: '))], [1, '', [`${LOOK_FILE}: (root): ${message}`]]);
+    }
+    await rm(path, { recursive: true });
+  }
+  // The folder: a link, a file, and one that is not there.
+  const said = 'The folder of the workspace\'s own workflows';
+  await rm(folder, { recursive: true });
+  await mkdir(join(root, 'elsewhere'));
+  await symlink(join(root, 'elsewhere'), folder);
+  assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}: (root): ${said} is a symbolic link.`]);
+  assert.deepEqual(validate().lines.at(-1), `workflows/demo: (root): ${said} is a symbolic link.`);
+  await rm(folder);
+  await writeFile(folder, LOOK);
+  assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}: (root): ${said} is not a folder.`]);
+  await rm(folder);
+  assert.deepEqual(await failure(() => loadLook(root)), [`${TASK}: workflow: No workflow of this workspace and no template has this name.`]);
+});
+
+test('sf workflow validate <workspace> <id>: one own file as the claim of a Task that names it, printed without planning and landing as a file that gives the same job, with a warning for each step that no failure edge leaves; taken names and a missing file are refused, before the settings are read', async () => {
+  const { root, validate } = await ownWorld();
+  await putOwn(root);
+  const one = validate('quick-look');
+  // Without a word about the test command that the workspace has not, because no step runs it.
+  assert.deepEqual([one.status, one.ids, one.lines], [0, ['quick-look'], ['7:7: flow.children.0', '8:7: flow.children.1'].map((where) => `warning: ${LOOK_FILE}:${where}: ${PAUSE_WORDS}`)]);
+  const printed = parseYaml(one.stdout) as Record<string, unknown>;
+  assert.deepEqual([printed.planning, printed.landing, printed.limits], [undefined, undefined, { calibrated_budget: false, codex_tokens: null, cost_usd: null, iterations: null }]);
+  const config = await limitConfig({});
+  const job = await freezeLook(root, config);
+  await putOwn(root, one.stdout);
+  assert.deepEqual(await freezeLook(root, config), job);
+  assert.equal(validate('quick-look').stdout, one.stdout);
+  // An edge on fail, with a condition or without one, and a step that is off give none.
+  await putOwn(root, NESTED.replace('second, action: skill', 'second, optional: true, enabled: false, action: skill'));
+  assert.deepEqual([validate('quick-look').status, validate('quick-look').lines], [0, []]);
+
+  // Settings that do not load refuse every claim, but not a name and an absence.
+  await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: nowhere\n');
+  await putOwn(root, LOOK, 'classic');
+  for (const [id, line] of [['classic', `workflows/demo/classic.yaml: (root): ${NAME_WORDS}`], ['shared', `workflows/demo/shared.yaml: (root): ${NAME_WORDS}`], ['absent', 'workflows/demo/absent.yaml: (root): The file does not exist.'],
+    ['quick-look', 'workflows/demo.yaml:2:1: extends: Unknown template.']] as const) {
+    const refused = validate(id);
+    assert.deepEqual([refused.status, refused.stdout, refused.lines], [1, '', [line]]);
+  }
+});
+
+test('sf workflow validate <workspace>: the settings, then every own file by its ID; all of them are checked, and only when all pass they are printed', async () => {
+  const { root, validate } = await ownWorld(undefined, { test_command: 'npm test' });
+  const plain = validate();
+  assert.deepEqual([plain.status, plain.lines, plain.stdout], [0, [], workflowYaml((await loadWorkflow('demo', root)).workflow)]);
+  await putOwn(root, LOOK);
+  await putOwn(root, LOOK.replace('quick-look', 'quick'), 'quick');
+  // Not a workflow: another ending, and a folder without the ending.
+  await writeFile(join(root, 'workflows', 'demo', 'notes.md'), 'no workflow\n');
+  await mkdir(join(root, 'workflows', 'demo', 'old'));
+  const all = validate();
+  assert.deepEqual([all.status, all.ids], [0, ['classic', 'quick', 'quick-look']]);
+  assert.equal(all.stdout, [plain, validate('quick'), validate('quick-look')].map(({ stdout }) => stdout).join('---\n'));
+  assert.deepEqual(all.lines, [...validate('quick').lines, ...validate('quick-look').lines]);
+
+  // A file with an error, a name that is no ID and a taken one: the file without a fault keeps its warnings.
+  const wrong = LOOK.replace('[tdd]', '[absent]');
+  await putOwn(root, wrong);
+  await putOwn(root, LOOK, 'classic');
+  await putOwn(root, LOOK, 'Quick');
+  const refused = validate();
+  assert.deepEqual([refused.status, refused.stdout], [1, '']);
+  assert.deepEqual(refused.lines.toSorted(), [
+    ...validate('quick').lines, `${LOOK_FILE}:${at(wrong, 'absent')}: flow.children.1.skills.0: Skill 1 is not installed (sf skills lists the installed ones).`,
+    ...['Quick', 'classic'].map((id) => `workflows/demo/${id}.yaml: (root): ${NAME_WORDS}`),
+  ].toSorted());
+});
+
+test('sf workflow validate where the settings extend an own file: it is checked and printed once with their changes; settings that do not load tell their own faults and those of names alone; settings that only a claim or their plan revision refuses leave every file checked', async () => {
+  const patch = 'schema_version: 1\nextends: quick-look\nsteps:\n  first: {model: sonnet}\n  second: {enabled: true}\n';
+  const { root, validate } = await ownWorld(patch);
+  await putOwn(root, LOOK.replace('second, action', 'second, optional: true, enabled: false, action'));
+  await putOwn(root, LOOK.replace('quick-look', 'alpha'), 'alpha');
+  const warning = (file: string, line: number): string => `warning: workflows/demo/${file}.yaml:${line}:7: flow.children.${line - 7}: ${PAUSE_WORDS}`;
+  const all = validate();
+  assert.deepEqual([all.status, all.ids], [0, ['quick-look', 'alpha']]);
+  // The warning about the step that the settings turn on names the step in its file.
+  assert.deepEqual(all.lines, [warning('quick-look', 7), warning('quick-look', 8), warning('alpha', 7), warning('alpha', 8)]);
+  const [first, second] = all.stdout.split(/^---\n/m).map((text) => parseYaml(text) as Record<string, unknown>);
+  assert.deepEqual([Object.hasOwn(first!, 'planning'), Object.hasOwn(first!, 'landing'), Object.hasOwn(second!, 'planning')], [true, true, false]);
+  assert.match(all.stdout, /model: sonnet/);
+  // By its ID it is printed with the changes and without the stages.
+  const named = parseYaml(validate('quick-look').stdout) as Record<string, unknown>;
+  const { planning: _planning, landing: _landing, ...job } = first!;
+  assert.deepEqual(named, job);
+
+  // Broken settings: no Task can start, so the other fault of alpha is not told.
+  await putOwn(root, LOOK, 'alpha');
+  await putOwn(root, LOOK, 'shared');
+  await writeFile(join(root, 'workflows', 'demo.yaml'), patch.replace('first', 'absent'));
+  const broken = ['workflows/demo.yaml:4:3: steps.absent: Unknown template step.'];
+  assert.deepEqual([validate().status, validate().lines], [1, [...broken, `workflows/demo/shared.yaml: (root): ${NAME_WORDS}`]]);
+  assert.deepEqual(validate('quick-look').lines, broken);
+  await rm(join(root, 'workflows', 'demo', 'shared.yaml'));
+
+  // A plan revision without its rounds is asked for the settings' document alone.
+  await writeFile(join(root, 'workflows', 'demo.yaml'), `${patch}planning: {plan_revision: {enabled: true}}\n`);
+  const revision = 'workflows/demo.yaml:6:12: planning.plan_revision.rounds: Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.';
+  const open = validate();
+  // The file that the settings extend is then checked by itself: its second step is off there.
+  assert.deepEqual([open.status, open.stdout, open.lines], [1, '', [revision, 'workflows/demo/alpha.yaml:2:1: id: Set id to match the file name without .yaml.', warning('quick-look', 7)]]);
+  const claimed = validate('quick-look');
+  assert.deepEqual([claimed.status, claimed.ids, claimed.lines], [0, ['quick-look'], [warning('quick-look', 7), warning('quick-look', 8)]]);
+
+  // What only a claim refuses: both reviewers off in the settings of classic.
+  await writeFile(join(root, 'workflows', 'demo.yaml'), BOTH_REVIEWS_OFF);
+  await putOwn(root, LOOK.replace('quick-look', 'alpha'), 'alpha');
+  await putOwn(root);
+  const reviews = validate();
+  assert.deepEqual([reviews.status, reviews.stdout], [1, '']);
+  assert.match(reviews.lines[0]!, /^workflows\/demo\.yaml: steps\.claude_review\.enabled: No review is left/);
+  assert.deepEqual(reviews.lines.slice(1), [warning('alpha', 7), warning('alpha', 8), warning('quick-look', 7), warning('quick-look', 8)]);
+  assert.equal(validate('alpha').status, 0);
+});
+
+test('the Workflow page of settings that extend an own file: its label, the limits that it writes as the workspace\'s, its steps, and with the reviews off the switch beside the label; a refusal names the file', async () => {
+  const { root } = await ownWorld('schema_version: 1\nextends: quick-look\nsteps: {first: {model: sonnet}}\n');
+  const path = await putOwn(root, `${LOOK.replaceAll(/\[(?:code-review|tdd)\]/g, '[tdd]')}limits: {review_max_turns: 12}\n`);
+  const before = process.env.SF_SKILLS_DIR;
+  process.env.SF_SKILLS_DIR = join(root, 'agents', 'skills');
+  try {
+    const { selection: shown, form } = (await readWorkflowView('demo', root, true, { ...VIEW_CONFIG, review: false }))!;
+    assert.ok(shown?.state === 'ok');
+    assert.deepEqual([shown.own_file, shown.template_id, shown.job_limits.review_max_turns.value, shown.job_limits.review_max_turns.from, shown.job_limits.stalled_gate_rounds.from], [LOOK_FILE, 'quick-look', 12, 'overlay', 'default']);
+    assert.ok(shown.planning!.stages.some(({ id }) => id === 'task_check') && shown.landing!.stages.length > 0);
+    assert.deepEqual(shown.nodes.map((node) => [node.id, node.type === 'step' ? node.origin : null]), [['readers', null], ['first', 'template'], ['second', 'template']]);
+    // The form says only that the reviews are off; by the label the page knows that these steps run.
+    assert.equal(form!.own_step, 'reviews_off');
+    // A template has no such label, so there the reviews decide.
+    await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: classic\n');
+    const classic = (await readWorkflowView('demo', root, true, { ...VIEW_CONFIG, review: false }))!;
+    assert.deepEqual([Object.hasOwn(classic.selection!, 'own_file'), classic.form!.own_step], [false, 'reviews_off']);
+    await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: quick-look\n');
+    await writeFile(path, LOOK.replace('[tdd]', '[absent]'));
+    const refused = (await readWorkflowView('demo', root, true, VIEW_CONFIG))!.selection;
+    assert.ok(refused?.state === 'invalid');
+    assert.deepEqual([refused.diagnostic.file, refused.diagnostic.line, refused.diagnostic.column], [LOOK_FILE, 8, 44]);
+  } finally {
+    if (before === undefined) {
+      delete process.env.SF_SKILLS_DIR;
+    } else {
+      process.env.SF_SKILLS_DIR = before;
+    }
+  }
 });
 
 test('ADR 0006 records interrupted delivery recovery and the approved Commit conflict behavior', async () => {

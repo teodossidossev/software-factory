@@ -1,4 +1,4 @@
-// Checks whether Task overrides change routing set by the workspace workflow files.
+// Checks whether Task overrides change the routing of the workflow that the Task runs.
 import { FactoryError } from './errors.js';
 import type { Workspace } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
@@ -33,17 +33,14 @@ function checkLastReview(task: TaskWorkflow): void {
 
 // Check routing against the files on disk without looking up installed skills.
 // Skip routing if the Task sets last-review skills so the snapshot can report other faults first.
-// Workflow diagnostics, including a shared template mismatch, become invalid_content.
+// Workflow diagnostics, including a Task's workflow that nobody has, become invalid_content.
 export async function checkRoutingNow(workspace: string, content: string, configRoot: string): Promise<void> {
-  const { loadWorkflow, otherTemplate, WorkflowError } = await import('./workflow.js');
+  const { loadWorkflow, WorkflowError } = await import('./workflow.js');
   const { taskWorkflow } = await import('./task-workflow.js');
   const { taskLabel } = await import('./workflow-snapshot.js');
   const read = async (): Promise<[TaskWorkflow, EffectiveWorkflow]> => {
     const task = taskWorkflow(content);
-    const { workflow, shared } = await loadWorkflow(workspace, configRoot);
-    if (shared !== undefined && task.workflow !== undefined && task.workflow !== workflow.id) {
-      throw otherTemplate(taskLabel(content), true);
-    }
+    const { workflow } = await loadWorkflow(workspace, configRoot, { ...task, label: taskLabel(content), overrides: [] });
     return [task, workflow];
   };
   const [task, defaults] = await read().catch((error: unknown) => {
@@ -57,7 +54,6 @@ export async function checkRoutingNow(workspace: string, content: string, config
 function checkRouting(task: TaskWorkflow, defaults: EffectiveWorkflow): void {
   const steps = new Map(stepsOf(defaults.flow as FlowNode).map((step) => [step.id, step]));
   const changes = [
-    ...(task.workflow !== undefined && task.workflow !== defaults.id ? ['workflow'] : []),
     ...task.overrides.filter(({ step, field, value }) => (field === 'executor' && value !== steps.get(step)?.executor)
       || (field === 'enabled' && value !== (steps.get(step)?.enabled !== false))).map(({ step, field }) => `${step}:${field}`),
   ];

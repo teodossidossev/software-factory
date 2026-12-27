@@ -1510,6 +1510,8 @@ interface WorkflowViewLanding {
 type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
+    // Present when the workspace's settings extend a workflow of its own: that file's label.
+    own_file?: string;
     planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
     // Nodes are in depth-first order with the root group first.
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
@@ -1546,7 +1548,8 @@ interface WorkflowViewPayload {
   can_edit_overlay: boolean;
   form?: {
     models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] };
-    // Turning reviews off also disables workspace steps that read the change.
+    // Turning reviews off also disables workspace steps that read the change, except where the
+    // selection has an own_file.
     // own_step_places lists the step IDs a workspace step can follow, in workflow order.
     own_step?: 'runs' | 'reviews_off'; own_step_places?: string[];
     // reads says whether the workspace inherits shared settings. A missing file inherits them.

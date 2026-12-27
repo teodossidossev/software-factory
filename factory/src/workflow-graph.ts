@@ -106,6 +106,9 @@ export const SKILL_HANDLERS: readonly string[] = ['claude', 'codex'];
 export type ByPerson = (path: Path) => boolean;
 const everyList: ByPerson = () => true;
 
+export const UNCAPPED = 'Only a command edge may be uncapped (cap: null).';
+export const CAP_REQUIRED = 'A backward or self transition requires a cap.';
+
 class Checker {
   readonly problems: Problem[] = [];
   readonly #workflow: Template;
@@ -116,8 +119,10 @@ class Checker {
   readonly #registered: ReadonlySet<string> | undefined;
   readonly #skillRules: boolean;
   readonly #byPerson: ByPerson;
+  readonly #own: boolean;
 
-  constructor(workflow: Template, registered: ReadonlySet<string> | undefined, skillRules: boolean, byPerson: ByPerson) {
+  constructor(workflow: Template, registered: ReadonlySet<string> | undefined, skillRules: boolean, byPerson: ByPerson, own: boolean) {
+    this.#own = own;
     this.#registered = registered;
     this.#skillRules = skillRules;
     this.#byPerson = byPerson;
@@ -232,7 +237,7 @@ class Checker {
     } else if (executor !== undefined && action.executor !== step.executor) {
       this.#problem(at('action'), 'The action is bound to another executor.', [at('executor'), ['bindings', 'actions', step.action, 'executor']]);
     }
-    if (step.when !== undefined) {
+    if (step.when !== undefined && !this.#own) {
       this.#predicate(step.when, at('when'));
     }
     if (step.enabled === false && step.optional !== true) {
@@ -241,7 +246,7 @@ class Checker {
     const listed = (step.skills ?? []).length > 0 && this.#byPerson(at('skills')) ? step.skills! : [];
     listed.forEach((skill, index) => {
       if (this.#registered !== undefined && !this.#registered.has(skill)) {
-        this.#problem(at('skills'), notInstalled(index));
+        this.#problem(this.#own ? [...at('skills'), index] : at('skills'), notInstalled(index));
       }
     });
     if (executor === undefined) {
@@ -379,6 +384,9 @@ class Checker {
         this.#problem(at('id'), 'Duplicate transition ID.', earlier);
       }
       seen.set(transition.id, [...(earlier ?? []), at('id')]);
+      if (this.#own) {
+        return;
+      }
       const from = this.#byId.get(transition.from.node);
       const to = this.#byId.get(transition.to);
       if (from === undefined) {
@@ -397,9 +405,9 @@ class Checker {
       if (siblingBranches(from, to)) {
         this.#problem(at('to'), 'A transition cannot join two branches of a parallel group.');
       } else if (transition.cap === null && !command) {
-        this.#problem(at('cap'), 'Only a command edge may be uncapped (cap: null).', [at('when')]);
+        this.#problem(at('cap'), UNCAPPED, [at('when')]);
       } else if (isBackward(from, to) && transition.cap === undefined) {
-        this.#problem(at('cap'), command ? 'A backward or self transition requires a cap (a command edge may say cap: null).' : 'A backward or self transition requires a cap.');
+        this.#problem(at('cap'), command ? 'A backward or self transition requires a cap (a command edge may say cap: null).' : CAP_REQUIRED);
       }
     });
   }
@@ -407,8 +415,10 @@ class Checker {
 
 // Omit registered to skip checking installed names. By default, every list counts as user-written.
 // With skillRules off, skip executor and parallel-list restrictions for saved pinless snapshots.
-export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true, byPerson: ByPerson = everyList): Problem[] {
-  return new Checker(workflow, registered, skillRules, byPerson).check();
+// With own on, for a workspace's own workflow, leave conditions and edges to workflow-own.ts and
+// cite an uninstalled skill at its place in the list.
+export function checkWorkflow(workflow: Template, registered?: ReadonlySet<string>, skillRules = true, byPerson: ByPerson = everyList, own = false): Problem[] {
+  return new Checker(workflow, registered, skillRules, byPerson, own).check();
 }
 
 // Report the skill's one-based position to avoid exposing its name.

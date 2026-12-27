@@ -1,6 +1,7 @@
-// A workflow of the workspace's own read-only steps, from Start to its end, with the real detached
-// runner and a fake Claude. The template exists for the loader alone: other tests list the folder
-// workflows/ at the same time, so nothing is written there.
+// A workflow of read-only steps that the workspace has written by hand in one file, from Start to
+// its end, with the real detached runner and a fake Claude. The Task names it. One run takes a
+// template, for what such a file may not hold. That template exists for the loader alone: other
+// tests list the folder workflows/ at the same time, so nothing is written there.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import fs, { appendFile, chmod, link, mkdir, readdir, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -22,7 +23,7 @@ import { lockPath, runnerLauncher, type RunnerRequest, Runners } from '../src/ru
 import { Setup } from '../src/setup.js';
 import { jobActions, NO_FACTS } from '../src/stops.js';
 import { waitCommand } from '../src/wait-command.js';
-import { buildWorkflow } from '../src/workflow.js';
+import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import { CHECKPOINT_FILE, parseCheckpoint, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE } from '../src/workflow-snapshot.js';
 import { cleanCompletedWorktree } from '../src/worktree.js';
@@ -69,40 +70,49 @@ interface Options {
   cut?: Cut; fails?: Cut; // Hold the runner there, or let that write fail, once.
   condition?: 'pass' | 'fail'; // Of the second step, on the first one's result.
   none?: 'skipped' | 'off'; // For both steps.
-  edge?: string; // The template's one transition.
-  cost?: number; loops?: number; retries?: number;
+  edge?: string; // The one transition. The template's run gives two, with a comma between them.
+  cost?: number; loops?: number;
+  settings?: string; // The workspace's settings file extends the workflow, with these lines. The Task names none.
+  template?: true; // The Task names a template of the factory. The workspace runs classic.
   review?: 'claude' | 'codex';
   signIn?: true;
 }
 
 const backEdge = (id: string, on: 'fail' | 'pass', cap: number): string => `{id: ${id}, from: {node: second, status: ${on}}, to: first, cap: ${cap}}`;
 
-function template(id: string, { condition = 'pass', none, edge, cost, loops, retries }: Options): string {
+// The file of the workspace, and with template: true the whole form that the factory's own have.
+function template(id: string, { condition = 'pass', none, edge, cost, loops, template: whole }: Options): string {
   const never = none === undefined ? undefined : none === 'off' ? ', optional: true, enabled: false' : ', when: {any: []}';
   return `schema_version: 1
 id: ${id}
-facts: [command_retry]
-bindings:
-  executors:
+${whole === undefined ? '' : 'facts: [command_retry]\n'}bindings:
+${whole === undefined ? '' : `  executors:
     claude: {kind: agent, handler: claude}
   actions:
     skill: {executor: claude, handler: skill}
-  decisions:
+`}  decisions:
     cap_reached: {category_handler: cap_reached, mode: human, rule_version: v1, actions: {stop: stop, accept: accept}}
-limits: {iterations: ${loops ?? null}, cost_usd: ${cost ?? null}, codex_tokens: null${retries === undefined ? '' : `, technical_failure_retries: ${retries}`}}
+limits: {iterations: ${loops ?? null}, cost_usd: ${cost ?? null}${whole === undefined ? '' : ', codex_tokens: null'}}
 flow:
   id: readers
   kind: sequential
   children:
-    - {id: first, executor: claude, action: skill, skills: [code-review], findings: fix${never ?? ''}}
-    - {id: second, executor: claude, action: skill, skills: [tdd]${never ?? `, when: {result: first, status: ${condition}}`}}
+    - {id: first, ${whole === undefined ? '' : 'executor: claude, findings: fix, '}action: skill, skills: [code-review]${never ?? ''}}
+    - {id: second, ${whole === undefined ? '' : 'executor: claude, '}action: skill, skills: [tdd]${never ?? `, when: {result: first, status: ${condition}}`}}
 ${edge === undefined ? '' : `transitions: [${edge}]\n`}`;
 }
 
-const templates = new Map<string, string>();
-const readReal = fs.readFile;
-fs.readFile = (async (...args: Parameters<typeof readReal>) => templates.get(String(args[0])) ?? readReal(...args)) as typeof readReal;
-syncBuiltinESMExports();
+// The loader finds this template in the factory's folder until the function that comes back is called.
+function plantTemplate(id: string, text: string): () => void {
+  const path = fileURLToPath(new URL(`../../workflows/${id}.yaml`, import.meta.url));
+  const read = fs.readFile;
+  fs.readFile = (async (...args: Parameters<typeof read>) => (String(args[0]) === path ? text : read(...args))) as typeof read;
+  syncBuiltinESMExports();
+  return () => {
+    fs.readFile = read;
+    syncBuiltinESMExports();
+  };
+}
 
 // The runner loads this module first. "armed" names the point. Reaching it takes the file away.
 async function armRunner(env: Env, settings: NodeJS.ProcessEnv): Promise<{ arm(at: Cut, how: 'hold' | 'fail'): Promise<void>; reached(): boolean }> {
@@ -175,8 +185,10 @@ async function eventually<T>(read: () => Promise<T> | T, matches: (value: T) => 
 
 const taskPath = (repo: string): string => join(repo, '.software-factory', `${TICKET}.md`);
 
-async function putPlan(env: Env, repo: string, title: string, image: string): Promise<void> {
+// The Task names the workflow, when one is given.
+async function putPlan(env: Env, repo: string, title: string, image: string, workflow?: string): Promise<void> {
   await putTask(env, repo, TICKET, title);
+  await (workflow === undefined ? undefined : editTask(repo, '\nbase: ', `\nworkflow: ${workflow}\nbase: `));
   await mkdir(join(repo, '.software-factory', TICKET), { recursive: true });
   await writeFile(join(repo, '.software-factory', TICKET, image), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   await appendFile(taskPath(repo), `\n![The plan](${TICKET}/${image})\n`);
@@ -193,12 +205,14 @@ async function world(answers: unknown[], options: Options) {
   const name = `skill-workflow-${count}`;
   const env = await newEnv(name);
   const repo = await newRepo(env, name, false);
-  const id = `${name}-${process.pid}`;
-  const templatePath = fileURLToPath(new URL(`../../workflows/${id}.yaml`, import.meta.url));
-  templates.set(templatePath, template(id, options));
-  await mkdir(join(env.config, 'workflows'), { recursive: true, mode: 0o700 });
-  await writeFile(join(env.config, 'workflows', `${APP}.yaml`), `schema_version: 1\nextends: ${id}\n`);
-  await putPlan(env, repo, FIRST_TITLE, '1.png');
+  const id = options.template === undefined ? 'readers' : `${name}-${process.pid}`;
+  const named = options.settings === undefined ? id : undefined;
+  const file = join(env.config, 'workflows', APP, `${id}.yaml`);
+  const uproot = options.template === undefined ? undefined : plantTemplate(id, template(id, options));
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  await (uproot === undefined ? writeFile(file, template(id, options)) : undefined);
+  await (options.settings === undefined ? undefined : writeFile(join(env.config, 'workflows', `${APP}.yaml`), `schema_version: 1\nextends: ${id}\n${options.settings}`));
+  await putPlan(env, repo, FIRST_TITLE, '1.png', named);
   await (options.review === undefined ? undefined : editTask(repo, '\nbase: ', `\nreview: ${options.review}\nbase: `));
   await reviewScript(env, answers);
   const settings = processEnv(env);
@@ -220,7 +234,7 @@ async function world(answers: unknown[], options: Options) {
     await eventually(owner, (found) => found !== pid);
   };
   const run = {
-    env, repo, dir, jobs, points, owner,
+    env, repo, dir, jobs, points, owner, file,
     get execution() { return execution; },
     start: () => execution.start(APP, TICKET),
     job: async (): Promise<Job> => (await jobs.read(APP, TICKET))!,
@@ -236,6 +250,8 @@ async function world(answers: unknown[], options: Options) {
       return runners.reply(APP, TICKET, await runners.queue(APP, TICKET, request));
     },
     retitle: () => editTask(repo, FIRST_TITLE, NEW_TITLE),
+    // Another plan with another image, which names the same workflow.
+    replan: () => putPlan(env, repo, NEW_TITLE, '2.png', named),
     // The prompts of the sessions so far, in order.
     prompts: async (): Promise<string[]> => (existsSync(join(env.home, 'fake-review.log')) ? (await reviewLog(env)).map(({ prompt }) => prompt) : []),
     // The events that can be read. A line that a dead runner tore stays in the log and is none.
@@ -271,7 +287,7 @@ async function world(answers: unknown[], options: Options) {
       } else {
         process.env.SF_CONFIG_DIR = before;
       }
-      templates.delete(templatePath);
+      uproot?.();
     },
   };
   return run;
@@ -317,7 +333,7 @@ readers('two skills run one after the other and complete the job', [ANSWER, ANSW
   nothingLeft(run, started);
   const { attempts } = await run.checkpoint();
   assert.ok(Object.values(attempts).every(({ resultRef }) => resultRef?.path.startsWith('iterations/000/skill.result-')));
-  // The comment stays on the job's page and asks for no Fix, also at the step with findings: fix.
+  // The comment stays on the job's page and asks for no Fix.
   assert.deepEqual((await run.events('own_step')).map(({ step, summary, comments, to_fix }) => [step, summary, comments, to_fix]), [['first', SUMMARY, 1, 0], ['second', SUMMARY, 1, 0]]);
   const prompts = await run.prompts();
   assert.deepEqual(prompts.map((prompt) => /Step (first|second) of ticket/.exec(prompt)?.[1]), ['first', 'second']);
@@ -334,6 +350,47 @@ readers('two skills run one after the other and complete the job', [ANSWER, ANSW
   await completed(run);
   const { completed: over, completion_note: note } = await run.execution.reset(APP, TICKET);
   assert.deepEqual([over, note, await run.jobs.read(APP, TICKET)], [true, undefined, undefined]);
+});
+
+readers('a workspace whose settings extend its own file runs it, with their changes, for a Task that names no workflow', [ANSWER, ANSWER, ANSWER], {
+  settings: 'insert_after:\n  - {after: first, step: {id: between, executor: claude, action: skill, skills: [grilling], findings: comments}}\nsteps:\n  second: {skills: [code-review]}\n',
+}, async (run, started) => {
+  assert.doesNotMatch(await readFile(taskPath(run.repo), 'utf8'), /^workflow:/m);
+  await completed(run, ['first', 'between', 'second']);
+  nothingLeft(run, started);
+  assert.deepEqual((await run.prompts()).map((prompt) => /<skill name="([a-z-]+)">/.exec(prompt)?.[1]), ['code-review', 'grilling', 'code-review']);
+});
+
+// What a file of the workspace may not hold. A comment of a step with findings: fix starts no Fix,
+// an edge that waits for a command is not asked, not even at Retry, and one that leads back after a
+// pass is passed over.
+readers('a Task runs a template that it names in a workspace that runs classic', [ANSWER, FAIL, ANSWER], {
+  template: true, edge: `${backEdge('again', 'pass', 1)}, {id: asked, from: {node: second, status: fail}, to: first, when: {fact: command_retry, equals: true}, cap: null}`,
+}, async (run, started) => {
+  assert.deepEqual([existsSync(run.file), (await loadWorkflow(APP, run.env.config)).workflow.id], [false, 'classic']);
+  assert.equal((await run.stop()).code, 'own_step_failed');
+  await run.retry();
+  await completed(run, ['first', 'second', 'second']);
+  nothingLeft(run, started);
+  assert.deepEqual((await run.checkpoint()).counters.edgeUses, {});
+  assert.deepEqual((await run.events('own_step')).map(({ step, comments, to_fix }) => [step, comments, to_fix]), [['first', 1, 0], ['second', 0, 0], ['second', 1, 0]]);
+});
+
+readers('the job keeps the workflow that it started with while its file is removed and changed, and Restart reads the file again', [waiting(FAIL), ANSWER, FAIL, ANSWER, ANSWER], {}, async (run) => {
+  const text = await readFile(run.file, 'utf8');
+  await run.whileReading(() => unlink(run.file));
+  assert.match((await run.stop()).message, /^The step first failed\./);
+  // Without the file there is nothing to start again, and the job and its worktree stay as they are.
+  const held = await run.job();
+  await assert.rejects(run.execution.restart(APP, TICKET), { code: 'invalid_content', message: `.software-factory/${TICKET}.md: workflow: No workflow of this workspace and no template has this name.` });
+  assert.deepEqual([await run.job(), existsSync(held.worktree!)], [held, true]);
+  await writeFile(run.file, text.replace('id: second', 'id: third').replace('[tdd]', '[grilling]'));
+  await run.pickUp();
+  await run.retry();
+  assert.match((await eventually(run.job, ({ error }) => error?.message.startsWith('The step second failed.') === true)).state, /needs_human/);
+  await run.execution.restart(APP, TICKET);
+  await completed(run, ['first', 'third']);
+  assert.deepEqual((await run.prompts()).map((prompt) => /<skill name="([a-z-]+)">/.exec(prompt)?.[1]), ['code-review', 'code-review', 'tdd', 'code-review', 'grilling']);
 });
 
 readers('a condition skips the second skill', [ANSWER], { condition: 'fail' }, async (run) => {
@@ -360,7 +417,7 @@ for (const review of ['claude', 'codex'] as const) {
 // The edges of a step
 
 // The edge has the name of a Fix edge of the factory, whose cap speaks of reviews after Implement.
-// The template binds a decision to a reached cap, and nothing is asked.
+// The file binds a decision to a reached cap, and nothing is asked.
 readers('an edge named review_fix leads back until its cap, which asks nothing', [ANSWER, FAIL, ANSWER, FAIL], { edge: backEdge('review_fix', 'fail', 1) }, async (run) => {
   assert.deepEqual(await run.stop(), { code: 'workflow_edge_cap', message: 'Workflow edge review_fix reached limit 1.' });
   const { attempts, counters, decision_requests: asked } = await run.checkpoint();
@@ -378,10 +435,6 @@ test('before the first change the cap of each Fix edge of the factory is an edge
 readers('the limit of loops says only its general sentence', [ANSWER, FAIL, ANSWER, FAIL], { edge: backEdge('review_fix', 'fail', 3), loops: 1 }, async (run) => {
   assert.deepEqual(await run.stop(), { code: 'iteration_limit', message: 'This job reached its limit of 1 round.' });
   await assert.rejects(run.retry(), NOT_FAILED);
-});
-
-readers('an edge on pass that leads back is passed over', [ANSWER, ANSWER], { edge: backEdge('again', 'pass', 1) }, async (run) => {
-  await completed(run);
 });
 
 readers('an answer that cannot be saved is a failure and follows its edge', [ANSWER, waiting(ANSWER), { ...ANSWER, startFile: 'again', waitFile: 'go' }, ANSWER], { edge: backEdge('again', 'fail', 1) }, async (run) => {
@@ -446,15 +499,6 @@ readers('a failed step stops the job, refuses what needs an Implementer, and Ret
   assert.deepEqual((await run.prompts()).map((prompt) => prompt.includes(FIRST_TITLE)), [true, true, true]);
   // The ended attempt stays with its answer.
   assert.deepEqual(Object.values((await run.checkpoint()).attempts).map(({ resultRef }) => resultRef !== undefined), [true, true, true]);
-});
-
-readers('Retry runs the failed step and asks no edge that waits for a command', [ANSWER, FAIL, ANSWER], {
-  edge: '{id: again, from: {node: second, status: fail}, to: first, when: {fact: command_retry, equals: true}, cap: null}',
-}, async (run) => {
-  assert.equal((await run.stop()).code, 'own_step_failed');
-  await run.retry();
-  await completed(run, ['first', 'second', 'second']);
-  assert.deepEqual((await run.checkpoint()).counters.edgeUses, {});
 });
 
 readers('a saved answer that could not be followed is followed by Retry', [ANSWER, ANSWER], { fails: 'binding' }, async (run) => {
@@ -613,7 +657,7 @@ for (const [what, replace] of [
     const aside = `${started.worktree}.aside`;
     await rename(started.worktree, aside);
     await replace(started.worktree);
-    await putPlan(run.env, run.repo, NEW_TITLE, '2.png');
+    await run.replan();
     await assert.rejects(run.resume(), { code: 'worktree_missing' });
     // The pause stands, and nothing of the changed Task was taken.
     assert.deepEqual([await run.job(), await readdir(run.jobs.attachmentsDir(APP, TICKET)), await run.events('task_changed')], [held, ['1.png'], []]);
@@ -689,7 +733,7 @@ readers('Pause cuts the session, and Resume reads the Task and its images as the
   assert.equal((await run.job()).workflow_decision, undefined, 'a Pause names no decision');
   assert.equal(existsSync(join(started.worktree, '.zshrc')), false);
   await assert.rejects(run.execution.resumePaused(APP, TICKET, 'Look at the tests too.'), { code: 'invalid_content', message: 'Resume this step without a message.' });
-  await putPlan(run.env, run.repo, NEW_TITLE, '2.png');
+  await run.replan();
   await run.points.arm('between', 'hold');
   assert.equal((await run.resume()).step, 'workflow_step');
   await run.cut();

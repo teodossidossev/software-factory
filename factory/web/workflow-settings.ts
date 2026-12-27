@@ -302,10 +302,12 @@ const WP_OFF: Readonly<Record<string, string>> = {
 
 // An empty step skill list overrides the workspace’s last-review skill.
 // If the projection omits that setting, the fallback skill is unknown.
+// The steps of a workspace's own workflow run with the reviews off too. A draft can change which
+// workflow is shown, so that is asked of the projection and not of the page's form.
 function wpStepMeaning(shown: WfShown, step: WorkflowViewStep): string | null {
   const handler = step.action_handler;
   if (handler === 'skill') {
-    return !wpReadsPlan(step) && step.enabled && wf.form?.own_step === 'reviews_off' ? 'It does not run while the reviews are off (SF_REVIEW=off).' : null;
+    return !wpReadsPlan(step) && step.enabled && shown.own_file === undefined && wf.form?.own_step === 'reviews_off' ? 'It does not run while the reviews are off (SF_REVIEW=off).' : null;
   }
   if (step.origin === 'inserted' || handler === null) {
     return null;

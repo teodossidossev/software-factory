@@ -1,11 +1,12 @@
-// Read workflow templates and settings as YAML restricted to JSON-compatible data.
+// Read workflow templates, settings and workspaces' own workflows as YAML restricted to JSON-compatible data.
 // Read and parse errors report locations where available and omit source values and excerpts.
 import { constants, existsSync } from 'node:fs';
-import { type FileHandle, lstat, open, readFile } from 'node:fs/promises';
+import { type FileHandle, lstat, open, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Document, isAlias, isMap, isScalar, isSeq, LineCounter, type Node as YamlNode, parseDocument } from 'yaml';
 import type { Path } from './workflow-graph.js';
+import { ID_PATTERN, type Template } from './workflow-schema.js';
 
 const TEMPLATES = fileURLToPath(new URL('../../workflows/', import.meta.url));
 const CORE_TAGS: ReadonlySet<string> = new Set(['str', 'int', 'float', 'bool', 'null', 'map', 'seq'].map((name) => `tag:yaml.org,2002:${name}`));
@@ -13,6 +14,7 @@ const CORE_TAGS: ReadonlySet<string> = new Set(['str', 'int', 'float', 'bool', '
 // The underscore keeps the shared filename outside the workspace name pattern.
 export const SHARED_FILE = '_shared';
 export const SHARED_BASE = 'shared';
+export const CLASSIC = 'classic';
 export const settingsLabel = (name: string): string => `workflows/${name}.yaml`;
 
 export type Diagnostic = { file: string; line?: number; column?: number; path: string; message: string };
@@ -34,7 +36,9 @@ export function formatDiagnostic(diagnostic: Diagnostic): string {
   return `${diagnostic.file}${at}: ${diagnostic.path}: ${diagnostic.message}`;
 }
 
-export type Source = { label: string; doc: Document | undefined; lines: LineCounter | undefined; value: unknown };
+// Only a workspace's own workflow has own: what its file says, and the classic template that fills
+// in what the file leaves out. Its value is then the whole workflow.
+export type Source = { label: string; doc: Document | undefined; lines: LineCounter | undefined; value: unknown; own?: { written: unknown; classic: Template } };
 export type Origin = { source: Source; path: Path };
 
 export const fieldPath = (path: Path): string => (path.length === 0 ? '(root)' : path.join('.'));
@@ -114,7 +118,10 @@ const YAML_MESSAGES: Record<string, string> = {
   MULTIPLE_DOCS: 'Only one YAML document is allowed.',
 };
 
-export function parseSource(label: string, text: string): Source {
+const invalidYaml = (code: string): string => `Invalid YAML (${code}).`;
+const fixSyntax = (): string => 'Fix the YAML syntax. Put quotes around text that contains punctuation.';
+
+export function parseSource(label: string, text: string, unreadable: (code: string) => string = invalidYaml): Source {
   const lines = new LineCounter();
   const doc = parseDocument(text, { lineCounter: lines, prettyErrors: false, uniqueKeys: true, merge: false, version: '1.2', schema: 'core', strict: true });
   const source: Source = { label, doc, lines, value: undefined };
@@ -124,7 +131,7 @@ export function parseSource(label: string, text: string): Source {
   };
   // Let unsafeNodes report unresolved tags at the offending field.
   const problems = [...doc.errors, ...doc.warnings.filter((warning) => warning.code !== 'TAG_RESOLVE_FAILED')]
-    .map((error) => at(error.pos[0], [], YAML_MESSAGES[error.code] ?? `Invalid YAML (${error.code}).`));
+    .map((error) => at(error.pos[0], [], YAML_MESSAGES[error.code] ?? unreadable(error.code)));
   if (doc.directives?.yaml.version !== '1.2') {
     problems.push(at(undefined, [], 'Only YAML 1.2 is accepted.'));
   }
@@ -157,51 +164,94 @@ export async function readTemplate(id: string): Promise<string | undefined> {
   }
 }
 
-// Only ENOENT counts as absent. Open relative to the folder handle so a replacement folder
-// cannot redirect the file read. Where /proc/self/fd is absent, use the path with that race.
-// Reject extra hard links on _shared.yaml. The file open rejects symlinks and avoids FIFO blocks.
-export async function readOverlay(root: string, name: string): Promise<string | undefined> {
-  const fail = (message: string): WorkflowError => new WorkflowError([{ file: settingsLabel(name), path: '(root)', message }]);
+const unread = (label: string, message: string): WorkflowError => new WorkflowError([{ file: label, path: '(root)', message }]);
+
+// Only ENOENT counts as absent. The callback opens relative to the folder handle so a replacement
+// folder cannot redirect the read. Where /proc/self/fd is absent, use the path with that race.
+async function inFolder<T>(path: string, name: string, label: string, read: (base: string) => Promise<T>): Promise<T | undefined> {
   let folder: FileHandle;
   try {
-    folder = await open(join(root, 'workflows'), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    folder = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   } catch (error) {
     const code = errorCode(error);
     if (code === 'ENOENT') {
       return undefined;
     }
     // Linux can return ENOTDIR for a symlink. Use lstat only to choose the error text.
-    const link = code === 'ELOOP' || (code === 'ENOTDIR' && (await lstat(join(root, 'workflows')).then((stats) => stats.isSymbolicLink(), () => false)));
-    throw fail(link ? 'The workflows folder is a symbolic link.' : code === 'ENOTDIR' ? 'The workflows folder is not a folder.' : `The workflows folder could not be read (${code}).`);
+    const link = code === 'ELOOP' || (code === 'ENOTDIR' && (await lstat(path).then((stats) => stats.isSymbolicLink(), () => false)));
+    throw unread(label, link ? `The ${name} is a symbolic link.` : code === 'ENOTDIR' ? `The ${name} is not a folder.` : `The ${name} could not be read (${code}).`);
   }
   try {
     const pinned = `/proc/self/fd/${folder.fd}`;
-    const base = existsSync(pinned) ? pinned : join(root, 'workflows');
-    let file: FileHandle;
-    try {
-      file = await open(`${base}/${name}.yaml`, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    } catch (error) {
-      const code = errorCode(error);
-      if (code === 'ENOENT') {
-        return undefined;
-      }
-      throw fail(code === 'ELOOP' ? 'The workflow file is a symbolic link.' : `The workflow file could not be read (${code}).`);
-    }
-    try {
-      const stats = await file.stat();
-      if (!stats.isFile()) {
-        throw fail('The workflow file is not a regular file.');
-      }
-      if (name === SHARED_FILE && stats.nlink > 1) {
-        throw fail('The workflow file has more than one link.');
-      }
-      return await file.readFile('utf8');
-    } catch (error) {
-      throw error instanceof WorkflowError ? error : fail(`The workflow file could not be read (${errorCode(error)}).`);
-    } finally {
-      await file.close();
-    }
+    return await read(existsSync(pinned) ? pinned : path);
   } finally {
     await folder.close();
   }
+}
+
+// Only ENOENT counts as absent. The open rejects symlinks and avoids FIFO blocks.
+async function readRegular(path: string, label: string, oneLink: boolean): Promise<string | undefined> {
+  let file: FileHandle;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT') {
+      return undefined;
+    }
+    throw unread(label, code === 'ELOOP' ? 'The workflow file is a symbolic link.' : `The workflow file could not be read (${code}).`);
+  }
+  try {
+    const stats = await file.stat();
+    if (!stats.isFile()) {
+      throw unread(label, 'The workflow file is not a regular file.');
+    }
+    if (oneLink && stats.nlink > 1) {
+      throw unread(label, 'The workflow file has more than one link.');
+    }
+    return await file.readFile('utf8');
+  } catch (error) {
+    throw error instanceof WorkflowError ? error : unread(label, `The workflow file could not be read (${errorCode(error)}).`);
+  } finally {
+    await file.close();
+  }
+}
+
+// Reject extra hard links on _shared.yaml. A workspace's own settings file may have them.
+export async function readOverlay(root: string, name: string): Promise<string | undefined> {
+  const label = settingsLabel(name);
+  return inFolder(join(root, 'workflows'), 'workflows folder', label, (base) => readRegular(join(base, `${name}.yaml`), label, name === SHARED_FILE));
+}
+
+// Settings files and the factory mean the classic template and the shared settings by these names.
+const TAKEN: readonly string[] = [CLASSIC, SHARED_BASE];
+export const OWN_NAME = `Begin the name with a small letter and use small letters, digits, _ and -. The names ${TAKEN.join(' and ')} are taken.`;
+export const isOwnId = (id: string): boolean => ID_PATTERN.test(id) && !TAKEN.includes(id);
+
+const ownFolderLabel = (workspace: string): string => `workflows/${workspace}`;
+export const ownFileLabel = (workspace: string, id: string): string => `${ownFolderLabel(workspace)}/${id}.yaml`;
+export const isOwnFile = (label: string, workspace: string): boolean => label.startsWith(`${ownFolderLabel(workspace)}/`);
+
+const inOwnFolder = <T>(root: string, workspace: string, label: string, read: (base: string) => Promise<T>): Promise<T | undefined> =>
+  inFolder(join(root, 'workflows'), 'workflows folder', label, (base) => inFolder(join(base, workspace), 'folder of the workspace\'s own workflows', label, read));
+
+// Read one of the workspace's own workflows. Undefined means that there is no such file, so a
+// template can have the name. Nothing is read under a taken name.
+export async function readOwnWorkflow(root: string, workspace: string, id: string): Promise<Source | undefined> {
+  const label = ownFileLabel(workspace, id);
+  const text = isOwnId(id) ? await inOwnFolder(root, workspace, label, (base) => readRegular(join(base, `${id}.yaml`), label, true)) : undefined;
+  return text === undefined ? undefined : parseSource(label, text, fixSyntax);
+}
+
+// List the workspace's own workflows in the order of their IDs. Every entry that ends in .yaml
+// counts, whatever its kind, so the read of each reports one that is not a file.
+export async function listOwnWorkflows(root: string, workspace: string): Promise<{ ids: string[]; misnamed: Diagnostic[] }> {
+  const label = ownFolderLabel(workspace);
+  const entries = await inOwnFolder(root, workspace, label, (base) => readdir(base).catch((error: unknown) => {
+    throw unread(label, `The folder of the workspace's own workflows could not be read (${errorCode(error)}).`);
+  })) ?? [];
+  const ids = entries.filter((entry) => entry.endsWith('.yaml')).map((entry) => entry.slice(0, -'.yaml'.length)).sort();
+  // A file name can hold a line break or a terminal code.
+  const printed = (id: string): string => id.replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
+  return { ids: ids.filter(isOwnId), misnamed: ids.filter((id) => !isOwnId(id)).map((id) => ({ file: ownFileLabel(workspace, printed(id)), path: '(root)', message: OWN_NAME })) };
 }

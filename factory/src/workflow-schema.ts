@@ -1,4 +1,4 @@
-// Workflow file schemas for templates and settings overlays.
+// Workflow file schemas for templates, settings overlays and workspaces' own workflows.
 // The same input schemas generate workflows/workflow-v1.schema.json.
 // Job graph and binding checks also run in workflow-graph.ts.
 import { z } from 'zod';
@@ -164,14 +164,14 @@ const effectiveStepSchema = stepSchema.extend({ preview: previewSchema.optional(
 
 export type Step = z.output<typeof effectiveStepSchema>;
 export type Status =(typeof STATUSES)[number];
-export type Group = { id: string; kind: 'sequential'; children: Node[] } | { id: string; kind: 'parallel'; join: 'all_pass'; children: Node[] };
-export type Node = Group | Step;
+export type Group<S = Step> = { id: string; kind: 'sequential'; children: Node<S>[] } | { id: string; kind: 'parallel'; join: 'all_pass'; children: Node<S>[] };
+export type Node<S = Step> = Group<S> | S;
 
 export const goesToFix = (step: Pick<Step, 'findings'>): boolean => step.findings !== 'comments';
 
 export const isGroup = (node: Node): node is Group => 'kind' in node;
 
-function flowSchemas(step: z.ZodType<Step, unknown>) {
+function flowSchemas<S>(step: z.ZodType<S, unknown>) {
   const sequential = z.strictObject({
     id,
     kind: z.literal('sequential'),
@@ -183,16 +183,20 @@ function flowSchemas(step: z.ZodType<Step, unknown>) {
     join: z.literal('all_pass').default('all_pass'),
     get children(): z.ZodArray<typeof node> { return z.array(node); },
   });
-  const node: z.ZodType<Node, unknown> = z.xor([sequential, parallel, step]);
+  const node: z.ZodType<Node<S>, unknown> = z.xor([sequential, parallel, step]);
   return { sequential, parallel, group: z.xor([sequential, parallel]), node };
 }
 const { sequential: sequentialSchema, parallel: parallelSchema, group: groupSchema, node: nodeSchema } = flowSchemas(stepSchema);
 const effectiveGroupSchema = flowSchemas(effectiveStepSchema).group;
+const ownFlow = flowSchemas(stepSchema.partial({ executor: true }));
 
 predicateSchema.register(definitions, { id: 'predicate' });
 sequentialSchema.register(definitions, { id: 'sequential_group' });
 parallelSchema.register(definitions, { id: 'parallel_group' });
 nodeSchema.register(definitions, { id: 'node' });
+ownFlow.sequential.register(definitions, { id: 'own_sequential_group' });
+ownFlow.parallel.register(definitions, { id: 'own_parallel_group' });
+ownFlow.node.register(definitions, { id: 'own_node' });
 
 // Named caps use the claim's frozen limit when available, otherwise the factory setting.
 // An edge cap counts all traversals of that edge. The setting separately limits stalled rounds.
@@ -505,6 +509,14 @@ export const overlaySchema = z.strictObject({
     .refine((value) => Object.keys(value).length > 0, { path: ['calibrated_budget'], error: 'Required field is missing.', when: ({ issues }) => issues.length === 0 }).register(definitions, { minProperties: 1 }).optional(),
 });
 
+// A workspace's own workflow. workflow-own.ts fills in what the file leaves out.
+export const ownWorkflowSchema = templateSchema.omit({ planning: true, landing: true }).extend({
+  bindings: bindings.optional(),
+  limits: limits.partial({ iterations: true, cost_usd: true, codex_tokens: true }).optional(),
+  flow: ownFlow.group,
+});
+export type OwnWorkflow = z.output<typeof ownWorkflowSchema>;
+
 const effectiveOf = (flow: typeof effectiveGroupSchema) => templateSchema.extend({ planning: effectivePlanningSchema.optional(), flow, landing: effectiveLandingSchema.optional(), reviews: reviews.optional() }).superRefine((value, context) => {
   for (const problem of previewProblems(value)) {
     context.addIssue({ code: 'custom', ...problem });
@@ -565,7 +577,8 @@ function previewProblems(workflow: Pick<Template, 'bindings' | 'flow'>): Array<{
   return problems;
 }
 
-const workflowFileSchema = z.xor([templateSchema, overlaySchema]);
+// A whole workflow of a workspace also has the form of a template, so more than one form can fit.
+const workflowFileSchema = z.union([templateSchema, overlaySchema, ownWorkflowSchema]);
 
 export type Template = z.output<typeof effectiveWorkflowSchema>;
 

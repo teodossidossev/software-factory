@@ -1,4 +1,5 @@
-// Builds a workflow from a template, shared settings, a workspace overlay and Task overrides.
+// Builds a workflow from a template or one of the workspace's own, shared settings, a workspace
+// overlay and Task overrides. In this file a base is either of the first two.
 // Check each layer before the next can hide its errors. Track field origins for diagnostics.
 // Settings and Task skill lists are checked more strictly than template lists
 // (ADR 0006, Who wrote a list decides).
@@ -10,20 +11,20 @@ import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblems, skillProblems } from './workflow-graph.js';
+import { expandOwn, ownFlowProblems, ownInputProblems, ownRouteProblems } from './workflow-own.js';
 import { type Container, insertPlace, isContainer, type Json, messageProblems, OTHER_PLAN_FIELD, ownWorded, planStepProblems, sharedInsertProblems, valueAt } from './workflow-places.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, ownWorkflowSchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
   templateSchema,
 } from './workflow-schema.js';
 import {
-  type Diagnostic, diagnostic, fieldPath, type Origin, parseSource, readOverlay, readTemplate, settingsLabel, SHARED_BASE, SHARED_FILE, type Source, WorkflowError,
+  CLASSIC, type Diagnostic, diagnostic, fieldPath, type Origin, parseSource, readOverlay, readOwnWorkflow, readTemplate, settingsLabel, SHARED_BASE, SHARED_FILE, type Source, WorkflowError,
 } from './workflow-source.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 export { type Diagnostic, formatDiagnostic, WorkflowError } from './workflow-source.js';
 
-const CLASSIC = 'classic';
 const SHARED_LABEL = settingsLabel(SHARED_FILE);
 
 export type EffectiveWorkflow = Template;
@@ -37,14 +38,18 @@ export type CheckedLayer = { layer: Layer; label: string; workflow: Template; se
 
 export type LoadedWorkflow = {
   workflow: EffectiveWorkflow;
-  // Source labels used in diagnostics.
+  // Source labels used in diagnostics. template is the label of the base.
   template: string;
+  // The base is one of the workspace's own workflows.
+  own?: true;
   shared?: string;
   overlay?: string;
   task?: string;
-  // Limit fields set by the workspace overlay, even if they repeat a template value.
+  // Limit fields set by the workspace overlay or its own workflow, even if they repeat a template
+  // value.
   overlayLimits?: readonly string[];
-  // The last source to set a path. Mixed containers keep their own source.
+  // The last source to set a path. Mixed containers keep their own source. What the workspace's own
+  // workflow leaves out has its label too.
   // Undefined for absent fields and schema defaults.
   setIn?: (path: Path) => string | undefined;
   // Rebuilds each present layer from the same source reads. Throws WorkflowError if a hook
@@ -145,7 +150,8 @@ function originOf(root: Json, path: Path, provenance: WeakMap<object, Provenance
   for (const key of path) {
     const field = isContainer(value) && typeof key === 'string' ? provenance.get(value)?.fields.get(key) : undefined;
     const child = valueAt(value, [key]);
-    origin = (isContainer(child) ? provenance.get(child)?.origin : undefined) ?? field ?? { source: origin.source, path: [...origin.path, key] };
+    // A Task's override has no place inside its value.
+    origin = (isContainer(child) ? provenance.get(child)?.origin : undefined) ?? field ?? (origin.source.doc === undefined ? origin : { source: origin.source, path: [...origin.path, key] });
     value = child;
   }
   return origin;
@@ -161,31 +167,49 @@ function bindingsOn(root: Json, path: Path): Path[] {
 // When several fields could explain an error, prefer the latest patch that sets one.
 // Shared settings passed their own layer. If a later patch breaks them, cite its step
 // binding if possible, otherwise cite the patch itself.
-function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, patches: readonly Source[], registered?: ReadonlySet<string>): Template {
+// A fault that the workspace's own workflow makes in a field it leaves out names the binding it writes.
+// The executor that a step leaves out comes from its action.
+function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, patches: readonly Source[], registered: ReadonlySet<string> | undefined, own: Source['own']): Template {
+  const wrote = ({ path }: Origin): boolean => valueAt(own?.written, path) !== undefined;
+  const bindingsOf = ({ path, alternatives = [] }: Problem): Path[] => [
+    ...alternatives.filter(([section]) => section === 'bindings'),
+    ...(path.at(-1) === 'executor' ? [['bindings', 'actions', String(valueAt(root, [...path.slice(0, -1), 'action'])), 'executor']] : []),
+  ];
   const cite = (problems: Problem[]): WorkflowError => new WorkflowError(problems.map((problem) => {
     const paths = [problem.path, ...(problem.alternatives ?? [])];
     const from = (all: Path[], source: Source): Origin | undefined => all.map((path) => originOf(root, path, provenance)).find((origin) => origin.source === source);
-    const cited = patches.map((source) => from(paths, source)).find((origin) => origin !== undefined) ?? originOf(root, problem.path, provenance);
+    const stated = originOf(root, problem.path, provenance);
+    const bound = stated.source.own === undefined || wrote(stated) ? undefined : bindingsOf(problem).map((path) => originOf(root, path, provenance)).find(wrote);
+    const cited = patches.map((source) => from(paths, source)).find((origin) => origin !== undefined) ?? bound ?? stated;
     const latest = patches[0];
     if (cited.source.label !== SHARED_LABEL || latest === undefined || latest === cited.source) {
       return diagnostic(cited, problem.message);
     }
     return diagnostic(from(paths.flatMap((path) => bindingsOn(root, path)), latest) ?? { source: latest, path: latest.doc === undefined ? ['overrides'] : [] }, problem.message);
   }));
-  const byPerson: ByPerson = (path) => patches.includes(originOf(root, path, provenance).source);
-  const workflow = checkTemplate(root, cite, registered, false, (checked) => [...modelProblems(checked), ...skillProblems(checked, byPerson), ...runOnProblems(checked)], byPerson);
+  // A person wrote the flow of an own workflow too. Its planning lists are the classic template's.
+  const byPerson: ByPerson = (path) => {
+    const { source } = originOf(root, path, provenance);
+    return patches.includes(source) || (source.own !== undefined && path[0] === 'flow');
+  };
+  const workflow = checkTemplate(root, cite, registered, false, (checked) => [...modelProblems(checked), ...skillProblems(checked, byPerson), ...runOnProblems(checked)], byPerson, own?.classic);
   dropUnusedLists(workflow, byPerson);
   return workflow;
 }
 
 // Loaded layers check whether launches can use the configured model, skills and run_on.
 // A snapshot skips those launch checks. A pinless snapshot also uses relaxed step skill rules.
-function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false, launches: (workflow: Template) => Problem[] = () => [], byPerson?: ByPerson): Template {
+// Pass the classic template for a workspace's own workflow, which has rules of its own.
+function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false, launches: (workflow: Template) => Problem[] = () => [], byPerson?: ByPerson, classic?: Template): Template {
   const parsed = (legacy ? legacyEffectiveWorkflowSchema : effectiveWorkflowSchema).safeParse(value);
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data, registered, !legacy, byPerson), ...planningSkillProblems(parsed.data, registered, byPerson), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...messageProblems(parsed.data), ...planStepProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
+  const foreign = classic === undefined ? [] : ownFlowProblems(parsed.data, classic);
+  if (foreign.length > 0) {
+    throw cite(foreign);
+  }
+  const problems = [...checkWorkflow(parsed.data, registered, !legacy, byPerson, classic !== undefined), ...(classic === undefined ? [] : ownRouteProblems(parsed.data)), ...planningSkillProblems(parsed.data, registered, byPerson), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...messageProblems(parsed.data), ...planStepProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -481,19 +505,25 @@ function compose(sources: Sources, layer: Layer, hook?: LayerHook): Pick<BuiltWo
     return valueAt(root, path) === undefined || (source !== task && valueAt(source.value, field) === undefined) ? undefined : source.label;
   };
   const cite = (path: Path, message: string): Diagnostic => diagnostic(originOf(root, path, provenance), message);
-  const workflow = checkEffective(root, provenance, patches, sources.registered);
+  const effective = (): Template => checkEffective(root, provenance, patches, sources.registered, sources.template.own);
+  const workflow = effective();
   if (hook === undefined) {
     return { workflow, setIn, cite };
   }
   hook(root as unknown as Template, layer);
-  return { workflow: checkEffective(root, provenance, patches, sources.registered), setIn, cite };
+  return { workflow: effective(), setIn, cite };
 }
 
-function build(templateId: string, templateText: string, { shared, overlay }: Overlays, task: TaskWorkflow | undefined, workspace: string | undefined, registered?: ReadonlySet<string>): BuiltWorkflow {
-  const template = parseSource(`${templateId}.yaml`, templateText);
-  if (checkInput(template, templateSchema).id !== templateId) {
+function templateSource(id: string, text: string): Source {
+  const template = parseSource(`${id}.yaml`, text);
+  if (checkInput(template, templateSchema).id !== id) {
     throw new WorkflowError([diagnostic({ source: template, path: ['id'] }, 'The template\'s id must match its file name.')]);
   }
+  return template;
+}
+
+function build(template: Source, { shared, overlay }: Overlays, task: TaskWorkflow | undefined, workspace: string | undefined, registered?: ReadonlySet<string>): BuiltWorkflow {
+  const templateId = (template.value as Template).id;
   const taskSource = task === undefined || task.overrides.length === 0 ? undefined : { label: task.label, doc: undefined, lines: undefined, value: undefined, overrides: task.overrides };
   const sources: Sources = { template, shared, overlay, task: taskSource, registered };
   let last = compose(sources, 'template');
@@ -514,9 +544,10 @@ function build(templateId: string, templateText: string, { shared, overlay }: Ov
   for (const { layer } of layers.slice(1)) {
     last = compose(sources, layer);
   }
+  const limited = [valueAt(template.own?.written, ['limits']), own?.limits].flatMap((limits) => Object.keys(limits ?? {}));
   return {
-    workflow: last.workflow, setIn: last.setIn, template: template.label, ...(shared !== undefined ? { shared: shared.label } : {}), ...(overlay !== undefined ? { overlay: overlay.label } : {}), ...(taskSource !== undefined ? { task: taskSource.label } : {}),
-    ...(own?.limits !== undefined ? { overlayLimits: Object.keys(own.limits) } : {}),
+    workflow: last.workflow, setIn: last.setIn, template: template.label, ...(template.own !== undefined ? { own: true as const } : {}), ...(shared !== undefined ? { shared: shared.label } : {}), ...(overlay !== undefined ? { overlay: overlay.label } : {}), ...(taskSource !== undefined ? { task: taskSource.label } : {}),
+    ...(limited.length > 0 ? { overlayLimits: limited } : {}),
     layers: (hook) => layers.map(({ layer, label }) => ({ layer, label, ...compose(sources, layer, hook) })),
   };
 }
@@ -524,7 +555,8 @@ function build(templateId: string, templateText: string, { shared, overlay }: Ov
 // Pass SHARED_FILE as the workspace to validate text as shared settings.
 export function buildWorkflow(templateId: string, templateText: string, overlay?: { workspace: string; text: string }, task?: TaskWorkflow): BuiltWorkflow {
   const source = overlay === undefined ? undefined : parseSource(settingsLabel(overlay.workspace), overlay.text);
-  return overlay?.workspace === SHARED_FILE ? build(templateId, templateText, { shared: source }, task, undefined) : build(templateId, templateText, { overlay: source }, task, overlay?.workspace);
+  const template = templateSource(templateId, templateText);
+  return overlay?.workspace === SHARED_FILE ? build(template, { shared: source }, task, undefined) : build(template, { overlay: source }, task, overlay?.workspace);
 }
 
 export type SkillMembers = () => Promise<ReadonlySet<string>>;
@@ -570,18 +602,52 @@ async function checkRevisionCap({ shared, overlay }: Overlays, workspace: string
   }
 }
 
-export const otherTemplate = (label: string, shared: boolean): WorkflowError => new WorkflowError([{ file: label, path: 'workflow', message: `The workflow must be the template the ${shared ? 'shared settings' : 'workspace'} file extends.` }]);
-
 async function readShared(configRoot: string, supplied?: string): Promise<Source | undefined> {
   const text = supplied ?? await readOverlay(configRoot, SHARED_FILE);
   return text === undefined ? undefined : parseSource(SHARED_LABEL, text);
 }
 
+async function findTemplate(id: string): Promise<Source | undefined> {
+  const text = await readTemplate(id);
+  return text === undefined ? undefined : templateSource(id, text);
+}
+
+async function classicTemplate(): Promise<Source> {
+  const classic = await findTemplate(CLASSIC);
+  if (classic === undefined) {
+    throw new WorkflowError([{ file: `${CLASSIC}.yaml`, path: '(root)', message: 'The classic template is missing.' }]);
+  }
+  return classic;
+}
+
+// The workspace's own workflows come first, so a template that a later factory brings never
+// replaces one. Omit workspace to look among the templates alone.
+async function findBase(id: string, workspace: string | undefined, configRoot: string): Promise<Source | undefined> {
+  const source = workspace === undefined ? undefined : await readOwnWorkflow(configRoot, workspace, id);
+  if (source === undefined) {
+    return findTemplate(id);
+  }
+  const written = checkInput(source, ownWorkflowSchema, undefined, ownInputProblems(source, id));
+  const classic = (await classicTemplate()).value as Template;
+  return { ...source, value: expandOwn(written, classic), own: { written: source.value, classic } };
+}
+
+// An own workflow has no planning and landing. Where the settings extend one, theirs change those
+// of the classic template.
+function staged(source: Source): Source {
+  const { planning, landing } = source.own?.classic ?? {};
+  return source.own === undefined ? source : { ...source, value: { ...(source.value as Template), planning, landing } };
+}
+
 // Omit workspace to use shared settings alone and skip workspace-specific checks.
-// An overlay that extends a template bypasses shared settings, even if their text is supplied.
-// Without a settings base, use the Task's template or classic.yaml.
+// An overlay that extends a base bypasses shared settings, even if their text is supplied.
+// Without a settings base, the settings' workflow is classic.yaml.
+// The settings change the base they extend and no other. They are checked whichever workflow the
+// Task names, because planning, plan approval and landing messages always come from them.
+// A Task without workflow, or with that same base, gets it with the settings' changes. Any other
+// base stands alone under the Task's overrides.
 // Supplied text replaces the corresponding settings file. Pass caps to check the revision cap.
-// Pass members to check skills. It runs once for nonempty skill lists in settings or the Task.
+// Pass members to check skills. It runs once for nonempty skill lists that a person wrote.
 export async function loadWorkflow(workspace: string | undefined, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text?: string; shared?: string }, caps?: CapCheck, members?: SkillMembers): Promise<BuiltWorkflow> {
   if (workspace !== undefined && !WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('bad_request', 'The workspace name is not valid.');
@@ -593,26 +659,31 @@ export async function loadWorkflow(workspace: string | undefined, configRoot: st
   if (base === SHARED_BASE && shared === undefined) {
     throw new WorkflowError([diagnostic({ source: overlay!, path: ['extends'] }, `The shared settings file ${SHARED_LABEL} does not exist.`)]);
   }
-  const selected = task?.workflow;
   const extending = shared ?? overlay;
   const extended = shared !== undefined ? checkShared(shared).extends : base;
-  const templateId = extended ?? selected ?? CLASSIC;
-  const templateText = await readTemplate(templateId);
-  // Report a missing shared template before a mismatch with the Task.
-  if (selected !== undefined && selected !== templateId && (shared === undefined || templateText !== undefined)) {
-    throw otherTemplate(task!.label, shared !== undefined);
+  const found = extended === undefined ? await classicTemplate() : await findBase(extended, shared === undefined ? workspace : undefined, configRoot);
+  if (found === undefined) {
+    throw new WorkflowError([diagnostic({ source: extending!, path: ['extends'] }, 'Unknown template.')]);
   }
-  if (templateText === undefined) {
-    throw new WorkflowError([extending !== undefined
-      ? diagnostic({ source: extending, path: ['extends'] }, 'Unknown template.')
-      : selected !== undefined ? { file: task!.label, path: 'workflow', message: 'Unknown template.' } : { file: `${CLASSIC}.yaml`, path: '(root)', message: 'The classic template is missing.' }]);
-  }
-  const named = [shared?.value, overlay?.value].some(namesSkills) || (task?.overrides ?? []).some(({ field, value }) => field === 'skills' && (value as string[]).length > 0);
-  const loaded = build(templateId, templateText, { shared, overlay }, task, workspace, members !== undefined && named ? await members() : undefined);
+  const home = staged(found);
+  let read: Promise<ReadonlySet<string>> | undefined;
+  const registeredFor = async (...written: unknown[]): Promise<ReadonlySet<string> | undefined> => (members !== undefined && written.some(namesSkills) ? (read ??= members()) : undefined);
+  const settings: unknown[] = [home.own?.written, shared?.value, overlay?.value];
+  const overrides = task?.overrides ?? [];
+  const taskLists = overrides.map(({ field, value }) => ({ [field]: value }));
+  const inForce = build(home, { shared, overlay }, undefined, workspace, await registeredFor(...settings));
   if (caps !== undefined && workspace !== undefined) {
     await checkRevisionCap({ shared, overlay }, workspace, configRoot, caps);
   }
-  return loaded;
+  const chosen = task?.workflow === undefined ? home : await findBase(task.workflow, workspace, configRoot);
+  if (chosen === undefined) {
+    throw new WorkflowError([{ file: task!.label, path: 'workflow', message: 'No workflow of this workspace and no template has this name.' }]);
+  }
+  // One label is one file: an own workflow and a template of one name are two.
+  if (chosen.label !== home.label) {
+    return build(chosen, {}, task, workspace, await registeredFor(chosen.own?.written, ...taskLists));
+  }
+  return overrides.length === 0 ? inForce : build(home, { shared, overlay }, task, workspace, await registeredFor(...settings, ...taskLists));
 }
 
 // Put planning before flow and landing after it. Show effective approval and plan source defaults.

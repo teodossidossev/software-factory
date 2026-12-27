@@ -22,7 +22,8 @@ export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowVie
 export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowValue[]; own: boolean; below: WorkflowViewBelow; mark?: string; below_mark?: string };
 // reads is null when inheritance is unknown. own lists fields set in the overlay, including nulls.
 export type WorkflowViewReach = { workspace: string; reads: boolean | null; own: string[] };
-// own_step reflects the review switch. own_step_places lists candidate insertion points.
+// own_step reflects the review switch alone: the steps of a workspace's own workflow, which the
+// selection names in own_file, run with the reviews off too. own_step_places lists candidate insertion points.
 // reach is present only for the shared settings view.
 export type WorkflowViewForm = {
   models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]>;

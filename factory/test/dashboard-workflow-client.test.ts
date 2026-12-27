@@ -21,7 +21,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import type { MessageHistoryItem } from '../src/dashboard-messages.js';
@@ -3714,14 +3714,14 @@ const COMPARE = '#workflow?view=compare';
 const READS_SHARED = 'schema_version: 1\nextends: shared\n';
 const effortFile = (level: string, head = READS_SHARED): string => `${head}steps:\n  implement:\n    effort: ${level}\n`;
 
-async function withWorld(files: Record<string, string>, work: (world: World) => Promise<void>, { names = ['app', 'web'], entries = {}, edits = true }: { names?: string[]; entries?: Record<string, object>; edits?: boolean } = {}): Promise<void> {
+async function withWorld(files: Record<string, string>, work: (world: World) => Promise<void>, { names = ['app', 'web'], entries = {}, edits = true, env: factorySettings = {} }: { names?: string[]; entries?: Record<string, object>; edits?: boolean; env?: Record<string, string> } = {}): Promise<void> {
   worlds += 1;
   const env = await newEnv(`compare-${worlds}`);
   const checkout = await newRepo(env, `compare-${worlds}-repo`, false);
   const configRoot = env.config;
   const pathOf = (name: string): string => join(configRoot, 'workflows', `${name}.yaml`);
   const put = async (name: string, text: string | null): Promise<void> => (text === null ? rm(pathOf(name), { force: true }) : writeFile(pathOf(name), text));
-  const service = { configRoot, config: loadConfig({ HOME: env.home, SF_STATE_DIR: env.state }) };
+  const service = { configRoot, config: loadConfig({ HOME: env.home, SF_STATE_DIR: env.state, ...factorySettings }) };
   const jobs = new JobStore(env.state);
   const answered = new WeakSet<FetchRequest>();
   const open = (page: Page): FetchRequest[] => page.requests.filter((request) => /^api\/(workflows|workspaces\/)/.test(request.path) && !answered.has(request));
@@ -3767,7 +3767,8 @@ async function withWorld(files: Record<string, string>, work: (world: World) => 
     },
   };
   await saveRegistry({ workspaces: Object.fromEntries(names.map((name) => [name, { read_checkout: checkout, ...entries[name] }])) }, configRoot);
-  await mkdir(join(configRoot, 'workflows'), { recursive: true });
+  // A name with a folder is a workspace's own workflow: "app/quick-look".
+  await Promise.all(['', ...Object.keys(files)].map((name) => mkdir(dirname(pathOf(name)), { recursive: true })));
   await Promise.all(Object.entries(files).map(([name, text]) => put(name, text)));
   await work(world);
 }
@@ -4940,4 +4941,66 @@ test('workflow link: a workspace or a view chosen, and an address with an unknow
     await pickView(first.page, 'yaml');
     assert.deepEqual(first.entries(), [`#workflow?ws=${shown}&step=human-review`, `> #workflow?ws=${shown}&view=yaml`]);
   });
+});
+
+test('yaml: where the settings extend a workflow of the workspace\'s own, the read-only text says which file to edit, and the settings file beside it is edited and saved as before', async () => {
+  const own = { ...appSelection(), template_id: 'quick-look', own_file: 'workflows/app/quick-look.yaml' };
+  const words = 'Read-only. Edit workflows/app/quick-look.yaml in the settings folder.';
+  const overlay = 'schema_version: 1\nextends: quick-look\n';
+  const page = await openText(overlay, own);
+  assert.deepEqual([source(page).value, source(page).getAttribute('aria-label')], [overlay, 'workflows/app.yaml']);
+  assert.equal(openFold(page, 'whole').querySelector('.wf-def p')!.textContent, words);
+  await typeInto(page, `${overlay}planning: {approval: {mode: required}}\n`);
+  page.tick(300);
+  await page.flush();
+  checked(checksOf(page).at(-1)!, own);
+  await page.flush();
+  assert.equal(control(page, 'save')?.disabled, false);
+  // A refusal of the draft for a fault in that file is said whole, and no line of the draft is marked.
+  const message = 'workflows/app/quick-look.yaml:7:19: Use the read-only skill action.';
+  await typeInto(page, `${overlay}planning: {approval: {mode: advisory}}\n`);
+  page.tick(300);
+  await page.flush();
+  checksOf(page).at(-1)!.respond(200, refused(message));
+  await page.flush();
+  assert.ok(root(page).textContent.includes(message));
+  assert.deepEqual(layerMarks(page).filter((mark) => mark.startsWith('error')), []);
+  // For a template the sentence stays the template's.
+  assert.match(openFold(await openText(overlay), 'whole').querySelector('.wf-def p')!.textContent, /^Read-only: template /);
+});
+
+test('workflow step: while the reviews are off, "Enabled" goes by the workflow that the page shows: a step of a template does not run and one of an own file does, also when a draft, or its Save, changes which of them the settings extend', async () => {
+  const OWN_FILE = 'schema_version: 1\nid: quick-look\nflow:\n  id: readers\n  kind: sequential\n  children:\n    - {id: first, action: skill, skills: [tdd], optional: true, enabled: true}\n';
+  const [ofTemplate, ofOwn] = [`${STARTER}${readsBy('enabled: true').join('\n').replace('[human-review]', '[tdd]')}\n`, 'schema_version: 1\nextends: quick-look\n'];
+  const files = { 'app/quick-look': OWN_FILE, app: ofTemplate, web: ofOwn, 'web/quick-look': OWN_FILE };
+  await withWorld(files, async (world) => {
+    // Whether the details of that step say that it does not run.
+    const stopped = async (page: Page, id: string): Promise<boolean> => {
+      await pickView(page, 'steps');
+      stepButton(page, id).click();
+      await world.settle(page);
+      const { Enabled: words } = settingRows(page);
+      assert.ok(words!.startsWith('on'), words);
+      return words!.includes('It does not run while the reviews are off (SF_REVIEW=off).');
+    };
+    const drafted = async (page: Page, text: string): Promise<void> => {
+      await pickView(page, 'yaml');
+      await world.settle(page);
+      await typeInto(page, text);
+      page.tick(300);
+      await world.settle(page);
+    };
+    for (const [name, saved, draft] of [['app', { id: 'human-review', off: true, text: ofTemplate }, { id: 'first', off: false, text: ofOwn }], ['web', { id: 'first', off: false, text: ofOwn }, { id: 'human-review', off: true, text: ofTemplate }]] as const) {
+      const page = await openCompare(world, `#workflow?ws=${name}`);
+      assert.equal(await stopped(page, saved.id), saved.off, `${name}, saved`);
+      await drafted(page, draft.text);
+      assert.equal(await stopped(page, draft.id), draft.off, `${name}, draft`);
+      await drafted(page, saved.text);
+      assert.equal(await stopped(page, saved.id), saved.off, `${name}, draft taken back`);
+      await drafted(page, draft.text);
+      await clicked(world, page, 'save');
+      assert.equal(await world.text(name), draft.text);
+      assert.equal(await stopped(page, draft.id), draft.off, `${name}, draft saved`);
+    }
+  }, { env: { SF_REVIEW: 'off' } });
 });

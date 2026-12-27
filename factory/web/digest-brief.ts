@@ -279,7 +279,7 @@ const dgFollows = new Map<string, { draft: Partial<Follow>; start: Follow }>();
 const dgForm: { known: DigestSettings | null; shown: string; discards: number } = { known: null, shown: JSON.stringify(['', false, '']), discards: 0 };
 
 // The event that brings the workspaces brings the schedule too, or null when it is unreadable.
-const digestUnread = (): boolean => state.wsSettings.digest === null && (state.loadFailed.has('workspaces') || homeWorkspaces.seen > 0);
+const digestUnread = (): boolean => state.wsSettings.digest === null && (state.loadFailed.has('workspaces') || workspaceReads.seen > 0);
 
 // Keep the draft visible during a save and while a person has typed in it.
 function renderDigestSettings(): void {

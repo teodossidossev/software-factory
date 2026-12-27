@@ -169,7 +169,7 @@ browserTest('settings: with a changed form, two steps back while the question st
   for (const answer of ['Keep editing', 'Discard'] as const) {
     // Three entries, and one before them.
     await fx.open('board');
-    await fx.open('home');
+    await fx.open('digest');
     await fx.open('stats');
     await openMenu(fx, 'Workspaces');
     const count = await entries(fx);
@@ -179,7 +179,7 @@ browserTest('settings: with a changed form, two steps back while the question st
     await question.waitFor();
     assert.deepEqual([await question.getByRole('heading').innerText(), hash(fx), await shown(fx)], ['Discard unsaved settings?', '#stats', ['set-workspaces']]);
     await fx.page.goBack();
-    await eventually(async () => hash(fx), '#home');
+    await eventually(async () => hash(fx), '#digest');
     assert.deepEqual([await question.isVisible(), await shown(fx)], [true, ['set-workspaces']]);
     await question.getByRole('button', { name: answer }).click();
     if (answer === 'Keep editing') {
@@ -193,8 +193,8 @@ browserTest('settings: with a changed form, two steps back while the question st
       await fx.page.locator('#stats').waitFor();
       await fx.page.goForward();
     } else {
-      await fx.page.locator('#home').waitFor();
-      assert.deepEqual([await question.isHidden(), hash(fx), await shown(fx), await entries(fx)], [true, '#home', [], count]);
+      await fx.page.locator('#digest').waitFor();
+      assert.deepEqual([await question.isHidden(), hash(fx), await shown(fx), await entries(fx)], [true, '#digest', [], count]);
       await fx.page.goBack();
       await eventually(async () => hash(fx), '#board');
       await fx.page.goForward();
@@ -220,7 +220,7 @@ browserTest('settings: a workspace saved between two steps back while the questi
     await route.continue();
   });
   for (const answer of ['Keep editing', 'Discard'] as const) {
-    await fx.open('home');
+    await fx.open('digest');
     await fx.open('stats');
     await openMenu(fx, 'Workspaces');
     const count = await entries(fx);
@@ -236,7 +236,7 @@ browserTest('settings: a workspace saved between two steps back while the questi
     await eventually(async () => /^Saved \d\d:\d\d$/.test(await form(fx).locator('[data-wsf="status"]').innerText()), true);
     assert.deepEqual([await question.isVisible(), await focus(fx)], [true, 'nt-keep']);
     await fx.page.goBack();
-    await eventually(async () => [hash(fx), await focus(fx)], ['#home', 'nt-keep']);
+    await eventually(async () => [hash(fx), await focus(fx)], ['#digest', 'nt-keep']);
     assert.deepEqual([await question.isVisible(), await shown(fx), await description.inputValue()], [true, ['set-workspaces'], `Saved before ${answer}`]);
     await question.getByRole('button', { name: answer }).click();
     if (answer === 'Keep editing') {
@@ -248,7 +248,7 @@ browserTest('settings: a workspace saved between two steps back while the questi
       await fx.page.goForward();
       await form(fx).locator('[data-wsf="cancel"]').click();
     } else {
-      await fx.page.locator('#home').waitFor();
+      await fx.page.locator('#digest').waitFor();
       await fx.page.goForward();
       await fx.page.locator('#stats').waitFor();
       await fx.page.goForward();

@@ -11,11 +11,8 @@ const isField = (node: Element | null): node is Field => isTag(node, 'input') ||
 
 // Views and routing
 
-// The default for an empty or unrecognized hash is Home.
-type MainView = 'home' | 'board';
-const FIRST_VIEW: MainView = 'home';
-
-// pending lets the jobs and tickets events retry an unresolved route.
+// pending lets the jobs and tickets events retry an unresolved route. opener is the key of the job or
+// the plan that was opened last.
 interface UiState {
   screen: string;
   job: string | null;
@@ -41,7 +38,7 @@ interface UiState {
   };
 }
 const ui: UiState = {
-  screen: FIRST_VIEW, job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
+  screen: 'board', job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
   cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', flat: false, collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, line: null },
 };
 
@@ -58,6 +55,48 @@ function leavePages(): void {
   leaveNewTicket();
 }
 
+// The card of the page that is open: of a job, a plan or an archived merge request. Null on a page
+// that no card opens.
+function openedCard(): string | null {
+  if (ui.screen === 'archive-mr' && archived !== null) {
+    return `landed ${archived.workspace}/${archived.ticket}`;
+  }
+  return ui.opener === null ? null : ui.job !== null ? jobCardId(ui.opener) : ui.ticket !== null ? planCardId(ui.opener) : null;
+}
+
+// The Board with its search and workspace, from any page. A way back focuses the card that opened the
+// page while the Board shows it, else the Board's heading. The entry Board in the bar always takes the
+// heading, also when the Board is open already. replace is for an address that is in the history
+// already: the page writes it its own way in the same entry, so Forward keeps what follows.
+function showMain(view: 'board', entry = false, replace = false): void {
+  const returning = ui.screen !== view;
+  const opened = openedCard();
+  if (ui.job !== null) {
+    leaveJob();
+  }
+  if (state.drawer !== null) {
+    hideDrawer();
+  }
+  ui.screen = view;
+  ui.job = null;
+  ui.ticket = null;
+  byId('job').hidden = true;
+  byId('ticket').hidden = true;
+  leavePages();
+  byId('board').hidden = false;
+  renderBoard();
+  setHash(replace);
+  if (returning || entry) {
+    const card = entry || opened === null ? null : cardById(opened);
+    (card ?? byId('board-title')).focus();
+  }
+}
+
+// Every page leads back to the Board.
+function back(): void {
+  showMain('board');
+}
+
 function boardQuery(): string {
   const params = new URLSearchParams();
   if (state.filter !== '') {
@@ -71,7 +110,6 @@ function boardQuery(): string {
 }
 
 // Replacing a hash keeps its history mark for the question about unsaved work.
-// Record the displayed hash even when Home leaves the URL empty.
 // Leaving an archived merge request also stops its poll.
 // Every page that opens comes through here, so the bar and the browser's tab follow it.
 function setHash(replace = false): void {
@@ -82,14 +120,14 @@ function setHash(replace = false): void {
   } else if (ui.screen === 'workflow') {
     h = `workflow${workflowQuery()}`;
   } else {
-    const page = ['home', 'stats', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    const page = ['stats', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
   if (ui.screen === 'archive-mr' && archived !== null) {
     h = archivedHash(archived);
   }
   shownHash = `#${h}`;
-  if (location.hash.slice(1) !== h && !(ui.screen === 'home' && location.hash.slice(1) === '')) {
+  if (location.hash.slice(1) !== h) {
     if (replace) {
       history.replaceState(history.state, '', `#${h}`);
     } else {
@@ -209,8 +247,9 @@ function route(): void {
   let raw = location.hash.slice(1);
   if (ntRoute(raw)) return;
   tabFromTop();
-  // Send saved #merge-requests links to the Board and #goals links to Stats in the same history entry.
-  const page = raw === 'merge-requests' ? 'board' : raw === 'goals' ? 'stats' : null;
+  // No address, and saved #home and #merge-requests links, open the Board, and #goals links Stats, in the
+  // same history entry.
+  const page = ['', 'home', 'merge-requests'].includes(raw) ? 'board' : raw === 'goals' ? 'stats' : null;
   if (page !== null) {
     history.replaceState(history.state, '', `#${page}`);
     raw = page;
@@ -223,7 +262,7 @@ function route(): void {
     const search = state.search;
     readBoardQuery(boardHash[1] ?? '');
     if (ui.screen !== 'board') {
-      showMain('board');
+      showMain('board', false, true);
     } else if (filter !== state.filter || search !== state.search) {
       renderBoard();
     }
@@ -241,15 +280,8 @@ function route(): void {
   let hash: string;
   try {
     hash = decodeURIComponent(raw);
-  } catch { // A malformed escape falls back to Home.
+  } catch { // A malformed escape is the address of no page, so it falls back to the Board.
     hash = '';
-  }
-  if (hash === 'home') {
-    ui.pending = false;
-    if (ui.screen !== hash) {
-      showMain(hash);
-    }
-    return;
   }
   const digest = /^digest(?:\/([0-9A-Za-z-]+))?$/.exec(hash);
   if (digest !== null) {
@@ -269,8 +301,8 @@ function route(): void {
   const match = /^([^/]+\/[^/]+?)(?:\/(changes|mr|ticket))?$/.exec(hash);
   if (match === null) {
     ui.pending = false;
-    if (ui.screen !== FIRST_VIEW) {
-      showMain(FIRST_VIEW);
+    if (ui.screen !== 'board') {
+      showMain('board', false, true);
     }
     return;
   }
@@ -294,8 +326,8 @@ function route(): void {
   // A job key takes precedence over a workflow step address.
   if (state.jobsLoaded && routeWorkflowStep(hash)) return;
   ui.pending = state.tickets === null || !state.jobsLoaded;
-  if (ui.screen !== FIRST_VIEW) {
-    showMain(FIRST_VIEW);
+  if (ui.screen !== 'board') {
+    showMain('board', false, true);
   }
 }
 
@@ -585,7 +617,7 @@ function onKey(event: KeyboardEvent): void {
     } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && (target.id === 'msg' || target.id === 'sf-note')) {
       event.preventDefault();
       act('say');
-    } else if (event.key === 'Escape' && ui.screen !== 'board' && ui.screen !== 'home') {
+    } else if (event.key === 'Escape' && ui.screen !== 'board') {
       target.blur();
     } else if (target.id === 'cxq' && (event.key === 'ArrowDown' || event.key === 'Enter')) {
       event.preventDefault();
@@ -627,13 +659,13 @@ function onKey(event: KeyboardEvent): void {
     byId('board-search').focus();
     return;
   }
-  if ((ui.screen === 'board' || ui.screen === 'home') && event.key === 'Escape' && ui.related !== null) {
+  if (ui.screen === 'board' && event.key === 'Escape' && ui.related !== null) {
     event.preventDefault();
     relate(null);
     return;
   }
-  if (ui.screen === 'board' || ui.screen === 'home') {
-    const cards = [...document.querySelectorAll<HTMLElement>(ui.screen === 'home' ? '#home .card' : '#cols .card:not(.static)')];
+  if (ui.screen === 'board') {
+    const cards = [...document.querySelectorAll<HTMLElement>('#cols .card:not(.static)')];
     const at = cards.findIndex((card) => card === document.activeElement);
     if (event.key === 'j' || event.key === 'k') {
       event.preventDefault();
@@ -654,6 +686,9 @@ function onKey(event: KeyboardEvent): void {
         openArchivedTask(card.dataset.task);
       } else if (card.dataset.ticket !== undefined) {
         openTicket(card.dataset.ticket);
+      } else if (card.dataset.question !== undefined) {
+        // The chat opens in a new tab. A question without a link has nothing to open.
+        card.querySelector<HTMLElement>('a')?.click();
       }
     }
     return;

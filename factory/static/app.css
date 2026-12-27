@@ -43,7 +43,7 @@
 * { box-sizing: border-box; }
 /* What the window scrolls to, the page of an address or a focused card, stops under the top bar. */
 html { height: 100%; scroll-padding-top: var(--topbar-h); }
-/* As high as what stands in it, so the top bar sticks over the whole scroll of Home and the Board. */
+/* As high as what stands in it, so the top bar sticks over the whole scroll of the Board. */
 body { min-height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 var(--sans); }
 body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--panel); }
 button { font: inherit; color: inherit; }
@@ -65,7 +65,7 @@ code, pre, .mono { font-family: var(--mono); }
 .muted { color: var(--muted); }
 
 /* The top bar, above every page and in a layer over it, so its menus lie over the page; what covers
-   the whole window (the drawer, a question) lies over the bar. Home and the Board scroll under it,
+   the whole window (the drawer, a question) lies over the bar. The Board scrolls under it,
    every other page is fixed to the window from its lower edge down. */
 .topbar { position: sticky; top: 0; z-index: 30; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: calc(48px + env(safe-area-inset-top, 0px)); background: var(--panel); border-bottom: 1px solid var(--border);
   padding-block: calc(8px + env(safe-area-inset-top, 0px)) 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
@@ -84,7 +84,7 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .col.empty { flex: 0 0 auto; }
 .colhead { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-height: 30px; }
 .col h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0; display: flex; gap: 6px; align-items: baseline; white-space: nowrap; }
-.col h2 .n { font-variant-numeric: tabular-nums; }
+.col h2 .n { font-variant-numeric: tabular-nums; text-transform: none; }
 .col.you h2 { color: var(--a-you); }
 .colbody { display: grid; gap: 12px; min-width: 0; }
 .colbody:empty { display: none; }
@@ -698,36 +698,12 @@ button.tag:hover { border-color: var(--accent); }
 .card .act { flex-wrap: wrap; align-items: center; }
 .jhead .t1 .tag { font-weight: 400; }
 
-/* The Home (web/home.ts), beside the board under the same top bar: one column, at most 960 px and
-   centred, with the board's side padding. The headline and its one-line lede; then the groups,
-   Decide, Review, In your checkout and Parked, each heading as a board column's (Decide in the
-   user's colour), its list and empty line as a column's, its cards the board's .card; then Today in
-   the factory, a panel of short lines and Open the Board. From 1100 px (the top bar's one row) two
-   columns, at most 1280 px: the groups at the left, Today in the factory at the right. */
-#home { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; max-width: 960px; margin-inline: auto; padding-block: 16px;
-  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-#home .hm-head { min-width: 0; }
-#home .hm-head h2 { margin: 0; font-size: 20px; line-height: 1.3; }
-#home .hm-head h2:focus { outline: none; }
-#home .hm-head h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#home .hm-lede { margin: 4px 0 0; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
-#home .hm-groups { display: grid; gap: 16px; min-width: 0; }
-#home .hm-group { min-width: 0; }
-#home .hm-group h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; display: flex; gap: 6px; align-items: baseline; }
-#home .hm-group h3 .n { font-variant-numeric: tabular-nums; }
-#home #home-decide h3 { color: var(--a-you); }
-#home .hm-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
-#home .hm-list > li { min-width: 0; }
-#home .hm-list .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
-#home .hm-today { min-width: 0; padding: 12px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); display: grid; gap: 8px; font-size: 13px; }
-#home .hm-today h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-#home .hm-today ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
-#home .hm-today a { justify-self: start; color: var(--accent); }
-@media (min-width: 1100px) {
-  #home { max-width: 1280px; grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); }
-  #home .hm-head { grid-column: 1 / -1; }
-  #home .hm-groups { grid-column: 1; }
-  #home .hm-today { grid-column: 2; grid-row: 2; position: sticky; top: calc(var(--topbar-h) + 16px); }
+/* A coordinator's question: its text with its own line breaks, a long word broken. The card opens
+   nothing by a click; its link does. Needs you gets the most room where the columns stand side by side. */
+.card .asked { min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.card[data-question] { cursor: default; }
+@media (min-width: 1024px) {
+  .col.you:not(.empty) { flex-grow: 1.5; }
 }
 
 /* Workspaces and dependencies on the board, and the cards that fit their column (the

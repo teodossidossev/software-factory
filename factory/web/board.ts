@@ -1,5 +1,5 @@
-// board.js, draws the dashboard board and its dependencies. The Needs you count spans all workspaces
-// and ignores the search.
+// board.js, places the jobs, the plans and the coordinator's questions on the Board, counts them and
+// draws its columns and dependencies. board-cards.js draws the cards.
 'use strict';
 
 // Column names match the col-, list- and count- IDs in dashboard.html.
@@ -116,7 +116,11 @@ interface DependencyGraph {
   needed: Map<string, string[]>;
 }
 // A dependency chip can temporarily open a folded group so its target card can be focused.
-const board: { graph: DependencyGraph; reveal: string | null } = { graph: { deps: new Map(), needed: new Map() }, reveal: null };
+// waiting counts what waits for the user in every workspace, whatever the search: null until the jobs
+// and the tickets are known. folded has the group of each card that the last drawing left out.
+const board: { graph: DependencyGraph; reveal: string | null; waiting: number | null; folded: Map<string, string> } = {
+  graph: { deps: new Map(), needed: new Map() }, reveal: null, waiting: null, folded: new Map(),
+};
 
 // These names match the workspace color tokens in app.css.
 const WS_COLORS: readonly string[] = ['blue', 'teal', 'green', 'olive', 'orange', 'red', 'purple', 'grey'];
@@ -252,7 +256,18 @@ function chainLinesOf(key: string): HTMLElement[] {
   });
 }
 
-const cardOf = (key: string): HTMLElement | null => [...document.querySelectorAll<HTMLElement>('#cols .card')].find((card) => card.dataset.key === key) ?? null;
+const boardCards = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>('#cols .card')];
+const cardOf = (key: string): HTMLElement | null => boardCards().find((card) => card.dataset.key === key) ?? null;
+
+// A job and a plan of one ticket have the same key, so a card is known by its kind too.
+const jobCardId = (key: string): string => `job ${key}`;
+const planCardId = (key: string): string => `plan ${key}`;
+function cardId({ dataset }: HTMLElement): string {
+  const key = dataset.key ?? '';
+  return dataset.question !== undefined ? `question ${key}` : dataset.ticket !== undefined ? planCardId(key) : dataset.open !== undefined ? jobCardId(key) : `landed ${key}`;
+}
+const cardById = (id: string): HTMLElement | null => boardCards().find((card) => cardId(card) === id) ?? null;
+const groupButton = (id: string): HTMLElement | null => document.querySelector<HTMLElement>(`#cols [data-group="${id}"]`);
 
 function showCard(key: string): void {
   if (ui.screen !== 'board') {
@@ -353,17 +368,44 @@ interface Placed {
   unqueued: TicketRow[];
   drafts: TicketRow[];
   working: JobRow[];
+  coordinator: JobRow[];
   paused: JobRow[];
-  you: Array<JobRow | TicketRow>;
+  answer: Array<CoordinatorQuestion | TicketRow>;
+  decide: JobRow[];
+  review: JobRow[];
+  checkout: JobRow[];
   stopped: JobRow[];
   completed: JobRow[];
   pushed: JobRow[];
 }
 
-// Hide failed, aborted or completed jobs queued again. Put plans waiting for answers in Needs you
-// even if queued. For other plans, an existing job takes precedence over a draft or unqueued plan.
-function placeAll(): Placed {
-  const placed: Placed = { next: [], blocked: [], unqueued: [], drafts: [], working: [], paused: [], you: [], stopped: [], completed: [], pushed: [] };
+const waitingCount = ({ answer, decide, review, checkout }: Placed): number => answer.length + decide.length + review.length + checkout.length;
+
+// A time that cannot be read comes after every other one.
+function byTime(a: string, b: string): number {
+  const [x, y] = [a, b].map((time) => (Number.isFinite(Date.parse(time)) ? Date.parse(time) : Infinity)) as [number, number];
+  return x === y ? 0 : x < y ? -1 : 1;
+}
+const oldestFirst = (a: JobRow, b: JobRow): number => byTime(a.updated_at, b.updated_at) || keyOf(a).localeCompare(keyOf(b));
+
+const isPlan = (entry: CoordinatorQuestion | TicketRow): entry is TicketRow => 'ticket' in entry;
+const questionNumber = (id: string): number => Number(/^q(\d+)$/.exec(id)?.[1] ?? Number.MAX_SAFE_INTEGER);
+function answerOrder(a: CoordinatorQuestion | TicketRow, b: CoordinatorQuestion | TicketRow): number {
+  const since = (entry: CoordinatorQuestion | TicketRow): string => (isPlan(entry) ? entry.planner_waiting_since ?? '' : entry.at);
+  const first = byTime(since(a), since(b));
+  if (first !== 0 || isPlan(a) !== isPlan(b)) {
+    return first || (isPlan(a) ? 1 : -1);
+  }
+  return isPlan(a) && isPlan(b) ? keyOf(a).localeCompare(keyOf(b)) : !isPlan(a) && !isPlan(b) ? questionNumber(a.id) - questionNumber(b.id) || a.id.localeCompare(b.id) : 0;
+}
+
+// Where every card stands at the time now: with all for the counts, which no choice of a workspace and
+// no search changes. Questions pass both. Hide failed, aborted or completed jobs queued again. Put
+// plans waiting for answers in Answer even if queued or beside a job that ended. For other plans, an
+// existing job takes precedence over a draft or unqueued plan.
+function placeAll(now: number, all = false): Placed {
+  const placed: Placed = { next: [], blocked: [], unqueued: [], drafts: [], working: [], coordinator: [], paused: [], answer: [...coord.questions], decide: [], review: [], checkout: [], stopped: [], completed: [], pushed: [] };
+  const connected = coordinatorConnected(now);
   const queuedKeys = new Set<string>();
   const planned = (state.tickets ?? []).filter(isPlanned);
   for (const row of planned) {
@@ -372,29 +414,33 @@ function placeAll(): Placed {
     }
   }
   const byUpdate = (a: JobRow, b: JobRow): number => b.updated_at.localeCompare(a.updated_at);
-  for (const job of state.jobs.filter(jobOnBoard).sort(byUpdate)) {
+  for (const job of state.jobs.filter((row) => all || jobOnBoard(row)).sort(byUpdate)) {
     if (landingOf(job) !== null || RUNNING.includes(job.state)) {
       placed.working.push(job);
     } else if (job.state === 'paused') {
       placed.paused.push(job);
-    } else if (WAITING_STATES.includes(job.state)) {
-      placed.you.push(job);
+    } else if (job.state === 'ready_for_human_review') {
+      placed.review.push(job);
+    } else if (job.state === 'handed_over') {
+      placed.checkout.push(job);
+    } else if (queuedKeys.has(keyOf(job)) && (job.state === 'completed' || RESTARTABLE.includes(job.state))) {
+      continue;
+    } else if (job.state === 'needs_human' || recentAbort(job, now)) {
+      // A connected coordinator answers these where the factory lands by itself, but for the stops
+      // that only the user may decide.
+      (connected && autoLands(job.workspace) && job.home_user_only !== true ? placed.coordinator : placed.decide).push(job);
     } else if (RESTARTABLE.includes(job.state)) {
-      if (!queuedKeys.has(keyOf(job))) {
-        placed.stopped.push(job);
-      }
+      placed.stopped.push(job);
     } else if (job.state === 'completed') {
-      if (!queuedKeys.has(keyOf(job))) {
-        placed.completed.push(job);
-      }
+      placed.completed.push(job);
     } else if (job.state === 'pushed' && !isMerged(job)) {
       placed.pushed.push(job);
     }
   }
   const queued: QueuedRow[] = [];
-  for (const row of planned.filter(ticketOnBoard)) {
+  for (const row of planned.filter((each) => all || ticketOnBoard(each))) {
     if (planWaits(row)) {
-      placed.you.push(row);
+      placed.answer.push(row);
     } else if (state.queue !== null && isQueued(row)) {
       queued.push(row);
     } else if (jobByKey(keyOf(row)) !== null) {
@@ -408,6 +454,10 @@ function placeAll(): Placed {
   queued.sort((a, b) => a.queue_position - b.queue_position);
   placed.next = queued.filter((row) => !waitsForOthers(row));
   placed.blocked = queued.filter(waitsForOthers);
+  placed.answer.sort(answerOrder);
+  for (const group of [placed.decide, placed.review, placed.checkout, placed.coordinator]) {
+    group.sort(oldestFirst);
+  }
   return placed;
 }
 
@@ -753,6 +803,8 @@ function groupOf(column: BoardColumn, name: string, label: string | null, cards:
     const list = el('ul');
     list.append(...cards);
     box.append(list);
+  } else {
+    cards.forEach((card) => board.folded.set(cardId(card), id));
   }
   return box;
 }
@@ -761,6 +813,9 @@ function blockedGroup(rows: QueuedRow[]): HTMLElement {
   const id = 'waiting:blocked-all';
   const all = state.groupsOpen.has(id) || rows.slice(BLOCKED_SHOWN).some((row) => keyOf(row) === board.reveal);
   const box = groupOf('waiting', 'blocked', 'After other Tasks land', (all ? rows : rows.slice(0, BLOCKED_SHOWN)).map(waitingRow), false, rows.length);
+  if (!all) {
+    rows.slice(BLOCKED_SHOWN).forEach((row) => board.folded.set(planCardId(keyOf(row)), id));
+  }
   if (rows.length > BLOCKED_SHOWN) {
     box.append(button('linkish grpmore', all ? 'Show fewer' : `Show ${rows.length - BLOCKED_SHOWN} more`, { group: id }));
   }
@@ -768,8 +823,8 @@ function blockedGroup(rows: QueuedRow[]): HTMLElement {
 }
 
 // Until the data arrives, leave the count blank and keep the column full size.
-function fillColumn(column: BoardColumn, count: number, parts: HTMLElement[], known = true): void {
-  byId(`count-${column}`).textContent = known ? String(count) : '';
+function fillColumn(column: BoardColumn, count: number, parts: HTMLElement[], known = true, words = String(count)): void {
+  byId(`count-${column}`).textContent = known ? words : '';
   byId(`list-${column}`).replaceChildren(...parts);
   byId(`col-${column}`).classList.toggle('empty', known && count === 0 && parts.length === 0);
 }
@@ -839,16 +894,57 @@ function setSearch(text: string): void {
   setHash(true);
 }
 
-function renderBoard(): void {
-  renderHeader();
+// Notes what has the focus on the Board before a redraw and returns what gives it back: to the same
+// card, to the button of the group that has the card folded now, or to the same group's button. A
+// question also keeps it on its chat link. Its card takes it when only the link is gone, and the
+// Board's heading when the question is.
+function keepBoardFocus(): () => void {
   const active = document.activeElement;
-  const focused = active !== null && active !== undefined && byId('cols').contains(active) && hasDataset(active) && active.classList?.contains('card') ? active.dataset.key ?? null : null;
+  const group = closestOf(active, '#cols [data-group]')?.dataset.group;
+  if (group !== undefined) {
+    return () => groupButton(group)?.focus();
+  }
+  const card = closestOf(active, '#cols .card');
+  const question = card?.dataset.question !== undefined;
+  if (card === null || (card !== active && !question)) {
+    return () => undefined;
+  }
+  const id = cardId(card);
+  const key = card.dataset.key ?? '';
+  const onLink = card !== active;
+  // The ticket's only card can become one of another kind, as a queued plan that starts does.
+  const alone = boardCards().every((other) => other === card || other.dataset.key !== key);
+  return () => {
+    const shown = cardById(id);
+    const fold = board.folded.get(id);
+    if (shown !== null) {
+      ((onLink ? shown.querySelector<HTMLElement>('a') : null) ?? shown).focus();
+    } else if (fold !== undefined) {
+      groupButton(fold)?.focus();
+    } else if (question) {
+      byId('board-title').focus();
+    } else if (alone) {
+      cardOf(key)?.focus();
+    }
+  };
+}
+
+// One time holds for the counts, the cards and the next cutoff, so that they always agree.
+function renderBoard(): void {
+  const now = Date.now();
+  const ticketsKnown = state.jobsLoaded && state.tickets !== null;
+  const waitingNow = waitingCount(placeAll(now, true));
+  board.waiting = ticketsKnown ? waitingNow : null;
+  renderHeader();
+  const giveFocusBack = keepBoardFocus();
+  board.folded.clear();
   board.graph = dependencyGraph();
   const search = byIdAs('board-search', 'input');
   if (search.value !== state.search) {
     search.value = state.search;
   }
-  const placed = placeAll();
+  // After renderHeader, which can take back the choice of a workspace that is gone.
+  const placed = placeAll(now);
   const waiting: HTMLElement[] = [];
   if (placed.next.length > 0) {
     waiting.push(groupOf('waiting', 'next', 'Next', placed.next.map(waitingRow), false));
@@ -862,33 +958,11 @@ function renderBoard(): void {
   if (placed.drafts.length > 0) {
     waiting.push(groupOf('waiting', 'drafts', 'Drafts', placed.drafts.map(waitingRow), true));
   }
-  const ticketsKnown = state.jobsLoaded && state.tickets !== null;
   fillColumn('waiting', placed.next.length + placed.blocked.length + placed.unqueued.length + placed.drafts.length, waiting, ticketsKnown);
-  const working: HTMLElement[] = [];
-  if (placed.working.length > 0) {
-    working.push(groupOf('working', 'main', null, placed.working.map(workingCard), false));
-  }
-  if (placed.paused.length > 0) {
-    working.push(groupOf('working', 'paused', 'Paused', placed.paused.map(workingCard), true));
-  }
-  fillColumn('working', placed.working.length + placed.paused.length, working, state.jobsLoaded);
-  const you: HTMLElement[] = [];
-  const since = (entry: JobRow | TicketRow): string => ('state' in entry ? entry.updated_at : entry.planner_waiting_since ?? '');
-  const main = [...placed.you].sort((a, b) => since(a).localeCompare(since(b)) || keyOf(a).localeCompare(keyOf(b)));
-  if (main.length > 0) {
-    you.push(groupOf('you', 'main', null, main.map((entry) => ('state' in entry ? needsCard(entry) : planCard(entry))), false));
-  }
-  if (placed.stopped.length > 0) {
-    you.push(groupOf('you', 'stopped', 'Stopped, waiting for restart or archive', placed.stopped.map(needsCard), true));
-  }
-  if (placed.completed.length > 0) {
-    you.push(groupOf('you', 'completed', 'Completed, waiting for archive', placed.completed.map(needsCard), true));
-  }
-  if (placed.pushed.length > 0) {
-    you.push(groupOf('you', 'pushed', 'Pushed, waiting for merge', placed.pushed.map(needsCard), true));
-  }
-  const actionable = actionableCount();
-  fillColumn('you', actionable, you, ticketsKnown);
+  fillColumn('working', placed.working.length + placed.coordinator.length + placed.paused.length, workingGroups(placed), state.jobsLoaded);
+  // The column keeps its room while a choice or a search hides all that waits.
+  const shown = waitingCount(placed);
+  fillColumn('you', waitingNow, youGroups(placed), ticketsKnown, shown === waitingNow ? String(waitingNow) : `${shown} of ${waitingNow}`);
   renderLanded();
   renderTitle();
   const loading = loadLine();
@@ -900,15 +974,13 @@ function renderBoard(): void {
   }
   byId('board-hint').textContent = hint;
   byId('board-hint').hidden = hint === '';
-  renderHome();
-  if (focused !== null) {
-    cardOf(focused)?.focus();
-  }
+  giveFocusBack();
   showRelated();
   showHighlight();
   searchLandings();
   scheduleRefresh();
   scheduleMidnight();
+  scheduleCutoff(now);
 }
 
 // Wait for the new ticket's row to arrive before scrolling to it. Reveal its group if folded.
@@ -936,10 +1008,10 @@ function showHighlight(): void {
   }
 }
 
-// Poll for progress and cost while jobs run, and for landings on the idle Board or Home.
+// Poll for progress and cost while jobs run, and for landings on the idle Board.
 // Keep the timer set through the read to prevent overlaps.
 const anyRunning = (): boolean => state.jobs.some((job) => visible(job.workspace) && RUNNING.includes(job.state));
-const refreshDue = (): number | null => (document.visibilityState === 'hidden' ? null : anyRunning() ? REFRESH_MS : ui.screen === 'board' || ui.screen === 'home' ? IDLE_REFRESH_MS : null);
+const refreshDue = (): number | null => (document.visibilityState === 'hidden' ? null : anyRunning() ? REFRESH_MS : ui.screen === 'board' ? IDLE_REFRESH_MS : null);
 function scheduleRefresh(): void {
   const due = refreshDue();
   if (state.refresh !== null || due === null) {

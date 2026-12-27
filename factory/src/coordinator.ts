@@ -318,12 +318,12 @@ function textOrClear(words: readonly string[], flags: Flags, what: string): stri
 export const COORDINATOR_COMMANDS = {
   coordinator: {
     name: 'coordinator', args: [], openWhileUpdating: true,
-    description: 'The coordinator\'s state (GET api/coordinator; the dashboard\'s Home reads it): its status, the open questions with their ids, the chat\'s link',
+    description: 'The coordinator\'s state (GET api/coordinator; the dashboard\'s Board reads it): its status, the open questions with their ids, the chat\'s link',
     run: () => readCoordinator(serveStateDir()),
   },
   coordinatorStatus: {
     name: 'coordinator status', args: ['[text...]'], flags: ['--clear'],
-    description: `What the coordinator does now, with its time; while it is at most 2 hours old the dashboard's Home counts the coordinator as connected and leaves the stops of an auto_land workspace to it: at most ${MAX_STATUS_CHARS} characters, several lines in one quoted argument (lines starting with "- " are a list; put -- before a text that starts with "-"); --clear removes it`,
+    description: `What the coordinator does now, with its time; while it is at most 2 hours old the dashboard's Board counts the coordinator as connected and leaves the stops of an auto_land workspace to it: at most ${MAX_STATUS_CHARS} characters, several lines in one quoted argument (lines starting with "- " are a list; put -- before a text that starts with "-"); --clear removes it`,
     run: (_s, words, flags) => setStatus(serveStateDir(), textOrClear(words, flags, 'status')),
   },
   coordinatorAsk: {
@@ -349,7 +349,7 @@ export const COORDINATOR_COMMANDS = {
   // This read-only wait stays exempt from coordinator change events in ipc-handlers.ts.
   coordinatorWaitRequest: {
     name: 'coordinator wait-request', args: [], flags: ['--timeout N'],
-    description: 'Wait until a status is asked for (POST api/coordinator/request; unanswered for 2 minutes, the dashboard\'s Home counts the coordinator as disconnected) and print the request\'s time; a request open already answers at once; --timeout N gives up after N seconds (exit 3). For a background task of the coordinator\'s session',
+    description: 'Wait until a status is asked for (POST api/coordinator/request; unanswered for 2 minutes, the dashboard\'s Board counts the coordinator as disconnected) and print the request\'s time; a request open already answers at once; --timeout N gives up after N seconds (exit 3). For a background task of the coordinator\'s session',
     run: (_s, _words, { timeout }) => waitRequest(serveStateDir(), typeof timeout === 'string' ? Number(timeout) * 1000 : null),
   },
 } satisfies Record<string, Command>;

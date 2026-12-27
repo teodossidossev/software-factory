@@ -8,8 +8,7 @@ const LIMIT_MAX = 20;
 // The entries of the bar, of the menu Settings and of the page select, each by its address without
 // the "#".
 const PAGE_OPEN: Readonly<Record<string, () => void>> = {
-  home: () => openHome(),
-  board: () => showMain('board'),
+  board: () => showMain('board', true),
   stats: () => openStats(),
   digest: () => openDigest(null),
   worklog: () => openWorklog(),
@@ -23,21 +22,15 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
 // A page's name in the browser's tab, by its screen, for one of Settings by its address. A job, a plan
 // and an archived merge request have their ticket's.
 const PAGE_NAMES: Readonly<Record<string, string>> = {
-  home: 'Home', board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflow: 'Workflows', 'new-ticket': 'New ticket',
+  board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflow: 'Workflows', 'new-ticket': 'New ticket',
   'settings/workspaces': 'Workspaces', 'settings/skills': 'Skills', 'settings/digest': 'Digest settings', 'settings/worklog': 'Worklog settings',
 };
 const ENTRY_OF: Readonly<Record<string, string>> = {
-  home: 'open-home', board: 'open-board', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
+  board: 'open-board', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
 };
-const FILTERED_PAGES: readonly string[] = ['home', 'board', 'stats'];
+const FILTERED_PAGES: readonly string[] = ['board', 'stats'];
 
-// Keep automatic landings out of the global Needs you count because the factory owns them.
 const WAITING_STATES: readonly JobState[] = ['needs_human', 'ready_for_human_review', 'handed_over'];
-const isLanding = (job: JobRow): boolean => typeof job.landing === 'string' && job.landing !== '';
-const actionableJobs = (): JobRow[] => state.jobs.filter((job) => WAITING_STATES.includes(job.state) && !isLanding(job));
-// A planner's unanswered question counts only for a ticket without a live job.
-const waitingPlans = (): TicketRow[] => (state.tickets ?? []).filter((row) => typeof row.planner_waiting_since === 'string' && row.planner_waiting_since !== '' && isPlanned(row));
-const actionableCount = (): number => actionableJobs().length + waitingPlans().length;
 
 function setText(node: HTMLElement, text: string): void {
   if (node.textContent !== text) {
@@ -57,12 +50,13 @@ function setAttr(node: HTMLElement, name: string, value: string | null): void {
   }
 }
 
-function renderHomeCount(): void {
-  const node = byId('home-count');
-  const n = homeCount();
-  node.hidden = n === 0 || !state.jobsLoaded;
-  setText(node, String(n));
-  setAttr(byId('open-home'), 'title', n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
+// The badge at Board, on every page: the count that stands in the browser's tab too.
+function renderBoardCount(): void {
+  const node = byId('board-count');
+  const n = board.waiting;
+  node.hidden = n === null || n === 0;
+  setText(node, String(n ?? ''));
+  setAttr(byId('open-board'), 'title', n === null ? null : n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
 }
 
 // Options that stay keep their elements, so an open list is not closed by a new count. Returns true
@@ -130,7 +124,7 @@ function placeShown(): PlaceShown {
 }
 
 function renderTitle(): void {
-  const n = actionableCount();
+  const n = board.waiting ?? 0;
   const title = `${n > 0 ? `(${n}) ` : ''}${placeShown().name} · Software Factory`;
   if (document.title !== title) {
     document.title = title;
@@ -179,7 +173,7 @@ function renderPlace(): void {
 }
 
 function renderHeader(): void {
-  renderHomeCount();
+  renderBoardCount();
   const gone = renderFilter();
   renderSettingsMenu();
   renderPlace();

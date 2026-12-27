@@ -173,8 +173,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // test-entries.js, right after job-screens.js; the words of the messages after the merge,
     // landing-messages.js, right before job-delivery.js; the row of a workflow's own steps,
     // job-own-steps.js, right after job-rounds.js; SF-654: the page of Stats, stats-page.js,
-    // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows; what the page
+    // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -252,7 +253,7 @@ test('dashboard: every script is served from the build output dist/web/, static/
     const boardScript = (await fetchRaw(new URL('board.js', dashboard.url))).body;
     assert.match(boardScript, /^function renderBoard\(\) \{$/m);
     const cardsScript = (await fetchRaw(new URL('board-cards.js', dashboard.url))).body;
-    assert.match(cardsScript, /^function needsCard\(job\) \{$/m);
+    assert.match(cardsScript, /^function needsCard\(job, place\) \{$/m);
     const zenScript = (await fetchRaw(new URL('zen.js', dashboard.url))).body;
     assert.match(zenScript, /^'use strict';$/m);
     const routing = (await fetchRaw(new URL('routing.js', dashboard.url))).body;
@@ -320,7 +321,7 @@ test('dashboard: GET api/coordinator answers the coordinator\'s file (empty with
       status_requested_at: null,
     };
     assert.deepEqual(await read(), filled);
-    // A job merged a minute ago: the answer stays the state alone (Home and Zen count the landings
+    // A job merged a minute ago: the answer stays the state alone (the Board and Zen count the landings
     // from the jobs payload).
     const merged = new Date(Date.now() - 60_000).toISOString();
     await jobs.write({ ...job, ticket: 'T-2', branch: 'T-2', state: 'pushed', updated_at: merged, mr: { host: 'github', number: 2, url: 'https://example.invalid/pull/2', state: 'merged' } });
@@ -2065,7 +2066,7 @@ test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical ro
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
     assert.deepEqual([detail.job.stop_code, detail.job.actions, detail.job.availability], [row.stop_code, row.actions, row.availability]);
     assert.deepEqual(detail.settle_ids, ['R2', 'R3']);
-    // Entries to settle make the stop the user's alone (the Home keeps it in Decide).
+    // Entries to settle make the stop the user's alone (the Board keeps it in Decide).
     assert.deepEqual([row.home_user_only, detail.job.home_user_only], [true, true]);
 
     // An alias resolves to its row; the failed job has no stop and Restart and Archive, no primary.

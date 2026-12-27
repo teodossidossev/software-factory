@@ -2,12 +2,13 @@
 // 360, 390 and 768 px; the board as the search above one list with folding groups, two columns at
 // 768 px; the top bar's 44 px controls, the health popover and the run queue inside the screen, its
 // rows at 1100 px and below, every page at its lower edge, nothing sideways at 420 px; the page
-// select's pages and parts of Settings; no sideways scroll of the board with a search and every
-// group open or of the Home at 1280 px and on a phone; the composer's full-width box and its 44 px buttons; the Stream rows' time above the
+// select's pages and parts of Settings; no sideways scroll of the board with a search, a long question
+// of the coordinator and every group open at 1280 px and on a phone; the composer's full-width box and its 44 px buttons; the Stream rows' time above the
 // text; Changes unified with its tree and filter always shown (SF-432: no fold); a click showing no
 // toast (SF-432: no tap hints); the viewport meta; the hand-over panel.
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
+import { askQuestion, setLink } from '../../src/coordinator.js';
 import { explanationPath } from '../../src/explain.js';
 import { loadRegistry, saveRegistry } from '../../src/registry.js';
 import { browserTest, eventually, type Fixture, JOBS, MR_TEXT, MR_TITLE, PLANNED, WS } from './support.js';
@@ -177,13 +178,13 @@ browserTest('phone (SF-421): at 360 px the page select lists the five pages and 
     const select = fx.page.locator('#page-select');
     // Worklog with its count of open days; the parts of Settings as a group at the end.
     await eventually(() => select.locator('option:not([disabled])').evaluateAll((options) => options.map((option) => [option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : '', (option as HTMLOptionElement).value, option.textContent?.trim()])), [
-      ['', 'home', 'Home'], ['', 'board', 'Board'], ['', 'stats', 'Stats'], ['', 'digest', 'Digest'], ['', 'worklog', 'Worklog (0)'],
+      ['', 'board', 'Board'], ['', 'stats', 'Stats'], ['', 'digest', 'Digest'], ['', 'worklog', 'Worklog (0)'],
       ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflow', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
     ]);
     // Each choice opens its page under the bar and leaves the focus on the select, but for Workflows,
     // which takes it.
     for (const [value, page] of [
-      ['home', '#home'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflow', '#workflow'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
+      ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflow', '#workflow'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
     ] as const) {
       await select.focus();
       await select.selectOption(value);
@@ -194,7 +195,7 @@ browserTest('phone (SF-421): at 360 px the page select lists the five pages and 
       assert.deepEqual(await sideScroll(fx, [page, '.topbar']), [], value);
       // Without a workspace to choose, the select has the row for itself.
       const alone = await fx.page.locator('#workspace-filter').isHidden();
-      assert.equal(alone, !['home', 'board', 'stats'].includes(value), value);
+      assert.equal(alone, !['board', 'stats'].includes(value), value);
       assert.equal((await box(fx, '#page-select')).width > 300, alone, value);
     }
     // The pages of Settings: inside the screen with nothing scrolling sideways, the head's action below
@@ -244,24 +245,38 @@ browserTest('phone (SF-421): at 360 px the page select lists the five pages and 
   }
 });
 
-// The board with a search (Earlier landings and From the archive under Landed today), every group
-// open, and the Home with the coordinator's status: nothing scrolls sideways at 1280 px and on a
-// phone; at 1280 px the four columns stand in one row.
+// The board with a long question of the coordinator, a card in each group and every group open, then
+// with a search (Earlier landings and From the archive under Landed today): nothing scrolls sideways
+// at 1280 px and on a phone; at 1280 px the four columns stand in one row, Needs you as the widest.
 for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
-  browserTest(`layout (SF-421, SF-423): at ${width} px neither the board with a search and every group open nor the Home with its groups and Today in the factory scrolls sideways`, async (fx) => {
+  browserTest(`layout (SF-421): at ${width} px the board does not scroll sideways, with a long question and a card in every group, each group open, and with a search`, async (fx) => {
     await fx.page.setViewportSize({ width, height });
+    const ready = (await fx.jobs.read(WS, JOBS.ready))!;
+    await fx.jobs.write({
+      ...ready, ticket: 'SF-H1', branch: 'SF-H1-work', state: 'handed_over', prepared_commit: 'a'.repeat(40), worktree: null,
+      handover: { branch: 'SF-H1-work', saved: 'a'.repeat(40), base: 'b'.repeat(40), previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: '2026-11-01T10:40:00.000Z', checked_at: null, step: null },
+    });
+    await fx.jobs.write({ ...ready, ticket: 'SF-P1', branch: 'SF-P1-work', state: 'paused', prepared_commit: null, paused: { from: 'working', step: 'turn', at: ready.updated_at } });
+    await fx.jobs.write({ ...ready, ticket: 'SF-F1', branch: 'SF-F1-work', state: 'failed', prepared_commit: null, error: { code: 'internal_error', message: 'The run ended.' } });
+    await fx.jobs.write({ ...ready, ticket: 'SF-C1', branch: 'SF-C1-work', state: 'completed', prepared_commit: null });
+    await askQuestion(fx.state, `Which address does the import read?\nhttps://example.invalid/${'a-very-long-part-of-the-path-'.repeat(8)} or ${'x'.repeat(200)}?`);
+    await setLink(fx.state, 'https://claude.ai/chat/fixture');
     await fx.open('board');
     await fx.page.locator('#cols .card').first().waitFor();
-    const columns = ['#cols', '#cols .cols', '#cols .col', '#cols .colbody', '.topbar'];
+    await fx.page.locator('#list-you .card[data-question] .asked').waitFor();
+    const columns = ['#cols', '#cols .cols', '#cols .col', '#cols .colbody', '#list-you .card', '#list-you .asked', '#list-working .card', '.topbar'];
     if (width >= 1100) {
       const tops = await fx.page.locator('#cols .col').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)));
       assert.equal(new Set(tops).size, 1, JSON.stringify(tops));
+      const widths = await fx.page.locator('#cols .col').evaluateAll((nodes) => nodes.map((node) => [node.id, node.getBoundingClientRect().width] as const));
+      const you = widths.find(([id]) => id === 'col-you')![1];
+      assert.ok(widths.every(([id, other]) => id === 'col-you' || other < you), JSON.stringify(widths));
       await fx.page.locator('#open-settings').click();
       await fx.page.locator('#settings-menu').waitFor();
       assert.deepEqual(await sideScroll(fx, [...columns, '#settings-menu']), [], 'the menu Settings open');
       await fx.page.keyboard.press('Escape');
     }
-    for (const group of ['waiting:unqueued', 'waiting:drafts', 'you:pushed']) {
+    for (const group of ['waiting:unqueued', 'waiting:drafts', 'working:paused', 'you:stopped', 'you:completed', 'you:pushed']) {
       await fx.page.locator(`[data-group="${group}"]`).click();
     }
     // SF-T2 expanded: what it waits for in full and its buttons.
@@ -272,10 +287,6 @@ for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
     await fx.page.locator('#board-search').fill('the');
     await fx.page.locator('#list-landed [data-group="landed:archive"]').waitFor();
     assert.deepEqual(await sideScroll(fx, [...columns, '#list-landed']), [], 'the board with a search');
-
-    await fx.open('home');
-    await fx.page.locator('#home .card').first().waitFor();
-    assert.deepEqual(await sideScroll(fx, ['#home', '.hm-head', '.hm-groups', '#home-today', '.topbar']), [], 'the Home');
   });
 }
 
@@ -298,7 +309,7 @@ browserTest('top bar: at 1280, 1100, 1099, 768, 767 and 360 px it fits every kin
     await fx.page.goto('about:blank');
     await fx.open('board');
     for (const [address, page] of [
-      ['home', '#board'], ['board', '#board'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflow', '#workflow'],
+      ['board', '#board'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflow', '#workflow'],
       ['settings/workspaces', '#settings'], ['settings/skills', '#settings'], ['settings/digest', '#settings'], ['settings/worklog', '#settings'], ['new-ticket', '#new-ticket'],
       [`${WS}/${JOBS.ready}`, '#job'], [`${WS}/${JOBS.ready}/changes`, '#job'], [`${WS}/${JOBS.ready}/mr`, '#job'], [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket'],
     ] as const) {
@@ -350,13 +361,13 @@ browserTest('top bar: at 360 px it scrolls away with the Board and stays in sigh
   }
 });
 
-browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all six and the count of Worklog; below, a second row with the page and workspace selects half the width each; at 420 px nothing scrolls sideways and below it the name keeps its icon only', (fx) => withWorklog(async () => {
+browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all five with the counts of Board and Worklog; below, a second row with the page and workspace selects half the width each; at 420 px nothing scrolls sideways and below it the name keeps its icon only', (fx) => withWorklog(async () => {
   await fx.page.setViewportSize({ width: 1100, height: 800 });
   await fx.open('board');
   await fx.page.locator('#cols .card').first().waitFor();
   await fx.page.locator('#workspace-filter').waitFor();
   await fx.page.locator('#open-worklog').waitFor();
-  assert.deepEqual(await fx.page.locator('.topbar .tab:visible').evaluateAll((nodes) => nodes.map((node) => node.textContent!.replace(/\s+/g, ' ').trim())), ['Home 3', 'Board', 'Stats', 'Digest', 'Worklog (0)', 'Settings ▾']);
+  assert.deepEqual(await fx.page.locator('.topbar .tab:visible').evaluateAll((nodes) => nodes.map((node) => node.textContent!.replace(/\s+/g, ' ').trim())), ['Board 3', 'Stats', 'Digest', 'Worklog (0)', 'Settings ▾']);
   const bar = await box(fx, '.topbar');
   assert.ok(bar.height <= 49, `top bar ${bar.height} px high`);
   // A long workspace name and the pill's longest words keep the one row: they shrink.

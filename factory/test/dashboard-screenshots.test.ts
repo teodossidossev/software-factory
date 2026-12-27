@@ -32,6 +32,7 @@ import { captureDashboard } from '../src/dashboard-capture-host.js';
 import { pageScripts, readinessScript } from '../src/dashboard-capture.js';
 import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
 import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
+import { chatLink } from '../src/coordinator.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
 import type { MessageView } from '../src/dashboard-messages.js';
 import type { WorkflowViewPayload } from '../src/dashboard-workflow.js';
@@ -59,6 +60,8 @@ const socketFits = join(realpathSync(tmpdir()), 'sfd-XXXXXX', 'sf-dashboard-XXXX
 const browserSkip = (): string | false => (realChrome === undefined ? 'no Chrome or Chromium is installed here'
   : !socketFits ? 'the temporary folder\'s path is too long for Chrome\'s socket (set a shorter TMPDIR)' : false);
 const J = '#fixture/SF-1';
+// The Board with a search that leaves a card in each group of Needs you and one with the coordinator.
+const GARDEN = '#board?q=garden';
 const ALL = [...PAGES.keys()];
 const S5 = '#fixture/SF-5';
 const S6 = '#fixture/SF-6';
@@ -85,7 +88,8 @@ const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashe
 
 test('each file of factory/web/ shows its pages; every other file there and every file of factory/static/ the shared ones; other paths none; each page once, in PAGES order', () => {
   const cases: Array<[string, string[]]> = [
-    ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
+    // A change that deletes home.ts still asks for its page.
+    ['board.ts', ['#board', GARDEN]], ['board-cards.ts', ['#board', GARDEN]], ['coordinator.ts', ['#board', GARDEN]], ['home.ts', ['#board']],
     // The page's head with the button of the third view, and that view.
     ['workflow-view.ts', ['#workflow', '#workflow?view=compare']], ['workflow-compare.ts', ['#workflow?view=compare']], ['workflow-graph.ts', ['#workflow']],
     // The planning rows, and a model in words, which the planned ticket's page writes too.
@@ -117,15 +121,15 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // screen: the ready job's, the landing job's and the archived run's.
     // The composer's also the running step's, which has no message box, and that of the stop whose
     // message box takes the words of an answer.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
     // what they draw of the jobs of own steps.
     ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]],
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ...LANDING_MR, ...PREVIEW_MR]],
-    // The steps of a workflow without an Implementer: its jobs, and the two pages whose cards say the step.
-    ['job-own-steps.ts', ['#board', '#home', RUNNING_STEP, COMPLETED, ...COMMANDS]],
+    // The steps of a workflow without an Implementer: its jobs, and the Board, whose cards say the step.
+    ['job-own-steps.ts', ['#board', RUNNING_STEP, COMPLETED, ...COMMANDS]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
     ['workflow-confirmation.ts', [S5]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
@@ -145,11 +149,12 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     assert.deepEqual(dashboardHashesOf([path]), [], path);
   }
   // A change of the scripts that open the pages under the top bar shows every kind of page.
-  const pages = ['header', 'routing', 'home', 'job-page', 'planning-source', 'reports', 'stats-page', 'worklog', 'settings'].map((name) => `factory/web/${name}.ts`);
-  const kinds = ['#home', '#board', J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#stats', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
+  const pages = ['header', 'routing', 'board', 'job-page', 'planning-source', 'reports', 'stats-page', 'worklog', 'settings'].map((name) => `factory/web/${name}.ts`);
+  assert.equal(ALL.includes('#home'), false);
+  const kinds = ['#board', GARDEN, J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#stats', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
   assert.deepEqual(kinds.filter((hash) => !dashboardHashesOf(pages).includes(hash)), []);
   // Each page once, in PAGES order, whatever the order of the files.
-  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
+  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', GARDEN, '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared, '#settings/skills'].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
   // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's row has its Edit.
@@ -167,7 +172,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
 // The shared pages of a capture without labels, in the order of its pages: Goals was a page of its own.
 const LEGACY_SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts and stats-page.ts the shared pages', () => {
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, and no search of the Board; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts and stats-page.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
@@ -175,8 +180,15 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
     assert.deepEqual(legacyOf([path]), LEGACY_SHARED, path);
   }
   assert.deepEqual([legacyOf(['factory/web/goals.ts']), legacyOf(['factory/web/reports.ts'])], [['#goals'], ['#digest', '#stats']]);
+  for (const [name, hashes] of [
+    ['board.ts', ['#board']], ['coordinator.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['home.ts', ['#board', '#home']],
+    ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION]], ['job-own-steps.ts', ['#board', '#home', RUNNING_STEP, COMPLETED, ...COMMANDS]],
+  ] as const) {
+    assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
+  }
+  assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : hash === GARDEN ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
   assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
@@ -457,7 +469,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR];
+  const hashes = ['#board', GARDEN, J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -741,6 +753,17 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   assert.equal(holds(board, [{ ...card, selectors: ['#cols .card[data-open="fixture/SF-17"]'] }]), false, 'no Cypress progress');
   assert.equal(holds(board, [{ ...card, drawn: false }]), false);
   assert.equal(holds(board, [{ ...card, text: 'Cypress: 3 of 81 specs' }]), false);
+  // The Board with the search: its one selector asks for all five groups, so it holds with a card in
+  // each and with none of them missing. Without " of " the search is not applied yet.
+  const garden = PAGES.get(GARDEN)! as { selector: string; text: string };
+  const asked = [...garden.selector.matchAll(/:has\(\.grp-([a-z]+) \.card\)/gu)].map((match) => match[1]!);
+  assert.deepEqual([asked, garden.selector.replace(/:has\(\.grp-[a-z]+ \.card\)/gu, '')], [['answer', 'decide', 'review', 'checkout', 'coordinator'], '#cols #count-you']);
+  const heading = (groups: readonly string[], text = '5 of 17'): Modelled[] => [{ selectors: asked.every((name) => groups.includes(name)) ? [garden.selector] : [], text }];
+  assert.equal(holds(garden, heading(asked)), true);
+  for (const missing of asked) {
+    assert.equal(holds(garden, heading(asked.filter((name) => name !== missing))), false, `no card in ${missing}`);
+  }
+  assert.equal(holds(garden, heading(asked, '17')), false);
   // The preparing job's page: its running Tests step with the whole note.
   const strip = PAGES.get('#fixture/SF-6')!;
   const step: Modelled = { selectors: ['#jhead .strip .step.current'], text: 'Tests\nCypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)' };
@@ -1085,7 +1108,7 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 
 test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
   const reads = [
-    '/api/jobs', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
+    '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
     '/api/workspaces', '/api/workspaces/fixture/workflow-overlay',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
@@ -1106,6 +1129,17 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // Point is gone (SF-431): the fixture answers no pins read.
   assert.equal(fixtureReply('/api/pins', new URLSearchParams()), undefined);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
+  // The Board's groups: a question with the chat's link, a status of this moment, and the search's one
+  // card of each group; in the workspace that lands by itself one stop is the coordinator's and one the user's.
+  const asks = jsonOf('/api/coordinator') as CoordinatorState;
+  assert.deepEqual([asks.questions.length, chatLink(asks.link!), Date.now() - Date.parse(asks.status!.at) < 60_000], [1, asks.link, true]);
+  const board = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs;
+  assert.deepEqual(board.filter((row) => row.title?.includes('garden')).map((row) => [row.workspace, row.state, row.home_user_only]).sort(), [
+    ['fixture', 'handed_over', false], ['fixture', 'ready_for_human_review', false], ['software-factory', 'needs_human', false], ['software-factory', 'needs_human', true],
+  ]);
+  const plans = (streamEvents(null).find(({ event }) => event === 'tickets')!.data as TicketsPayload).tickets;
+  assert.deepEqual(plans.filter((row) => row.planner_waiting_since !== null).map((row) => row.title.includes('garden')), [true]);
+  assert.deepEqual(['paused', 'failed', 'completed', 'pushed'].filter((state) => !board.some((row) => row.state === state)), []);
   // The two jobs of own steps as the server sends them: early_step at the running one alone, its
   // choices, the note of the completed one, their results from before the first change, no changes.
   const own = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => row.state === 'running_step' || row.state === 'completed');

@@ -534,15 +534,42 @@ test('the checkpoint: a binding of a marked attempt agrees with the mark, and it
   }
 });
 
+const at = (minute: number): string => new Date(Date.UTC(2026, 11, 24, 10, minute)).toISOString();
+const left = (step: string, minute: number, own: Record<string, unknown>, output: LastReviewOutput = { summary: '', comments: [] }): StepLeft => ({
+  step, status: own.error === undefined ? 'pass' : 'fail', saved: {
+    ...ownStepResult(0, step, output, true, metrics, scrub, ATTEMPT),
+    own: { workflow_attempt: VISIT, started_at: at(minute), ended_at: at(minute + 1), summary: output.summary, error: null, left_out: 0, routable: true, ...own },
+  },
+});
+const read = (steps: StepLeft[]): Array<Record<string, unknown>> => JSON.parse(stepResultsText(steps)) as Array<Record<string, unknown>>;
+
+test('stepResultsText: what fills the room to its last byte stays, and with one byte more the text that comes last goes', () => {
+  type Entries = Array<Record<string, unknown>>;
+  const said = (...texts: string[]): LastReviewOutput => ({ summary: 'Ясно.', comments: texts.map((text) => ({ kind: 'question', path: 'a.ts', line: 1, text }) as const) });
+  // The steps, oldest first and the newest with a long name, and what stays of them without the last byte.
+  const cases: Array<[what: string, steps: (name: string) => StepLeft[], less: (all: Entries) => Entries]> = [
+    ['the only entry', (name) => [{ step: name, status: 'pass', saved: undefined }], () => []],
+    ['the oldest entry', (name) => [{ step: 'old', status: 'pass', saved: undefined }, left(name, 1, { exit_code: 0 })], ([, newest]) => [newest!]],
+    // Such a summary is shorter than the null in its place.
+    ...['', 'x'].map((summary): (typeof cases)[number] => [`an error beside the summary "${summary}"`, (name) => [left(name, 1, { error: 'It broke.', summary })], ([all]) => [Object.fromEntries(Object.entries(all!).filter(([field]) => field !== 'error'))]]),
+    ['a summary', (name) => [left(name, 1, {}, said())], ([all]) => [{ ...all, summary: null }]],
+    ['a summary after an error', (name) => [left(name, 1, { error: 'It broke.' }, said())], ([all]) => [{ ...all, summary: null }]],
+    ['the only comment', (name) => [left(name, 1, {}, said('<Why?>'))], ([all]) => [{ ...all, comments: [], comments_left_out: 1 }]],
+    ['a comment that takes a digit from the count', (name) => [left(name, 1, { left_out: 9 }, said('One.', 'Two.'))], ([all]) => [{ ...all, comments: (all!.comments as unknown[]).slice(0, 1), comments_left_out: 10 }]],
+    ['the oldest comment of many steps', (name) => Array.from({ length: 40 }, (_, index) => left(index === 39 ? name : `s${index}`, index, {}, said('One.', 'Two.'))),
+      ([oldest, ...newer]) => [{ ...oldest, comments: (oldest!.comments as unknown[]).slice(0, 1), comments_left_out: 1 }, ...newer]],
+  ];
+  for (const [what, steps, less] of cases) {
+    const small = read(steps('n'));
+    const named = (name: string): Entries => small.map((entry) => entry.step === 'n' ? { ...entry, step: name } : entry);
+    const name = 'n'.repeat(MAX_STEP_RESULTS_BYTES - Buffer.byteLength(stepResultsText(steps('n'))) + 1);
+    assert.equal(Buffer.byteLength(stepResultsText(steps(name))), MAX_STEP_RESULTS_BYTES, what);
+    assert.deepEqual(read(steps(name)), named(name), what);
+    assert.deepEqual(read(steps(`${name}n`)), less(named(`${name}n`)), what);
+  }
+});
+
 test('stepResultsText: the latest result of each step, oldest first, with its exit code, answer, error and comments; what finds no place is named, and so is a step whose result is lost', () => {
-  const at = (minute: number): string => new Date(Date.UTC(2026, 11, 24, 10, minute)).toISOString();
-  const left = (step: string, minute: number, own: Record<string, unknown>, output: LastReviewOutput = { summary: '', comments: [] }): StepLeft => ({
-    step, status: own.error === undefined ? 'pass' : 'fail', saved: {
-      ...ownStepResult(0, step, output, true, metrics, scrub, ATTEMPT),
-      own: { workflow_attempt: VISIT, started_at: at(minute), ended_at: at(minute + 1), summary: output.summary, error: null, left_out: 0, routable: true, ...own },
-    },
-  });
-  const read = (steps: StepLeft[]): Array<Record<string, unknown>> => JSON.parse(stepResultsText(steps)) as Array<Record<string, unknown>>;
   assert.equal(stepResultsText([]), '[]');
   const route = left('route', 5, {}, { summary: 'By the Moon.', comments: [{ kind: 'question', path: 'a.ts', line: 3, text: 'Why?' }] });
   assert.deepEqual(read([

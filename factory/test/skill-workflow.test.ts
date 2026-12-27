@@ -2285,12 +2285,14 @@ readers('a step that ran twice stands once for the later ones, with its latest r
 });
 
 readers('a step that its condition left out and a failure that Retry took back are no earlier results', [], {
-  steps: [command('look', `${COUNTED}; [ "$(wc -l < "$HOME/runs")" -gt 1 ]`), command('mend', 'true', ', when: {result: look, status: fail}'), command('land', LEFT)],
+  steps: [command('look', `${LEFT}; ${COUNTED}; [ "$(wc -l < "$HOME/runs")" -gt 1 ]`), command('mend', 'true', ', when: {result: look, status: fail}'), command('land', LEFT)],
 }, async (run) => {
   await heldCommand(run, /^The step look failed\./);
   await run.retry();
   await completed(run, ['look', 'look', 'land']);
-  assert.deepEqual(await leftOf(run, 'land'), [[{ step: 'look', status: 'pass', exit_code: 0, summary: '', comments: [] }]]);
+  // The step that Retry runs again does not get its own failure.
+  assert.deepEqual(await leftOf(run, 'look'), [[], []]);
+  assert.deepEqual(await leftOf(run, 'land'), [[{ step: 'look', status: 'pass', exit_code: 0, summary: '[]', comments: [] }]]);
 });
 
 readers('a step that is left out on a later pass keeps the result of the pass on which it ran', [], {

@@ -53,19 +53,33 @@ interface EarlierStep {
 // Without a "<", no saved word can end the block of the prompt that holds this text.
 const json = (value: unknown): string => JSON.stringify(value).replaceAll('<', '\\u003c');
 
-// The entry without its texts, with every comment left out.
-function bare({ step, status, saved }: StepLeft): EarlierStep {
+const bytes = (value: unknown): number => Buffer.byteLength(json(value));
+
+type Texts = Pick<EarlierStep, 'error' | 'summary' | 'comments'>;
+
+// The entry with these of its texts; the comments that are not among them are counted.
+function entryOf({ step, status, saved }: StepLeft, { error, summary, comments }: Texts): EarlierStep {
   const { exit_code: code, answer, left_out: dropped = 0 } = saved?.own ?? {};
-  const all = dropped + (saved?.findings.length ?? 0);
-  return { step, status, ...(code === undefined ? {} : { exit_code: code }), ...(answer === undefined ? {} : { answer }), summary: null, comments: [], ...(all === 0 ? {} : { comments_left_out: all }) };
+  const out = dropped + (saved?.findings.length ?? 0) - comments.length;
+  return {
+    step, status, ...(code === undefined ? {} : { exit_code: code }), ...(answer === undefined ? {} : { answer }),
+    ...(error === undefined ? {} : { error }), summary, comments, ...(out === 0 ? {} : { comments_left_out: out }),
+  };
+}
+
+// The entry before its texts. A summary that is no longer than the null in its place, such as an
+// empty one, needs no room and stands from the start.
+function bare(left: StepLeft): EarlierStep {
+  const summary = left.saved?.own?.summary ?? null;
+  return entryOf(left, { summary: bytes(summary) <= bytes(null) ? summary : null, comments: [] });
 }
 
 // The steps come oldest first. The newest ones take the room first, all for their entries and then
-// each for its texts.
+// each for its texts. A text takes the bytes by which its entry grows.
 export function stepResultsText(steps: readonly StepLeft[]): string {
-  let room = MAX_STEP_RESULTS_BYTES - 2;
-  const fits = (value: unknown): boolean => {
-    const size = Buffer.byteLength(json(value)) + 1;
+  // Two brackets, and a comma for each entry but one.
+  let room = MAX_STEP_RESULTS_BYTES - 1;
+  const fits = (size: number): boolean => {
     if (size > room) {
       return false;
     }
@@ -73,16 +87,28 @@ export function stepResultsText(steps: readonly StepLeft[]): string {
     return true;
   };
   const newest = steps.toReversed();
-  const over = newest.findIndex((step) => !fits(bare(step)));
-  return json(newest.slice(0, over === -1 ? newest.length : over).map((step): EarlierStep => {
-    const { comments_left_out: all = 0, ...entry } = bare(step);
-    const { error = null, summary: text } = step.saved?.own ?? {};
-    const failure = error !== null && fits({ error }) ? { error } : {};
-    const summary = text !== undefined && fits(text) ? text : null;
+  const over = newest.findIndex((left) => !fits(bytes(bare(left)) + 1));
+  return json(newest.slice(0, over === -1 ? newest.length : over).map((left): EarlierStep => {
+    let entry = bare(left);
+    const add = (text: Partial<Texts>): boolean => {
+      const grown = entryOf(left, { ...entry, ...text });
+      if (!fits(bytes(grown) - bytes(entry))) {
+        return false;
+      }
+      entry = grown;
+      return true;
+    };
+    const { error = null, summary = null } = left.saved?.own ?? {};
+    if (error !== null) {
+      add({ error });
+    }
+    add({ summary });
     // The first comment without room ends them, so none is missing in between.
-    const written = (step.saved?.findings ?? []).map(({ path, line, text: said }): Comment => ({ path, line, text: said }));
-    const end = written.findIndex((comment) => !fits(comment));
-    const comments = written.slice(0, end === -1 ? written.length : end);
-    return { ...entry, ...failure, summary, comments, ...(all === comments.length ? {} : { comments_left_out: all - comments.length }) };
+    for (const { path, line, text } of left.saved?.findings ?? []) {
+      if (!add({ comments: [...entry.comments, { path, line, text }] })) {
+        break;
+      }
+    }
+    return entry;
   }).toReversed());
 }

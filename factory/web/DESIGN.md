@@ -102,11 +102,14 @@ Label example:
   aborted or completed job of its ticket: they are two things, and each counts where it stands. Beside
   a job in any other state it has none, because that job's card stands for the ticket. So it is for
   any other plan.
-- A redraw and a way back keep the focus on the same card: a job, a plan and a question are told
-  apart, also when the job and the plan have the same ticket.
-- The coordinator's questions show under every workspace and every search: they are few, and one of
-  them can hold up all the work. The count at Needs you says how many cards show, "2 of 5" when a
-  choice or a search hides some. The counts in the bar and in the browser's tab are always the whole.
+- A redraw and a way back keep the focus on the same card: a job, a plan and a question are told apart,
+  also when the job and the plan have the same ticket. A card that a redraw puts into a closed group
+  gives the focus to that group's button.
+- The coordinator's questions show under every workspace and every search: they are few, and one of them
+  can hold up all the work. The count at Needs you says how many cards show, "2 of 5" when a choice or a
+  search hides some. The counts in the bar and in the browser's tab are always the whole. While they
+  cannot be read again, the last ones stay and count, under a line that says so. Before their first
+  answer the counts have the jobs and the plans alone.
 - A question's card is a card like the others for the keys: `j` and `k` visit it, and Enter opens the
   chat where the coordinator asked.
 - Stats shows first how the weeks went, in four tiles and three charts, then the warnings and the jobs.

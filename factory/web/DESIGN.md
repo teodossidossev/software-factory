@@ -54,6 +54,8 @@ Label example:
 - The board stays a kanban.
 - The job view stays full width, with one chronological stream and the job's files one click
   away.
+- A job's tabs (Stream, Changes, Merge request) show at every width, from 360 px in one row. The line
+  under the active tab lies on the header's lower edge.
 
 ## Process
 

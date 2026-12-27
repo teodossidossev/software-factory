@@ -105,9 +105,11 @@ Label example:
   changes nothing. Its title is the workflow's name, also in the browser's tab. Its crumbs are
   "Workflows › Symphony", and the select of the narrow bar shows that line. The workspace and the
   description stand under the title. The page shows the steps as Workflow settings does, and the file as
-  it is saved. The first step of the job is open on entry. Its details cannot be closed and name the
-  step's ID. A file that cannot be used opens at its text, with the reason that the list gives. The
-  address of the default opens its workspace's settings.
+  it is saved, also the file of a workflow that comes with the factory. The first step of the job is open
+  on entry. Its details cannot be closed and name the step's ID. A file that cannot be used opens at its
+  text, with the reason that the list gives. A click on Steps or YAML makes an entry in the browser's
+  history; Back and Forward between the two keep the selected step and read nothing again. The address
+  of the default opens its workspace's settings.
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands in "With the coordinator" under Working, after the running jobs and before the folded
@@ -185,7 +187,9 @@ Label example:
   visit in the Stream and under its latest visit in Review results.
 - A step's picture uses the Task picture's thumbnail, viewer and size limit. Sound uses the browser's
   named player. Text starts closed and opens as plain text, with a word when some was left out. A file
-  that is there has Download beside its name. A file that is gone keeps its name and says so.
+  that is there has Download beside its name. A file that is gone keeps its name and says so, in both
+  places. When the page draws them again while the job runs, a sound plays on, opened text and the viewer
+  stay open, and a download goes on.
 - The steps of a workflow without an Implementer stand in one row above the Stream, by the owner's
   decision of 2026-12-27: the rule for the vertical rail holds for the Workflow screen. The row
   holds 7 cells from 1160 px on, 5 from 768 px, otherwise 3. A longer workflow is folded around the

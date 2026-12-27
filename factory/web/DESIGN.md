@@ -62,7 +62,8 @@ Label example:
   its workflow ("None yet" at both without one), "7 in use" at Skills, the times or "Not scheduled"
   at Digest settings, "On, 8h a day" or "Off" at Worklog settings. Before the first read a line says
   "Loading…", after a failed one "Could not be read". A line that could not be read again keeps its
-  last words, without a sign; the page behind it says when a read failed.
+  last words, without a sign; the page behind it says when a read failed. Opening the menu reads again
+  what no read has brought yet; the words stay until the answer comes.
 - The entry of the open page is marked, also for a page that belongs to it: the Board for a job, a
   plan and an archived merge request, Settings for every page that its menu holds.
 - A menu opens with Enter, Space, Up and Down. Up and Down move in it, Home and End go to its ends,
@@ -73,6 +74,8 @@ Label example:
   menus lie over the page. Only what lies over the whole window, a file, a picture or a question, lies
   over the bar too. On a phone the bar scrolls away with Home and the Board, which scroll with the
   window; a page with its own scrolling keeps it in sight there too.
+- While a question stands that wants its answer first, before a form is left or before a ticket's
+  action, the bar and "Skip to the content" take no click and no key.
 - A panel of a page closes when that page, or the part of Settings that has it, is left, also by Back.
   The picture of a plan does not hold the focus yet: the plan's controls and the bar behind it work,
   and a plan that is opened again shows the picture that was open.
@@ -81,7 +84,8 @@ Label example:
   "(3) Stats · Software Factory". For a job, a plan and an archived merge request the name is the
   ticket. While Settings is one long page, the name is "Settings" for each of its parts.
 - The bar's links are real links with the page's address. An address that once worked keeps
-  working: it opens its page, or the page that took over what stood there.
+  working: it opens its page, or the page that took over what stood there. A click that opens a new tab
+  is the browser's: the page, an open menu and the focus stay, and nothing asks.
 - A page of the first level has no crumbs. A page that belongs to another one has them from its
   parent down, in the bar's words: "Board › SF-12".
 - The choice of a workspace stands in the bar only on pages that it filters.

@@ -162,7 +162,10 @@ that copies `git checkout <branch>`.
 has its steps in a row above the Stream: what became of each, how many times it ran, when it runs
 only under a condition, and where a pass or a fail leads. The name of a step brings its latest entry
 in the Stream into view. A long row is folded around the step in place, and **Show all** opens it. The
-card on the Board says which step it is ("Usability is running", "step 1 of 2").
+card on the Board says which step it is ("Usability is running", "step 1 of 2"). In the row, a failed
+command shows its exit code when it is known. When the workflow completes, **Result** above the Stream
+shows how long it took, the result and any note. Its card stands under **Results to read** with the
+last line of the result.
 
 At the bottom, the **composer**: the message box and the actions that apply now (the first one is
 the primary action; one that is off says why when you hover it).

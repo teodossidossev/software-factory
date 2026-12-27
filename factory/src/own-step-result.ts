@@ -5,7 +5,21 @@ import type { StructuredOutcome } from './review.js';
 import type { ResultAttemptRef } from './review-result-store.js';
 import { commentFindings, type ResultFinding, type ResultMetrics, type ReviewFailureReason, type ReviewResult, safeText, type Scrub, skillResult } from './review-results.js';
 
-export type OwnStepOutcome = StructuredOutcome<LastReviewOutput> & { timedOut?: boolean };
+// What the command of an own step left. A null exit code means it ended without one, so what it
+// did is not known. The lines are the redacted end of its output.
+export interface OwnCommandEnd { exitCode: number | null; lines: string }
+
+// What a person answered at a step. The text is redacted.
+export interface OwnAnswer { yes: boolean; text: string }
+
+export type OwnStepOutcome = StructuredOutcome<LastReviewOutput> & { timedOut?: boolean } & ({ command?: OwnCommandEnd; answer?: undefined } | { command?: undefined; answer?: OwnAnswer });
+
+// A command's last lines and a person's words come ready, also after a failure.
+export const leftText = (outcome: OwnStepOutcome, scrub: Scrub): string => outcome.command?.lines ?? outcome.answer?.text ?? (outcome.ok ? safeText(outcome.output.summary, scrub) : '');
+// The field that the saved result and the event have only for a command or an answer.
+export const endField = ({ command, answer }: OwnStepOutcome): { exit_code?: number | null; answer?: 'yes' | 'no' } => ({
+  ...(command === undefined ? {} : { exit_code: command.exitCode }), ...(answer === undefined ? {} : { answer: answer.yes ? 'yes' : 'no' }),
+});
 
 // Only change comments with fix enabled can send the job to Fix. Other comments are advice.
 export function ownStepResult(iteration: number, stepId: string, output: LastReviewOutput | undefined, fix: boolean, metrics: ResultMetrics, scrub: Scrub, attempt: string, reason?: Extract<ReviewFailureReason, 'cancelled'>): ReviewResult {
@@ -19,12 +33,13 @@ export function ownStepResult(iteration: number, stepId: string, output: LastRev
 type OwnStepEvent = Extract<EventRecord, { type: 'own_step' }>;
 
 // If ref is absent, the event has no published result to show in the Stream.
-export function ownStepEvent(stepId: string, outcome: OwnStepOutcome, fix: boolean, ref: ResultAttemptRef | undefined, scrub: Scrub): Pick<OwnStepEvent, 'type' | 'step' | 'attempt' | 'summary' | 'comments' | 'to_fix' | 'error' | 'timed_out'> {
-  const base = { type: 'own_step' as const, step: stepId, attempt: ref?.id ?? null };
+export function ownStepEvent(stepId: string, outcome: OwnStepOutcome, fix: boolean, ref: ResultAttemptRef | undefined, scrub: Scrub): Pick<OwnStepEvent, 'type' | 'step' | 'attempt' | 'summary' | 'comments' | 'to_fix' | 'exit_code' | 'answer' | 'error' | 'timed_out'> {
+  const base = { type: 'own_step' as const, step: stepId, attempt: ref?.id ?? null, ...endField(outcome) };
   if (!outcome.ok) {
-    return { ...base, summary: '', comments: 0, to_fix: 0, error: safeText(outcome.message, scrub), ...(outcome.timedOut === true ? { timed_out: true as const } : {}) };
+    // A command's error says that it reached its time limit.
+    return { ...base, summary: leftText(outcome, scrub), comments: 0, to_fix: 0, error: safeText(outcome.message, scrub), ...(outcome.timedOut === true && outcome.command === undefined ? { timed_out: true as const } : {}) };
   }
-  const { summary, comments } = lastReviewComments({ ...outcome.output, summary: safeText(outcome.output.summary, scrub) });
+  const { summary, comments } = lastReviewComments({ ...outcome.output, summary: leftText(outcome, scrub) });
   return { ...base, summary, comments: comments.length, to_fix: fix ? comments.filter((comment) => comment.kind === 'change').length : 0 };
 }
 
@@ -33,6 +48,10 @@ export interface OwnStepShown {
   summary: string;
   comments: number;
   to_fix: number;
+  // Only on a command. Null when it ended without an exit code.
+  exit_code?: number | null;
+  // Only where a person answered.
+  answer?: 'yes' | 'no';
   error: string | null;
   findings: ResultFinding[];
 }
@@ -44,7 +63,11 @@ export async function ownStepShown(record: Record<string, unknown>, iteration: n
   const error = typeof record.error === 'string' ? record.error : null;
   const named = typeof record.attempt === 'string' && error === null
     ? (await results()).find((result) => result.step === 'skill' && result.step_id === record.step && result.iteration === iteration && result.attempt === record.attempt) : undefined;
-  return { step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), error, findings: named?.findings ?? [] };
+  return {
+    step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix),
+    ...(record.exit_code === undefined ? {} : { exit_code: typeof record.exit_code === 'number' ? record.exit_code : null }),
+    ...(record.answer === 'yes' || record.answer === 'no' ? { answer: record.answer } : {}), error, findings: named?.findings ?? [],
+  };
 }
 
 // Keep the prefix in sync with OWN_STEP_STOP in web/stop-words.ts.

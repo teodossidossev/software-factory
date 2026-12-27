@@ -4,7 +4,7 @@
 // writes it, read back by the iteration's scan and by a bound reference; and the results a reader
 // refuses: a skill result without a valid step_id, another kind's with one. A launched session's
 // result: iteration zero, its part own, its usage for the visit, its cost for the job, and which of
-// them is an answer.
+// them is an answer. The end of a step without a session: a command's exit code and a person's Yes or No.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
@@ -256,6 +256,74 @@ test('a session before the first change: its result in iteration zero under the 
   });
 });
 
+const plain = (summary: string): LastReviewOutput => ({ summary, comments: [] });
+const passedWith = (text: string) => ({ ...ended, ok: true, output: plain(text), costUsd: 0 }) as const;
+const failedWith = (message: string) => ({ ...ended, ok: false, message }) as const;
+const SETTINGS: ClaudeSettings = { reviewModel: 'opus', reviewEffort: 'high' };
+
+test('a command\'s end and a person\'s answer: what the saved result and the event keep of each, without a model of the settings and free; a cut-off command has the reason cancelled; without a launch neither is saved', async (t) => {
+  const lines = 'one\nand two';
+  // As long as a summary may be, with a key at its end that every redactor would mask by its form.
+  const key = `sk-${'A'.repeat(24)}`;
+  const long = `${'я'.repeat(MAX_SUMMARY_CHARS - key.length - 1)} ${key}`;
+  assert.equal(long.length, MAX_SUMMARY_CHARS);
+  assert.notEqual(scrub.freeText(long), long);
+  const ends: Array<[outcome: OwnStepOutcome, routable: boolean, own: object, event: object]> = [
+    [{ ...passedWith(lines), command: { exitCode: 0, lines } }, true, { exit_code: 0, summary: lines, error: null }, { exit_code: 0, summary: lines }],
+    [{ ...failedWith('It ended with exit code 3.'), command: { exitCode: 3, lines } }, true, { exit_code: 3, summary: lines, error: 'It ended with exit code 3.' }, { exit_code: 3, summary: lines, error: 'It ended with exit code 3.' }],
+    [{ ...failedWith('It ended without an exit code.'), timedOut: true, command: { exitCode: null, lines: '' } }, false, { exit_code: null, summary: '', error: 'It ended without an exit code.' }, { exit_code: null, summary: '', error: 'It ended without an exit code.' }],
+    [{ ...passedWith('Go now.'), answer: { yes: true, text: 'Go now.' } }, true, { answer: 'yes', summary: 'Go now.', error: null }, { answer: 'yes', summary: 'Go now.' }],
+    [{ ...failedWith('The answer is No.'), answer: { yes: false, text: 'Too windy.' } }, true, { answer: 'no', summary: 'Too windy.', error: 'The answer is No.' }, { answer: 'no', summary: 'Too windy.', error: 'The answer is No.' }],
+    [{ ...passedWith(long), command: { exitCode: 0, lines: long } }, true, { exit_code: 0, summary: long, error: null }, { exit_code: 0, summary: long }],
+    [{ ...failedWith('It ended with exit code 1.'), command: { exitCode: 1, lines: long } }, true, { exit_code: 1, summary: long, error: 'It ended with exit code 1.' }, { exit_code: 1, summary: long, error: 'It ended with exit code 1.' }],
+    [{ ...passedWith(long), answer: { yes: true, text: long } }, true, { answer: 'yes', summary: long, error: null }, { answer: 'yes', summary: long }],
+    [{ ...failedWith('The answer is No.'), answer: { yes: false, text: long } }, true, { answer: 'no', summary: long, error: 'The answer is No.' }, { answer: 'no', summary: long, error: 'The answer is No.' }],
+  ];
+  for (const [outcome, routable, own, event] of ends) {
+    await withJobs(async (jobs, saved) => {
+      const job = initial(saved);
+      const ref = await recordOwnStep(jobs, job, 0, 'launch', outcome, false, SETTINGS, false, { ...LAUNCH, routable });
+      const [result] = await jobReviewResults(jobs, job);
+      assert.deepEqual([result?.status, result?.reason, result?.own], [outcome.ok ? 'pass' : 'fail', null, { workflow_attempt: VISIT, started_at: START, ended_at: END, left_out: 0, routable, ...own }]);
+      assert.deepEqual(result?.metrics, { seconds: 90.5, cost_usd: 0, tokens: null, model: null, model_version: null, effort: null, role: 'advisory' });
+      assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: 0 }]);
+      assert.deepEqual(ownStepEvent('launch', outcome, false, ref, scrub), { type: 'own_step', step: 'launch', attempt: ref!.id, comments: 0, to_fix: 0, ...event });
+      await assert.rejects(recordOwnStep(jobs, job, 0, 'launch', outcome, false, SETTINGS), /needs its launch/);
+      // Cancelled: only a command without a code can have been cut off.
+      const logged: unknown[] = [];
+      const log = t.mock.method(console, 'error', (line: unknown) => logged.push(line));
+      const cutOff = await recordOwnStep(jobs, job, 0, 'launch', outcome, false, SETTINGS, true, { visit: VISIT, session: SECOND, routable }).finally(() => log.mock.restore());
+      const later = (await jobReviewResults(jobs, job)).slice(1).map(({ attempt, status, reason, own: end }) => [attempt, status, reason, end?.exit_code]);
+      if (outcome.command?.exitCode === null) {
+        assert.deepEqual([cutOff?.id, logged, later], [SECOND, [], [[SECOND, 'fail', 'cancelled', null]]]);
+      } else {
+        assert.deepEqual([cutOff, logged, later], [undefined, [resultGapLine(job, 'skill')], []]);
+      }
+    });
+  }
+});
+
+test('recordOwnStep: the end of a command or an answer that contradicts itself is a gap, logged, and leaves no result', async (t) => {
+  const command = (exitCode: number | null) => ({ command: { exitCode, lines: 'one' } });
+  const answer = (yes: boolean) => ({ answer: { yes, text: 'one' } });
+  const [passed, failed] = [passedWith('one'), failedWith('It failed.')];
+  const contradicting: Array<[string, OwnStepOutcome, boolean]> = [
+    ['code 0, failed', { ...failed, ...command(0) }, true], ['code 3, passed', { ...passed, ...command(3) }, true], ['no code, passed', { ...passed, ...command(null) }, false],
+    ['code 0, not routable', { ...passed, ...command(0) }, false], ['code 3, not routable', { ...failed, ...command(3) }, false], ['no code, routable', { ...failed, ...command(null) }, true],
+    ['a signal', { ...failed, ...command(130) }, true], ['no whole number', { ...failed, ...command(1.5) }, true], ['below zero', { ...failed, ...command(-1) }, true],
+    ['Yes, failed', { ...failed, ...answer(true) }, true], ['No, passed', { ...passed, ...answer(false) }, true],
+  ];
+  const lines: unknown[] = [];
+  t.mock.method(console, 'error', (line: unknown) => lines.push(line));
+  for (const [name, outcome, routable] of contradicting) {
+    await withJobs(async (jobs, saved) => {
+      const job = initial(saved);
+      assert.equal(await recordOwnStep(jobs, job, 0, 'launch', outcome, false, SETTINGS, false, { ...LAUNCH, routable }), undefined, name);
+      assert.deepEqual([await jobReviewResults(jobs, job), lines.splice(0)], [[], [resultGapLine(job, 'skill')]], name);
+    });
+  }
+});
+
 test('a second write under a session\'s ID is a gap and leaves the first file as it was', async (t) => {
   await withJobs(async (jobs, saved) => {
     const job = initial(saved);
@@ -405,6 +473,30 @@ test('parseResult: own is whole or the file is no result, and only on a skill re
   ];
   for (const [key, value] of bad) {
     assert.equal(read({ ...skill, own: { ...own, [key]: value } }), undefined, `${key}: ${JSON.stringify(value)}`);
+  }
+  // Only a command has an exit code, null when it ended without one. Only a person's answer has yes
+  // or no. Nothing has both, and each agrees with the error beside it.
+  const failed = { ...own, error: 'It failed.' };
+  const unknown = { ...failed, exit_code: null, routable: false };
+  for (const end of [{ ...own, exit_code: 0 }, { ...failed, exit_code: 128 }, { ...failed, exit_code: 193 }, unknown, { ...own, answer: 'yes' }, { ...failed, answer: 'no' }]) {
+    const ending = { ...skill, status: end.error === null ? 'pass' : 'fail', own: end };
+    assert.deepEqual(read(ending)?.own, end);
+    // The status says the same. Only a command without a code can have been cut off.
+    for (const status of [end.error === null ? 'fail' : 'pass', 'findings', 'needs_human']) {
+      assert.equal(read({ ...ending, status }), undefined, `${status}: ${JSON.stringify(end)}`);
+    }
+    assert.deepEqual(read({ ...ending, status: 'fail', reason: 'cancelled' })?.own, end === unknown ? end : undefined);
+    assert.equal(read({ ...ending, status: 'fail', reason: 'commit failed' }), undefined);
+  }
+  for (const end of [
+    { ...failed, exit_code: 0 }, { ...own, exit_code: 3 }, { ...unknown, error: null }, { ...unknown, routable: true },
+    // A signal is no exit code, and a code always leads on.
+    { ...failed, exit_code: 129 }, { ...failed, exit_code: 192 }, { ...failed, exit_code: 3, routable: false }, { ...own, exit_code: 0, routable: false },
+    { ...failed, answer: 'yes' }, { ...own, answer: 'no' }, { ...own, answer: 'yes', exit_code: 0 }, { ...failed, answer: 'no', exit_code: 3 },
+    // No value of either.
+    { ...failed, exit_code: -1 }, { ...failed, exit_code: 1.5 }, { ...failed, exit_code: '3' }, { ...own, exit_code: '0' }, { ...own, answer: 'maybe' }, { ...own, answer: true }, { ...own, answer: null },
+  ]) {
+    assert.equal(read({ ...skill, status: end.error === null ? 'pass' : 'fail', own: end }), undefined, JSON.stringify(end));
   }
   for (const value of [null, [], 'own']) {
     assert.equal(read({ ...skill, own: value }), undefined, JSON.stringify(value));

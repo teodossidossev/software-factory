@@ -578,7 +578,7 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
     }];
   }
   if (record.type === 'own_step') {
-    return record.ignored === true ? noteEntry(raw, 'factory') : [{ t: 'own_step', who: 'claude', ...(await ownStepShown(record, it, async () => (await ctx.results?.(it)) ?? [])) }];
+    return record.ignored === true ? noteEntry(raw, 'factory') : [{ t: 'own_step', who: record.answer !== undefined ? 'you' : record.exit_code === undefined ? 'claude' : 'factory', ...(await ownStepShown(record, it, async () => (await ctx.results?.(it)) ?? [])) }];
   }
   if (record.type === 'review_message') {
     return messageEntries(asRecord(record.message), 'claude');

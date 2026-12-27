@@ -65,8 +65,9 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   | { type: 'base_preparation'; method: 'rebase' | 'merge'; state: 'current' | 'done' | 'failed'; landing_id: string | null; conflict_files: string[] }
   | { type: 'last_review'; comments: number; error?: string; timed_out?: true; ignored?: true }
   // A null attempt means the result was not recorded. An absent `left_out` means zero.
-  | { type: 'own_step'; step: string; attempt: string | null; summary: string; comments: number; to_fix: number; left_out?: number; error?: string; timed_out?: true; ignored?: true }
-  // A step cut off by Pause or a usage limit runs again on Resume. It produced no verdict.
+  | { type: 'own_step'; step: string; attempt: string | null; summary: string; comments: number; to_fix: number; left_out?: number; exit_code?: number | null; answer?: 'yes' | 'no'; error?: string; timed_out?: true; ignored?: true }
+  // A step cut off by Pause or a usage limit left no verdict. On Resume it runs again, but a
+  // workflow step's command waits for a person first.
   | { type: 'interrupted'; step: PauseStep; reviewer?: string }
   | { type: 'attachments'; images: Array<{ name: string; type: string; bytes: number; sha256: string }> }
   // `applied: false` keeps the previous Task for MR preparation. Absence means use the new Task.

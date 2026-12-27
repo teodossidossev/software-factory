@@ -16,9 +16,52 @@ export const RUNNING_STEP_STREAM: StreamEntry[] = [
 export const COMPLETED_STREAM: StreamEntry[] = [
   { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
   { k: '1', ts: at('10:48'), it: 0, who: 'claude', t: 'own_step', step: 'read_greetings', summary: 'The three greetings are a formal one, a casual one and one with the reader’s name.', comments: 0, to_fix: 0, error: null, findings: [] },
-  { k: '2', ts: at('10:59'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 0, to_fix: 0, error: null, findings: [] },
-  { k: '3', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'completed', code: null, msg: null },
+  { k: '2', ts: at('10:49'), it: 0, who: 'factory', t: 'own_step', step: 'count_letters', summary: 'formal 24\ncasual 5\nwith a name 11', comments: 0, to_fix: 0, exit_code: 0, error: null, findings: [] },
+  { k: '3', ts: at('10:52'), it: 0, who: 'you', t: 'own_step', step: 'go_on', summary: 'Look at the shortest one first.', comments: 0, to_fix: 0, answer: 'yes', error: null, findings: [] },
+  { k: '4', ts: at('10:59'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 0, to_fix: 0, error: null, findings: [] },
+  { k: '5', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'completed', code: null, msg: null },
 ];
+
+// The command of a workflow step that failed, and one that ended without an exit code.
+export interface CommandStop { code: string; ended: string; message: string; step: string; exit_code: number | null; error: string; lines: string }
+export const COMMAND_FAILED_STOP: CommandStop = {
+  code: 'own_command_failed', ended: at('10:43'), step: 'count_letters', exit_code: 2, error: 'It ended with exit code 2.', lines: 'wc: greetings.txt: No such file or directory',
+  message: 'The step count_letters failed. It ended with exit code 2. Its last lines: “wc: greetings.txt: No such file or directory”. Run sf retry to run its command again.',
+};
+export const COMMAND_UNKNOWN_STOP: CommandStop = {
+  code: 'own_command_unknown', ended: at('10:52'), step: 'publish_page', exit_code: null, error: 'It reached its time limit of 10 minutes.', lines: 'Copying 3 files',
+  message: 'The step publish_page has no result. It reached its time limit of 10 minutes. What its command did is not known. Check that first, because sf retry runs it again.',
+};
+export const commandStream = ({ code, ended, message, step, exit_code, error, lines }: CommandStop): StreamEntry[] => [
+  { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  { k: '1', ts: ended, it: 0, who: 'factory', t: 'own_step', step, summary: lines, comments: 0, to_fix: 0, exit_code, error, findings: [] },
+  { k: '2', ts: ended, it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code, msg: message, stop_code: code, stop_kind: 'error' },
+];
+
+// The saved result beside each workflow step's entry. A step begins when the entry before it ends.
+export const SESSION_COST = 0.4;
+export function ownResults(stream: readonly StreamEntry[]): NonNullable<JobDetail['review_results']> {
+  return stream.flatMap((entry, index) => {
+    if (entry.t !== 'own_step') {
+      return [];
+    }
+    const [started, ended] = [stream[index - 1]!.ts!, entry.ts!];
+    const id = (suffix: string): string => `${started.replace(/[-:.]/gu, '')}-${suffix}000000${entry.k}`;
+    const session = entry.exit_code === undefined && entry.answer === undefined;
+    return [{
+      schema_version: 1 as const, step: 'skill' as const, step_id: entry.step, attempt: id('0'), iteration: 0, status: entry.error === null ? 'pass' as const : 'fail' as const,
+      reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [], findings: entry.findings,
+      own: {
+        workflow_attempt: id('1'), started_at: started, ended_at: ended, summary: entry.summary, error: entry.error, left_out: 0, routable: entry.exit_code !== null,
+        ...(entry.exit_code === undefined ? {} : { exit_code: entry.exit_code }), ...(entry.answer === undefined ? {} : { answer: entry.answer }),
+      },
+      metrics: {
+        seconds: (Date.parse(ended) - Date.parse(started)) / 1000, cost_usd: session ? SESSION_COST : 0, tokens: null, model: session ? 'claude-opus-5-5' : null, model_version: null,
+        effort: session ? 'high' : null, role: 'advisory' as const,
+      },
+    }];
+  });
+}
 
 export const STREAM: StreamEntry[] = [
   { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-1.', first: 'Implement SF-1.', task_changed: false },

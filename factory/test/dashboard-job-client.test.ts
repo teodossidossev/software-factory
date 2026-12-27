@@ -192,6 +192,10 @@ test('job client: at a workflow step before the first change there is no message
   const cap = 'Workflow edge repeat reached limit 1.';
   for (const [code, message, sentence, acts, menu] of [
     ['own_step_failed', 'The step read failed: no answer.', 'The step read failed: no answer', ['Retry'], ['Abort…']],
+    ['own_command_failed', 'The step launch failed. It ended with exit code 3. Run sf retry to run its command again.', 'The step launch failed. It ended with exit code 3. Run sf retry to run its command again', ['Retry'], ['Abort…']],
+    ['own_command_failed', '', 'The step\'s command failed. Retry or abort the job', ['Retry'], ['Abort…']],
+    ['own_command_unknown', 'The step launch has no result. Its command was cut off while it ran.', 'The step launch has no result. Its command was cut off while it ran', ['Retry'], ['Abort…']],
+    ['own_command_unknown', '', 'Nobody knows what the step\'s command did. Check that, then retry or abort the job', ['Retry'], ['Abort…']],
     ['workflow_auth_refresh_required', 'The sign-in expired.', 'Sign in to the agent on this machine, then retry the step', ['Retry'], ['Abort…']],
     ['sandbox_unavailable', sandbox, `${sandbox} Fix it on this machine, then retry the step`, ['Retry'], ['Abort…']],
     ['workflow_edge_cap', cap, `The workflow stopped: ${cap} Restart it from the beginning, or abort`, [], ['Restart…', 'Abort…']],

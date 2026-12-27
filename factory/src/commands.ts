@@ -148,7 +148,7 @@ export const COMMANDS = {
   },
   retry: {
     name: 'retry', args: ['<workspace>', '<ticket>'],
-    description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; before the first change: run the workflow step again that failed (own_step_failed) or that its sign-in or sandbox stopped (workflow_auth_refresh_required, sandbox_unavailable)',
+    description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; before the first change: run the workflow step again that failed (own_step_failed, own_command_failed), whose command has no result (own_command_unknown) or that its sign-in or sandbox stopped (workflow_auth_refresh_required, sandbox_unavailable)',
     run: (s, [w = '', t = '']) => s.execution.retryMr(w, t),
   },
   accept: {
@@ -222,7 +222,7 @@ export const COMMANDS = {
   },
   resume: {
     name: 'resume', args: ['<workspace>', '<ticket>', '[message...]'],
-    description: 'Go on with a paused job, or one waiting for a usage limit (now, before the reset), where it stopped (the turn with the message, or "Continue where you stopped."; an interrupted workflow step, review or gate runs again); a Task file changed meanwhile is handed on with its diff',
+    description: 'Go on with a paused job, or one waiting for a usage limit (now, before the reset), where it stopped (the turn with the message, or "Continue where you stopped."; an interrupted review, gate or session of a workflow step runs again, and the command of a workflow step that was cut off waits for you); a Task file changed meanwhile is handed on with its diff',
     run: (s, [w = '', t = '', ...words]) => s.execution.resumePaused(w, t, words.join(' ')),
   },
   restart: {

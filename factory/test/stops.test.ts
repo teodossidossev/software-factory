@@ -9,7 +9,7 @@ import { type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { FactoryError } from '../src/errors.js';
 import {
-  ACTION_IDS, canonicalStop, checkNoPendingDecision, pendingDecisionMessage, codesWith, codesWithAction, fixCodes, GUARDED_RETRY_STOPS, type JobFacts, jobActions, NO_FACTS, settleCodes, settleEntries, settles,
+  ACTION_IDS, canonicalStop, checkNoPendingDecision, pendingDecisionMessage, codesWith, codesWithAction, fixCodes, GUARDED_RETRY_STOPS, type JobFacts, jobActions, NO_FACTS, OWN_STEP_STOPS, settleCodes, settleEntries, settles,
   STOP_CODES, stopFields, STOPS, WORKFLOW_BUILTIN_STOP, WORKFLOW_COMMAND_SANDBOX_STOP,
 } from '../src/stops.js';
 import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
@@ -185,8 +185,10 @@ test('a workflow step before the first published change: what each state and sto
     ['paused', job('paused', { iteration: 0, paused }), early, resume, controls, stepRetry, ''],
     ['paused, without the fact', job('paused', { iteration: 0, paused: { ...paused, step: null } }), {}, resume, controls, stepRetry, ''],
     ['parked', job('waiting_limit', { iteration: 0, paused, limit: { provider: 'claude', resets_at: T0 } }), early, ['*resume:Resume now', '!abort:Abort…'], controls, stepRetry, ''],
-    // Restart is possible at the three stops with Retry, and is not offered.
+    // Restart is possible at the stops with Retry, and is not offered.
     ['failed', step('own_step_failed'), early, retry, controls, '', ''],
+    ['a failed command', step('own_command_failed'), early, retry, controls, '', ''],
+    ['a command without a result', step('own_command_unknown'), early, retry, controls, '', ''],
     ['the sign-in', step('workflow_auth_refresh_required'), early, retry, controls, '', ''],
     ['the sandbox', step('sandbox_unavailable'), early, retry, controls, '', ''],
     ['a used-up edge', step('workflow_edge_cap'), early, restart, controls, stepRetry, ''],
@@ -206,10 +208,13 @@ test('a workflow step before the first published change: what each state and sto
     assert.notEqual(reason(step('own_step_failed'), id, early), '', id);
   }
   assert.deepEqual([reason(job('completed'), 'archive'), reason(job('completed'), 'archive', { landing: 'unresolved' }) === ''], ['', false]);
-  const { kind, aliases, group, settle, fix } = STOPS.own_step_failed;
-  assert.deepEqual({ kind, aliases, group, settle, fix }, { kind: 'error', aliases: [], group: null, settle: null, fix: false });
-  // A caller without the fact gets Retry and Abort from the row.
-  assert.deepEqual(shown(step('own_step_failed')), retry);
+  assert.deepEqual([...OWN_STEP_STOPS], ['own_step_failed', 'own_command_failed', 'own_command_unknown']);
+  for (const code of ['own_step_failed', 'own_command_failed', 'own_command_unknown'] as const) {
+    const { kind, aliases, group, settle, fix } = STOPS[code];
+    assert.deepEqual({ kind, aliases, group, settle, fix }, { kind: 'error', aliases: [], group: null, settle: null, fix: false }, code);
+    // A caller without the fact gets Retry and Abort from the row.
+    assert.deepEqual(shown(step(code)), retry, code);
+  }
 });
 
 test('hook_failed: an ungrouped error row of exactly Restart (primary) then Abort; say, goon, retry and accept unavailable', () => {
@@ -425,8 +430,8 @@ test('the derived lists: settleCodes, codesWith and the Execution\'s constants a
   // after last_review_failed and dashboard_screenshots_missing, the aliases of mr_failed that come
   // last in their row's order.
   assert.deepEqual(MR_RETRY_CODES, ['fetch_failed', 'mr_serve_restarted', 'mr_interrupted', 'mr_commit_failed', 'mr_rebase_failed', 'mr_failed', 'guard_hit', 'guard_terms_invalid', 'guard_failed', 'tests_unavailable', 'builds_on_not_ready', 'last_review_failed', 'dashboard_screenshots_missing', 'e2e_unavailable']);
-  // Every Retry row's codes but the guarded workflow stops and a failed workflow step, whose Retry is the workflow's own.
-  assert.deepEqual([...MR_RETRY_CODES].sort(), STOP_CODES.filter((code) => STOPS[code].actions.some((candidate) => candidate.id === 'retry')).flatMap((code) => [code, ...STOPS[code].aliases]).filter((code) => code !== 'own_step_failed' && !GUARDED_RETRY_STOPS.includes(code)).sort());
+  // Every Retry row's codes but the guarded workflow stops and those of a workflow step, whose Retry is the workflow's own.
+  assert.deepEqual([...MR_RETRY_CODES].sort(), STOP_CODES.filter((code) => STOPS[code].actions.some((candidate) => candidate.id === 'retry')).flatMap((code) => [code, ...STOPS[code].aliases]).filter((code) => !OWN_STEP_STOPS.includes(code) && !GUARDED_RETRY_STOPS.includes(code)).sort());
   assert.deepEqual([...GUARDED_RETRY_STOPS], ['workflow_sandbox_unavailable', 'sandbox_integrity_changed', 'command_unavailable', 'builtin_unavailable']);
   for (const code of GUARDED_RETRY_STOPS) {
     assert.ok(!MR_RETRY_CODES.includes(code), code);

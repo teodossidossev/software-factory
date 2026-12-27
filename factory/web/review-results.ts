@@ -294,6 +294,15 @@ function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
   }
 }
 
+// How a workflow step without a session ended. Undefined for a session. Keep these words in sync
+// with the own_step lines of src/watch.ts.
+function ownEnd({ exit_code: code, answer }: { exit_code?: number | null; answer?: 'yes' | 'no' }): string | undefined {
+  if (answer !== undefined) {
+    return `the answer is ${answer === 'yes' ? 'Yes' : 'No'}`;
+  }
+  return code === undefined ? undefined : code === null ? 'no exit code' : `exit code ${code}`;
+}
+
 function rrAttempt(result: ReviewResultRow): HTMLElement {
   const node = el('li', 'finding');
   node.dataset.attempt = result.attempt;
@@ -301,6 +310,12 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
   node.append(el('span', `verdict ${chip}`, words), el('span', 'fid', result.iteration === null ? 'ticket-level' : rrIteration(result.iteration)));
   if (RR_COMMAND_STEPS.has(result.step)) {
     rrCommandFacts(node, result);
+    return node;
+  }
+  const end = ownEnd(result.own ?? {});
+  if (end !== undefined) {
+    // Without a session there is no model to name and there are no comments to count.
+    node.append(el('span', 'muted', [end, ...(result.metrics.seconds === null ? [] : [rrSeconds(result.metrics.seconds)])].join(' · ')));
     return node;
   }
   node.append(el('span', 'muted', rrCounts(result.findings)));
@@ -351,15 +366,20 @@ function ownStepCounts(comments: number, toFix: number): string {
 
 function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElement {
   const name = wpHuman(entry.step);
-  if (typeof entry.error === 'string') {
-    return el('div', 'line', `${name} failed: ${firstLine(entry.error)}`);
+  const end = ownEnd(entry);
+  const said = entry.answer === undefined ? undefined : end;
+  const failed = typeof entry.error === 'string' ? `failed: ${firstLine(entry.error)}` : undefined;
+  if (entry.summary === '' && (said ?? failed) !== undefined) {
+    return el('div', 'line', said === undefined ? `${name} ${failed}` : `${name}: ${said}`);
   }
   const block = el('div', 'block');
   block.dataset.ownStep = entry.step;
   const head = el('div', 'bh', `${name} · ${rrIteration(entry.it)} `);
-  head.append(el('span', 'muted light', ownStepCounts(entry.comments, entry.to_fix)));
+  head.append(el('span', 'muted light', said ?? failed ?? end ?? ownStepCounts(entry.comments, entry.to_fix)));
   block.append(head);
-  if (entry.summary !== '') {
+  if (entry.exit_code !== undefined && entry.summary !== '') {
+    block.append(el('pre', 'raw', entry.summary));
+  } else if (entry.summary !== '') {
     const summary = el('div', 'summary');
     summary.append(...prose(entry.summary));
     block.append(summary);

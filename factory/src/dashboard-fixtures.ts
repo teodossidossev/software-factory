@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { at, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, RUNNING_STEP_STREAM, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
+import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, ownResults, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS } from './rules.js';
@@ -29,6 +29,7 @@ const S5 = `#${WS}/SF-5`;
 const S6 = `#${WS}/SF-6`;
 const RUNNING_STEP_PAGE = `#${WS}/SF-17`;
 const COMPLETED_PAGE = `#${WS}/SF-18`;
+const COMMAND_STOP_PAGES = [`#${WS}/SF-19`, `#${WS}/SF-20`];
 const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE, `${COMPLETED_PAGE}/changes`, `${COMPLETED_PAGE}/mr`];
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
@@ -73,6 +74,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [COMPLETED_PAGE, { selector: '#stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed' }],
   [`${COMPLETED_PAGE}/changes`, { selector: '#scrChanges .dempty', text: 'There are no published changes. Workflow step results appear in the Stream.' }],
   [`${COMPLETED_PAGE}/mr`, { selector: '#scrMr .mr-none', text: 'This workflow ended without one. Its results are in the Stream.' }],
+  [COMMAND_STOP_PAGES[0]!, { selector: '#stopblock', text: 'Workflow command failed' }],
+  [COMMAND_STOP_PAGES[1]!, { selector: '#stopblock', text: 'Workflow command has no result' }],
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
   [ARCHIVED_PAGE, { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' }],
   [`#${WS}/SF-11/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],
@@ -97,8 +100,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings', '#settings/skills'], 'skills.ts': ['#settings/skills'],
   'worklog.ts': ['#worklog', '#settings', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE],
-  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
+  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', '#home', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES],
+  'review-results.ts': [J, `${J}/mr`, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
@@ -173,15 +176,21 @@ const HOOK_HOLD = jobRow('SF-16', 'Check the greeting', 'needs_human', {
   actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { restart: '', abort: '' },
 });
 const RUNNING_STEP = jobRow('SF-17', 'Collect what the readers said about the greeting', 'running_step', {
-  iteration: 0, files: 0, review: null, early_step: true, worktree: '/fixture/SF-17',
+  iteration: 0, files: 0, review: null, cost_usd: SESSION_COST, early_step: true, worktree: '/fixture/SF-17',
   actions: [{ action: 'pause', label: 'Pause', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
   availability: { pause: '', abort: '', say: 'the workflow step is running.', goon: 'the workflow step is running.' },
 });
 const COMPLETED = jobRow('SF-18', 'Compare three ways to greet', 'completed', {
-  iteration: 0, files: 0, review: null, worktree: '/fixture/SF-18',
+  iteration: 0, files: 0, review: null, cost_usd: 2 * SESSION_COST, worktree: '/fixture/SF-18',
   completion_note: 'The worktree /fixture/SF-18 and the branch SF-18-fixture stay: the worktree has local files or changes.',
   actions: [{ action: 'archive', label: 'Archive', primary: false, danger: false }], availability: { archive: '' },
 });
+const commandStop = (ticket: string, title: string, { code, ended, message }: CommandStop): JobRow => jobRow(ticket, title, 'needs_human', {
+  iteration: 0, files: 0, review: null, cost_usd: 0, early_step: true, worktree: `/fixture/${ticket}`, updated_at: ended, error: { code, message }, stop_code: code, stop_kind: 'error',
+  actions: [{ action: 'retry', label: 'Retry', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { retry: '', abort: '' },
+});
+const COMMAND_FAILED = commandStop('SF-19', 'Count the letters of each greeting', COMMAND_FAILED_STOP);
+const COMMAND_UNKNOWN = commandStop('SF-20', 'Show the greetings on the test page', COMMAND_UNKNOWN_STOP);
 // The remote preview omits the local port and URL.
 const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
 const PREVIEW_CASES: ReadonlyArray<{ ticket: string; title: string; preview: NonNullable<JobDetail['preview']> }> = [
@@ -203,11 +212,14 @@ const JOBS: JobRow[] = [
   READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Factory', what: 'running the tests' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, LANDING, ...PREVIEW_JOBS,
+  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, COMMAND_FAILED, COMMAND_UNKNOWN, LANDING, ...PREVIEW_JOBS,
 ];
 const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD].map((row) => [row.ticket, [
   { k: '0', ts: at('10:40'), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: row.error!.code, msg: row.error!.message, stop_code: row.stop_code!, stop_kind: row.stop_kind! },
 ]]));
+const OWN_STREAMS: ReadonlyMap<JobRow, StreamEntry[]> = new Map([
+  [RUNNING_STEP, RUNNING_STEP_STREAM], [COMPLETED, COMPLETED_STREAM], [COMMAND_FAILED, commandStream(COMMAND_FAILED_STOP)], [COMMAND_UNKNOWN, commandStream(COMMAND_UNKNOWN_STOP)],
+]);
 
 const WORKSPACES: WorkspacesPayload = {
   workspaces: [{
@@ -370,11 +382,12 @@ function detail(row: JobRow): JobDetail {
   const e2e = is(E2E_RUNNING);
   const landing = is(LANDING);
   const previewed = previewedJob(row);
+  const steps = OWN_STREAMS.get(row);
   return {
     job: row, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
     mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
-    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
+    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps) }), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
     ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}), workflow_confirmation: stopped ? STOP_CONFIRMATION : null,
   };
 }
@@ -664,7 +677,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     }
     const ready = row.ticket === READY.ticket;
     const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : row === E2E_RUNNING ? E2E_STREAM
-      : row === RUNNING_STEP ? RUNNING_STEP_STREAM : row === COMPLETED ? COMPLETED_STREAM : HELD_STREAMS[row.ticket] ?? [];
+      : OWN_STREAMS.get(row) ?? HELD_STREAMS[row.ticket] ?? [];
     switch (job[3]) {
       case undefined: return detail(row);
       case 'stream': return { entries: query.get('from') === '0' ? stream : [], next: stream.length, end: true } satisfies StreamPage;

@@ -75,6 +75,9 @@ export const STOPS = {
   review_failed: row('error', [action('review', 'Retry review'), SEND, ABORT]),
   // A workflow step before the first published change. Retry runs the step again.
   own_step_failed: row('error', [RETRY, ABORT]),
+  // A command that failed, and one that ended without an exit code. The factory never retries either.
+  own_command_failed: row('error', [RETRY, ABORT]),
+  own_command_unknown: row('error', [RETRY, ABORT]),
   serve_restarted: row('error', [GO_ON, RESTART, ABORT]),
   usage_limit: row('error', [GO_ON, ABORT]),
   session_failed: row('error', [GO_ON, RESTART, ABORT], { aliases: ['turn_failed', 'permission_mode_mismatch'] }),
@@ -246,9 +249,12 @@ function stopRowOf(job: Job, now: Date): HeldStop | null {
   return { code, row: rowOf(code) };
 }
 
+// The stops that only a step before the first change has.
+export const OWN_STEP_STOPS: readonly string[] = ['own_step_failed', 'own_command_failed', 'own_command_unknown'] satisfies StopCode[];
+
 // Before the first published change no Implementer can be told to go on. These stops run the step
 // again and every other one restarts the job. A pending decision keeps its row.
-export const EARLY_RETRY_STOPS: readonly StopCode[] = ['own_step_failed', 'workflow_auth_refresh_required', 'sandbox_unavailable'];
+export const EARLY_RETRY_STOPS: readonly string[] = [...OWN_STEP_STOPS, ...(['workflow_auth_refresh_required', 'sandbox_unavailable'] satisfies StopCode[])];
 
 function heldActions({ code, row }: HeldStop, facts: JobFacts): readonly StopAction[] {
   if (facts.earlyStep === true && code !== DECISION_REQUESTED) {

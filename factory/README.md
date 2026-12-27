@@ -962,6 +962,15 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   answer is saved: when a runner ends in between, or the save fails, the step asks again and says so,
   and a runner that ends after it goes on from the saved answer. At `own_command_unknown` the same two
   answers say how the command ended, and the workflow follows them without running it.
+- **What the earlier steps left** (`src/execution/earlier-results.ts`). Before the first change each
+  session and each command gets the latest saved result of every step before it, the oldest first: a
+  skill as the block `<earlier_steps>` of its prompt, a command in the environment variable
+  `SF_STEP_RESULTS`, `[]` when there is none. It is one JSON list of `step`, `status` (`pass` or
+  `fail`), `exit_code` of a command, `answer` (`yes` or `no`) of a person, `error`, `summary` and
+  `comments` (`path`, `line`, `text`), redacted as it was saved. It has at most 64 KB: the newest
+  results keep their texts first. An `error` that found no place is left out, such a `summary` is
+  null, and `comments_left_out` counts the comments. Where even the bare entries do not fit, the oldest
+  steps are left out.
 - **The form of the merge request** (`src/mr-form.ts`). `title` and `template` of the step with the
   handler `mr_text`, and of no other. `title` is one line with the words `{summary}` (once), `{type}`
   and `{ticket}`; `template` is Markdown whose `## ` headings, all of them, in their order and no
